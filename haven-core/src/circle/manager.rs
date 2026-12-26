@@ -3310,19 +3310,10 @@ impl CircleManager {
         self.recover_if_owed().await;
     }
 
-    /// Whether a plane's maintenance pass, which sends every Welcome a live
-    /// group owes, may run in the hold `rx`: each one no circle row names is
-    /// withdrawn first ([`Publishing::withdraw_unwanted_welcomes`]). Never
-    /// while the open's recovery is owed: it may still write the row one is
-    /// judged by, and MDK withdraws for good.
+    /// Whether a plane's maintenance pass may run in the hold `rx`:
+    /// [`Publishing::may_run_maintenance`].
     pub(crate) fn may_run_maintenance(&self, rx: &mut Receive<'_>) -> bool {
-        if self.recovery_owed.load(Ordering::Acquire) {
-            self.host
-                .gate()
-                .note_maintenance_stopped(Some(MaintenanceStopped::RecoveryOwed));
-            return false;
-        }
-        self.publishing().withdraw_unwanted_welcomes(rx)
+        self.publishing().may_run_maintenance(rx)
     }
 
     /// [`Self::recover_owed_outputs`], when it is still owed.
@@ -5438,9 +5429,18 @@ impl CircleManager {
             return;
         };
         // A join the user consented to whose row is still owed is a circle
-        // joined anew: it is kept, and let go of once its row stands.
+        // joined anew: it is kept, and let go of once its row stands. One
+        // whose consent a leave ended keeps nothing, and a consent that
+        // cannot be read counts as standing.
         for group in kept {
-            if owed.iter().any(|join| join.group_id == group) {
+            if owed.iter().any(|join| {
+                join.group_id == group
+                    && !matches!(
+                        self.storage
+                            .accept_intent_inviter(join.via_welcome.as_slice()),
+                        Ok(None)
+                    )
+            }) {
                 continue;
             }
             match self.storage.get_circle(&group) {
@@ -5764,7 +5764,9 @@ impl CircleManager {
     /// claims unread or an invitation held unanswered from its roster,
     /// stays live through the resume, which withdraws a sealed Welcome of
     /// it before its pass ([`Publishing::withdraw_unwanted_welcomes`]) and
-    /// does not list an unsealed one. `resumed` is handed back whole: its
+    /// does not list an unsealed one. While the open's recovery is owed the
+    /// drive runs no maintenance pass and withdraws no Welcome of a group no
+    /// row names ([`Publishing::may_run_maintenance`]). `resumed` is handed back whole: its
     /// `retry_after_ms` and `maintenance_after_ms` say when MDK next has
     /// something due, and the manager holds no drive back on either.
     ///
@@ -5774,6 +5776,7 @@ impl CircleManager {
     /// done.
     pub async fn drive_foreground(&self, now_ms: u64) -> Result<ForegroundDrive> {
         self.ensure_session().await;
+        self.recover_open_outputs().await;
         let publishing = self.publishing();
         let mut d = self.full_hold().await?;
         self.mark_orphaned_groups(&mut d);
@@ -5812,8 +5815,8 @@ impl CircleManager {
     /// before the pass, as [`Self::drive_foreground`] does before its own,
     /// and withdraws each sealed Welcome owed that no row names
     /// ([`Publishing::withdraw_unwanted_welcomes`]); while one of those is
-    /// left that is not known to be of a circle a row names, the tick runs
-    /// no pass, as when none is due. A founding Welcome a create left
+    /// left that is not known to be of a circle a row names, or the open's
+    /// recovery is owed, the tick runs no pass, as when none is due. A founding Welcome a create left
     /// unsealed is not among them: only the forget stops it, and where the
     /// forget is deferred the pass seals it and sends it where its
     /// invitee's inbox is routed.
@@ -5851,16 +5854,17 @@ impl CircleManager {
             .await
             .map_err(CircleError::from_session)?;
         let read = classify_own_slot(&answers, &own, &before);
+        self.recover_open_outputs().await;
         let mut d = self.full_hold().await?;
         // The pass sends whatever a live group owes, a row or none.
         self.mark_orphaned_groups(&mut d);
         self.forget_left_groups(&mut d);
-        let all_named = self.publishing().withdraw_unwanted_welcomes(&mut d);
+        let may_maintain = self.may_run_maintenance(&mut d);
         let _retracted = d
             .note_own_slot_read(&read)
             .await
             .map_err(CircleError::from_session)?;
-        let ran = if all_named {
+        let ran = if may_maintain {
             // The pass folded what it did; its events are the rows' to keep.
             let ran = d.run_maintenance(&self.receive).await;
             Some(ran.map(|effects| drop(self.persist(&mut d, &effects.events))))
@@ -6446,6 +6450,10 @@ impl CircleRows for CircleManager {
         Ok(self
             .host
             .read_groups(|groups| claims_of(rows, |group| groups.epoch(group).ok())))
+    }
+
+    fn recovery_owed(&self) -> bool {
+        self.recovery_owed.load(Ordering::Acquire)
     }
 
     // The row itself, not its claims: a final "no" withdraws the circle's
@@ -13782,7 +13790,8 @@ mod receive_tests {
     }
 
     /// A leave asked before the open's recovery is the later choice still:
-    /// the join it was handed is left, and no later open shows it again.
+    /// the join it was handed is left, its MLS state is forgotten in the same
+    /// process, and no later open shows it again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_leave_asked_before_the_opens_recovery_outlasts_the_accept_owed() {
         use crate::relay::fanout::LEAVE_BOUND_MS;
@@ -13796,6 +13805,18 @@ mod receive_tests {
             .expect("asked");
 
         assert!(!shares(&bob, &group).await);
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        // No invitation held before the restart is waited for any more.
+        bob.manager.note_key_package_replaced(false);
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(!bob
+            .manager
+            .storage
+            .left_groups()
+            .expect("read")
+            .contains(&group));
+
         let bob = restarted(bob);
         bob.manager.recover_owed_outputs().await;
         assert!(!shares(&bob, &group).await);
@@ -14575,6 +14596,140 @@ mod receive_tests {
                 [WelcomeState::NotDeliverable],
                 "{plane:?}"
             );
+        }
+    }
+
+    /// Alice's group no row names, its Welcome asked of `inbox` and refused,
+    /// in a process whose open cannot be recovered: the ledger write that
+    /// goes before the group's row fails. `inbox` takes the next one, and
+    /// `own` is Alice's own relay.
+    async fn owed_its_row(
+        relay: &ScriptedRelay,
+        inbox: &ScriptedRelay,
+        own: &ScriptedRelay,
+    ) -> (Device, GroupId) {
+        inbox.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let (alice, group) = invited_with_no_row(relay, inbox).await;
+        alice
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        refuse(&alice.manager, "INSERT", "contaminated_relays");
+        inbox.on_publish(|_| Verdict::Keep);
+        alice.to(now_secs() + 600);
+        (alice, group)
+    }
+
+    /// The recovery is still owed, and the group's Welcome with it: neither
+    /// withdrawn nor sent.
+    async fn kept_for_the_recovery(alice: &Device, group: &GroupId, inbox: &ScriptedRelay) {
+        assert_eq!(
+            stopped(&alice.manager),
+            Some(MaintenanceStopped::RecoveryOwed)
+        );
+        assert_eq!(
+            welcomes(&alice.manager, group).await,
+            [WelcomeState::Pending]
+        );
+        assert_eq!(wraps(inbox).len(), 0);
+    }
+
+    /// The recovery was made: the group has its row, and its Welcome was
+    /// sent.
+    async fn named_and_sent(alice: &Device, group: &GroupId, inbox: &ScriptedRelay) {
+        assert_eq!(stopped(&alice.manager), None);
+        assert!(alice
+            .manager
+            .storage
+            .get_circle(group)
+            .expect("read")
+            .is_some());
+        assert_eq!(welcomes(&alice.manager, group).await, [WelcomeState::Sent]);
+        assert_eq!(wraps(inbox).len(), 1);
+    }
+
+    /// A foreground drive that cannot make the open's recovery withdraws no
+    /// Welcome of a group owed its row, in its resume or its route lookups,
+    /// and runs no maintenance; the first that can writes the row and sends
+    /// the Welcome.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreground_drive_keeps_the_welcome_of_a_group_owed_its_row() {
+        let (relay, inbox, own) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let (alice, group) = owed_its_row(&relay, &inbox, &own).await;
+
+        driven(&alice, NOW_MS).await;
+
+        kept_for_the_recovery(&alice, &group, &inbox).await;
+        allow(&alice.manager, "INSERT", "contaminated_relays");
+        driven(&alice, NOW_MS).await;
+        named_and_sent(&alice, &group, &inbox).await;
+    }
+
+    /// The same of the `KeyPackage` tick, which publishes no package either
+    /// until the recovery is made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_package_tick_keeps_the_welcome_of_a_group_owed_its_row() {
+        let (relay, inbox, own) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let (alice, group) = owed_its_row(&relay, &inbox, &own).await;
+
+        tick(&alice).await;
+
+        kept_for_the_recovery(&alice, &group, &inbox).await;
+        assert_eq!(key_packages_on(&own).len(), 0);
+        allow(&alice.manager, "INSERT", "contaminated_relays");
+        tick(&alice).await;
+        named_and_sent(&alice, &group, &inbox).await;
+        assert_eq!(key_packages_on(&own).len(), 1);
+    }
+
+    /// A founding Welcome its create left unsealed is listed by no screen:
+    /// neither the drive nor the tick runs the pass that would seal and send
+    /// it while the recovery that forgets its group cannot be made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsealed_welcome_does_not_leave_while_the_recovery_is_owed() {
+        for ticks in [false, true] {
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let own = ScriptedRelay::start();
+            let (alice, group) = killed_in_a_create(&relay, &inbox, false, false).await;
+            alice
+                .manager
+                .add_user_relay(own.url(), RelayType::KeyPackage)
+                .expect("an own relay");
+            refuse(&alice.manager, "INSERT", "left_groups");
+
+            for _ in 0..2 {
+                if ticks {
+                    tick(&alice).await;
+                } else {
+                    driven(&alice, NOW_MS).await;
+                }
+                assert!(live(&alice.manager).await.contains(&group), "premise");
+                assert_eq!(wraps(&inbox).len(), 0, "ticks: {ticks}");
+                assert_eq!(
+                    stopped(&alice.manager),
+                    Some(MaintenanceStopped::RecoveryOwed),
+                    "ticks: {ticks}"
+                );
+                alice.uptime.advance(Duration::from_mins(1));
+            }
+
+            allow(&alice.manager, "INSERT", "left_groups");
+            if ticks {
+                tick(&alice).await;
+            } else {
+                driven(&alice, NOW_MS).await;
+            }
+            assert!(!live(&alice.manager).await.contains(&group));
+            assert_eq!(stopped(&alice.manager), None, "ticks: {ticks}");
+            assert_eq!(wraps(&inbox).len(), 0, "ticks: {ticks}");
         }
     }
 

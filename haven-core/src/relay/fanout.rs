@@ -797,6 +797,12 @@ pub trait CircleRows: Send + Sync {
             .iter()
             .any(|claim| claim.group_id == *group))
     }
+
+    /// Whether what the session's open handed back is still to be taken in:
+    /// a group no row names may yet be given its row.
+    fn recovery_owed(&self) -> bool {
+        false
+    }
 }
 
 /// A routing id a circle row holds, or held of late.
@@ -2226,7 +2232,8 @@ impl Publishing<'_> {
     /// applied away from the foreground stops holding its circle unless its
     /// advance was not made, and the maintenance MDK has due runs last —
     /// not in a pass that left a Welcome owed it could not tell a circle
-    /// row names, which reads as failed. The maintenance delivers every
+    /// row names, nor while the open's recovery is owed: either reads as
+    /// failed. The maintenance delivers every
     /// Welcome owed; an advance delivers only those of a commit it confirms.
     /// MDK's own resume of every fanout is never called: each circle's
     /// advance resumes its own.
@@ -2287,7 +2294,7 @@ impl Publishing<'_> {
             }
         }
         let full = !cut_short && gate.mode() == Some(DriveMode::Full);
-        let all_named = !(full || pass.roster_changed) || self.withdraw_unwanted_welcomes(d);
+        let may_maintain = full && self.may_run_maintenance(d);
         if full {
             let routed: Vec<GroupId> = self
                 .host
@@ -2301,13 +2308,11 @@ impl Publishing<'_> {
             for group in circles.iter().chain(&routed) {
                 reroute(&***d, self.host, &claims, group);
             }
-            for group in &circles {
-                if !pass.erred.contains(group) {
-                    self.host.notes().clear(group, ChangeNote::AwaitsForeground);
-                }
+            for group in circles.iter().filter(|held| !pass.erred.contains(held)) {
+                self.host.notes().clear(group, ChangeNote::AwaitsForeground);
             }
             let _pass = gate.open_for_pass();
-            if all_named {
+            if may_maintain {
                 match d.run_due_maintenance(self.state).await {
                     Ok(effects) => self.fold(d, &effects, &mut pass),
                     Err(_) => pass.errored = true,
@@ -2315,10 +2320,12 @@ impl Publishing<'_> {
             } else {
                 pass.errored = true;
             }
+        } else if pass.roster_changed {
+            self.withdraw_unwanted_welcomes(d);
         }
         // Only of a pass that ran: one the Welcomes refused is no run, and
         // what it left owed would read as due now at every drive.
-        let maintenance_after_ms = (full && all_named)
+        let maintenance_after_ms = may_maintain
             .then(|| d.maintenance_wait_ms(self.state))
             .flatten();
         let retry_after_ms = circles
@@ -2347,7 +2354,9 @@ impl Publishing<'_> {
     /// one is not — the rows or what is owed cannot be read, or one no row
     /// names could not be withdrawn — the hold delivers no Welcome and sets
     /// no inbox route: MDK withdraws for good, so a row that cannot be read
-    /// withdraws nothing, and the rows are read again at the next drive.
+    /// withdraws nothing, and the rows are read again at the next drive. A
+    /// circle no row names while the open's recovery is owed
+    /// ([`CircleRows::recovery_owed`]) is one that cannot be judged.
     /// They are read only while a Welcome is owed. The answer stands at the
     /// gate until the next one ([`PublishGate::maintenance_stopped`]).
     ///
@@ -2356,14 +2365,26 @@ impl Publishing<'_> {
     ///
     /// [`PublishGate::maintenance_stopped`]: crate::relay::runtime_transport::PublishGate::maintenance_stopped
     pub fn withdraw_unwanted_welcomes(&self, rx: &mut Receive<'_>) -> bool {
-        let all_named = self.withdraw_unwanted(rx);
-        self.host
-            .gate()
-            .note_maintenance_stopped((!all_named).then_some(MaintenanceStopped::WelcomeUnnamed));
+        let recovery_owed = self.circles.recovery_owed();
+        let all_named = self.withdraw_unwanted(rx, recovery_owed);
+        self.host.gate().note_maintenance_stopped(if recovery_owed {
+            Some(MaintenanceStopped::RecoveryOwed)
+        } else {
+            (!all_named).then_some(MaintenanceStopped::WelcomeUnnamed)
+        });
         all_named
     }
 
-    fn withdraw_unwanted(&self, rx: &mut Receive<'_>) -> bool {
+    /// Whether a maintenance pass, which sends every Welcome a live group
+    /// owes, may run in the hold `rx`: the Welcomes are screened first
+    /// ([`Self::withdraw_unwanted_welcomes`]). Never while the open's
+    /// recovery is owed: it alone stops a founding Welcome no pass has
+    /// sealed yet, which no screen lists.
+    pub(crate) fn may_run_maintenance(&self, rx: &mut Receive<'_>) -> bool {
+        self.withdraw_unwanted_welcomes(rx) && !self.circles.recovery_owed()
+    }
+
+    fn withdraw_unwanted(&self, rx: &mut Receive<'_>, recovery_owed: bool) -> bool {
         let Ok(owed) = rx.local(None, |rt| rt.outstanding_welcome_deliveries()) else {
             return false;
         };
@@ -2376,7 +2397,13 @@ impl Publishing<'_> {
             let named = if let Some((_, named)) = rows.iter().find(|(read, _)| *read == group) {
                 *named
             } else {
-                let named = self.circles.names(&group).ok();
+                // The recovery may still write the row, and MDK withdraws
+                // for good.
+                let named = self
+                    .circles
+                    .names(&group)
+                    .ok()
+                    .filter(|named| *named || !recovery_owed);
                 rows.push((group.clone(), named));
                 named
             };

@@ -1423,7 +1423,6 @@ pub async fn run_catchup_in_background(
         sweep_deadline(max_duration_secs),
     );
     let mut out = sweep_all_circles(circle_mgr, &plane).await;
-    circle_mgr.recover_open_outputs().await;
     let may_maintain = |rx: &mut Receive<'_>| circle_mgr.may_run_maintenance(rx);
     let state = circle_mgr.receive_state();
     let owed = drive_owed(host, state, sends, entered, may_maintain, &mut out).await;
