@@ -780,10 +780,9 @@ the lane. If it recurs on the same lane across runs, the resource peak is the
 first thing to measure (see failure mode 2's `free -h` / `df -h` diagnostics and
 the build-before-boot discipline every Android lane already follows).
 
-**In `Soak Nightly`** the re-run is automatic and happens AFTER the night's
-`file-issue` job: `rerun-runner-losses.yml` fires on the run completing, so the
-lost slot has already been filed as `no-verdict`, and its re-run re-runs
-`file-issue` too (it depends on the slots). A slot re-run GREEN is no longer
+**In `Soak Nightly`** a re-run comes AFTER the night's `file-issue` job, so the
+lost slot has already been filed as `no-verdict`, and re-running the slot
+re-runs `file-issue` too (it depends on the slots). A slot re-run GREEN is no longer
 red, so attempt 2 files nothing for it and leaves that `no-verdict` issue
 uncommented — stale, for a person to close (failure mode 21); attempt 2 does
 re-comment on every key still red that night.
@@ -2434,7 +2433,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
-| cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | read the `Re-run Runner Losses` run: it re-runs the job once when the evidence holds |
+| cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | nothing re-runs it by itself; follow failure mode 31 |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
 
 Reading a product line: a wait that timed out or met a wrong screen ends
@@ -2609,19 +2608,12 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 
 **What to do.**
 
-* Read the `Re-run Runner Losses` run for that CI run. It re-runs such a job
-  once, on attempt 1, and names every job it left red, with the reason.
+* Nothing re-runs such a job by itself: it stays red until a person re-runs it
+  (owner decision D7, docs/CI_RESTRUCTURE_PLAN.md §7).
+* First tell it from a cancelled run and from a job that ran out its cap:
+  docs/LAUNCH_GATE.md, "Telling such a loss apart".
 * If a newer run for the same ref exists, read that run instead. Re-running
   this one would join the newer run's concurrency group and cancel it.
-* If the job was left red because another job of the same attempt was also
-  cancelled, because the gate was cancelled again on its own re-run (attempt 2
-  is never considered), or because no other job outlived it, a person
-  decides.
-* `the run names no single open pull request` means the pull request was
-  merged or closed before the run completed, or comes from a fork. The
-  Re-run Runner Losses job is red for it on purpose; a person decides.
-* Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
-  Its fixture fails if you do.
 
 ## Failure mode 32 — B1 step 2b: the first background cycle was left to the watchdog
 
@@ -3116,7 +3108,7 @@ that background execution survives.
   the engine ON), so a silent re-inert to `false` turns it red. An intentional
   live-sync rollback (M11 plan §8) reverts 14b together with the default it
   pins — it correctly fails first.
-- `rerun-runner-losses.yml` watches `Soak Nightly` as well as `CI`: a slot the
-  runner lost is re-run once, together with `file-issue`; a lost `prepare`
-  re-runs the whole night with the same seeds (they come from the run's
-  `created_at`); a slot the rig itself failed is never re-run.
+- No job is re-run automatically (owner decision D7,
+  docs/CI_RESTRUCTURE_PLAN.md §7). Re-running a `Soak Nightly` slot the runner
+  lost re-runs `file-issue` with it; re-running a lost `prepare` re-runs the
+  whole night with the same seeds (they come from the run's `created_at`).

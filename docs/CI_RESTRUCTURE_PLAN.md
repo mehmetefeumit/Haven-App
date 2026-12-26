@@ -508,6 +508,18 @@ Team alike. Three ways to lift it:
 - **Owner ruling (2026-12-19): keep the Flutter SDK cache as it is.** No
   `cache:` input changes; the store's eviction is what phases 4 and 5 reduce.
 
+**D7 — Should CI re-run a job once when GitHub loses its runner?** (asked
+2026-12-26)
+- *Re-run it:* such a job reached no verdict, so a re-run hides no failure, and
+  a pull request is not held red by a lost machine.
+- *Leave it red:* every automatic re-run is machinery that must tell a loss
+  from a real failure for ever, and it takes away the pressure to remove the
+  cause.
+- **Owner ruling (2026-12-26): no automatic re-run.** The one that existed,
+  `rerun-runner-losses.yml` with `rerun_runner_losses.sh` (`CI` and
+  `Soak Nightly`), is deleted, and a person re-runs a lost job. Making such
+  losses rarer is later work, not urgent.
+
 ## 8. Phases
 
 Each phase is shippable and revertible on its own, gated by the ledger and
@@ -534,7 +546,7 @@ answers to its digest (phase 0); the simulator reset commands on Xcode 27
 | Item | Built | Differs from the row above |
 |---|---|---|
 | Actions by SHA | all 391 `uses:` are a local path or a 40-hex commit with its release in a comment; `scripts/ci/check_actions_pinned.sh` holds it | `dtolnay/rust-toolchain` is pinned to its `master` branch with `toolchain: stable`: its `stable` branch is re-created at every Rust release, so a commit taken from it ends up on no branch. Dependabot will propose that pin's bumps one by one |
-| Relay image once per run | `relay-image.yml` pulls once, proves its saved copy, uploads `relay-image`; the 15 jobs that start strfry fetch and load it (`tooling/e2e/ci/relay-image.sh`); `scripts/ci/check_relay_image_once.sh` holds the wiring and one digest | the canary's answer (run 50147224156, Docker 29.4.2, containerd image store): a loaded image keeps the pinned digest as its id but not its repository name, so the load names it, requires `name@sha256:` to resolve, and requires a container to be creatable from it (`docker load` exits 0 on a copy with a damaged layer; measured on a local Docker 29.9.3). `start-strfry.sh` is unchanged and no image id is pinned. Neither candidate of A.3 as written; no GHCR copy. Each lane's job cap grew by the two step caps (5 min), and `rerun_runner_losses.sh`'s table of those caps with them. One more workflow file |
+| Relay image once per run | `relay-image.yml` pulls once, proves its saved copy, uploads `relay-image`; the 15 jobs that start strfry fetch and load it (`tooling/e2e/ci/relay-image.sh`); `scripts/ci/check_relay_image_once.sh` holds the wiring and one digest | the canary's answer (run 50147224156, Docker 29.4.2, containerd image store): a loaded image keeps the pinned digest as its id but not its repository name, so the load names it, requires `name@sha256:` to resolve, and requires a container to be creatable from it (`docker load` exits 0 on a copy with a damaged layer; measured on a local Docker 29.9.3). `start-strfry.sh` is unchanged and no image id is pinned. Neither candidate of A.3 as written; no GHCR copy. Each lane's job cap grew by the two step caps (5 min). One more workflow file |
 | Job timeouts | the 15 `ci.yml`-path jobs that had none, sized from the slowest green run of each since 2026-11-08 (211 to 352 runs a job) | 15, not 16. The ten uncapped jobs outside `ci.yml` (release, certificates, the AI reviews) are not capped: no measurements |
 | Prebuilt cargo-audit | `taiki-e/install-action`, `fallback: none` | not pinned to a version: it installs the newest release the pinned action revision knows (0.23.0 today), so it moves with that SHA. A hard pin would one day refuse a newer advisory-database format |
 | Coverage HTML | a failed render is a warning | as planned |
@@ -680,7 +692,7 @@ One lane moves first, clock-skew, chosen because it has no oracle, no proxy and 
 | all jobs passed | New V6: the manifest's ids equal the literal `PINNED_LANE_IDS`; `lane.sh plan` refuses a set that differs |
 | new: `check_migrating_lanes_frozen.sh` | C.6's freeze: each old workflow whose lane is a row is pinned by sha256, and every row has one pinned. The diff that deletes an old workflow writes `retired` for its hash, which then requires the file gone |
 
-Not yet re-pointed, because nothing they key on has moved: privacy rule 6, `rerun_runner_losses.sh`, `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, the M7 assertion, `app-egress-gate.sh`, `run-relay-management.sh`'s and `drive-log-lib.sh`'s self-tests. Each moves with its lane.
+Not yet re-pointed, because nothing they key on has moved: privacy rule 6, `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, the M7 assertion, `app-egress-gate.sh`, `run-relay-management.sh`'s and `drive-log-lib.sh`'s self-tests. Each moves with its lane.
 
 **Mechanics measured before building on them.** A re-run of failed jobs reads attempt 1's artifact: run 50456859878, a producer job uploading an artifact and its digest as an output, and a consumer job failing on attempt 1. On attempt 2 only the consumer ran, downloaded the artifact attempt 1 uploaded (the copy's start time unchanged), and read the same digest from the kept output. So a re-run lane needs no rebuild — within the 3 days the shard's APKs and the scanner are kept; a lane leg re-run later fails at its fetch, a harness red, and the whole run is re-run instead.
 
@@ -766,13 +778,12 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 | Build shards | Still one per receive path, so no new job. The poll shard now holds five APKs of three envs, which §8.6's arithmetic refused because it took an env change as a whole cold build. That run measured it: 75 s against 628 s, since cargokit's Rust output is kept. `plan` charges it 150 s, twice the one sample, and a warm build 64 s (measured 59-64). Worst cases: 21.5 minutes for the poll shard, 18.7 for the live one, under the unchanged 30-minute cap; 15 APKs of one env fit a shard, or seven envs | — |
 | Second relay | `infra` `strfry-r2`: the old job's container, port and data directory. Two relay URLs in a row's env must be hermetic loopback ones and differ, which `build-kp-rotation-apk.sh` refused before | A.1 names only the NIP-77 variant, relay-management's |
 | Egress guard | `infra` `egress-guard` and `oracles` `egress-report`, each refused without the other. The guard installs inside the drive's command, under its deadline: one that cannot observe fails the drive before the runner starts. The report's code is recorded, and `judge` is red without a recorded 0. The raw capture and its summary are staged on every outcome, scanned for key material by `finish` itself and withheld when that scan does not pass; nothing else of the guard's leaves | A.4 runs the report in `finish`, which a cancelled job skips. It runs, then the removal, in the `always()` step after the drive, whose cap rises from one minute to two; every derived job cap rises by one |
-| Runner losses | A drive behind the guard is the step `Drive behind the egress guard`, listed in `rerun_runner_losses.sh`'s `HOST_BLOCKED_STEPS`; the other rows' step stays `Drive`, which is not re-run. The script's fixtures read the rendered rows | A.5 row 11 keys on `infra` and reads the caps from the manifest; the list keeps one literal per step, held equal to the rendering |
 | Several APKs, a second boot | `drive_env` is back, for two names only: `M7_REQUIRE_DECRYPT` and `M7_EMULATOR_OPTIONS`, whose `{emulator_options}` is the row's own. `check_m7_background_delivery_assertion.sh` holds the row to `1` as it holds the old workflow | — |
 | Diagnostics | Captured also when an oracle did not pass, as `if: failure()` did. `diag_on_pass` keeps background-catchup's, which its old job captured on every outcome | The field is new |
 | Comparison with the old files | Ten a lane: the environment is now the one the drive step sees, and what is uploaded, when the diagnostics are captured, the report and removal, and the relays started and stopped are compared too | — |
 | Needles | `run-b6-location-provider-toggle.sh` seals before it captures anything, as §8.6 made B3 and B5 do; the other two did already | — |
 
-**What goes, or is counted again, when the three old workflows are deleted**, beside §8.6's list: `build-kp-rotation-apk.sh` with its guard entries; the workflow half of `check_m7_background_delivery_assertion.sh` and the comparison in `run-m7-background-catchup.sh`'s self-test; their `reaper` line, `HOST_BLOCKED_STEPS` line and `KNOWN_UNWIRED_LANES` entries; the workflow named in `app_lifecycle_test.dart`.
+**What goes, or is counted again, when the three old workflows are deleted**, beside §8.6's list: `build-kp-rotation-apk.sh` with its guard entries; the workflow half of `check_m7_background_delivery_assertion.sh` and the comparison in `run-m7-background-catchup.sh`'s self-test; their `reaper` line and `KNOWN_UNWIRED_LANES` entries; the workflow named in `app_lifecycle_test.dart`.
 
 **Only CI can show** that the three rows pass on an emulator, that the guard's rules and report work from inside `lane.sh`, and the poll shard's real length.
 
@@ -1331,11 +1342,9 @@ serves both platforms; `lane.sh --self-test` has a row per runner.
 **No new retry.** The first draft proposed one automatic in-job retry on an
 `infra` verdict. Validation rejected it, on the repository's own rule:
 
-- The three mechanisms the repo accepts all act only when **no test ran**: the
+- The two mechanisms the repo accepts both act only when **no test ran**: the
   iOS pre-test stall ("the ONE signature admitted", `ios-flake-lib.sh:76-78`),
-  the runner-loss re-run ("not a retry, and must never become one … a job
-  that produced no result at all", `rerun_runner_losses.sh:19-27`), and the
-  build retry.
+  and the build retry.
 - Exit 75 in the FGS, real-GPS and provider-toggle runners is set **after**
   the drive, on proof that `system_server` restarted
   (`run-b1-fgs-publish.sh:2479-2496`). A Haven regression that exhausts the
@@ -1365,7 +1374,7 @@ draft missed.
 | 8 | check_location_lanes_ready | a runner that seeds a GPS fix calls `location_ready_after_gms_restart`, or `location_ready` with a stated exemption | **(iii)** parses scripts, not YAML |
 | 9 | check_m7_background_delivery_assertion | the catch-up lane asserts delivery (`M7_REQUIRE_DECRYPT=1`) | **(ii)** reads the `background-catchup` row's `env` |
 | 10 | check_all_jobs_passed | a skipped/cancelled job is never green; verdict needs every job | **(iii)** for static jobs (`verdict.needs` still names every `ci.yml` job, the lane callers included). **Plus** a literal list of lane ids pinned in the script, compared by equality with `lanes.json`: removing a lane takes two edits, as removing a job does today. `lane.sh plan` refuses to emit a set that differs |
-| 11 | rerun_runner_losses (`HOST_BLOCKED_STEPS`, caps; :329-336) | a runner-loss re-run only for named egress-blocked steps within their caps | **(ii)** the step is now the template's `Drive`; the rule keys on lanes whose `infra` has `egress-guard` and reads caps from the **default branch's** manifest, never from the triggering run; fixtures W1-W9 regenerated. Not dropped |
+| 11 | rerun_runner_losses | a runner-loss re-run only for named egress-blocked steps within their caps | Removed: no job is re-run automatically (D7) |
 | 12 | check_privacy_invariants rule 6 (`#workflow=e2e-android.yml`) | a cited oracle's failure reddens a job on the PR path | **(ii)** the citation text stays (the file keeps its name). New definition, same strength: (a) the workflow's `lane.sh finish` step is enabled, carries the standard `if:`, is not `continue-on-error` and has no `\|\|`; (b) the cited script is in the dispatch table as printed by `lane.sh --list-oracles`, for at least one row the unfiltered `ci.yml` plan emits; (c) `lane.sh --self-test` proves, for **every** table entry and for the scan, that a stub returning 1, 2, 3, 4 or an unknown code, and a missing result record, each make `finish` and `judge` exit non-zero, and that an entry the loop never invokes fails the self-test. Fixtures: listed but not dispatched; listed only on a nightly row; `continue-on-error` or `\|\| true` on the step |
 | 13 | check_wire_proxy_test_only (`e2e-*.yml`) | no raw journal upload; no lane chooses the scanner binary (rule 7) | **(ii)** the upload ban is checked on the staging function (A.4); rule 7 is extended to `lane.sh`, `ios-batch.sh` and the runners outside self-test code: the scanner path has one writer, `prepare`, after the sha256 check |
 | 14 | check_diag_scan_exit_codes (E1-E3) | rc 1 means leak only; unscannable keeps its own rc | **(ii)** re-pointed at `lane.sh finish`'s one implementation, proved by its self-test; still runs over the remaining workflows. `MIN_STEPS` stays a literal re-counted by hand, never re-derived to whatever passes |
@@ -1607,7 +1616,6 @@ build-check `ios` proves: shipped-default device build compiles (`flutter build 
 | `check_wire_oracle_lane_reachable.sh` | proxy start, port 7788, oracle after proxy and drive, one sentinel binding, stop under always | **Re-pointed** to follow `ios-batch.sh` + the manifest's `oracles` field; `KNOWN_UNWIRED_LANES` keys become lane ids |
 | `privacy_invariants.json` `#workflow=e2e-ios.yml` (6 citations: scan-logs ×4, wire-journal, wire-planes) | cited oracle really runs on the PR path | **Citation unchanged** (the batch workflow keeps the name `e2e-ios.yml`); rule 6 takes the definition of A.5 row 12, applied to each slot's `finish` step and `ios-batch.sh --list-oracles` |
 | `check_live_sync_define_declared.sh` | every app build declares `HAVEN_LIVE_SYNC` | **By construction**: the manifest schema requires `live_sync` per lane; `prebuild-ios-app.sh` already refuses an unset value (`:34-37`) |
-| `rerun_runner_losses.sh` `HOST_BLOCKED_STEPS` "Launch the candidate offline" (cap 360) | structural evidence for an egress-block cancel | **Unchanged** (launch gate untouched) |
 | G9 / G10 | SDK floor on the device build; runner/Xcode parity | G9 re-pointed; G10 see B.5 |
 
 ## B.7 Experiments (not assumed by the arithmetic above)
@@ -1629,7 +1637,7 @@ E1 and E2 both remove cold Rust compile time, so their savings overlap and must 
 | `simctl` `devicePair` crash in `boot-ios-sim.sh` (×1) | 9 → 7/6 boots | **Consistent with the repo's rule** (no app has run; the evidence is simctl's own exception) — but it is a new admitted signature: owner decision D3 |
 | XCUITest "does not have a process ID" / "Timed out attempting to launch app" (×4, launch gate) | none structural | **No.** A launch that fails is the launch gate's subject; without a crash report the two cannot be told apart. Remains a human re-run |
 | Simulator refused to install the v0.1.19 baseline (×1) | none | **Not proposed.** The gate declines by design today, and the launch gate is a release gate |
-| Runner lost under the pf egress block (×1 + cancelled ×3) | already auto re-run once (`rerun_runner_losses.sh`); DROP did not remove it | n/a (runner, not simulator). Structural fix would be a narrower block — changes what "offline" proves; not proposed here |
+| Runner lost under the pf egress block (×1 + cancelled ×3) | stays red until a person re-runs it (D7); DROP did not remove it | n/a (runner, not simulator). Structural fix would be a narrower block — changes what "offline" proves; not proposed here |
 | SDK header unreadable, "Invalid argument" (×1, twice on re-run) | none; a different runner is what clears it | **No** — same runner, same image |
 | "No Xcode build settings have been found" (×1) | fewer in-attempt cold builds (prebuild is warm for every lane of a batch) | **Yes with positive evidence** (that exact tool line, no test started, simulator Booted) — but it widens `ios-flake-lib.sh`'s single admitted signature: owner decision D3 |
 | `subosito/flutter-action@v2` unresolvable (×7 incl. Android) | pin every action by SHA; 11 → 7–8 jobs resolving it | n/a; fails before any step can retry |
@@ -1716,7 +1724,7 @@ non-standard invocation that exists today, exhaustively:
 |---|---|
 | `enforce-args <path> <args>` (bare run is not the static run) | `check_no_google_services.sh --static` (:1714), `check_vendored_current.sh --static` (:1726), `check_coverage_floors.sh --lint` (:1979), `tooling/e2e/ci/app-install-lib.sh --check-installs` (:2187), `tooling/e2e/ci/drive-log-lib.sh --check-manifest` (:2209) |
 | `enforce-cmd <path> <wrapper>` | `check_privacy_invariants.sh`: the inline shell at :2485 (`--baseline-ref <PR base \| event.before>` after a `git fetch`, else `--no-ratchet`) moves into `scripts/ci/privacy_invariants_ratchet.sh`; flagged `network`. **The baseline must still reach it**: today the step takes `PR_BASE_SHA` and `PUSH_BEFORE` from step `env:` (:2482-2501) and, when neither is set, runs `--no-ratchet` and exits 0. The runner step forwards both variables, and the wrapper **fails closed (rc 2) when `GITHUB_EVENT_NAME` is `pull_request` or `push` and no baseline is present** — `--no-ratchet` remains only for dispatch, schedule and local runs. Without this the ratchet would turn itself off on every PR and stay green; a per-row parity check cannot see it (both sides green). Fixture for the fail-closed branch, and a phase-1 acceptance item: a draft PR that deletes a manifest entry is red on the new path |
-| `enforce-elsewhere <path> <workflow>` (enforcing run needs a toolchain or artifact) | `check_audit_ignores_live.sh`, `check_pub_advisories.py` → audit.yml; `check_upgrade_fixture_present.sh` → release-build.yml; `mixed_version_exchange.sh`, `check_no_undeclared_skips.sh` → rust-check.yml/coverage.yml; `check_coverage.sh` → local mirror of coverage.yml; `check_l10n_parity.sh` → flutter-check.yml; `check_ios_app_loadable.sh`, `check_ios_app_sdk.sh`, `check_apk_loadable.sh`, `check_apk_resume_wiring.sh` → launch gates/build-check; `check_ai_finding_anchors.sh`, `check_manifest_author_diff.sh`, `report_manifest_author_failure.sh` → the two AI workflows; `rerun_runner_losses.sh` → rerun-runner-losses.yml |
+| `enforce-elsewhere <path> <workflow>` (enforcing run needs a toolchain or artifact) | `check_audit_ignores_live.sh`, `check_pub_advisories.py` → audit.yml; `check_upgrade_fixture_present.sh` → release-build.yml; `mixed_version_exchange.sh`, `check_no_undeclared_skips.sh` → rust-check.yml/coverage.yml; `check_coverage.sh` → local mirror of coverage.yml; `check_l10n_parity.sh` → flutter-check.yml; `check_ios_app_loadable.sh`, `check_ios_app_sdk.sh`, `check_apk_loadable.sh`, `check_apk_resume_wiring.sh` → launch gates/build-check; `check_ai_finding_anchors.sh`, `check_manifest_author_diff.sh`, `report_manifest_author_failure.sh` → the two AI workflows |
 | `interp <python3\|dart> <path>` | `check_pub_advisories.py`, `tooling/e2e/ci/ui-dump.py`, `make-avatar-fixture.py`, `check-wire-canaries.dart`, `bgp-wire-probe.dart` (the harness job keeps `dart-lang/setup-dart`) |
 | `timeout <path> <secs>` (default 300) | `run-launch-gate-android.sh --self-test` 720 (today's 12-min step cap, :3020), `run-photo-ui-scenario.sh --self-test` 480 (:3049) |
 | `no-self-test <path> <reason>` | the 12 enforcing-only guards (committed_secrets, release_version_stamp, tile_provider, no_tile_cache_secrets, internet_permission, locale_privacy, no_exporter_label_override, no_event_timestamp_cursor_advance, clock_skew_policy_parity, session_busy_marker, liveness_port_single_owner, profile_override_single_site) — absence becomes a recorded decision, not an accident |
@@ -1928,7 +1936,7 @@ about the pull request, and makes the release strictly better checked than it is
 | Outcome | Files |
 |---|---|
 | Kept, edited | `ci.yml`, `rust-check.yml`, `coverage.yml`, `cross-check.yml`, `flutter-check.yml` (+ l10n), `audit.yml`, `build-check.yml`, `repo-guards.yml` (≈ 60 lines), `e2e-android.yml` (becomes the manifest-driven Android reusable, Appendix A), `e2e-ios.yml` (same, Appendix B), `e2e-nightly.yml` (calls the reusable with a `nightly` filter; gains a dispatch `filter` input), `launch-gate-android.yml`, `launch-gate-ios.yml`, `release-build.yml` |
-| Kept, untouched | `android-gradle-deps.yml`, `soak-core.yml`, `soak-nightly.yml`, `soak-weekly.yml`, `launch-gate-android-dispatch.yml`, `dependabot-lockfile-sync.yml`, `rerun-runner-losses.yml` (step-name list edited, below), `ios-certificates.yml`, `claude.yml`, `claude-code-review.yml`, `l10n-ai-review.yml`, `privacy-invariants-ai-review.yml`, `privacy-manifest-author.yml` |
+| Kept, untouched | `android-gradle-deps.yml`, `soak-core.yml`, `soak-nightly.yml`, `soak-weekly.yml`, `launch-gate-android-dispatch.yml`, `dependabot-lockfile-sync.yml`, `ios-certificates.yml`, `claude.yml`, `claude-code-review.yml`, `l10n-ai-review.yml`, `privacy-invariants-ai-review.yml`, `privacy-manifest-author.yml` |
 | Merged into `e2e-android.yml` (12) | `e2e-integration`, `e2e-relay-management`, `e2e-background-catchup`, `e2e-android-resume`, `e2e-fgs-publish`, `e2e-real-gps`, `e2e-clock-skew`, `e2e-kp-rotation`, `e2e-location-provider-toggle`, `e2e-permission-revocation`, `e2e-network-reconnect`, `e2e-profile` (Android jobs; iOS job → `e2e-ios.yml`) |
 | Merged into `e2e-ios.yml` (3) | `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish` |
 | Merged into `flutter-check.yml` (1) | `l10n-check.yml` |
@@ -1953,10 +1961,6 @@ Couplings to update in the same PR as each change:
   would otherwise open (A.5 row 10).
 - **`gradle_deps.sh` `TRUSTED_WORKFLOWS`** (:69): unchanged — `ci.yml` and `e2e-nightly.yml`
   keep their paths and triggers.
-- **`rerun-runner-losses.yml`** (`workflows: [CI, "Soak Nightly"]`, :30) unchanged;
-  `rerun_runner_losses.sh` `HOST_BLOCKED_STEPS` (:329-336) names six step names and job caps
-  derived from the per-lane files — regenerate from the lane manifest (Appendix A) and re-derive
-  fixtures W1–W9.
 - **Soak**: untouched, so `file_soak_issue.sh` job names, `check_soak_lane_reachable.sh` L1–L8
   and `SOAK_WORKFLOWS=3` (:143) hold. L8's cron-collision check constrains the new daily audit
   cron.

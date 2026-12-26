@@ -301,20 +301,15 @@ cmd_plan() {
   refused="$(jq -r --argjson cap "${BUILD_STEP_CAP_SECS}" '.[] | select(.secs > $cap)
     | "build shard \(.shard) (\(.ids | join(" "))): \(.apks) APK(s) can take \(.secs) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)"' <<<"${assign}")"
   [[ -z "${refused}" ]] || die "${refused}"
-  local id row lanes='[]' entry step_name
+  local id row lanes='[]' entry
   while IFS= read -r id; do
     row="$(row_of "${id}")"
-    # The drive that blocks the host's egress has a name of its own: a runner
-    # lost inside that block is re-run by it (rerun_runner_losses.sh
-    # HOST_BLOCKED_STEPS), one lost in any other drive is not.
-    step_name="Drive"
-    ! has_infra "${row}" egress-guard || step_name="Drive behind the egress guard"
     entry="$(jq -cn --arg id "${id}" --argjson api "$(jq '.device.api' <<<"${row}")" \
       --arg image "$(jq -r '.device.image' <<<"${row}")" \
       --arg opts "$(emulator_options_of "${row}")" \
       --argjson step "$(step_cap_of "${row}")" --argjson job "$(job_cap_of "${row}")" \
-      --arg shard "$(jq -r --arg id "${id}" '.[] | select(.ids | index($id)) | .shard' <<<"${assign}")" --arg drive "${step_name}" \
-      '{id: $id, api: $api, image: $image, emulator_options: $opts, drive_step: $drive, step_cap: $step, job_cap: $job, shard: $shard}')"
+      --arg shard "$(jq -r --arg id "${id}" '.[] | select(.ids | index($id)) | .shard' <<<"${assign}")" \
+      '{id: $id, api: $api, image: $image, emulator_options: $opts, step_cap: $step, job_cap: $job, shard: $shard}')"
     lanes="$(jq -c --argjson e "${entry}" '. + [$e]' <<<"${lanes}")"
   done < <(jq -r '.lanes[] | select(.caller == "e2e-android") | .id' "${MANIFEST}")
   # An empty matrix is undocumented in Actions; refuse it rather than learn.
@@ -596,14 +591,13 @@ cmd_render() {
           | gsub("\\$\\{\\{ matrix\\.image \\}\\}"; $e.image)
           | gsub("\\$\\{\\{ matrix\\.shard \\}\\}"; $e.shard)
           | gsub("\\$\\{\\{ matrix\\.emulator_options \\}\\}"; $e.emulator_options)
-          | gsub("\\$\\{\\{ matrix\\.drive_step \\}\\}"; $e.drive_step)
           | gsub("\\$\\{\\{ matrix\\.step_cap \\}\\}"; ($e.step_cap | tostring))
           | gsub("\\$\\{\\{ matrix\\.job_cap \\}\\}"; ($e.job_cap | tostring))
           | if test("^  lane:$") then "  lane-\($e.id):"
             elif . == "          script: \(env.DRIVE_LINE)" then "          script: \($script)"
             else . end' \
         | awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" \
-            -v drive="      - name: $(jq -r '.drive_step' <<<"${entry}")" -v drive_env_lines="${drive_env_lines}" '
+            -v drive="      - name: Drive" -v drive_env_lines="${drive_env_lines}" '
             /^    timeout-minutes: [0-9]+$/ && !capped { print "    # job-uncapped-minutes: " uncapped; capped = 1 }
             { print }
             /^    env:$/ && !envd { print env_lines; envd = 1 }
@@ -1025,7 +1019,7 @@ self_test() {
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=10
-  local -r SELF_TEST_CASES=$(( 202 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 201 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1571,8 +1565,7 @@ first second|1
 EOF
 
   # 4b. Behind the egress guard: the runner starts only after the guard has
-  # installed, a guard that did not is the drive's own failure, and the drive's
-  # name is the one a runner loss is re-run by.
+  # installed, and a guard that did not is the drive's own failure.
   mg="$(fx '.lanes[0].infra += ["egress-guard"] | .lanes[0].oracles = ["egress-report"]')"
   rm -f "${out:?}"/*
   FIXTURE_OUT="${out}" expect_rc 0 "drive behind the egress guard" -- run_fx "${mg}" drive fx
@@ -1581,9 +1574,6 @@ EOF
   rm -f "${out:?}"/*
   FIXTURE_OUT="${out}" FAKE_INSTALL_RC=3 expect_rc 3 "a guard that cannot observe fails the drive" -- run_fx "${mg}" drive fx
   [[ "$(cat "${out}/ran")" == install ]] && ok "and the runner never starts" || bad "the runner ran without its guard"
-  [[ "$(run_fx "${mg}" plan | sed -n 's/^android=//p' | jq -r '.[].drive_step')" == "Drive behind the egress guard" \
-     && "$(run_fx "${m0}" plan | sed -n 's/^android=//p' | jq -r '.[].drive_step')" == Drive ]] \
-    && ok "only a drive behind the guard carries its name" || bad "the drive steps' names are wrong"
 
   # 4c. restore, for such a row: the report's code is the step's and is
   # recorded, and the guard goes whatever the report did, a hang included.

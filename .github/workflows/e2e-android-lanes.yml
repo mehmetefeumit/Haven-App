@@ -140,9 +140,8 @@ jobs:
       # The runner's own exit code is the step's: `lane.sh drive` runs the
       # row's runner under its inner deadline (run-with-deadline.sh) and exits
       # with what it returned. The cap is the deadline + 1 kill grace + 7
-      # boot timeout + 2 for the action's own setup and teardown. A drive that
-      # blocks the host's egress is named for it (lane.sh cmd_plan).
-      - name: ${{ matrix.drive_step }}
+      # boot timeout + 2 for the action's own setup and teardown.
+      - name: Drive
         timeout-minutes: ${{ matrix.step_cap }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         # A runner may restart its relay mid-drive (clock-skew does). A row's
