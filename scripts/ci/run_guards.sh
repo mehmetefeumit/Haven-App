@@ -24,6 +24,7 @@
 #     or contradicts the tree (a `not-a-self-test` script that has no flag to
 #     mention, a `no-self-test` script that has one);
 #   - a check with no self-test and no `no-self-test` line;
+#   - an enforcing row (`enforce-args`, `enforce-cmd`) that runs `--self-test`;
 #   - an `enforce-elsewhere` / `self-test-elsewhere` line whose workflow does
 #     not run the script that way in a step that can fail its job, or an
 #     `advisory-elsewhere` line whose workflow does not run it at all (the
@@ -216,6 +217,11 @@ discover() {
       kind=enforce cmd="bash ${M_CMD[${rel}]}"
     else
       kind=enforce cmd="$(launcher "${rel}") ${rel}${M_ARGS[${rel}]:+ ${M_ARGS[${rel}]}}"
+    fi
+    # A self-test proves a guard's fixtures, not the tree, and privacy rule 6
+    # reads every enforcing row as the cited guard's enforcement.
+    if (( strict )) && [[ "${kind}" == enforce && "${cmd}" == *--self-test* ]]; then
+      err "${rel}: an enforcing row may not run \`--self-test\` (\`${cmd}\`)"
     fi
     flags="${flags%,}"
     ROWS+=("${id}"$'\t'"${group}"$'\t'"${kind}"$'\t'"${t}"$'\t'"${flags:--}"$'\t'"${cmd}")
@@ -599,6 +605,8 @@ self_test() {
   _run 0 --list
   _verdict 'an enforce-cmd row runs its wrapper instead' \
     "$(grep -qxF "scripts/ci/check_a.sh	static	enforce	600	-	bash scripts/ci/wrap.sh" "${tmp}/stdout" && echo 0 || echo 1)"
+  printf 'enforce-args scripts/ci/check_a.sh --self-test\n' >"${fx}/scripts/ci/guards.manifest"
+  _case 'an enforcing row that runs only --self-test is an error' 2 'check_a\.sh: an enforcing row may not run `--self-test`'
 
   _fx_base "${fx}"
   _fx_script "${fx}" tooling/e2e/ci/p.py 'pass' -

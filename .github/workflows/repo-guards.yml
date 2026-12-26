@@ -16,8 +16,9 @@
 # checks they once took one job to 29.7 of its 30 minutes on a slow runner
 # (run 45921320644). The release gate pins both job names
 # (scripts/ci/check_ci_verdict.sh), and rule 6 of
-# scripts/ci/check_privacy_invariants.sh holds each runner step to its exact
-# command, the standard `if:` and no `continue-on-error`.
+# scripts/ci/check_privacy_invariants.sh holds each job to its checkout first
+# and every later step to exactly the standard `if:`, and each runner step to
+# its exact command and no `continue-on-error`.
 #
 # `group` lets ci.yml call the static checks alone, so the iOS lanes wait for
 # them without waiting for the harness self-tests; `all`, the default, runs

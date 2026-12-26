@@ -86,5 +86,5 @@ changed scripts/ci/check_l10n_parity.sh l10n-check.yml merged into flutter-check
 retired scripts/ci/check_audit_ignores_live.sh folded into dependency_audit.py (owner decision D1), its fixtures with it, 2026-12-19
 retired scripts/ci/check_audit_ignores_live.sh:self-test folded into dependency_audit.py's self-test, 2026-12-19
 retired scripts/ci/check_pub_advisories.py its enforcing run is dependency_audit.py's in audit.yml, which imports it, 2026-12-19
-retired scripts/ci/check_repo_guards_step_conditions.sh the old steps' shared `if:` it held is gone with them (phase 1b); one runner loop now runs every row whatever failed before it, proved by run_guards.sh --self-test, 2026-12-26
+retired scripts/ci/check_repo_guards_step_conditions.sh its rule (each job begins with `id: checkout`, every later step on the standard `if:`) is privacy rule 6's, over the two jobs that run the registry (phase 1b); one runner loop runs every row whatever failed before it, proved by run_guards.sh --self-test, 2026-12-26
 retired scripts/ci/check_repo_guards_step_conditions.sh:self-test retired with its check (phase 1b), 2026-12-26

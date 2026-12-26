@@ -74,11 +74,13 @@ View coverage reports:
 `scripts/ci/run_guards.sh` is the guard registry: every `scripts/ci/check_*.sh`
 is a guard, and every script directly in `scripts/ci/` or `tooling/e2e/ci/`
 that mentions `--self-test` is a self-test. `.github/workflows/repo-guards.yml`
-runs it once per group, so no guard is a step of its own there. A new guard is
+runs it once per group, so no guard is a step of its own there; each job that
+runs it begins with `id: checkout` and every later step carries the standard
+`if:` (privacy rule 6, `check_privacy_invariants.sh`). A new guard is
 its script with a `--self-test`, and no other file; `scripts/ci/guards.manifest`
 holds only the exceptions (arguments, another workflow, a cap, a guard that
-was retired), and the registry is red when a guard is missing from it or
-disappears without a `retired` line.
+was retired), and the registry is red when a guard is missing from it,
+disappears without a `retired` line, or is made to run only its `--self-test`.
 
 ```bash
 bash scripts/ci/run_guards.sh --list                         # every row

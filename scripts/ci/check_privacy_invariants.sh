@@ -58,14 +58,15 @@
 #    6. every cited guard exists AND is run by a step that CAN FAIL: it is an
 #       enforcing row of the guard registry (`scripts/ci/run_guards.sh --list`
 #       — not excluded by `scripts/ci/guards.manifest`, not run elsewhere, not
-#       only a self-test, not merely named in a comment), and
-#       `.github/workflows/repo-guards.yml` runs each registry group in one step
-#       that is exactly the runner command (no `--fast`, no `|| true`), whose
-#       `if:` is absent or the standard
-#       `!cancelled() && steps.<id>.outcome == 'success'` conditional, which is
-#       not `continue-on-error`, whose job is selected by its group alone, and
-#       which a push/pull_request caller asks for. `if: ${{ false }}` is a guard
-#       that does not run
+#       only a self-test, not merely named in a comment, not a wrapper that
+#       never names it), and `.github/workflows/repo-guards.yml` runs each
+#       registry group in one step that is exactly the runner command (no
+#       `--fast`, no `|| true`), which is not `continue-on-error`, whose job is
+#       selected by its group alone and begins with `id: checkout`, every later
+#       step of it on exactly
+#       `!cancelled() && steps.checkout.outcome == 'success'`, and which a
+#       push/pull_request caller asks for. `if: ${{ false }}` is a guard that
+#       does not run
 #   6b. ...as an ENFORCING run, not merely as its own `--self-test`. Guards whose
 #       enforcing run is in `rust-check.yml`, `coverage.yml` or another workflow
 #       are only self-tests in the registry. A self-test proves the guard's own
@@ -850,7 +851,12 @@ it used to assert is not an assertion."
 #   (i)   `run_guards.sh --list` has an ENFORCING row for the path: a script
 #         the manifest excludes (local-only, advisory-elsewhere), runs
 #         elsewhere (enforce-elsewhere) or that is only a self-test is not one,
-#         and neither is a path named only in a manifest comment;
+#         and neither is a path named only in a manifest comment. A row run
+#         through a wrapper (`enforce-cmd`) counts only when the wrapper names
+#         the cited script outside its comments: a text check, so that it then
+#         runs it is the wrapper's own self-test's to prove (the privacy
+#         ratchet's runs a stub in the check's place). The registry itself
+#         refuses an enforcing row that runs a `--self-test`;
 #   (ii)  repo-guards.yml's runner step for that row's group is intact; and
 #   (iii) repo-guards.yml is reachable from a push/pull_request trigger, and
 #         those callers run both of its groups.
@@ -858,11 +864,22 @@ it used to assert is not an assertion."
 # (ii) is checked for BOTH runner steps whatever is cited — no citation names a
 # harness row, so checking only the cited group would leave that step
 # unwatched: the step is the exact command below (so no `--fast`, no `|| true`,
-# and the static one compares with the run's baseline), its `if:` is absent or
-# the standard `!cancelled() && steps.<id>.outcome == 'success'`, it is not
+# and the static one compares with the run's baseline), it is not
 # `continue-on-error`, and its job's `if:` is absent or exactly the one that
 # selects its group. Any other condition is reported naming it: a citation must
 # not depend on a reviewer's reading of an expression.
+#
+# And every job that runs the registry begins with `id: checkout` (no `if:`, no
+# `continue-on-error`), and every later step carries exactly STANDARD_IF. A
+# condition naming any other step id, or a job whose checkout lost its `id:`,
+# reads an outcome that does not exist: the step is skipped, the job ends green
+# and the release gate passes with no guard run. An absent `if:` carries
+# GitHub's implicit `success()`, skipping the step after any earlier failure:
+# in run 44523702729 an archive outage failed the tool install, the setup
+# steps behind it were skipped, and the Dart guards then failed `command not
+# found` — one outage, twelve red steps, most naming the wrong cause; on a
+# runner step it hides every guard's verdict behind that one red. This was
+# check_repo_guards_step_conditions.sh's rule, retired in phase 1b.
 #
 # A row that is only a guard's `--self-test` is NOT enforcement: it proves the
 # guard's fixtures pass and says nothing whatsoever about the repository. A
@@ -878,6 +895,7 @@ readonly -A RUNNER_COMMANDS=(
   [static]='bash scripts/ci/run_guards.sh --group static --baseline auto --out "${RUNNER_TEMP}/guards"'
   [harness]='bash scripts/ci/run_guards.sh --group harness --out "${RUNNER_TEMP}/guards"'
 )
+readonly STANDARD_IF="\${{ !cancelled() && steps.checkout.outcome == 'success' }}"
 
 # One line per invocation of <path-regex> found in a `run:` block:
 # `<enforcing|selftest>\t<ok|the reason the step will not enforce>\t<step name>`.
@@ -900,12 +918,13 @@ guard_wiring() { # guard_wiring <workflow-file> <script-path> -> none|selftest|e
   printf 'disabled:%s\n' "$(awk -F'\t' 'NR == 1 { printf "%s (step: %s)", $2, $3 }' <<< "${hits}")"
 }
 
-# Every step of a workflow that names run_guards.sh in its `run:`, one line
-# each: `<job if>|<step if>|<continue-on-error>|<run>|<step name>`, split by
-# \037 (a tab is IFS whitespace, so `read` would merge an empty field away),
-# the run text's lines joined by `\n` written as two characters, so a block
-# `run: |` with a second line never equals the one-line command.
-runner_steps() { # runner_steps <workflow-file>
+# Every step of every job of a workflow, one line each:
+# `<job>|<n>|<id>|<job if>|<step if>|<continue-on-error>|<run>|<step name>`,
+# split by \037 (a tab is IFS whitespace, so `read` would merge an empty field
+# away), <n> counting from 1 within the job's `steps:`, the run text's lines
+# joined by `\n` written as two characters, so a block `run: |` with a second
+# line never equals the one-line command.
+workflow_steps() { # workflow_steps <workflow-file>
   awk '
     function value(s, v) {
       sub(/^[[:space:]]*(-[[:space:]]+)?[A-Za-z_-]+:[[:space:]]*/, "", s); v = s
@@ -913,17 +932,23 @@ runner_steps() { # runner_steps <workflow-file>
       if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
       return v
     }
+    # Printed at the end: the `if:` of a job may follow its `steps:`.
     function flush() {
-      if (instep && run ~ /scripts\/ci\/run_guards\.sh/)
-        printf "%s\037%s\037%s\037%s\037%s\n", jobif, sif, coe, run, sname
+      if (instep) { r++; rjob[r] = job; rest[r] = sif "\037" coe "\037" run "\037" sname; rpre[r] = job "\037" n "\037" sid }
       instep = 0; inrun = 0
     }
     /^jobs:/ { injobs = 1; next }
     !injobs { next }
-    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); jobif = ""; next }
-    /^    if:/ { jobif = value($0); next }
-    /^      - / {
-      flush(); instep = 1; sif = ""; coe = ""; run = ""; sname = "(unnamed step)"
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      flush(); job = $0; gsub(/[[:space:]:]/, "", job); insteps = 0; n = 0; next
+    }
+    /^    [A-Za-z_-]+:/ {
+      flush(); insteps = ($0 ~ /^    steps:/)
+      if ($0 ~ /^    if:/) jobif[job] = value($0)
+      next
+    }
+    insteps && /^      - / {
+      flush(); instep = 1; n++; sid = ""; sif = ""; coe = ""; run = ""; sname = "(unnamed step)"
       sub(/^      - /, "        ")
     }
     !instep { next }
@@ -937,11 +962,15 @@ runner_steps() { # runner_steps <workflow-file>
     }
     /^        [A-Za-z_-]+:/ {
       if ($0 ~ /^        name:/) sname = value($0)
+      else if ($0 ~ /^        id:/) sid = value($0)
       else if ($0 ~ /^        if:/) sif = value($0)
       else if ($0 ~ /^        continue-on-error:/) coe = value($0)
       else if ($0 ~ /^        run:/) { v = value($0); if (v ~ /^[|>]/) inrun = 1; else run = v }
     }
-    END { flush() }
+    END {
+      flush()
+      for (i = 1; i <= r; i++) printf "%s\037%s\037%s\n", rpre[i], jobif[rjob[i]], rest[i]
+    }
   ' "$1"
 }
 
@@ -968,24 +997,38 @@ called_groups() { # called_groups <workflows-dir> <workflow-file-name>
 
 # Rule 6 (ii) and the group half of (iii): prints each problem, one per line.
 runner_problems() { # runner_problems <workflow-file>
-  local wf="$1" steps g want n jobif sif coe run sname groups
-  steps="$(runner_steps "${wf}")"
+  local wf="$1" steps g want n job jobif coe sname groups
+  steps="$(workflow_steps "${wf}")"
   for g in static harness; do
     want="${RUNNER_COMMANDS[${g}]}"
-    n="$(awk -F'\037' -v w="${want}" '$4 == w' <<< "${steps}" | grep -c . || true)"
+    n="$(awk -F'\037' -v w="${want}" '$7 == w' <<< "${steps}" | grep -c . || true)"
     if (( n != 1 )); then
       printf '%s has %d step(s) running exactly `%s`, not one: the %s rows have no step that runs them all, compares with the baseline and cannot be skipped by a fallback.\n' \
         "${wf##*/}" "${n}" "${want}" "${g}"
       continue
     fi
-    IFS=$'\037' read -r jobif sif coe run sname < <(awk -F'\037' -v w="${want}" '$4 == w' <<< "${steps}")
+    IFS=$'\037' read -r job _ _ jobif _ coe _ sname < <(awk -F'\037' -v w="${want}" '$7 == w' <<< "${steps}")
     [[ -z "${jobif}" || "${jobif}" == "\${{ inputs.group == 'all' || inputs.group == '${g}' }}" ]] \
       || printf 'the job of step "%s" is conditional on `%s`, which is not the condition that selects the %s group.\n' "${sname}" "${jobif}" "${g}"
-    [[ -z "${sif}" || "${sif}" =~ ^\$\{\{[[:space:]]*!cancelled\(\)[[:space:]]*\&\&[[:space:]]*steps\.[A-Za-z0-9_-]+\.outcome[[:space:]]*==[[:space:]]*\'success\'[[:space:]]*\}\}$ ]] \
-      || printf 'step "%s" is conditional on `%s`, which is not the standard guard condition.\n' "${sname}" "${sif}"
     [[ ! "${coe}" =~ ^(true|yes|on)$ ]] \
       || printf 'step "%s" is continue-on-error: true, so its failure cannot fail the job.\n' "${sname}"
   done
+  awk -F'\037' -v want="${STANDARD_IF}" '
+    { job[NR] = $1; n[NR] = $2; id[NR] = $3; sif[NR] = $5; coe[NR] = $6; name[NR] = $8 }
+    $7 ~ /scripts\/ci\/run_guards\.sh/ { runs[$1] = 1 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (!(job[i] in runs)) continue
+        if (n[i] == 1) {
+          if (id[i] != "checkout" || sif[i] != "" || coe[i] != "")
+            printf "job %s does not begin with `id: checkout` (no `if:`, no `continue-on-error`), so a condition on steps.checkout reads no outcome and every step after it skips, green.\n", job[i]
+        } else if (sif[i] != want)
+          printf "step \"%s\" of job %s has %s, not exactly `%s`, so %s.\n", name[i], job[i], \
+            (sif[i] == "" ? "no `if:`" : "`if: " sif[i] "`"), want, \
+            (sif[i] == "" ? "any earlier failure skips it" : "it can be skipped while the job stays green")
+      }
+    }
+  ' <<< "${steps}"
   groups="$(called_groups "${wf%/*}" "${wf##*/}")"
   for g in static harness; do
     grep -qxE "all|${g}" <<< "${groups}" \
@@ -1067,10 +1110,19 @@ citation: $(tail -n 3 <<< "${rows}" | tr '\n' ' ')"
     fi
 
     if [[ -z "${wf_override}" ]]; then
-      local kind
+      local kind cmd wrapper
       kind="$(awk -F'\t' -v p="${path}" '$1 == p { print $3 }' <<< "${rows}")"
+      cmd="$(awk -F'\t' -v p="${path}" '$1 == p { print $6 }' <<< "${rows}")"
       case "${kind}" in
-        enforce) ;;
+        enforce)
+          [[ " ${cmd} " != *" ${path} "* ]] || continue
+          wrapper="${cmd#bash }"
+          if ! sed -E 's/(^|[[:space:]])#.*//' "${root}/${wrapper}" 2>/dev/null | grep -qF -- "${path##*/}"; then
+            fail_msg "[rule 6] ${inv}: ${path} is run through ${wrapper} (scripts/ci/guards.manifest: \
+enforce-cmd), which never names it outside a comment — the row runs something else and \
+proves nothing about this guard."
+            fail=1
+          fi ;;
         elsewhere)
           fail_msg "[rule 6b] ${inv}: ${path} is enforced in another workflow \
 (scripts/ci/guards.manifest: enforce-elsewhere); repo-guards.yml runs at most its \
@@ -2058,7 +2110,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=116
+EXPECTED_FIXTURES=130
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2090,6 +2142,7 @@ _mkrepo() { # _mkrepo <dir>
 
   # The registry's two runner steps, as repo-guards.yml has them. A header that
   # names a guard is not a run, which is why wiring may not key on text alone.
+  # The `group` job runs no row, so it has no checkout to begin with.
   cat > "${d}/.github/workflows/repo-guards.yml" <<'YAML'
 # Header comment, naming scripts/ci/check_orphan.sh and scripts/ci/tool_orphan.sh.
 name: Repo Guards
@@ -2100,6 +2153,11 @@ on:
         type: string
         default: all
 jobs:
+  group:
+    if: ${{ !contains(fromJSON('["all", "static", "harness"]'), inputs.group) }}
+    steps:
+      - name: Refuse an unknown group
+        run: exit 1
   guards:
     if: ${{ inputs.group == 'all' || inputs.group == 'static' }}
     steps:
@@ -2626,6 +2684,33 @@ self_test() {
     "sed 's|--group harness --out \"\${RUNNER_TEMP}/guards\"|& \|\| true|' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
   _fixture "a runner job whose if: selects no group fails" 1 '[rule 6]' "" \
     "sed \"s|inputs.group == 'static' }}|inputs.group == 'statik' }}|\" .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "...and so does one whose if: follows its steps" 1 '[rule 6]' "" \
+    "awk '/^  guards:/ { g = 1 } g && /^    if:/ { next } g && /^  harness:/ { print \"    if: \${{ false }}\"; g = 0 } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  # The checkout anchors every later step's condition. A condition naming
+  # another step id, or a checkout without its id, reads an outcome that does
+  # not exist: every guarded step skips and the job ends green, no row run.
+  _fixture "*** a runner step conditioned on a misspelt step id fails ***" 1 '[rule 6]' "" \
+    "awk '/- name: Every static guard/ { w = 1 } w && /^ *if:/ { sub(/steps\\.checkout/, \"steps.checkot\"); w = 0 } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "*** a job whose checkout lost its id: fails ***" 1 '[rule 6]' "" \
+    "awk '/id: checkout/ && !d { d = 1; next } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "the harness job's checkout without its id: fails" 1 '[rule 6]' "" \
+    "awk '/id: checkout/ && ++n == 2 { next } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "a checkout that is not the job's first step fails" 1 '[rule 6]' "" \
+    "awk '{ print } /^  guards:/ { g = 1 } g && /^    steps:/ { print \"      - name: Early\"; print \"        if: \${{ !cancelled() && steps.checkout.outcome == \\047success\\047 }}\"; print \"        run: true\"; g = 0 }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "a checkout with an if: of its own fails" 1 '[rule 6]' "" \
+    "awk '{ print } /id: checkout/ && !d { print \"        if: \${{ github.event_name == \\047push\\047 }}\"; d = 1 }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "a runner step with no if: fails" 1 '[rule 6]' "" \
+    "awk '/- name: Every harness self-test/ { w = 1 } w && /^ *if:/ { w = 0; next } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "a runner step on !cancelled() alone fails: it runs with no checkout" 1 '[rule 6]' "" \
+    "awk '/- name: Every static guard/ { w = 1 } w && /^ *if:/ { print \"        if: \${{ !cancelled() }}\"; w = 0; next } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  # Run 44523702729: one tool install failed, the setup steps behind it had no
+  # if: and were skipped, and the guards after them failed for the wrong cause.
+  _fixture "*** a setup step with no if: fails (run 44523702729) ***" 1 '[rule 6]' "" \
+    "awk '{ print } /uses: actions\\/checkout/ && !d { print \"      - name: Set up Dart\"; print \"        uses: dart-lang/setup-dart@v1\"; print \"        with:\"; print \"          sdk: stable\"; d = 1 }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "...and one whose if: is commented out, or inside with:, fails too" 1 '[rule 6]' "" \
+    "awk '{ print } /uses: actions\\/checkout/ && !d { print \"      - name: Set up Dart\"; print \"        # if: \${{ !cancelled() && steps.checkout.outcome == \\047success\\047 }}\"; print \"        uses: dart-lang/setup-dart@v1\"; print \"        with:\"; print \"          if: \${{ !cancelled() && steps.checkout.outcome == \\047success\\047 }}\"; d = 1 }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "a setup step on the standard if: passes" 0 - "" \
+    "awk '{ print } /uses: actions\\/checkout/ && !d { print \"      - name: Set up Dart\"; print \"        if: \${{ !cancelled() && steps.checkout.outcome == \\047success\\047 }}\"; print \"        uses: dart-lang/setup-dart@v1\"; print \"        with:\"; print \"          sdk: stable\"; d = 1 }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
   # A reusable workflow whose jobs all skip reports success to its caller, so
   # a caller asking only for one group leaves the other's rows running nowhere.
   _fixture "*** callers that ask only for the harness group fail ***" 1 '[rule 6]' "" \
@@ -2635,6 +2720,14 @@ self_test() {
   # CRITICAL: in the registry only as its own --self-test.
   _fixture "*** a self-test-only row fails ***" 1 '[rule 6b]' \
     '.invariants[0].guards = ["scripts/ci/tool_selftest.sh"]'
+  # The same, made by one manifest line: the registry refuses it, so no
+  # citation can be proven.
+  _fixture "*** an enforce-args row that runs the cited guard's --self-test fails ***" 1 '[rule 6]' "" \
+    "printf 'enforce-args scripts/ci/check_wired.sh --self-test\\n' >> scripts/ci/guards.manifest"
+  _fixture "*** an enforce-cmd wrapper that never runs the cited guard fails ***" 1 '[rule 6]' "" \
+    "printf 'enforce-cmd scripts/ci/check_wired.sh scripts/ci/wrap.sh\\n' >> scripts/ci/guards.manifest && printf '#!/usr/bin/env bash\\n# was: bash scripts/ci/check_wired.sh\\nexit 0 # check_wired.sh moved\\n' > scripts/ci/wrap.sh"
+  _fixture "...and one that runs it passes" 0 - "" \
+    "printf 'enforce-cmd scripts/ci/check_wired.sh scripts/ci/wrap.sh\\n' >> scripts/ci/guards.manifest && printf '#!/usr/bin/env bash\\nbash \"\$(dirname \"\$0\")/check_wired.sh\"\\n' > scripts/ci/wrap.sh"
   # A guard the registry runs elsewhere is not enforced by repo-guards.yml,
   # however many times its self-test runs there.
   _fixture "*** a cited path marked enforce-elsewhere fails ***" 1 '[rule 6b]' \
