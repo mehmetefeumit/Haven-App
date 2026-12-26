@@ -111,8 +111,9 @@ readonly TEST_ALLOWANCE_SECS=600
 readonly KILL_GRACE_SECS="${HAVEN_LAUNCH_GATE_KILL_GRACE_SECS:-30}"
 # How long ReportCrash may take to write a failed leg's report.
 readonly IPS_SETTLE_SECS="${HAVEN_LAUNCH_GATE_IPS_SETTLE_SECS:-30}"
-# A failed leg's `sample` and simulator-log read, and the uninstall at exit: a
-# wedged simulator can hold any of them past the attempt's timeout.
+# A failed leg's `sample` and simulator-log read, an opening's app list, and
+# the uninstall at exit: a wedged simulator can hold any of them past the
+# attempt's timeout.
 readonly DIAG_SECS="${HAVEN_LAUNCH_GATE_DIAG_SECS:-25}"
 readonly DIAG_GRACE_SECS=2
 readonly PROBE_SECS=10
@@ -261,24 +262,29 @@ app_pid() {
 
 # 0 only when the simulator answers, lists no Haven build and runs none:
 # uninstall_app reads any failure of get_app_container as an app that is gone,
-# which a simulator that stopped answering gives too.
+# which a simulator that stopped answering gives too. Asked again until
+# APP_GONE_SECS, because the list and the process may outlast the uninstall by a
+# moment; one pass must show it all.
 no_haven_installed() {
-  local apps rc deadline
-  apps="$(xcrun simctl listapps "${UDID}" 2>/dev/null)" && grep -qF '"com.apple.Preferences"' <<<"${apps}" \
-    || { GATE_REASON="the simulator would not list its apps after an uninstall"; return 3; }
-  # Quoted, because the gate's own UI-test runner carries the id as a prefix.
-  if grep -qF "\"${BUNDLE_ID}\"" <<<"${apps}"; then
-    GATE_REASON="the simulator still lists a Haven build after an uninstall"; return 3
-  fi
-  deadline=$(( SECONDS + APP_GONE_SECS ))
+  local rc reason="" apps="${WORK}/apps" deadline=$(( SECONDS + APP_GONE_SECS ))
   while (( SECONDS < deadline )); do
-    rc=0
-    app_pid >/dev/null 2>&1 || rc=$?
-    # 1 is "no such process"; any other failure is an error, not an absence.
-    (( rc != 1 )) || return 0
+    : >"${apps}"
+    if ! run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" "${apps}" xcrun simctl listapps "${UDID}" \
+      || ! grep -qF '"com.apple.Preferences"' "${apps}"; then
+      reason="the simulator would not list its apps after an uninstall"
+    # Quoted, because the gate's own UI-test runner carries the id as a prefix.
+    elif grep -qF "\"${BUNDLE_ID}\"" "${apps}"; then
+      reason="the simulator still lists a Haven build after an uninstall"
+    else
+      rc=0
+      app_pid >/dev/null 2>&1 || rc=$?
+      # 1 is "no such process"; any other failure is an error, not an absence.
+      (( rc != 1 )) || return 0
+      reason="no Haven process could be shown gone after an uninstall"
+    fi
     sleep 1
   done
-  GATE_REASON="no Haven process could be shown gone after an uninstall"
+  GATE_REASON="${reason}"
   return 3
 }
 
@@ -286,7 +292,7 @@ no_haven_installed() {
 # without rules it passes everything. Nothing needs its states flushed: a
 # connection belongs to its process, and no Haven process is alive.
 reopen_egress_between_legs() {
-  local lasted
+  local lasted host=reached
   egress_still_blocked || return 3
   uninstall_app "${UDID}" || return 3
   no_haven_installed || return 3
@@ -294,9 +300,12 @@ reopen_egress_between_legs() {
   sudo pfctl -a "${PF_ANCHOR}" -F rules >/dev/null 2>&1 \
     || { GATE_REASON="pf would not lift the anchor's rules between legs"; return 3; }
   sleep "${EGRESS_OPEN_SECS}"
+  # Said, never judged: a network that is down is not the gate's failure, but an
+  # opening that opened nothing must not count as one.
+  if probe_blocked https://github.com/; then host="not reached"; fi
   load_egress_rules || return 3
   egress_still_blocked || return 3
-  note "egress: open ${EGRESS_OPEN_SECS} s between legs, no Haven build installed, after ${lasted} s blocked; blocked again"
+  note "egress: opened ${EGRESS_OPEN_SECS} s between legs, host ${host}, no Haven build installed, after ${lasted} s blocked; blocked again"
 }
 
 release_egress() {
@@ -984,7 +993,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=115
+  local -r SELF_TEST_FIXTURES=120
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1005,11 +1014,15 @@ case "$1" in
   listapps)
     # The gate's own UI-test runner stays installed, its id Haven's plus a
     # suffix. FAKE_LISTAPPS=fail lists the same and exits 1; =empty lists
-    # nothing and exits 0.
+    # nothing and exits 0; =late still names Haven once after an uninstall;
+    # =hang never answers.
     [[ "${FAKE_LISTAPPS:-}" != empty ]] || exit 0
+    [[ "${FAKE_LISTAPPS:-}" != hang ]] || read -r _ <"${sim}/never"
     echo "listapps with the UI-test runner" >>"${sim}/events"
     printf '    "com.apple.Preferences" =     {\n    "com.oblivioustech.haven.launchgate.uitests.xctrunner" =     {\n'
-    [[ ! -d "${sim}/app" ]] || printf '    "com.oblivioustech.haven" =     {\n'
+    if [[ -d "${sim}/app" ]] || { [[ "${FAKE_LISTAPPS:-}" == late && ! -e "${sim}/listed" ]] && : >"${sim}/listed"; }; then
+      printf '    "com.oblivioustech.haven" =     {\n'
+    fi
     [[ "${FAKE_LISTAPPS:-}" != fail ]] ;;
   uninstall)
     if [[ -n "${FAKE_UNINSTALL_HANG:-}" && -d "${sim}/app" ]]; then
@@ -1045,7 +1058,13 @@ EOF
 #!/usr/bin/env bash
 echo "pgrep $*" >>"${FAKE_SIM}/events"
 [[ -z "${FAKE_PGREP_RC:-}" ]] || exit "${FAKE_PGREP_RC}"
+[[ "$1" == -f && $# == 2 ]] || exit 2
+# The command lines a pattern is matched against, as simulator processes carry
+# them: the gate's UI-test runner, always there, and the app XCTest launched.
+apps="/Users/runner/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application"
+! grep -qE -- "$2" <<<"${apps}/B1/LaunchGateUITests-Runner.app/LaunchGateUITests-Runner" || { echo 77; exit 0; }
 [[ -n "${FAKE_APP_PID:-}" ]] || exit 1
+grep -qE -- "$2" <<<"${apps}/A1/Runner.app/Runner -AppleLanguages (en) -AppleLocale en_US" || exit 1
 if [[ ! -d "${FAKE_SIM}/app" ]]; then
   case "${FAKE_APP_SURVIVES:-}" in
     always) ;;
@@ -1141,7 +1160,9 @@ case "$*" in
   "-s info") echo "Status: Enabled for 0 days" ;;
   -sr) [[ -n "${FAKE_PF_NO_ANCHOR:-}" ]] || echo 'anchor "com.apple/*" all' ;;
   "-a com.apple/haven-launch-gate -F rules")
-    [[ -z "${FAKE_PF_FLUSH_FAIL:-}" ]] || exit 1
+    # FAKE_PF_FLUSH=fail refuses; =noop reports success and lifts nothing.
+    [[ "${FAKE_PF_FLUSH:-}" != fail ]] || exit 1
+    [[ "${FAKE_PF_FLUSH:-}" != noop ]] || exit 0
     : >"${st}/pf.rules"; echo opened >>"${st}/events"; lift ;;
   "-a com.apple/haven-launch-gate -F all") echo flushed >>"${st}/events"; lift ;;
   "-X "*) echo "released $2" >>"${st}/events" ;;
@@ -1149,7 +1170,7 @@ case "$*" in
 esac
 EOF
   # FAKE_CURL_LEAK=always connects every probe; =late every probe after the
-  # first; =reload every one after the second, so after the first opening's
+  # first; =reload every one after the third, so after the first opening's
   # reload. A blocked probe times out (28), as at a dropped SYN; one without its
   # own bound would wait on that SYN past the step, so it counts as connected.
   cat >"${tmp}/bin/curl" <<'EOF'
@@ -1158,7 +1179,7 @@ echo probe >>"${FAKE_SIM}/probes"
 case "${FAKE_CURL_LEAK:-}" in
   always) exit 0 ;;
   late) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 1 ]] && exit 0 ;;
-  reload) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 2 ]] && exit 0 ;;
+  reload) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 3 ]] && exit 0 ;;
 esac
 [[ " $* " == *" --max-time 10 "* ]] || exit 0
 [[ -e "${FAKE_SIM}/blocked" ]] && exit 28
@@ -1341,7 +1362,7 @@ EOF2
     _attempt "$@"
   }
   _attempt() { # [env assignments...] — an attempt that keeps the state directory
-    rm -rf "${tmp}/sim/app" "${tmp}/sim/blocked" "${tmp}/sim/probes" "${tmp}/sim/lingered" "${tmp}/sim/pf."* "${tmp}/sim/env."* "${tmp}/diag/"* "${tmp}/gate.argv" "${tmp}/seal.argv"
+    rm -rf "${tmp}/sim/app" "${tmp}/sim/blocked" "${tmp}/sim/probes" "${tmp}/sim/lingered" "${tmp}/sim/listed" "${tmp}/sim/pf."* "${tmp}/sim/env."* "${tmp}/diag/"* "${tmp}/gate.argv" "${tmp}/seal.argv"
     : >"${tmp}/sim/events"
     RC=0
     OUT="$(env PATH="${tmp}/bin:${PATH}" FAKE_SIM="${tmp}/sim" FAKE_DIAG="${tmp}/diag" \
@@ -1428,7 +1449,8 @@ EOF2
   #      proven at every install and run, one token throughout.
   _offline "three legs open the block twice, never to a Haven build" 2
   _case "each opening is reported with the block it ended" 0 \
-    '^egress: open 0 s between legs, no Haven build installed, after [0-9]+ s blocked; blocked again$'
+    '^egress: opened 0 s between legs, host reached, no Haven build installed, after [0-9]+ s blocked; blocked again$'
+  _absent "an opening that opened says so" 'host not reached'
   _case "a UI-test runner left installed does not stop an opening" 0 '^listapps with the UI-test runner$' '^opened$'
   _events "the one pf token taken is the one released" \
     '/^enabled$/{ e++ } /^released /{ r++ } /^released 18446744073709551$/{ t++ } END { exit !(e == 1 && r == 1 && t == 1) }'
@@ -1586,14 +1608,21 @@ EOF2
   _refused "an app list that fails keeps the block" 'would not list its apps' 0
   _run FAKE_LISTAPPS=empty
   _refused "an app list without Preferences keeps the block" 'would not list its apps' 0
+  _run FAKE_LISTAPPS=hang
+  _refused "an app list that never answers is cut, and keeps the block" 'would not list its apps' 0
+  _run FAKE_LISTAPPS=late HAVEN_LAUNCH_GATE_APP_GONE_SECS=60
+  _case "an app list that lags the uninstall does not stop an opening" 0 '^opened$' '^leg baseline: PASS' '^verdict: rc 0$'
   _run FAKE_APP_PID=4242 FAKE_APP_SURVIVES=always
   _refused "a process that survives the uninstall keeps the block" 'no Haven process could be shown gone' 0
   _run FAKE_PGREP_RC=2
   _refused "a process read that fails keeps the block" 'no Haven process could be shown gone' 0
   _run FAKE_APP_PID=4242 FAKE_APP_SURVIVES=once HAVEN_LAUNCH_GATE_APP_GONE_SECS=60
   _case "a process that ends a moment after the uninstall does not stop an opening" 0 '^opened$' '^leg baseline: PASS'
-  _run FAKE_PF_FLUSH_FAIL=1
+  _run FAKE_PF_FLUSH=fail
   _refused "rules that will not lift are infrastructure" 'would not lift the anchor' 0
+  _run FAKE_PF_FLUSH=noop
+  _case "an opening that opened nothing says so and leaves the verdict alone" 0 \
+    '^egress: opened 0 s between legs, host not reached, ' '^leg baseline: PASS'
   _run FAKE_PF_NO_RELOAD=1
   _refused "rules that do not reload are infrastructure" 'does not hold the three drop rules' 1
   _run FAKE_CURL_LEAK=reload

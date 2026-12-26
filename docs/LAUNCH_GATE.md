@@ -760,9 +760,12 @@ at both ends of every stretch of block: before the first leg, before and after
 each opening below, and after the last leg that ran (a pass, rc 4 or rc 5 is
 offline only if the block held); a probe that connects is rc 3. The block is
 released on every exit the runner sees and again by the workflow's
-`if: always()` step. The runner first uninstalls the app, bounded and best
-effort, because the verdict is already decided. RunnerTests runs after the
-release, so with a network, on an install no identity exists for.
+`if: always()` step. On an exit it sees, the runner first uninstalls the app,
+bounded and best effort, because the verdict is already decided; after an
+attempt killed before that, the workflow's step (`--release-egress`) only lifts
+the block, so an app may still be installed when the network returns.
+RunnerTests runs after the release, so with a network, on an install no identity
+exists for.
 
 **The block opens between legs.** It opens for 120 s before the upgrade leg and
 before the baseline leg, and nowhere else (`check_release_launch_gated.sh`
@@ -776,8 +779,11 @@ order:
 3. `simctl listapps` answers, names `com.apple.Preferences` and does not name
    `com.oblivioustech.haven`: a simulator that stopped answering cannot pass
    for one the app is gone from;
-4. `pgrep` answers "no such process" for the app within 10 s: any other status
-   is an error, not an absence.
+4. `pgrep` answers "no such process" for the app: any other status is an error,
+   not an absence.
+
+The last two are asked again for up to 10 s, together, because the list and the
+process can outlast the uninstall by a moment; one pass must show both.
 
 Only then are the anchor's rules lifted. pf stays enabled under the same token,
 and no state is flushed: a connection belongs to its process, and no Haven
@@ -785,8 +791,11 @@ process is alive. The rules are loaded and read back, and the probe must fail
 again, before the next install. A step that fails is rc 3, never tried again
 because a test case has started by then. An upgrade leg's two runs share one
 block, because the source's data must survive between them, so the longest
-unbroken block is two xcodebuild runs, not five. Each opening writes the length
-of the block it ended to the summary.
+unbroken block is two xcodebuild runs, not five. Each opening writes one summary
+line: the length of the block it ended, and `host reached` or `host not reached`
+for the same probe made while open. That changes no verdict, because a network
+that is down is not the gate's failure, but an opening that reached nothing gave
+the runner no contact either.
 
 The rules drop, not refuse, because the Actions runner shares the host. Its
 Listener cancels the job when its own new connections fail: a run-service lease
@@ -986,9 +995,9 @@ likelier. What decides it, per lost job: `completed_at`, less 2,700 s (the serve
 appears to give a job up about 45 min after its last contact), less the start of
 `Launch the candidate offline`; the block lengths in the summaries of jobs that
 survived say when an opening falls. **If two losses fall at an opening, revert
-the openings.** They are accepted after 15 five-run gate jobs in a row with no loss,
-over at least three days because the losses cluster by day; the old rate gives
-that about a 2 % chance.
+the openings.** They are accepted after 15 five-run gate jobs in a row with no
+loss, each opening `host reached`, over at least three days because the losses
+cluster by day; the old rate gives that about a 2 % chance.
 
 **What happens now.** `rerun-runner-losses.yml` fires for a CI run that
 concluded `failure` or `cancelled`. `scripts/ci/rerun_runner_losses.sh` re-runs
