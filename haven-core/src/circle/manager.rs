@@ -20,7 +20,7 @@
 //! never waits behind a hold. The engine owns convergence, out-of-order
 //! sequencing and publish-before-apply.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -41,19 +41,20 @@ use super::types::{
 use crate::location::LocationMessage;
 use crate::log_alias::{self, bucket, EventIdHex};
 use crate::nostr::mls::types::{
-    ConvergedRoster, ConvergenceSweep, FanoutId, FanoutSettlement, FoundingWelcome, GroupEvent,
-    GroupId, GroupIdExt, GroupStateChange, KeyPackage, LeftGroup, LocationGroupConfig,
-    LocationMessageResult, MemberId, MessageId, PendingStateRef, PublishWork, QueuedIntentRef,
-    RejoinConfirmation, RejoinOffer, SessionEffects, Staged, StoredFanout, TransportMessage,
-    WelcomeAcceptance,
+    map_mls_err, ConvergedRoster, ConvergenceSweep, GroupEvent, GroupId, GroupIdExt,
+    GroupStateChange, KeyPackage, LocationGroupConfig, LocationMessageResult, MemberId, MessageId,
+    RejoinOffer, WelcomeAcceptance,
 };
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
 use crate::nostr::mls::{ChangeNote, GroupReads, OpenError, ReceiveState, SessionHost, Standing};
-use crate::nostr::mls::{CommitNotes as _, PendingWelcome, PendingWelcomeStore, SessionManager};
-use crate::relay::fanout::{CircleRows, Publishing, RecoveryCause, RoutingClaim, RowsUnread};
-use crate::relay::fanout::{DriveMode, Still};
+use crate::nostr::mls::{CommitNotes as _, PendingWelcome, PendingWelcomeStore};
+use crate::nostr::mls::{Receive, RuntimeReads};
+use crate::relay::fanout::DriveMode;
+use crate::relay::fanout::{
+    CircleRows, PollOutcome, Publishing, RecoveryCause, RoutingClaim, RowsUnread,
+};
 use crate::relay::runtime_transport::SendsLatch;
-use crate::relay::RelayManager;
+use crate::relay::{RelayManager, VerifiedEvent};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,12 +65,14 @@ use cgka_traits::app_components::{
     GROUP_MESSAGE_RETENTION_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
 };
 use cgka_traits::app_event::MarmotAppEvent;
-use cgka_traits::engine::CreateGroupRequest;
+use cgka_traits::engine::{CreateGroupRequest, SendIntent};
 use cgka_traits::error::EngineError;
 use cgka_traits::maintenance::MaintenancePhase;
 use cgka_traits::message::{MessageState, StoredMessagePayload};
-use cgka_traits::storage::{GroupStorage as _, MessageStorage as _, StorageError, StorageResult};
-use marmot_session::AccountError;
+use cgka_traits::storage::{
+    GroupStorage as _, MessageStorage as _, OutboundIntentStorage as _, StorageError, StorageResult,
+};
+use marmot_session::{AccountDeviceEffects, AccountError, SessionError};
 use nostr::prelude::{Filter, Kind};
 use rand::rngs::OsRng;
 use rand::RngCore as _;
@@ -77,7 +80,7 @@ use storage_sqlite::SqliteAccountStorage;
 
 use crate::location::LOCATION_MESSAGE_RETENTION_SECS;
 use crate::nostr::mls::types::{EpochId, KeyPackageAdmissionRule};
-use crate::nostr::mls::{max_rewind_commits, owed_joins, Drive};
+use crate::nostr::mls::{max_rewind_commits, owed_joins, Drive, OwedJoin};
 use crate::nostr::KIND_LOCATION_UPDATE;
 use crate::relay::fanout::{
     CreateOutcome, EvolutionOutcome, InboxLookup, LeaveOutcome, LeaveStatus, MemberFound, Reinvite,
@@ -289,6 +292,16 @@ pub struct CircleManager {
     /// Whether the session was last told own endpoints the store could not
     /// read: the next `KeyPackage` tick tells it again.
     own_endpoints_unread: AtomicBool,
+    /// What the session's open handed back is still to be taken in
+    /// ([`Self::recover_owed_outputs`]): asked for, and not yet done.
+    recovery_owed: AtomicBool,
+    /// The circles this device was removed from whose kept positions could
+    /// not be deleted: nothing of them is served, and each delete is made
+    /// again at the next batch stored.
+    purge_owed: Mutex<HashSet<GroupId>>,
+    /// The members a commit of this device's removed, whose directory rows
+    /// the next reconcile deletes before it reads a roster.
+    own_removals: Mutex<Vec<String>>,
     pub(crate) storage: Arc<CircleStorage>,
 }
 
@@ -435,6 +448,9 @@ impl CircleManager {
             own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
             orphans_marked: AtomicBool::new(false),
             own_endpoints_unread: AtomicBool::new(false),
+            recovery_owed: AtomicBool::new(false),
+            purge_owed: Mutex::new(HashSet::new()),
+            own_removals: Mutex::new(Vec::new()),
             storage,
         };
         // After the inbox seed's retirement above, and before any hold: the
@@ -623,16 +639,30 @@ impl CircleManager {
 
     /// Retries hydrating a quarantined circle (MDK
     /// `retry_hydrate_quarantined_group`: non-destructive, never re-joins).
-    /// `true` when the circle is live again.
+    /// `true` when the circle is live again, and it is then routed in the
+    /// same hold: nothing is sent or received for it before its route
+    /// stands.
     ///
     /// # Errors
     ///
-    /// Returns an error if the circle is not quarantined or the retry failed.
+    /// [`CircleError::EngineHeld`] when no hold was to be had, and the
+    /// runtime's when the circle is not quarantined or the retry failed.
     pub async fn retry_quarantined_circle(&self, mls_group_id: &GroupId) -> Result<bool> {
-        self.session
-            .retry_quarantined_group(mls_group_id)
+        let mut rx = self
+            .host
+            .receive(DriveMode::FinishOnly)
             .await
-            .map_err(CircleError::from)
+            .map_err(|_| CircleError::EngineHeld)?;
+        let live = rx
+            .local(Some(mls_group_id), |rt| {
+                rt.retry_hydrate_quarantined_group(mls_group_id)
+            })
+            .map_err(|e| CircleError::from_session(map_mls_err(e)))?;
+        if live {
+            self.route_against_rows(&rx, mls_group_id);
+        }
+        drop(rx);
+        Ok(live)
     }
 
     /// The session: every hold of the engine, and every snapshot read.
@@ -1053,7 +1083,35 @@ impl CircleManager {
             .host
             .read_groups(|groups| groups.group_routing(mls_group_id))
             .map_err(CircleError::from_session)?;
+        self.follow_routing(mls_group_id, routing_id, named, || {
+            self.host
+                .read_groups(|groups| groups.epoch(mls_group_id))
+                .map_err(CircleError::from_session)
+        })
+    }
 
+    /// [`Self::resync_circle_relays_from_mdk`] from what a hold reads, for
+    /// the hold that applied the change: the row moves in the same pass
+    /// (AMENDMENTS v2.1 item 8, O1).
+    fn follow_routing_in(&self, reads: &dyn RuntimeReads, group: &GroupId) -> Result<bool> {
+        let (routing_id, named) = routing_read(reads, group)?;
+        self.follow_routing(group, routing_id, named, || {
+            reads
+                .group_record(group)
+                .map(|record| record.epoch.0)
+                .map_err(|e| CircleError::from_session(map_mls_err(e)))
+        })
+    }
+
+    /// Moves the circle's row onto `routing_id` and the relays `named`, the
+    /// routing its engine component lists at `epoch`.
+    fn follow_routing(
+        &self,
+        mls_group_id: &GroupId,
+        routing_id: [u8; 32],
+        named: Vec<String>,
+        epoch: impl FnOnce() -> Result<u64>,
+    ) -> Result<bool> {
         let Some(circle) = self.storage.get_circle(mls_group_id)? else {
             return Ok(false);
         };
@@ -1104,10 +1162,7 @@ impl CircleManager {
         // The routing it leaves served every epoch before this one: kept, in
         // the move's own transaction, while those can still be fetched, so
         // their traffic is fetched again where it was sent.
-        let epoch = self
-            .host
-            .read_groups(|groups| groups.epoch(mls_group_id))
-            .map_err(CircleError::from_session)?;
+        let epoch = epoch()?;
         let oldest_kept = epoch.saturating_sub(routing_retained_epochs());
         let prior = PriorRouting {
             nostr_group_id: circle.nostr_group_id,
@@ -1141,6 +1196,10 @@ impl CircleManager {
     /// and its persist missed, or one an error stopped. Best-effort; one
     /// line says how many failed, in buckets, and names none.
     pub async fn reconcile_routing(&self) {
+        // An open's recovery that could not run is made before the pass the
+        // caller is about to run.
+        self.recover_if_owed().await;
+        self.retry_owed_purges();
         let circles = match self.storage.get_all_circles() {
             Ok(circles) => circles,
             Err(e) => {
@@ -1354,100 +1413,79 @@ impl CircleManager {
         self.wake_routing_follow();
     }
 
-    /// `event` taken in as the app's foreground poll takes one — the full
-    /// mode, so what the engine stages is recorded — over a transport that
-    /// takes no relay: every record stays pending. What the call folded.
+    /// One polled event taken in through [`Publishing::ingest_for_poll`], in
+    /// a hold of `mode`, and the member directory brought to what the call
+    /// folded: a poll has no plane to ask for that pass.
     ///
     /// # Errors
     ///
-    /// The ingest's error.
+    /// As [`Publishing::ingest_for_poll`].
+    pub async fn ingest_polled(
+        &self,
+        mode: DriveMode,
+        event: &VerifiedEvent,
+    ) -> Result<PollOutcome> {
+        let outcome = self.publishing().ingest_for_poll(mode, event).await?;
+        if let Some(verdict) = DirectoryReconcile::for_receive_results(&outcome.replayed) {
+            self.reconcile_member_directory_best_effort(verdict).await;
+        }
+        Ok(outcome)
+    }
+
+    /// `event` taken in as the app's foreground poll takes one: in a full
+    /// hold, so what the engine stages is recorded and sent by the session's
+    /// own transport. What the call folded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ingest_polled`].
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn ingest_staging_for_test(
         &self,
         event: &Event,
     ) -> Result<Vec<LocationMessageResult>> {
-        use crate::relay::fanout::{scripted::Inert, Publishing, WallClock};
-        let publishing: Publishing<'_, Inert> = Publishing {
-            fanout: &Inert,
-            publisher: &Inert,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        };
-        Ok(publishing.ingest_for_poll(self, event).await?.replayed)
+        self.ingest_as_for_test(DriveMode::Full, event).await
     }
 
-    /// [`Self::ingest_staging_for_test`] with every relay accepting, so what
-    /// the ingest staged lands in the same call: what was folded, and each
-    /// event its relays were sent — the commits and proposals it made.
-    ///
-    /// # Errors
-    ///
-    /// The ingest's error.
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn ingest_landing_for_test(
+    async fn ingest_as_for_test(
         &self,
+        mode: DriveMode,
         event: &Event,
-    ) -> Result<(Vec<LocationMessageResult>, Vec<Event>)> {
-        use crate::relay::fanout::{scripted::Accepting, Publishing, WallClock};
-        let accepting = Accepting::default();
-        let publishing = Publishing {
-            fanout: &accepting,
-            publisher: &accepting,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        };
-        let replayed = publishing.ingest_for_poll(self, event).await?.replayed;
-        Ok((replayed, accepting.sent()))
+    ) -> Result<Vec<LocationMessageResult>> {
+        let event = VerifiedEvent::from_pool(event.clone());
+        Ok(self.ingest_polled(mode, &event).await?.replayed)
     }
 
-    /// What the user is told first about `mls_group_id`
-    /// (`Publishing::circle_recovery`), read by a caller in the foreground or
-    /// not, as the bridge reads it.
+    /// Why the circle cannot share, read in a hold of the mode a caller in
+    /// front of its user (`foreground`) or behind takes.
     ///
     /// # Errors
     ///
-    /// As `Publishing::circle_recovery`.
+    /// As [`Self::circle_recovery`].
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn circle_recovery_for_test(
         &self,
         mls_group_id: &GroupId,
         foreground: bool,
-    ) -> Result<Option<crate::relay::fanout::RecoveryCause>> {
-        use crate::relay::fanout::{scripted::Inert, Publishing, WallClock};
+    ) -> Result<Option<RecoveryCause>> {
         let mode = if foreground {
             DriveMode::Full
         } else {
             DriveMode::FinishOnly
         };
-        let publishing: Publishing<'_, Inert> = Publishing {
-            fanout: &Inert,
-            publisher: &Inert,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &mode,
-        };
-        publishing.circle_recovery(self, mls_group_id).await
+        self.circle_recovery(mls_group_id, mode).await
     }
 
-    /// `event` taken in as the app's poll takes one in a plane that makes no
-    /// commit, over a transport that takes no relay: what the call folded.
+    /// `event` taken in as a receive plane that only finishes takes one.
+    /// What the call folded.
     ///
     /// # Errors
     ///
-    /// The ingest's error.
+    /// As [`Self::ingest_polled`].
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn ingest_for_test(&self, event: &Event) -> Result<Vec<LocationMessageResult>> {
-        use crate::relay::fanout::{scripted::Inert, Publishing, WallClock};
-        let publishing: Publishing<'_, Inert> = Publishing {
-            fanout: &Inert,
-            publisher: &Inert,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::FinishOnly,
-        };
-        Ok(publishing.ingest_for_poll(self, event).await?.replayed)
+        self.ingest_as_for_test(DriveMode::FinishOnly, event).await
     }
 
     /// Every routing id `mls_group_id` has used that a prior routing it keeps
@@ -1563,17 +1601,6 @@ impl CircleManager {
 
     // ==================== Publish-before-apply (Rule 13) ====================
 
-    /// One batch of a resolution, persisted and folded
-    /// ([`Self::persist_and_fold`]), with the two things only a resolution's
-    /// fold owes: the arrival stamp for each fix it replayed, and the
-    /// directory row of each member this device's own commit removed.
-    async fn fold_resolved_batch(&self, events: &[GroupEvent]) -> Vec<LocationMessageResult> {
-        let folded = self.persist_and_fold(events).await;
-        self.note_replayed_fixes(&folded);
-        self.forget_members_this_device_removed(events).await;
-        folded
-    }
-
     /// Stamps a circle's "a peer's fix arrived" time for every location a
     /// resolution replayed and this fold persisted.
     ///
@@ -1596,36 +1623,6 @@ impl CircleManager {
                 let _ = self.storage.note_peer_event(&circle.nostr_group_id, now_ms);
             }
         }
-    }
-
-    /// Deletes from the member directory everyone a commit of THIS device's
-    /// removed, the moment the engine reports the removal applied.
-    ///
-    /// [`Self::remove_members`] deletes the row when the removal is staged.
-    /// That is not enough for a removal the engine queued: a reconcile that
-    /// runs while it waits finds the person still on the roster and writes the
-    /// row back, and the reconcile after the removal lands only DEMOTES a row
-    /// it finds — three more days one tap from live location (owner decision
-    /// D3). The reconcile that follows restores anyone another circle still
-    /// has. `actor` is the committer; a removal someone else made is theirs.
-    async fn forget_members_this_device_removed(&self, events: &[GroupEvent]) {
-        let own = self.session.identity_pubkey().to_bytes();
-        let removed: Vec<String> = events
-            .iter()
-            .filter_map(|event| match event {
-                GroupEvent::GroupStateChanged {
-                    actor: Some(actor),
-                    change: GroupStateChange::MemberRemoved { member },
-                    ..
-                } if actor.as_slice() == own.as_slice() => Some(hex::encode(member.as_slice())),
-                _ => None,
-            })
-            .collect();
-        if removed.is_empty() {
-            return;
-        }
-        let _directory = self.directory_lock.lock().await;
-        self.forget_removed(&removed);
     }
 
     /// Deletes `member_pubkeys` from the member directory, best-effort.
@@ -1861,11 +1858,16 @@ impl CircleManager {
         // Serializes the read-union → write-union against every other reconcile
         // and against `remove_members` (see [`Self::directory_lock`]).
         let _serialized = self.directory_lock.lock().await;
-        // A member whose queued removal was retired as moot is deleted, not
-        // aged out: this pass would only demote the row it found
-        // ([`Self::forget_dropped_removals`]). Anyone another circle still
-        // has is written back below.
-        self.forget_removed(&self.session.take_dropped_removals());
+        // A member a commit of this device's removed is deleted, not aged
+        // out: this pass would only demote the row it found. Anyone another
+        // circle still has is written back below.
+        let removed = std::mem::take(
+            &mut *self
+                .own_removals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        self.forget_removed(&removed);
 
         // A withdrawal is owed until a withdrawing pass actually completes.
         // Recorded BEFORE any read, because the reasons this pass may not finish
@@ -1881,40 +1883,38 @@ impl CircleManager {
             mode
         };
 
-        // Read once: the set is fixed for the life of the session, so a
-        // per-circle query would buy a lock acquisition per circle for an
-        // answer that cannot change between them.
-        let quarantined: HashSet<GroupId> = self
-            .session
-            .quarantined_group_ids()
-            .await
-            .into_iter()
-            .collect();
+        // Read before any roster: a circle ended while this pass runs keeps
+        // its debt for the next.
+        let sever_owed = self.storage.directory_sever_owed()?;
 
         let mut union: BTreeSet<String> = BTreeSet::new();
-        // Rosters of circles this device has been EVICTED from by someone else.
-        // Their members are former co-members whose relationship was severed
-        // without the user's say (owner decision D3, the "they remove you"
-        // direction), so they are deleted rather than aged out — but only if no
-        // live circle still puts them in the union.
+        // Rosters of circles another member's commit removed this device
+        // from. Their members are former co-members whose relationship was
+        // severed without the user's say (owner decision D3, the "they remove
+        // you" direction), so they are deleted rather than aged out — but
+        // only if no live circle still puts them in the union.
         let mut severed: BTreeSet<String> = BTreeSet::new();
+        let mut settled: Vec<GroupId> = Vec::new();
 
         for circle in self.storage.get_all_circles()? {
             let group_id = &circle.mls_group_id;
-            // Quarantine is read explicitly rather than inferred from the
-            // engine's `UnknownGroup` mapping, so the skip does not depend on
-            // that mapping staying in place.
-            // A disbanded circle is neither a live roster nor a removal: its
-            // former members age out as after a leave, never deleted as
-            // severed (`disband_commit_is_not_presented_as_member_removals`).
-            // An unrecoverable group answers roster reads with the roster
-            // frozen at its last stable epoch: trusting it would re-stamp
-            // those people present on every pass, and no removal there could
-            // ever be observed. A flag that cannot be read stamps nothing.
-            if quarantined.contains(group_id)
-                || self.session.disbanded(group_id).await
-                || self.session.unrecoverable(group_id).await.unwrap_or(true)
-            {
+            // A quarantined circle answers nothing. A disbanded circle is
+            // neither a live roster nor a removal: its former members age
+            // out as after a leave. An unrecoverable circle answers roster
+            // reads with the roster frozen at its last stable epoch:
+            // trusting it would re-stamp those people present on every pass,
+            // and no removal there could ever be observed.
+            let Some(view) = self.host.view(group_id) else {
+                continue;
+            };
+            let Some(record) = view
+                .record
+                .as_ref()
+                .filter(|_| view.standing == Standing::Live)
+            else {
+                continue;
+            };
+            if view.disbanded || record.unrecoverable {
                 continue;
             }
             let Some(membership) = self.storage.get_membership(group_id)? else {
@@ -1923,40 +1923,35 @@ impl CircleManager {
             if !membership.status.is_visible() {
                 continue;
             }
-            match self.session.converged_member_pubkeys(group_id).await {
-                Ok(ConvergedRoster::Converged {
-                    member_pubkeys_hex,
-                    removed,
-                }) => {
-                    if removed {
-                        // `Group.removed` is set from a pure roster diff and
-                        // says only that this device is out, never who decided
-                        // — a peer committing the user's OWN `SelfRemove` sets
-                        // it exactly as an eviction does. Severing on a leave
-                        // the user chose would erase the co-members of the
-                        // circle they just left, which is the very case the
-                        // three-day window exists for, so a circle with a
-                        // recorded local leave intent contributes to NEITHER
-                        // set and its members age out normally.
-                        if !self.storage.has_leave_intent(group_id)? {
-                            severed.extend(member_pubkeys_hex);
-                        }
-                    } else {
-                        union.extend(member_pubkeys_hex);
+            if record.removed {
+                // Only a copy another member's commit ended
+                // (`LocalGroupCopyTerminated`, not voluntary) owes the
+                // delete: the co-members of a circle the user chose to leave
+                // age out on the ordinary window. A roster that cannot be
+                // read keeps the debt.
+                if sever_owed.contains(group_id) {
+                    if let Ok(members) = &view.members {
+                        severed.extend(members.iter().cloned());
+                        settled.push(group_id.clone());
                     }
                 }
+                continue;
+            }
+            match self.converged_roster(group_id)? {
+                ConvergedRoster::Converged {
+                    member_pubkeys_hex, ..
+                } => union.extend(member_pubkeys_hex),
                 // No live group behind this circle row: nothing to read, and an
                 // empty roster is not evidence that its members left.
-                Ok(ConvergedRoster::Absent) => {}
-                Ok(ConvergedRoster::NotConverged) => return Ok(false),
-                Err(e) => return Err(CircleError::from_session(e)),
+                ConvergedRoster::Absent => {}
+                ConvergedRoster::NotConverged => return Ok(false),
             }
         }
 
         // Every roster contains this device. The directory is a list of OTHER
         // people; a self row would offer the user to themselves in "members of
         // your circles".
-        let own_hex = self.session.identity_pubkey().to_hex();
+        let own_hex = self.host.identity_pubkey().to_hex();
         union.remove(&own_hex);
         severed.remove(&own_hex);
 
@@ -1991,7 +1986,41 @@ impl CircleManager {
         if mode == DirectoryReconcile::RewriteWithdrawing {
             self.storage.set_directory_withdrawal_owed(false)?;
         }
+        self.storage.settle_directory_sever(&settled)?;
         Ok(true)
+    }
+
+    /// The circle's roster, when it is one to act on (decision Q-6): the
+    /// runtime holds the circle at a settled epoch with no commit of this
+    /// device's pending or staged and no input it has not taken in. Anything
+    /// else is the engine's projection of a change that may not stand.
+    ///
+    /// # Errors
+    ///
+    /// The runtime's fixed code when the roster of a settled circle cannot
+    /// be read.
+    pub(crate) fn converged_roster(&self, group_id: &GroupId) -> Result<ConvergedRoster> {
+        let Some(view) = self.host.view(group_id) else {
+            return Ok(ConvergedRoster::Absent);
+        };
+        let Some(record) = view
+            .record
+            .as_ref()
+            .filter(|_| view.standing == Standing::Live)
+        else {
+            return Ok(ConvergedRoster::Absent);
+        };
+        if !view.stable || view.pending_commit.is_some() || view.staged || view.stored_input {
+            return Ok(ConvergedRoster::NotConverged);
+        }
+        let member_pubkeys_hex = view
+            .members
+            .clone()
+            .map_err(|code| CircleError::Mls(code.to_owned()))?;
+        Ok(ConvergedRoster::Converged {
+            member_pubkeys_hex,
+            removed: record.removed,
+        })
     }
 
     /// The whole member directory in picker order — current co-members first,
@@ -2128,29 +2157,12 @@ impl CircleManager {
         self.note_arrivals(events.iter());
     }
 
-    /// [`Self::note_inbound_arrivals`] over the `MessageReceived` events alone.
-    ///
-    /// The top-level rule (R2): a peer message replayed out of the
-    /// publish-before-apply window is MLS-authenticated evidence that the peer
-    /// is active, and is indistinguishable from the same message arriving a
-    /// moment later — so it stamps the quiescence gate. Nothing else in that
-    /// batch may: an `EpochChanged` there is this device's OWN commit being
-    /// applied, and stamping on it would let every local repair hold the gate
-    /// shut for itself.
-    fn note_inbound_arrival_for_message_received(&self, events: &[GroupEvent]) {
-        self.note_arrivals(
-            events
-                .iter()
-                .filter(|event| matches!(event, GroupEvent::MessageReceived { .. })),
-        );
-    }
-
     /// One arrival stamp per distinct circle named in `events`.
     fn note_arrivals<'a>(&self, events: impl Iterator<Item = &'a GroupEvent>) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut stamped: HashSet<&GroupId> = HashSet::new();
         for event in events {
-            let group_id = group_id_of(event);
+            let group_id = crate::nostr::mls::event_group_id(event);
             if !stamped.insert(group_id) {
                 continue;
             }
@@ -2212,23 +2224,19 @@ impl CircleManager {
         }
     }
 
-    /// The circles MDK holds unrecoverable, as pseudonymous
-    /// `nostr_group_id`s (Security Rule 4): its persisted flag, read for
-    /// every circle row, so the verdict reads the same on every call and
-    /// after every restart, and ends when a rejoin repairs the circle. A
-    /// quarantined circle, and one whose record cannot be read, is not
-    /// counted.
+    /// The routing ids of the circles the engine holds unrecoverable: MDK's
+    /// persisted verdict, read from the session's snapshot.
+    // Awaited by the bridge: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn unrecoverable_circles(&self) -> Vec<[u8; 32]> {
-        let quarantined = self.session.quarantined_group_ids().await;
-        let mut out = Vec::new();
-        for circle in self.storage.get_all_circles().unwrap_or_default() {
-            if !quarantined.contains(&circle.mls_group_id)
-                && self.session.unrecoverable(&circle.mls_group_id).await == Some(true)
-            {
-                out.push(circle.nostr_group_id);
-            }
-        }
-        out
+        let circles = self.storage.get_all_circles().unwrap_or_default();
+        self.host.read_groups(|groups| {
+            circles
+                .iter()
+                .filter(|circle| groups.unrecoverable(&circle.mls_group_id) == Some(true))
+                .map(|circle| circle.nostr_group_id)
+                .collect()
+        })
     }
 
     // ==================== Invitation Handling ====================
@@ -2277,16 +2285,10 @@ impl CircleManager {
         // Peel a non-secret preview WITHOUT ingesting; the encrypted 1059 is held
         // verbatim (the decrypted welcome bytes carry MLS join secrets and are
         // never stored — F3).
-        let preview = self
-            .session
-            .preview_welcome(gift_wrap_event)
+        let wrap = checked_wrap(gift_wrap_event)?;
+        let preview = crate::nostr::mls::preview_welcome(&self.host, &wrap)
             .await
-            .map_err(|e| {
-                CircleError::Mls(format!(
-                    "Failed to preview welcome: {}",
-                    redact_hex_sequences(&e.to_string())
-                ))
-            })?;
+            .map_err(|_| not_an_invitation())?;
         let inviter_pubkey = preview.inviter_pubkey.clone();
 
         // Durable before the invitation is held: the held copy is gone after a
@@ -2364,39 +2366,83 @@ impl CircleManager {
         // handed back at the next open is shown only with it.
         self.storage.record_accept_intent(gift_wrap_id, &inviter)?;
 
-        let (group_id, effects, welcomer) = match self
-            .session
-            .accept_welcome(held.gift_wrap())
+        // One hold from the join to its rows: no plane's hold, and no forget
+        // of a circle left before, runs between the two.
+        let mut rx = self
+            .host
+            .receive(DriveMode::FinishOnly)
             .await
-            .map_err(CircleError::from_session)?
-        {
+            .map_err(|_| CircleError::EngineHeld)?;
+        let joined = self
+            .accept_in(&mut rx, gift_wrap_id, &held, &inviter, unrecorded)
+            .await;
+        // An ended circle kept for this invitation is let go of, or forgotten
+        // if nothing else keeps it.
+        self.forget_left_groups(&mut rx);
+        drop(rx);
+        let (group_id, replaced) = joined?;
+        if replaced {
+            self.wake_routing_follow();
+        }
+
+        // Accepting is what makes the roster real, so it is the directory write
+        // site — never the preview above, which is seal-authenticated only
+        // (anyone can gift-wrap a welcome) and where a row would break
+        // decline-leaves-no-trace. Placed after the storage write so the circle
+        // the union is about to read is already persisted.
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+
+        self.get_circle(&group_id)
+            .await?
+            .ok_or_else(|| CircleError::NotFound("Circle not found after acceptance".to_string()))
+    }
+
+    /// [`Self::accept_invitation`] in the hold `rx`: the join, the check of
+    /// who wrote the Welcome, and the circle's rows. The circle joined, and
+    /// whether a row from before the join stood: a copy the Welcome
+    /// replaced in place, which no plane followed.
+    async fn accept_in(
+        &self,
+        rx: &mut Receive<'_>,
+        gift_wrap_id: &EventId,
+        held: &PendingWelcome,
+        inviter: &[u8],
+        unrecorded: bool,
+    ) -> Result<(GroupId, bool)> {
+        // The held copy is the one checked when it was first handed in.
+        let wrap = VerifiedEvent::from_local(held.gift_wrap().clone());
+        let via = MessageId::new(gift_wrap_id.to_bytes().to_vec());
+        let accepted = crate::nostr::mls::accept_welcome(rx, &self.host, &self.receive, &wrap)
+            .await
+            .map_err(CircleError::from_session)?;
+        let (group_id, events, welcomer) = match accepted {
             WelcomeAcceptance::Ingested(ingest) => {
                 let (group_id, welcomer) = ingest
                     .effects
                     .events
                     .iter()
-                    .find_map(|ev| match ev {
+                    .find_map(|event| match event {
                         GroupEvent::GroupJoined {
                             group_id, welcomer, ..
-                        } => Some((group_id.clone(), Some(welcomer.clone()))),
+                        } => Some((group_id.clone(), welcomer.clone())),
                         _ => None,
                     })
                     .ok_or_else(|| {
                         CircleError::Mls("welcome accept did not yield a joined group".to_string())
                     })?;
-                (group_id, ingest.effects, welcomer)
+                (group_id, ingest.effects.events, Some(welcomer))
             }
             // An earlier accept joined, and its rows never committed: record
             // the circle now instead of telling the user to ask again. Who
             // wrote the Welcome is read from the join the engine still owes.
             WelcomeAcceptance::AlreadyJoined { group_id, effects } => {
-                let via = MessageId::new(gift_wrap_id.to_bytes().to_vec());
-                let welcomer = self.session.owed_joins().await.and_then(|owed| {
+                let welcomer = owed_joins(&self.host).and_then(|owed| {
                     owed.into_iter()
                         .find(|join| join.via_welcome == via)
                         .map(|join| join.welcomer)
                 });
-                (group_id, effects, welcomer)
+                (group_id, effects.events, welcomer)
             }
             // Terminal: the same Welcome can never succeed, so it is resolved
             // exactly as a decline is — held copy dropped, gift wrap marked so
@@ -2412,10 +2458,14 @@ impl CircleManager {
             }
         };
         match welcomer {
-            Some(Some(welcomer)) if welcomer.as_slice() == inviter.as_slice() => {}
+            Some(Some(welcomer)) if welcomer.as_slice() == inviter => {}
             Some(Some(_)) => {
-                self.refuse_unconsented_join(&group_id, gift_wrap_id, &effects)
-                    .await?;
+                self.undo_unconsented_join(rx, &group_id, gift_wrap_id)?;
+                crate::nostr::mls::acknowledge_outputs(rx, &self.host, &[via]);
+                // After the undo, so nothing of the refused join lands in a
+                // row it deleted; the rest of the batch is still stored
+                // (Security Rule 12).
+                drop(self.persist_batch(rx, &events));
                 return Err(CircleError::NeedsNewInvite);
             }
             // The join is no longer owed and no earlier accept stood
@@ -2430,51 +2480,100 @@ impl CircleManager {
                 ))
             }
         }
+        if !self.end_earlier_leave(rx, &group_id)? {
+            self.resolve_invitation(gift_wrap_id);
+            crate::nostr::mls::acknowledge_outputs(rx, &self.host, &[via]);
+            drop(self.persist_batch(rx, &events));
+            return Err(CircleError::NeedsNewInvite);
+        }
+        self.end_accepts(&group_id, Some(&via))?;
 
-        let (circle, membership) = self
-            .joined_circle_rows(&group_id, Some(held.preview().inviter_pubkey.clone()))
-            .await?;
-        let now = circle.created_at;
-        // A row from before the join is a copy this Welcome replaced in place:
-        // one MDK held unrecoverable, which no plane followed.
+        let (circle, membership) = Self::joined_circle_rows(
+            &**rx,
+            &group_id,
+            Some(held.preview().inviter_pubkey.clone()),
+        )?;
         let replaced = matches!(self.storage.get_circle(&group_id), Ok(Some(_)));
-
-        // Atomically persist the circle + membership + dedup row, then drop the
-        // held welcome (terminal).
-        self.storage
-            .record_processed_invitation(gift_wrap_id, &circle, &membership, now)?;
         // A joined circle carries the INVITER's routing relays, which is the
         // most common way a relay this user never chose starts seeing their
-        // kind-445 — and the most likely way a profile-pool relay would get
-        // contaminated. Record before the circle is usable.
+        // kind-445. Recorded before the row: without the record there is no
+        // circle to send to.
         self.record_contaminated(&circle.relays, ContaminationSource::CircleRouting)?;
+        // The circle, its membership and the dedup row in one transaction,
+        // then the held welcome is dropped (terminal).
+        self.storage.record_processed_invitation(
+            gift_wrap_id,
+            &circle,
+            &membership,
+            circle.created_at,
+        )?;
         self.release_invitation(gift_wrap_id);
+        self.route_against_rows(rx, &group_id);
         // The join is recorded, so the batch's persist acknowledges it, with
-        // its locations, at the one persist-then-acknowledge site; a join an
-        // earlier accept left owed is not in this batch, and is acknowledged
-        // here.
-        self.persist_replayed_locations(&effects.events).await;
-        self.session
-            .acknowledge_outputs(&[MessageId::new(gift_wrap_id.to_bytes().to_vec())])
-            .await;
-        if replaced {
-            self.wake_routing_follow();
+        // its locations; a join an earlier accept left owed is not in this
+        // batch, and is acknowledged here.
+        drop(self.persist_batch(rx, &events));
+        crate::nostr::mls::acknowledge_outputs(rx, &self.host, &[via]);
+        Ok((group_id, replaced))
+    }
+
+    /// Ends a leave of `group_id` asked before the user accepted an
+    /// invitation to it: the later choice wins. Ended before the join's row
+    /// is written, so that no drive carries the leave on into the circle
+    /// joined. `false`, with nothing ended, while MDK holds a request to
+    /// leave, which no call of its own takes back for a circle that can be
+    /// left: that leave goes on.
+    fn end_earlier_leave(&self, rx: &Receive<'_>, group_id: &GroupId) -> Result<bool> {
+        if rx
+            .leave_in_progress(group_id)
+            .map_err(|e| CircleError::from_session(map_mls_err(e)))?
+        {
+            return Ok(false);
         }
+        self.storage.clear_leave_intent(group_id)?;
+        // A hand-over kept for a leave not yet marked carries it on too.
+        self.storage.forget_leave_successor(group_id)?;
+        Ok(true)
+    }
 
-        // Accepting is what makes the roster real, so it is the directory write
-        // site — never the preview above, which is seal-authenticated only
-        // (anyone can gift-wrap a welcome) and where a row would break
-        // decline-leaves-no-trace. Placed after the storage write so the circle
-        // the union is about to read is already persisted.
-        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
-            .await;
-        // An ended circle kept for this invitation is let go of, or forgotten
-        // if nothing else keeps it.
-        self.forget_left_groups().await;
+    /// Ends the consent to every join of `group_id` still owed its row but
+    /// the one `kept` made: a later choice of the user's took its place.
+    /// Each invitation whose consent it ended, with its inviter.
+    fn end_accepts(
+        &self,
+        group_id: &GroupId,
+        kept: Option<&MessageId>,
+    ) -> Result<Vec<(EventId, Vec<u8>)>> {
+        let mut ended = Vec::new();
+        let owed = owed_joins(&self.host)
+            .ok_or_else(|| CircleError::Storage("the joins still owed were not read".to_owned()))?;
+        for join in owed {
+            if join.group_id != *group_id || Some(&join.via_welcome) == kept {
+                continue;
+            }
+            let Ok(gift_wrap_id) = EventId::from_slice(join.via_welcome.as_slice()) else {
+                continue;
+            };
+            if let Some(inviter) = self
+                .storage
+                .accept_intent_inviter(gift_wrap_id.as_bytes())?
+            {
+                self.storage.clear_accept_intent(&gift_wrap_id)?;
+                ended.push((gift_wrap_id, inviter));
+            }
+        }
+        Ok(ended)
+    }
 
-        self.get_circle(&group_id)
-            .await?
-            .ok_or_else(|| CircleError::NotFound("Circle not found after acceptance".to_string()))
+    /// Decides the circle's route over the routing ids the rows hold: an id
+    /// another circle of this device holds routes neither
+    /// (`fanout::reroute`). A join's own hold installs its route before the
+    /// row stands, with no claim read.
+    fn route_against_rows(&self, rx: &Receive<'_>, group_id: &GroupId) {
+        match self.routing_claims() {
+            Ok(claims) => crate::relay::fanout::reroute(&**rx, &self.host, &claims, group_id),
+            Err(RowsUnread) => log::warn!("a circle's routing id was not checked"),
+        }
     }
 
     /// The replacement offers MDK holds for the held invitation
@@ -2501,14 +2600,16 @@ impl CircleManager {
         &self,
         gift_wrap_id: &EventId,
     ) -> Result<Vec<RejoinOffer>> {
-        let (inviter, offers) = self.offers_for(gift_wrap_id, None).await?;
+        let mut rx = self.finishing_hold().await?;
+        let (inviter, offers) = self.offers_for(&mut rx, gift_wrap_id, None)?;
         let mut shown = Vec::with_capacity(offers.len());
         for offer in offers {
-            if offer.welcomer.as_slice() == inviter.as_slice() && !self.being_left(&offer.group_id)
+            if offer.welcomer.as_slice() == inviter.as_slice()
+                && !self.being_left(&rx, &offer.group_id)
             {
                 shown.push(offer);
             } else {
-                let _ = self.session.decline_rejoin(&offer.welcome_id).await;
+                let _ = Self::decline_offer(&mut rx, &offer);
                 self.resolve_invitation(gift_wrap_id);
                 return Err(CircleError::NeedsNewInvite);
             }
@@ -2534,53 +2635,102 @@ impl CircleManager {
         gift_wrap_id: &EventId,
         local_state_token: &[u8],
     ) -> Result<CircleWithMembers> {
-        let (inviter, offers) = self
-            .offers_for(gift_wrap_id, Some(local_state_token))
-            .await?;
+        let mut rx = self.finishing_hold().await?;
+        let rejoined = self
+            .confirm_rejoin_in(&mut rx, gift_wrap_id, local_state_token)
+            .await;
+        // A left circle kept for this invitation is asked about again
+        // (Security Rule 5): the invitation is answered either way.
+        self.forget_left_groups(&mut rx);
+        drop(rx);
+        let group_id = rejoined?;
+        // The new branch may route where the old copy did not.
+        self.wake_routing_follow();
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        self.get_circle(&group_id)
+            .await?
+            .ok_or_else(|| CircleError::NotFound("Circle not found after rejoin".to_string()))
+    }
+
+    /// A hold that stages nothing of this device's own: what an
+    /// invitation's answer, and a repair of what the engine keeps, run in.
+    async fn finishing_hold(&self) -> Result<Receive<'_>> {
+        self.host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .map_err(|_| CircleError::EngineHeld)
+    }
+
+    /// [`Self::confirm_group_rejoin`] in the hold `rx`: the confirmation and
+    /// the replaced circle's rows.
+    async fn confirm_rejoin_in(
+        &self,
+        rx: &mut Receive<'_>,
+        gift_wrap_id: &EventId,
+        local_state_token: &[u8],
+    ) -> Result<GroupId> {
+        let (inviter, offers) = self.offers_for(rx, gift_wrap_id, Some(local_state_token))?;
         let Some(offer) = offers.into_iter().next() else {
             return Err(CircleError::RejoinConfirmationRequired);
         };
-        if offer.welcomer.as_slice() != inviter.as_slice() || self.being_left(&offer.group_id) {
-            let _ = self.session.decline_rejoin(&offer.welcome_id).await;
+        if offer.welcomer.as_slice() != inviter.as_slice() || self.being_left(rx, &offer.group_id) {
+            let _ = Self::decline_offer(rx, &offer);
             self.resolve_invitation(gift_wrap_id);
             return Err(CircleError::NeedsNewInvite);
         }
-        match self
-            .session
-            .confirm_rejoin(&offer, local_state_token)
-            .await
-            .map_err(CircleError::from_session)?
-        {
-            RejoinConfirmation::Joined => {}
-            RejoinConfirmation::Stale => return Err(CircleError::RejoinConfirmationRequired),
-            RejoinConfirmation::Gone => {
+        let confirmed = crate::nostr::mls::confirm_rejoin(
+            rx,
+            &self.host,
+            &self.receive,
+            &offer.welcome_id,
+            local_state_token,
+        )
+        .await;
+        let group_id = match confirmed {
+            Ok(group_id) => group_id,
+            // The copy moved on since the token was shown: asked again.
+            Err(SessionError::Engine(EngineError::InvalidTransition(transition)))
+                if transition.from == "ActiveMember" && transition.to == "JoinWelcome" =>
+            {
+                return Err(CircleError::RejoinConfirmationRequired)
+            }
+            // The Welcome is gone: nothing is left to confirm.
+            Err(SessionError::Engine(EngineError::InvalidWelcome)) => {
                 self.resolve_invitation(gift_wrap_id);
                 return Err(CircleError::NeedsNewInvite);
             }
-        }
-        let group_id = offer.group_id;
-        let (circle, membership) = self
-            .joined_circle_rows(&group_id, Some(hex::encode(&inviter)))
-            .await?;
+            Err(e) => return Err(CircleError::from_session(map_mls_err(e))),
+        };
+        // `being_left` read no leave above: what can be left to end is the
+        // hand-over kept for one.
+        self.end_earlier_leave(rx, &group_id)?;
+        self.end_accepts(&group_id, Some(&offer.welcome_id))?;
+        let (circle, membership) =
+            Self::joined_circle_rows(&**rx, &group_id, Some(hex::encode(&inviter)))?;
+        self.record_contaminated(&circle.relays, ContaminationSource::CircleRouting)?;
         self.storage.record_processed_invitation(
             gift_wrap_id,
             &circle,
             &membership,
             circle.created_at,
         )?;
-        self.record_contaminated(&circle.relays, ContaminationSource::CircleRouting)?;
         self.release_invitation(gift_wrap_id);
-        self.session
-            .acknowledge_outputs(std::slice::from_ref(&offer.welcome_id))
-            .await;
-        // The new branch may route where the old copy did not.
-        self.wake_routing_follow();
-        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
-            .await;
-        self.forget_left_groups().await;
-        self.get_circle(&group_id)
-            .await?
-            .ok_or_else(|| CircleError::NotFound("Circle not found after rejoin".to_string()))
+        self.route_against_rows(rx, &group_id);
+        crate::nostr::mls::acknowledge_outputs(
+            rx,
+            &self.host,
+            std::slice::from_ref(&offer.welcome_id),
+        );
+        Ok(group_id)
+    }
+
+    /// Declines `offer` in MDK: it is not offered again.
+    fn decline_offer(rx: &mut Receive<'_>, offer: &RejoinOffer) -> Result<()> {
+        rx.local(Some(&offer.group_id), |rt| {
+            rt.decline_group_rejoin(&offer.welcome_id)
+        })
+        .map_err(|e| CircleError::from_session(map_mls_err(e)))
     }
 
     /// Declines every replacement offer of the held invitation
@@ -2593,23 +2743,27 @@ impl CircleManager {
     /// engine's error when an offer could not be declined, the invitation
     /// then still held.
     pub async fn decline_group_rejoin(&self, gift_wrap_id: &EventId) -> Result<()> {
-        let (_, offers) = self.offers_for(gift_wrap_id, None).await?;
+        let mut rx = self.finishing_hold().await?;
+        let (_, offers) = self.offers_for(&mut rx, gift_wrap_id, None)?;
         for offer in offers {
-            self.session
-                .decline_rejoin(&offer.welcome_id)
-                .await
-                .map_err(CircleError::from_session)?;
+            Self::decline_offer(&mut rx, &offer)?;
         }
         self.resolve_invitation(gift_wrap_id);
+        // A left circle kept for this invitation is forgotten now that it is
+        // answered (Security Rule 5).
+        self.forget_left_groups(&mut rx);
         Ok(())
     }
 
-    /// The inviter (raw key) the held invitation `gift_wrap_id` showed, and
-    /// the replacement offers that are its: the one MDK keyed by its gift
-    /// wrap, else those by that inviter — and of those, when `token` is
-    /// given, only the one whose local branch it names (AM-5).
-    async fn offers_for(
+    /// The rejoin offers MDK holds for the invitation `gift_wrap_id`, read in
+    /// the hold `rx`, and the inviter its preview showed.
+    ///
+    /// An offer is the invitation's when its Welcome is the held gift wrap;
+    /// while none is, one from the previewed inviter. With `token`, only the
+    /// offers of the branch the user was shown.
+    fn offers_for(
         &self,
+        rx: &mut Receive<'_>,
         gift_wrap_id: &EventId,
         token: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<RejoinOffer>)> {
@@ -2619,15 +2773,7 @@ impl CircleManager {
             .ok_or_else(|| CircleError::NotFound("No held welcome for invitation".to_string()))?;
         let inviter = hex::decode(&held.preview().inviter_pubkey).unwrap_or_default();
         let wrap = MessageId::new(gift_wrap_id.to_bytes().to_vec());
-        let mut offers = Vec::new();
-        for group_id in self
-            .session
-            .live_group_ids()
-            .await
-            .map_err(CircleError::from_session)?
-        {
-            offers.extend(self.session.rejoin_offers(&group_id).await);
-        }
+        let offers = Self::rejoin_offers(rx)?;
         let by_wrap: Vec<RejoinOffer> = offers
             .iter()
             .filter(|offer| offer.welcome_id == wrap)
@@ -2647,19 +2793,43 @@ impl CircleManager {
         Ok((inviter, matched))
     }
 
-    /// Whether this device asked to leave `group_id`'s circle, or MDK still
-    /// holds a leave request for it; a store that cannot say reads as yes.
-    fn being_left(&self, group_id: &GroupId) -> bool {
-        self.session.leaving(group_id) || self.session.leave_requested(group_id)
+    /// Every Welcome MDK holds that would replace a circle this device still
+    /// holds. A circle whose offers cannot be read offers none.
+    fn rejoin_offers(rx: &mut Receive<'_>) -> Result<Vec<RejoinOffer>> {
+        let live = rx
+            .live_group_ids()
+            .map_err(|e| CircleError::from_session(map_mls_err(e)))?;
+        let mut offers = Vec::new();
+        for group_id in live {
+            let pending = rx
+                .local(None, |rt| rt.pending_group_rejoins_for(&group_id))
+                .unwrap_or_default();
+            offers.extend(pending.into_iter().filter_map(|welcome| {
+                let rejoin = welcome.rejoin?;
+                Some(RejoinOffer {
+                    welcome_id: welcome.message_id,
+                    group_id: welcome.group_id,
+                    welcomer: rejoin.welcomer,
+                    local_state_token: rejoin.local_state_token,
+                })
+            }));
+        }
+        Ok(offers)
     }
 
-    /// The first half of [`Self::accept_invitation`] alone — the consent
-    /// recorded and the Welcome handed to the engine, which joins — as a
-    /// process that died right after the engine's join leaves it.
+    /// Whether a leave of the circle was asked for on this device: the row's
+    /// leave mark or MDK's own. A store that cannot say reads as leaving.
+    fn being_left(&self, rx: &Receive<'_>, group_id: &GroupId) -> bool {
+        !matches!(self.storage.has_leave_intent(group_id), Ok(false))
+            || !matches!(rx.leave_in_progress(group_id), Ok(false))
+    }
+
+    /// The accept's consent and join with none of its rows: what a process
+    /// killed between the two leaves the next open.
     ///
     /// # Errors
     ///
-    /// As [`Self::accept_invitation`] up to the join.
+    /// As [`Self::accept_invitation`].
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn accept_and_die_for_test(&self, gift_wrap_id: &EventId) -> Result<()> {
         let held = self
@@ -2668,115 +2838,47 @@ impl CircleManager {
             .ok_or_else(|| CircleError::NotFound("No held welcome for invitation".to_string()))?;
         let inviter = hex::decode(&held.preview().inviter_pubkey).unwrap_or_default();
         self.storage.record_accept_intent(gift_wrap_id, &inviter)?;
-        self.session
-            .accept_welcome(held.gift_wrap())
+        let wrap = VerifiedEvent::from_local(held.gift_wrap().clone());
+        let mut rx = self.finishing_hold().await?;
+        crate::nostr::mls::accept_welcome(&mut rx, &self.host, &self.receive, &wrap)
             .await
             .map_err(CircleError::from_session)?;
         Ok(())
     }
 
-    /// Undoes a join the user did not consent to: its Welcome's
-    /// MLS-authenticated author is not the inviter the invitation showed.
-    /// The group is forgotten, the invitation resolved as a decline, and
-    /// the engine's owed join acknowledged with the rest of the batch. A
-    /// circle row the join replaced a removed or unrecoverable copy under
-    /// goes too, as a leave's does: nothing of that circle is left on the
-    /// device to show. The `KeyPackage` the Welcome consumed stays consumed
-    /// — MDK names a Welcome's author only by joining.
-    ///
-    /// # Errors
-    ///
-    /// The engine's refusal of the forget: the intent and the held
-    /// invitation stand, and the next accept tries again.
-    async fn refuse_unconsented_join(
+    /// Forgets a group a Welcome the user did not consent to joined: the
+    /// previewed inviter is not who wrote it, or the user has declined it
+    /// since. Its invitation is resolved,
+    /// and a row a replaced copy left goes with what it kept.
+    fn undo_unconsented_join(
         &self,
-        group_id: &GroupId,
-        gift_wrap_id: &EventId,
-        effects: &SessionEffects,
-    ) -> Result<()> {
-        self.undo_unconsented_join(group_id, gift_wrap_id).await?;
-        self.session
-            .acknowledge_outputs(&[MessageId::new(gift_wrap_id.to_bytes().to_vec())])
-            .await;
-        // After the undo, so nothing of the refused join lands in a row it
-        // deleted; the rest of the batch is still persisted (Rule 12).
-        self.persist_replayed_locations(&effects.events).await;
-        Ok(())
-    }
-
-    /// [`Self::refuse_unconsented_join`]'s undo: the group forgotten, the
-    /// invitation resolved as a decline, and a row the join replaced a copy
-    /// under ended as at a leave.
-    ///
-    /// # Errors
-    ///
-    /// The engine's refusal of the forget, or the store's: what is left
-    /// stands for the next try.
-    async fn undo_unconsented_join(
-        &self,
+        rx: &mut Receive<'_>,
         group_id: &GroupId,
         gift_wrap_id: &EventId,
     ) -> Result<()> {
-        self.session
-            .forget_group_local(group_id)
-            .await
+        rx.forget_group_local(&self.receive, group_id)
             .map_err(CircleError::from_session)?;
+        let claims = self.routing_claims().unwrap_or_default();
+        crate::relay::fanout::reroute(&**rx, &self.host, &claims, group_id);
         self.resolve_invitation(gift_wrap_id);
         if self.storage.get_circle(group_id)?.is_some() {
-            self.complete_leave(group_id, chrono::Utc::now().timestamp())
-                .await?;
+            self.end_leave(group_id)
+                .map_err(|RowsUnread| CircleError::Storage("the circle was not deleted".into()))?;
         }
         Ok(())
     }
 
-    /// The circle and accepted membership rows for a group this device joined,
-    /// from the engine's own record and routing (`group_record`,
-    /// `group_routing`).
-    async fn joined_circle_rows(
-        &self,
+    /// The rows of a circle this device has joined, from what the hold
+    /// reads of it: its routing component and its record.
+    fn joined_circle_rows(
+        reads: &dyn RuntimeReads,
         group_id: &GroupId,
         inviter_pubkey: Option<String>,
     ) -> Result<(Circle, CircleMembership)> {
-        let (nostr_group_id, relays) = self
-            .session
-            .group_routing(group_id)
-            .await
-            .map_err(CircleError::from_session)?;
-        // A Welcome naming a routing id another circle here holds has had MDK
-        // give that id's route to the joined group: both are held, as for a
-        // rotation onto it (`resync_circle_relays_from_mdk`).
-        match self
-            .other_circle_with_routing_id(&nostr_group_id, group_id, UnreadEpoch::Holds)
-            .await
-        {
-            Ok(Some(other)) => {
-                self.session
-                    .note_routing_collision(&[group_id, &other])
-                    .map_err(CircleError::from_session)?;
-                log::warn!(
-                    "a joined circle's routing id is one another circle holds; both circles' \
-                     sends are held"
-                );
-            }
-            Ok(None) => {}
-            // As for a rotation (`resync_circle_relays_from_mdk`): the joined
-            // circle is held, and the join is recorded; a circle the Welcome
-            // took the route from is held from the next reconcile that reads
-            // the store (`hold_shared`).
-            Err(e) => {
-                self.hold_unchecked(group_id)?;
-                log::warn!(
-                    "whether a joined circle's routing id is another circle's could not be read \
-                     ({}); its sends are held",
-                    e.code()
-                );
-            }
-        }
-        let group = self
-            .session
+        let (nostr_group_id, relays) = routing_read(reads, group_id)?;
+        let group = reads
             .group_record(group_id)
-            .await
-            .map_err(CircleError::from_session)?;
+            .map_err(|e| CircleError::from_session(map_mls_err(e)))?;
 
         let now = chrono::Utc::now().timestamp();
         let resolved_name = if group.name.is_empty() {
@@ -2812,31 +2914,50 @@ impl CircleManager {
     /// by this wrap: one matched by its inviter may be another invitation's.
     ///
     /// The welcome is never ingested, so there is no join commit, no
-    /// self-remove, nothing on the wire (Rule 10). The gift wrap is marked
-    /// resolved so a re-poll does not re-surface it.
+    /// self-remove, nothing on the wire (Rule 10). One an accept did ingest,
+    /// whose circle was never recorded, has its join undone, unless a newer
+    /// invitation accepted since joined the circle anew. The gift wrap is
+    /// marked resolved so a re-poll does not re-surface it.
     ///
     /// # Errors
     ///
     /// The engine's error when the offer could not be declined, the
-    /// invitation then still held.
+    /// invitation then still held; and an error when a join of it could not
+    /// be read or undone.
     pub async fn decline_invitation(&self, gift_wrap_id: &EventId) -> Result<()> {
         let wrap = MessageId::new(gift_wrap_id.to_bytes().to_vec());
-        for group_id in self
-            .session
-            .live_group_ids()
-            .await
-            .map_err(CircleError::from_session)?
+        let mut rx = self.finishing_hold().await?;
+        for offer in Self::rejoin_offers(&mut rx)? {
+            if offer.welcome_id == wrap {
+                Self::decline_offer(&mut rx, &offer)?;
+            }
+        }
+        // A standing intent is an accept whose circle was never recorded.
+        if self
+            .storage
+            .accept_intent_inviter(gift_wrap_id.as_bytes())?
+            .is_some()
         {
-            for offer in self.session.rejoin_offers(&group_id).await {
-                if offer.welcome_id == wrap {
-                    self.session
-                        .decline_rejoin(&offer.welcome_id)
-                        .await
-                        .map_err(CircleError::from_session)?;
+            let owed = owed_joins(&self.host).ok_or_else(|| {
+                CircleError::Storage("the joins still owed were not read".to_owned())
+            })?;
+            if let Some(at) = owed.iter().position(|join| join.via_welcome == wrap) {
+                let (join, later) = (&owed[at], &owed[at + 1..]);
+                // A newer invitation to the circle accepted since joined it
+                // anew: the circle is that accept's, not this one's to undo.
+                if !later
+                    .iter()
+                    .any(|other| other.group_id == join.group_id && self.consented(other))
+                {
+                    self.undo_unconsented_join(&mut rx, &join.group_id, gift_wrap_id)?;
                 }
+                crate::nostr::mls::acknowledge_outputs(&mut rx, &self.host, &[wrap]);
             }
         }
         self.resolve_invitation(gift_wrap_id);
+        // A left circle kept for this invitation is forgotten now that it is
+        // answered (Security Rule 5).
+        self.forget_left_groups(&mut rx);
         Ok(())
     }
 
@@ -2887,8 +3008,9 @@ impl CircleManager {
     fn release_invitation(&self, gift_wrap_id: &EventId) {
         self.pending_welcomes
             .remove_recording(gift_wrap_id, |held| {
-                // A failed write only makes a consumed package wait out its
-                // bounded hold; the next answer or acknowledgement clears it.
+                // A failed write only keeps a left circle's state for an
+                // invitation no longer held; the next answer or acknowledged
+                // replacement clears it.
                 let _ = self
                     .storage
                     .set_held_invitation_count(self.held_to_record(held));
@@ -3011,32 +3133,30 @@ impl CircleManager {
         }
     }
 
-    /// The circle a `kind:445` event is addressed to, by its `#h` tag: what
-    /// the event claims, before anything about it is authenticated.
-    pub(crate) fn group_of_event(&self, event: &Event) -> Option<GroupId> {
-        let ngid = nostr_group_id_from_commit_event(event)?;
-        self.circle_routed_by(&ngid)
-            .ok()
-            .flatten()
-            .map(|circle| circle.mls_group_id)
-    }
-
     /// Gives a terminal disposition to stored convergence inputs the relay can
     /// no longer redeliver, across every circle, and reports what is still
     /// gating outbound sends.
     ///
-    /// The manual counterpart to the sweep that already runs at session open:
-    /// this is the entrypoint a "repair sharing" affordance calls. `now_secs`
-    /// is the wall clock in Unix seconds.
+    /// The entrypoint a "repair sharing" affordance calls. `now_secs` is the
+    /// wall clock in Unix seconds. Made in a hold: nothing of the runtime's
+    /// is in flight against the store while this writes.
     ///
     /// # Errors
     ///
-    /// Returns an error if the MLS message store cannot be read or written.
+    /// [`CircleError::EngineHeld`] when no hold was to be had, and an error
+    /// if the MLS message store cannot be read or written.
     pub async fn sweep_unresolvable_inputs(&self, now_secs: u64) -> Result<ConvergenceSweep> {
-        self.session
-            .sweep_unresolvable_inputs(now_secs)
-            .await
-            .map_err(CircleError::from_session)
+        let rx = self.finishing_hold().await?;
+        let store = self.host.store();
+        let swept = store.list_groups().and_then(|groups| {
+            let mut total = ConvergenceSweep::default();
+            for group in &groups {
+                total.absorb(retire_unresolvable_inputs(store, group, now_secs)?);
+            }
+            Ok(total)
+        });
+        drop(rx);
+        swept.map_err(|e| CircleError::from_session(map_mls_err(e)))
     }
 
     /// The group relays a `kind:445` routes to, resolved from its `#h`
@@ -3067,92 +3187,8 @@ impl CircleManager {
             .map(|circle| circle.nostr_group_id)
     }
 
-    /// Persists every decrypted peer location in an engine batch as a
-    /// last-known-location row.
-    ///
-    /// The ONE persist site every receive plane shares, and the one place MDK's
-    /// application outputs are acknowledged: only after their rows commit, so
-    /// an output whose row failed — or whose process died first — is handed
-    /// back at the next open instead of lost.
-    ///
-    /// Three filters, in this order:
-    ///
-    /// * the ngid comes from each event's OWN `group_id`, never an ambient one:
-    ///   a `SessionEffects` drains GLOBAL engine buffers, so one batch can span
-    ///   circles and an ambient key would file a peer under the wrong one;
-    /// * a self-echo is dropped against the non-locking
-    ///   [`SessionManager::identity_pubkey`], which is byte-identical to the
-    ///   MLS-authenticated `sender` and lowercase-hex on both sides;
-    /// * a sender the circle's CURRENT roster no longer names is skipped — the
-    ///   departed-member pin Haven already evicts everywhere else. If the roster
-    ///   read itself FAILS the location is persisted anyway: a transient read
-    ///   error must never cost a legitimate offline backlog (Rule 12), and the
-    ///   display layer still gates.
-    ///
-    /// And the one site every plane's circle row follows the routing a
-    /// commit of the batch applied ([`Self::resync_updated_circles`]).
-    async fn persist_locations_from_events(&self, events: &[GroupEvent]) -> RosterDeclined {
-        let mut declined = RosterDeclined::default();
-        let mut handled: Vec<crate::nostr::mls::types::MessageId> = Vec::new();
-        let own_hex = self.session.identity_pubkey().to_hex();
-        // One roster read per distinct group per batch. `None` records a read
-        // that FAILED, which is the fail-open case, not an empty roster.
-        let mut rosters: HashMap<GroupId, Option<HashSet<String>>> = HashMap::new();
-        let mut joined_any = false;
-        for event in events {
-            match event {
-                GroupEvent::MessageReceived { message_id, .. } => {
-                    if self
-                        .persist_one_location(event, &own_hex, &mut rosters, &mut declined)
-                        .await
-                    {
-                        handled.push(message_id.clone());
-                    }
-                }
-                GroupEvent::GroupJoined {
-                    group_id,
-                    via_welcome,
-                    welcomer,
-                    ..
-                } => match self
-                    .record_unrecorded_join(group_id, via_welcome, welcomer.as_ref())
-                    .await
-                {
-                    JoinRecord::Materialized => {
-                        joined_any = true;
-                        handled.push(via_welcome.clone());
-                    }
-                    JoinRecord::Recorded => handled.push(via_welcome.clone()),
-                    JoinRecord::Owed => {}
-                },
-                GroupEvent::GroupStateChanged {
-                    group_id,
-                    change: GroupStateChange::GroupDisbanded,
-                    ..
-                } => self.reconcile_disbanded(group_id).await,
-                _ => {}
-            }
-        }
-        // Only now, with the rows committed: an output whose row failed stays
-        // owed, so MDK hands it back at the next open rather than losing it.
-        self.session.acknowledge_outputs(&handled).await;
-        if joined_any {
-            self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
-                .await;
-        }
-        // A commit in the batch may have moved the circle's routing: the row
-        // follows here, before the caller collects what the engine staged on
-        // the way — a commit sealed under a rotated routing id is owed under
-        // the id the row then names.
-        let updated: Vec<LocationMessageResult> = events
-            .iter()
-            .filter_map(SessionManager::location_result_from_event)
-            .collect();
-        self.resync_updated_circles(&updated).await;
-        declined
-    }
-
-    /// Makes sure a `GroupJoined` the user consented to has its circle.
+    /// Makes sure a `GroupJoined` the user consented to has its circle, in
+    /// the hold `rx`. Whether the join is settled; `false` leaves it owed.
     ///
     /// A join MDK handed back at an open because the accept that made it died
     /// before its rows committed would otherwise leave the user a member the
@@ -3163,183 +3199,248 @@ impl CircleManager {
     /// accepted, or a circle since left whose join was handed back again — is
     /// acknowledged and kept hidden, never turned into a circle that would be
     /// sent the user's location.
-    async fn record_unrecorded_join(
+    fn record_unrecorded_join(
         &self,
+        rx: &mut Receive<'_>,
         group_id: &GroupId,
-        via_welcome: &crate::nostr::mls::types::MessageId,
+        via_welcome: &MessageId,
         welcomer: Option<&MemberId>,
-    ) -> JoinRecord {
+    ) -> bool {
         // Read first: a standing intent means the join's circle was never
         // recorded, whatever row a replaced copy left — recording one clears
         // the intent in the same transaction.
         let inviter = match self.storage.accept_intent_inviter(via_welcome.as_slice()) {
             Ok(Some(inviter)) => inviter,
-            Ok(None) => return JoinRecord::Recorded,
-            Err(_) => return JoinRecord::Owed,
+            Ok(None) => return true,
+            Err(_) => return false,
         };
         if self.storage.get_circle(group_id).is_err() {
-            return JoinRecord::Owed;
+            return false;
         }
         // A group since left or lost is no circle to show: the join is spent.
-        if !self.session.group_is_live(group_id).await {
-            return JoinRecord::Recorded;
+        let live = rx.group_record(group_id).is_ok_and(|record| {
+            !record.removed && !record.unrecoverable && record.disbanded.is_none()
+        });
+        if !live {
+            return true;
         }
         // Consent was given to the inviter the invitation showed: a Welcome
         // someone else wrote is undone, as at the accept. One MDK names no
         // author for is not known yet, and stays owed.
         let Some(welcomer) = welcomer else {
-            return JoinRecord::Owed;
+            return false;
         };
         if welcomer.as_slice() != inviter.as_slice() {
             let Ok(gift_wrap_id) = EventId::from_slice(via_welcome.as_slice()) else {
-                return JoinRecord::Owed;
+                return false;
             };
-            return match self.undo_unconsented_join(group_id, &gift_wrap_id).await {
-                Ok(()) => JoinRecord::Recorded,
-                Err(_) => JoinRecord::Owed,
-            };
+            return self
+                .undo_unconsented_join(rx, group_id, &gift_wrap_id)
+                .is_ok();
         }
-        let Ok((circle, membership)) = self.joined_circle_rows(group_id, None).await else {
-            return JoinRecord::Owed;
+        match self.end_earlier_leave(rx, group_id) {
+            Ok(true) => {}
+            // The leave goes on, and the join is spent.
+            Ok(false) => return self.end_accepts(group_id, None).is_ok(),
+            Err(_) => return false,
+        }
+        let Ok((circle, membership)) = Self::joined_circle_rows(&**rx, group_id, None) else {
+            return false;
         };
+        // The relays first: without their record there is no circle to send to.
         if self
-            .storage
-            .record_joined_circle(&circle, &membership, via_welcome.as_slice())
+            .record_contaminated(&circle.relays, ContaminationSource::CircleRouting)
             .is_err()
             || self
-                .record_contaminated(&circle.relays, ContaminationSource::CircleRouting)
+                .storage
+                .record_joined_circle(&circle, &membership, via_welcome.as_slice())
                 .is_err()
         {
-            return JoinRecord::Owed;
+            return false;
         }
-        JoinRecord::Materialized
+        self.route_against_rows(rx, group_id);
+        true
     }
 
-    /// Persists what the engine handed back at this session's open — every
+    /// Takes in what the runtime handed back at this session's open — every
     /// output an earlier process never acknowledged — through the shared
-    /// persist site. Run once per session, by the first receive plane, before
-    /// it reads the circle list, so a join recovered here is swept with the
-    /// rest.
+    /// persist site, then forgets every group no circle row names and
+    /// settles what a circle ended before the open still keeps. Asked for
+    /// once per session, by the first receive plane, before it reads the
+    /// circle list and before any maintenance pass, which sends whatever a
+    /// live group owes.
+    ///
+    /// Made in a hold that stages nothing. When no hold is to be had, or the
+    /// store cannot say, it stays owed, and is made before the next batch
+    /// stored and at the next routing reconcile.
     pub async fn recover_owed_outputs(&self) {
-        let owed = self.session.drain().await;
-        self.persist_replayed_locations(&owed.events).await;
-        self.sweep_orphaned_groups().await;
-        if let Ok(circles) = self.storage.get_all_circles() {
-            for circle in circles {
-                if self.session.disbanded(&circle.mls_group_id).await {
-                    self.reconcile_disbanded(&circle.mls_group_id).await;
-                }
+        self.recovery_owed.store(true, Ordering::Release);
+        self.recover_if_owed().await;
+    }
+
+    /// [`Self::recover_owed_outputs`], when it is still owed.
+    async fn recover_if_owed(&self) {
+        if !self.recovery_owed.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok((mut rx, owed)) =
+            crate::relay::retick::plane_hold(&self.host, &self.receive, DriveMode::FinishOnly)
+                .await
+        else {
+            return;
+        };
+        let directory = self.recover_in(&mut rx, owed).await;
+        drop(rx);
+        if let Some(mode) = directory {
+            self.reconcile_member_directory_best_effort(mode).await;
+        }
+    }
+
+    /// The recovery in the hold `rx`, which owed `owed` before it. What the
+    /// batch asks of the member directory.
+    async fn recover_in(
+        &self,
+        rx: &mut Receive<'_>,
+        owed: AccountDeviceEffects,
+    ) -> Option<DirectoryReconcile> {
+        let mut events = owed.events;
+        let drained = rx.drain_events().await.ok();
+        if let Some(drained) = &drained {
+            self.receive.fold(rx, &self.host, drained);
+            crate::nostr::mls::fold_effects(rx, &self.host, drained);
+            if let Ok(claims) = self.routing_claims() {
+                crate::relay::fanout::reroute_named(&**rx, &self.host, &claims, drained);
+            }
+            events.extend(drained.events.iter().cloned());
+        }
+        // A join recovered here has its row before the sweep reads the rows.
+        drop(self.persist_batch(rx, &events));
+        self.mark_orphaned_groups(rx);
+        self.forget_left_groups(rx);
+        let rows = self.storage.get_all_circles();
+        for circle in rows.iter().flatten() {
+            let group = &circle.mls_group_id;
+            let Ok(record) = rx.group_record(group) else {
+                continue;
+            };
+            if record.disbanded.is_some() {
+                self.reconcile_disbanded(group);
+            }
+            // A removal folded by a process that ended before its rows were,
+            // or one undone in it.
+            if !record.removed {
+                self.end_removal(group);
+            } else if matches!(self.storage.has_leave_intent(group), Ok(false)) {
+                self.fold_removal(group);
+            }
+        }
+        if drained.is_some() && rows.is_ok() && self.orphans_marked.load(Ordering::Acquire) {
+            self.recovery_owed.store(false, Ordering::Release);
+        }
+        DirectoryReconcile::for_group_events(&events)
+    }
+
+    /// Deletes what the other members of a circle this device was removed
+    /// from shared with it (D-REMOVED-PURGE), and owes their directory rows
+    /// a delete, in one transaction. A write that fails is owed: nothing of
+    /// the circle is shown meanwhile ([`Self::fixes_withheld`]), and it is
+    /// made again before the next batch is stored and at the next open.
+    fn fold_removal(&self, group: &GroupId) {
+        let folded = self.storage.fold_removal(group);
+        let mut owed = self
+            .purge_owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match folded {
+            Ok(()) => {
+                owed.remove(group);
+            }
+            Err(e) => {
+                log::warn!(
+                    "what a circle this device was removed from kept was not deleted: {}",
+                    e.code()
+                );
+                owed.insert(group.clone());
             }
         }
     }
 
-    /// Persists one `MessageReceived` if it is a peer location this device
-    /// keeps, and reports whether it is fully handled — persisted, or one Haven
-    /// keeps no row for by design. `false` only when the row failed to write.
-    async fn persist_one_location(
-        &self,
-        event: &GroupEvent,
-        own_hex: &str,
-        rosters: &mut HashMap<GroupId, Option<HashSet<String>>>,
-        declined: &mut RosterDeclined,
-    ) -> bool {
-        let Some(LocationMessageResult::Location {
-            sender_pubkey,
-            content,
-            group_id,
-            ..
-        }) = SessionManager::location_result_from_event(event)
-        else {
-            return true;
-        };
-        if sender_pubkey == own_hex {
-            return true;
+    /// Ends the mark of a removal the circle's copy was restored from: a
+    /// later removal owes the directory a delete of its own.
+    fn end_removal(&self, group: &GroupId) {
+        if let Err(e) = self.storage.clear_directory_sever(group) {
+            log::warn!("a removal that was undone stays marked: {}", e.code());
         }
-        let Some(nostr_group_id) = self.nostr_group_id_for(&group_id) else {
-            return true;
-        };
-        if !rosters.contains_key(&group_id) {
-            let roster = self
-                .session
-                .member_pubkeys(&group_id)
-                .await
-                .ok()
-                .map(|members| members.into_iter().collect::<HashSet<String>>());
-            rosters.insert(group_id.clone(), roster);
-        }
-        if rosters
-            .get(&group_id)
-            .and_then(Option::as_ref)
-            .is_some_and(|roster| !roster.contains(&sender_pubkey))
-        {
-            // Recorded, not merely skipped: the CALLER has to drop the same
-            // one from what it hands back, or the pin this refused to write
-            // arrives across the FFI and is written by the other side.
-            declined.reject(&group_id, &sender_pubkey);
-            return true;
-        }
-        let Ok(msg) = serde_json::from_str::<LocationMessage>(&content) else {
-            return true;
-        };
-        let row = super::LastKnownLocation {
-            nostr_group_id,
-            sender_pubkey,
-            latitude: msg.latitude,
-            longitude: msg.longitude,
-            geohash: msg.geohash,
-            display_name: msg.display_name,
-            timestamp: msg.timestamp.timestamp(),
-            expires_at: msg.expires_at.timestamp(),
-            purge_after: 0, // recomputed authoritatively by upsert
-            updated_at: chrono::Utc::now().timestamp(),
-        };
-        if let Err(e) = self.upsert_last_known_location(&row) {
-            log::warn!("replayed peer location not persisted: {}", e.code());
-            return false;
-        }
-        true
     }
 
-    /// [`Self::persist_and_fold`]'s persist half, for a plane that routes raw
-    /// engine events and folds no results of its own (the catch-up sweep).
-    ///
-    /// The roster refusals go with it: there is no second half here for them to
-    /// be applied to.
+    fn retry_owed_purges(&self) {
+        let owed: Vec<GroupId> = self
+            .purge_owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        for group in &owed {
+            self.fold_removal(group);
+        }
+    }
+
+    /// Whether nothing kept under `nostr_group_id` may be shown: a circle
+    /// whose row holds the id is one another member removed this device
+    /// from, whose kept positions are deleted, or owed their delete. A
+    /// routing collision holds the circle's traffic, not this answer.
+    fn fixes_withheld(&self, nostr_group_id: &[u8; 32]) -> Result<bool> {
+        let mut holders = self.storage.circles_named_by(nostr_group_id)?;
+        if holders.is_empty() {
+            holders.extend(
+                self.storage
+                    .circle_with_prior_routing_id(nostr_group_id)?
+                    .map(|circle| circle.mls_group_id),
+            );
+        }
+        for group in &holders {
+            if self.host.read_groups(|groups| groups.removed(group))
+                && !self.storage.has_leave_intent(group)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Self::persist_for_routing`] for a plane that routes raw engine
+    /// events and folds no results of its own (the catch-up sweep).
     pub(crate) async fn persist_replayed_locations(&self, events: &[GroupEvent]) {
-        let _ = self.persist_locations_from_events(events).await;
+        drop(self.persist_for_routing(events).await);
     }
 
-    /// Persists a batch and returns each event's own result for a plane that
-    /// routes per event (the live plane), minus the fixes of senders the
-    /// circle's roster no longer names — the same single roster decision
-    /// [`Self::persist_and_fold`] applies, so a departed member's fix is
-    /// neither stored nor put on anyone's map.
+    /// Stores a batch a receive plane drained, once the plane has released
+    /// the hold it drained it in, and returns each event's own result for a
+    /// plane that routes per event (the live plane), minus the fixes that
+    /// were declined ([`Self::persist_batch`]).
+    ///
+    /// Made in a hold of its own that stages nothing: the batch is judged
+    /// against the circles as that hold reads them, and its outputs are
+    /// acknowledged in it. With no hold to be had nothing is stored or
+    /// acknowledged and no fix is handed on: the runtime hands each back at
+    /// the next open.
     pub(crate) async fn persist_for_routing(
         &self,
         events: &[GroupEvent],
     ) -> Vec<LocationMessageResult> {
-        let declined = self.persist_locations_from_events(events).await;
-        events
-            .iter()
-            .filter_map(SessionManager::location_result_from_event)
-            .filter(|result| !declined.rejects(result))
-            .collect()
-    }
-
-    /// Persists a batch's locations and folds the batch, with the ROSTER
-    /// decision applied once to both halves.
-    ///
-    /// One decision, one place. Filtering only the persist would leave the
-    /// departed member's fix in the results the caller hands across the FFI,
-    /// where the other side writes it to its own store — the filter undone one
-    /// layer up. Fail-OPEN is preserved exactly: a roster read that FAILED
-    /// declines nothing, so the location is both persisted and returned.
-    async fn persist_and_fold(&self, events: &[GroupEvent]) -> Vec<LocationMessageResult> {
-        let declined = self.persist_locations_from_events(events).await;
-        fold_group_events(events)
-            .into_iter()
-            .filter(|result| !declined.rejects(result))
-            .collect()
+        self.recover_if_owed().await;
+        if events.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut rx) = self.host.receive(DriveMode::FinishOnly).await else {
+            return events
+                .iter()
+                .filter(|event| !matches!(event, GroupEvent::MessageReceived { .. }))
+                .filter_map(crate::nostr::mls::location_result_from_event)
+                .collect();
+        };
+        self.persist_batch(&mut rx, events)
     }
 
     /// Persists a last-known-location row (authoritative retention-window and
@@ -3377,6 +3478,9 @@ impl CircleManager {
         nostr_group_id: &[u8; 32],
         now_unix_secs: i64,
     ) -> Result<Vec<super::LastKnownLocation>> {
+        if self.fixes_withheld(nostr_group_id)? {
+            return Ok(Vec::new());
+        }
         let mut rows = self
             .storage
             .snapshot_last_known_for_circle(nostr_group_id, now_unix_secs)?;
@@ -4324,38 +4428,6 @@ fn parse_key_packages(events: &[Event]) -> Result<Vec<KeyPackage>> {
         .collect()
 }
 
-/// The circle an engine [`GroupEvent`] is about.
-///
-/// Exhaustive on purpose: every variant at MDK v0.10.4 carries a `group_id`,
-/// so a new one that does not breaks compilation here instead of silently
-/// dropping out of the receive observation that gate 4 reads.
-const fn group_id_of(event: &GroupEvent) -> &GroupId {
-    match event {
-        GroupEvent::GroupCreated { group_id }
-        | GroupEvent::GroupJoined { group_id, .. }
-        | GroupEvent::MessageReceived { group_id, .. }
-        | GroupEvent::AppMessageInvalidated { group_id, .. }
-        | GroupEvent::GroupStateChanged { group_id, .. }
-        | GroupEvent::GroupHydrationQuarantined { group_id, .. }
-        | GroupEvent::EpochChanged { group_id, .. }
-        | GroupEvent::CommitRolledBack { group_id, .. }
-        | GroupEvent::GroupStateInvalidated { group_id, .. }
-        | GroupEvent::GroupStateRevalidated { group_id, .. }
-        | GroupEvent::TransportObjectResourceRefused { group_id, .. }
-        | GroupEvent::GroupUnrecoverable { group_id }
-        | GroupEvent::PendingCommitRecovered { group_id, .. }
-        | GroupEvent::GroupHydrationRecovered { group_id, .. } => group_id,
-    }
-}
-
-/// Folds an engine [`GroupEvent`] batch into location-facing results.
-fn fold_group_events(events: &[GroupEvent]) -> Vec<LocationMessageResult> {
-    events
-        .iter()
-        .filter_map(SessionManager::location_result_from_event)
-        .collect()
-}
-
 /// The routing id a REQ's `#h` hex names; `None` when it names none.
 fn routing_id_of_hex(group_id_hex: &str) -> Option<[u8; 32]> {
     hex::decode(group_id_hex)
@@ -4431,55 +4503,6 @@ impl std::fmt::Debug for DecryptedIngest {
     }
 }
 
-/// Where a batch reaching the publish-resolution fold came from.
-///
-/// The only thing the fold's inbound observation (R2) and its `GroupEvolution`
-/// disposition (a released queued intent, which only an advance can hand
-/// back) need to differ on.
-/// What [`CircleManager::record_unrecorded_join`] made of one `GroupJoined`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JoinRecord {
-    /// Its circle was missing and is now recorded.
-    Materialized,
-    /// Nothing to record: the circle exists, nobody accepted the join, or the
-    /// group is no longer live.
-    Recorded,
-    /// Its circle could not be recorded; the join stays owed.
-    Owed,
-}
-
-/// The (circle, sender) pairs a persist declined because the circle's CURRENT
-/// roster no longer names the sender.
-///
-/// Carried back out rather than kept private so the ROSTER decision is made
-/// once and applied to both halves of the same batch — the rows written and the
-/// results handed to the caller. Only roster refusals are recorded: a self-echo,
-/// an unknown circle or an unparseable payload are not the caller's business,
-/// and a roster read that FAILED declines nothing at all (Rule 12's fail-open).
-#[derive(Default)]
-struct RosterDeclined(HashSet<(Vec<u8>, String)>);
-
-impl RosterDeclined {
-    fn reject(&mut self, group_id: &GroupId, sender_pubkey: &str) {
-        self.0
-            .insert((group_id.as_slice().to_vec(), sender_pubkey.to_owned()));
-    }
-
-    /// Whether `result` is one of the refusals.
-    fn rejects(&self, result: &LocationMessageResult) -> bool {
-        let LocationMessageResult::Location {
-            sender_pubkey,
-            group_id,
-            ..
-        } = result
-        else {
-            return false;
-        };
-        self.0
-            .contains(&(group_id.as_slice().to_vec(), sender_pubkey.clone()))
-    }
-}
-
 /// How strongly a receive batch asks the member directory to be rewritten.
 ///
 /// Ordered by strength: `Rewrite < RewriteWithdrawing`, so a batch carrying both
@@ -4540,7 +4563,7 @@ impl DirectoryReconcile {
     #[must_use]
     pub fn for_group_events(events: &[GroupEvent]) -> Option<Self> {
         events.iter().fold(None, |verdict, event| {
-            let implied = SessionManager::location_result_from_event(event)
+            let implied = crate::nostr::mls::location_result_from_event(event)
                 .and_then(|result| Self::for_receive_results(&[result]));
             verdict.max(implied)
         })
@@ -4673,6 +4696,31 @@ fn routing_of(routing_id: [u8; 32], relays: &[String]) -> Result<NostrRoutingV1>
         .map_err(|_| CircleError::Mls("invalid group routing".to_owned()))
 }
 
+/// A gift wrap handed in from outside the session, as the session takes
+/// one: its id and signature are checked here, whoever fetched it (Security
+/// Rule 16). The wrap is a signed kind 1059; the unsigned Welcome inside it
+/// is never checked so (Security Rule 3).
+fn checked_wrap(gift_wrap: &Event) -> Result<VerifiedEvent> {
+    gift_wrap.verify().map_err(|_| not_an_invitation())?;
+    Ok(VerifiedEvent::from_pool(gift_wrap.clone()))
+}
+
+/// What is said of a gift wrap that is no invitation: fixed text.
+fn not_an_invitation() -> CircleError {
+    CircleError::Mls("Failed to preview welcome".to_owned())
+}
+
+/// The circle's `h` id and relays as a hold reads its routing component.
+fn routing_read(reads: &dyn RuntimeReads, group: &GroupId) -> Result<([u8; 32], Vec<String>)> {
+    let raw = reads
+        .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+        .map_err(|e| CircleError::from_session(map_mls_err(e)))?
+        .ok_or_else(|| CircleError::Mls("group has no nostr routing component".to_owned()))?;
+    let routing = cgka_traits::app_components::decode_nostr_routing_v1(&raw)
+        .map_err(|_| CircleError::Mls("routing decode failed".to_owned()))?;
+    Ok((routing.nostr_group_id, routing.relays))
+}
+
 /// Whether the runtime answered that it holds no record of the group.
 fn not_held(error: &AccountError) -> bool {
     matches!(
@@ -4721,6 +4769,118 @@ fn pending_proposal_in_window(
         }
     }
     Ok(false)
+}
+
+/// Whether a relay was asked to take a Welcome of `group`: an invitee may
+/// then hold it. An attempt that found no relay to ask is none. `None` when
+/// the runtime cannot say.
+fn welcome_reached_a_relay(rx: &mut Receive<'_>, group: &GroupId) -> Option<bool> {
+    let invites = rx
+        .local(None, |rt| rt.welcome_delivery_outcomes(Some(group), None))
+        .ok()?;
+    Some(invites.iter().flatten().any(|welcome| {
+        let asked = welcome.record.relays;
+        welcome.record.accepted_at.is_some()
+            || asked.accepted + asked.refused + asked.unreachable > 0
+    }))
+}
+
+/// Gives the stored application messages of `group` a relay no longer
+/// holds a terminal state, discards its queued location intents, and counts
+/// the stored input that still gates its sends.
+///
+/// The count is the engine's own per-row rule: the rewind window around the
+/// circle's epoch and the `Created`/`Retryable` states; a commit always
+/// gates, an application message only while an earlier source epoch holds
+/// two or more distinct commits. Only an application message is ever
+/// disposed of: it changes no group state, and a queued fix is older than
+/// the next one sent.
+fn retire_unresolvable_inputs(
+    store: &SqliteAccountStorage,
+    group: &GroupId,
+    now_secs: u64,
+) -> StorageResult<ConvergenceSweep> {
+    let record = match store.get_group(group) {
+        Ok(record) => record,
+        Err(StorageError::NotFound) => return Ok(ConvergenceSweep::default()),
+        Err(e) => return Err(e),
+    };
+    let rewind = max_rewind_commits();
+    let anchor = EpochId(record.epoch.0.saturating_sub(rewind));
+    let ceiling = record.epoch.0.saturating_add(rewind);
+
+    let mut sweep = ConvergenceSweep::default();
+    let mut commit_edges: BTreeMap<u64, BTreeSet<[u8; 32]>> = BTreeMap::new();
+    let mut candidates: Vec<(OpenMlsContentKind, u64)> = Vec::new();
+    for stored in store.list_messages(group, anchor)? {
+        // The engine builds its commit-edge context from every retained
+        // state it classifies, not only the gating ones.
+        if !matches!(
+            stored.state,
+            MessageState::Sent
+                | MessageState::Created
+                | MessageState::Retryable
+                | MessageState::ConvergenceDeferred
+                | MessageState::Processed
+        ) {
+            continue;
+        }
+        let Some((created_at, projection)) = StoredMessagePayload::decode(&stored.payload)
+            .ok()
+            .as_ref()
+            .and_then(StoredMessagePayload::as_openmls_wire)
+            .and_then(|message| {
+                let projection = project_mls_message(&message.payload).ok()?;
+                Some((message.timestamp.0, projection))
+            })
+        else {
+            continue;
+        };
+        let may_gate = matches!(
+            stored.state,
+            MessageState::Created | MessageState::Retryable
+        );
+        if may_gate
+            && projection.kind == OpenMlsContentKind::Application
+            && crate::nostr::mls::types::beyond_relay_retention(created_at, now_secs)
+        {
+            // Wherever the row sits: a message its relay has deleted can
+            // never become applicable.
+            store.update_message_state(&stored.id, MessageState::Failed)?;
+            sweep.disposed_messages += 1;
+            continue;
+        }
+        let Some(source_epoch) = projection.source_epoch.filter(|epoch| *epoch <= ceiling) else {
+            continue;
+        };
+        if projection.kind == OpenMlsContentKind::Commit {
+            commit_edges
+                .entry(source_epoch)
+                .or_default()
+                .insert(projection.message_digest);
+        }
+        if may_gate {
+            candidates.push((projection.kind, source_epoch));
+        }
+    }
+    sweep.gating_rows = candidates
+        .into_iter()
+        .filter(|(kind, source_epoch)| match kind {
+            OpenMlsContentKind::Commit => true,
+            OpenMlsContentKind::Application => commit_edges
+                .range(..*source_epoch)
+                .any(|(_, edges)| edges.len() > 1),
+            _ => false,
+        })
+        .count();
+
+    for queued in store.list_queued_outbound_intents(group)? {
+        if matches!(queued.intent, SendIntent::AppMessage { .. }) {
+            store.delete_queued_outbound_intent(&queued.id)?;
+            sweep.discarded_intents += 1;
+        }
+    }
+    Ok(sweep)
 }
 
 /// The oldest transport `created_at` (seconds) of what the engine keeps of
@@ -5044,11 +5204,26 @@ impl CircleManager {
     ///
     /// # Errors
     ///
-    /// As [`Self::leave_in`], and [`CircleError::EngineHeld`] when no hold
-    /// can be taken.
+    /// As [`Self::leave_in`], [`CircleError::EngineHeld`] when no hold can
+    /// be taken, and a storage error when an accept made before the leave
+    /// could not be ended (nothing is asked of MDK).
     pub async fn leave_circle_driven(&self, group: &GroupId, now_ms: u64) -> Result<LeaveOutcome> {
         let mut d = self.full_hold().await?;
+        // Asked now, the leave is a later choice than any accept made. Ended
+        // here and not where a leave is carried on, which a drive does too:
+        // a consent that stands beside a leave is then always the later one.
+        let ended = self.end_accepts(group, None)?;
         let outcome = self.leave_in(&mut d, group, now_ms).await;
+        // A leave that was refused, and that nothing carries on, takes no
+        // consent with it.
+        if outcome.is_err()
+            && matches!(self.storage.has_leave_intent(group), Ok(false))
+            && matches!(self.storage.leave_successor(group), Ok(None))
+        {
+            for (gift_wrap_id, inviter) in &ended {
+                let _ = self.storage.record_accept_intent(gift_wrap_id, inviter);
+            }
+        }
         drop(d);
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
@@ -5195,22 +5370,50 @@ impl CircleManager {
     /// be held unanswered, are kept and asked about again. While the rows'
     /// routing claims cannot be read nothing is forgotten: the route
     /// decision after a forget reads them.
-    fn forget_left_groups(&self, d: &mut Drive<'_>) {
+    fn forget_left_groups(&self, rx: &mut Receive<'_>) {
+        let Some(owed) = owed_joins(&self.host) else {
+            return;
+        };
+        // A leave ends the consents before it
+        // ([`Self::leave_circle_driven`]): one that stands is the later
+        // choice, whose accept did not live to end the leave a drive would
+        // now carry on.
+        for join in &owed {
+            if self.consented(join) {
+                let _ = self.end_earlier_leave(rx, &join.group_id);
+            }
+        }
         let Ok(kept) = self.storage.left_groups() else {
             return;
         };
+        // A join the user consented to whose row is still owed is a circle
+        // joined anew: it is kept, and let go of once its row stands.
         for group in kept {
+            if owed.iter().any(|join| join.group_id == group) {
+                continue;
+            }
             match self.storage.get_circle(&group) {
                 Ok(Some(_)) => {
                     let _ = self.storage.clear_left_group(&group);
                 }
-                Ok(None) => self.forget_left_group(d, &group),
+                Ok(None) => self.forget_left_group(rx, &group),
                 Err(_) => {}
             }
         }
     }
 
-    fn forget_left_group(&self, d: &mut Drive<'_>, group: &GroupId) {
+    /// Whether the user's accept of the Welcome that made `join` stands, and
+    /// the inviter it showed wrote it.
+    fn consented(&self, join: &OwedJoin) -> bool {
+        self.storage
+            .accept_intent_inviter(join.via_welcome.as_slice())
+            .is_ok_and(|inviter| {
+                inviter.is_some()
+                    && inviter.as_deref() == join.welcomer.as_ref().map(MemberId::as_slice)
+            })
+    }
+
+    fn forget_left_group(&self, d: &mut Receive<'_>, group: &GroupId) {
         let members: Vec<MemberId> = match d.group_record(group) {
             // The engine deleted the live state at the disband and keeps
             // the tombstone; a group it holds no record of is forgotten.
@@ -5232,32 +5435,81 @@ impl CircleManager {
             return;
         };
         if d.forget_group_local(&self.receive, group).is_ok() {
-            crate::relay::fanout::reroute(&***d, &self.host, &claims, group);
+            crate::relay::fanout::reroute(&**d, &self.host, &claims, group);
             let _ = self.storage.clear_left_group(group);
         }
     }
 
     /// Puts every group the session held at its open that no circle row
     /// names and no consented join is owed for on the left-groups list
-    /// (Security Rule 5), once per session. Unread, it is asked again.
-    fn mark_orphaned_groups(&self) {
+    /// (Security Rule 5), once per session. One that cannot be settled is
+    /// asked about again, with the others settled meanwhile.
+    ///
+    /// One already on the list, as every circle the user left is, is
+    /// settled as it stands and never named. While the list cannot be read
+    /// nothing is listed or named.
+    ///
+    /// One of them a relay was asked to take a Welcome of is never listed:
+    /// an invitee may hold that Welcome and join, so the group is kept and
+    /// given its row ([`Self::name_invited_group`]).
+    fn mark_orphaned_groups(&self, rx: &mut Receive<'_>) {
         if self.orphans_marked.load(Ordering::Acquire) {
             return;
         }
         let Some(owed) = owed_joins(&self.host) else {
             return;
         };
+        let Ok(left) = self.storage.left_groups() else {
+            return;
+        };
+        let mut all_settled = true;
         for group in self.host.groups_at_open() {
-            if owed.iter().any(|join| &join.group_id == group) {
+            if left.contains(group) || owed.iter().any(|join| &join.group_id == group) {
                 continue;
             }
-            match self.storage.get_circle(group) {
-                Ok(Some(_)) => {}
-                Ok(None) if self.storage.mark_left_group(group).is_ok() => {}
-                _ => return,
-            }
+            all_settled &= match self.storage.get_circle(group) {
+                Ok(Some(_)) => true,
+                // The engine keeps the tombstone, and no row is given it.
+                Ok(None)
+                    if rx
+                        .group_record(group)
+                        .is_ok_and(|record| record.disbanded.is_some()) =>
+                {
+                    true
+                }
+                Ok(None) => match welcome_reached_a_relay(rx, group) {
+                    Some(true) => self.name_invited_group(rx, group),
+                    Some(false) => self.storage.mark_left_group(group).is_ok(),
+                    None => false,
+                },
+                Err(_) => false,
+            };
         }
-        self.orphans_marked.store(true, Ordering::Release);
+        if all_settled {
+            self.orphans_marked.store(true, Ordering::Release);
+        }
+    }
+
+    /// Writes the row of a group this device founded and invited to that no
+    /// row names, from what the hold reads of it, its relays entered in the
+    /// contamination ledger first. Whether the row stands.
+    fn name_invited_group(&self, rx: &Receive<'_>, group: &GroupId) -> bool {
+        let Ok((circle, membership)) = Self::joined_circle_rows(&**rx, group, None) else {
+            return false;
+        };
+        if self
+            .record_contaminated(&circle.relays, ContaminationSource::CircleRouting)
+            .is_err()
+            || self
+                .storage
+                .record_joined_circle(&circle, &membership, &[])
+                .is_err()
+        {
+            return false;
+        }
+        self.route_against_rows(rx, group);
+        log::warn!("a circle whose invitations were sent had no row: its row is written");
+        true
     }
 
     /// The Rule 5 sweep in a full hold of its own: groups no row names are
@@ -5271,7 +5523,7 @@ impl CircleManager {
     /// swept.
     pub async fn sweep_orphaned_groups(&self) -> Result<()> {
         let mut d = self.full_hold().await?;
-        self.mark_orphaned_groups();
+        self.mark_orphaned_groups(&mut d);
         self.forget_left_groups(&mut d);
         Ok(())
     }
@@ -5318,9 +5570,17 @@ impl CircleManager {
             .receive(mode)
             .await
             .map_err(|_| CircleError::EngineHeld)?;
-        self.publishing()
+        // The relays a circle's routing names are entered in the
+        // contamination ledger before anything is sealed for them: a row its
+        // routing has outrun is moved here, and a move that fails seals
+        // nothing.
+        self.follow_routing_in(&*rx, group)?;
+        let sealed = self
+            .publishing()
             .seal_location(&mut rx, group, payload)
-            .await
+            .await;
+        drop(rx);
+        sealed
     }
 
     // ---------- Repair ----------
@@ -5465,7 +5725,7 @@ impl CircleManager {
         self.ensure_session().await;
         let publishing = self.publishing();
         let mut d = self.full_hold().await?;
-        self.mark_orphaned_groups();
+        self.mark_orphaned_groups(&mut d);
         self.forget_left_groups(&mut d);
         self.receive.seed_stall_from_retained(&mut d);
         let resumed = publishing.resume(&mut d).await;
@@ -5542,7 +5802,7 @@ impl CircleManager {
         let read = classify_own_slot(&answers, &own, &before);
         let mut d = self.full_hold().await?;
         // The pass sends whatever a live group owes, a row or none.
-        self.mark_orphaned_groups();
+        self.mark_orphaned_groups(&mut d);
         self.forget_left_groups(&mut d);
         let all_named = self.publishing().withdraw_unwanted_welcomes(&mut d);
         let _retracted = d
@@ -5550,15 +5810,16 @@ impl CircleManager {
             .await
             .map_err(CircleError::from_session)?;
         let ran = if all_named {
-            Some(d.run_maintenance(&self.receive).await)
+            // The pass folded what it did; its events are the rows' to keep.
+            let ran = d.run_maintenance(&self.receive).await;
+            Some(ran.map(|effects| drop(self.persist(&mut d, &effects.events))))
         } else {
             None
         };
         drop(d);
         self.after_maintenance().await;
         if let Some(ran) = ran {
-            // The pass folded what it did; its events are the rows' to keep.
-            let _ = self.persist(&ran.map_err(CircleError::from_session)?.events);
+            ran.map_err(CircleError::from_session)?;
         }
         let after = self
             .host
@@ -5832,73 +6093,47 @@ impl CircleManager {
 // ── The circle rows the session's send side reads and writes ────────────────
 
 impl CircleManager {
-    /// Each circle's roster once `events` are applied: the session's
-    /// snapshot of it, plus every member the batch adds and less every one it
-    /// removes, so a removal and that member's location in one batch are
-    /// judged together. Only the circles the batch carries a message for;
-    /// `None` for a roster that cannot be read, which declines nothing
-    /// (Security Rule 12).
-    fn rosters_after(&self, events: &[GroupEvent]) -> HashMap<GroupId, Option<HashSet<String>>> {
-        let mut rosters: HashMap<GroupId, Option<HashSet<String>>> =
-            self.host.read_groups(|groups| {
-                events
+    /// Each circle `events` carry a message for, as the hold `reads` is of
+    /// leaves it: a change any batch of the hold applied, this one's
+    /// included, is judged with the message.
+    fn batch_circles(
+        &self,
+        reads: &dyn RuntimeReads,
+        events: &[GroupEvent],
+    ) -> HashMap<GroupId, BatchCircle> {
+        let mut circles = HashMap::new();
+        for event in events {
+            let GroupEvent::MessageReceived { group_id, .. } = event else {
+                continue;
+            };
+            if circles.contains_key(group_id) {
+                continue;
+            }
+            let roster = reads.members(group_id).ok().map(|members| {
+                members
                     .iter()
-                    .filter_map(|event| match event {
-                        GroupEvent::MessageReceived { group_id, .. } => Some(group_id),
-                        _ => None,
-                    })
-                    .map(|group| {
-                        let roster = groups.member_pubkeys(group).ok();
-                        (group.clone(), roster.map(HashSet::from_iter))
-                    })
+                    .map(|member| hex::encode(member.id.as_slice()))
                     .collect()
             });
-        let hex = |member: &MemberId| hex::encode(member.as_slice());
-        for event in events {
-            match event {
-                GroupEvent::GroupStateChanged {
-                    group_id, change, ..
-                } => {
-                    let Some(Some(roster)) = rosters.get_mut(group_id) else {
-                        continue;
-                    };
-                    match change {
-                        GroupStateChange::MemberAdded { member } => {
-                            roster.insert(hex(member));
-                        }
-                        GroupStateChange::MemberRemoved { member }
-                        | GroupStateChange::MemberLeft { member } => {
-                            roster.remove(&hex(member));
-                        }
-                        _ => {}
-                    }
-                }
-                GroupEvent::GroupMemberLeavesRemoved {
-                    group_id,
-                    departed_members,
-                    ..
-                } => {
-                    if let Some(Some(roster)) = rosters.get_mut(group_id) {
-                        for member in departed_members {
-                            roster.remove(&hex(member));
-                        }
-                    }
-                }
-                _ => {}
-            }
+            // A leave the user asked for keeps its rows until it ends; a
+            // store that cannot say whether one was is not read as one.
+            let ended = reads
+                .group_record(group_id)
+                .is_ok_and(|record| record.removed)
+                && !matches!(self.storage.has_leave_intent(group_id), Ok(true));
+            circles.insert(group_id.clone(), BatchCircle { roster, ended });
         }
-        rosters
+        circles
     }
 
     /// Stores the peer location `event` carries, if it carries one this
-    /// device keeps. Whether its sender is still on the circle's roster:
-    /// `false` stores nothing, and the caller hands nothing of it on.
+    /// device keeps.
     fn persist_location(
         &self,
         event: &GroupEvent,
         own_hex: &str,
-        rosters: &HashMap<GroupId, Option<HashSet<String>>>,
-    ) -> bool {
+        circles: &HashMap<GroupId, BatchCircle>,
+    ) -> Persisted {
         let Some(LocationMessageResult::Location {
             sender_pubkey,
             content,
@@ -5906,23 +6141,31 @@ impl CircleManager {
             ..
         }) = crate::nostr::mls::location_result_from_event(event)
         else {
-            return true;
+            return Persisted::Stored;
         };
-        if rosters
+        if circles
             .get(&group_id)
-            .and_then(Option::as_ref)
-            .is_some_and(|roster| !roster.contains(&sender_pubkey))
+            .is_some_and(|circle| circle.declines(&sender_pubkey))
         {
-            return false;
+            return Persisted::Declined;
         }
         if sender_pubkey == own_hex {
-            return true;
+            return Persisted::Stored;
         }
-        let Some(nostr_group_id) = self.nostr_group_id_for(&group_id) else {
-            return true;
+        let nostr_group_id = match self.storage.get_circle(&group_id) {
+            Ok(Some(circle)) => circle.nostr_group_id,
+            // Its circle's row may yet be written: the fix waits for it.
+            Ok(None)
+                if owed_joins(&self.host)
+                    .is_none_or(|owed| owed.iter().any(|join| join.group_id == group_id)) =>
+            {
+                return Persisted::NotStored
+            }
+            Ok(None) => return Persisted::Stored,
+            Err(_) => return Persisted::NotStored,
         };
         let Ok(msg) = serde_json::from_str::<LocationMessage>(&content) else {
-            return true;
+            return Persisted::Stored;
         };
         let row = super::LastKnownLocation {
             nostr_group_id,
@@ -5936,24 +6179,188 @@ impl CircleManager {
             purge_after: 0, // recomputed authoritatively by upsert
             updated_at: chrono::Utc::now().timestamp(),
         };
-        if let Err(e) = self.upsert_last_known_location(&row) {
-            log::warn!("a peer location was not stored: {}", e.code());
+        match self.upsert_last_known_location(&row) {
+            Ok(()) => Persisted::Stored,
+            Err(e) => {
+                log::warn!("a peer location was not stored: {}", e.code());
+                Persisted::NotStored
+            }
         }
-        true
+    }
+
+    /// Stores what `events` carry for the circles, in the hold `rx` they are
+    /// judged in, and returns each event's own result, minus the fixes that
+    /// were declined. The ONE persist site every plane shares.
+    ///
+    /// * A location is stored for a sender the circle's roster names as the
+    ///   hold reads it, and declined for any other and for a circle another
+    ///   member removed this device from. A roster that cannot be read
+    ///   declines nothing (Security Rule 12).
+    /// * An output is acknowledged to the runtime only once its row is
+    ///   stored or it is declined: one whose row could not be written is
+    ///   handed back at the next open.
+    /// * A join the user consented to is given its circle, a disband clears
+    ///   what the circle no longer owes, and a removal of this device by
+    ///   another member deletes what the circle's members shared with it
+    ///   (D-REMOVED-PURGE), in this hold.
+    /// * A circle whose routing a commit of the batch moved has its row
+    ///   moved here, before the hold is released.
+    fn persist_batch(
+        &self,
+        rx: &mut Receive<'_>,
+        events: &[GroupEvent],
+    ) -> Vec<LocationMessageResult> {
+        self.retry_owed_purges();
+        if events.is_empty() {
+            return Vec::new();
+        }
+        let own = self.host.identity_pubkey().to_bytes();
+        let own_hex = hex::encode(own);
+        let circles = self.batch_circles(&**rx, events);
+        let mut handled: Vec<MessageId> = Vec::new();
+        let mut results = Vec::new();
+        for event in events {
+            match event {
+                GroupEvent::MessageReceived { message_id, .. } => {
+                    let kept = self.persist_location(event, &own_hex, &circles);
+                    if kept != Persisted::NotStored {
+                        handled.push(message_id.clone());
+                    }
+                    // One decision for both halves: a fix that is declined
+                    // is not handed on, or the caller's side would store it.
+                    if kept == Persisted::Declined {
+                        continue;
+                    }
+                }
+                GroupEvent::GroupJoined {
+                    group_id,
+                    via_welcome,
+                    welcomer,
+                    ..
+                } => {
+                    if self.record_unrecorded_join(rx, group_id, via_welcome, welcomer.as_ref()) {
+                        handled.push(via_welcome.clone());
+                    }
+                }
+                GroupEvent::GroupStateChanged {
+                    group_id,
+                    change: GroupStateChange::GroupDisbanded,
+                    ..
+                } => self.reconcile_disbanded(group_id),
+                // The row of a member this device's own commit removed is
+                // deleted by the next directory pass, which would otherwise
+                // only demote it.
+                GroupEvent::GroupStateChanged {
+                    actor: Some(actor),
+                    change: GroupStateChange::MemberRemoved { member },
+                    ..
+                } if actor.as_slice() == own.as_slice() => self
+                    .own_removals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(hex::encode(member.as_slice())),
+                GroupEvent::LocalGroupCopyTerminated {
+                    group_id,
+                    voluntary: false,
+                } => self.fold_removal(group_id),
+                GroupEvent::LocalGroupCopyRestored { group_id } => self.end_removal(group_id),
+                _ => {}
+            }
+            results.extend(crate::nostr::mls::location_result_from_event(event));
+        }
+        // Durable before the hold ends: a withdrawal is owed until a
+        // withdrawing pass completes, whatever becomes of this process.
+        if DirectoryReconcile::for_group_events(events)
+            == Some(DirectoryReconcile::RewriteWithdrawing)
+        {
+            if let Err(e) = self.storage.set_directory_withdrawal_owed(true) {
+                log::warn!("a directory withdrawal was not recorded: {}", e.code());
+            }
+        }
+        self.follow_routing_of(rx, events);
+        // Only now, with the rows committed.
+        crate::nostr::mls::acknowledge_outputs(rx, &self.host, &handled);
+        results
+    }
+
+    /// Moves the row of each circle `events` name onto the routing the hold
+    /// reads for it (O1). A move whose relays could not be entered in the
+    /// contamination ledger is not made: the routing reconcile of every
+    /// start, burst and sweep makes it again, and no location is sealed for
+    /// the circle before it stands ([`Self::seal_location_driven`]).
+    fn follow_routing_of(&self, rx: &Receive<'_>, events: &[GroupEvent]) {
+        let reads: &dyn RuntimeReads = &**rx;
+        let mut followed: Vec<&GroupId> = Vec::new();
+        for event in events {
+            if matches!(
+                event,
+                GroupEvent::MessageReceived { .. }
+                    | GroupEvent::AppMessageInvalidated { .. }
+                    | GroupEvent::TransportObjectResourceRefused { .. }
+            ) {
+                continue;
+            }
+            let group = crate::nostr::mls::event_group_id(event);
+            if followed.contains(&group) {
+                continue;
+            }
+            followed.push(group);
+            // A circle the runtime holds no routing for has none to follow.
+            if !matches!(
+                reads.app_component(group, NOSTR_ROUTING_COMPONENT_ID),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
+            // The route first, decided over what the rows hold: a plane's
+            // own fold routed the circle with no claim read.
+            self.route_against_rows(rx, group);
+            if let Err(e) = self.follow_routing_in(reads, group) {
+                log::warn!("a circle's row did not follow its routing: {}", e.code());
+            }
+        }
     }
 }
 
+/// A circle as the hold reads it once a batch is applied.
+struct BatchCircle {
+    /// Its members, hex; `None` when the roster could not be read.
+    roster: Option<HashSet<String>>,
+    /// Another member's commit removed this device from it.
+    ended: bool,
+}
+
+impl BatchCircle {
+    /// Whether a fix `sender` shared is neither kept nor handed on.
+    fn declines(&self, sender: &str) -> bool {
+        self.ended
+            || self
+                .roster
+                .as_ref()
+                .is_some_and(|roster| !roster.contains(sender))
+    }
+}
+
+/// What [`CircleManager::persist_location`] made of one message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Persisted {
+    /// Its row is written, or it is one Haven keeps no row for: the
+    /// account's own echo, a circle with no row, content that is no fix.
+    Stored,
+    /// Nothing of it is kept and nothing handed on.
+    Declined,
+    /// Its row could not be written, or its circle's could not be read or
+    /// is still owed: the output stays owed.
+    NotStored,
+}
+
 impl CircleRows for CircleManager {
-    fn persist(&self, events: &[GroupEvent]) -> Vec<LocationMessageResult> {
-        let own_hex = self.host.identity_pubkey().to_hex();
-        let rosters = self.rosters_after(events);
-        events
-            .iter()
-            // One roster decision for both halves: a fix that is not stored
-            // is not handed on either, or the caller's side would store it.
-            .filter(|event| self.persist_location(event, &own_hex, &rosters))
-            .filter_map(crate::nostr::mls::location_result_from_event)
-            .collect()
+    fn persist(&self, rx: &mut Receive<'_>, events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+        let handed = self.persist_batch(rx, events);
+        // A fix a call of this device's own replayed has no plane to stamp
+        // its arrival.
+        self.note_replayed_fixes(&handed);
+        handed
     }
 
     fn leave_asked_at(&self, group: &GroupId) -> std::result::Result<Option<u64>, RowsUnread> {
@@ -6111,6 +6518,15 @@ mod spine_tests {
 
     fn member(byte: u8) -> MemberId {
         MemberId::new(vec![byte; 32])
+    }
+
+    /// The hold a batch is persisted in.
+    async fn hold(manager: &CircleManager) -> Receive<'_> {
+        manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold")
     }
 
     fn location_from(group: &GroupId, sender: &MemberId, message: u8) -> GroupEvent {
@@ -6843,7 +7259,12 @@ mod spine_tests {
         assert!(rows.routing_claims().is_err());
         // Nothing is stored, and nothing but the store is consulted.
         let peer = member(0x33);
-        assert_eq!(rows.persist(&[location_from(&group, &peer, 1)]).len(), 1);
+        let mut rx = hold(&manager).await;
+        assert_eq!(
+            rows.persist(&mut rx, &[location_from(&group, &peer, 1)])
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -6861,8 +7282,10 @@ mod spine_tests {
         ];
         let peer_hex = hex::encode(peer.as_slice());
 
-        let first = manager.persist(&batch);
-        let replayed = manager.persist(&batch);
+        let mut rx = hold(&manager).await;
+        let first = manager.persist(&mut rx, &batch);
+        let replayed = manager.persist(&mut rx, &batch);
+        drop(rx);
 
         // The peer's fix has one row; this device's own echo and a circle
         // with no row have none.
@@ -6872,76 +7295,32 @@ mod spine_tests {
         assert_eq!(locations(&first), locations(&replayed));
     }
 
-    /// A fix is judged against the roster its batch leaves: a member the
-    /// batch adds is on it, one it removes is not, and a fix that is not
-    /// stored is not handed on either.
+    /// A fix is judged against the roster the hold reads, which is the one
+    /// its batch leaves: a roster event the batch merely carries admits
+    /// nobody, and a fix that is not stored is not handed on either.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_location_is_judged_against_the_roster_its_batch_leaves() {
         let (manager, _keys, _dir) = opened();
         let relay = ScriptedRelay::start();
         let group = founded(&manager, &relay).await;
-        let (stranger, joiner, leaver, departed, gone) = (
-            member(0x31),
-            member(0x32),
-            member(0x33),
-            member(0x34),
-            member(0x35),
-        );
-        let hex = |member: &MemberId| hex::encode(member.as_slice());
+        let stranger = member(0x31);
 
         let batch = [
             location_from(&group, &stranger, 1),
             roster_change(
                 &group,
                 GroupStateChange::MemberAdded {
-                    member: joiner.clone(),
+                    member: stranger.clone(),
                 },
             ),
-            location_from(&group, &joiner, 2),
-            roster_change(
-                &group,
-                GroupStateChange::MemberAdded {
-                    member: leaver.clone(),
-                },
-            ),
-            location_from(&group, &leaver, 3),
-            roster_change(
-                &group,
-                GroupStateChange::MemberLeft {
-                    member: leaver.clone(),
-                },
-            ),
-            roster_change(
-                &group,
-                GroupStateChange::MemberAdded {
-                    member: departed.clone(),
-                },
-            ),
-            location_from(&group, &departed, 4),
-            roster_change(
-                &group,
-                GroupStateChange::MemberRemoved {
-                    member: departed.clone(),
-                },
-            ),
-            roster_change(
-                &group,
-                GroupStateChange::MemberAdded {
-                    member: gone.clone(),
-                },
-            ),
-            location_from(&group, &gone, 5),
-            GroupEvent::GroupMemberLeavesRemoved {
-                group_id: group.clone(),
-                epoch: cgka_traits::types::EpochId(1),
-                leaves: Vec::new(),
-                departed_members: vec![gone.clone()],
-            },
+            location_from(&group, &stranger, 2),
         ];
-        let handed = manager.persist(&batch);
+        let mut rx = hold(&manager).await;
+        let handed = manager.persist(&mut rx, &batch);
+        drop(rx);
 
-        assert_eq!(stored_senders(&manager, &ROUTING), [hex(&joiner)]);
-        assert_eq!(locations(&handed), [hex(&joiner)]);
+        assert_eq!(stored_senders(&manager, &ROUTING), Vec::<String>::new());
+        assert_eq!(locations(&handed), Vec::<String>::new());
         // What is not a location is handed on whatever the roster says.
         let others = batch
             .iter()
@@ -6949,7 +7328,7 @@ mod spine_tests {
             .filter_map(crate::nostr::mls::location_result_from_event)
             .count();
         assert!(others > 0, "premise: the batch holds more than fixes");
-        assert_eq!(handed.len(), others + 1);
+        assert_eq!(handed.len(), others);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7142,13 +7521,17 @@ mod spine_tests {
             manager
                 .add_user_relay("wss://planted-added.example", RelayType::KeyPackage)
                 .expect("added");
-            let _ = manager.persist(&[location_from(&group, &member(0x43), 1)]);
+            let mut rx = hold(&manager).await;
+            let _ = manager.persist(&mut rx, &[location_from(&group, &member(0x43), 1)]);
+            drop(rx);
             let _ = manager.routing_claims();
             let _ = manager.circle_recovery(&group, DriveMode::FinishOnly).await;
             poison(&manager.storage);
             assert!(manager.refresh_own_endpoints().is_err());
             manager.relay_list_edited(RelayType::Inbox, None);
-            let _ = manager.persist(&[location_from(&group, &member(0x43), 2)]);
+            let mut rx = hold(&manager).await;
+            let _ = manager.persist(&mut rx, &[location_from(&group, &member(0x43), 2)]);
+            drop(rx);
             assert!(manager.mark_leave(&group, 1).is_err());
         }))
         .await;
@@ -10004,6 +10387,4151 @@ mod send_tests {
             welcomes(&alice.manager, &group).await,
             [WelcomeState::NotDeliverable]
         );
+    }
+}
+
+// ── The receive side's tests: persist, recovery, invitations, the directory ──
+//
+// A module of its own, outside `mod tests` below.
+#[cfg(test)]
+mod receive_tests {
+    use std::sync::atomic::AtomicI64;
+    use std::time::Duration;
+
+    use cgka_engine::ManualConvergenceClock;
+    use cgka_traits::{SystemWallClock, Timestamp, TransportDeliveryPlane, WallClock};
+
+    use super::*;
+    use crate::circle::relay_prefs::RelayType;
+    use crate::circle::types::CircleType;
+    use crate::nostr::mls::host_tests::{circle_request_at, HandUptime};
+    use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
+    use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
+    use crate::relay::maintenance::key_package_from_event;
+    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+
+    const ROUTING: [u8; 32] = [0x3c; 32];
+
+    /// The system's wall clock, moved by as many seconds as a test says.
+    #[derive(Default)]
+    struct Wall(AtomicI64);
+
+    impl Wall {
+        /// To `secs` of unix time, from where it runs on.
+        fn to(&self, secs: u64) {
+            let ahead = i64::try_from(secs).expect("a time")
+                - i64::try_from(SystemWallClock.now().0).expect("a time");
+            self.0.store(ahead, Ordering::Release);
+        }
+    }
+
+    impl WallClock for Wall {
+        fn now(&self) -> Timestamp {
+            Timestamp(
+                SystemWallClock
+                    .now()
+                    .0
+                    .saturating_add_signed(self.0.load(Ordering::Acquire)),
+            )
+        }
+
+        fn now_ms(&self) -> u64 {
+            SystemWallClock
+                .now_ms()
+                .saturating_add_signed(self.0.load(Ordering::Acquire) * 1_000)
+        }
+    }
+
+    /// An account on a device of its own. Its session reads `wall` for the
+    /// time and `window` for MDK's convergence window, which stands still
+    /// until a test moves it.
+    struct Device {
+        manager: CircleManager,
+        keys: Keys,
+        dir: tempfile::TempDir,
+        wall: Arc<Wall>,
+        uptime: Arc<HandUptime>,
+        window: Arc<ManualConvergenceClock>,
+    }
+
+    impl Device {
+        fn hex(&self) -> String {
+            self.keys.public_key().to_hex()
+        }
+
+        fn id(&self) -> MemberId {
+            member_id(&self.keys.public_key())
+        }
+
+        /// To `secs` on the wall, and past the spacing of the session's
+        /// maintenance passes.
+        fn to(&self, secs: u64) {
+            self.wall.to(secs);
+            self.uptime.advance(Duration::from_mins(1));
+        }
+    }
+
+    /// A manager over `dir`, opened as [`CircleManager::new_unencrypted`]
+    /// opens one, on the clocks given.
+    fn opened(
+        dir: &Path,
+        keys: &Keys,
+        wall: Arc<Wall>,
+        uptime: Arc<HandUptime>,
+        window: Arc<ManualConvergenceClock>,
+    ) -> CircleManager {
+        use crate::nostr::mls::{StorageConfig, TestOpening};
+        let storage =
+            Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).expect("the rows"));
+        let relays = Arc::new(RelayManager::new());
+        let host = SessionHost::open_for_test(TestOpening {
+            db_path: StorageConfig::new(dir).database_path(),
+            key: StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+            keys,
+            client: relays.publish_client().clone(),
+            latch: Arc::default(),
+            notes: storage.clone(),
+            marker: storage.clone(),
+            wall,
+            uptime,
+            entropy: Arc::new(marmot_session::OsEntropy),
+            convergence: Some(window),
+        })
+        .unwrap_or_else(|_| panic!("a session"));
+        CircleManager::over(dir, keys, storage, relays, Arc::new(host))
+    }
+
+    fn device() -> Device {
+        let dir = tempfile::tempdir().expect("a directory");
+        let keys = Keys::generate();
+        let wall = Arc::new(Wall::default());
+        let uptime = Arc::new(HandUptime::default());
+        let window = Arc::new(ManualConvergenceClock::new(0, SystemWallClock.now_ms()));
+        let manager = opened(
+            dir.path(),
+            &keys,
+            wall.clone(),
+            uptime.clone(),
+            window.clone(),
+        );
+        Device {
+            manager,
+            keys,
+            dir,
+            wall,
+            uptime,
+            window,
+        }
+    }
+
+    /// The same account in a new process, the session and the rows
+    /// reopened, with `between` run on the closed session store.
+    fn restarted_after(
+        device: Device,
+        between: impl FnOnce(&Path, &storage_sqlite::SqlCipherKey),
+    ) -> Device {
+        use crate::nostr::mls::StorageConfig;
+        let Device {
+            manager,
+            keys,
+            dir,
+            wall,
+            uptime,
+            window,
+        } = device;
+        drop(manager);
+        between(
+            &StorageConfig::new(dir.path()).database_path(),
+            &StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+        );
+        let manager = opened(
+            dir.path(),
+            &keys,
+            wall.clone(),
+            uptime.clone(),
+            window.clone(),
+        );
+        Device {
+            manager,
+            keys,
+            dir,
+            wall,
+            uptime,
+            window,
+        }
+    }
+
+    fn restarted(device: Device) -> Device {
+        restarted_after(device, |_, _| {})
+    }
+
+    fn endpoint(relay: &ScriptedRelay) -> TransportEndpoint {
+        TransportEndpoint(relay.url().to_owned())
+    }
+
+    async fn package_of(device: &Device) -> KeyPackage {
+        let minted = build_kp_maintenance_events(
+            device.manager.host(),
+            &device.keys,
+            &["wss://packages.example.com".to_owned()],
+            None,
+            None,
+        )
+        .await
+        .expect("a key package");
+        key_package_from_event(&minted.event).expect("a package")
+    }
+
+    fn row(manager: &CircleManager, group: &GroupId, routing_id: [u8; 32]) {
+        let circle = Circle {
+            mls_group_id: group.clone(),
+            nostr_group_id: routing_id,
+            display_name: "Test".to_owned(),
+            circle_type: CircleType::LocationSharing,
+            relays: Vec::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let membership = CircleMembership {
+            mls_group_id: group.clone(),
+            status: MembershipStatus::Accepted,
+            inviter_pubkey: None,
+            invited_at: 1,
+            responded_at: Some(1),
+        };
+        manager
+            .storage
+            .record_joined_circle(&circle, &membership, &[])
+            .expect("the row is kept");
+    }
+
+    /// A circle founded straight on the session with `members`, routed on
+    /// `relay`, and its row.
+    async fn founded(
+        manager: &CircleManager,
+        relay: &ScriptedRelay,
+        members: Vec<KeyPackage>,
+    ) -> GroupId {
+        let request = circle_request_at(ROUTING, &[endpoint(relay)], members);
+        let mut d = manager.host().drive().await.expect("a hold");
+        let (group, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        row(manager, &group, ROUTING);
+        crate::relay::fanout::reroute(&**d, manager.host(), &[], &group);
+        drop(d);
+        group
+    }
+
+    /// A location `sender` sent to `group`, as the runtime hands one back.
+    fn location_from(group: &GroupId, sender: &MemberId, message: u8) -> GroupEvent {
+        let fix = serde_json::to_string(&LocationMessage::new(48.2, 16.3)).expect("a fix");
+        let inner = serde_json::json!({
+            "kind": crate::nostr::KIND_LOCATION_UPDATE,
+            "content": fix,
+        });
+        GroupEvent::MessageReceived {
+            group_id: group.clone(),
+            message_id: MessageId::new(vec![message; 32]),
+            sender: sender.clone(),
+            sender_leaf_index: None,
+            epoch: cgka_traits::types::EpochId(0),
+            payload: inner.to_string().into_bytes(),
+            retention: None,
+            authority: None,
+            encrypted_media_secret: None,
+        }
+    }
+
+    /// The senders whose fix is stored under `routing_id`.
+    fn stored_senders(manager: &CircleManager, routing_id: &[u8; 32]) -> Vec<String> {
+        let mut senders: Vec<String> = manager
+            .storage
+            .snapshot_last_known_for_circle(routing_id, chrono::Utc::now().timestamp())
+            .expect("the rows are read")
+            .into_iter()
+            .map(|row| row.sender_pubkey)
+            .collect();
+        senders.sort();
+        senders
+    }
+
+    fn locations(results: &[LocationMessageResult]) -> Vec<String> {
+        results
+            .iter()
+            .filter_map(|result| match result {
+                LocationMessageResult::Location { sender_pubkey, .. } => {
+                    Some(sender_pubkey.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // ---------- Two devices and three ----------
+
+    /// The gift wraps `inbox` was sent, oldest first.
+    fn wraps(inbox: &ScriptedRelay) -> Vec<Event> {
+        inbox
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::GiftWrap)
+            .collect()
+    }
+
+    /// The circle's group messages `relay` was sent, oldest first.
+    fn messages(relay: &ScriptedRelay) -> Vec<Event> {
+        relay
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::MlsGroupMessage)
+            .collect()
+    }
+
+    /// Alice's circle on `relay`, founded with `invited`, each of whom is
+    /// sent their Welcome on an inbox of their own: the circle, and each
+    /// invitee's gift wrap in the order invited.
+    async fn invited(
+        alice: &Device,
+        relay: &ScriptedRelay,
+        invited: &[&Device],
+    ) -> (GroupId, Vec<Event>) {
+        let mut packages = Vec::new();
+        let mut inboxes = Vec::new();
+        for device in invited {
+            let inbox = ScriptedRelay::start();
+            alice
+                .manager
+                .host()
+                .routing()
+                .set_inbox(member_id(&device.keys.public_key()), vec![endpoint(&inbox)]);
+            packages.push(package_of(device).await);
+            inboxes.push(inbox);
+        }
+        let group = founded(&alice.manager, relay, packages).await;
+        let welcomes = inboxes
+            .iter()
+            .map(|inbox| {
+                let sent = wraps(inbox);
+                assert_eq!(sent.len(), 1, "premise: one Welcome reached the inbox");
+                sent[0].clone()
+            })
+            .collect();
+        (group, welcomes)
+    }
+
+    /// `device` shown the invitation `wrap` carries, and accepting it.
+    async fn joins(device: &Device, wrap: &Event) -> CircleWithMembers {
+        let _shown = device
+            .manager
+            .process_gift_wrapped_invitation(&device.keys, wrap)
+            .await
+            .expect("the invitation is shown");
+        device
+            .manager
+            .accept_invitation(&wrap.id)
+            .await
+            .expect("joined")
+    }
+
+    /// Alice's circle on a relay with Bob joined through his invitation.
+    async fn pair() -> (Device, Device, ScriptedRelay, GroupId) {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        let _circle = joins(&bob, &welcomes[0]).await;
+        (alice, bob, relay, group)
+    }
+
+    /// A location `device` seals for the circle now.
+    async fn fix_from(device: &Device, group: &GroupId) -> Event {
+        device
+            .manager
+            .seal_location_for_test(group, &LocationMessage::new(48.2, 16.3))
+            .await
+            .expect("sealed")
+            .0
+    }
+
+    /// Alice's removal of `member`: the commit as the circle's relay was
+    /// sent it.
+    async fn removal(
+        alice: &Device,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+        member: &Device,
+    ) -> Event {
+        let before = messages(relay).len();
+        let removed = alice
+            .manager
+            .remove_members_driven(group, &[member.hex()])
+            .await
+            .expect("removed");
+        assert!(
+            matches!(removed.status, EvolutionStatus::Confirmed),
+            "premise: the removal is confirmed"
+        );
+        let sent = messages(relay).split_off(before);
+        assert_eq!(sent.len(), 1, "premise: one commit");
+        sent[0].clone()
+    }
+
+    /// `event` taken in by `device` in the hold `rx` as a plane takes one
+    /// in: what the runtime handed back, stored by nothing yet.
+    async fn drained(device: &Device, rx: &mut Receive<'_>, event: &Event) -> Vec<GroupEvent> {
+        let taken = ingest(
+            rx,
+            device.manager.host(),
+            device.manager.receive_state(),
+            &VerifiedEvent::from_pool(event.clone()),
+            TransportDeliveryPlane::Group,
+            false,
+        )
+        .await;
+        match taken {
+            Ok(ScreenedIngest::Ingested(ingested)) => ingested.effects.events,
+            _ => panic!("premise: the event is handed to the runtime"),
+        }
+    }
+
+    // ---------- Persist ----------
+
+    /// A hold folds more than one batch. The session's snapshot is read
+    /// again only when a hold ends, so a batch is judged against what the
+    /// hold itself reads: a removal an earlier batch of the hold applied
+    /// declines the removed member's fix in a later one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_roster_change_in_an_earlier_batch_of_a_hold_is_seen_by_a_later_batchs_persist() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let bob_id = member_id(&bob.keys.public_key());
+        let bob_hex = bob.keys.public_key().to_hex();
+        let snapshot_lists_bob = || {
+            alice
+                .manager
+                .host()
+                .read_groups(|groups| groups.member_pubkeys(&group))
+                .is_ok_and(|members| members.contains(&bob_hex))
+        };
+
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let earlier = alice
+            .manager
+            .persist(&mut d, &[location_from(&group, &bob_id, 1)]);
+        assert_eq!(locations(&earlier), [bob_hex.as_str()], "premise: a member");
+        let removed = alice
+            .manager
+            .publishing()
+            .remove_members(&mut d, &group, vec![bob_id.clone()])
+            .await
+            .expect("removed");
+        assert!(matches!(removed.status, EvolutionStatus::Confirmed));
+        assert!(
+            snapshot_lists_bob(),
+            "premise: the snapshot is the one from before the hold"
+        );
+        alice
+            .manager
+            .storage
+            .remove_last_known_circle(&ROUTING)
+            .expect("the earlier fix is taken out");
+
+        let later = alice
+            .manager
+            .persist(&mut d, &[location_from(&group, &bob_id, 2)]);
+        drop(d);
+
+        assert_eq!(locations(&later), Vec::<String>::new());
+        assert_eq!(
+            stored_senders(&alice.manager, &ROUTING),
+            Vec::<String>::new()
+        );
+        assert!(!snapshot_lists_bob());
+    }
+
+    /// What a receive plane in `mode` does with `event`, MDK's convergence
+    /// window passed over it: the event ingested and its circle advanced in
+    /// one hold, then, the hold released, the batch handed to the manager
+    /// and the directory pass it asks for run. What the plane was handed.
+    async fn taken_in_as(
+        device: &Device,
+        group: &GroupId,
+        event: &Event,
+        mode: DriveMode,
+    ) -> Vec<LocationMessageResult> {
+        let host = device.manager.host();
+        let mut rx = host.receive(mode).await.expect("a hold");
+        let mut batch = drained(device, &mut rx, event).await;
+        device.window.advance_ms(10_000);
+        let advanced = device
+            .manager
+            .receive_state()
+            .advance(&mut rx, host, group, Duration::from_secs(5))
+            .await;
+        if let Ok(Ok(more)) = advanced {
+            let _folded = crate::nostr::mls::fold_effects(&rx, host, &more);
+            batch.extend(more.events);
+        }
+        drop(rx);
+        let handed = device.manager.persist_for_routing(&batch).await;
+        device.manager.note_inbound_group_events(&batch);
+        if let Some(verdict) = device.manager.directory_verdict_for_events(&batch) {
+            device
+                .manager
+                .reconcile_member_directory_best_effort(verdict)
+                .await;
+        }
+        handed
+    }
+
+    /// [`taken_in_as`] on a plane that only finishes.
+    async fn takes_in(
+        device: &Device,
+        group: &GroupId,
+        event: &Event,
+    ) -> Vec<LocationMessageResult> {
+        taken_in_as(device, group, event, DriveMode::FinishOnly).await
+    }
+
+    /// How many outputs the runtime still holds for `device` to store.
+    fn owed_outputs(device: &Device) -> usize {
+        device
+            .manager
+            .host()
+            .store()
+            .list_pending_application_events()
+            .expect("the outputs")
+            .len()
+    }
+
+    /// A fix of Bob's that Alice's runtime has handed out and nothing has
+    /// stored: the pair, their relay, the circle and the batch.
+    async fn an_unstored_fix() -> (Device, Device, ScriptedRelay, GroupId, Vec<GroupEvent>) {
+        let (alice, bob, relay, group) = pair().await;
+        let fix = fix_from(&bob, &group).await;
+        let mut rx = alice
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let batch = drained(&alice, &mut rx, &fix).await;
+        drop(rx);
+        assert!(
+            matches!(batch.as_slice(), [GroupEvent::MessageReceived { .. }]),
+            "premise: one location"
+        );
+        assert_eq!(owed_outputs(&alice), 1, "premise: the runtime holds it");
+        (alice, bob, relay, group, batch)
+    }
+
+    /// A location the runtime hands back at an open is judged against the
+    /// circle as it then stands: its sender, removed since the fix was
+    /// handed out, has nothing stored, and the output is settled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replayed_location_is_filtered_against_the_circles_current_roster() {
+        let (alice, bob, relay, group, _batch) = an_unstored_fix().await;
+        let _commit = removal(&alice, &relay, &group, &bob).await;
+        let alice = restarted(alice);
+        assert_eq!(owed_outputs(&alice), 1, "premise: handed back at the open");
+
+        alice.manager.recover_owed_outputs().await;
+
+        assert_eq!(
+            stored_senders(&alice.manager, &ROUTING),
+            Vec::<String>::new()
+        );
+        assert_eq!(owed_outputs(&alice), 0, "a declined fix is settled");
+    }
+
+    /// The same recovery stores the fix of a sender the circle still names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replayed_location_of_a_member_is_stored_and_acknowledged() {
+        let (alice, bob, _relay, _group, _batch) = an_unstored_fix().await;
+        let alice = restarted(alice);
+
+        alice.manager.recover_owed_outputs().await;
+
+        assert_eq!(stored_senders(&alice.manager, &ROUTING), [bob.hex()]);
+        assert_eq!(owed_outputs(&alice), 0);
+    }
+
+    /// A batch holding a member's fix and that member's removal stores
+    /// nothing for them and hands nothing of theirs on, whichever came
+    /// first: the batch is judged against the circle it leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_and_its_members_location_in_one_batch_store_nothing_for_them() {
+        for removal_first in [false, true] {
+            let (alice, bob, carol) = (device(), device(), device());
+            let relay = ScriptedRelay::start();
+            let (group, welcomes) = invited(&alice, &relay, &[&bob, &carol]).await;
+            let _bobs = joins(&bob, &welcomes[0]).await;
+            let _carols = joins(&carol, &welcomes[1]).await;
+            let fix = fix_from(&carol, &group).await;
+            let commit = removal(&alice, &relay, &group, &carol).await;
+
+            let host = bob.manager.host();
+            let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+            let location = drained(&bob, &mut rx, &fix).await;
+            assert!(
+                matches!(location.as_slice(), [GroupEvent::MessageReceived { .. }]),
+                "premise: her fix, drained while she is a member"
+            );
+            let _held = drained(&bob, &mut rx, &commit).await;
+            bob.window.advance_ms(10_000);
+            let applied = bob
+                .manager
+                .receive_state()
+                .advance(&mut rx, host, &group, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|_| panic!("advanced"))
+                .unwrap_or_else(|_| panic!("advanced"))
+                .events;
+            assert!(
+                applied.iter().any(|event| matches!(
+                    event,
+                    GroupEvent::GroupStateChanged {
+                        change: GroupStateChange::MemberRemoved { .. },
+                        ..
+                    }
+                )),
+                "premise: the removal is in the batch"
+            );
+            let batch: Vec<GroupEvent> = if removal_first {
+                applied.into_iter().chain(location).collect()
+            } else {
+                location.into_iter().chain(applied).collect()
+            };
+
+            let handed = bob.manager.persist(&mut rx, &batch);
+            drop(rx);
+
+            assert_eq!(locations(&handed), Vec::<String>::new());
+            assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+            assert_eq!(owed_outputs(&bob), 0, "the declined fix is settled");
+        }
+    }
+
+    /// An output is acknowledged to the runtime only once its row is stored
+    /// (Security Rule 12): while the row cannot be written the fix is still
+    /// handed on, nothing is acknowledged, and the next open hands it back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_whose_row_was_not_written_is_handed_back_at_the_next_open() {
+        let (alice, bob, _relay, _group, batch) = an_unstored_fix().await;
+        alice
+            .manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(
+                "CREATE TRIGGER refuse_fixes BEFORE INSERT ON last_known_locations \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("the trigger");
+
+        let handed = alice.manager.persist_for_routing(&batch).await;
+
+        assert_eq!(locations(&handed), [bob.hex()], "still shown this session");
+        assert_eq!(
+            stored_senders(&alice.manager, &ROUTING),
+            Vec::<String>::new()
+        );
+        assert_eq!(owed_outputs(&alice), 1, "not acknowledged");
+
+        alice
+            .manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch("DROP TRIGGER refuse_fixes;")
+            .expect("the trigger is dropped");
+        let alice = restarted(alice);
+        alice.manager.recover_owed_outputs().await;
+
+        assert_eq!(stored_senders(&alice.manager, &ROUTING), [bob.hex()]);
+        assert_eq!(owed_outputs(&alice), 0);
+    }
+
+    /// A batch a plane hands over once its hold is released is stored and
+    /// acknowledged in a hold of the manager's own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_a_plane_hands_over_is_stored_and_acknowledged() {
+        let (alice, bob, _relay, _group, batch) = an_unstored_fix().await;
+
+        let handed = alice.manager.persist_for_routing(&batch).await;
+
+        assert_eq!(locations(&handed), [bob.hex()]);
+        assert_eq!(stored_senders(&alice.manager, &ROUTING), [bob.hex()]);
+        assert_eq!(owed_outputs(&alice), 0);
+    }
+
+    /// With no hold to be had nothing is stored, acknowledged or handed on:
+    /// the fix is the next open's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_handed_over_while_no_hold_is_to_be_had_stores_nothing() {
+        let (alice, _bob, _relay, _group, batch) = an_unstored_fix().await;
+        alice.manager.host().outrun_for_test();
+
+        let handed = alice.manager.persist_for_routing(&batch).await;
+
+        assert_eq!(locations(&handed), Vec::<String>::new());
+        assert_eq!(
+            stored_senders(&alice.manager, &ROUTING),
+            Vec::<String>::new()
+        );
+        assert_eq!(owed_outputs(&alice), 1);
+    }
+
+    /// An open's recovery that no hold could run stays owed, and is made
+    /// before the next routing reconcile and before the next batch a plane
+    /// hands over: both precede any pass a plane runs next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recovery_no_hold_could_run_is_made_at_the_next_reconcile_or_batch() {
+        for by_reconcile in [true, false] {
+            let (alice, bob, _relay, _group, _batch) = an_unstored_fix().await;
+            let alice = restarted(alice);
+            alice.manager.host().outrun_for_test();
+
+            alice.manager.recover_owed_outputs().await;
+
+            assert_eq!(
+                stored_senders(&alice.manager, &ROUTING),
+                Vec::<String>::new(),
+                "premise: no hold was to be had"
+            );
+            assert!(
+                matches!(alice.manager.host().reopen_if_outrun().await, Ok(true)),
+                "premise: holds are to be had again"
+            );
+
+            if by_reconcile {
+                alice.manager.reconcile_routing().await;
+            } else {
+                let _handed = alice.manager.persist_for_routing(&[]).await;
+            }
+
+            assert_eq!(stored_senders(&alice.manager, &ROUTING), [bob.hex()]);
+            assert_eq!(owed_outputs(&alice), 0);
+
+            // Made once: a later reconcile takes no hold for it.
+            assert!(!alice.manager.recovery_owed.load(Ordering::Acquire));
+        }
+    }
+
+    /// A fix handed out before its circle's join has its row is kept owed
+    /// with the join, and stored by the open that writes the row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_of_a_join_still_owed_its_row_is_stored_once_the_row_stands() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        handed(&bob, &welcomes[0]).await;
+        bob.manager
+            .accept_and_die_for_test(&welcomes[0].id)
+            .await
+            .expect("joined");
+        let fix = fix_from(&alice, &group).await;
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let _batch = drained(&bob, &mut rx, &fix).await;
+        drop(rx);
+        let bob = restarted(bob);
+        assert_eq!(owed_outputs(&bob), 2, "premise: the join and the fix");
+        refuse(&bob.manager, "INSERT", "contaminated_relays");
+
+        bob.manager.recover_owed_outputs().await;
+
+        assert_eq!(owed_outputs(&bob), 2);
+        assert!(stored_senders(&bob.manager, &ROUTING).is_empty());
+
+        allow(&bob.manager, "INSERT", "contaminated_relays");
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), [alice.hex()]);
+        assert_eq!(owed_outputs(&bob), 0);
+    }
+
+    // ---------- Routing ----------
+
+    const MOVED: &str = "wss://moved.example.com";
+
+    fn exec(manager: &CircleManager, sql: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(sql)
+            .expect("the statement runs");
+    }
+
+    /// Every `op` (`INSERT` or `DELETE`) on `table` of the rows fails from
+    /// here on.
+    fn refuse(manager: &CircleManager, op: &str, table: &str) {
+        exec(
+            manager,
+            &format!(
+                "CREATE TRIGGER refuse_{op}_{table} BEFORE {op} ON {table} \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ),
+        );
+    }
+
+    fn allow(manager: &CircleManager, op: &str, table: &str) {
+        exec(manager, &format!("DROP TRIGGER refuse_{op}_{table};"));
+    }
+
+    fn ledger(manager: &CircleManager) -> Vec<String> {
+        manager
+            .storage
+            .list_contaminated_relays()
+            .expect("the ledger")
+    }
+
+    /// The relays a receive plane would ask for the circle.
+    async fn asked_relays(manager: &CircleManager, group: &GroupId) -> Vec<String> {
+        manager
+            .routable_circles()
+            .await
+            .expect("the circles")
+            .into_iter()
+            .find(|listed| listed.circle.mls_group_id == *group)
+            .map(|listed| listed.circle.relays)
+            .unwrap_or_default()
+    }
+
+    /// Alice's move of the circle onto [`MOVED`]: the commit as the
+    /// circle's relay was sent it.
+    async fn relay_change(alice: &Device, relay: &ScriptedRelay, group: &GroupId) -> Event {
+        let before = messages(relay).len();
+        let moved = alice
+            .manager
+            .update_circle_relays_driven(group, &[MOVED.to_owned()])
+            .await
+            .expect("moved");
+        assert!(
+            matches!(moved.status, EvolutionStatus::Confirmed),
+            "premise: the change is confirmed"
+        );
+        let sent = messages(relay).split_off(before);
+        assert_eq!(sent.len(), 1, "premise: one commit");
+        sent[0].clone()
+    }
+
+    /// What holds a location Bob would seal in a hold of `mode`.
+    async fn seal_held(device: &Device, group: &GroupId, mode: DriveMode) -> SendHeld {
+        let mut rx = device.manager.host().receive(mode).await.expect("a hold");
+        device.manager.publishing().send_held(&mut rx, group)
+    }
+
+    /// A peer admin's relay change is followed in the call that applies it:
+    /// on return the circle's row lists the new relays, so a plane asks them
+    /// at once, and the routing follow is woken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_in_a_batch_is_routable_on_return() {
+        use futures::FutureExt as _;
+        for foreground in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            let commit = relay_change(&alice, &relay, &group).await;
+            assert_ne!(asked_relays(&bob.manager, &group).await, [MOVED], "premise");
+            assert!(
+                bob.manager.routing_moved().now_or_never().is_none(),
+                "premise"
+            );
+
+            let mode = if foreground {
+                DriveMode::Full
+            } else {
+                DriveMode::FinishOnly
+            };
+            let _handed = taken_in_as(&bob, &group, &commit, mode).await;
+
+            assert_eq!(asked_relays(&bob.manager, &group).await, [MOVED]);
+            assert!(bob.manager.routing_moved().now_or_never().is_some());
+        }
+    }
+
+    /// The relays a peer admin moved the circle onto are in the
+    /// contamination ledger once the change is applied.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_admins_relay_change_enters_the_ledger() {
+        let (alice, bob, relay, group) = pair().await;
+        let commit = relay_change(&alice, &relay, &group).await;
+        assert!(!ledger(&bob.manager).contains(&MOVED.to_owned()), "premise");
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert!(ledger(&bob.manager).contains(&MOVED.to_owned()));
+    }
+
+    /// While the ledger cannot take the relays a peer admin moved the circle
+    /// onto, the circle's row stays where it was and no location is sealed
+    /// for it; the next routing reconcile that can write the entry moves the
+    /// row, and the circle seals again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_the_ledger_cannot_take_moves_no_row_and_seals_nothing() {
+        let (alice, bob, relay, group) = pair().await;
+        let commit = relay_change(&alice, &relay, &group).await;
+        let before = asked_relays(&bob.manager, &group).await;
+        refuse(&bob.manager, "INSERT", "contaminated_relays");
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert_eq!(asked_relays(&bob.manager, &group).await, before);
+        let fix = LocationMessage::new(48.2, 16.3);
+        let sealed = bob
+            .manager
+            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .await;
+        assert!(sealed.is_err(), "nothing is sealed for relays not recorded");
+
+        allow(&bob.manager, "INSERT", "contaminated_relays");
+        bob.manager.reconcile_routing().await;
+
+        assert_eq!(asked_relays(&bob.manager, &group).await, [MOVED]);
+        assert!(ledger(&bob.manager).contains(&MOVED.to_owned()));
+        let sealed = bob
+            .manager
+            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .await
+            .expect("answered");
+        assert!(matches!(sealed.seal, LocationSeal::Sealed { .. }));
+    }
+
+    /// A relay change applied away from the foreground moves the row in the
+    /// same call, and holds the circle's sends for the foreground: nothing
+    /// is sealed for the new relays before a full drive has followed them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_applied_in_the_background_holds_the_circles_sends_for_the_foreground() {
+        let (alice, bob, relay, group) = pair().await;
+        let commit = relay_change(&alice, &relay, &group).await;
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::FinishOnly).await,
+            SendHeld::Nothing,
+            "premise"
+        );
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert_eq!(asked_relays(&bob.manager, &group).await, [MOVED]);
+        let sealed = bob
+            .manager
+            .seal_location_driven(
+                &group,
+                &LocationMessage::new(48.2, 16.3),
+                DriveMode::FinishOnly,
+            )
+            .await
+            .expect("answered");
+        assert!(matches!(
+            sealed.seal,
+            LocationSeal::Deferred(SendHeld::AwaitsForeground)
+        ));
+    }
+
+    /// Alice's move of `group` onto the routing id `onto`, as an admin on
+    /// another client makes one: the commit as the circle's relay was sent
+    /// it.
+    async fn rotation(
+        alice: &Device,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+        onto: [u8; 32],
+    ) -> Event {
+        use crate::nostr::mls::types::{AppComponentData, SendIntent};
+        use cgka_traits::app_components::{encode_nostr_routing_v1, NostrRoutingV1};
+        let before = messages(relay).len();
+        let routing = NostrRoutingV1::new(onto, vec![relay.url().to_owned()]).expect("a routing");
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let made = d
+            .send_host_change(SendIntent::UpdateAppComponents {
+                group_id: group.clone(),
+                updates: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: encode_nostr_routing_v1(&routing).expect("encodes"),
+                }],
+            })
+            .await;
+        assert!(matches!(made, Ok(Ok(_))), "premise: the move is made");
+        drop(d);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        let sent = messages(relay).split_off(before);
+        assert_eq!(sent.len(), 1, "premise: one commit");
+        sent[0].clone()
+    }
+
+    /// A peer admin's move of a circle onto the routing id of another
+    /// circle this device holds is told as a collision in the call that
+    /// stores the batch: the row stays where it was, and nothing is sealed
+    /// for either circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peers_move_onto_another_circles_routing_id_holds_both() {
+        let (alice, bob, relay, group) = pair().await;
+        let wrap = another_invitation(&alice, &bob).await;
+        handed(&bob, &wrap).await;
+        let other = bob
+            .manager
+            .accept_invitation(&wrap.id)
+            .await
+            .expect("joined")
+            .circle;
+        assert_eq!(other.nostr_group_id, [0x4d; 32], "premise");
+        let commit = rotation(&alice, &relay, &group, other.nostr_group_id).await;
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert_eq!(
+            bob.manager
+                .host()
+                .notes()
+                .stands(&group, ChangeNote::RoutingCollision),
+            Some(true)
+        );
+        let row = bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .expect("a row");
+        assert_eq!(row.nostr_group_id, ROUTING);
+        for held in [&group, &other.mls_group_id] {
+            assert_eq!(
+                seal_held(&bob, held, DriveMode::Full).await,
+                SendHeld::RoutingCollision
+            );
+        }
+    }
+
+    /// The same when the id is one only a row holds: the other circle is
+    /// quarantined, so no route of its own says so, and the batch's persist
+    /// reads the rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peers_move_onto_a_routing_id_only_a_row_holds_is_held() {
+        use crate::nostr::mls::storage::{
+            openmls_group_keys_for_test, stash_openmls_group_state_for_test,
+        };
+        use crate::nostr::mls::StorageConfig;
+        let (alice, bob, relay, group) = pair().await;
+        let db = StorageConfig::new(bob.dir.path()).database_path();
+        let key = StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key"));
+        let before = openmls_group_keys_for_test(&db, &key).unwrap_or_else(|_| panic!("listed"));
+        let wrap = another_invitation(&alice, &bob).await;
+        handed(&bob, &wrap).await;
+        let other = bob
+            .manager
+            .accept_invitation(&wrap.id)
+            .await
+            .expect("joined")
+            .circle;
+        let bob = restarted_after(bob, |db, key| {
+            let joined: Vec<_> = openmls_group_keys_for_test(db, key)
+                .unwrap_or_else(|_| panic!("listed"))
+                .into_iter()
+                .filter(|held| !before.contains(held))
+                .collect();
+            assert_eq!(joined.len(), 1, "premise: the circle joined last");
+            stash_openmls_group_state_for_test(db, key, &joined[0])
+                .unwrap_or_else(|_| panic!("moved aside"));
+        });
+        assert!(
+            bob.manager
+                .host()
+                .read_groups(|groups| groups.quarantined_group_ids().contains(&other.mls_group_id)),
+            "premise: quarantined"
+        );
+        assert!(
+            !routed(&bob.manager, &other.mls_group_id),
+            "premise: unrouted"
+        );
+        let commit = rotation(&alice, &relay, &group, other.nostr_group_id).await;
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert_eq!(
+            bob.manager
+                .host()
+                .notes()
+                .stands(&group, ChangeNote::RoutingCollision),
+            Some(true)
+        );
+        assert!(!routed(&bob.manager, &group));
+        let row = bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .expect("a row");
+        assert_eq!(row.nostr_group_id, ROUTING);
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::RoutingCollision
+        );
+    }
+
+    // ---------- Removed by another member ----------
+
+    /// How many fixes the app would be shown for the circle.
+    fn shown(manager: &CircleManager) -> usize {
+        manager
+            .snapshot_last_known_for_circle(&ROUTING, chrono::Utc::now().timestamp())
+            .expect("the fixes")
+            .len()
+    }
+
+    /// Bob holding a fix of Alice's, and Alice's removal of him, which he
+    /// has not taken in.
+    async fn about_to_be_removed() -> (Device, Device, GroupId, Event) {
+        let (alice, bob, relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        let _handed = takes_in(&bob, &group, &fix).await;
+        assert_eq!(
+            stored_senders(&bob.manager, &ROUTING),
+            [alice.hex()],
+            "premise: her fix is kept"
+        );
+        assert_eq!(shown(&bob.manager), 1, "premise: and shown");
+        let commit = removal(&alice, &relay, &group, &bob).await;
+        (alice, bob, group, commit)
+    }
+
+    /// When another member removes this device from a circle, what the
+    /// circle's members shared with it is deleted in the call that takes
+    /// the removal in, and stays deleted after a restart (D-REMOVED-PURGE).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn being_removed_from_a_circle_deletes_its_members_positions_at_once_and_for_good() {
+        let (_alice, bob, group, commit) = about_to_be_removed().await;
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert!(
+            bob.manager
+                .host()
+                .read_groups(|groups| groups.removed(&group)),
+            "premise: the removal is applied"
+        );
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+        assert_eq!(shown(&bob.manager), 0);
+
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+        assert_eq!(shown(&bob.manager), 0);
+    }
+
+    /// A delete that fails is owed: nothing of the circle is shown
+    /// meanwhile, and it is made by the next routing reconcile or batch
+    /// that can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removals_delete_that_fails_is_owed_and_nothing_is_shown_until_it_is_made() {
+        for by_reconcile in [true, false] {
+            let (_alice, bob, group, commit) = about_to_be_removed().await;
+            refuse(&bob.manager, "DELETE", "last_known_locations");
+
+            let _handed = takes_in(&bob, &group, &commit).await;
+
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING).len(),
+                1,
+                "premise: the delete failed"
+            );
+            assert_eq!(shown(&bob.manager), 0);
+
+            allow(&bob.manager, "DELETE", "last_known_locations");
+            if by_reconcile {
+                bob.manager.reconcile_routing().await;
+            } else {
+                let mut rx = bob
+                    .manager
+                    .host()
+                    .receive(DriveMode::FinishOnly)
+                    .await
+                    .expect("a hold");
+                let _handed = bob.manager.persist(&mut rx, &[]);
+            }
+
+            assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+            assert_eq!(shown(&bob.manager), 0);
+        }
+    }
+
+    /// A delete still failing when the process ends is made by the next
+    /// open's recovery, and nothing is shown before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removals_delete_owed_at_a_restart_is_made_by_the_opens_recovery() {
+        let (_alice, bob, group, commit) = about_to_be_removed().await;
+        refuse(&bob.manager, "DELETE", "last_known_locations");
+        let _handed = takes_in(&bob, &group, &commit).await;
+        allow(&bob.manager, "DELETE", "last_known_locations");
+
+        let bob = restarted(bob);
+        assert_eq!(
+            stored_senders(&bob.manager, &ROUTING).len(),
+            1,
+            "premise: still kept"
+        );
+        assert_eq!(shown(&bob.manager), 0, "and not shown");
+
+        bob.manager.recover_owed_outputs().await;
+
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+    }
+
+    /// Between the hold that applies the removal and the manager's own,
+    /// which deletes, nothing of the circle is shown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_of_a_circle_is_shown_between_its_removal_and_the_delete() {
+        let (_alice, bob, group, commit) = about_to_be_removed().await;
+        let host = bob.manager.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let mut batch = drained(&bob, &mut rx, &commit).await;
+        bob.window.advance_ms(10_000);
+        let applied = bob
+            .manager
+            .receive_state()
+            .advance(&mut rx, host, &group, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|_| panic!("advanced"))
+            .unwrap_or_else(|_| panic!("advanced"));
+        batch.extend(applied.events);
+
+        drop(rx);
+
+        assert_eq!(
+            stored_senders(&bob.manager, &ROUTING).len(),
+            1,
+            "premise: nothing has been handed to the manager"
+        );
+        assert_eq!(shown(&bob.manager), 0);
+
+        let _handed = bob.manager.persist_for_routing(&batch).await;
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+    }
+
+    /// A fix one plane drained before the removal and hands over after
+    /// another plane has folded it is neither kept nor handed on, and its
+    /// output is settled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fix_handed_over_after_its_circles_removal_is_not_kept() {
+        let (alice, bob, relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let late = drained(&bob, &mut rx, &fix).await;
+        drop(rx);
+        assert!(
+            matches!(late.as_slice(), [GroupEvent::MessageReceived { .. }]),
+            "premise: one location, stored by nothing yet"
+        );
+        let commit = removal(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &commit).await;
+        assert!(
+            bob.manager
+                .host()
+                .read_groups(|groups| groups.removed(&group)),
+            "premise: the removal is applied"
+        );
+
+        let handed = bob.manager.persist_for_routing(&late).await;
+
+        assert!(locations(&handed).is_empty());
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+        assert_eq!(owed_outputs(&bob), 0);
+    }
+
+    /// The same while the circle is held for a routing collision: what its
+    /// id's traffic may be another circle's does not change whose the kept
+    /// positions are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_of_a_removed_circle_is_shown_while_a_collision_holds_it() {
+        let (_alice, bob, group, commit) = about_to_be_removed().await;
+        refuse(&bob.manager, "DELETE", "last_known_locations");
+        let _handed = takes_in(&bob, &group, &commit).await;
+        assert_eq!(
+            stored_senders(&bob.manager, &ROUTING).len(),
+            1,
+            "premise: the delete failed"
+        );
+
+        let _noted = bob
+            .manager
+            .host()
+            .notes()
+            .note(&group, ChangeNote::RoutingCollision);
+
+        assert!(
+            bob.manager
+                .circle_routed_by(&ROUTING)
+                .expect("read")
+                .is_none(),
+            "premise: held"
+        );
+        assert_eq!(shown(&bob.manager), 0);
+    }
+
+    /// The same however many circles name the routing id: the removed one is
+    /// found behind two that stand.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_of_a_removed_circle_is_shown_while_two_others_name_its_routing_id() {
+        let (_alice, bob, group, commit) = about_to_be_removed().await;
+        refuse(&bob.manager, "DELETE", "last_known_locations");
+        let _handed = takes_in(&bob, &group, &commit).await;
+        assert_eq!(
+            stored_senders(&bob.manager, &ROUTING).len(),
+            1,
+            "premise: the delete failed"
+        );
+        for other in [[1; 32], [2; 32]] {
+            row(&bob.manager, &GroupId::from_slice(&other), ROUTING);
+        }
+        // The removed circle's row, listed after the other two.
+        exec(
+            &bob.manager,
+            &format!(
+                "UPDATE circles SET id = 100 WHERE mls_group_id = X'{}';",
+                hex::encode(group.as_slice())
+            ),
+        );
+        assert_eq!(
+            bob.manager
+                .storage
+                .get_all_circles()
+                .expect("the circles")
+                .len(),
+            3,
+            "premise"
+        );
+
+        assert_eq!(shown(&bob.manager), 0);
+    }
+
+    // ---------- The member directory ----------
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    /// Where `pubkey_hex` stands in the member directory now.
+    fn directory_tier(manager: &CircleManager, pubkey_hex: &str) -> Option<DirectoryTier> {
+        manager
+            .ranked_directory_members(now())
+            .expect("the directory")
+            .into_iter()
+            .find(|entry| entry.pubkey_hex == pubkey_hex)
+            .map(|entry| entry.tier)
+    }
+
+    /// The account in a new process with `group` halted, as MDK leaves a
+    /// circle it can select no branch for.
+    fn restarted_halted(device: Device, group: &GroupId) -> Device {
+        restarted_after(device, |db, key| {
+            crate::nostr::mls::storage::set_group_unrecoverable_for_test(db, key, group, true)
+                .unwrap_or_else(|_| panic!("the circle is halted"));
+        })
+    }
+
+    /// Another member's removal of this device deletes that circle's
+    /// members from the directory with the batch that carries it: they are
+    /// not kept as recent contacts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn being_removed_from_a_circle_deletes_its_co_members_immediately() {
+        let (alice, bob, relay, group) = pair().await;
+        assert_eq!(
+            directory_tier(&bob.manager, &alice.hex()),
+            Some(DirectoryTier::Current),
+            "premise: the join listed her"
+        );
+        let commit = removal(&alice, &relay, &group, &bob).await;
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert_eq!(directory_tier(&bob.manager, &alice.hex()), None);
+        assert!(bob
+            .manager
+            .storage
+            .directory_sever_owed()
+            .expect("read")
+            .is_empty());
+    }
+
+    /// The delete is owed durably from the hold that stored the removal: a
+    /// process that ends before the directory pass makes it at the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removals_directory_delete_survives_a_restart_before_its_pass() {
+        let (alice, bob, relay, group) = pair().await;
+        let commit = removal(&alice, &relay, &group, &bob).await;
+        let host = bob.manager.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let mut batch = drained(&bob, &mut rx, &commit).await;
+        bob.window.advance_ms(10_000);
+        let applied = bob
+            .manager
+            .receive_state()
+            .advance(&mut rx, host, &group, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|_| panic!("advanced"))
+            .unwrap_or_else(|_| panic!("advanced"));
+        batch.extend(applied.events);
+        let _handed = bob.manager.persist(&mut rx, &batch);
+        drop(rx);
+        assert_eq!(
+            directory_tier(&bob.manager, &alice.hex()),
+            Some(DirectoryTier::Current),
+            "premise: no pass has run"
+        );
+
+        let bob = restarted(bob);
+        assert!(bob
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("reconciled"));
+
+        assert_eq!(directory_tier(&bob.manager, &alice.hex()), None);
+    }
+
+    /// The delete is owed once for a removal. A person met again elsewhere
+    /// since is not deleted by a later open; and once the circle is joined
+    /// again, another removal from it owes its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_owes_the_directory_delete_once_and_a_later_removal_its_own() {
+        let (alice, bob, relay, group) = pair().await;
+        let (commit, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &commit).await;
+        assert_eq!(
+            directory_tier(&bob.manager, &alice.hex()),
+            None,
+            "premise: the delete is made"
+        );
+        bob.manager
+            .storage
+            .sync_co_members(&[alice.hex()], now())
+            .expect("met again");
+
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+        assert!(bob
+            .manager
+            .storage
+            .directory_sever_owed()
+            .expect("read")
+            .is_empty());
+        assert!(bob
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("reconciled"));
+        assert!(directory_tier(&bob.manager, &alice.hex()).is_some());
+
+        let _circle = joins(&bob, &wrap).await;
+        assert_eq!(
+            directory_tier(&bob.manager, &alice.hex()),
+            Some(DirectoryTier::Current),
+            "premise: a co-member again"
+        );
+        let commit = removal(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &commit).await;
+        assert_eq!(directory_tier(&bob.manager, &alice.hex()), None);
+    }
+
+    /// A copy restored since it was ended ends that removal's mark, with
+    /// the batch that says so or at the next open: a later removal owes the
+    /// directory a delete of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restored_copy_ends_its_removals_mark() {
+        for by_batch in [true, false] {
+            let (_alice, bob, _relay, group) = pair().await;
+            let rows = &bob.manager.storage;
+            rows.fold_removal(&group).expect("marked");
+            rows.settle_directory_sever(std::slice::from_ref(&group))
+                .expect("settled");
+
+            if by_batch {
+                let restored = GroupEvent::LocalGroupCopyRestored {
+                    group_id: group.clone(),
+                };
+                let _handed = bob.manager.persist_for_routing(&[restored]).await;
+            } else {
+                bob.manager.recover_owed_outputs().await;
+            }
+
+            rows.fold_removal(&group).expect("marked");
+            assert_eq!(rows.directory_sever_owed().expect("read"), [group]);
+        }
+    }
+
+    /// What ends this device's copy decides what becomes of the circle's
+    /// members in the directory: a copy another member's commit ended
+    /// deletes them, and one ended by a leave the user asked for keeps them
+    /// as recent contacts for the ordinary window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminated_copy_severs_or_demotes_by_voluntary() {
+        for asked_to_leave in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            let commit = removal(&alice, &relay, &group, &bob).await;
+            let host = bob.manager.host();
+            let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+            let mut batch = drained(&bob, &mut rx, &commit).await;
+            bob.window.advance_ms(10_000);
+            let applied = bob
+                .manager
+                .receive_state()
+                .advance(&mut rx, host, &group, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|_| panic!("advanced"))
+                .unwrap_or_else(|_| panic!("advanced"));
+            batch.extend(applied.events);
+            drop(rx);
+            let mut ended = 0;
+            for event in &mut batch {
+                if let GroupEvent::LocalGroupCopyTerminated { voluntary, .. } = event {
+                    assert!(!*voluntary, "premise: he never asked to leave");
+                    *voluntary = asked_to_leave;
+                    ended += 1;
+                }
+            }
+            assert_eq!(ended, 1, "premise: the batch ends his copy");
+
+            let _handed = bob.manager.persist_for_routing(&batch).await;
+            assert!(bob
+                .manager
+                .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+                .await
+                .expect("reconciled"));
+
+            let kept = if asked_to_leave {
+                Some(DirectoryTier::Recent)
+            } else {
+                None
+            };
+            assert_eq!(directory_tier(&bob.manager, &alice.hex()), kept);
+        }
+    }
+
+    /// A batch in which the engine withdraws state it had handed out owes
+    /// the directory a withdrawing pass from the hold that stored it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_that_withdraws_state_owes_the_directory_its_pass_durably() {
+        let (alice, _bob, _relay, group) = pair().await;
+        let withdrawn = GroupEvent::AppMessageInvalidated {
+            group_id: group,
+            message_id: MessageId::new(vec![7; 32]),
+            epoch: cgka_traits::types::EpochId(1),
+            reason: cgka_traits::engine::AppMessageInvalidationReason::LosingBranch,
+            decrypted_payload_ref: None,
+        };
+        assert!(!alice
+            .manager
+            .storage
+            .directory_withdrawal_owed()
+            .expect("read"));
+
+        let _handed = alice.manager.persist_for_routing(&[withdrawn]).await;
+
+        let alice = restarted(alice);
+        assert!(alice
+            .manager
+            .storage
+            .directory_withdrawal_owed()
+            .expect("read"));
+    }
+
+    /// The roster is acted on only while the circle is settled: not while a
+    /// commit of this device's waits for its relays, and not while the
+    /// engine holds input it has not taken in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_converged_roster_is_withheld_while_a_commit_is_pending_or_input_is_held() {
+        let (alice, bob, relay, group) = pair().await;
+        let settled = |manager: &CircleManager| {
+            matches!(
+                manager.converged_roster(&group),
+                Ok(ConvergedRoster::Converged { removed: false, .. })
+            )
+        };
+        let withheld = |manager: &CircleManager| {
+            matches!(
+                manager.converged_roster(&group),
+                Ok(ConvergedRoster::NotConverged)
+            )
+        };
+        assert!(settled(&alice.manager) && settled(&bob.manager), "premise");
+
+        // Input held: a commit inside MDK's convergence window.
+        let commit = relay_change(&alice, &relay, &group).await;
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let _held = drained(&bob, &mut rx, &commit).await;
+        drop(rx);
+        assert!(withheld(&bob.manager));
+        assert!(!bob
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("answered"));
+        let _handed = takes_in(&bob, &group, &commit).await;
+        assert!(settled(&bob.manager));
+
+        // A commit of this device's own that no relay has acknowledged.
+        relay.on_publish(|_| Verdict::HangUp);
+        let pending = alice
+            .manager
+            .remove_members_driven(&group, &[bob.hex()])
+            .await
+            .expect("asked");
+        assert!(
+            matches!(pending.status, EvolutionStatus::Unresolved),
+            "premise: the removal waits for its relay"
+        );
+        assert!(withheld(&alice.manager));
+        assert!(!alice
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("answered"));
+    }
+
+    /// A circle the runtime holds at no settled epoch has no roster to act
+    /// on. The state planted is the halted one, the only unsettled state a
+    /// test can make stand on cue.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recovering_circle_has_no_converged_roster() {
+        let (_alice, bob, _relay, group) = pair().await;
+        let bob = restarted_halted(bob, &group);
+
+        assert!(matches!(
+            bob.manager.converged_roster(&group),
+            Ok(ConvergedRoster::NotConverged)
+        ));
+        let absent = GroupId::from_slice(&[0x55; 32]);
+        assert!(matches!(
+            bob.manager.converged_roster(&absent),
+            Ok(ConvergedRoster::Absent)
+        ));
+    }
+
+    /// A halted circle answers with the roster of its last settled epoch.
+    /// The directory pass leaves it out, and still completes: its members
+    /// stop reading as present and age out on the ordinary window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unrecoverable_circle_stops_re_stamping_its_members() {
+        let (alice, bob, _relay, group) = pair().await;
+        assert_eq!(
+            directory_tier(&bob.manager, &alice.hex()),
+            Some(DirectoryTier::Current),
+            "premise"
+        );
+        let bob = restarted_halted(bob, &group);
+        assert_eq!(
+            bob.manager.unrecoverable_circles().await,
+            [ROUTING],
+            "premise: the circle reads halted"
+        );
+
+        assert!(bob
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("reconciled"));
+
+        assert_eq!(
+            directory_tier(&bob.manager, &alice.hex()),
+            Some(DirectoryTier::Recent)
+        );
+    }
+
+    /// A removal deletes its member's directory row before it is staged. One
+    /// its relay refuses leaves the member in the circle, and the directory
+    /// pass lists them again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_removal_leaves_its_member_in_the_directory() {
+        let (alice, bob, relay, group) = pair().await;
+        assert!(alice
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("reconciled"));
+        assert_eq!(
+            directory_tier(&alice.manager, &bob.hex()),
+            Some(DirectoryTier::Current),
+            "premise"
+        );
+        relay.on_publish(|_| Verdict::Refuse("auth-required: members only".to_owned()));
+        relay.accept_auth();
+
+        let refused = alice
+            .manager
+            .remove_members_driven(&group, &[bob.hex()])
+            .await
+            .expect("answered");
+        assert!(
+            matches!(refused.status, EvolutionStatus::RolledBack),
+            "premise: the removal was refused and undone"
+        );
+        alice
+            .manager
+            .storage
+            .delete_directory_member(&bob.hex())
+            .expect("as the removal left it before it was staged");
+        assert!(alice
+            .manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+            .await
+            .expect("reconciled"));
+
+        assert_eq!(
+            directory_tier(&alice.manager, &bob.hex()),
+            Some(DirectoryTier::Current)
+        );
+    }
+
+    // ---------- Invitations ----------
+
+    const NOW_MS: u64 = 1_900_000_000_000;
+
+    /// The groups the runtime holds live.
+    async fn live(manager: &CircleManager) -> Vec<GroupId> {
+        let rx = manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        rx.live_group_ids()
+            .unwrap_or_else(|_| panic!("the groups are listed"))
+    }
+
+    fn held_invitations(manager: &CircleManager) -> usize {
+        manager.get_pending_invitations().expect("read").len()
+    }
+
+    async fn handed(device: &Device, wrap: &Event) {
+        let _shown = device
+            .manager
+            .process_gift_wrapped_invitation(&device.keys, wrap)
+            .await
+            .expect("the invitation is shown");
+    }
+
+    /// A circle of `founder`'s on `routing`, founded with `package` of
+    /// `member`'s: the gift wrap the member's inbox is sent.
+    async fn invitation_with(
+        founder: &Device,
+        member: &Device,
+        package: KeyPackage,
+        routing: [u8; 32],
+    ) -> Event {
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        founder
+            .manager
+            .host()
+            .routing()
+            .set_inbox(member.id(), vec![endpoint(&inbox)]);
+        let request = circle_request_at(routing, &[endpoint(&relay)], vec![package]);
+        let mut d = founder.manager.host().drive().await.expect("a hold");
+        let (circle, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        row(&founder.manager, &circle, routing);
+        drop(d);
+        let sent = wraps(&inbox);
+        assert_eq!(sent.len(), 1, "premise: one Welcome reached the inbox");
+        sent[0].clone()
+    }
+
+    /// Another circle of Alice's, on a routing id of its own, that she
+    /// invites Bob to: his gift wrap.
+    async fn another_invitation(alice: &Device, bob: &Device) -> Event {
+        invitation_with(alice, bob, package_of(bob).await, [0x4d; 32]).await
+    }
+
+    /// Alice removing Bob and inviting him again while his device still
+    /// holds its copy: the removal, and the new invitation's gift wrap.
+    async fn invited_again(
+        alice: &Device,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+        bob: &Device,
+    ) -> (Event, Event) {
+        let removal = removal(alice, relay, group, bob).await;
+        let inbox = ScriptedRelay::start();
+        let invitee = (bob.id(), package_of(bob).await, vec![endpoint(&inbox)]);
+        let made = alice
+            .manager
+            .add_with(group, vec![invitee])
+            .await
+            .expect("invited");
+        assert!(
+            matches!(made.status, EvolutionStatus::Confirmed),
+            "premise: the invite is confirmed"
+        );
+        let sent = wraps(&inbox);
+        assert_eq!(sent.len(), 1, "premise: one Welcome reached the inbox");
+        (removal, sent[0].clone())
+    }
+
+    /// The Welcome in `wrap`, sealed and wrapped for `device` again by
+    /// `sender`, its tags as `retagged` leaves them. The Welcome stays
+    /// unsigned.
+    async fn wrapped_again(
+        device: &Device,
+        sender: &Keys,
+        wrap: &Event,
+        retagged: impl FnOnce(Vec<nostr::prelude::Tag>) -> Vec<nostr::prelude::Tag>,
+    ) -> Event {
+        use nostr::nips::nip59::GiftWrapBuilder;
+        use nostr::prelude::{FinalizeEvent, UnsignedEvent};
+        let welcome = crate::nostr::giftwrap::unwrap_welcome(&device.keys, wrap)
+            .await
+            .unwrap_or_else(|_| panic!("the Welcome is unwrapped"));
+        let rumor = UnsignedEvent::new(
+            sender.public_key(),
+            welcome.rumor.created_at,
+            welcome.rumor.kind,
+            retagged(welcome.rumor.tags.iter().cloned().collect()),
+            welcome.rumor.content.clone(),
+        );
+        GiftWrapBuilder::new(device.keys.public_key(), rumor)
+            .finalize(sender)
+            .expect("wrapped")
+    }
+
+    /// [`wrapped_again`] whole: an invitation shown as `sender`'s for a
+    /// circle they did not write the Welcome of.
+    async fn forwarded(device: &Device, sender: &Keys, wrap: &Event) -> Event {
+        wrapped_again(device, sender, wrap, |tags| tags).await
+    }
+
+    /// The relays of a joined circle are in the contamination ledger before
+    /// its row is written: a join the ledger cannot take writes no row and
+    /// keeps its invitation, and the next accept that can records both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_the_ledger_cannot_take_writes_no_row_until_it_can() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        handed(&bob, &welcomes[0]).await;
+        assert!(
+            !ledger(&bob.manager).contains(&relay.url().to_owned()),
+            "premise"
+        );
+        refuse(&bob.manager, "INSERT", "contaminated_relays");
+
+        let refused = bob.manager.accept_invitation(&welcomes[0].id).await;
+
+        assert!(refused.is_err());
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_none());
+        assert!(asked_relays(&bob.manager, &group).await.is_empty());
+        assert_eq!(held_invitations(&bob.manager), 1);
+
+        allow(&bob.manager, "INSERT", "contaminated_relays");
+        let joined = bob
+            .manager
+            .accept_invitation(&welcomes[0].id)
+            .await
+            .expect("joined");
+
+        assert_eq!(joined.circle.relays, [relay.url()]);
+        assert!(ledger(&bob.manager).contains(&relay.url().to_owned()));
+        assert_eq!(held_invitations(&bob.manager), 0);
+    }
+
+    /// A join is consented to as the invitation of who sent it. One whose
+    /// Welcome another member wrote is undone in the accept's own hold:
+    /// no circle is kept, nothing of it stays owed, and the invitation is
+    /// answered as needing a new one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_whose_welcome_its_sender_did_not_write_is_undone() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        let sender = Keys::generate();
+        let wrap = forwarded(&bob, &sender, &welcomes[0]).await;
+        handed(&bob, &wrap).await;
+
+        let refused = bob.manager.accept_invitation(&wrap.id).await;
+
+        assert!(matches!(refused, Err(CircleError::NeedsNewInvite)));
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_none());
+        assert!(asked_relays(&bob.manager, &group).await.is_empty());
+        assert_eq!(held_invitations(&bob.manager), 0);
+        assert_eq!(owed_outputs(&bob), 0);
+        assert_eq!(directory_tier(&bob.manager, &alice.hex()), None);
+    }
+
+    /// The same of a join an accept made and did not live to record: the
+    /// next accept of that invitation undoes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_made_before_its_accept_ended_is_undone_by_the_next_accept() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        let wrap = forwarded(&bob, &Keys::generate(), &welcomes[0]).await;
+        handed(&bob, &wrap).await;
+        bob.manager
+            .accept_and_die_for_test(&wrap.id)
+            .await
+            .expect("joined");
+        assert!(live(&bob.manager).await.contains(&group), "premise: joined");
+
+        let refused = bob.manager.accept_invitation(&wrap.id).await;
+
+        assert!(matches!(refused, Err(CircleError::NeedsNewInvite)));
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_none());
+        assert_eq!(held_invitations(&bob.manager), 0);
+        assert_eq!(owed_outputs(&bob), 0);
+    }
+
+    /// And when the process ended between that join and its record, the
+    /// next open's recovery undoes it: no circle is written for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_made_before_a_restart_is_undone_by_the_opens_recovery() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        let wrap = forwarded(&bob, &Keys::generate(), &welcomes[0]).await;
+        handed(&bob, &wrap).await;
+        bob.manager
+            .accept_and_die_for_test(&wrap.id)
+            .await
+            .expect("joined");
+        let bob = restarted(bob);
+        assert!(live(&bob.manager).await.contains(&group), "premise: joined");
+
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_none());
+        assert_eq!(owed_outputs(&bob), 0);
+    }
+
+    /// The same of a Welcome that joins anew a circle this device was
+    /// removed from: the row the ended copy left goes with what it kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_undone_join_of_a_circle_joined_before_leaves_no_row_of_it() {
+        let (alice, bob, relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        let _handed = takes_in(&bob, &group, &fix).await;
+        let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &removal).await;
+        assert!(
+            bob.manager
+                .storage
+                .get_circle(&group)
+                .expect("read")
+                .is_some(),
+            "premise: the ended copy's row stands"
+        );
+        let wrap = forwarded(&bob, &Keys::generate(), &wrap).await;
+        handed(&bob, &wrap).await;
+
+        let refused = bob.manager.accept_invitation(&wrap.id).await;
+
+        assert!(matches!(refused, Err(CircleError::NeedsNewInvite)));
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_none());
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), Vec::<String>::new());
+        assert_eq!(held_invitations(&bob.manager), 0);
+        assert_eq!(owed_outputs(&bob), 0);
+    }
+
+    /// A circle this device left is kept while an invitation from one of
+    /// its members is held unanswered, and forgotten in the call that
+    /// declines that invitation (Security Rule 5).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_circle_kept_for_a_held_invitation_is_forgotten_when_that_invitation_is_declined(
+    ) {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        let (alice, bob, _relay, group) = pair().await;
+        let wrap = another_invitation(&alice, &bob).await;
+        handed(&bob, &wrap).await;
+        let asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        assert_eq!(asked.status, LeaveStatus::Proposed, "premise");
+        let ended = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed, "premise");
+        assert!(
+            live(&bob.manager).await.contains(&group),
+            "premise: kept for the invitation held"
+        );
+
+        bob.manager
+            .decline_invitation(&wrap.id)
+            .await
+            .expect("declined");
+
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(!routed(&bob.manager, &group));
+        assert!(bob.manager.storage.left_groups().expect("read").is_empty());
+    }
+
+    /// The same circle is let go of, not forgotten, when the invitation
+    /// held is one to that circle and the user accepts it: the join's row
+    /// is written in the hold that asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_circle_joined_anew_is_let_go_of_and_keeps_its_state() {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        let (alice, bob, relay, group) = pair().await;
+        let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        let asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        assert_eq!(asked.status, LeaveStatus::Proposed, "premise");
+        let _handed = takes_in(&bob, &group, &removal).await;
+        let ended = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed, "premise");
+        assert_eq!(
+            bob.manager.storage.left_groups().expect("read"),
+            std::slice::from_ref(&group),
+            "premise: kept for the invitation held"
+        );
+
+        let joined = bob.manager.accept_invitation(&wrap.id).await;
+
+        assert!(joined.is_ok());
+        assert!(live(&bob.manager).await.contains(&group));
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_some());
+        assert!(bob.manager.storage.left_groups().expect("read").is_empty());
+    }
+
+    /// A Welcome for a circle this device still holds a copy of joins
+    /// nothing until the user confirms. Declined, it is declined in MDK:
+    /// the copy stands, no offer is left, and the same gift wrap handed in
+    /// again shows nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_rejoin_is_declined_in_mdk_and_not_offered_again() {
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        let held = bob.manager.accept_invitation(&wrap.id).await;
+        assert!(
+            matches!(held, Err(CircleError::RejoinConfirmationRequired)),
+            "premise: the join waits for the user's confirmation"
+        );
+        let offers = bob
+            .manager
+            .rejoin_offers_for_invitation(&wrap.id)
+            .await
+            .expect("offers");
+        assert_eq!(offers.len(), 1, "premise: one offer");
+
+        bob.manager
+            .decline_group_rejoin(&wrap.id)
+            .await
+            .expect("declined");
+
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let left = rx
+            .local(None, |rt| rt.pending_group_rejoins_for(&group))
+            .unwrap_or_else(|_| panic!("the offers are listed"));
+        drop(rx);
+        assert!(left.is_empty());
+        assert_eq!(held_invitations(&bob.manager), 0);
+        let again = bob
+            .manager
+            .process_gift_wrapped_invitation(&bob.keys, &wrap)
+            .await;
+        assert!(matches!(again, Err(CircleError::AlreadyProcessed)));
+        assert!(live(&bob.manager).await.contains(&group));
+        assert!(bob
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_some());
+    }
+
+    /// Confirmed, the same offer joins the circle anew: its row follows the
+    /// new copy, its relays are in the ledger, and the invitation is
+    /// answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_rejoin_joins_the_circle_anew() {
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        let _held = bob.manager.accept_invitation(&wrap.id).await;
+        let offers = bob
+            .manager
+            .rejoin_offers_for_invitation(&wrap.id)
+            .await
+            .expect("offers");
+        assert_eq!(offers.len(), 1, "premise: one offer");
+
+        let rejoined = bob
+            .manager
+            .confirm_group_rejoin(&wrap.id, &offers[0].local_state_token)
+            .await
+            .expect("rejoined");
+
+        assert_eq!(rejoined.circle.mls_group_id, group);
+        assert_eq!(held_invitations(&bob.manager), 0);
+        assert!(
+            !bob.manager
+                .host()
+                .read_groups(|groups| groups.removed(&group)),
+            "the copy joined anew is a member's"
+        );
+        assert_eq!(asked_relays(&bob.manager, &group).await, [relay.url()]);
+    }
+
+    // ---------- KeyPackage retention (K2) ----------
+
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+
+    /// A relay `device` publishes its `KeyPackage` to and reads its slot
+    /// from.
+    fn own_relay(device: &Device) -> ScriptedRelay {
+        let own = ScriptedRelay::start();
+        own.serve_kept();
+        device
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        own
+    }
+
+    fn key_packages_on(relay: &ScriptedRelay) -> Vec<Event> {
+        relay
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::Custom(KIND_MARMOT_KEY_PACKAGE))
+            .collect()
+    }
+
+    async fn tick(device: &Device) {
+        let _outcome = device.manager.maintain_key_package().await.expect("ticked");
+    }
+
+    /// When MDK replaces the device's current package, and when each
+    /// package it keeps past its replacement was replaced: unix seconds.
+    async fn schedule(device: &Device) -> (Option<u64>, Vec<u64>) {
+        let record = device
+            .manager
+            .host()
+            .reading()
+            .await
+            .expect("a runtime")
+            .key_package_maintenance_status()
+            .ok()
+            .flatten()
+            .expect("a record");
+        let replaced = record
+            .retained_private_material
+            .iter()
+            .map(|kept| kept.replaced_at.0)
+            .collect();
+        (record.refresh_at.map(|at| at.0), replaced)
+    }
+
+    /// Bob, his own relay, and his first published `KeyPackage`.
+    async fn publishing_a_key_package() -> (Device, ScriptedRelay, Event) {
+        let bob = device();
+        let own = own_relay(&bob);
+        tick(&bob).await;
+        let published = key_packages_on(&own);
+        assert_eq!(published.len(), 1, "premise: the first is published");
+        (bob, own, published[0].clone())
+    }
+
+    /// Bob's package replaced at its refresh time: when.
+    async fn replaced_at_its_refresh(bob: &Device, own: &ScriptedRelay) -> u64 {
+        let before = key_packages_on(own).len();
+        let (refresh, _) = schedule(bob).await;
+        bob.to(refresh.expect("a refresh time"));
+        tick(bob).await;
+        assert_eq!(
+            key_packages_on(own).len(),
+            before + 1,
+            "premise: the package is replaced"
+        );
+        let (_, replaced) = schedule(bob).await;
+        assert_eq!(replaced.len(), 1, "premise: the replaced one is kept");
+        replaced[0]
+    }
+
+    /// An invitation held unanswered opens for 24 hours after the
+    /// `KeyPackage` it was made for is replaced. Accepted after that, it is
+    /// answered as needing a new invitation, and is no longer held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_invitation_opens_until_24h_after_its_packages_replacement_then_needs_a_new_invite(
+    ) {
+        for past_the_day in [false, true] {
+            let alice = device();
+            let (bob, own, first) = publishing_a_key_package().await;
+            let package = key_package_from_event(&first).expect("a package");
+            let wrap = invitation_with(&alice, &bob, package, ROUTING).await;
+            handed(&bob, &wrap).await;
+            let replaced = replaced_at_its_refresh(&bob, &own).await;
+            bob.to(if past_the_day {
+                replaced + DAY
+            } else {
+                replaced + DAY - HOUR
+            });
+            tick(&bob).await;
+
+            let answered = bob.manager.accept_invitation(&wrap.id).await;
+
+            if past_the_day {
+                assert!(matches!(answered, Err(CircleError::NeedsNewInvite)));
+                assert_eq!(held_invitations(&bob.manager), 0);
+                let again = bob
+                    .manager
+                    .process_gift_wrapped_invitation(&bob.keys, &wrap)
+                    .await;
+                assert!(matches!(again, Err(CircleError::AlreadyProcessed)));
+            } else {
+                assert!(answered.is_ok());
+            }
+        }
+    }
+
+    /// Two invitations made for one `KeyPackage`: accepting the first uses
+    /// the package up and MDK replaces it, and the second still opens for
+    /// 24 hours after that replacement, then needs a new invitation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_on_a_package_another_accept_consumed_dies_24h_after_the_replacement() {
+        for past_the_day in [false, true] {
+            let (alice, carol) = (device(), device());
+            let (bob, own, first) = publishing_a_key_package().await;
+            let package = || key_package_from_event(&first).expect("a package");
+            let hers = invitation_with(&alice, &bob, package(), ROUTING).await;
+            let other = invitation_with(&carol, &bob, package(), [0x4d; 32]).await;
+            handed(&bob, &hers).await;
+            handed(&bob, &other).await;
+            let _joined = bob
+                .manager
+                .accept_invitation(&hers.id)
+                .await
+                .expect("joined");
+            // MDK replaces a package a Welcome used up within half a minute.
+            bob.to(bob.wall.now().0 + 60);
+            tick(&bob).await;
+            assert_eq!(
+                key_packages_on(&own).len(),
+                2,
+                "premise: the package used up is replaced"
+            );
+            let (_, replaced) = schedule(&bob).await;
+            assert_eq!(replaced.len(), 1, "premise: the replaced one is kept");
+            bob.to(if past_the_day {
+                replaced[0] + DAY
+            } else {
+                replaced[0] + DAY - HOUR
+            });
+            tick(&bob).await;
+
+            let answered = bob.manager.accept_invitation(&other.id).await;
+
+            if past_the_day {
+                assert!(matches!(answered, Err(CircleError::NeedsNewInvite)));
+                assert_eq!(held_invitations(&bob.manager), 0);
+            } else {
+                assert!(answered.is_ok());
+            }
+        }
+    }
+
+    /// MDK's schedule is followed with an invitation held unanswered, in
+    /// this process or from before a restart: the package is replaced at
+    /// its refresh time, and one a Welcome used up within the minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn haven_declines_no_key_package_replacement_while_an_invitation_is_held() {
+        let (alice, carol) = (device(), device());
+        let (bob, own, first) = publishing_a_key_package().await;
+        let package = key_package_from_event(&first).expect("a package");
+        let held = invitation_with(&carol, &bob, package, [0x4d; 32]).await;
+        handed(&bob, &held).await;
+
+        let bob = restarted(bob);
+        assert!(
+            bob.manager.held_invitations_outstanding().expect("read"),
+            "premise: an invitation from before the restart is held"
+        );
+        let _replaced = replaced_at_its_refresh(&bob, &own).await;
+
+        handed(&bob, &held).await;
+        let second = key_packages_on(&own)[1].clone();
+        let package = key_package_from_event(&second).expect("a package");
+        let hers = invitation_with(&alice, &bob, package, ROUTING).await;
+        handed(&bob, &hers).await;
+        let _joined = bob
+            .manager
+            .accept_invitation(&hers.id)
+            .await
+            .expect("joined");
+        assert_eq!(held_invitations(&bob.manager), 1, "premise: one still held");
+        bob.to(bob.wall.now().0 + 60);
+        tick(&bob).await;
+
+        assert_eq!(key_packages_on(&own).len(), 3);
+    }
+
+    fn tag_named(tag: &nostr::prelude::Tag, name: &str) -> bool {
+        tag.clone().to_vec()[0] == name
+    }
+
+    /// A Welcome names the `KeyPackage` it was made for by its event. One
+    /// that names nothing is no invitation: it is never held. One that
+    /// names only the package's reference is held, and accepted after the
+    /// package is gone it is answered as needing a new invitation and is no
+    /// longer held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_naming_no_key_package_after_its_bundle_is_gone_needs_a_new_invite() {
+        let alice = device();
+        let (bob, own, first) = publishing_a_key_package().await;
+        let package = key_package_from_event(&first).expect("a package");
+        let named = invitation_with(&alice, &bob, package, ROUTING).await;
+        let unnamed = |mut tags: Vec<nostr::prelude::Tag>| {
+            let before = tags.len();
+            tags.retain(|tag| !tag_named(tag, "e"));
+            assert_eq!(tags.len() + 1, before, "premise: it named the event");
+            tags
+        };
+        let naming_nothing = wrapped_again(&bob, &alice.keys, &named, unnamed).await;
+        let refused = bob
+            .manager
+            .process_gift_wrapped_invitation(&bob.keys, &naming_nothing)
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(held_invitations(&bob.manager), 0);
+
+        let reference = first
+            .tags
+            .iter()
+            .find(|tag| tag_named(tag, "i"))
+            .cloned()
+            .expect("premise: the publication carries its package's reference");
+        let wrap = wrapped_again(&bob, &alice.keys, &named, |tags| {
+            let mut tags = unnamed(tags);
+            tags.push(reference);
+            tags
+        })
+        .await;
+        handed(&bob, &wrap).await;
+        let replaced = replaced_at_its_refresh(&bob, &own).await;
+        bob.to(replaced + DAY);
+        tick(&bob).await;
+
+        let answered = bob.manager.accept_invitation(&wrap.id).await;
+
+        assert!(matches!(answered, Err(CircleError::NeedsNewInvite)));
+        assert_eq!(held_invitations(&bob.manager), 0);
+        let again = bob
+            .manager
+            .process_gift_wrapped_invitation(&bob.keys, &wrap)
+            .await;
+        assert!(matches!(again, Err(CircleError::AlreadyProcessed)));
+    }
+
+    // ---------- What the user left or declined ----------
+
+    /// Alice's circle left by her, its forget deferred by an invitation of
+    /// Bob's she holds unanswered. With `asked_of_mdk` the leave ran its
+    /// bound out; without, the process ended once the leave was marked, and
+    /// the next drive after the bound ended it with MDK asked for nothing.
+    async fn left_with_its_forget_deferred(
+        asked_of_mdk: bool,
+    ) -> (Device, Device, ScriptedRelay, GroupId) {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        let (alice, bob, relay, group) = pair().await;
+        let wrap = another_invitation(&bob, &alice).await;
+        handed(&alice, &wrap).await;
+        if asked_of_mdk {
+            let _asked = alice
+                .manager
+                .leave_circle_driven(&group, NOW_MS)
+                .await
+                .expect("asked");
+        } else {
+            alice
+                .manager
+                .storage
+                .mark_leave_intent(&group, i64::try_from(NOW_MS / 1_000).expect("a time"))
+                .expect("marked");
+        }
+        let ended = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed, "premise");
+        assert_eq!(
+            alice.manager.storage.left_groups().expect("read"),
+            std::slice::from_ref(&group),
+            "premise: its forget is deferred"
+        );
+        (alice, bob, relay, group)
+    }
+
+    /// The circle is no circle of `manager`'s: it has no row, and no plane
+    /// asks a relay for it.
+    async fn gone(manager: &CircleManager, group: &GroupId) -> bool {
+        manager.storage.get_circle(group).expect("read").is_none()
+            && manager
+                .routable_circles()
+                .await
+                .expect("the circles")
+                .iter()
+                .all(|listed| listed.circle.mls_group_id != *group)
+    }
+
+    /// A circle the user left stays left whatever is still owed of it. One
+    /// whose forget waits is given no row by the next process, whichever
+    /// plane runs first, though a relay was asked to take a Welcome of it;
+    /// and what its members share afterwards is neither stored nor shown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_the_user_left_stays_left_after_a_restart() {
+        for by_drive in [false, true] {
+            let (alice, bob, _relay, group) = left_with_its_forget_deferred(true).await;
+            let alice = restarted(alice);
+
+            if by_drive {
+                let _drive = alice
+                    .manager
+                    .drive_foreground(NOW_MS)
+                    .await
+                    .expect("driven");
+            } else {
+                alice.manager.recover_owed_outputs().await;
+            }
+
+            assert!(gone(&alice.manager, &group).await);
+            assert_eq!(
+                alice.manager.storage.left_groups().expect("read"),
+                std::slice::from_ref(&group)
+            );
+            assert!(alice.manager.orphans_marked.load(Ordering::Acquire));
+
+            let fix = fix_from(&bob, &group).await;
+            let _handed = takes_in(&alice, &group, &fix).await;
+            assert_eq!(
+                stored_senders(&alice.manager, &ROUTING),
+                Vec::<String>::new()
+            );
+            assert_eq!(shown(&alice.manager), 0);
+        }
+    }
+
+    /// No location is sealed for a circle the user left, though MDK was
+    /// never asked for the leave and holds nothing back itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_location_is_sealed_for_a_left_circle_mdk_was_not_asked_to_leave() {
+        use cgka_traits::LeaveRequestStorage as _;
+        let (alice, _bob, relay, group) = left_with_its_forget_deferred(false).await;
+        assert!(
+            alice
+                .manager
+                .host()
+                .store()
+                .leave_request(&group)
+                .expect("read")
+                .is_none(),
+            "premise: MDK holds no leave of it"
+        );
+        let alice = restarted(alice);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(live(&alice.manager).await.contains(&group), "premise: kept");
+        let before = messages(&relay).len();
+
+        let sealed = alice
+            .manager
+            .seal_location_driven(&group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .await;
+
+        assert_eq!(messages(&relay).len(), before);
+        assert!(matches!(sealed, Err(CircleError::NotFound(_))));
+    }
+
+    /// While the list of left circles cannot be read no group is given a
+    /// row: it may be one the user left. It is asked about again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_group_is_given_a_row_while_the_left_circles_cannot_be_read() {
+        let (alice, _bob, _relay, group) = left_with_its_forget_deferred(true).await;
+        let alice = restarted(alice);
+        exec(
+            &alice.manager,
+            "ALTER TABLE left_groups RENAME TO left_groups_away;",
+        );
+
+        alice.manager.recover_owed_outputs().await;
+
+        assert!(gone(&alice.manager, &group).await);
+        assert!(alice.manager.recovery_owed.load(Ordering::Acquire));
+
+        exec(
+            &alice.manager,
+            "ALTER TABLE left_groups_away RENAME TO left_groups;",
+        );
+        alice.manager.reconcile_routing().await;
+
+        assert!(gone(&alice.manager, &group).await);
+        assert!(!alice.manager.recovery_owed.load(Ordering::Acquire));
+    }
+
+    /// A leave ends every consent given before it: a join of the circle the
+    /// user had accepted, whose row was still owed when the leave ended, is
+    /// given none by the next open, and the group is forgotten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_ends_the_consent_of_a_join_still_owed_its_row() {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        let (alice, bob, relay, group) = pair().await;
+        let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &removal).await;
+        handed(&bob, &wrap).await;
+        refuse(&bob.manager, "INSERT", "contaminated_relays");
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+        allow(&bob.manager, "INSERT", "contaminated_relays");
+        assert_eq!(owed_outputs(&bob), 1, "premise: the join is owed");
+        let _asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        let ended = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed, "premise");
+        assert!(gone(&bob.manager, &group).await, "premise: left");
+
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(gone(&bob.manager, &group).await);
+        assert_eq!(owed_outputs(&bob), 0);
+        bob.manager.note_key_package_replaced(false);
+        bob.manager.sweep_orphaned_groups().await.expect("swept");
+        assert!(!live(&bob.manager).await.contains(&group));
+    }
+
+    /// The other order: a circle left, then joined again by an invitation
+    /// the user accepted, is not forgotten while the join's row is owed,
+    /// whatever else would let its forget run; and it is given its row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_circle_joined_anew_is_not_forgotten_while_its_row_is_owed() {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        let (alice, bob, relay, group) = pair().await;
+        let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        let _asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        let _handed = takes_in(&bob, &group, &removal).await;
+        let ended = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed, "premise");
+        bob.manager
+            .accept_and_die_for_test(&wrap.id)
+            .await
+            .expect("joined");
+        let bob = restarted(bob);
+        refuse(&bob.manager, "INSERT", "contaminated_relays");
+        bob.manager.recover_owed_outputs().await;
+        assert_eq!(
+            bob.manager.storage.left_groups().expect("read"),
+            std::slice::from_ref(&group),
+            "premise: still on the list"
+        );
+        // Nothing is waited for on the held invitation's account any more.
+        bob.manager.note_key_package_replaced(false);
+
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(live(&bob.manager).await.contains(&group));
+
+        allow(&bob.manager, "INSERT", "contaminated_relays");
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(!gone(&bob.manager, &group).await);
+        assert!(live(&bob.manager).await.contains(&group));
+        assert!(bob.manager.storage.left_groups().expect("read").is_empty());
+    }
+
+    /// An invitation declined after an accept that joined and could not
+    /// record its circle leaves no membership: the join is undone, nothing
+    /// of it is owed, and the invitation is not offered again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declining_an_invitation_undoes_a_join_its_accept_did_not_record() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        handed(&bob, &welcomes[0]).await;
+        refuse(&bob.manager, "INSERT", "contaminated_relays");
+        assert!(bob
+            .manager
+            .accept_invitation(&welcomes[0].id)
+            .await
+            .is_err());
+        allow(&bob.manager, "INSERT", "contaminated_relays");
+        assert!(live(&bob.manager).await.contains(&group), "premise: joined");
+
+        bob.manager
+            .decline_invitation(&welcomes[0].id)
+            .await
+            .expect("declined");
+
+        assert!(!live(&bob.manager).await.contains(&group));
+        assert!(!routed(&bob.manager, &group));
+        assert_eq!(owed_outputs(&bob), 0);
+        assert!(gone(&bob.manager, &group).await);
+        assert_eq!(held_invitations(&bob.manager), 0);
+        let again = bob
+            .manager
+            .process_gift_wrapped_invitation(&bob.keys, &welcomes[0])
+            .await;
+        assert!(matches!(again, Err(CircleError::AlreadyProcessed)));
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+        assert!(gone(&bob.manager, &group).await);
+    }
+
+    // ---------- The later of a leave and an accept ----------
+
+    /// Whether a location is sealed for the circle now and sent.
+    async fn shares(device: &Device, group: &GroupId) -> bool {
+        device
+            .manager
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .await
+            .is_ok_and(|sent| matches!(sent.seal, LocationSeal::Sealed { .. }))
+    }
+
+    /// The circle is one of `device`'s: listed, live, shared with, and not
+    /// being left.
+    async fn stands(device: &Device, group: &GroupId) -> bool {
+        use cgka_traits::LeaveRequestStorage as _;
+        let manager = &device.manager;
+        !gone(manager, group).await
+            && live(manager).await.contains(group)
+            && manager.leave_intent_at(group).expect("read").is_none()
+            && manager
+                .host()
+                .store()
+                .leave_request(group)
+                .expect("read")
+                .is_none()
+            && shares(device, group).await
+    }
+
+    /// Accepts the invitation `wrap` with none of its rows written.
+    async fn accepts_unrecorded(device: &Device, wrap: &Event) {
+        refuse(&device.manager, "INSERT", "contaminated_relays");
+        assert!(device.manager.accept_invitation(&wrap.id).await.is_err());
+        allow(&device.manager, "INSERT", "contaminated_relays");
+    }
+
+    /// Bob asked to leave Alice's circle; her removal of him is taken in and
+    /// her new invitation shown while the leave is still pending.
+    async fn invited_while_leaving() -> (Device, Device, ScriptedRelay, GroupId, Event) {
+        let (alice, bob, relay, group) = pair().await;
+        let _asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &removal).await;
+        handed(&bob, &wrap).await;
+        assert!(
+            bob.manager.leave_intent_at(&group).expect("read").is_some(),
+            "premise: the leave is pending"
+        );
+        (alice, bob, relay, group, wrap)
+    }
+
+    /// Bob leaves the circle in a call that asks MDK for nothing: it cannot
+    /// read whether MDK holds the request.
+    async fn leaves_unasked(bob: &Device, group: &GroupId, now_ms: u64) -> LeaveStatus {
+        use crate::nostr::mls::storage::set_table_read_fault_for_test;
+        use crate::nostr::mls::StorageConfig;
+        use cgka_traits::LeaveRequestStorage as _;
+        let db = StorageConfig::new(bob.dir.path()).database_path();
+        let key = StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key"));
+        let unread = |on: bool| {
+            set_table_read_fault_for_test(&db, &key, "cgka_leave_requests", on).expect("the fault");
+        };
+
+        unread(true);
+        let asked = bob.manager.leave_circle_driven(group, now_ms).await;
+        unread(false);
+
+        assert!(
+            bob.manager
+                .host()
+                .store()
+                .leave_request(group)
+                .expect("read")
+                .is_none(),
+            "premise: MDK was not asked"
+        );
+        asked.expect("asked").status
+    }
+
+    /// Bob is made the only admin of Alice's circle.
+    async fn made_sole_admin(alice: &Device, bob: &Device, relay: &ScriptedRelay, group: &GroupId) {
+        let before = messages(relay).len();
+        let handed = alice
+            .manager
+            .admin_handoff_driven(group, &bob.keys.public_key())
+            .await
+            .expect("handed");
+        let stepped_down = alice
+            .manager
+            .self_demote_driven(group)
+            .await
+            .expect("stepped down");
+        for made in [handed, stepped_down] {
+            assert!(matches!(made.status, EvolutionStatus::Confirmed), "premise");
+        }
+        for commit in messages(relay).split_off(before) {
+            let _handed = takes_in(bob, group, &commit).await;
+        }
+    }
+
+    /// Bob, removed and invited again, accepted with none of the rows
+    /// written; the row of the copy he was removed from still lists the
+    /// circle.
+    async fn accepted_unrecorded() -> (Device, Device, ScriptedRelay, GroupId, Event) {
+        let (alice, bob, relay, group) = pair().await;
+        let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        let _handed = takes_in(&bob, &group, &removal).await;
+        handed(&bob, &wrap).await;
+        accepts_unrecorded(&bob, &wrap).await;
+        (alice, bob, relay, group, wrap)
+    }
+
+    /// `bob` in a new process that finds the state of its circle aside, so
+    /// that the open quarantines it.
+    fn restarted_set_aside(bob: Device, group: &GroupId) -> Device {
+        use crate::nostr::mls::storage::{
+            openmls_group_keys_for_test, stash_openmls_group_state_for_test,
+        };
+        let bob = restarted_after(bob, |db, key| {
+            let held = openmls_group_keys_for_test(db, key).unwrap_or_else(|_| panic!("listed"));
+            assert_eq!(held.len(), 1, "premise: one circle");
+            stash_openmls_group_state_for_test(db, key, &held[0])
+                .unwrap_or_else(|_| panic!("set aside"));
+        });
+        assert!(
+            bob.manager
+                .host()
+                .read_groups(|groups| groups.quarantined_group_ids().contains(group)),
+            "premise: quarantined"
+        );
+        bob
+    }
+
+    /// `bob` in a new process that reads the circle again.
+    fn restarted_put_back(bob: Device) -> Device {
+        restarted_after(bob, |db, key| {
+            crate::nostr::mls::storage::restore_openmls_group_state_for_test(db, key)
+                .unwrap_or_else(|_| panic!("put back"));
+        })
+    }
+
+    async fn driven(device: &Device, now_ms: u64) {
+        let _drive = device
+            .manager
+            .drive_foreground(now_ms)
+            .await
+            .expect("driven");
+    }
+
+    /// An invitation accepted while a leave of its circle is pending ends
+    /// the leave: nothing asks to leave the circle joined, it is shared with
+    /// at once, and it stands past the leave's bound. A later removal by a
+    /// peer is a removal, not that leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_ends_a_leave_still_pending() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for restart in [false, true] {
+            let (alice, bob, relay, group, wrap) = invited_while_leaving().await;
+
+            let _joined = bob
+                .manager
+                .accept_invitation(&wrap.id)
+                .await
+                .expect("joined");
+            let bob = if restart { restarted(bob) } else { bob };
+
+            assert!(stands(&bob, &group).await);
+            driven(&bob, NOW_MS + 1_000).await;
+            assert!(stands(&bob, &group).await);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(stands(&bob, &group).await);
+
+            let removal = removal(&alice, &relay, &group, &bob).await;
+            let _handed = takes_in(&bob, &group, &removal).await;
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(!gone(&bob.manager, &group).await);
+            assert!(!shares(&bob, &group).await);
+        }
+    }
+
+    /// The same when the accept joined and none of its rows were written:
+    /// the leave's bound passes, and the next open gives the circle its row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_whose_rows_failed_outlives_the_leave_before_it() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+
+        accepts_unrecorded(&bob, &wrap).await;
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(stands(&bob, &group).await);
+        assert_eq!(owed_outputs(&bob), 0);
+    }
+
+    /// The same when the process ended between the join and its rows,
+    /// whichever of the drive that would carry the leave on and the
+    /// recovery that writes the row runs first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_its_process_did_not_outlive_ends_the_leave_before_it() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for drives_first in [vec![], vec![NOW_MS + 1_000], vec![NOW_MS + LEAVE_BOUND_MS]] {
+            let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+            bob.manager
+                .accept_and_die_for_test(&wrap.id)
+                .await
+                .expect("joined");
+            let bob = restarted(bob);
+
+            for now_ms in drives_first {
+                driven(&bob, now_ms).await;
+            }
+            bob.manager.recover_owed_outputs().await;
+
+            assert!(stands(&bob, &group).await);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(stands(&bob, &group).await);
+        }
+    }
+
+    /// And when the write that ends the leave fails: the accept is told it
+    /// failed, no drive carries the leave on once the write can be made,
+    /// and the next open gives the circle its row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_that_could_not_end_the_leave_ends_it_before_the_next_drive() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+        refuse(&bob.manager, "DELETE", "user_settings");
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+        assert!(
+            bob.manager.leave_intent_at(&group).expect("read").is_some(),
+            "premise: the leave still stands"
+        );
+        allow(&bob.manager, "DELETE", "user_settings");
+
+        driven(&bob, NOW_MS + 1_000).await;
+        assert!(stands(&bob, &group).await);
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        let bob = restarted(bob);
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(stands(&bob, &group).await);
+    }
+
+    /// A Welcome the shown inviter did not write is no consent: while its
+    /// join is not undone yet, in this process or the next, the leave before
+    /// it goes on and nothing is shared.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_of_a_welcome_its_sender_did_not_write_ends_no_leave() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for restart in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            let _asked = bob
+                .manager
+                .leave_circle_driven(&group, NOW_MS)
+                .await
+                .expect("asked");
+            let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+            let _handed = takes_in(&bob, &group, &removal).await;
+            let wrap = forwarded(&bob, &Keys::generate(), &wrap).await;
+            handed(&bob, &wrap).await;
+            bob.manager
+                .accept_and_die_for_test(&wrap.id)
+                .await
+                .expect("joined");
+            let bob = if restart { restarted(bob) } else { bob };
+
+            driven(&bob, NOW_MS + 1_000).await;
+            assert!(!shares(&bob, &group).await);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+
+            assert!(gone(&bob.manager, &group).await);
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert!(gone(&bob.manager, &group).await);
+            assert!(!live(&bob.manager).await.contains(&group));
+        }
+    }
+
+    /// A leave asked after an accept, or an invitation declined after one,
+    /// is the later choice again: the circle is left, and no open brings it
+    /// back. So is a leave the user only declined an invitation during.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_or_a_decline_after_an_accept_leaves_the_circle() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for (accepted, left_again) in [(true, true), (true, false), (false, false)] {
+            let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+            if accepted {
+                accepts_unrecorded(&bob, &wrap).await;
+            }
+
+            if left_again {
+                let _asked = bob
+                    .manager
+                    .leave_circle_driven(&group, NOW_MS + 1_000)
+                    .await
+                    .expect("asked");
+            } else {
+                bob.manager
+                    .decline_invitation(&wrap.id)
+                    .await
+                    .expect("declined");
+            }
+            assert!(!shares(&bob, &group).await);
+            driven(&bob, NOW_MS + 1_000 + LEAVE_BOUND_MS).await;
+
+            assert!(gone(&bob.manager, &group).await);
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert!(gone(&bob.manager, &group).await);
+            assert!(!shares(&bob, &group).await);
+        }
+    }
+
+    /// A leave is the later choice from the instant it is marked: an open
+    /// before MDK is asked for it gives a join accepted earlier no row, and
+    /// ends no leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_its_process_did_not_outlive_ends_the_accept_before_it() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+        accepts_unrecorded(&bob, &wrap).await;
+        let _asked = leaves_unasked(&bob, &group, NOW_MS).await;
+        let bob = restarted(bob);
+
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(!shares(&bob, &group).await);
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        assert!(gone(&bob.manager, &group).await);
+        // Nothing is waited for on the held invitation's account any more.
+        bob.manager.note_key_package_replaced(false);
+        bob.manager.sweep_orphaned_groups().await.expect("swept");
+        assert!(!live(&bob.manager).await.contains(&group));
+    }
+
+    /// A leave asked again stands though the accept before it, whose process
+    /// ended before its row, had not ended the first leave yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_asked_again_outlasts_an_accept_its_process_did_not_outlive() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+        bob.manager
+            .accept_and_die_for_test(&wrap.id)
+            .await
+            .expect("joined");
+        let bob = restarted(bob);
+
+        let _asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS + 1_000)
+            .await
+            .expect("asked");
+        driven(&bob, NOW_MS + 2_000).await;
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(!shares(&bob, &group).await);
+        driven(&bob, NOW_MS + 1_000 + LEAVE_BOUND_MS).await;
+        assert!(gone(&bob.manager, &group).await);
+    }
+
+    /// The same when that call asks MDK for nothing, the runtime's leave
+    /// request being unreadable or the first leave at its bound: the accept
+    /// is still the earlier choice, for the next drive and the next open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_asked_again_stands_though_mdk_was_not_asked_for_it() {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        for at_bound in [false, true] {
+            let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+            bob.manager
+                .accept_and_die_for_test(&wrap.id)
+                .await
+                .expect("joined");
+            let bob = restarted(bob);
+
+            let at = if at_bound { LEAVE_BOUND_MS } else { 1_000 };
+            let asked = leaves_unasked(&bob, &group, NOW_MS + at).await;
+            assert_eq!(asked == LeaveStatus::Completed, at_bound, "premise");
+
+            driven(&bob, NOW_MS + 2_000).await;
+            assert!(!shares(&bob, &group).await);
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert!(!shares(&bob, &group).await);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+
+            assert!(gone(&bob.manager, &group).await);
+            assert_eq!(owed_outputs(&bob), 0);
+            bob.manager.note_key_package_replaced(false);
+            bob.manager.sweep_orphaned_groups().await.expect("swept");
+            assert!(!live(&bob.manager).await.contains(&group));
+            assert!(!routed(&bob.manager, &group));
+        }
+    }
+
+    /// A leave that waits for its hand-over is a leave: an accept before it,
+    /// recorded or not, does not end it, in the next drives or the next
+    /// process, and the circle is left once the hand-over is made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_waiting_for_its_hand_over_outlasts_the_accept_before_it() {
+        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        for (recorded, restart) in [(true, false), (false, false), (false, true)] {
+            let (alice, bob, relay, group, wrap) = accepted_unrecorded().await;
+            if recorded {
+                let _joined = bob
+                    .manager
+                    .accept_invitation(&wrap.id)
+                    .await
+                    .expect("joined");
+            }
+            made_sole_admin(&alice, &bob, &relay, &group).await;
+            relay.on_publish(|_| Verdict::HangUp);
+            let asked = bob
+                .manager
+                .leave_circle_driven(&group, NOW_MS)
+                .await
+                .expect("asked");
+            assert_eq!(asked.status, LeaveStatus::Pending, "premise");
+            assert!(
+                bob.manager.leave_intent_at(&group).expect("read").is_none(),
+                "premise: the leave waits for its hand-over"
+            );
+            relay.on_publish(|_| Verdict::Keep);
+            let bob = if restart { restarted(bob) } else { bob };
+
+            for step in 1..4 {
+                bob.to(now_secs() + 600 * step);
+                bob.window.advance_ms(60_000);
+                driven(&bob, NOW_MS + step * 600_000).await;
+                bob.manager.recover_owed_outputs().await;
+                assert!(!shares(&bob, &group).await);
+            }
+            driven(&bob, NOW_MS + 2 * LEAVE_BOUND_MS).await;
+
+            assert!(gone(&bob.manager, &group).await);
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert!(gone(&bob.manager, &group).await);
+        }
+    }
+
+    /// A circle set aside at the open is left at once, with nothing asked of
+    /// MDK: an open that reads it again gives a join accepted earlier no row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_of_a_circle_set_aside_ends_the_accept_before_it() {
+        for recovered in [false, true] {
+            let (_alice, bob, _relay, group, _wrap) = accepted_unrecorded().await;
+            let bob = restarted_set_aside(bob, &group);
+            if recovered {
+                bob.manager.recover_owed_outputs().await;
+            }
+            let _asked = bob
+                .manager
+                .leave_circle_driven(&group, NOW_MS)
+                .await
+                .expect("left");
+            assert!(gone(&bob.manager, &group).await, "premise: left");
+
+            let bob = restarted_put_back(bob);
+            bob.manager.recover_owed_outputs().await;
+
+            assert!(gone(&bob.manager, &group).await);
+            assert!(!shares(&bob, &group).await);
+        }
+    }
+
+    /// The write a leave is refused at in the test below.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefusedAt {
+        /// Ending the consents before it.
+        Consent,
+        /// Marking the leave.
+        Mark,
+        /// Keeping the successor of its hand-over.
+        Successor,
+        /// The hand-over itself.
+        HandOver,
+        /// Deleting the row of a circle set aside.
+        Row,
+    }
+
+    /// A leave the user is told was refused costs nothing: the circle whose
+    /// accept is still owed its row is given it at the next open, no drive
+    /// leaves it, and declining its invitation still undoes the join.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_leave_takes_no_accept_with_it() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for at in [
+            RefusedAt::Consent,
+            RefusedAt::Mark,
+            RefusedAt::Successor,
+            RefusedAt::HandOver,
+            RefusedAt::Row,
+        ] {
+            for declined in [false, true] {
+                let (alice, bob, relay, group, wrap) = accepted_unrecorded().await;
+                if matches!(at, RefusedAt::Successor | RefusedAt::HandOver) {
+                    made_sole_admin(&alice, &bob, &relay, &group).await;
+                }
+                let bob = if at == RefusedAt::Row {
+                    restarted_set_aside(bob, &group)
+                } else {
+                    bob
+                };
+                let (op, table) = match at {
+                    RefusedAt::Consent => ("DELETE", "accept_intents"),
+                    RefusedAt::Mark | RefusedAt::Successor => ("INSERT", "user_settings"),
+                    RefusedAt::HandOver => ("INSERT", "asked_changes"),
+                    RefusedAt::Row => ("DELETE", "circles"),
+                };
+
+                refuse(&bob.manager, op, table);
+                assert!(bob
+                    .manager
+                    .leave_circle_driven(&group, NOW_MS)
+                    .await
+                    .is_err());
+                allow(&bob.manager, op, table);
+
+                let bob = if at == RefusedAt::Row {
+                    restarted_put_back(bob)
+                } else {
+                    bob
+                };
+                if declined {
+                    bob.manager
+                        .decline_invitation(&wrap.id)
+                        .await
+                        .expect("declined");
+                    assert!(gone(&bob.manager, &group).await);
+                    assert!(!shares(&bob, &group).await);
+                    continue;
+                }
+                driven(&bob, NOW_MS + 1_000).await;
+                assert!(stands(&bob, &group).await);
+                let bob = restarted(bob);
+                bob.manager.recover_owed_outputs().await;
+                assert!(stands(&bob, &group).await);
+                assert_eq!(owed_outputs(&bob), 0);
+                driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+                assert!(stands(&bob, &group).await);
+            }
+        }
+    }
+
+    /// A leave that failed once it was marked, or once its hand-over was
+    /// made, is carried on by the next drive: the accept before it stays the
+    /// earlier choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_leave_that_is_carried_on_outlasts_the_accept_before_it() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for marked in [true, false] {
+            let bob;
+            let group;
+            let _others;
+            if marked {
+                // The first leave's mark stands, and its row cannot go.
+                let (alice, leaving, relay, circle, wrap) = invited_while_leaving().await;
+                leaving
+                    .manager
+                    .accept_and_die_for_test(&wrap.id)
+                    .await
+                    .expect("joined");
+                bob = restarted(leaving);
+                group = circle;
+                _others = (alice, relay);
+                refuse(&bob.manager, "DELETE", "circles");
+            } else {
+                let (alice, joined, relay, circle, _wrap) = accepted_unrecorded().await;
+                made_sole_admin(&alice, &joined, &relay, &circle).await;
+                bob = joined;
+                group = circle;
+                _others = (alice, relay);
+                exec(
+                    &bob.manager,
+                    "CREATE TRIGGER refuse_mark BEFORE INSERT ON user_settings                      WHEN NEW.key LIKE 'leave_intent%'                      BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                );
+            }
+            let failed = bob
+                .manager
+                .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+                .await;
+            assert!(failed.is_err(), "premise");
+            assert_eq!(
+                bob.manager.leave_intent_at(&group).expect("read").is_some(),
+                marked,
+                "premise"
+            );
+            if marked {
+                allow(&bob.manager, "DELETE", "circles");
+            } else {
+                exec(&bob.manager, "DROP TRIGGER refuse_mark;");
+            }
+
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            bob.manager.recover_owed_outputs().await;
+            assert!(!shares(&bob, &group).await);
+            driven(&bob, NOW_MS + 2 * LEAVE_BOUND_MS).await;
+
+            assert!(gone(&bob.manager, &group).await);
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert!(gone(&bob.manager, &group).await);
+        }
+    }
+
+    /// The process of a newer accept ended before it could end the consent
+    /// of an older one. Before the next recovery, declining the older
+    /// invitation undoes nothing of the circle the newer one joined, unless
+    /// that Welcome is not from the inviter it showed; declining the newer
+    /// one leaves the circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declining_one_of_two_accepts_still_owed_follows_the_newer_one() {
+        for (newer_declined, forged) in [(false, false), (true, false), (false, true)] {
+            let (alice, bob, relay, group, older) = accepted_unrecorded().await;
+            let (removal, newer) = invited_again(&alice, &relay, &group, &bob).await;
+            let _handed = takes_in(&bob, &group, &removal).await;
+            let newer = if forged {
+                forwarded(&bob, &Keys::generate(), &newer).await
+            } else {
+                newer
+            };
+            handed(&bob, &newer).await;
+            bob.manager
+                .accept_and_die_for_test(&newer.id)
+                .await
+                .expect("joined");
+            let bob = restarted(bob);
+            assert_eq!(owed_outputs(&bob), 2, "premise: both joins are owed");
+
+            let declined = if newer_declined { &newer } else { &older };
+            bob.manager
+                .decline_invitation(&declined.id)
+                .await
+                .expect("declined");
+            let left = newer_declined || forged;
+            assert_eq!(gone(&bob.manager, &group).await, left);
+            bob.manager.recover_owed_outputs().await;
+
+            if left {
+                assert!(gone(&bob.manager, &group).await);
+                assert!(!shares(&bob, &group).await);
+            } else {
+                assert!(stands(&bob, &group).await);
+            }
+            assert_eq!(owed_outputs(&bob), 0);
+        }
+    }
+
+    /// A hand-over kept for a leave that was not marked yet is ended by a
+    /// later accept too, a rejoin the user confirmed included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_ends_a_leave_that_waited_for_its_hand_over() {
+        for confirmed in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            bob.manager
+                .storage
+                .keep_leave_successor(&group, &alice.hex())
+                .expect("kept");
+            let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+            if !confirmed {
+                let _handed = takes_in(&bob, &group, &removal).await;
+            }
+            handed(&bob, &wrap).await;
+
+            let accepted = bob.manager.accept_invitation(&wrap.id).await;
+            assert_eq!(accepted.is_ok(), !confirmed, "premise");
+            if confirmed {
+                let _rejoined = confirms(&bob, &wrap).await;
+            }
+
+            driven(&bob, NOW_MS).await;
+            assert!(stands(&bob, &group).await);
+        }
+    }
+
+    /// Bob confirming the one replacement offer of the invitation `wrap`.
+    async fn confirms(bob: &Device, wrap: &Event) -> CircleWithMembers {
+        let offers = bob
+            .manager
+            .rejoin_offers_for_invitation(&wrap.id)
+            .await
+            .expect("offers");
+        assert_eq!(offers.len(), 1, "premise: one offer");
+        bob.manager
+            .confirm_group_rejoin(&wrap.id, &offers[0].local_state_token)
+            .await
+            .expect("rejoined")
+    }
+
+    /// MDK takes back no request to leave a circle that can be left. A join
+    /// that would carry one along is not reported as made: the user is told
+    /// a new invitation is needed, and the leave goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_mdk_would_leave_again_needs_a_new_invite() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for halted in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+            if !halted {
+                // The Welcome joined before the leave is accepted again.
+                let _handed = takes_in(&bob, &group, &removal).await;
+                handed(&bob, &wrap).await;
+                accepts_unrecorded(&bob, &wrap).await;
+            }
+            let _asked = bob
+                .manager
+                .leave_circle_driven(&group, NOW_MS)
+                .await
+                .expect("asked");
+            // A halted copy cannot apply its removal, and a Welcome replaces
+            // it with no confirmation.
+            let bob = if halted {
+                let bob = restarted_halted(bob, &group);
+                handed(&bob, &wrap).await;
+                bob
+            } else {
+                bob
+            };
+
+            let accepted = bob.manager.accept_invitation(&wrap.id).await;
+
+            assert!(matches!(accepted, Err(CircleError::NeedsNewInvite)));
+            assert_eq!(held_invitations(&bob.manager), 0);
+            assert!(!shares(&bob, &group).await);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(gone(&bob.manager, &group).await);
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert!(gone(&bob.manager, &group).await);
+        }
+    }
+
+    /// The same found by the recovery of an accept its process did not
+    /// outlive: no circle is reported joined that MDK goes on leaving.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recovered_join_mdk_would_leave_again_leaves_the_leave_standing() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        let _asked = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        let bob = restarted_halted(bob, &group);
+        handed(&bob, &wrap).await;
+        bob.manager
+            .accept_and_die_for_test(&wrap.id)
+            .await
+            .expect("joined");
+        let bob = restarted(bob);
+
+        bob.manager.recover_owed_outputs().await;
+
+        assert!(bob.manager.leave_intent_at(&group).expect("read").is_some());
+        assert_eq!(owed_outputs(&bob), 0);
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        assert!(gone(&bob.manager, &group).await);
+    }
+
+    /// Accepting the Welcome of a join again, after a leave MDK was not
+    /// asked for yet, ends that leave: the accept is the later choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_accept_ends_a_leave_mdk_was_not_asked_for() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+        accepts_unrecorded(&bob, &wrap).await;
+        let _asked = leaves_unasked(&bob, &group, NOW_MS).await;
+        assert!(!shares(&bob, &group).await, "premise: being left");
+
+        let _joined = bob
+            .manager
+            .accept_invitation(&wrap.id)
+            .await
+            .expect("joined");
+
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        assert!(stands(&bob, &group).await);
+    }
+
+    /// How a later invitation to a circle is answered in the tests below.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Later {
+        Accepted,
+        /// Accepted, with none of its rows written.
+        Unrecorded,
+        /// Accepted over a copy that stands, and confirmed.
+        Confirmed,
+    }
+
+    /// Declining an older invitation whose join is still owed its row undoes
+    /// nothing of the circle a newer accept joined, before a restart and
+    /// after it, though the newer one's own rows were not written yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declining_an_older_invitation_keeps_the_circle_a_newer_accept_joined() {
+        for later in [Later::Accepted, Later::Unrecorded, Later::Confirmed] {
+            for joined_before in [false, true] {
+                let (alice, bob) = (device(), device());
+                let relay = ScriptedRelay::start();
+                let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+                let older = if joined_before {
+                    let _circle = joins(&bob, &welcomes[0]).await;
+                    let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+                    let _handed = takes_in(&bob, &group, &removal).await;
+                    wrap
+                } else {
+                    welcomes[0].clone()
+                };
+                handed(&bob, &older).await;
+                accepts_unrecorded(&bob, &older).await;
+
+                let (removal, newer) = invited_again(&alice, &relay, &group, &bob).await;
+                if later != Later::Confirmed {
+                    let _handed = takes_in(&bob, &group, &removal).await;
+                }
+                handed(&bob, &newer).await;
+                match later {
+                    Later::Accepted => {
+                        let _joined = bob
+                            .manager
+                            .accept_invitation(&newer.id)
+                            .await
+                            .expect("joined");
+                    }
+                    Later::Unrecorded => accepts_unrecorded(&bob, &newer).await,
+                    Later::Confirmed => {
+                        let held = bob.manager.accept_invitation(&newer.id).await;
+                        assert!(
+                            matches!(held, Err(CircleError::RejoinConfirmationRequired)),
+                            "premise"
+                        );
+                        let _rejoined = confirms(&bob, &newer).await;
+                    }
+                }
+
+                bob.manager
+                    .decline_invitation(&older.id)
+                    .await
+                    .expect("declined");
+
+                assert!(live(&bob.manager).await.contains(&group));
+                if later != Later::Unrecorded {
+                    assert!(stands(&bob, &group).await);
+                }
+                let bob = restarted(bob);
+                bob.manager.recover_owed_outputs().await;
+                assert!(stands(&bob, &group).await);
+                assert_eq!(owed_outputs(&bob), 0);
+            }
+        }
+    }
+
+    // ---------- Groups no row names ----------
+
+    /// What a kill inside a create leaves the next process: Alice's group
+    /// on `relay` owing its invitee a founding Welcome nothing was asked to
+    /// take, the invitee's inbox routed to `inbox` as another circle of
+    /// theirs routes it. With `named` the row was written; not `sealed`,
+    /// the create left the Welcome unsealed, and MDK's next pass seals it
+    /// and sends it.
+    async fn killed_in_a_create(
+        relay: &ScriptedRelay,
+        inbox: &ScriptedRelay,
+        named: bool,
+        sealed: bool,
+    ) -> (Device, GroupId) {
+        let (alice, bob) = (device(), device());
+        let request = circle_request_at(ROUTING, &[endpoint(relay)], vec![package_of(&bob).await]);
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        if !sealed {
+            d.local(None, |rt| {
+                rt.fail_next_founding_welcome_ref_lookup_for_test();
+            });
+        }
+        let prepared = d
+            .prepare_create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the group is founded"));
+        drop(d);
+        if named {
+            row(&alice.manager, &prepared.group_id, ROUTING);
+        }
+        let alice = restarted(alice);
+        alice
+            .manager
+            .host()
+            .routing()
+            .set_inbox(bob.id(), vec![endpoint(inbox)]);
+        (alice, prepared.group_id)
+    }
+
+    /// Alice's group on `relay` whose founding Welcome `inbox` was asked to
+    /// take, and no row, in the next process.
+    async fn invited_with_no_row(
+        relay: &ScriptedRelay,
+        inbox: &ScriptedRelay,
+    ) -> (Device, GroupId) {
+        let (alice, bob) = (device(), device());
+        alice
+            .manager
+            .host()
+            .routing()
+            .set_inbox(bob.id(), vec![endpoint(inbox)]);
+        let request = circle_request_at(ROUTING, &[endpoint(relay)], vec![package_of(&bob).await]);
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let (group, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        drop(d);
+        let alice = restarted(alice);
+        alice
+            .manager
+            .host()
+            .routing()
+            .set_inbox(bob.id(), vec![endpoint(inbox)]);
+        (alice, group)
+    }
+
+    /// Where the founding Welcomes of `group` stand.
+    async fn welcomes(manager: &CircleManager, group: &GroupId) -> Vec<WelcomeState> {
+        let mut d = manager.host().drive().await.expect("a hold");
+        welcome_states(&mut d, group)
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// A group no row names that a relay was asked to take a Welcome of is
+    /// kept: an invitee may hold that Welcome. The open's recovery writes
+    /// its row from what the engine holds of it, and the circle is asked
+    /// for like any other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rowless_group_whose_welcomes_were_attempted_is_kept_and_given_a_row() {
+        for taken in [true, false] {
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            if !taken {
+                inbox.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+            }
+            let (alice, group) = invited_with_no_row(&relay, &inbox).await;
+            assert_eq!(wraps(&inbox).len(), usize::from(taken), "premise");
+            assert!(
+                alice
+                    .manager
+                    .storage
+                    .get_circle(&group)
+                    .expect("read")
+                    .is_none(),
+                "premise: no row"
+            );
+
+            alice.manager.recover_owed_outputs().await;
+
+            let named = alice
+                .manager
+                .storage
+                .get_circle(&group)
+                .expect("read")
+                .expect("a row");
+            assert_eq!(named.nostr_group_id, ROUTING);
+            assert_eq!(asked_relays(&alice.manager, &group).await, [relay.url()]);
+            assert!(ledger(&alice.manager).contains(&relay.url().to_owned()));
+            assert!(live(&alice.manager).await.contains(&group));
+            assert!(alice
+                .manager
+                .storage
+                .left_groups()
+                .expect("read")
+                .is_empty());
+        }
+    }
+
+    /// The row of such a group is written only once its relays are in the
+    /// contamination ledger: until then the group is kept, unlisted, and
+    /// the next recovery that can write the entry writes the row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rowless_groups_row_waits_for_its_relays_to_enter_the_ledger() {
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (alice, group) = invited_with_no_row(&relay, &inbox).await;
+        refuse(&alice.manager, "INSERT", "contaminated_relays");
+
+        alice.manager.recover_owed_outputs().await;
+
+        assert!(alice
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_none());
+        assert!(live(&alice.manager).await.contains(&group));
+        assert!(alice
+            .manager
+            .storage
+            .left_groups()
+            .expect("read")
+            .is_empty());
+
+        allow(&alice.manager, "INSERT", "contaminated_relays");
+        alice.manager.reconcile_routing().await;
+
+        assert!(alice
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_some());
+        assert!(ledger(&alice.manager).contains(&relay.url().to_owned()));
+    }
+
+    /// Groups no row names are settled one by one: one that cannot be yet
+    /// hides none after it, and is asked about again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rowless_group_that_cannot_be_settled_hides_none_after_it() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        for routing in [ROUTING, [0x4d; 32]] {
+            let request = circle_request_at(routing, &[endpoint(&relay)], vec![]);
+            let mut d = alice.manager.host().drive().await.expect("a hold");
+            let _unread = d
+                .create_group(request)
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"));
+            drop(d);
+        }
+        let alice = restarted(alice);
+        let [first, later] = alice.manager.host().groups_at_open() else {
+            panic!("premise: two groups");
+        };
+        // The first in the order they are asked about, whichever it is.
+        exec(
+            &alice.manager,
+            &format!(
+                "CREATE TRIGGER refuse_first BEFORE INSERT ON left_groups \
+                 WHEN NEW.mls_group_id = X'{}' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                hex::encode(first.as_slice())
+            ),
+        );
+
+        alice.manager.recover_owed_outputs().await;
+
+        assert_eq!(live(&alice.manager).await, std::slice::from_ref(first));
+        assert!(!live(&alice.manager).await.contains(later));
+        assert!(alice.manager.recovery_owed.load(Ordering::Acquire));
+
+        exec(&alice.manager, "DROP TRIGGER refuse_first;");
+        alice.manager.reconcile_routing().await;
+
+        assert!(live(&alice.manager).await.is_empty());
+        assert!(!alice.manager.recovery_owed.load(Ordering::Acquire));
+    }
+
+    /// A disbanded circle the user left keeps its tombstone and is given no
+    /// row, though a relay was asked to take a Welcome of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disbanded_circle_no_row_names_is_given_none_and_is_settled() {
+        use cgka_traits::storage::GroupStorage as _;
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (alice, group) = invited_with_no_row(&relay, &inbox).await;
+        let store = alice.manager.host().store();
+        let mut record = store.get_group(&group).expect("the record");
+        record.disbanded = Some(cgka_traits::group::DisbandTombstone {
+            epoch: record.epoch,
+            actor: alice.id(),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            local_was_committer_leaf: true,
+            former_members: Vec::new(),
+            announced: true,
+        });
+        store
+            .put_group_keeping_roster(&record)
+            .expect("the tombstone is kept");
+
+        alice.manager.recover_owed_outputs().await;
+
+        assert!(gone(&alice.manager, &group).await);
+        assert!(!alice.manager.recovery_owed.load(Ordering::Acquire));
+        assert!(store
+            .get_group(&group)
+            .expect("the record")
+            .disbanded
+            .is_some());
+    }
+
+    /// A group no row names that no relay was asked to take a Welcome of
+    /// is forgotten by the open's recovery, with what it owes: its founding
+    /// Welcome, sealed by its create or not, is never sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rowless_group_no_relay_was_asked_for_is_forgotten_with_its_welcome() {
+        for sealed in [false, true] {
+            let (relay, inbox, own) = (
+                ScriptedRelay::start(),
+                ScriptedRelay::start(),
+                ScriptedRelay::start(),
+            );
+            let (alice, group) = killed_in_a_create(&relay, &inbox, false, sealed).await;
+            alice
+                .manager
+                .add_user_relay(own.url(), RelayType::KeyPackage)
+                .expect("an own relay");
+
+            alice.manager.recover_owed_outputs().await;
+
+            assert!(!live(&alice.manager).await.contains(&group));
+            assert!(!routed(&alice.manager, &group));
+            assert!(alice
+                .manager
+                .storage
+                .get_circle(&group)
+                .expect("read")
+                .is_none());
+            tick(&alice).await;
+            assert_eq!(
+                key_packages_on(&own).len(),
+                1,
+                "premise: the tick's pass ran"
+            );
+            assert_eq!(wraps(&inbox).len(), 0);
+        }
+    }
+
+    /// Keeping wins over withdrawing: a Welcome a relay was asked to take,
+    /// and did not, is still owed once the recovery has written its group's
+    /// row, and the screen of Welcomes no row names leaves it be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_a_relay_was_asked_to_take_is_kept_owed_once_its_group_has_a_row() {
+        let (relay, inbox, own) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        inbox.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let (alice, group) = invited_with_no_row(&relay, &inbox).await;
+        alice
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        assert_eq!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::Pending],
+            "premise: the Welcome is owed"
+        );
+
+        alice.manager.recover_owed_outputs().await;
+        tick(&alice).await;
+
+        assert_eq!(
+            key_packages_on(&own).len(),
+            1,
+            "premise: the tick ran its pass"
+        );
+        assert!(alice
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("read")
+            .is_some());
+        assert_ne!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::NotDeliverable]
+        );
+    }
+
+    /// Each catch-up plane makes the open's recovery before its first
+    /// maintenance pass, which sends whatever a live group owes: a group no
+    /// row names is forgotten first, and its founding Welcome, left
+    /// unsealed by its create, never leaves. The same pass sends the
+    /// Welcome of a group a row names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_catch_up_plane_recovers_before_its_first_maintenance_pass() {
+        use crate::relay::catchup::{run_catchup_in_background, run_catchup_in_foreground};
+        use crate::relay::runtime_transport::BackgroundSends;
+        for (in_front, named) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let (alice, group) = killed_in_a_create(&relay, &inbox, named, false).await;
+            let relays = RelayManager::new();
+
+            let _swept = if in_front {
+                run_catchup_in_foreground(&alice.manager, &relays, 5).await
+            } else {
+                let sends = BackgroundSends {
+                    permitted: true,
+                    window: None,
+                    epoch: 0,
+                };
+                run_catchup_in_background(&alice.manager, &relays, 5, sends).await
+            };
+
+            assert_eq!(wraps(&inbox).len(), usize::from(named));
+            assert_eq!(live(&alice.manager).await.contains(&group), named);
+        }
+    }
+
+    // ---------- Quarantine, what a copy leaves owed, the sweep ----------
+
+    fn routed(manager: &CircleManager, group: &GroupId) -> bool {
+        use marmot_session::TransportRoutingPolicy as _;
+        manager
+            .host()
+            .routing()
+            .group_subscriptions()
+            .iter()
+            .any(|held| held.group_id == *group)
+    }
+
+    /// A quarantined circle a retry brings back is routed in the retry's
+    /// own hold: its route stands when the call returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retried_quarantined_circle_is_routed_in_the_same_hold() {
+        use crate::nostr::mls::storage::{
+            openmls_group_keys_for_test, restore_openmls_group_state_for_test,
+            stash_openmls_group_state_for_test,
+        };
+        use crate::nostr::mls::StorageConfig;
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let alice = restarted_after(alice, |db, key| {
+            let held = openmls_group_keys_for_test(db, key)
+                .unwrap_or_else(|_| panic!("the group's state is listed"));
+            assert_eq!(held.len(), 1, "premise: one group");
+            stash_openmls_group_state_for_test(db, key, &held[0])
+                .unwrap_or_else(|_| panic!("moved aside"));
+        });
+        assert!(
+            alice
+                .manager
+                .host()
+                .read_groups(|groups| groups.quarantined_group_ids().contains(&group)),
+            "premise: the circle is quarantined"
+        );
+        assert!(!routed(&alice.manager, &group), "premise: and not routed");
+        restore_openmls_group_state_for_test(
+            &StorageConfig::new(alice.dir.path()).database_path(),
+            &StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+        )
+        .unwrap_or_else(|_| panic!("put back"));
+
+        let live = alice
+            .manager
+            .retry_quarantined_circle(&group)
+            .await
+            .expect("retried");
+
+        assert!(live);
+        assert!(routed(&alice.manager, &group));
+    }
+
+    /// How many records of something to send the store holds for `group`.
+    fn send_records(device: &Device, group: &GroupId) -> usize {
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+        device
+            .manager
+            .host()
+            .store()
+            .list_outbound_fanouts_for_group(group)
+            .expect("the records are listed")
+            .len()
+    }
+
+    /// A copy another member's commit ends leaves nothing of its own to
+    /// send: no record of a location it sealed stands, and no later drive
+    /// sends anything for the circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminated_copy_leaves_no_application_fanout_row() {
+        let (alice, bob, relay, group) = pair().await;
+        let commit = removal(&alice, &relay, &group, &bob).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let sealed = bob
+            .manager
+            .seal_location_driven(&group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .await
+            .expect("answered");
+        assert!(
+            matches!(sealed.seal, LocationSeal::Sealed { .. }),
+            "premise: a location of his was sealed, and no relay took it"
+        );
+        relay.on_publish(|_| Verdict::Keep);
+        let before = messages(&relay).len();
+
+        let _handed = takes_in(&bob, &group, &commit).await;
+
+        assert!(
+            bob.manager
+                .host()
+                .read_groups(|groups| groups.removed(&group)),
+            "premise: his copy is ended"
+        );
+        assert_eq!(send_records(&bob, &group), 0);
+        bob.uptime.advance(Duration::from_mins(2));
+        let _drive = bob.manager.drive_foreground(NOW_MS).await.expect("driven");
+        assert_eq!(messages(&relay).len(), before);
+    }
+
+    /// How many stored messages of `group` the store holds in `state`.
+    fn stored_in(device: &Device, group: &GroupId, state: MessageState) -> usize {
+        device
+            .manager
+            .host()
+            .store()
+            .list_messages(group, EpochId(0))
+            .expect("the messages are listed")
+            .into_iter()
+            .filter(|stored| stored.state == state)
+            .count()
+    }
+
+    /// The sweep disposes of nothing the engine still holds to open later:
+    /// a location sealed at an epoch this device has not reached, and one
+    /// taken in while a commit of this device's waits for its relay, are
+    /// both kept however old the sweep is told they are (Security Rule 12).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_keeps_what_the_engine_holds_for_a_later_epoch_or_behind_a_pending_commit() {
+        use crate::nostr::mls::types::UNRESOLVABLE_INPUT_MAX_AGE_SECS;
+        let late = now_secs() + UNRESOLVABLE_INPUT_MAX_AGE_SECS + 60;
+
+        let (alice, bob, carol) = (device(), device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob, &carol]).await;
+        let _circle = joins(&bob, &welcomes[0]).await;
+        let _ahead = removal(&alice, &relay, &group, &carol).await;
+        let fix = fix_from(&alice, &group).await;
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let handed = drained(&bob, &mut rx, &fix).await;
+        drop(rx);
+        assert!(handed.is_empty(), "premise: kept unopened");
+        assert_eq!(
+            stored_in(&bob, &group, MessageState::PeelDeferred),
+            1,
+            "premise: held for the epoch it was sealed at"
+        );
+
+        let swept = bob
+            .manager
+            .sweep_unresolvable_inputs(late)
+            .await
+            .expect("swept");
+
+        assert_eq!(swept.disposed_messages, 0);
+        assert_eq!(stored_in(&bob, &group, MessageState::PeelDeferred), 1);
+
+        let (alice, bob, relay, group) = pair().await;
+        let fix = fix_from(&bob, &group).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let waiting = alice
+            .manager
+            .update_circle_relays_driven(&group, &[MOVED.to_owned()])
+            .await
+            .expect("asked");
+        assert!(
+            matches!(waiting.status, EvolutionStatus::Unresolved),
+            "premise: a commit of hers waits for its relay"
+        );
+        let mut rx = alice
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let handed = drained(&alice, &mut rx, &fix).await;
+        drop(rx);
+        assert!(handed.is_empty(), "premise: held behind the commit");
+        assert_eq!(
+            stored_in(&alice, &group, MessageState::Retryable),
+            1,
+            "premise: kept to be read once the commit is resolved"
+        );
+
+        let swept = alice
+            .manager
+            .sweep_unresolvable_inputs(late)
+            .await
+            .expect("swept");
+
+        assert_eq!(swept.disposed_messages, 0);
+        assert_eq!(stored_in(&alice, &group, MessageState::Retryable), 1);
+    }
+
+    // ---------- Logs ----------
+
+    /// Nothing a join, a decline, a relay change the ledger cannot take or
+    /// a removal whose delete fails logs names a circle, a member, a relay
+    /// or an invitation (Security Rule 15).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_receive_side_logs_no_circle_member_relay_or_invitation() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        let other = another_invitation(&alice, &bob).await;
+        let (admin, removed, ended, commit) = about_to_be_removed().await;
+        let mut planted = vec![
+            hex::encode(group.as_slice()),
+            hex::encode(ROUTING),
+            hex::encode([0x4d_u8; 32]),
+            alice.hex(),
+            bob.hex(),
+            hex::encode(ended.as_slice()),
+            admin.hex(),
+            removed.hex(),
+            relay.url().to_owned(),
+            relay.url().trim_start_matches("ws://").to_owned(),
+            "moved.example.com".to_owned(),
+            welcomes[0].id.to_hex(),
+            other.id.to_hex(),
+            "npub1".to_owned(),
+            "wss://".to_owned(),
+        ];
+
+        let lines = Box::pin(crate::test_log::capture_log_lines(async {
+            let _joined = joins(&bob, &welcomes[0]).await;
+            handed(&bob, &other).await;
+            bob.manager
+                .decline_invitation(&other.id)
+                .await
+                .expect("declined");
+            let fix = fix_from(&alice, &group).await;
+            let _handed = takes_in(&bob, &group, &fix).await;
+            // The relay change is applied and its row cannot follow.
+            let moved = relay_change(&alice, &relay, &group).await;
+            refuse(&bob.manager, "INSERT", "contaminated_relays");
+            let _handed = takes_in(&bob, &group, &moved).await;
+            allow(&bob.manager, "INSERT", "contaminated_relays");
+            bob.manager.reconcile_routing().await;
+            // The removal is applied and what the circle kept cannot go.
+            refuse(&removed.manager, "DELETE", "last_known_locations");
+            let _handed = takes_in(&removed, &ended, &commit).await;
+            allow(&removed.manager, "DELETE", "last_known_locations");
+            removed.manager.reconcile_routing().await;
+        }))
+        .await;
+
+        for reached in [
+            "a circle's row did not follow its routing",
+            "what a circle this device was removed from kept was not deleted",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(reached)),
+                "premise: the line was reached"
+            );
+        }
+        planted.extend(
+            [&bob, &removed].map(|device| device.dir.path().to_string_lossy().into_owned()),
+        );
+        for line in &lines {
+            for identifier in &planted {
+                assert!(
+                    !line.contains(identifier.as_str()),
+                    "a log line names an identifier"
+                );
+                assert!(
+                    !line.contains(&identifier[..identifier.len().min(16)]),
+                    "a log line names a truncated identifier"
+                );
+            }
+        }
     }
 }
 

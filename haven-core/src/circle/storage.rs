@@ -408,9 +408,9 @@ impl CircleStorage {
         Ok(holders)
     }
 
-    /// The circles whose row names `nostr_group_id` as its routing id, two at
-    /// most — enough to tell one from several: an index seek, read on every
-    /// health stamp and last-known write, whatever the number of circles.
+    /// The circles whose row names `nostr_group_id` as its routing id: an
+    /// index seek, read on every health stamp and last-known write, whatever
+    /// the number of circles.
     ///
     /// # Errors
     ///
@@ -421,7 +421,7 @@ impl CircleStorage {
             .lock()
             .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
         let mut statement =
-            conn.prepare("SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1 LIMIT 2")?;
+            conn.prepare("SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1")?;
         let named = statement
             .query_map(params![&nostr_group_id[..]], |row| {
                 row.get::<_, Vec<u8>>(0)
@@ -2152,11 +2152,12 @@ impl CircleStorage {
         // eviction from a re-joined group read as voluntary, and a kept
         // successor would carry on there a leave nobody asked of it.
         tx.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3, ?4)",
             params![
                 Self::leave_intent_key(mls_group_id),
                 Self::leave_recorded_key(mls_group_id),
-                Self::leave_successor_key(mls_group_id)
+                Self::leave_successor_key(mls_group_id),
+                Self::directory_sever_key(mls_group_id)
             ],
         )?;
         tx.execute(
@@ -2240,6 +2241,123 @@ impl CircleStorage {
 
     fn leave_successor_key(mls_group_id: &GroupId) -> String {
         format!("leave_handover_v1:{}", hex::encode(mls_group_id.as_slice()))
+    }
+
+    /// The `user_settings` key a removal of this device from the circle is
+    /// marked under while it stands: `1` while its co-members' directory
+    /// rows are owed their delete, `0` once that is made.
+    fn directory_sever_key(mls_group_id: &GroupId) -> String {
+        format!(
+            "{}{}",
+            Self::DIRECTORY_SEVER_PREFIX,
+            hex::encode(mls_group_id.as_slice())
+        )
+    }
+
+    const DIRECTORY_SEVER_PREFIX: &'static str = "directory_sever_v1:";
+
+    /// Deletes every last-known location kept under a routing id the circle
+    /// names or named: what its other members shared with this device.
+    fn drop_peer_locations(tx: &rusqlite::Transaction<'_>, mls_group_id: &GroupId) -> Result<()> {
+        tx.execute(
+            "DELETE FROM last_known_locations WHERE nostr_group_id IN (
+                 SELECT nostr_group_id FROM circles WHERE mls_group_id = ?1
+                 UNION
+                 SELECT nostr_group_id FROM routing_history WHERE mls_group_id = ?1)",
+            params![mls_group_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// What this device keeps of a circle another member removed it from, in
+    /// one transaction: the positions the other members shared under every
+    /// routing id the circle has named are deleted, and their directory rows
+    /// are owed a delete ([`Self::directory_sever_owed`]). Idempotent: a
+    /// removal folded again owes no second one, which would delete a row
+    /// learnt since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails: nothing is written.
+    pub fn fold_removal(&self, mls_group_id: &GroupId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let tx = conn.transaction()?;
+        Self::drop_peer_locations(&tx, mls_group_id)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO user_settings (key, value) VALUES (?1, '1')",
+            params![Self::directory_sever_key(mls_group_id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The circles whose co-members' directory rows are owed a delete: each
+    /// was ended on this device by another member's commit, and no directory
+    /// pass has completed since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn directory_sever_owed(&self) -> Result<Vec<GroupId>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let mut stmt =
+            conn.prepare("SELECT key FROM user_settings WHERE key LIKE ?1 AND value = '1'")?;
+        let keys: Vec<String> = stmt
+            .query_map(
+                params![format!("{}%", Self::DIRECTORY_SEVER_PREFIX)],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys
+            .iter()
+            .filter_map(|key| key.strip_prefix(Self::DIRECTORY_SEVER_PREFIX))
+            .filter_map(|group| hex::decode(group).ok())
+            .map(|group| GroupId::from_slice(&group))
+            .collect())
+    }
+
+    /// Ends the debt [`Self::directory_sever_owed`] lists for `groups`: the
+    /// delete is made, and not owed again while the removal stands.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn settle_directory_sever(&self, groups: &[GroupId]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        for group in groups {
+            conn.execute(
+                "UPDATE user_settings SET value = '0' WHERE key = ?1",
+                params![Self::directory_sever_key(group)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Forgets that this device was removed from the circle, whose copy
+    /// stands: a later removal owes its own delete.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn clear_directory_sever(&self, mls_group_id: &GroupId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::directory_sever_key(mls_group_id)],
+        )?;
+        Ok(())
     }
 
     /// Keeps `successor` (a pubkey, hex) as the member a leave of
@@ -4004,6 +4122,11 @@ impl CircleStorage {
                 membership.responded_at,
             ],
         )?;
+        // The copy joined is a member's: a later removal owes its own delete.
+        tx.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::directory_sever_key(&circle.mls_group_id)],
+        )?;
 
         Ok(())
     }
@@ -4314,7 +4437,7 @@ mod tests {
         let conn = storage.conn().lock().unwrap();
         for (sql, index) in [
             (
-                "SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1 LIMIT 2",
+                "SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1",
                 "idx_circles_nostr_group_id",
             ),
             (

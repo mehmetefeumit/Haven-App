@@ -738,8 +738,10 @@ pub struct RowsUnread;
 /// says so, and each caller treats that as the answer that holds the circle.
 pub trait CircleRows: Send + Sync {
     /// Stores what `events` carry for the circles — locations, roster and
-    /// relay changes — and returns the locations it stored.
-    fn persist(&self, events: &[GroupEvent]) -> Vec<LocationMessageResult>;
+    /// relay changes — and returns the locations it stored. `rx` is the
+    /// hold the batch was drained in: each circle is read as that hold
+    /// leaves it, so a change an earlier batch of the hold applied is seen.
+    fn persist(&self, rx: &mut Receive<'_>, events: &[GroupEvent]) -> Vec<LocationMessageResult>;
 
     /// When this device asked to leave `group`, in milliseconds since the
     /// Unix epoch; `None` when it did not.
@@ -1266,7 +1268,7 @@ impl Publishing<'_> {
     }
 
     /// [`Self::fold`] of a batch whose receive side is folded.
-    fn fold_sent(&self, rx: &Receive<'_>, effects: &AccountDeviceEffects, pass: &mut Pass) {
+    fn fold_sent(&self, rx: &mut Receive<'_>, effects: &AccountDeviceEffects, pass: &mut Pass) {
         let folded = fold_effects(rx, self.host, effects);
         // Decided again over the rows' claims, which only this side reads.
         if let Ok(claims) = self.circles.routing_claims() {
@@ -1279,14 +1281,16 @@ impl Publishing<'_> {
                 pass.withdrawn.push(kind);
             }
         }
-        pass.replayed.extend(self.circles.persist(&effects.events));
+        pass.replayed
+            .extend(self.circles.persist(rx, &effects.events));
     }
 
     /// [`Self::fold`] of a batch whose send side [`change`] has folded.
     fn fold_received(&self, rx: &mut Receive<'_>, effects: &AccountDeviceEffects, pass: &mut Pass) {
         self.state.fold(rx, self.host, effects);
         pass.roster_changed |= roster_changed(&effects.events);
-        pass.replayed.extend(self.circles.persist(&effects.events));
+        pass.replayed
+            .extend(self.circles.persist(rx, &effects.events));
     }
 
     /// What holds drained beyond their callers' calls, folded first in every
@@ -2636,7 +2640,8 @@ impl Publishing<'_> {
         let (mut rx, owed) = plane_hold(self.host, self.state, mode)
             .await
             .map_err(|Held| CircleError::EngineHeld)?;
-        pass.replayed.extend(self.circles.persist(&owed.events));
+        pass.replayed
+            .extend(self.circles.persist(&mut rx, &owed.events));
         let outcome = |verdict, pass: Pass, retry_after_ms, clock| PollOutcome {
             verdict,
             replayed: pass.replayed,
@@ -2668,14 +2673,14 @@ impl Publishing<'_> {
             }
         };
         // `ingest` folded the receive side.
-        self.fold_sent(&rx, &ingested.effects, &mut pass);
+        self.fold_sent(&mut rx, &ingested.effects, &mut pass);
         let advanced = groups_owing_service(&ingested);
         let mut owing = Vec::new();
         let budget = std::time::Duration::from_millis(ROW_BUDGET_MS);
         for group in &advanced {
             match self.state.advance(&mut rx, self.host, group, budget).await {
                 Ok(Ok(effects)) => {
-                    self.fold_sent(&rx, &effects, &mut pass);
+                    self.fold_sent(&mut rx, &effects, &mut pass);
                     for owes in groups_owing_advance(&effects) {
                         if !owing.contains(&owes) {
                             owing.push(owes);
@@ -2947,7 +2952,11 @@ mod tests {
     }
 
     impl CircleRows for Rows {
-        fn persist(&self, _events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+        fn persist(
+            &self,
+            _rx: &mut Receive<'_>,
+            _events: &[GroupEvent],
+        ) -> Vec<LocationMessageResult> {
             Vec::new()
         }
 
@@ -4185,7 +4194,11 @@ mod tests {
     }
 
     impl CircleRows for Leaves {
-        fn persist(&self, _events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+        fn persist(
+            &self,
+            _rx: &mut Receive<'_>,
+            _events: &[GroupEvent],
+        ) -> Vec<LocationMessageResult> {
             Vec::new()
         }
 
@@ -6464,7 +6477,11 @@ mod tests {
     fn rows_name_a_circle_by_their_claims_and_say_neither_when_unread() {
         struct ClaimsOnly(Result<Vec<RoutingClaim>, RowsUnread>);
         impl CircleRows for ClaimsOnly {
-            fn persist(&self, _events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+            fn persist(
+                &self,
+                _rx: &mut Receive<'_>,
+                _events: &[GroupEvent],
+            ) -> Vec<LocationMessageResult> {
                 Vec::new()
             }
             fn leave_asked_at(&self, _group: &GroupId) -> Result<Option<u64>, RowsUnread> {
