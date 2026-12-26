@@ -145,6 +145,7 @@ meets the network at its Gradle build. The pieces:
 | `ci/check_gradle_build_hardened.sh` | Holds every Gradle-building job to that shape. |
 | `ci/gradle_lock.sh write \| check <dir>` | `haven/android/app/gradle.lockfile`, the STRICT lock of the release APK's Maven modules: `write` re-writes it from nothing through `:app:havenResolveLock` (`ci/gradle-lock-settings.init.gradle.kts`, a non-lenient resolution of that one configuration) under the pinned Flutter; `check` (the deps job, once the set is packed and before it is uploaded, and the release job) re-writes it, fails on any difference, on locking settings that are not the committed ones, or when its canary finds the settings assertion no longer refuses a drift, and leaves the fresh lock in `<dir>` for the `gradle-lockfile` artifact. `dependabot-lockfile-sync.yml` runs `write` on a Dependabot bump. |
 | `ci/check_all_jobs_passed.sh` | The `verdict` job: a run whose deps job failed is red, never passed by skipped lanes. |
+| `ci/check_maven_advisories.py` | The dependency audit's Maven check (imported by `ci/dependency_audit.py`): every module `haven/android/app/gradle.lockfile` locks against GitHub's reviewed maven advisories, one `group:name@version` query per module GitHub knows an advisory for, re-judged with Maven's version order, with live canaries; any doubt is cannot-vouch. |
 
 The shell scripts take `--self-test`. `docs/E2E_TROUBLESHOOTING.md` failure modes 6 and 6b
 say what to do when the deps job or an offline build is red.
