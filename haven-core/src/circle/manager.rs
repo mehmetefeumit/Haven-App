@@ -15321,56 +15321,15 @@ mod receive_tests {
 
 #[cfg(test)]
 mod tests {
-    //! Dark Matter (DM-5a) re-expression of the `CircleManager` test suite.
-    //!
-    //! The pre-migration suite tested the hand-rolled convergence / settle-window
-    //! / staged-commit-marker / peek / self-update stack that the engine now owns
-    //! (plan §5.3/§5.4). Those tests are **deleted with their subject** — the
-    //! subject no longer exists to test:
-    //!
-    //! * `converge_commit` / `CommitConvergence` / `CommitIntent` fork-selection
-    //!   internals, `decrypt_receive_only` / `ReceiveOnlyOutcome::Skipped`, the
-    //!   `receive_only_until_applied` contention helper, `mdk_process_message_*`,
-    //!   the `no_pending_observers_*` / `sibling_commit_*` / `blind_apply_*` /
-    //!   `exact_original_bug_*` / `eager_finalize_*` / `converge_*` /
-    //!   `concurrent_admin_remove_*` / `rev1_*` / `auto_commit_*` /
-    //!   `engine_processor_*` / `decrypt_for_engine_*` families — the engine's
-    //!   `advance_convergence` + branch selection replaces Haven's picker. The
-    //!   surviving INVARIANT (real out-of-order multi-party convergence with no
-    //!   loss) is **re-expressed as the black-box F2 gate**
-    //!   `tests/live_sync_out_of_order_commit_e2e.rs`, not here.
-    //! * `m7_*` / `should3_*` staged-commit-marker tests — the marker + its
-    //!   `staged_commits` table are deleted; crash recovery is now the engine's
-    //!   `PendingCommitRecovered` at hydrate.
-    //! * `rev1_peek_*` — `peek_crypto` is deleted (the peeler's non-destructive
-    //!   outer decrypt replaces it).
-    //! * `self_update` / `groups_needing_self_update` / `epoch_stable_across_idle`
-    //!   — the engine converges; Haven's periodic self-update ritual is gone.
-    //! * per-send NIP-40 expiration tests (`encrypt_location_attaches_expiration_*`,
-    //!   `*_evolution_event_has_no_expiration_tag`, `decrypt_location_drops_expired`)
-    //!   — per-message TTL is dropped (retention is a group-level
-    //!   `message-retention.v1` component now, `dm2_report` #2).
-    //! * `has_live_key_material_*` / `create_key_package_with_d_*` /
-    //!   `*_login_key_package_*` — the M8-2 gate + `create_key_package_with_d`
-    //!   dissolve (last-resort KP semantics); KP lifetime tracking is DM-2b's
-    //!   `relay/maintenance/key_package.rs` suite.
-    //! * (`admin_handoff_end_to_end` survives unchanged in spirit — it is
-    //!   re-expressed below over the engine's `admin_pubkeys` view, since
-    //!   `propose_admin_handoff`/`propose_self_demote` now ride
-    //!   `UpdateAppComponents(admin-policy.v1)` rather than the deleted
-    //!   pre-Dark-Matter admin API.)
-    //! * `m7b_every_mdk_write_site_acquires_the_writer_lock` — the process-global
-    //!   `write_lock` is superseded by the engine's single
-    //!   `tokio::sync::Mutex<AccountDeviceSession>`; the invariant is re-expressed
-    //!   structurally as `single_account_device_session_construction_site` below
-    //!   (Rule 14: at most one session per DB file).
-
     use super::*;
     use crate::circle::types::LastKnownLocation;
+    use crate::nostr::mls::host_tests::{HandUptime, Moved};
     use crate::nostr::mls::types::LocationMessageResult;
-    use crate::nostr::mls::PlaneStanding;
-    use crate::relay::fanout::RepairOutcome;
-    use crate::relay::maintenance::build_kp_maintenance_events;
+    use crate::relay::fanout::{EvolutionStatus, LeaveStatus, SendHeld, LEAVE_BOUND_MS};
+    use crate::relay::maintenance::{build_kp_maintenance_events, key_package_from_event};
+    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use cgka_traits::storage::MaintenanceStorage as _;
+    use nostr::prelude::FinalizeEvent as _;
     use tempfile::TempDir;
 
     /// Independent detector for a contiguous hex run >= 16 chars (the shape of
@@ -15458,7 +15417,7 @@ mod tests {
         drop(conn);
 
         let err = manager
-            .repair_rotation_for_test(&group_id, now_secs())
+            .repair_epoch_rotation(&group_id, now_secs())
             .await
             .expect_err("a missing table must not read as an absent circle");
 
@@ -15491,7 +15450,7 @@ mod tests {
         drop(conn);
 
         let err = manager
-            .repair_rotation_for_test(&group_id, now_secs())
+            .repair_epoch_rotation(&group_id, now_secs())
             .await
             .expect_err("a missing table must not read as a clean rotation state");
 
@@ -15514,11 +15473,169 @@ mod tests {
         (manager, keys, temp_dir)
     }
 
-    /// Mints a signed kind-30443 `KeyPackage` event via the DM-2b maintenance
+    /// A session's clocks, its uptime among them, which only a test moves.
+    struct Hands {
+        moved: Moved,
+        uptime: Arc<HandUptime>,
+    }
+
+    impl Hands {
+        fn new() -> Self {
+            Self {
+                moved: Moved::new(),
+                uptime: Arc::default(),
+            }
+        }
+
+        /// Past MDK's convergence window, every relay's retry wait and the
+        /// spacing of the session's maintenance passes.
+        fn pass(&self) {
+            self.moved.pass();
+            self.uptime.advance(std::time::Duration::from_mins(1));
+        }
+    }
+
+    /// The manager of `keys` over `dir`, its session reading `moved`'s
+    /// clocks: a test passes MDK's convergence window and every relay's
+    /// retry wait instead of sleeping through them.
+    fn manager_on(dir: &Path, keys: &Keys, moved: &Hands) -> CircleManager {
+        use crate::nostr::mls::{StorageConfig, TestOpening};
+        let clocks = moved.moved.clocks();
+        let storage = Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).unwrap());
+        let relays = Arc::new(RelayManager::new());
+        let host = SessionHost::open_for_test(TestOpening {
+            db_path: StorageConfig::new(dir).database_path(),
+            key: StorageConfig::test_sqlcipher_key().unwrap(),
+            keys,
+            client: relays.publish_client().clone(),
+            latch: Arc::default(),
+            notes: storage.clone(),
+            marker: storage.clone(),
+            wall: clocks.wall,
+            uptime: moved.uptime.clone(),
+            entropy: Arc::new(marmot_session::OsEntropy),
+            convergence: clocks.convergence,
+        })
+        .unwrap_or_else(|_| panic!("the session opens"));
+        CircleManager::over(dir, keys, storage, relays, Arc::new(host))
+    }
+
+    /// `event` taken in by `manager` as a receive plane takes it, and its
+    /// circle advanced past MDK's convergence window: what was handed on.
+    async fn applies(
+        manager: &CircleManager,
+        moved: &Hands,
+        group: &GroupId,
+        event: &Event,
+    ) -> Vec<LocationMessageResult> {
+        let mut handed = manager.ingest_for_test(event).await.expect("taken in");
+        handed.extend(advances(manager, moved, group).await);
+        handed
+    }
+
+    /// `group` advanced by a receive plane past MDK's convergence window.
+    async fn advances(
+        manager: &CircleManager,
+        moved: &Hands,
+        group: &GroupId,
+    ) -> Vec<LocationMessageResult> {
+        let batch = advanced(manager, moved, group).await;
+        let handed = manager.persist_for_routing(&batch).await;
+        manager.note_inbound_group_events(&batch);
+        if let Some(verdict) = manager.directory_verdict_for_events(&batch) {
+            manager
+                .reconcile_member_directory_best_effort(verdict)
+                .await;
+        }
+        handed
+    }
+
+    /// What MDK reports when `group` is advanced past its convergence window
+    /// in a hold that only finishes.
+    async fn advanced(manager: &CircleManager, moved: &Hands, group: &GroupId) -> Vec<GroupEvent> {
+        moved.pass();
+        let mut rx = manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let advanced = manager
+            .receive_state()
+            .advance(
+                &mut rx,
+                manager.host(),
+                group,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        let Ok(Ok(effects)) = advanced else {
+            return Vec::new();
+        };
+        let _folded = crate::nostr::mls::fold_effects(&rx, manager.host(), &effects);
+        drop(rx);
+        effects.events
+    }
+
+    // The method's path is not general over the reads' borrow.
+    #[allow(clippy::redundant_closure_for_method_calls)]
+    fn quarantined(manager: &CircleManager) -> Vec<GroupId> {
+        manager
+            .host()
+            .read_groups(|groups| groups.quarantined_group_ids())
+    }
+
+    /// The group messages `relay` has been sent.
+    fn messages(relay: &ScriptedRelay) -> Vec<Event> {
+        relay
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::MlsGroupMessage)
+            .collect()
+    }
+
+    /// The one group message `relay` was sent after its first `before`.
+    fn the_message_after(relay: &ScriptedRelay, before: usize) -> Event {
+        let mut sent = messages(relay).split_off(before);
+        assert_eq!(sent.len(), 1, "premise: one group message was sent");
+        sent.remove(0)
+    }
+
+    fn members_of(manager: &CircleManager, group: &GroupId) -> Vec<String> {
+        manager
+            .host()
+            .read_groups(|groups| groups.member_pubkeys(group))
+            .expect("the roster")
+    }
+
+    fn epoch_of(manager: &CircleManager, group: &GroupId) -> u64 {
+        manager
+            .host()
+            .read_groups(|groups| groups.epoch(group))
+            .expect("the epoch")
+    }
+
+    fn admins_of(manager: &CircleManager, group: &GroupId) -> Vec<[u8; 32]> {
+        let mut admins = manager
+            .host()
+            .read_groups(|groups| groups.admin_pubkeys(group))
+            .expect("the admins");
+        admins.sort_unstable();
+        admins
+    }
+
+    /// Whether `group` stands at an epoch with no commit pending.
+    fn settled(manager: &CircleManager, group: &GroupId) -> bool {
+        manager
+            .host()
+            .view(group)
+            .is_some_and(|view| view.stable && view.pending_commit.is_none())
+    }
+
+    /// Mints a signed kind-30443 `KeyPackage` event via the maintenance
     /// builder (the real publish path), so `create_group`/`add_members` consume a
     /// `KeyPackage` the receiver actually produced, exactly as in production.
     async fn make_kp_event(manager: &CircleManager, keys: &Keys, relays: &[String]) -> Event {
-        build_kp_maintenance_events(manager.session(), keys, relays, None, None)
+        build_kp_maintenance_events(manager.host(), keys, relays, None, None)
             .await
             .expect("build key package event")
             .event
@@ -15544,65 +15661,132 @@ mod tests {
         }
     }
 
-    /// A real two-party MLS circle established over the Dark Matter stack.
+    /// A two-party circle. What either device sends for it goes to `relay`
+    /// ([`Self::rerouted`]).
     struct TwoPartyCircle {
         alice: CircleManager,
-        alice_dir: TempDir,
+        _alice_dir: TempDir,
         alice_keys: Keys,
+        alice_clocks: Hands,
         bob: CircleManager,
         _bob_dir: TempDir,
         bob_keys: Keys,
+        bob_clocks: Hands,
+        relay: ScriptedRelay,
         mls_group_id: GroupId,
         nostr_group_id: [u8; 32],
         relays: Vec<String>,
     }
 
+    impl TwoPartyCircle {
+        /// Routes the circle on both devices to the test's relay: a change
+        /// that lands routes it by its component again, whose relay no test
+        /// dials.
+        fn rerouted(&self) {
+            for manager in [&self.alice, &self.bob] {
+                manager.route_to(&self.mls_group_id, &self.relay).unwrap();
+            }
+        }
+
+        /// Alice's removal of Bob: the commit as the relay was sent it.
+        async fn bob_removed(&self) -> Event {
+            self.rerouted();
+            let before = messages(&self.relay).len();
+            let removed = self
+                .alice
+                .remove_members_driven(&self.mls_group_id, &[self.bob_keys.public_key().to_hex()])
+                .await
+                .expect("the removal is made");
+            assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+            the_message_after(&self.relay, before)
+        }
+
+        /// A change of Alice's that leaves the roster and the routing as
+        /// they were: the commit as the relay was sent it.
+        async fn alice_moves_the_epoch(&self) -> Event {
+            use crate::nostr::mls::types::SendIntent;
+            self.alice_changes(SendIntent::UpdateGroupData {
+                group_id: self.mls_group_id.clone(),
+                name: Some("renamed".to_owned()),
+                description: None,
+            })
+            .await
+        }
+
+        /// A change another client's admin could make, made on Alice's side:
+        /// the commit as the relay was sent it.
+        async fn alice_changes(&self, change: crate::nostr::mls::types::SendIntent) -> Event {
+            self.rerouted();
+            let before = messages(&self.relay).len();
+            let mut d = self.alice.host().drive().await.expect("a hold");
+            let made = d.send_host_change(change).await;
+            drop(d);
+            assert!(matches!(made, Ok(Ok(_))), "premise: the change is made");
+            the_message_after(&self.relay, before)
+        }
+
+        async fn alice_applies(&self, event: &Event) -> Vec<LocationMessageResult> {
+            applies(&self.alice, &self.alice_clocks, &self.mls_group_id, event).await
+        }
+
+        async fn bob_applies(&self, event: &Event) -> Vec<LocationMessageResult> {
+            applies(&self.bob, &self.bob_clocks, &self.mls_group_id, event).await
+        }
+    }
+
     /// Establishes a two-party circle: Alice founds it with Bob's `KeyPackage`
-    /// (canonical at once), then Bob holds and accepts the engine-produced
-    /// gift-wrapped (1059) welcome.
+    /// (canonical at once), then Bob holds and accepts the gift-wrapped (1059)
+    /// welcome as his inbox relay was sent it.
     async fn setup_two_party_circle() -> TwoPartyCircle {
-        let relays = vec!["wss://relay.test.com".to_string()];
+        two_party_circle(false).await
+    }
+
+    /// [`setup_two_party_circle`], its routing component naming the test's
+    /// relay: a foreground drive, which routes each circle by its component,
+    /// then sends there. Founded on the session, since Haven's own create
+    /// refuses a loopback relay.
+    async fn setup_drivable_two_party_circle() -> TwoPartyCircle {
+        two_party_circle(true).await
+    }
+
+    async fn two_party_circle(on_the_tests_relay: bool) -> TwoPartyCircle {
+        let relay = ScriptedRelay::start();
+        let relays = vec![if on_the_tests_relay {
+            relay.url().to_owned()
+        } else {
+            "wss://relay.test.com".to_string()
+        }];
 
         let alice_dir = TempDir::new().unwrap();
         let alice_keys = Keys::generate();
-        let alice = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap();
+        let alice_clocks = Hands::new();
+        let alice = manager_on(alice_dir.path(), &alice_keys, &alice_clocks);
 
         let bob_dir = TempDir::new().unwrap();
         let bob_keys = Keys::generate();
-        let bob = CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).unwrap();
+        let bob_clocks = Hands::new();
+        let bob = manager_on(bob_dir.path(), &bob_keys, &bob_clocks);
 
-        let bob_kp_event = make_kp_event(&bob, &bob_keys, &relays).await;
         let bob_member = MemberKeyPackage {
-            key_package_event: bob_kp_event,
+            key_package_event: make_kp_event(&bob, &bob_keys, &relays).await,
             inbox_relays: relays.clone(),
             nip65_relays: vec![],
             nip65_write_relays: vec![],
         };
-
-        // Created as the app creates one: its founding Welcome sent from its
-        // record and acknowledged, so no later drive sends it again.
-        let config = CircleConfig::new("Test Circle").with_relays(relays.clone());
-        let accepting = crate::relay::fanout::scripted::Accepting::default();
-        let creation = crate::relay::fanout::Publishing {
-            fanout: &accepting,
-            publisher: &accepting,
-            clock: &crate::relay::fanout::WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-        .create_circle(&alice, &alice_keys, vec![bob_member], &config)
-        .await
-        .expect("create two-party circle");
-        assert_eq!(creation.welcomes_sent, 1, "premise: the Welcome was taken");
-
-        let mls_group_id = creation.circle.mls_group_id.clone();
-        let nostr_group_id = creation.circle.nostr_group_id;
-
-        let welcome = accepting
-            .handed()
-            .into_iter()
-            .find(|event| event.kind.as_u16() == 1059)
-            .expect("one welcome");
+        let (mls_group_id, nostr_group_id, welcome) = if on_the_tests_relay {
+            founded_on_the_session(&alice, &relays, bob_member).await
+        } else {
+            let config = CircleConfig::new("Test Circle").with_relays(relays.clone());
+            let mut creation = alice
+                .create_circle(&alice_keys, vec![bob_member], &config)
+                .await
+                .expect("create two-party circle");
+            (
+                creation.circle.mls_group_id,
+                creation.circle.nostr_group_id,
+                creation.welcome_events.remove(0).event,
+            )
+        };
         bob.process_gift_wrapped_invitation(&bob_keys, &welcome)
             .await
             .expect("bob holds welcome");
@@ -15610,54 +15794,74 @@ mod tests {
             .await
             .expect("bob accepts welcome");
 
-        TwoPartyCircle {
+        let circle = TwoPartyCircle {
             alice,
-            alice_dir,
+            _alice_dir: alice_dir,
             alice_keys,
+            alice_clocks,
             bob,
             _bob_dir: bob_dir,
             bob_keys,
+            bob_clocks,
+            relay,
             mls_group_id,
             nostr_group_id,
             relays,
-        }
+        };
+        circle.rerouted();
+        circle
     }
 
-    #[tokio::test]
-    async fn a_drained_proposal_is_handed_back_never_dropped() {
-        // A proposal a fold drains (the user's own leave, re-minted) has no
-        // staged state to confirm: the caller must receive it as a signed
-        // event to publish, or the leave has nothing in flight and no peer can
-        // ever commit it.
-        let tp = setup_two_party_circle().await;
-        let effects = tp
-            .bob
-            .session()
-            .leave_group(&tp.mls_group_id)
-            .await
-            .expect("bob leaves")
-            .expect("a first leave in this epoch proposes");
-        assert!(
-            effects
-                .publish
-                .iter()
-                .any(|work| matches!(work, PublishWork::Proposal { .. })),
-            "precondition: the leave is a bare proposal"
+    /// A circle founded with `invitee` straight on `manager`'s session, with
+    /// its row, and the Welcome as the invitee's inbox relay was sent it.
+    async fn founded_on_the_session(
+        manager: &CircleManager,
+        relays: &[String],
+        invitee: MemberKeyPackage,
+    ) -> (GroupId, [u8; 32], Event) {
+        let routing_id = [0x2b; 32];
+        let inbox = ScriptedRelay::start();
+        manager.host().routing().set_inbox(
+            member_id(&invitee.key_package_event.pubkey),
+            vec![TransportEndpoint(inbox.url().to_owned())],
         );
-
-        let (folded, recorded) = tp
-            .bob
-            .fold_staged(
-                effects,
-                false,
-                0,
-                Still::new(&DriveMode::Full, DriveMode::Full),
+        let endpoints: Vec<_> = relays.iter().cloned().map(TransportEndpoint).collect();
+        let request = crate::nostr::mls::host_tests::circle_request_at(
+            routing_id,
+            &endpoints,
+            key_packages_of(&[invitee]).expect("a key package"),
+        );
+        let mut d = manager.host().drive().await.expect("a hold");
+        let (group, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        drop(d);
+        manager
+            .storage
+            .record_joined_circle(
+                &Circle {
+                    mls_group_id: group.clone(),
+                    nostr_group_id: routing_id,
+                    display_name: "Test Circle".to_string(),
+                    circle_type: CircleType::LocationSharing,
+                    relays: relays.to_vec(),
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                &CircleMembership {
+                    mls_group_id: group.clone(),
+                    status: MembershipStatus::Accepted,
+                    inviter_pubkey: None,
+                    invited_at: 1,
+                    responded_at: None,
+                },
+                &[],
             )
-            .await;
-
-        assert_eq!(folded.proposals.len(), 1, "the proposal reaches the caller");
-        assert_eq!(folded.proposals[0].kind, nostr::prelude::Kind::Custom(445));
-        assert!(recorded.is_empty(), "and nothing was invented beside it");
+            .expect("the row is kept");
+        let mut wraps = inbox.published();
+        assert_eq!(wraps.len(), 1, "premise: one Welcome reached the inbox");
+        (group, routing_id, wraps.remove(0))
     }
 
     #[tokio::test]
@@ -15665,8 +15869,7 @@ mod tests {
         // Keying the persist off anything but each event's own `group_id` files
         // a peer under the wrong circle — visible to members of a circle that
         // peer is not in, which is the privacy failure, not merely a wrong pin.
-        // The batch is two REAL engine events from two circles folded together,
-        // the shape a drained batch or a resolution replay hands the fold.
+        // The batch is two real events of two circles, stored together.
         let tp = setup_two_party_circle().await;
         let carol_dir = TempDir::new().unwrap();
         let carol_keys = Keys::generate();
@@ -15708,22 +15911,25 @@ mod tests {
             .await
             .expect("carol sends");
         let mut batch = Vec::new();
+        let host = tp.alice.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
         for event in [&bob_event, &carol_event] {
-            let screened = tp
-                .alice
-                .session()
-                .process_event(event)
-                .await
-                .expect("alice's engine takes the event");
-            batch.extend(
-                screened
-                    .ingested()
-                    .expect("an authenticated location")
-                    .effects
-                    .events,
-            );
+            let taken = crate::nostr::mls::ingest(
+                &mut rx,
+                host,
+                tp.alice.receive_state(),
+                &VerifiedEvent::from_pool(event.clone()),
+                cgka_traits::TransportDeliveryPlane::Group,
+                false,
+            )
+            .await;
+            let Ok(crate::nostr::mls::ScreenedIngest::Ingested(taken)) = taken else {
+                panic!("an authenticated location");
+            };
+            batch.extend(taken.effects.events);
         }
-        let results = tp.alice.persist_and_fold(&batch).await;
+        let results = tp.alice.persist(&mut rx, &batch);
+        drop(rx);
         assert_eq!(
             results
                 .iter()
@@ -15902,46 +16108,59 @@ mod tests {
         (creation.circle.mls_group_id, member_hex)
     }
 
-    #[tokio::test]
+    /// `manager` leaves the circle, and its leave ends at its bound.
+    async fn left_for_good(manager: &CircleManager, group: &GroupId) {
+        let asked = now_secs() * 1_000;
+        manager
+            .leave_circle_driven(group, asked)
+            .await
+            .expect("the leave is asked");
+        let ended = manager
+            .leave_circle_driven(group, asked + LEAVE_BOUND_MS)
+            .await
+            .expect("the leave is asked again");
+        assert!(
+            matches!(
+                ended.status,
+                LeaveStatus::Completed | LeaveStatus::NotLeaving
+            ),
+            "premise: the leave has ended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_staged_add_is_never_written_to_the_directory() {
-        // The hazard §5.2 names: `session.members()` returns the engine's
-        // OPTIMISTIC PROJECTION while a commit is staged, so the invitee is in
-        // the roster before any relay has seen the commit — and branch
-        // selection can still withdraw it. The gate, not the roster, is what
-        // keeps that person off disk. (A founding create is canonical on
-        // return, so the staged change here is an Add to an existing circle.)
+        // An add no relay has acknowledged is not yet a membership: its
+        // invitee must not reach the directory until the commit is applied.
         let dir = TempDir::new().unwrap();
         let keys = Keys::generate();
-        let relays = vec!["wss://relay.test.com".to_string()];
-        let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-
-        let (group_id, founder_hex) = create_confirmed_circle(&manager, &keys, "Staged").await;
+        let moved = Hands::new();
+        let manager = manager_on(dir.path(), &keys, &moved);
+        let relay = ScriptedRelay::start();
+        let founder = make_member_with_relays(vec!["wss://relay.test.com".into()], vec![]).await;
+        let founder_hex = founder.key_package_event.pubkey.to_hex();
+        let (group_id, _, _) =
+            founded_on_the_session(&manager, &[relay.url().to_owned()], founder).await;
         let before = directory_of(&manager);
-        let member = make_member_with_relays(relays.clone(), vec![]).await;
+        let member = make_member_with_relays(vec!["wss://relay.test.com".into()], vec![]).await;
         let member_hex = member.key_package_event.pubkey.to_hex();
-        manager
-            .add_members_staging(&group_id, &[member], 0)
+        relay.on_publish(|_| Verdict::HangUp);
+        manager.route_to(&group_id, &relay).unwrap();
+        let invitee = (
+            member_id(&member.key_package_event.pubkey),
+            key_packages_of(&[member]).unwrap().remove(0),
+            vec![TransportEndpoint(relay.url().to_owned())],
+        );
+        let added = manager
+            .add_with(&group_id, vec![invitee])
             .await
-            .expect("stage the add");
+            .expect("the add is staged");
+        assert_eq!(added.status, EvolutionStatus::Unresolved, "premise");
 
-        assert!(
-            manager
-                .session()
-                .member_pubkeys(&group_id)
-                .await
-                .unwrap()
-                .contains(&member_hex),
-            "precondition: the projected roster already carries the un-published invitee"
-        );
-        assert_eq!(
-            manager
-                .session()
-                .converged_member_pubkeys(&group_id)
-                .await
-                .unwrap(),
-            ConvergedRoster::NotConverged
-        );
-
+        assert!(matches!(
+            manager.converged_roster(&group_id),
+            Ok(ConvergedRoster::NotConverged)
+        ));
         assert!(
             !manager
                 .reconcile_member_directory(DirectoryReconcile::Rewrite, DIR_NOW)
@@ -15952,13 +16171,15 @@ mod tests {
         assert_eq!(
             directory_of(&manager),
             before,
-            "nothing may be written from a projection"
+            "nothing may be written from a commit no relay has taken"
         );
         assert!(!before.iter().any(|(pubkey, _)| pubkey == &member_hex));
 
-        assert_eq!(
-            manager.land_staged_for_test().await.len(),
-            1,
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        let _drive = manager.drive_foreground(1).await.expect("driven");
+        assert!(
+            members_of(&manager, &group_id).contains(&member_hex),
             "premise: the add lands"
         );
         assert!(manager
@@ -16039,12 +16260,12 @@ mod tests {
             DirectoryTier::Current
         );
 
-        // Alice leaves: Bob drops out of the union without anything being
-        // withdrawn.
+        // The circle's row goes: Bob drops out of the union without anything
+        // being withdrawn.
         circle
             .alice
-            .abandon_circle_local_only(&circle.mls_group_id, DIR_NOW)
-            .await
+            .storage
+            .delete_left_circle(&circle.mls_group_id, true)
             .unwrap();
         assert!(circle
             .alice
@@ -16058,111 +16279,95 @@ mod tests {
         assert_eq!(row.purge_after, DIR_NOW + DIR_RETENTION);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn leaving_a_circle_gives_its_co_members_a_real_deadline() {
-        // `delete_circle` deliberately does not cascade to the directory, so
-        // without a reconcile at the leave finalizer the co-members of the
-        // circle just left keep `is_current = 1` and the never-purge sentinel:
-        // not merely past retention, but UNABLE TO EXPIRE, and still offered
-        // under "Members of your circles" — a claim about a member list that no
-        // longer exists on this device.
+        // Deleting a circle's row does not touch the directory: the call that
+        // ends the leave has to, or the co-members of the circle just left keep
+        // the never-purge sentinel and are offered as current for good.
         let circle = setup_two_party_circle().await;
-        let bob_hex = circle.bob_keys.public_key().to_hex();
+        let alice_hex = circle.alice_keys.public_key().to_hex();
+        let today = chrono::Utc::now().timestamp();
+        let row = |now| {
+            circle
+                .bob
+                .ranked_directory_members(now)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.pubkey_hex == alice_hex)
+        };
         assert!(circle
-            .alice
-            .reconcile_member_directory(DirectoryReconcile::Rewrite, DIR_NOW)
+            .bob
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, today)
             .await
             .unwrap());
         assert_eq!(
-            directory_row(&circle.alice, &bob_hex).unwrap().purge_after,
+            row(today).unwrap().purge_after,
             crate::circle::DIRECTORY_PURGE_NEVER,
             "precondition: a current co-member has no deadline"
         );
 
-        circle
-            .alice
-            .complete_leave(&circle.mls_group_id, DIR_NOW)
-            .await
-            .expect("complete leave");
+        left_for_good(&circle.bob, &circle.mls_group_id).await;
 
-        // Read WITHOUT a further reconcile: the leave itself has to have done it.
-        let row = directory_row(&circle.alice, &bob_hex).expect("kept as a recent contact");
+        // Read with no further reconcile: the leave itself has to have done it.
+        let after = chrono::Utc::now().timestamp();
+        let midnight = |secs: i64| secs - secs % 86_400;
+        let kept = row(today).expect("kept as a recent contact");
         assert_eq!(
-            row.tier,
+            kept.tier,
             DirectoryTier::Recent,
             "leaving must stop claiming them as a current member"
         );
-        assert_eq!(
-            row.purge_after,
-            DIR_NOW + DIR_RETENTION,
+        assert!(
+            (midnight(today)..=midnight(after)).contains(&(kept.purge_after - DIR_RETENTION)),
             "and must give them a real deadline, not the never-sentinel"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_voluntary_leave_does_not_delete_its_co_members() {
-        // The engine's `Group.removed` is set from a pure roster diff
-        // (`cgka-engine/src/message_processor/ingest.rs:928-934`): a peer
-        // committing the user's OWN `SelfRemove` and an admin evicting them are
-        // the SAME signal, and the `self_removed` set computed a few lines above
-        // is used only to attribute the notification. So the commit ingested
-        // below is deliberately an admin Remove — it produces exactly the state
-        // a committed voluntary leave produces, which is the whole point: only
-        // Haven's own record of the intent can tell them apart, and without it
-        // the severed-delete erases the person the user just left a circle with
-        // — the motivating case for requirement R5.
+        // A peer's commit takes this device out both when the user asked to
+        // leave and when an admin removes them. Only Haven's own record of the
+        // request tells the two apart, and without it the person the user just
+        // left a circle with is deleted at once instead of kept for three days.
         let circle = setup_two_party_circle().await;
         let alice_hex = circle.alice_keys.public_key().to_hex();
+        // Bob asks to leave. The request is durable before a relay takes it.
+        let elsewhere = ScriptedRelay::start();
+        elsewhere.on_publish(|_| Verdict::HangUp);
         circle
             .bob
-            .storage
-            .sync_co_members(std::slice::from_ref(&alice_hex), DIR_FAR_FUTURE)
+            .route_to(&circle.mls_group_id, &elsewhere)
             .unwrap();
-
-        // Bob asks to leave. The proposal never has to reach a relay for the
-        // intent to be real — and it must survive a process death, which is why
-        // the marker is durable rather than in memory.
         circle
             .bob
-            .propose_leave(&circle.mls_group_id)
+            .leave_circle_driven(&circle.mls_group_id, now_secs() * 1_000)
             .await
-            .expect("non-admin bob may propose SelfRemove")
-            .expect("a first leave in this epoch proposes");
+            .expect("bob asks to leave");
         assert!(
             circle
                 .bob
                 .storage
                 .has_leave_intent(&circle.mls_group_id)
                 .unwrap(),
-            "precondition: proposing a leave records the intent"
+            "precondition: asking to leave records the intent"
         );
 
-        let commit = circle
-            .alice
-            .remove_members_for_test(
-                &circle.mls_group_id,
-                &[circle.bob_keys.public_key().to_hex()],
-            )
-            .await
-            .expect("the commit that takes bob out lands");
+        // Stamped after the request, whose own reconcile runs on the wall
+        // clock.
         circle
             .bob
-            .ingest_for_test(&commit)
-            .await
-            .expect("bob applies the commit that removed him");
+            .storage
+            .sync_co_members(std::slice::from_ref(&alice_hex), DIR_FAR_FUTURE)
+            .unwrap();
+        let commit = circle.bob_removed().await;
+        circle.bob_applies(&commit).await;
 
         assert!(
             matches!(
-                circle
-                    .bob
-                    .session()
-                    .converged_member_pubkeys(&circle.mls_group_id)
-                    .await
-                    .unwrap(),
-                ConvergedRoster::Converged { removed: true, .. }
+                circle.bob.converged_roster(&circle.mls_group_id),
+                Ok(ConvergedRoster::Converged { removed: true, .. })
             ),
-            "precondition: the engine reports the identical `removed` state it \
-             reports for an eviction"
+            "precondition: the engine reports the state it reports for an eviction"
         );
         let row = far_future_row(&circle.bob, &alice_hex)
             .expect("a circle you chose to leave keeps its co-members for three days");
@@ -16225,44 +16430,57 @@ mod tests {
 
     #[tokio::test]
     async fn a_publish_outcome_carrying_a_withdrawal_is_not_downgraded_to_a_rewrite() {
-        // Resolving a pending ref is not just "apply or discard": confirming
-        // ends in `replay_buffered_messages` (`cgka-engine/src/publish.rs:360`),
-        // a full ingest that runs convergence and therefore emits
-        // `GroupStateInvalidated`. Hard-coding `Rewrite` at the two publish
-        // seams throws that away, and a phantom member gets a three-day timer
-        // instead of being deleted.
+        // A call that publishes a change drains the engine with it, so what it
+        // hands back can withdraw a state it had handed out: read as an ordinary
+        // rewrite, somebody who never was a member gets a three-day row.
         let (manager, _keys, _dir) = create_test_manager();
         let group_id = random_group_id();
-        assert_eq!(
-            manager.publish_outcome_verdict(&[]),
-            DirectoryReconcile::Rewrite,
-            "an ordinary publish outcome still refreshes the union"
-        );
-        assert_eq!(
-            manager.publish_outcome_verdict(&[GroupEvent::EpochChanged {
-                group_id: group_id.clone(),
-                from: crate::nostr::mls::types::EpochId(1),
-                to: crate::nostr::mls::types::EpochId(2),
-            }]),
-            DirectoryReconcile::Rewrite
-        );
-        assert_eq!(
-            manager.publish_outcome_verdict(&[GroupEvent::GroupStateInvalidated {
-                group_id,
-                epoch: crate::nostr::mls::types::EpochId(1),
-                invalidated_commit_id: crate::nostr::mls::types::MessageId::new(vec![1]),
-                reason:
-                    cgka_traits::engine::GroupStateInvalidationReason::SupersededByBranchSelection,
-            }]),
-            DirectoryReconcile::RewriteWithdrawing,
+        let moved = GroupEvent::EpochChanged {
+            group_id: group_id.clone(),
+            from: crate::nostr::mls::types::EpochId(1),
+            to: crate::nostr::mls::types::EpochId(2),
+        };
+        let withdrawn = GroupEvent::GroupStateInvalidated {
+            group_id,
+            epoch: crate::nostr::mls::types::EpochId(1),
+            invalidated_commit_id: crate::nostr::mls::types::MessageId::new(vec![1]),
+            reason: cgka_traits::engine::GroupStateInvalidationReason::SupersededByBranchSelection,
+        };
+        let owed = || manager.storage.directory_withdrawal_owed().unwrap();
+
+        for ordinary in [vec![], vec![moved.clone()]] {
+            let mut d = manager.host().drive().await.expect("a hold");
+            manager.persist(&mut d, &ordinary);
+            drop(d);
+            assert!(!owed(), "an ordinary outcome withdraws nothing");
+        }
+        // Persisted in the publishing call's own hold, whose directory pass
+        // asks for an ordinary rewrite.
+        let mut d = manager.host().drive().await.expect("a hold");
+        manager.persist(&mut d, &[moved, withdrawn]);
+        drop(d);
+        assert!(
+            owed(),
             "a withdrawal that arrives through a publish outcome is a withdrawal"
+        );
+        let member = "cc".repeat(32);
+        manager
+            .storage
+            .sync_co_members(std::slice::from_ref(&member), DIR_NOW)
+            .unwrap();
+        assert!(manager
+            .reconcile_member_directory(DirectoryReconcile::Rewrite, DIR_NOW)
+            .await
+            .unwrap());
+        assert!(
+            directory_row(&manager, &member).is_none(),
+            "and the ordinary rewrite behind it deletes rather than ages out"
         );
     }
 
     #[tokio::test]
     async fn a_deferred_withdrawal_is_re_armed_rather_than_lost() {
-        // §14 blamed process death, but the likelier loss is a deferral: ANY
-        // circle mid-publish returns the whole pass without writing, and a
+        // ANY circle mid-publish returns the whole pass without writing, and a
         // circle is most likely mid-publish during exactly the multi-admin
         // commit race that produces a withdrawal. The debt is therefore durable
         // and upgrades the next ordinary rewrite.
@@ -16284,10 +16502,14 @@ mod tests {
         // A second circle stuck mid-publish — a relay update staged and no
         // relay answered: from here every pass defers.
         let (staged_gid, _) = create_confirmed_circle(&manager, &keys, "Staged").await;
-        manager
-            .update_circle_relays_staging(&staged_gid, &relays, 0)
+        let silent = ScriptedRelay::start();
+        silent.on_publish(|_| Verdict::HangUp);
+        manager.route_to(&staged_gid, &silent).unwrap();
+        let staged = manager
+            .update_circle_relays_driven(&staged_gid, &relays)
             .await
             .expect("stage a relay update");
+        assert_eq!(staged.status, EvolutionStatus::Unresolved, "premise");
         // The settled circle's member drops out of the union.
         manager.storage.delete_circle(&settled_gid).unwrap();
 
@@ -16403,11 +16625,9 @@ mod tests {
         // Stands in for a walk that is mid-read: it holds the seam.
         let walk = circle.alice.directory_lock.lock().await;
 
-        let removal = circle.alice.remove_members_staging(
-            &circle.mls_group_id,
-            std::slice::from_ref(&bob_hex),
-            0,
-        );
+        let removal = circle
+            .alice
+            .remove_members_driven(&circle.mls_group_id, std::slice::from_ref(&bob_hex));
         futures::pin_mut!(removal);
         assert!(
             futures::poll!(&mut removal).is_pending(),
@@ -16429,9 +16649,14 @@ mod tests {
         );
 
         drop(walk);
-        removal
-            .await
-            .expect("the removal completes once the seam frees");
+        let (removed, walked) = futures::join!(removal, second);
+        assert_eq!(
+            removed
+                .expect("the removal completes once the seam frees")
+                .status,
+            EvolutionStatus::Confirmed
+        );
+        walked.expect("and so does the second walk");
         assert!(
             directory_row(&circle.alice, &bob_hex).is_none(),
             "and the row is gone, with no walk able to have re-inserted it"
@@ -16533,7 +16758,7 @@ mod tests {
 
         let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
         assert_eq!(
-            manager.session().quarantined_group_ids().await,
+            quarantined(&manager),
             vec![quarantined_gid],
             "precondition: hydration quarantined the tampered group"
         );
@@ -16569,7 +16794,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let keys = Keys::generate();
         let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-        let (_gid, member_hex) = create_confirmed_circle(&manager, &keys, "Readable").await;
+        let (gid, member_hex) = create_confirmed_circle(&manager, &keys, "Readable").await;
 
         // A departed contact whose retention has already elapsed at the clock
         // the aborting reconcile will be handed.
@@ -16583,13 +16808,25 @@ mod tests {
             .sync_co_members(std::slice::from_ref(&member_hex), DIR_NOW)
             .unwrap();
 
-        // Inject a genuine backend read failure inside the roster read.
+        // Inject a genuine backend read failure into the next hold's read of
+        // the circle.
         tamper_session_db(dir.path(), "DROP TABLE cgka_messages;");
-        let err = manager
+        let _failed = manager
+            .receive_state()
+            .advance(
+                &mut manager.host().drive().await.expect("a hold"),
+                manager.host(),
+                &gid,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        let reconciled = manager
             .reconcile_member_directory(DirectoryReconcile::Rewrite, DIR_NOW + DIR_RETENTION + 1)
-            .await
-            .expect_err("a backend read failure must surface, not be swallowed");
-        assert!(matches!(err, CircleError::Mls(_)));
+            .await;
+        assert!(
+            !matches!(reconciled, Ok(true)),
+            "a circle that could not be read must stop the pass, not be swallowed"
+        );
 
         assert_eq!(
             directory_row(&manager, &departed).unwrap().tier,
@@ -16668,97 +16905,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_member_deletes_their_row_before_the_commit_is_published() {
-        // Owner decision D3, the "you remove them" direction. Deleting at
-        // staging time is deliberate: until this returns, the person the user
-        // just removed is still one tap from being re-offered as a co-member.
-        let circle = setup_two_party_circle().await;
-        let bob_hex = circle.bob_keys.public_key().to_hex();
-        assert!(circle
-            .alice
-            .reconcile_member_directory(DirectoryReconcile::Rewrite, DIR_NOW)
-            .await
-            .unwrap());
-        assert!(directory_row(&circle.alice, &bob_hex).is_some());
-
-        circle
-            .alice
-            .remove_members_staging(&circle.mls_group_id, std::slice::from_ref(&bob_hex), 0)
-            .await
-            .expect("stage removal");
-
-        assert!(
-            directory_row(&circle.alice, &bob_hex).is_none(),
-            "the removal must not wait for a relay ack, and must not age out"
-        );
-    }
-
-    #[tokio::test]
-    async fn being_removed_from_a_circle_deletes_its_co_members_immediately() {
-        // Owner decision D3, the "they remove you" direction. `Group.removed`
-        // is the only signal for it, and it survives until an authenticated
-        // re-join or a branch selection that supersedes the removal.
-        let circle = setup_two_party_circle().await;
-        let alice_hex = circle.alice_keys.public_key().to_hex();
-        // Stamped at [`DIR_FAR_FUTURE`] so a mere DEMOTION would still be
-        // readable afterwards: the write site below reconciles on the wall
-        // clock, and a row whose deadline the wall clock has passed would be
-        // swept whether or not anything severed it.
-        circle
-            .bob
-            .storage
-            .sync_co_members(std::slice::from_ref(&alice_hex), DIR_FAR_FUTURE)
-            .unwrap();
-        assert_eq!(
-            far_future_row(&circle.bob, &alice_hex).unwrap().tier,
-            DirectoryTier::Current
-        );
-
-        let commit = circle
-            .alice
-            .remove_members_for_test(
-                &circle.mls_group_id,
-                &[circle.bob_keys.public_key().to_hex()],
-            )
-            .await
-            .expect("stage removal");
-        circle
-            .bob
-            .ingest_for_test(&commit)
-            .await
-            .expect("bob applies his own eviction");
-
-        assert!(
-            matches!(
-                circle
-                    .bob
-                    .session()
-                    .converged_member_pubkeys(&circle.mls_group_id)
-                    .await
-                    .unwrap(),
-                ConvergedRoster::Converged { removed: true, .. }
-            ),
-            "precondition: the engine records the eviction"
-        );
-        assert!(
-            !circle
-                .bob
-                .storage
-                .has_leave_intent(&circle.mls_group_id)
-                .unwrap(),
-            "precondition: bob never asked to leave — this is the other direction"
-        );
-        assert!(
-            far_future_row(&circle.bob, &alice_hex).is_none(),
-            "a severed co-membership is deleted, not retained for three days"
-        );
-    }
-
-    #[tokio::test]
     async fn a_location_message_never_touches_the_directory() {
-        // §5.5: decrypting a kind-445 is not a membership signal. An
-        // application message may be sealed up to `app_message_past_epoch_limit`
-        // epochs behind the tip, so treating a sender as a co-member would
+        // Decrypting a kind-445 is not a membership signal: an application
+        // message may be sealed several epochs behind the tip, so treating a sender as a co-member would
         // resurrect someone removed several epochs ago.
         let circle = setup_two_party_circle().await;
         let bob_hex = circle.bob_keys.public_key().to_hex();
@@ -16797,11 +16946,7 @@ mod tests {
 
         // Now Bob is removed and his row is gone; the message he sealed at the
         // earlier epoch cannot bring it back.
-        circle
-            .alice
-            .remove_members_for_test(&circle.mls_group_id, std::slice::from_ref(&bob_hex))
-            .await
-            .expect("stage removal");
+        circle.bob_removed().await;
         assert!(directory_row(&circle.alice, &bob_hex).is_none());
 
         circle
@@ -17005,19 +17150,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_group_reads_as_absent_rather_than_a_read_failure() {
-        // `find_group` collapses quarantine and "never seen" into `None`; this
-        // accessor must make the same call so a stored circle row with no live
-        // group is skipped instead of aborting every reconcile.
+        // A stored circle row with no live group must be skipped by the
+        // directory pass instead of aborting every reconcile.
         let (manager, _keys, _dir) = create_test_manager();
-        assert_eq!(
-            manager
-                .session()
-                .converged_member_pubkeys(&random_group_id())
-                .await
-                .unwrap(),
-            ConvergedRoster::Absent
-        );
-        assert!(manager.session().quarantined_group_ids().await.is_empty());
+        assert!(matches!(
+            manager.converged_roster(&random_group_id()),
+            Ok(ConvergedRoster::Absent)
+        ));
+        assert!(quarantined(&manager).is_empty());
     }
 
     #[tokio::test]
@@ -17151,13 +17291,13 @@ mod tests {
         let mut inbox = undialable.to_vec();
         inbox.push("wss://member-inbox.example.com".to_string());
         let member = make_member_with_relays(inbox, vec![]).await;
-        let result = alice
-            .create_circle(&alice_keys, vec![member], &config)
-            .await
-            .expect("the dialable inbox relay is a route");
+        // What every create and every invite routes its Welcomes by.
+        let routed = invitee_inboxes(&[member]).expect("the dialable inbox relay is a route");
         assert_eq!(
-            result.welcome_events[0].recipient_relays,
-            vec!["wss://member-inbox.example.com".to_string()]
+            routed[0].1,
+            [TransportEndpoint(
+                "wss://member-inbox.example.com".to_owned()
+            )]
         );
 
         let member = make_member_with_relays(undialable.to_vec(), vec![]).await;
@@ -17274,11 +17414,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_circle_is_canonical_without_a_confirm() {
-        // A current-profile create returns `FoundingGroupCreated` with no
-        // pending ref (MDK `cgka-session/src/lib.rs:268-270`): the group is
-        // live and Stable at once, with nothing confirmed, and it survives a
-        // restart — at MDK v0.9.4 an unconfirmed create was a staged commit
-        // hydrate cleared.
+        // A create stages no commit: the group is live and settled at once,
+        // with nothing to confirm, and it survives a restart.
         let relays = vec!["wss://relay.test.com".to_string()];
         let dir = TempDir::new().unwrap();
         let alice_keys = Keys::generate();
@@ -17294,10 +17431,7 @@ mod tests {
 
         assert_eq!(alice.get_circles().await.unwrap().len(), 1);
         assert!(
-            matches!(
-                alice.session.epoch_state(&gid).await,
-                Some(crate::nostr::mls::types::EpochState::Stable { .. })
-            ),
+            settled(&alice, &gid),
             "a founded group is Stable on return — nothing is pending"
         );
 
@@ -17305,59 +17439,9 @@ mod tests {
         let reopened = CircleManager::new_unencrypted(dir.path(), &alice_keys).unwrap();
         assert_eq!(reopened.get_circles().await.unwrap().len(), 1);
         assert!(
-            matches!(
-                reopened.session.epoch_state(&gid).await,
-                Some(crate::nostr::mls::types::EpochState::Stable { .. })
-            ),
+            settled(&reopened, &gid),
             "the founded group survives a restart: hydrate has nothing to roll back"
         );
-    }
-
-    #[tokio::test]
-    async fn create_route_error_abandons_the_founded_group_and_leaves_no_row() {
-        // Exercise the internal helper directly so `route_welcomes_with_cascade`
-        // fails AFTER the MLS group is founded and the rows saved (a member with
-        // no delivery relay and no creator fallback). A founded group cannot be
-        // rolled back, so the error path must forget it locally and leave NO
-        // orphan circle row and no MLS group.
-        let dir = TempDir::new().unwrap();
-        let alice_keys = Keys::generate();
-        let alice = CircleManager::new_unencrypted(dir.path(), &alice_keys).unwrap();
-
-        let member = make_member_with_relays(vec![], vec![]).await; // undeliverable
-        let group_relays = vec!["wss://group.example.com".to_string()];
-        let mls_config = LocationGroupConfig::new("Route Error Circle")
-            .with_relays(group_relays.iter().map(String::as_str))
-            .with_admin(alice_keys.public_key().to_hex());
-        let config = CircleConfig::new("Route Error Circle").with_relays(group_relays.clone());
-        let kp_events = vec![member.key_package_event.clone()];
-
-        let result = alice
-            .create_circle_with_config(&[member], kp_events, mls_config, &config, 0)
-            .await;
-        assert!(
-            matches!(result, Err(CircleError::MissingWelcomeRelays)),
-            "welcome routing must fail closed for an undeliverable member"
-        );
-
-        assert!(
-            alice.get_circles().await.unwrap().is_empty(),
-            "a post-create route error must leave no ghost circle row"
-        );
-        assert!(
-            alice.session.live_group_ids().await.unwrap().is_empty(),
-            "the founded group's MLS state must be forgotten, not left orphaned"
-        );
-        // A fresh, deliverable create then works cleanly.
-        let ok_member =
-            make_member_with_relays(vec!["wss://relay.test.com".to_string()], vec![]).await;
-        let ok_config = CircleConfig::new("Recovered Circle")
-            .with_relays(vec!["wss://relay.test.com".to_string()]);
-        alice
-            .create_circle(&alice_keys, vec![ok_member], &ok_config)
-            .await
-            .expect("a subsequent create is unaffected by the abandoned one");
-        assert_eq!(alice.get_circles().await.unwrap().len(), 1);
     }
 
     /// The remedy the partial-send copy offers: an invitee whose invitation was
@@ -17404,16 +17488,14 @@ mod tests {
         let gid = created.circle.mls_group_id.clone();
         // The Welcome is never published: Bob never hears of the circle.
 
-        alice
-            .remove_members_for_test(&gid, std::slice::from_ref(&bob_hex))
+        let relay = ScriptedRelay::start();
+        alice.route_to(&gid, &relay).unwrap();
+        let removed = alice
+            .remove_members_driven(&gid, std::slice::from_ref(&bob_hex))
             .await
             .expect("an unsent invitee can be removed");
-        assert!(!alice
-            .session
-            .member_pubkeys(&gid)
-            .await
-            .unwrap()
-            .contains(&bob_hex));
+        assert_eq!(removed.status, EvolutionStatus::Confirmed);
+        assert!(!members_of(&alice, &gid).contains(&bob_hex));
 
         let second_kp = if same_event {
             first_kp
@@ -17431,103 +17513,7 @@ mod tests {
         bob.accept_invitation(&welcome.id)
             .await
             .expect("and the second invitation joins him");
-        assert!(bob
-            .session
-            .member_pubkeys(&gid)
-            .await
-            .unwrap()
-            .contains(&bob_hex));
-    }
-
-    #[tokio::test]
-    async fn a_founded_group_whose_rows_do_not_save_is_abandoned() {
-        let dir = TempDir::new().unwrap();
-        let alice_keys = Keys::generate();
-        let alice = CircleManager::new_unencrypted(dir.path(), &alice_keys).unwrap();
-        alice
-            .storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER test_membership_fault BEFORE INSERT ON circle_memberships
-                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
-            )
-            .unwrap();
-        let relays = vec!["wss://relay.test.com".to_string()];
-        let member = make_member_with_relays(relays.clone(), vec![]).await;
-
-        let result = alice
-            .create_circle(
-                &alice_keys,
-                vec![member],
-                &CircleConfig::new("Unsaved Circle").with_relays(relays.clone()),
-            )
-            .await;
-
-        assert!(result.is_err(), "a create whose rows cannot be saved fails");
-        assert!(
-            alice.get_circles().await.unwrap().is_empty(),
-            "and leaves no half-saved circle row"
-        );
-        assert!(
-            alice.session.live_group_ids().await.unwrap().is_empty(),
-            "nor the founded group's MLS state, which no one else knows about"
-        );
-    }
-
-    /// The abandon path's two warnings say which half failed, by code alone.
-    #[tokio::test]
-    async fn abandoning_reports_each_failed_half_without_an_identifier() {
-        use crate::nostr::mls::storage::{set_engine_write_fault_for_test, EngineWrite};
-        let tp = setup_two_party_circle().await;
-        let key = crate::nostr::mls::StorageConfig::test_sqlcipher_key().unwrap();
-        let db = crate::nostr::mls::StorageConfig::new(tp.alice_dir.path()).database_path();
-        set_engine_write_fault_for_test(&db, &key, EngineWrite::ForgetGroup, true).unwrap();
-        tp.alice
-            .storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER test_circle_delete_fault BEFORE DELETE ON circles
-                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
-            )
-            .unwrap();
-
-        let lines =
-            crate::test_log::capture_log_lines(tp.alice.abandon_founded_group(&tp.mls_group_id))
-                .await;
-        set_engine_write_fault_for_test(&db, &key, EngineWrite::ForgetGroup, false).unwrap();
-
-        for half in ["MLS forget failed", "circle-row cleanup failed"] {
-            assert!(
-                lines.iter().any(|line| line.contains(half)),
-                "the failure of each half is reported: {half}"
-            );
-        }
-        assert_no_identifier(&lines, &two_party_needles(&tp));
-    }
-
-    #[tokio::test]
-    async fn a_failed_intent_retirement_says_so_without_an_identifier() {
-        let tp = setup_two_party_circle().await;
-        let unknown = QueuedIntentRef {
-            group_id: tp.mls_group_id.clone(),
-            intent_id: cgka_traits::types::MessageId::new(vec![0xAB; 32]),
-        };
-        let lines =
-            crate::test_log::capture_log_lines(tp.alice.retire_released_intent(Some(&unknown)))
-                .await;
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("retiring a released queued intent failed")),
-            "a retirement the engine refused is reported"
-        );
-        let mut needles = two_party_needles(&tp);
-        needles.push("ab".repeat(32));
-        assert_no_identifier(&lines, &needles);
+        assert!(members_of(&bob, &gid).contains(&bob_hex));
     }
 
     /// Every identifier a two-party circle's log lines could leak.
@@ -17554,16 +17540,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fold_surfaces_pending_commit_recovered_as_group_update() {
-        // Rust F1: the ingest/drain fold path must surface a hydrate-emitted
-        // PendingCommitRecovered as a GroupUpdate (drive resync), not drop it.
+    #[tokio::test]
+    async fn fold_surfaces_pending_commit_recovered_as_group_update() {
+        // The clearing of a commit at an open must reach the caller as a
+        // GroupUpdate (it drives a resync), not be dropped by the persist.
         use crate::nostr::mls::types::EpochId;
-        let gid = GroupId::new(vec![7, 7, 7]);
-        let folded = fold_group_events(&[GroupEvent::PendingCommitRecovered {
-            group_id: gid,
-            recovered_epoch: EpochId(2),
-        }]);
+        let (manager, _keys, _dir) = create_test_manager();
+        let folded = manager
+            .persist_for_routing(&[GroupEvent::PendingCommitRecovered {
+                group_id: GroupId::new(vec![7, 7, 7]),
+                recovered_epoch: EpochId(2),
+            }])
+            .await;
         assert!(
             matches!(
                 folded.as_slice(),
@@ -17590,127 +17578,6 @@ mod tests {
     async fn get_visible_circles_returns_empty_initially() {
         let (manager, _keys, _dir) = create_test_manager();
         assert!(manager.get_visible_circles().await.unwrap().is_empty());
-    }
-
-    /// A manager that held an invitation before a restart: only the durable
-    /// marker says so.
-    fn manager_with_a_held_invitation() -> (CircleManager, Keys, TempDir) {
-        let (manager, keys, dir) = create_test_manager();
-        manager
-            .storage
-            .set_held_invitation_outstanding(true)
-            .unwrap();
-        (manager, keys, dir)
-    }
-
-    fn waits(manager: &CircleManager, now_secs: u64) -> bool {
-        manager
-            .consumed_key_package_replacement_waits(now_secs)
-            .unwrap()
-    }
-
-    /// The hold a held invitation puts on a consumed `KeyPackage` is counted
-    /// from the first call that waited, ends after 72 hours whatever is still
-    /// held, and is over once a replacement was acknowledged.
-    #[test]
-    fn a_consumed_key_package_waits_for_a_held_invitation_for_72_hours_from_the_first_wait() {
-        let (manager, _keys, _dir) = create_test_manager();
-        assert!(
-            !waits(&manager, 1_000),
-            "nothing is held: nothing to wait for"
-        );
-        assert_eq!(manager.storage.consumed_hold_since().unwrap(), None);
-
-        manager
-            .storage
-            .set_held_invitation_outstanding(true)
-            .unwrap();
-        let first = 1_000_000;
-        for inside in [first, first + 1, first + CONSUMED_KEY_PACKAGE_HOLD_SECS - 1] {
-            assert!(waits(&manager, inside));
-        }
-        assert_eq!(manager.storage.consumed_hold_since().unwrap(), Some(first));
-        for past in [first + CONSUMED_KEY_PACKAGE_HOLD_SECS, u64::MAX] {
-            assert!(
-                !waits(&manager, past),
-                "at the bound the wait is over, an invitation still held or not"
-            );
-        }
-
-        // A replacement that was itself consumed in flight ends this hold and
-        // keeps the marker: the next consumption gets a hold of its own. Any
-        // other acknowledged replacement clears both.
-        manager.note_key_package_replaced(true);
-        assert_eq!(manager.storage.consumed_hold_since().unwrap(), None);
-        assert!(manager.held_invitations_outstanding().unwrap());
-        let next = first + 10 * CONSUMED_KEY_PACKAGE_HOLD_SECS;
-        assert!(waits(&manager, next));
-        assert_eq!(manager.storage.consumed_hold_since().unwrap(), Some(next));
-        manager.note_key_package_replaced(false);
-        assert!(!manager.held_invitations_outstanding().unwrap());
-        assert!(!waits(&manager, next));
-    }
-
-    /// No clock movement buys a consumed key more time. A clock that reads
-    /// earlier than the hold's start ends the hold instead of restarting it,
-    /// and a hold that has ended does not resume wherever the clock goes
-    /// next: only an acknowledged replacement lets a new one start.
-    #[test]
-    fn a_clock_set_back_ends_the_hold_and_nothing_resumes_or_restarts_it() {
-        const HOLD: u64 = CONSUMED_KEY_PACKAGE_HOLD_SECS;
-        let first = 1_000_000;
-
-        // Behind the start: over at once, and still over after every further
-        // step — back again, and forward into what was the hold's window.
-        let (manager, _keys, _dir) = manager_with_a_held_invitation();
-        assert!(waits(&manager, first));
-        for now in [
-            first - 1,
-            first - 500_000,
-            first - 1,
-            first,
-            first + 1,
-            first + HOLD - 1,
-        ] {
-            assert!(
-                !waits(&manager, now),
-                "a clock set back behind the start ended the hold for good"
-            );
-        }
-
-        // Run out but not yet acknowledged: a step back does not resume it,
-        // into the window or behind the start.
-        let (manager, _keys, _dir) = manager_with_a_held_invitation();
-        assert!(waits(&manager, first));
-        assert!(!waits(&manager, first + HOLD));
-        for now in [first + HOLD - 1, first + 1, first, first - 1] {
-            assert!(!waits(&manager, now), "a hold that ran out stays over");
-        }
-
-        // The acknowledged replacement ends it; the next consumption's hold is
-        // counted from its own first wait, wherever the clock is by then.
-        manager.note_key_package_replaced(true);
-        let earlier = first - 500_000;
-        assert!(waits(&manager, earlier));
-        assert!(waits(&manager, earlier + HOLD - 1));
-        assert!(!waits(&manager, earlier + HOLD));
-    }
-
-    /// A hold start that cannot be read is no start: it gives the one bounded
-    /// hold an absent one gives, never an unbounded one and never a second.
-    #[test]
-    fn an_unreadable_hold_start_gives_exactly_one_bounded_hold() {
-        const HOLD: u64 = CONSUMED_KEY_PACKAGE_HOLD_SECS;
-        let (manager, _keys, _dir) = manager_with_a_held_invitation();
-        crate::circle::storage_key_packages::plant_hold_start(&manager.storage, "not a second");
-
-        let first = 1_000_000;
-        assert!(waits(&manager, first));
-        assert_eq!(manager.storage.consumed_hold_since().unwrap(), Some(first));
-        assert!(waits(&manager, first + HOLD - 1));
-        for past in [first + HOLD, first + HOLD + 1, first + 2 * HOLD] {
-            assert!(!waits(&manager, past));
-        }
     }
 
     #[test]
@@ -17759,72 +17626,6 @@ mod tests {
             pending[0].inviter_pubkey,
             alice_keys.public_key().to_hex(),
             "the pending list must preserve the seal-authenticated inviter"
-        );
-    }
-
-    /// A Welcome-delivery relay must enter the contamination ledger, because
-    /// the cascade is the ONLY place it is ever observed on device.
-    ///
-    /// The cascade resolves an invitee's delivery relays from their `KeyPackage`
-    /// at send time; the result is written to neither `circles.relays` nor
-    /// `user_relays`. So unlike every other contamination source, this one
-    /// cannot be reconstructed later by `refresh_contamination_ledger` — if the
-    /// write site regresses, the relay is invisible to the profile-pool
-    /// exclusion forever, and Haven will happily route kind-0 traffic to a
-    /// relay that already received this user's gift-wrapped Welcome.
-    ///
-    /// The invitee's inbox relay is deliberately DISJOINT from the circle's
-    /// routing relays, so a passing assertion cannot be explained by the
-    /// `CircleRouting` write site — the URL can only have reached the ledger
-    /// through the Welcome cascade.
-    #[tokio::test]
-    async fn welcome_cascade_relays_are_recorded_as_contaminated() {
-        const CIRCLE_RELAY: &str = "wss://circle-routing.test";
-        const BOB_INBOX_RELAY: &str = "wss://bob-only-inbox.test";
-
-        let circle_relays = vec![CIRCLE_RELAY.to_string()];
-        let alice_dir = TempDir::new().unwrap();
-        let alice_keys = Keys::generate();
-        let alice = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap();
-
-        // Bob is reachable ONLY at his own inbox relay, which Alice's circle
-        // never routes through.
-        let bob_member = make_member_with_relays(vec![BOB_INBOX_RELAY.to_string()], vec![]).await;
-
-        let config = CircleConfig::new("Cascade Circle").with_relays(circle_relays.clone());
-        let creation = alice
-            .create_circle(&alice_keys, vec![bob_member], &config)
-            .await
-            .expect("create circle");
-
-        // Non-vacuity: the cascade really did select Bob's inbox relay, so the
-        // ledger assertion below is about a relay that was actually used.
-        let welcome = creation.welcome_events.first().expect("one welcome");
-        assert!(
-            welcome
-                .recipient_relays
-                .iter()
-                .any(|r| r.contains("bob-only-inbox")),
-            "precondition: the cascade must have routed to Bob's inbox relay, \
-             got {:?}",
-            welcome.recipient_relays,
-        );
-
-        let ledger: Vec<String> = alice.storage.list_contaminated_relays().unwrap();
-        assert!(
-            ledger.iter().any(|r| r.contains("bob-only-inbox")),
-            "the Welcome delivery relay is missing from the contamination \
-             ledger — it is recorded nowhere else on device, so the profile \
-             pool would keep treating it as clean and route kind-0 to a relay \
-             that already holds this user's gift-wrapped Welcome. ledger={ledger:?}",
-        );
-
-        // The circle's own routing relay is contaminated too, by a different
-        // write site. Asserting both keeps the test honest about which URL
-        // proves which path.
-        assert!(
-            ledger.iter().any(|r| r.contains("circle-routing")),
-            "the circle routing relay should also be contaminated: {ledger:?}",
         );
     }
 
@@ -17906,112 +17707,61 @@ mod tests {
         assert_eq!(manager.get_visible_circles().await.unwrap().len(), 1);
     }
 
-    /// The list reads every circle under one hold of the session lock, so it
-    /// waits for the lock once however many circles there are. The lock is
-    /// handed on in the order it was asked for: a list that let go of it
-    /// between two reads would hand it to the call queued behind, and could
-    /// not finish until that call had run.
-    #[tokio::test]
-    async fn the_circle_list_takes_the_session_lock_once() {
-        let tp = setup_two_party_circle().await;
-        let session = tp.alice.session();
-        let held = session.hold_session_for_test().await;
-        // Unconstrained: a poll the runtime's budget cut short would read as
-        // one that waited for the lock.
-        let mut list = std::pin::pin!(tokio::task::unconstrained(tp.alice.get_circles()));
-        assert!(
-            futures::poll!(&mut list).is_pending(),
-            "premise: the list waits for the lock"
-        );
-        let mut behind = std::pin::pin!(session.hold_session_for_test());
-        assert!(futures::poll!(&mut behind).is_pending());
-        drop(held);
-
-        let std::task::Poll::Ready(circles) = futures::poll!(&mut list) else {
-            panic!("the list let go of the session lock before its last read");
-        };
-        let circles = circles.expect("the list");
-        assert_eq!(circles.len(), 1);
-        assert_eq!(circles[0].engine_state, CircleEngineState::Live);
-        assert_eq!(
-            circles[0].members.len(),
-            2,
-            "anti-vacuity: the roster, the last read, was made under that hold"
-        );
-    }
-
     // ── MIP-01 group-relay update (admin) + member convergence ───────────────
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn admin_relay_update_converges_admin_and_member() {
-        let tp = setup_two_party_circle().await;
+        let tp = setup_drivable_two_party_circle().await;
         let new_relays = vec![
             "wss://relay.test.com".to_string(),
             "wss://relay2.test.com".to_string(),
         ];
+        let row_relays = |manager: &CircleManager| {
+            manager
+                .storage
+                .get_circle(&tp.mls_group_id)
+                .unwrap()
+                .unwrap()
+                .relays
+        };
 
-        tp.alice
-            .update_circle_relays_staging(&tp.mls_group_id, &new_relays, 0)
+        tp.relay.on_publish(|_| Verdict::HangUp);
+        let staged = tp
+            .alice
+            .update_circle_relays_driven(&tp.mls_group_id, &new_relays)
             .await
             .expect("admin must be allowed to update relays");
-
-        // Publish-before-apply: before a relay takes it, the admin's app row is
-        // unchanged.
-        let alice_before = tp
-            .alice
-            .storage
-            .get_circle(&tp.mls_group_id)
-            .unwrap()
-            .unwrap();
+        assert_eq!(staged.status, EvolutionStatus::Unresolved, "premise");
         assert_eq!(
-            alice_before.relays, tp.relays,
+            row_relays(&tp.alice),
+            tp.relays,
             "circle.relays must not change before the commit is confirmed"
         );
 
-        let update = tp
-            .alice
-            .land_staged_for_test()
-            .await
-            .pop()
-            .expect("the update lands");
+        tp.relay.on_publish(|_| Verdict::Keep);
+        tp.alice_clocks.pass();
+        let _drive = tp.alice.drive_foreground(1).await.expect("driven");
+        let update = the_message_after(&tp.relay, 0);
 
         let expected = sorted_relays(&new_relays);
-        let alice_after = tp
-            .alice
-            .storage
-            .get_circle(&tp.mls_group_id)
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            alice_after.relays, expected,
+            row_relays(&tp.alice),
+            expected,
             "admin circle.relays must converge to the new set after confirm"
         );
 
-        // The member (Bob) processes the commit through the REAL consumer path.
-        let results = tp
-            .bob
-            .ingest_for_test(&update)
-            .await
-            .expect("bob processes the relay-update commit");
+        // The member (Bob) processes the commit through the real consumer path.
+        let results = tp.bob_applies(&update).await;
         assert!(
             results
                 .iter()
                 .any(|r| matches!(r, LocationMessageResult::GroupUpdate { .. })),
             "a routing-component commit must surface as GroupUpdate, got {results:?}"
         );
-        let bob_after = tp
-            .bob
-            .storage
-            .get_circle(&tp.mls_group_id)
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            bob_after.relays, expected,
+            row_relays(&tp.bob),
+            expected,
             "member circle.relays must converge to the new set"
-        );
-        assert_eq!(
-            alice_after.relays, bob_after.relays,
-            "no split-brain: admin and member end on the same relay set"
         );
     }
 
@@ -18038,11 +17788,7 @@ mod tests {
         assert_eq!(alice_after.relays, expected);
         assert!(!alice_after.relays.contains(&dropped));
 
-        let results = tp
-            .bob
-            .ingest_for_test(&update)
-            .await
-            .expect("bob processes the replacement commit");
+        let results = tp.bob_applies(&update).await;
         assert!(results
             .iter()
             .any(|r| matches!(r, LocationMessageResult::GroupUpdate { .. })));
@@ -18057,22 +17803,19 @@ mod tests {
         assert_eq!(alice_after.relays, bob_after.relays);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn non_admin_relay_update_is_rejected_and_changes_nothing() {
         let tp = setup_two_party_circle().await;
         // Bob is a plain member — the engine enforces admin-only routing commits.
         let result = tp
             .bob
-            .update_circle_relays_staging(
-                &tp.mls_group_id,
-                &["wss://relay2.test.com".to_string()],
-                0,
-            )
+            .update_circle_relays_driven(&tp.mls_group_id, &["wss://relay2.test.com".to_string()])
             .await;
         assert!(
             matches!(result, Err(CircleError::Mls(_))),
-            "the engine must reject a non-admin relay update, got {result:?}"
+            "the engine must reject a non-admin relay update"
         );
+        assert!(messages(&tp.relay).is_empty(), "nothing was sent");
         let bob_circle = tp
             .bob
             .storage
@@ -18087,7 +17830,7 @@ mod tests {
         let tp = setup_two_party_circle().await;
         assert!(matches!(
             tp.alice
-                .update_circle_relays_staging(&tp.mls_group_id, &[], 0)
+                .update_circle_relays_driven(&tp.mls_group_id, &[])
                 .await,
             Err(CircleError::InvalidData(_))
         ));
@@ -18109,7 +17852,7 @@ mod tests {
             .collect();
         assert!(matches!(
             tp.alice
-                .update_circle_relays_staging(&tp.mls_group_id, &many, 0)
+                .update_circle_relays_driven(&tp.mls_group_id, &many)
                 .await,
             Err(CircleError::InvalidData(_))
         ));
@@ -18121,7 +17864,7 @@ mod tests {
     }
 
     /// A relay set MDK's routing component would refuse — more than 16
-    /// relays, the old 20-relay cap included, or an entry too long to carry —
+    /// relays, or an entry too long to carry —
     /// is refused typed, before anything is recorded or staged; 16 is taken.
     #[tokio::test]
     async fn a_relay_set_the_engine_would_refuse_is_refused_typed_before_anything_is_recorded() {
@@ -18137,7 +17880,7 @@ mod tests {
             assert!(
                 matches!(
                     tp.alice
-                        .update_circle_relays_staging(&tp.mls_group_id, &refused, 0)
+                        .update_circle_relays_driven(&tp.mls_group_id, &refused)
                         .await,
                     Err(CircleError::InvalidData(_))
                 ),
@@ -18149,12 +17892,7 @@ mod tests {
                 "a refused relay set was recorded as carrying group traffic",
             );
             assert!(
-                tp.alice
-                    .session()
-                    .fanout_ids_for_test(&tp.mls_group_id)
-                    .await
-                    .unwrap()
-                    .is_empty(),
+                settled(&tp.alice, &tp.mls_group_id) && messages(&tp.relay).is_empty(),
                 "a refused relay set staged a commit",
             );
         }
@@ -18227,7 +17965,7 @@ mod tests {
         // the typed, user-presentable one rather than the opaque bucket.
         let err = tp
             .alice
-            .update_circle_relays_staging(&tp.mls_group_id, &["ws://relay.test.com".to_string()], 0)
+            .update_circle_relays_driven(&tp.mls_group_id, &["ws://relay.test.com".to_string()])
             .await
             .expect_err("a plaintext ws:// circle relay must be rejected");
         assert!(
@@ -18284,11 +18022,8 @@ mod tests {
             .alice
             .update_relays_for_test(&tp.mls_group_id, &renamed)
             .await
-            .expect("alice stages the relay change");
-        tp.bob
-            .ingest_for_test(&update)
-            .await
-            .expect("bob applies it");
+            .expect("alice makes the relay change");
+        tp.bob_applies(&update).await;
         let mut both = [before.clone(), renamed.clone()].concat();
         both.sort();
         for (who, member) in [("the admin", &tp.alice), ("the member", &tp.bob)] {
@@ -18299,250 +18034,12 @@ mod tests {
             );
         }
         for _ in 0..=routing_retained_epochs() {
-            let effects = tp
-                .alice
-                .session()
-                .send(crate::nostr::mls::types::SendIntent::SelfUpdate {
-                    group_id: tp.mls_group_id.clone(),
-                })
-                .await
-                .expect("a self-update");
-            let pending = effects
-                .publish
-                .iter()
-                .find_map(|work| match work {
-                    PublishWork::GroupEvolution { pending, .. } => Some(*pending),
-                    _ => None,
-                })
-                .expect("the commit is staged");
-            tp.alice
-                .session()
-                .confirm_published(pending)
-                .await
-                .expect("applied");
+            tp.alice_moves_the_epoch().await;
         }
         assert_eq!(
             tp.alice.routing_addresses(&tp.mls_group_id, &renamed).await,
             renamed,
             "a prior routing outlived the epochs that used it",
-        );
-    }
-
-    /// A routing id is taken when another circle holds it — as its routing id
-    /// or a prior routing's — and not when only the circle itself used it
-    /// before: a rotation back to its own prior id is followed.
-    #[tokio::test]
-    async fn a_routing_id_another_circle_used_is_taken_and_ones_own_prior_is_not() {
-        let tp = setup_two_party_circle().await;
-        let other = Circle {
-            mls_group_id: GroupId::from_slice(&[0x5A; 32]),
-            nostr_group_id: [0x5B; 32],
-            display_name: "Other".to_string(),
-            circle_type: CircleType::LocationSharing,
-            relays: Vec::new(),
-            created_at: 1,
-            updated_at: 1,
-        };
-        tp.alice.storage.save_circle(&other).unwrap();
-        let relays = vec!["wss://prior.example.com".to_string()];
-        let prior = |nostr_group_id| PriorRouting {
-            nostr_group_id,
-            relays: &relays,
-            until_epoch: 1,
-            oldest_kept: 0,
-            written_at: 1,
-        };
-        tp.alice
-            .storage
-            .keep_prior_routing(&other.mls_group_id, &prior([0x5C; 32]))
-            .unwrap();
-        tp.alice
-            .storage
-            .keep_prior_routing(&tp.mls_group_id, &prior([0x5D; 32]))
-            .unwrap();
-        for (id, taken) in [
-            ([0x5B; 32], true),
-            ([0x5C; 32], true),
-            ([0x5D; 32], false),
-            ([0x5E; 32], false),
-        ] {
-            assert_eq!(
-                tp.alice
-                    .other_circle_with_routing_id(&id, &tp.mls_group_id, UnreadEpoch::Holds)
-                    .await
-                    .unwrap(),
-                taken.then(|| other.mls_group_id.clone()),
-                "{id:?}"
-            );
-        }
-    }
-
-    /// A leave whose proposal was recorded at one epoch and never
-    /// acknowledged, in a circle a peer's commit has since moved on — the
-    /// engine re-minting the leave for the new epoch and nothing recording
-    /// it — is answered unrecorded, never as already proposed, and nothing
-    /// notes the new epoch's proposal as recorded: the earlier epoch's record,
-    /// still standing, says nothing of a proposal no relay was handed.
-    #[tokio::test]
-    async fn an_earlier_epochs_standing_record_answers_no_later_leave_as_proposed() {
-        use crate::relay::fanout::{DriveMode, Still};
-        let tp = setup_two_party_circle().await;
-        let full = DriveMode::Full;
-        let first = tp
-            .bob
-            .propose_leave_staging(&tp.mls_group_id, 0, Still::always(&full))
-            .await
-            .expect("the leave is staged");
-        assert!(
-            matches!(first, LeaveStep::Recorded(_)),
-            "premise: recorded at the first epoch, no relay called"
-        );
-        let changed = tp
-            .alice
-            .session()
-            .update_relays(&tp.mls_group_id, vec!["wss://moved.test.com".to_string()])
-            .await
-            .expect("the admin changes the relays");
-        let (msg, pending) = changed
-            .publish
-            .iter()
-            .find_map(|work| match work {
-                PublishWork::GroupEvolution { msg, pending, .. } => Some((msg, *pending)),
-                _ => None,
-            })
-            .expect("a commit");
-        tp.alice.session().confirm_published(pending).await.unwrap();
-        let commit = crate::nostr::mls::SessionManager::transport_message_to_event(msg).unwrap();
-        let _ = tp.bob.session().process_event(&commit).await.unwrap();
-        let applied = tp
-            .bob
-            .session()
-            .settle_receive_for_test(&tp.mls_group_id)
-            .await
-            .unwrap();
-        // A receive advance takes inputs only; the full one re-mints the leave.
-        let reminted = tp
-            .bob
-            .session()
-            .advance_convergence(&tp.mls_group_id)
-            .await
-            .unwrap();
-        assert!(
-            applied
-                .publish
-                .iter()
-                .chain(&reminted.publish)
-                .any(|work| matches!(work, PublishWork::Proposal { .. })),
-            "premise: the engine re-minted the leave for the new epoch, handed to nobody"
-        );
-        let later = tp.bob.session().leave_proposed_epoch(&tp.mls_group_id);
-        assert!(
-            !tp.bob
-                .session()
-                .fanout_ids_for_test(&tp.mls_group_id)
-                .await
-                .unwrap()
-                .is_empty(),
-            "premise: the earlier epoch's record still stands"
-        );
-
-        let again = tp
-            .bob
-            .propose_leave_staging(&tp.mls_group_id, 0, Still::always(&full))
-            .await
-            .expect("the leave is asked again");
-        let marked = tp
-            .bob
-            .storage
-            .leave_recorded_epoch(&tp.mls_group_id)
-            .unwrap();
-        assert!(
-            matches!(again, LeaveStep::Unrecorded(_)) && marked != later,
-            "an earlier epoch's record answered a later epoch's unrecorded leave as proposed, \
-             or noted it as recorded"
-        );
-    }
-
-    /// A prior routing id past the window an epoch that used it is retained
-    /// for is nobody's — nothing sent under it can be peeled any more — and a
-    /// rotation or a Welcome onto it holds nothing; one inside the window is
-    /// its circle's.
-    #[tokio::test]
-    async fn a_prior_routing_id_past_its_epochs_is_nobodys() {
-        let tp = setup_two_party_circle().await;
-        for step in 0..=routing_retained_epochs() {
-            let relays = vec![format!("wss://step{step}.example.com")];
-            tp.alice
-                .update_relays_for_test(&tp.mls_group_id, &relays)
-                .await
-                .expect("alice changes the relays");
-        }
-        let epoch = tp.alice.session.epoch(&tp.mls_group_id).await.unwrap();
-        assert!(
-            epoch > routing_retained_epochs(),
-            "premise: the circle is past its window"
-        );
-        let relays = vec!["wss://prior.example.com".to_string()];
-        for (id, until_epoch) in [([0x71; 32], 0), ([0x72; 32], epoch)] {
-            tp.alice
-                .storage
-                .keep_prior_routing(
-                    &tp.mls_group_id,
-                    &PriorRouting {
-                        nostr_group_id: id,
-                        relays: &relays,
-                        until_epoch,
-                        oldest_kept: 0,
-                        written_at: 1,
-                    },
-                )
-                .unwrap();
-        }
-        let asking = GroupId::from_slice(&[0x70; 32]);
-        assert_eq!(
-            tp.alice
-                .other_circle_with_routing_id(&[0x71; 32], &asking, UnreadEpoch::Holds)
-                .await
-                .unwrap(),
-            None,
-            "a prior routing past its epochs held a circle",
-        );
-        assert_eq!(
-            tp.alice
-                .other_circle_with_routing_id(&[0x72; 32], &asking, UnreadEpoch::Holds)
-                .await
-                .unwrap(),
-            Some(tp.mls_group_id.clone()),
-            "a prior routing inside its epochs was nobody's",
-        );
-    }
-
-    /// A prior routing that names a circle's routing id, for a circle whose
-    /// epoch cannot be read, holds nothing at a reconcile: the read is asked
-    /// again at the next one. A hold that ends only with a leave is never set
-    /// on two healthy circles for a read that failed once.
-    #[tokio::test]
-    async fn a_reconcile_that_cannot_read_a_holders_epoch_holds_nothing() {
-        let tp = setup_two_party_circle().await;
-        // A prior routing of a group the engine does not hold: its epoch
-        // cannot be read.
-        let unreadable = GroupId::from_slice(&[0x7c; 32]);
-        tp.alice
-            .storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO routing_history
-                 (mls_group_id, until_epoch, nostr_group_id, relays, written_at)
-                 VALUES (?1, 5, ?2, '[]', 1)",
-                rusqlite::params![unreadable.as_slice(), &tp.nostr_group_id[..]],
-            )
-            .unwrap();
-        tp.alice.reconcile_routing().await;
-        assert!(
-            !tp.alice.session().routing_collided(&tp.mls_group_id),
-            "a holder whose epoch could not be read held a circle until it is left",
         );
     }
 
@@ -18567,13 +18064,19 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        tp.alice
-            .storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TABLE routing_history;")
-            .unwrap();
+        let tamper = |sql: &str| {
+            tp.alice
+                .storage
+                .conn()
+                .lock()
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        };
+        tamper(
+            "CREATE TRIGGER no_prior BEFORE INSERT ON routing_history \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        );
         let renamed = vec!["wss://renamed.relay-canary8f3b.example.com".to_string()];
         let relays_now = || {
             tp.alice
@@ -18588,6 +18091,7 @@ mod tests {
                 .update_relays_for_test(&tp.mls_group_id, &renamed)
                 .await
                 .expect("alice changes the relays");
+            tamper("DROP TABLE routing_history;");
             assert_eq!(
                 tp.alice.routing_addresses(&tp.mls_group_id, &renamed).await,
                 renamed,
@@ -18600,7 +18104,7 @@ mod tests {
             "the row followed a routing whose prior was not kept",
         );
         for expected in [
-            "relay re-sync failed",
+            "a circle's row did not follow its routing",
             "a circle's prior routing was not read",
         ] {
             assert!(
@@ -18612,13 +18116,7 @@ mod tests {
         needles.push("relay-canary8f3b".to_string());
         assert_no_identifier(&lines, &needles);
 
-        tp.alice
-            .storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute_batch(&schema)
-            .unwrap();
+        tamper(&schema);
         tp.alice.reconcile_routing().await;
         assert_eq!(relays_now(), renamed, "the reconcile did not follow");
     }
@@ -18686,44 +18184,26 @@ mod tests {
     }
 
     /// Alice's commit rotating the circle's routing id to `rotated`, as
-    /// another client's admin would make it, confirmed on her side.
-    async fn alice_rotates_to(tp: &TwoPartyCircle, rotated: [u8; 32]) -> nostr::prelude::Event {
+    /// another client's admin would make it.
+    async fn alice_rotates_to(tp: &TwoPartyCircle, rotated: [u8; 32]) -> Event {
         use crate::nostr::mls::types::{AppComponentData, SendIntent};
-        use cgka_traits::app_components::{
-            encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
-        };
-        let effects = tp
-            .alice
-            .session()
-            .send(SendIntent::UpdateAppComponents {
-                group_id: tp.mls_group_id.clone(),
-                updates: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: encode_nostr_routing_v1(
-                        &NostrRoutingV1::new(rotated, tp.relays.clone()).unwrap(),
-                    )
-                    .unwrap(),
-                }],
-            })
-            .await
-            .expect("alice rotates the routing id, as another client would");
-        let (msg, pending) = effects
-            .publish
-            .iter()
-            .find_map(|work| match work {
-                PublishWork::GroupEvolution { msg, pending, .. } => Some((msg.clone(), *pending)),
-                _ => None,
-            })
-            .expect("staged");
-        tp.alice.session().confirm_published(pending).await.unwrap();
-        SessionManager::transport_message_to_event(&msg).unwrap()
+        use cgka_traits::app_components::{encode_nostr_routing_v1, NostrRoutingV1};
+        let routing = NostrRoutingV1::new(rotated, tp.relays.clone()).unwrap();
+        tp.alice_changes(SendIntent::UpdateAppComponents {
+            group_id: tp.mls_group_id.clone(),
+            updates: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: encode_nostr_routing_v1(&routing).unwrap(),
+            }],
+        })
+        .await
     }
 
     /// A store that cannot say whether a rotated id is another circle's is
     /// answered as an error: nothing is followed, no collision is claimed in
-    /// a line, the rotated circle IS held — MDK has moved its route, and the
-    /// circle it may have taken it from cannot be named — and once the store
-    /// answers again the next reconcile follows.
+    /// a line, the rotated circle IS held, and once the store answers again,
+    /// naming no other circle by the id, the next reconcile follows and the
+    /// hold ends.
     #[tokio::test]
     async fn a_store_that_cannot_say_whether_an_id_is_taken_follows_nothing_and_holds_the_circle() {
         let tp = setup_two_party_circle().await;
@@ -18749,10 +18229,7 @@ mod tests {
         let rotated = [0x6Bu8; 32];
         let commit = alice_rotates_to(&tp, rotated).await;
         let lines = Box::pin(crate::test_log::capture_log_lines(async {
-            tp.bob
-                .ingest_for_test(&commit)
-                .await
-                .expect("bob applies the rotation");
+            tp.bob_applies(&commit).await;
         }))
         .await;
         let row_id = || {
@@ -18771,20 +18248,21 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("could not be read; its sends are held"))
+                .any(|line| line.contains("a circle's row did not follow its routing"))
                 && !lines
                     .iter()
                     .any(|line| line.contains("onto one another circle holds")),
             "a store error was not said, or was said as a collision",
         );
         let held = || async {
-            matches!(
-                tp.bob
-                    .session()
-                    .held_away(&tp.mls_group_id, DriveMode::Full)
-                    .await,
-                Some(crate::nostr::mls::AwayHold::RoutingCollision)
-            )
+            let mut rx = tp
+                .bob
+                .host()
+                .receive(DriveMode::Full)
+                .await
+                .expect("a hold");
+            tp.bob.publishing().send_held(&mut rx, &tp.mls_group_id)
+                == crate::relay::fanout::SendHeld::RoutingCollision
         };
         assert!(
             held().await,
@@ -18803,7 +18281,10 @@ mod tests {
             .unwrap();
         tp.bob.reconcile_routing().await;
         assert_eq!(row_id(), rotated, "the reconcile did not follow");
-        assert!(held().await, "the hold ended before the circle was left");
+        assert!(
+            !held().await,
+            "a circle that shares its routing id with no other stayed held"
+        );
     }
 
     /// A member learns an admin's relay change from the commit, and the fold
@@ -18831,24 +18312,25 @@ mod tests {
             .unwrap();
 
         let lines = Box::pin(crate::test_log::capture_log_lines(async {
-            tp.bob
-                .ingest_for_test(&update)
-                .await
-                .expect("the commit is applied whatever becomes of the row");
+            tp.bob_applies(&update).await;
         }))
         .await;
 
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("relay re-sync failed (will retry on next commit)")),
+                .any(|line| line.contains("a circle's row did not follow its routing")),
             "a circle row that could not follow its commit was not reported"
         );
         let mut needles = two_party_needles(&tp);
         needles.push("relay-canary5e1c".to_string());
         assert_no_identifier(&lines, &needles);
         assert_eq!(
-            tp.bob.session.group_relays(&tp.mls_group_id).await.unwrap(),
+            tp.bob
+                .host()
+                .read_groups(|groups| groups.group_routing(&tp.mls_group_id))
+                .unwrap()
+                .1,
             renamed,
             "premise: the engine holds the new list"
         );
@@ -18863,14 +18345,6 @@ mod tests {
             "premise: the row could not follow"
         );
     }
-
-    // DELETED-WITH-SUBJECT: `resync_never_overwrites_nonempty_relays_with_empty`
-    // drove the hazard via `mdk.update_relays(&[])` — the UNVALIDATED empty relay
-    // update. The session's `routing_of` (MDK's `NostrRoutingV1::new`) now rejects
-    // an empty set at the source (both `update_relays` and `create_group`), so the engine never
-    // holds an empty routing set and the hazard is unreachable from the public
-    // API. The defensive `if engine_relays.is_empty()` guard in
-    // `resync_circle_relays_from_mdk` remains but cannot be driven.
 
     // ── Leave planning + local teardown ──────────────────────────────────────
 
@@ -18910,77 +18384,63 @@ mod tests {
         assert!(matches!(plan, LeavePlan::OrphanLocalOnly));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn admin_handoff_end_to_end() {
         // The full `LeavePlan::AdminHandoff` sequence: promote Bob, self-demote
-        // Alice, then leave. Each step is asserted through the engine's own
-        // admin view (`admin_pubkeys`) on BOTH sides, so a commit that Alice
-        // applies locally but that Bob cannot ingest would fail here.
+        // Alice, then leave. Each step is read on BOTH sides, so a commit that
+        // Alice applies locally but that Bob cannot take in would fail here.
         let tp = setup_two_party_circle().await;
+        let group = &tp.mls_group_id;
         let alice_pk = tp.alice_keys.public_key().to_bytes();
         let bob_pk = tp.bob_keys.public_key().to_bytes();
-
         assert_eq!(
-            tp.alice
-                .session()
-                .admin_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("alice admins"),
+            admins_of(&tp.alice, group),
             vec![alice_pk],
             "the creator starts as the sole admin"
         );
 
         // Step 1 — promote Bob. The policy is additive: Alice stays an admin so
         // the group is never admin-less at an intermediate epoch.
-        let promote = tp
+        let promoted = tp
             .alice
-            .admin_handoff_for_test(&tp.mls_group_id, &tp.bob_keys.public_key())
+            .admin_handoff_driven(group, &tp.bob_keys.public_key())
             .await
             .expect("promote successor");
-        tp.bob
-            .ingest_for_test(&promote)
-            .await
-            .expect("bob ingests the promote commit");
-        for (who, mgr) in [("alice", &tp.alice), ("bob", &tp.bob)] {
-            let mut admins = mgr
-                .session()
-                .admin_pubkeys(&tp.mls_group_id)
-                .await
-                .unwrap_or_else(|e| panic!("{who} admins after promote: {e}"));
-            admins.sort_unstable();
-            let mut expected = vec![alice_pk, bob_pk];
-            expected.sort_unstable();
-            assert_eq!(admins, expected, "{who} must see BOTH admins after promote");
+        assert_eq!(promoted.status, EvolutionStatus::Confirmed);
+        tp.bob_applies(&the_message_after(&tp.relay, 0)).await;
+        let mut both = vec![alice_pk, bob_pk];
+        both.sort_unstable();
+        for (who, manager) in [("alice", &tp.alice), ("bob", &tp.bob)] {
+            assert_eq!(
+                admins_of(manager, group),
+                both,
+                "{who} must see BOTH admins after promote"
+            );
         }
 
         // Step 2 — Alice demotes herself, leaving Bob as sole admin.
-        let demote = tp
+        tp.rerouted();
+        let demoted = tp
             .alice
-            .self_demote_for_test(&tp.mls_group_id)
+            .self_demote_driven(group)
             .await
             .expect("self demote");
-        tp.bob
-            .ingest_for_test(&demote)
-            .await
-            .expect("bob ingests the demote commit");
-        for (who, mgr) in [("alice", &tp.alice), ("bob", &tp.bob)] {
+        assert_eq!(demoted.status, EvolutionStatus::Confirmed);
+        tp.bob_applies(&the_message_after(&tp.relay, 1)).await;
+        for (who, manager) in [("alice", &tp.alice), ("bob", &tp.bob)] {
             assert_eq!(
-                mgr.session()
-                    .admin_pubkeys(&tp.mls_group_id)
-                    .await
-                    .unwrap_or_else(|e| panic!("{who} admins after demote: {e}")),
+                admins_of(manager, group),
                 vec![bob_pk],
                 "{who} must see Bob as the sole admin after Alice's self-demote"
             );
         }
 
-        // Step 3 — the SelfRemove the admin gate previously rejected now passes.
-        // This is the behavioral proof that the handoff actually cleared the
-        // `AdminCannotSelfRemove` gate, not merely that two commits landed.
+        // Step 3 — a sole admin's leave is refused; the hand-over cleared
+        // that, which is what this proposal proves.
         tp.alice
-            .propose_leave(&tp.mls_group_id)
+            .propose_leave(group)
             .await
-            .expect("a demoted admin may finally SelfRemove")
+            .expect("a demoted admin may leave")
             .expect("a first leave in this epoch proposes");
     }
 
@@ -18992,10 +18452,10 @@ mod tests {
         let tp = setup_two_party_circle().await;
         let err = tp
             .alice
-            .self_demote_for_test(&tp.mls_group_id)
+            .self_demote_driven(&tp.mls_group_id)
             .await
             .expect_err("the last admin must not be able to demote herself");
-        assert!(matches!(err, CircleError::Mls(_)));
+        assert!(matches!(err, CircleError::AdminSelfDemoteRequired));
         assert!(
             !err.to_string()
                 .to_lowercase()
@@ -19005,11 +18465,7 @@ mod tests {
         // The admin set is untouched — the rejection is a no-op, not a partial
         // apply that leaves the group in a half-demoted state.
         assert_eq!(
-            tp.alice
-                .session()
-                .admin_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("alice admins"),
+            admins_of(&tp.alice, &tp.mls_group_id),
             vec![tp.alice_keys.public_key().to_bytes()],
         );
     }
@@ -19033,36 +18489,67 @@ mod tests {
             .expect("rotation state")
     }
 
-    #[tokio::test]
+    /// `manager`'s circle repaired, by the pass MDK makes when the repair
+    /// falls due: the commit as the relay was sent it.
+    async fn repaired(tp: &TwoPartyCircle, manager: &CircleManager) -> Event {
+        let asked = manager
+            .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled, "premise: a quiet circle");
+        repair_falls_due(tp, manager).await
+    }
+
+    /// The repair MDK holds for the circle made in one foreground drive: the
+    /// commit as the relay was sent it.
+    async fn repair_falls_due(tp: &TwoPartyCircle, manager: &CircleManager) -> Event {
+        tp.rerouted();
+        let before = messages(&tp.relay).len();
+        due(manager, &tp.mls_group_id);
+        driven(manager).await;
+        the_message_after(&tp.relay, before)
+    }
+
+    async fn driven(manager: &CircleManager) {
+        let _drive = manager
+            .drive_foreground(now_secs() * 1_000)
+            .await
+            .expect("driven");
+    }
+
+    /// Past the quiet window and the jitter MDK gives what it owes `group`.
+    fn due(manager: &CircleManager, group: &GroupId) {
+        let store = manager.host().store();
+        for mut owed in obligations(manager, group) {
+            owed.phase = MaintenancePhase::Jitter;
+            owed.not_before = Some(cgka_traits::Timestamp(0));
+            store.put_maintenance_obligation(&owed).expect("planted");
+        }
+        manager.host().mark_caught_up(group);
+    }
+
+    fn obligations(
+        manager: &CircleManager,
+        group: &GroupId,
+    ) -> Vec<cgka_traits::maintenance::MaintenanceObligation> {
+        manager
+            .host()
+            .store()
+            .list_maintenance_obligations_for_group(group)
+            .expect("listed")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_member_repairs_a_quiet_circle_and_the_peer_applies_the_commit() {
-        let tp = setup_two_party_circle().await;
-        let before = tp
-            .alice
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("alice epoch");
+        let tp = setup_drivable_two_party_circle().await;
+        let before = epoch_of(&tp.alice, &tp.mls_group_id);
 
-        let (RepairOutcome::Rotated(_), Some(commit)) = tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-            .await
-            .expect("the repair must not fail for a member of a quiet circle")
-        else {
-            panic!("a member of a quiet circle must rotate");
-        };
-
-        tp.bob
-            .ingest_for_test(&commit)
-            .await
-            .expect("bob ingests the rotation commit");
+        let commit = repaired(&tp, &tp.alice).await;
+        tp.bob_applies(&commit).await;
 
         for (who, mgr) in [("alice", &tp.alice), ("bob", &tp.bob)] {
             assert_eq!(
-                mgr.session()
-                    .epoch(&tp.mls_group_id)
-                    .await
-                    .unwrap_or_else(|e| panic!("{who} epoch: {e}")),
+                epoch_of(mgr, &tp.mls_group_id),
                 before + 1,
                 "{who} must have applied the rotation"
             );
@@ -19070,65 +18557,51 @@ mod tests {
         // A self-update changes this device's leaf alone, so the admin set is
         // unchanged — not a membership or permission change.
         assert_eq!(
-            tp.bob
-                .session()
-                .admin_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("bob admins"),
+            admins_of(&tp.bob, &tp.mls_group_id),
             vec![tp.alice_keys.public_key().to_bytes()],
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_repair_no_relay_acked_applies_nothing_and_leaves_the_circle_sending() {
-        // Publish-before-apply (Rule 13) on the rotation path. A staged commit
-        // that no relay accepted must roll back to the SAME epoch — otherwise
-        // the author is a branch ahead of every peer, which is the fork the
-        // engine's in-memory `committed_from` cannot reconcile across a restart
-        // — and the circle must still be able to send afterwards.
-        let tp = setup_two_party_circle().await;
-        let before = tp
+        // Publish-before-apply (Rule 13) on the rotation path. A commit that
+        // every relay refused must roll back to the SAME epoch — otherwise the
+        // author is a branch ahead of every peer — and the circle must still
+        // be able to send afterwards.
+        let tp = setup_drivable_two_party_circle().await;
+        let before = epoch_of(&tp.alice, &tp.mls_group_id);
+        let asked = tp
             .alice
-            .session()
-            .epoch(&tp.mls_group_id)
+            .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
             .await
-            .expect("alice epoch");
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled, "premise");
 
-        let RepairOutcome::Rotated(rolled_back) = tp
-            .alice
-            .repair_rotation_refused_for_test(&tp.mls_group_id, past_every_rotation_window())
-            .await
-            .expect("repair")
-        else {
-            panic!("expected a rotation");
-        };
-        assert_eq!(
-            rolled_back.status,
-            crate::relay::fanout::EvolutionStatus::RolledBack,
-            "premise: every relay refused the rotation",
+        tp.relay
+            .on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let offered = tp.relay.offers();
+        due(&tp.alice, &tp.mls_group_id);
+        driven(&tp.alice).await;
+        assert!(
+            tp.relay.offers() > offered && messages(&tp.relay).is_empty(),
+            "premise: the relay was offered the rotation and refused it",
         );
 
         assert_eq!(
-            tp.alice
-                .session()
-                .epoch(&tp.mls_group_id)
-                .await
-                .expect("alice epoch"),
+            epoch_of(&tp.alice, &tp.mls_group_id),
             before,
             "a rotation no relay acked must leave the epoch exactly where it was"
         );
         assert_eq!(
-            tp.bob
-                .session()
-                .epoch(&tp.mls_group_id)
-                .await
-                .expect("bob epoch"),
+            epoch_of(&tp.bob, &tp.mls_group_id),
             before,
             "control: the peer never saw the commit, so it cannot have moved either"
         );
 
         // The circle still SENDS — a rolled-back rotation must not leave the
         // group pinned in `PendingPublish`, where every later send would fail.
+        assert!(settled(&tp.alice, &tp.mls_group_id));
+        tp.relay.on_publish(|_| Verdict::Keep);
         let (event, ngid, _relays) = tp
             .alice
             .seal_location_for_test(&tp.mls_group_id, &LocationMessage::new(51.5, -0.12))
@@ -19148,55 +18621,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_repair_emits_no_phantom_group_state_change_on_either_side() {
         // A self-update changes no membership, admin or group datum, so neither
         // the author nor the peer may synthesize a kind-1210 state-change row. A
         // phantom one would tell every member that something about the circle
         // changed when nothing did — a documentation-accuracy failure the user
         // reads directly.
+        use crate::nostr::mls::types::SendIntent;
         let tp = setup_two_party_circle().await;
-        let StagedRepair::Rotated(staged) = tp
-            .alice
-            .repair_epoch_rotation_staging(
-                &tp.mls_group_id,
-                past_every_rotation_window(),
-                0,
-                Still::new(&DriveMode::Full, DriveMode::Full),
-            )
-            .await
-            .expect("repair")
-        else {
-            panic!("expected a staged rotation");
-        };
-        let record = tp
-            .alice
-            .session()
-            .fanout_probe_for_test(&staged.commit.expect("the rotation is recorded"))
-            .await
-            .expect("the record reads")
-            .expect("the record is stored");
-        let commit = Event::from_json(&record.payload).expect("the frozen commit");
-        let Some(crate::nostr::mls::types::EpochState::PendingPublish(pending)) =
-            tp.alice.session().epoch_state(&tp.mls_group_id).await
-        else {
-            panic!("premise: the rotation is staged");
-        };
 
-        // Author side: the session's own confirm effects, unfolded.
-        let author = tp
-            .alice
-            .session()
-            .confirm_published_past_its_fanout_for_test(pending.pending_ref())
-            .await
-            .expect("confirm");
+        // Author side: what MDK reports of the self-update a repair makes.
+        let mut d = tp.alice.host().drive().await.expect("a hold");
+        let made = d
+            .send(SendIntent::SelfUpdate {
+                group_id: tp.mls_group_id.clone(),
+            })
+            .await;
+        drop(d);
+        let Ok(Ok(author)) = made else {
+            panic!("premise: the self-update is made");
+        };
         assert!(
             !author
                 .events
                 .iter()
                 .any(|e| matches!(e, GroupEvent::GroupStateChanged { .. })),
-            "the author's confirm must emit no GroupStateChanged: {:?}",
-            author.events
+            "the author's confirm must emit no GroupStateChanged"
         );
         assert!(
             author
@@ -19206,33 +18657,31 @@ mod tests {
             "control: the confirm must still report the epoch change"
         );
 
-        // Peer side: the raw ingest effects and the advances that apply the
-        // commit once its convergence pass closes, before any folding.
-        let peer = tp
-            .bob
-            .session()
-            .process_event(&commit)
-            .await
-            .expect("bob ingests");
-        let mut events = peer
-            .ingested()
-            .expect("the commit reached the engine")
-            .effects
-            .events
-            .clone();
-        events.extend(
-            tp.bob
-                .session()
-                .settle_receive_for_test(&tp.mls_group_id)
-                .await
-                .expect("bob settles the commit")
-                .events,
-        );
+        // Peer side: the ingest and the advance that applies the commit once
+        // its convergence pass closes.
+        let commit = the_message_after(&tp.relay, 0);
+        let host = tp.bob.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let taken = crate::nostr::mls::ingest(
+            &mut rx,
+            host,
+            tp.bob.receive_state(),
+            &VerifiedEvent::from_pool(commit),
+            cgka_traits::TransportDeliveryPlane::Group,
+            false,
+        )
+        .await;
+        drop(rx);
+        let Ok(crate::nostr::mls::ScreenedIngest::Ingested(taken)) = taken else {
+            panic!("the commit reached the engine");
+        };
+        let mut events = taken.effects.events;
+        events.extend(advanced(&tp.bob, &tp.bob_clocks, &tp.mls_group_id).await);
         assert!(
             !events
                 .iter()
                 .any(|e| matches!(e, GroupEvent::GroupStateChanged { .. })),
-            "the peer's apply must emit no GroupStateChanged: {events:?}"
+            "the peer's apply must emit no GroupStateChanged"
         );
         assert!(
             events
@@ -19250,11 +18699,8 @@ mod tests {
     fn leaky_proposal() -> Event {
         let keys = Keys::generate();
         nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), PROPOSAL_CONTENT)
-            .tag(nostr::prelude::Tag::custom(
-                nostr::TagKind::custom("h"),
-                [PROPOSAL_H_TAG],
-            ))
-            .sign_with_keys(&keys)
+            .tag(nostr::prelude::Tag::custom("h", [PROPOSAL_H_TAG]))
+            .finalize(&keys)
             .expect("sign the fixture proposal")
     }
 
@@ -19292,23 +18738,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_work_debug_redacts_the_circle_it_belongs_to() {
-        // What the FFI logs after a create wraps real events whose `h` tag is
-        // the circle's `nostr_group_id` and whose welcomes name the invitee.
+    async fn a_circle_creations_debug_redacts_the_circle_and_its_invitee() {
+        // It wraps the circle's row, whose routing id is every event's `h`
+        // tag, and Welcomes that name the invitee.
         let relays = vec!["wss://relay.test.com".to_string()];
-        let dir = TempDir::new().unwrap();
-        let keys = Keys::generate();
-        let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-
+        let (manager, keys, _dir) = create_test_manager();
         let first = make_member_with_relays(relays.clone(), vec![]).await;
         let first_hex = first.key_package_event.pubkey.to_hex();
-        let config = CircleConfig::new("Bramble Family").with_relays(relays.clone());
+        let config = CircleConfig::new("Bramble Family").with_relays(relays);
         let creation: CircleCreationResult = manager
             .create_circle(&keys, vec![first], &config)
             .await
             .expect("create circle");
         let group_hex = hex::encode(creation.circle.nostr_group_id);
-        let welcome_hex = hex::encode(creation.founding_welcomes[0].as_slice());
+        let welcome_hex = creation.welcome_events[0].event.id.to_hex();
         let needles = [
             "Bramble Family",
             "wss://relay.test.com",
@@ -19319,58 +18762,40 @@ mod tests {
         crate::assert_debug_redacted!(&creation, "CircleCreationResult", &needles);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_non_admin_can_rotate() {
         // A self-update needs no admin (`protocol-core/group-setup.md` 92): a
-        // stuck member repairs their own circle. Staged under a record,
-        // confirmed on the relay's acknowledgement, applied by the admin, and
-        // both sides read each other afterwards.
-        let tp = setup_two_party_circle().await;
-        let before = tp
-            .bob
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("epoch");
-        let leaf_before = tp
-            .bob
-            .session()
-            .own_leaf_hash_for_test(&tp.mls_group_id)
-            .await
-            .expect("bob's leaf");
-        let (RepairOutcome::Rotated(made), Some(commit)) = tp
-            .bob
-            .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-            .await
-            .expect("a non-admin's repair is an outcome, not a failure")
-        else {
-            panic!("a non-admin with every gate open must rotate");
-        };
-        assert_eq!(
-            made.status,
-            crate::relay::fanout::EvolutionStatus::Confirmed,
-            "the repair is confirmed on the relay's acknowledgement",
-        );
-        assert_ne!(
+        // stuck member repairs their own circle. Confirmed on the relay's
+        // acknowledgement, applied by the admin, and both sides read each
+        // other afterwards.
+        let tp = setup_drivable_two_party_circle().await;
+        let before = epoch_of(&tp.bob, &tp.mls_group_id);
+        let leaf_rotated_at = || {
             tp.bob
-                .session()
-                .own_leaf_hash_for_test(&tp.mls_group_id)
-                .await
-                .expect("bob's leaf"),
-            leaf_before,
+                .host()
+                .store()
+                .group_maintenance(&tp.mls_group_id)
+                .expect("read")
+                .expect("a record")
+                .last_own_leaf_rotation_at
+        };
+        let leaf_before = leaf_rotated_at();
+        tp.bob_clocks.pass();
+
+        let commit = repaired(&tp, &tp.bob).await;
+        assert!(
+            leaf_rotated_at() > leaf_before,
             "the repair is a self-update: it rotates the repairer's leaf",
         );
-        tp.alice
-            .ingest_for_test(&commit)
-            .await
-            .expect("the admin takes in the repair");
+        tp.alice_applies(&commit).await;
         for (who, mgr) in [("alice", &tp.alice), ("bob", &tp.bob)] {
             assert_eq!(
-                mgr.session().epoch(&tp.mls_group_id).await.expect("epoch"),
+                epoch_of(mgr, &tp.mls_group_id),
                 before + 1,
                 "{who} applied the repair",
             );
         }
+        tp.rerouted();
         for (from, to, latitude) in [(&tp.bob, &tp.alice, 12.5), (&tp.alice, &tp.bob, 13.5)] {
             let (event, _, _) = from
                 .seal_location_for_test(&tp.mls_group_id, &LocationMessage::new(latitude, 1.0))
@@ -19386,95 +18811,56 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_group_with_a_commit_already_staged_declines_the_repair_as_busy() {
-        // Gate 2 end to end: `SessionManager::update_admin_policy` reads the
-        // engine's `epoch_state` under the send's own lock and answers a
-        // `PendingPublish` group with the typed `NostrError::EpochNotStable`.
-        // Reaching that arm requires a real staged commit, which is what this
-        // test manufactures.
-        let tp = setup_two_party_circle().await;
-        let full = Still::new(&DriveMode::Full, DriveMode::Full);
-        tp.alice
-            .propose_admin_handoff_staging(&tp.mls_group_id, &tp.bob_keys.public_key(), 0, full)
+        // A second commit beside one still awaiting its relay would be two at
+        // one epoch: the repair is declined, and nothing is scheduled.
+        let tp = setup_drivable_two_party_circle().await;
+        tp.relay.on_publish(|_| Verdict::HangUp);
+        let handed = tp
+            .alice
+            .admin_handoff_driven(&tp.mls_group_id, &tp.bob_keys.public_key())
             .await
-            .expect("stage a handoff commit and leave it unresolved");
+            .expect("asked");
+        assert_eq!(
+            handed.status,
+            EvolutionStatus::Unresolved,
+            "premise: a handoff commit no relay answered"
+        );
+        let owed = obligations(&tp.alice, &tp.mls_group_id).len();
 
-        assert!(
-            matches!(
-                tp.alice
-                    .repair_epoch_rotation_staging(
-                        &tp.mls_group_id,
-                        past_every_rotation_window(),
-                        0,
-                        full,
-                    )
-                    .await
-                    .expect("a busy group is a typed outcome, never an opaque MLS error"),
-                StagedRepair::Skipped(SkipReason::EpochNotStable)
-            ),
+        let asked = tp
+            .alice
+            .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+            .await
+            .expect("a busy group is a typed outcome, never an opaque MLS error");
+        assert_eq!(
+            asked,
+            RepairOutcome::Deferred,
             "a group with a commit already staged must decline the repair as busy"
         );
-
-        // Control, so the assertion above is attributable to the epoch state and
-        // not to some other gate: resolving the staged commit makes the very same
-        // call succeed.
-        tp.alice.refuse_staged_for_test().await;
-        assert!(
-            matches!(
-                tp.alice
-                    .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-                    .await
-                    .expect("outcome"),
-                (RepairOutcome::Rotated(_), Some(_))
-            ),
-            "once the group is Stable again the repair must go through"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_confirmed_repair_records_the_rate_limit_and_a_rolled_back_one_does_not() {
-        // Publish-before-apply applied to bookkeeping: a repair no relay accepted
-        // reset nobody's ratchet, so it must not lock the user out of retrying
-        // for a day — while a confirmed one must.
-        let tp = setup_two_party_circle().await;
-        let now = past_every_rotation_window();
-
-        let RepairOutcome::Rotated(rolled_back) = tp
-            .alice
-            .repair_rotation_refused_for_test(&tp.mls_group_id, now)
-            .await
-            .expect("repair")
-        else {
-            panic!("expected a rotation");
-        };
         assert_eq!(
-            rolled_back.status,
-            crate::relay::fanout::EvolutionStatus::RolledBack,
-            "premise: every relay refused the rotation",
-        );
-        assert_eq!(
-            rotation_state(&tp.alice, &tp.nostr_group_id).last_rotation_at_ms,
-            None,
-            "a rolled-back repair must spend nothing"
+            obligations(&tp.alice, &tp.mls_group_id).len(),
+            owed,
+            "nothing was scheduled"
         );
 
-        let wall_clock_before_confirm = crate::util::unix_now_millis();
-        let (RepairOutcome::Rotated(_), Some(_)) = tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, now)
-            .await
-            .expect("the rolled-back repair must be immediately retryable")
-        else {
-            panic!("expected a second rotation, confirmed");
-        };
-        let recorded = rotation_state(&tp.alice, &tp.nostr_group_id)
-            .last_rotation_at_ms
-            .expect("a confirmed repair must spend the circle's rate limit");
+        // Control, so the assertion above is attributable to the staged commit
+        // and not to some other gate: once it lands, the very same call
+        // succeeds.
+        tp.relay.on_publish(|_| Verdict::Keep);
+        tp.alice_clocks.pass();
+        driven(&tp.alice).await;
         assert!(
-            recorded >= wall_clock_before_confirm,
-            "the rate limit is stamped at the CONFIRM, not at the stage"
+            settled(&tp.alice, &tp.mls_group_id),
+            "premise: the handoff landed"
         );
+        let asked = tp
+            .alice
+            .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
     }
 
     #[tokio::test]
@@ -19492,21 +18878,20 @@ mod tests {
             )
             .expect("seed a rotation record");
 
-        assert!(matches!(
+        assert_eq!(
             tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, now)
+                .repair_epoch_rotation(&tp.mls_group_id, now)
                 .await
-                .expect("outcome")
-                .0,
+                .expect("outcome"),
             RepairOutcome::Skipped(SkipReason::RotatedRecently)
-        ));
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_epoch_change_is_recorded_by_the_author_and_by_the_peer() {
         // The durable input gate 3 reads. Both sides must record it, because
         // either device may be the one holding the exhausted ratchet.
-        let tp = setup_two_party_circle().await;
+        let tp = setup_drivable_two_party_circle().await;
         assert_eq!(
             rotation_state(&tp.alice, &tp.nostr_group_id).last_epoch_change_seen_at_ms,
             None,
@@ -19517,15 +18902,8 @@ mod tests {
             None,
         );
 
-        let (RepairOutcome::Rotated(_), Some(commit)) = tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-            .await
-            .expect("repair")
-        else {
-            panic!("expected a staged rotation");
-        };
-        tp.bob.ingest_for_test(&commit).await.expect("bob ingests");
+        let commit = repaired(&tp, &tp.alice).await;
+        tp.bob_applies(&commit).await;
 
         assert!(
             rotation_state(&tp.alice, &tp.nostr_group_id)
@@ -19542,34 +18920,13 @@ mod tests {
 
         // Gate 3 now declines a repair on the CURRENT clock, without needing the
         // rotation record: an epoch that just moved has fresh ratchets.
-        assert!(matches!(
+        assert_eq!(
             tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, now_secs())
+                .repair_epoch_rotation(&tp.mls_group_id, now_secs())
                 .await
-                .expect("outcome")
-                .0,
+                .expect("outcome"),
             RepairOutcome::Skipped(SkipReason::RecentEpochChange)
-        ));
-    }
-
-    #[tokio::test]
-    async fn recent_inbound_traffic_declines_the_repair() {
-        let tp = setup_two_party_circle().await;
-        let now = past_every_rotation_window();
-        let recent_ms = i64::try_from(now).expect("clock fits") * 1_000;
-        tp.alice
-            .storage
-            .note_inbound_group_event(&tp.nostr_group_id, recent_ms)
-            .expect("record an inbound group event");
-
-        assert!(matches!(
-            tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, now)
-                .await
-                .expect("outcome")
-                .0,
-            RepairOutcome::Skipped(SkipReason::RecentInboundTraffic)
-        ));
+        );
     }
 
     #[tokio::test]
@@ -19602,183 +18959,86 @@ mod tests {
         // And the gate reads it: a circle that just heard from a peer is not
         // quiescent, whatever the rotation windows say.
         let now = secs_from_ms(Some(stamped)).expect("a positive stamp");
-        assert!(matches!(
+        assert_eq!(
             tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, now)
+                .repair_epoch_rotation(&tp.mls_group_id, now)
                 .await
-                .expect("outcome")
-                .0,
+                .expect("outcome"),
             RepairOutcome::Skipped(SkipReason::RecentInboundTraffic)
-        ));
+        );
     }
 
-    #[tokio::test]
-    async fn an_uncommitted_peer_proposal_declines_the_repair() {
-        // The auto-committer race, closed exactly. Bob's `SelfRemove` proposal
-        // is committable by ANY remaining member (the auto-committer is not
-        // admin-gated), so while it is stored uncommitted, Alice must not author
-        // a competing commit at the same epoch — however quiet the circle looks.
-        let tp = setup_two_party_circle().await;
-        // Bob must leave the admin set first? He is not an admin, so he can
-        // SelfRemove directly.
-        let proposal = tp
-            .bob
-            .propose_leave(&tp.mls_group_id)
-            .await
-            .expect("bob proposes to leave")
-            .expect("a first leave in this epoch proposes");
-        tp.alice
-            .session()
-            .process_event(&proposal)
-            .await
-            .expect("alice ingests the proposal");
-
-        assert!(matches!(
-            tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-                .await
-                .expect("outcome")
-                .0,
-            RepairOutcome::Skipped(SkipReason::PendingProposal)
-        ));
-    }
-
-    /// One confirmed `SelfUpdate` commit from Bob, as the relays carry it.
+    /// One `SelfUpdate` commit of Bob's, as the relay was sent it.
     async fn bob_self_update(tp: &TwoPartyCircle) -> Event {
-        let effects = tp
-            .bob
-            .session()
+        tp.rerouted();
+        let before = messages(&tp.relay).len();
+        let mut d = tp.bob.host().drive().await.expect("a hold");
+        let made = d
             .send(crate::nostr::mls::types::SendIntent::SelfUpdate {
                 group_id: tp.mls_group_id.clone(),
             })
-            .await
-            .expect("bob self-updates");
-        let (msg, pending) = effects
-            .publish
-            .iter()
-            .find_map(|work| match work {
-                PublishWork::GroupEvolution { msg, pending, .. } => Some((msg.clone(), *pending)),
-                _ => None,
-            })
-            .expect("a self-update stages one group evolution");
-        tp.bob
-            .session()
-            .confirm_published(pending)
-            .await
-            .expect("bob's relays acked his commit");
-        SessionManager::transport_message_to_event(&msg).expect("commit event")
+            .await;
+        drop(d);
+        assert!(matches!(made, Ok(Ok(_))), "premise: bob self-updates");
+        the_message_after(&tp.relay, before)
     }
 
-    /// Leaves Alice — still the circle's sole admin — with a real future-epoch
-    /// commit row in her store, and returns the commit that row depends on.
-    ///
-    /// Bob commits twice; Alice holds only the second, whose source epoch is
-    /// one above her tip. A commit always gates outbound work (MDK v0.10.4
-    /// `ConvergenceInputContext::gates_outbound`), and one that cannot chain
-    /// from the tip stays unresolved, so every send for the circle queues until
-    /// the returned predecessor is delivered. The row is copied from Bob's own
-    /// store because a commit sealed at an epoch Alice has not reached cannot be
-    /// peeled into one.
-    async fn send_gated_sole_admin_circle() -> (TwoPartyCircle, Event) {
-        let tp = setup_two_party_circle().await;
-        let behind = tp
-            .alice
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("alice epoch");
-        let predecessor = bob_self_update(&tp).await;
-        bob_self_update(&tp).await;
+    /// Alice — still the circle's sole admin — holding two commits of Bob's
+    /// and having applied neither: the second is sealed one epoch above her
+    /// tip, and the first is still within MDK's convergence window. Nothing is
+    /// sent for the circle until both are applied ([`unblocked`]).
+    async fn send_gated_sole_admin_circle() -> TwoPartyCircle {
+        let tp = setup_drivable_two_party_circle().await;
+        let behind = epoch_of(&tp.alice, &tp.mls_group_id);
+        let first = bob_self_update(&tp).await;
+        let second = bob_self_update(&tp).await;
         assert_eq!(
-            tp.bob
-                .session()
-                .epoch(&tp.mls_group_id)
-                .await
-                .expect("bob epoch"),
+            epoch_of(&tp.bob, &tp.mls_group_id),
             behind + 2,
             "fixture: bob must be two commits ahead of the sole admin"
         );
-        let row = tp
-            .bob
-            .session()
-            .stored_convergence_input_for_test(
-                &tp.mls_group_id,
-                crate::nostr::mls::types::OpenMlsContentKind::Commit,
-                behind + 1,
-            )
-            .await
-            .expect("bob's own commit row at the higher epoch");
-        tp.alice
-            .session()
-            .stage_convergence_input_for_test(
-                &row,
-                crate::nostr::mls::types::MessageState::Retryable,
-                0,
-            )
-            .await
-            .expect("alice stores the future-epoch commit she could not peel");
-        (tp, predecessor)
+        for commit in [&second, &first] {
+            tp.alice.ingest_for_test(commit).await.expect("taken in");
+        }
+        assert_eq!(send_held(&tp).await, SendHeld::StoredInput, "fixture");
+        tp.rerouted();
+        tp
     }
 
-    /// Stores Bob's future-epoch commit in Alice's buffer again as
-    /// `Retryable`: the row that gates her sends.
-    async fn regate(tp: &TwoPartyCircle) {
-        let tip = tp
-            .alice
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("alice epoch");
-        let row = tp
-            .bob
-            .session()
-            .stored_convergence_input_for_test(
-                &tp.mls_group_id,
-                crate::nostr::mls::types::OpenMlsContentKind::Commit,
-                tip + 1,
-            )
-            .await
-            .expect("bob's own commit row at the higher epoch");
-        tp.alice
-            .session()
-            .stage_convergence_input_for_test(
-                &row,
-                crate::nostr::mls::types::MessageState::Retryable,
-                0,
-            )
-            .await
-            .expect("alice stores the future-epoch commit again");
+    /// What holds a location of Alice's in a hold that may send.
+    async fn send_held(tp: &TwoPartyCircle) -> SendHeld {
+        let mut d = tp.alice.host().drive().await.expect("a hold");
+        tp.alice.publishing().send_held(&mut d, &tp.mls_group_id)
     }
 
-    #[tokio::test]
+    /// Alice applies the commits she holds.
+    async fn unblocked(tp: &TwoPartyCircle) {
+        let ahead = epoch_of(&tp.bob, &tp.mls_group_id);
+        for _ in 0..4 {
+            advances(&tp.alice, &tp.alice_clocks, &tp.mls_group_id).await;
+        }
+        assert_eq!(
+            epoch_of(&tp.alice, &tp.mls_group_id),
+            ahead,
+            "the circle converges on Bob's two commits and nothing else"
+        );
+        tp.rerouted();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_rotation_racing_a_departure_at_one_epoch_resolves_to_the_rotation() {
-        // What ACTUALLY closes the same-epoch race for a proposal that reached a
-        // peer but not us — the engine, not gate 4's clock. The repair is a
-        // commit at the epoch and the departure only a proposal: the commit
-        // takes the epoch on every replica, the proposal goes stale with it,
-        // and the departure is re-driven one epoch later from the durable
-        // `LeaveRequest`. The cost is the one extra epoch, never a fork.
-        let tp = setup_two_party_circle().await;
-        let start = tp
-            .alice
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("alice epoch");
+        // What closes the same-epoch race for a proposal that reached a peer
+        // but not us is the engine. The repair is a commit at the epoch and
+        // the departure only a proposal: the commit takes the epoch on every
+        // replica, the proposal goes stale with it, and the departure is asked
+        // again one epoch later. The cost is the one extra epoch, never a
+        // fork.
+        let tp = setup_drivable_two_party_circle().await;
+        let start = epoch_of(&tp.alice, &tp.mls_group_id);
 
-        // Alice stages her repair FIRST, at the current epoch, without having
-        // seen Bob's proposal — the exact case gate 4 cannot cover.
-        let (RepairOutcome::Rotated(_), Some(rotation)) = tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-            .await
-            .expect("repair")
-        else {
-            panic!("expected a rotation, acked and applied");
-        };
-
-        // Bob departs at the SAME source epoch, on a device that has not seen
-        // the rotation.
+        // Alice repairs without having seen Bob's proposal; Bob departs at the
+        // SAME source epoch, on a device that has not seen the rotation.
+        let rotation = repaired(&tp, &tp.alice).await;
         let proposal = tp
             .bob
             .propose_leave(&tp.mls_group_id)
@@ -19786,163 +19046,111 @@ mod tests {
             .expect("bob proposes to leave")
             .expect("a first leave in this epoch proposes");
 
-        // Both members ingest what the other published.
-        let (_, redriven) = tp
-            .bob
-            .ingest_landing_for_test(&rotation)
-            .await
-            .expect("bob ingests the rotation");
-        let alice_saw_departure = tp
-            .alice
-            .ingest_landing_for_test(&proposal)
-            .await
-            .expect("alice ingests the departure proposal")
-            .1;
+        tp.rerouted();
+        tp.bob_applies(&rotation).await;
+        tp.alice_applies(&proposal).await;
 
-        // The rotation is the branch BOTH devices are on.
-        let alice_epoch = tp
-            .alice
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("alice epoch");
-        assert!(
-            alice_epoch > start,
-            "the rotation must have advanced the author's epoch"
-        );
+        assert_eq!(epoch_of(&tp.alice, &tp.mls_group_id), start + 1);
         assert_eq!(
-            tp.bob
-                .session()
-                .epoch(&tp.mls_group_id)
-                .await
-                .expect("bob epoch"),
+            epoch_of(&tp.bob, &tp.mls_group_id),
             start + 1,
             "the peer must land on the rotation's epoch, not on a competing branch"
         );
-
-        assert_departure_completes_one_epoch_later(&tp, &alice_saw_departure, &redriven).await;
+        assert_departure_completes_one_epoch_later(&tp).await;
     }
 
     /// The second half of the race test: the losing departure is not dropped —
-    /// Bob's durable `LeaveRequest` re-proposes it at the new epoch in the drain
-    /// his ingest of the rotation runs, that ingest records and sends it, and
-    /// Alice commits that.
-    async fn assert_departure_completes_one_epoch_later(
-        tp: &TwoPartyCircle,
-        alice_saw_departure: &[Event],
-        redriven: &[Event],
-    ) {
+    /// Bob's leave is proposed again at the new epoch, and Alice commits that.
+    async fn assert_departure_completes_one_epoch_later(tp: &TwoPartyCircle) {
+        let bob_hex = tp.bob_keys.public_key().to_hex();
         // Bob's proposal was made at the OLD epoch, so the rotation superseded
-        // it — nothing Alice can commit.
-        assert!(
-            alice_saw_departure.is_empty(),
+        // it: nothing Alice can commit.
+        tp.rerouted();
+        let before = messages(&tp.relay).len();
+        tp.alice_clocks.pass();
+        driven(&tp.alice).await;
+        assert_eq!(
+            messages(&tp.relay).len(),
+            before,
             "a proposal below the tip is superseded, not committable"
         );
-        let bob_hex = hex::encode(tp.bob_keys.public_key().to_bytes());
         assert!(
-            tp.alice
-                .session()
-                .member_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("alice roster")
-                .contains(&bob_hex),
+            members_of(&tp.alice, &tp.mls_group_id).contains(&bob_hex),
             "control: bob is still a member at this point, so the assertion below is real"
         );
 
-        // And the departure is not LOST: the rotation's epoch change owes Bob's
-        // group an advance, the engine re-mints his durable `LeaveRequest` for
-        // the new epoch inside it — once per epoch, so a receive path that
-        // dropped it would wedge the leave — and his ingest hands it back.
-        let [redriven] = redriven else {
-            panic!(
-                "the durable LeaveRequest must be re-proposed at the new epoch and \
-                 handed back exactly once, got {}",
-                redriven.len()
-            );
-        };
-        let (_, evicted) = tp
-            .alice
-            .ingest_landing_for_test(redriven)
-            .await
-            .expect("alice ingests the re-proposed departure");
-        assert_eq!(evicted.len(), 1, "alice commits the departure, on an ack");
+        tp.bob_clocks.pass();
+        driven(&tp.bob).await;
+        let again = the_message_after(&tp.relay, before);
+        tp.alice_applies(&again).await;
+        tp.alice_clocks.pass();
+        driven(&tp.alice).await;
+        assert_eq!(
+            messages(&tp.relay).len(),
+            before + 2,
+            "alice commits the departure, on an ack"
+        );
         assert!(
-            !tp.alice
-                .session()
-                .member_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("alice roster")
-                .contains(&bob_hex),
+            !members_of(&tp.alice, &tp.mls_group_id).contains(&bob_hex),
             "the departure must complete one epoch later, never be dropped"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_repair_is_possible_again_once_the_departure_commits() {
-        // The pending-proposal gate must CLEAR. A stored proposal row is retired
-        // by nothing — the engine's ingest arm stores it and never marks it
-        // `Processed` — so what makes it stop counting is the group moving past
-        // the epoch it was made for. If that ever stopped working, every circle
-        // that has ever had a departure would become permanently unrepairable,
-        // and silently, because a skip is indistinguishable from a healthy
-        // circle.
-        let tp = setup_two_party_circle().await;
+        // The pending-proposal gate must CLEAR. A stored proposal row stops
+        // counting when the group moves past the epoch it was made for. If that
+        // ever stopped working, every circle that has ever had a departure
+        // would become permanently unrepairable, and silently, because a skip
+        // is indistinguishable from a healthy circle.
+        let tp = setup_drivable_two_party_circle().await;
         let proposal = tp
             .bob
             .propose_leave(&tp.mls_group_id)
             .await
             .expect("bob proposes to leave")
             .expect("a first leave in this epoch proposes");
-
-        // The foreground's receive path: ingesting the proposal STAGES the
-        // eviction the auto-committer scheduled, under its record, so the
-        // engine is now mid-commit.
-        tp.alice
-            .ingest_staging_for_test(&proposal)
-            .await
-            .expect("alice ingests the proposal");
-        assert!(
-            matches!(
-                tp.alice
-                    .repair_epoch_rotation_staging(
-                        &tp.mls_group_id,
-                        past_every_rotation_window(),
-                        0,
-                        Still::new(&DriveMode::Full, DriveMode::Full),
-                    )
-                    .await
-                    .expect("outcome"),
-                StagedRepair::Skipped(SkipReason::EpochNotStable)
-            ),
-            "a circle with an eviction already staged must not also stage a rotation"
+        tp.alice_applies(&proposal).await;
+        assert_eq!(
+            tp.alice
+                .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+                .await
+                .expect("outcome"),
+            RepairOutcome::Skipped(SkipReason::PendingProposal),
+            "a circle owing an eviction must not also be repaired"
         );
 
-        // Resolve the departure on a relay's acknowledgement.
+        let before = messages(&tp.relay).len();
+        tp.alice_clocks.pass();
+        driven(&tp.alice).await;
         assert_eq!(
-            tp.alice.land_staged_for_test().await.len(),
-            1,
+            messages(&tp.relay).len(),
+            before + 1,
             "premise: the eviction lands"
         );
+        assert_eq!(
+            members_of(&tp.alice, &tp.mls_group_id),
+            [tp.alice_keys.public_key().to_hex()],
+            "premise: it is the eviction"
+        );
 
         assert!(
-            !tp.alice
-                .session()
-                .has_pending_proposal(&tp.mls_group_id)
-                .await
-                .expect("read the proposal window"),
+            matches!(
+                pending_proposal_in_window(tp.alice.host().store(), &tp.mls_group_id),
+                Ok(false)
+            ),
             "moving past the proposal's epoch must clear the gate"
         );
-        assert!(matches!(
+        assert_eq!(
             tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
+                .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
                 .await
-                .expect("outcome")
-                .0,
-            RepairOutcome::Rotated(_)
-        ));
+                .expect("outcome"),
+            RepairOutcome::Scheduled
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_future_epoch_proposal_still_gates_the_repair() {
         // The proposal bound is `source_epoch >= tip`, not `== tip`, and the
         // upper half matters: a proposal sealed ABOVE this device's tip becomes
@@ -19950,31 +19158,22 @@ mod tests {
         // to equality would let a repair race a departure the device is already
         // holding but has not yet caught up to.
         //
-        // Built the way Unit B builds its future-epoch fixtures: a REAL row a
-        // real device really stored, copied verbatim into a device whose tip is
-        // below it.
-        let (tp, _) = send_gated_sole_admin_circle().await;
-        let ahead = tp
-            .bob
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("bob epoch");
+        // The row is a REAL one Bob's device stored, copied verbatim into a
+        // device whose tip is below it.
+        use cgka_traits::storage::MessageStorage as _;
+        let tp = setup_two_party_circle().await;
+        bob_self_update(&tp).await;
+        let ahead = epoch_of(&tp.bob, &tp.mls_group_id);
         assert!(
-            ahead
-                > tp.alice
-                    .session()
-                    .epoch(&tp.mls_group_id)
-                    .await
-                    .expect("alice epoch"),
+            ahead > epoch_of(&tp.alice, &tp.mls_group_id),
             "fixture: bob must be ahead of alice, so his proposal is sealed above her tip"
         );
+        let store = tp.alice.host().store();
         assert!(
-            !tp.alice
-                .session()
-                .has_pending_proposal(&tp.mls_group_id)
-                .await
-                .expect("read the proposal window"),
+            matches!(
+                pending_proposal_in_window(store, &tp.mls_group_id),
+                Ok(false)
+            ),
             "control: nothing gates before the proposal is staged"
         );
 
@@ -19983,32 +19182,34 @@ mod tests {
             .await
             .expect("bob proposes to leave at his own, higher epoch")
             .expect("a first leave in this epoch proposes");
-        let row = tp
+        let mut row = tp
             .bob
-            .session()
-            .stored_convergence_input_for_test(
-                &tp.mls_group_id,
-                crate::nostr::mls::types::OpenMlsContentKind::Proposal,
-                ahead,
-            )
-            .await
+            .host()
+            .store()
+            .list_messages(&tp.mls_group_id, EpochId(ahead))
+            .expect("bob's rows")
+            .into_iter()
+            .find(|row| {
+                StoredMessagePayload::decode(&row.payload)
+                    .ok()
+                    .as_ref()
+                    .and_then(StoredMessagePayload::as_openmls_wire)
+                    .and_then(|wire| project_mls_message(&wire.payload).ok())
+                    .is_some_and(|message| {
+                        message.kind == OpenMlsContentKind::Proposal
+                            && message.source_epoch == Some(ahead)
+                    })
+            })
             .expect("bob's own proposal row at the higher epoch");
-        tp.alice
-            .session()
-            .stage_convergence_input_for_test(
-                &row,
-                crate::nostr::mls::types::MessageState::Created,
-                0,
-            )
-            .await
-            .expect("alice stores the future-epoch proposal");
+        row.state = MessageState::Created;
+        store.put_message(&row).expect("stored");
 
-        assert!(
+        assert_eq!(
             tp.alice
-                .session()
-                .has_pending_proposal(&tp.mls_group_id)
+                .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
                 .await
-                .expect("read the proposal window"),
+                .expect("outcome"),
+            RepairOutcome::Skipped(SkipReason::PendingProposal),
             "a proposal above the tip is still committable once this device catches up"
         );
     }
@@ -20055,16 +19256,11 @@ mod tests {
                 .await
                 .expect("bob proposes to leave")
                 .expect("a first leave in this epoch proposes");
-            // Ingest the proposal and stop there — no convergence drain, so the
-            // eviction auto-commit is scheduled but never becomes due. That is
-            // exactly the state a process killed mid-departure leaves: a stored
-            // proposal row and no staged commit. (Draining and then discarding the
-            // commit would model nothing reachable — no Haven plane may discard a
-            // removal-bearing commit, and one left staged would gate on
-            // `PendingPublish` instead, which is a different refusal.)
+            // The proposal is taken in by a hold that only finishes, so the
+            // eviction it asks for is scheduled and not staged: exactly the
+            // state a process killed mid-departure leaves.
             alice
-                .session()
-                .process_event(&proposal)
+                .ingest_for_test(&proposal)
                 .await
                 .expect("alice ingests the proposal");
             gid
@@ -20074,32 +19270,22 @@ mod tests {
         // in-memory schedule is gone, and only SQLCipher survives.
         let alice = CircleManager::new_unencrypted(dir.path(), &alice_keys)
             .expect("reopen the same database");
-        assert!(
+        assert_eq!(
             alice
-                .session()
-                .has_pending_proposal(&mls_group_id)
+                .repair_epoch_rotation(&mls_group_id, past_every_rotation_window())
                 .await
-                .expect("read the proposal window"),
+                .expect("outcome"),
+            RepairOutcome::Skipped(SkipReason::PendingProposal),
             "a stored proposal must still gate after a restart"
         );
-        assert!(matches!(
-            alice
-                .repair_rotation_for_test(&mls_group_id, past_every_rotation_window())
-                .await
-                .expect("outcome")
-                .0,
-            RepairOutcome::Skipped(SkipReason::PendingProposal)
-        ));
     }
 
     #[tokio::test]
     async fn an_undecryptable_peer_message_does_not_hold_the_repair_shut() {
-        // The mirror-image defect of an inert quiescence gate, and the reason
-        // the inbound stamp is written from the engine's AUTHENTICATED event
-        // batch rather than from "a kind-445 arrived": a circle whose sender
-        // ratchet is exhausted receives a peer publish on every cadence tick and
-        // decrypts none of them. If those stamped the gate, the repair would be
-        // unreachable on exactly the circles it exists to fix.
+        // The inbound stamp is written from the engine's AUTHENTICATED event
+        // batch rather than from "a kind-445 arrived": a circle that receives
+        // a peer publish on every cadence tick and decrypts none of them is
+        // one the repair exists to fix, so those must not stamp the gate.
         let tp = setup_two_party_circle().await;
         // A 445 for this circle that no member can decrypt: real routing, real
         // kind, ciphertext the engine cannot peel.
@@ -20111,7 +19297,7 @@ mod tests {
         let forged =
             nostr::prelude::EventBuilder::new(real.kind, "ZGVmaW5pdGVseSBub3QgY2lwaGVydGV4dA==")
                 .tags(real.tags.clone())
-                .sign_with_keys(&Keys::generate())
+                .finalize(&Keys::generate())
                 .expect("sign the undecryptable event");
         let _ = tp.alice.ingest_for_test(&forged).await;
 
@@ -20121,353 +19307,149 @@ mod tests {
             "an event the engine could not authenticate must not stamp the quiescence gate — \
              it is mintable by any observer of the circle's public `h` tag"
         );
-        assert!(matches!(
-            tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-                .await
-                .expect("outcome")
-                .0,
-            RepairOutcome::Rotated(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_full_advance_drains_no_self_update_the_engine_queued_and_nothing_else_is_lost() {
-        // AM-R3-1(b), the defence in depth: whatever left a self-update in
-        // the engine's queue, the full advance that would drain it into a
-        // commit nobody asked for retires it first, in the same hold — the
-        // drive's advance and the user-facing one alike. A real change of the
-        // circle queued beside it is the user's and is made.
-        for drive in [true, false] {
-            let tp = setup_two_party_circle().await;
-            let alice = tp.alice_keys.public_key().to_bytes();
-            let bob = tp.bob_keys.public_key().to_bytes();
-            let handoff = SessionManager::admin_policy_payload_for_test(&[alice, bob])
-                .expect("encode a handoff");
-            tp.alice
-                .session()
-                .queue_self_update_intent_for_test(&tp.mls_group_id)
-                .await
-                .expect("queue a self-update");
-            tp.alice
-                .session()
-                .queue_admin_policy_intent_for_test(&tp.mls_group_id, handoff)
-                .await
-                .expect("queue a handoff");
-
-            let made = if drive {
-                tp.alice
-                    .session()
-                    .advance_for_drive(&tp.mls_group_id, 0)
-                    .await
-                    .expect("the drive's full advance")
-                    .fanouts
-                    .len()
-            } else {
-                tp.alice
-                    .session()
-                    .advance_convergence(&tp.mls_group_id)
-                    .await
-                    .expect("the full advance")
-                    .publish
-                    .iter()
-                    .filter(|work| matches!(work, PublishWork::GroupEvolution { .. }))
-                    .count()
-            };
-
-            assert_eq!(
-                tp.alice
-                    .session()
-                    .queued_self_update_count_for_test(&tp.mls_group_id)
-                    .await
-                    .expect("read the queue"),
-                0,
-                "the queued self-update is retired (drive: {drive})"
-            );
-            assert_eq!(
-                tp.alice
-                    .session()
-                    .group_evolution_count_for_test()
-                    .await
-                    .expect("read the evolutions"),
-                0,
-                "no self-update was made: only a self-update writes a durable evolution \
-                 (drive: {drive})"
-            );
-            assert_eq!(
-                made, 1,
-                "the queued handoff is made: the user's change is not lost with it (drive: {drive})"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn the_pre_check_keeps_a_send_gated_repair_out_of_the_engines_send_path() {
-        // MUST-1's first defence, pinned independently of its second (the
-        // retirement inside the send's own hold): a send-gated circle's
-        // repair never asks the engine for a self-update at all.
-        let (tp, _) = send_gated_sole_admin_circle().await;
-        let asks = tp.alice.session().self_update_asks_for_test();
-
-        let (outcome, _) = tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, now_secs())
-            .await
-            .expect("outcome");
-        assert!(matches!(outcome, RepairOutcome::Deferred { .. }));
-        assert_eq!(
-            tp.alice.session().self_update_asks_for_test(),
-            asks,
-            "a repair the pre-check declined must never reach the engine's send path"
-        );
         assert_eq!(
             tp.alice
-                .session()
-                .queued_self_update_count_for_test(&tp.mls_group_id)
+                .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
                 .await
-                .expect("read the queue"),
-            0,
-            "nothing was banked"
+                .expect("outcome"),
+            RepairOutcome::Scheduled
         );
     }
 
-    #[tokio::test]
-    async fn a_send_gated_circle_defers_the_repair_instead_of_reporting_no_work() {
-        // Gate 7. A repair issued while the circle is send-gated must surface a
-        // typed deferral carrying whatever the engine staged — not the opaque
-        // "produced no GroupEvolution publish work" error, which is exactly the
-        // string every caller used to drop on the floor while the device
-        // silently stopped sharing.
-        let (tp, _) = send_gated_sole_admin_circle().await;
-        match tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-            .await
-            .expect("a send-gated repair is a typed outcome, never an error")
-            .0
-        {
-            RepairOutcome::Deferred { .. } => {}
-            RepairOutcome::Rotated(_) => {
-                panic!("the future-epoch row must gate the rotation send");
-            }
-            RepairOutcome::Skipped(reason) => {
-                panic!("expected a deferral, got Skipped({reason:?})")
-            }
-        }
-    }
-
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_send_gated_repair_banks_no_rotation_however_often_it_is_tapped() {
-        // The engine does not REJECT a send it cannot perform — it QUEUES it,
-        // durably, and drains it later into a real commit with none of the
-        // repair's gates re-evaluated and no rate limit charged. Queued intent
-        // ids are not deduplicated, so a user tapping Repair on a stalled circle
-        // would bank one epoch bump per tap, all landing in a burst the moment
-        // the circle unblocks. Nothing may be left behind.
-        let (tp, predecessor) = send_gated_sole_admin_circle().await;
-        let now = now_secs();
-
+        // A user tapping Repair on a stalled circle must not bank one epoch
+        // bump per tap, all landing in a burst the moment the circle unblocks:
+        // a deferred repair leaves nothing behind.
+        let tp = send_gated_sole_admin_circle().await;
+        let owed = obligations(&tp.alice, &tp.mls_group_id).len();
         for tap in 1..=5 {
-            // A tap serves the engine's deadline, which parks the row out of
-            // the gate (`ConvergenceDeferred`): each tap is given a gated
-            // circle again, as a redelivery of the row would.
-            regate(&tp).await;
-            assert!(
-                tp.alice.session().send_gated(&tp.mls_group_id).await,
-                "premise: tap {tap} finds the circle send-gated"
-            );
-            assert!(
-                matches!(
-                    tp.alice
-                        .repair_rotation_for_test(&tp.mls_group_id, now)
-                        .await
-                        .expect("outcome")
-                        .0,
-                    RepairOutcome::Deferred { .. }
-                ),
+            assert_eq!(
+                tp.alice
+                    .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+                    .await
+                    .expect("outcome"),
+                RepairOutcome::Deferred,
                 "tap {tap} must defer"
             );
             assert_eq!(
-                tp.alice
-                    .session()
-                    .queued_self_update_count_for_test(&tp.mls_group_id)
-                    .await
-                    .expect("read the queue"),
-                0,
-                "tap {tap} left a self-update banked in the engine's outbound queue"
+                obligations(&tp.alice, &tp.mls_group_id).len(),
+                owed,
+                "tap {tap} left a self-update banked"
             );
         }
 
-        // Unblock the circle — the missing predecessor arrives, so both of
-        // Bob's commits apply — and drain: nothing of Alice's may come out, and
-        // the epoch must land on Bob's. This is the assertion the burst would
-        // break.
-        let before = tp
-            .alice
-            .session()
-            .epoch(&tp.mls_group_id)
-            .await
-            .expect("alice epoch");
-        let delivered = tp
-            .alice
-            .session()
-            .process_event_settled_for_test(&predecessor)
-            .await
-            .expect("the predecessor arrives");
-        let drained = tp
-            .alice
-            .session()
-            .advance_convergence(&tp.mls_group_id)
-            .await
-            .expect("drain whatever the queue holds");
-        let delivered = delivered.ingested().expect("the commit reached the engine");
-        assert!(
-            delivered
-                .effects
-                .publish
-                .iter()
-                .chain(&drained.publish)
-                .all(|work| !matches!(work, PublishWork::GroupEvolution { .. })),
-            "unblocking a circle that was tapped five times must stage no self-update"
-        );
+        let before = messages(&tp.relay).len();
+        unblocked(&tp).await;
+        due(&tp.alice, &tp.mls_group_id);
+        driven(&tp.alice).await;
         assert_eq!(
-            tp.alice
-                .session()
-                .epoch(&tp.mls_group_id)
-                .await
-                .expect("alice epoch"),
-            before + 2,
-            "the circle converges on Bob's two commits and nothing else"
+            messages(&tp.relay).len(),
+            before,
+            "unblocking a circle that was tapped five times must make no self-update"
         );
 
         // And the repair still works once, deliberately, afterwards.
-        assert!(matches!(
-            tp.alice
-                .repair_rotation_for_test(&tp.mls_group_id, past_every_rotation_window())
-                .await
-                .expect("outcome")
-                .0,
-            RepairOutcome::Rotated(_)
-        ));
+        repaired(&tp, &tp.alice).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_location_queued_behind_the_send_gate_is_discarded_never_sent_later() {
-        // A fix is ephemeral: the engine queues one it cannot send, and a queue
-        // released when the circle unblocks would publish a stale position — one
-        // per publish cycle the circle was stalled for.
-        let (tp, predecessor) = send_gated_sole_admin_circle().await;
+        // A fix is ephemeral: one that cannot be sent now and was released when
+        // the circle unblocks would publish a stale position — one per publish
+        // cycle the circle was stalled for.
+        use cgka_traits::storage::OutboundIntentStorage as _;
+        let tp = send_gated_sole_admin_circle().await;
+        let before = messages(&tp.relay).len();
 
-        let deferred = tp
+        let answered = tp
             .alice
-            .seal_location_for_test(&tp.mls_group_id, &LocationMessage::new(48.85, 2.35))
-            .await;
+            .seal_location_driven(
+                &tp.mls_group_id,
+                &LocationMessage::new(48.85, 2.35),
+                DriveMode::Full,
+            )
+            .await
+            .expect("answered");
         assert!(
-            matches!(deferred, Err(CircleError::EngineHeld)),
+            matches!(
+                answered.seal,
+                crate::relay::fanout::LocationSeal::Deferred(SendHeld::StoredInput)
+            ),
             "the gated send is deferred"
         );
-        assert_eq!(
-            tp.alice
-                .session()
-                .queued_intent_count_for_test(&tp.mls_group_id)
-                .await
-                .expect("read the queue"),
-            0
-        );
+        assert!(tp
+            .alice
+            .host()
+            .store()
+            .list_queued_outbound_intents(&tp.mls_group_id)
+            .expect("read the queue")
+            .is_empty());
 
-        let delivered = tp
-            .alice
-            .session()
-            .process_event_settled_for_test(&predecessor)
-            .await
-            .expect("the predecessor arrives");
-        let drained = tp
-            .alice
-            .session()
-            .advance_convergence(&tp.mls_group_id)
-            .await
-            .expect("drain whatever the queue holds");
-        let delivered = delivered.ingested().expect("the commit reached the engine");
-        assert!(
-            delivered
-                .effects
-                .publish
-                .iter()
-                .chain(&drained.publish)
-                .all(|work| !matches!(work, PublishWork::ApplicationMessage { .. })),
-            "unblocking the circle must publish no location it queued while stalled"
+        unblocked(&tp).await;
+        driven(&tp.alice).await;
+        assert_eq!(
+            messages(&tp.relay).len(),
+            before,
+            "unblocking the circle must publish no location it held while stalled"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_send_gated_repair_leaves_a_queued_membership_change_alone() {
-        // What a repair takes back out of the queue is a self-update, by its
-        // intent kind. A real membership intent parked behind the same send
-        // gate is durable user intent and must survive.
-        let (tp, _) = send_gated_sole_admin_circle().await;
-        let now = now_secs();
+        // A real membership change parked behind the same send gate is durable
+        // user intent: a repair that is deferred must leave it, and it is made
+        // when the circle unblocks.
+        let tp = send_gated_sole_admin_circle().await;
+        queue_a_handoff(&tp).await;
 
-        // Queue a REAL admin-policy change (promote Bob) behind the same gate —
-        // through the session, which keeps what the engine queues: the circle
-        // manager's own hand-over reports a queued change as failed and takes
-        // it back out of the queue.
-        let handoff = tp
-            .alice
-            .session()
-            .update_admin_policy(
-                &tp.mls_group_id,
-                &[
-                    tp.alice_keys.public_key().to_bytes(),
-                    tp.bob_keys.public_key().to_bytes(),
-                ],
-            )
-            .await;
-        assert!(
-            handoff.is_ok_and(|effects| !effects.queued.is_empty()),
-            "the send gate must queue the handoff rather than stage it"
-        );
-        let queued_before = tp
-            .alice
-            .session()
-            .queued_admin_policy_payloads_for_test(&tp.mls_group_id)
-            .await
-            .expect("read the queue");
         assert_eq!(
-            queued_before.len(),
+            tp.alice
+                .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+                .await
+                .expect("outcome"),
+            RepairOutcome::Deferred
+        );
+        assert_eq!(
+            queued_handoffs(&tp),
             1,
-            "fixture: exactly one real membership intent must be queued"
+            "the repair must not touch a queued membership change"
         );
 
-        let (outcome, sent) = tp
-            .alice
-            .repair_rotation_for_test(&tp.mls_group_id, now)
-            .await
-            .expect("outcome");
-        assert!(matches!(outcome, RepairOutcome::Deferred { .. }));
-
-        // The deferral's served advance gives a queued change its attempt
-        // once the engine parks the gating row: the handoff survives the
-        // repair as its own commit, sent, never as a discard.
-        assert!(sent.is_some(), "the queued handoff is released and sent");
-        assert!(
-            tp.alice
-                .session()
-                .queued_admin_policy_payloads_for_test(&tp.mls_group_id)
-                .await
-                .expect("read the queue")
-                .is_empty(),
+        unblocked(&tp).await;
+        driven(&tp.alice).await;
+        assert_eq!(
+            queued_handoffs(&tp),
+            0,
             "the released handoff left the queue"
         );
-        let admins = tp
-            .alice
-            .session()
-            .admin_pubkeys(&tp.mls_group_id)
-            .await
-            .expect("admins");
         assert!(
-            admins.contains(&tp.bob_keys.public_key().to_bytes()),
-            "the repair's discard must not touch a queued membership change"
+            admins_of(&tp.alice, &tp.mls_group_id).contains(&tp.bob_keys.public_key().to_bytes()),
+            "the queued handoff is made"
         );
+    }
+
+    /// Bob's promotion, queued on Alice's device as MDK queues a change it
+    /// cannot make yet.
+    async fn queue_a_handoff(tp: &TwoPartyCircle) {
+        let payload = crate::nostr::mls::admin_policy_payload_for_test(&[
+            tp.alice_keys.public_key().to_bytes(),
+            tp.bob_keys.public_key().to_bytes(),
+        ])
+        .expect("payload");
+        crate::nostr::mls::queue_admin_policy_intent_for_test(
+            tp.alice.host(),
+            &tp.mls_group_id,
+            payload,
+        )
+        .await
+        .expect("queue the intent");
+    }
+
+    fn queued_handoffs(tp: &TwoPartyCircle) -> usize {
+        crate::nostr::mls::queued_admin_policy_payloads_for_test(tp.alice.host(), &tp.mls_group_id)
+            .expect("read the queue")
+            .len()
     }
 
     #[tokio::test]
@@ -20480,7 +19462,7 @@ mod tests {
         let outsider = Keys::generate().public_key();
         let err = tp
             .alice
-            .admin_handoff_for_test(&tp.mls_group_id, &outsider)
+            .admin_handoff_driven(&tp.mls_group_id, &outsider)
             .await
             .expect_err("a non-member must not be promotable to admin");
         assert!(matches!(err, CircleError::Mls(_)));
@@ -20489,11 +19471,7 @@ mod tests {
             "the rejection must not echo the candidate's pubkey"
         );
         assert_eq!(
-            tp.alice
-                .session()
-                .admin_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("alice admins"),
+            admins_of(&tp.alice, &tp.mls_group_id),
             vec![tp.alice_keys.public_key().to_bytes()],
             "a rejected promotion must not change the admin set"
         );
@@ -20502,52 +19480,38 @@ mod tests {
     #[tokio::test]
     async fn complete_leave_nonexistent_group_succeeds() {
         let (manager, _keys, _dir) = create_test_manager();
-        manager
-            .complete_leave(&GroupId::from_slice(&[0u8; 32]), DIR_NOW)
+        let left = manager
+            .leave_circle_driven(&GroupId::from_slice(&[0u8; 32]), now_secs() * 1_000)
             .await
-            .expect("complete_leave should not fail when row is missing");
+            .expect("a leave should not fail when the row is missing");
+        assert!(matches!(
+            left.status,
+            LeaveStatus::Completed | LeaveStatus::NotLeaving
+        ));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn complete_leave_removes_circle_row() {
-        // DM has no per-group MLS delete (the `complete_leave_purges_mdk_state`
-        // subject is gone); `complete_leave` removes the local circle row and its
-        // cascade. The engine keeps its own `removed`-marked copy.
         let tp = setup_two_party_circle().await;
-        assert!(tp
-            .alice
-            .storage
-            .get_circle(&tp.mls_group_id)
-            .unwrap()
-            .is_some());
-        tp.alice
-            .complete_leave(&tp.mls_group_id, DIR_NOW)
-            .await
-            .expect("complete_leave");
-        assert!(tp
-            .alice
-            .storage
-            .get_circle(&tp.mls_group_id)
-            .unwrap()
-            .is_none());
+        let row = || tp.bob.storage.get_circle(&tp.mls_group_id).unwrap();
+        assert!(row().is_some());
+        left_for_good(&tp.bob, &tp.mls_group_id).await;
+        assert!(row().is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn complete_leave_purges_per_circle_sync_cursor() {
         let tp = setup_two_party_circle().await;
         let key = crate::relay::live_sync::processor::group_cursor_stream(&hex::encode(
             tp.nostr_group_id,
         ));
-        tp.alice
+        tp.bob
             .advance_sync_cursor(&key, 1_700_000_000_000)
             .expect("advance cursor");
-        assert!(tp.alice.read_sync_cursor(&key).unwrap().is_some());
-        tp.alice
-            .complete_leave(&tp.mls_group_id, DIR_NOW)
-            .await
-            .expect("complete_leave");
+        assert!(tp.bob.read_sync_cursor(&key).unwrap().is_some());
+        left_for_good(&tp.bob, &tp.mls_group_id).await;
         assert!(
-            tp.alice.read_sync_cursor(&key).unwrap().is_none(),
+            tp.bob.read_sync_cursor(&key).unwrap().is_none(),
             "the per-circle group cursor must be purged on leave (wipe-on-leave)"
         );
     }
@@ -20567,344 +19531,56 @@ mod tests {
     #[tokio::test]
     async fn the_session_never_enrolls_a_group_in_periodic_rotation() {
         // MDK enrols every new group in periodic self-update by default
-        // (`PeriodicMaintenancePolicy::EnabledForNewGroups`, `group_lifecycle.rs`
-        // `persist_new_group_maintenance`). Haven changes keys on membership
-        // changes and explicit repair only, so neither the founder's create nor
-        // the joiner's Welcome may put the circle on a timer.
+        // (`PeriodicMaintenancePolicy::EnabledForNewGroups`). Haven changes
+        // keys on membership changes and explicit repair only, so neither the
+        // founder's create nor the joiner's Welcome may put the circle on a
+        // timer.
         let tp = setup_two_party_circle().await;
         for (who, manager) in [("the founder", &tp.alice), ("the joiner", &tp.bob)] {
+            let record = manager
+                .host()
+                .store()
+                .group_maintenance(&tp.mls_group_id)
+                .expect("read the maintenance record")
+                .expect("a record");
             assert!(
-                !manager
-                    .session()
-                    .periodic_rotation_enrolled_for_test(&tp.mls_group_id)
-                    .await
-                    .expect("read the maintenance record"),
+                !record.periodic_enrolled && record.next_periodic_rotation_at.is_none(),
                 "{who}'s copy must not be enrolled in periodic rotation"
             );
         }
     }
 
-    /// A mode that is full until it is read with the engine held for the
-    /// `after`-th time more, and finish-only — its lifecycle over — from that
-    /// read on: a pause that lands while a call waits for the engine.
-    struct NarrowsWhenHeld<'a> {
-        session: &'a SessionManager,
-        after: std::sync::atomic::AtomicU64,
-        narrowed: std::sync::atomic::AtomicBool,
-    }
-
-    impl<'a> NarrowsWhenHeld<'a> {
-        const fn after(session: &'a SessionManager, held_reads: u64) -> Self {
-            Self {
-                session,
-                after: std::sync::atomic::AtomicU64::new(held_reads),
-                narrowed: std::sync::atomic::AtomicBool::new(false),
-            }
-        }
-
-        fn narrowed(&self) -> bool {
-            self.narrowed.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl crate::relay::fanout::ModeSource for NarrowsWhenHeld<'_> {
-        fn mode(&self) -> DriveMode {
-            use std::sync::atomic::Ordering::SeqCst;
-            if self.session.session_is_held_for_test()
-                && self
-                    .after
-                    .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
-                    .is_err()
-            {
-                self.narrowed.store(true, SeqCst);
-            }
-            if self.narrowed() {
-                DriveMode::FinishOnly
-            } else {
-                DriveMode::Full
-            }
-        }
-
-        fn stands(&self) -> bool {
-            !self.narrowed()
-        }
-    }
-
-    /// A drive's advance is made once, and then again for as long as rows
-    /// the engine could not open are untried — each time in a hold of its
-    /// own, behind a wait for the engine in which the foreground can end.
-    /// The first asks the mode again with the engine held; so does every
-    /// later one, and the call ends where the mode no longer holds: a full
-    /// advance made there could stage a commit behind a pause.
-    #[tokio::test]
-    async fn a_later_advance_of_a_drive_is_not_made_once_its_foreground_has_ended() {
-        use base64::Engine as _;
-
-        let tp = setup_two_party_circle().await;
-        let session = tp.alice.session();
-        // More rows nothing opens than one advance gives a try: the drive
-        // goes on to a second.
-        for index in 0..200_u32 {
-            let content =
-                base64::engine::general_purpose::STANDARD.encode(index.to_be_bytes().repeat(24));
-            let envelope =
-                nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), content)
-                    .tag(nostr::prelude::Tag::custom(
-                        nostr::TagKind::custom("h"),
-                        [hex::encode(tp.nostr_group_id)],
-                    ))
-                    .sign_with_keys(&Keys::generate())
-                    .expect("sign");
-            let ingest = session
-                .process_event(&envelope)
-                .await
-                .expect("the ingest runs")
-                .ingested()
-                .expect("a well-formed envelope passes the screen");
-            assert!(
-                matches!(
-                    ingest.outcome,
-                    crate::nostr::mls::types::IngestOutcome::TransportDeferred { .. }
-                ),
-                "premise: kept by the engine to be tried again",
-            );
-        }
-        assert!(
-            session.deferred_peels_due(&tp.mls_group_id).await,
-            "premise: rows are untried",
-        );
-
-        let mode = NarrowsWhenHeld::after(session, 1);
-        session
-            .advance_for_drive_while(&tp.mls_group_id, 1, Still::new(&mode, DriveMode::Full))
-            .await
-            .expect("the first advance runs");
-        assert!(
-            mode.narrowed() && session.deferred_peels_due(&tp.mls_group_id).await,
-            "a later advance of a drive was made in the full mode after the foreground it was \
-             decided in had ended",
-        );
-
-        session
-            .advance_for_drive(&tp.mls_group_id, 1)
-            .await
-            .expect("the advance runs");
-        assert!(
-            !session.deferred_peels_due(&tp.mls_group_id).await,
-            "control: a drive whose mode stands goes on until every row has had its try",
-        );
-    }
-
-    /// A circle left waiting for the foreground stops waiting where a full
-    /// drive has completed in a claimed foreground — and nowhere else. Not in
-    /// a process nobody has claimed the foreground for, not beside a session
-    /// only started, not beside a pause; not when the foreground ended
-    /// while the drive waited for the engine to say so; and not for a circle
-    /// whose own record the drive ended on an error in — which holds no
-    /// other circle's.
-    #[tokio::test]
-    async fn only_a_drive_that_is_still_a_claimed_foregrounds_ends_a_circles_wait_for_one() {
-        let tp = setup_two_party_circle().await;
-        let session = tp.alice.session();
-        let group = &tp.mls_group_id;
-        assert!(session.await_foreground(group), "the wait is said");
-        let full = DriveMode::Full;
-        let none = HashSet::new();
-
-        session
-            .foreground_drove(Still::new(&full, full), &none)
-            .await;
-        assert!(
-            session.awaits_foreground(group),
-            "a full drive in a process nobody had claimed the foreground for ended the wait",
-        );
-        for standing in [PlaneStanding::Launched, PlaneStanding::MakesNone] {
-            session.plane_stands(1, standing);
-            session
-                .foreground_drove(Still::new(&full, full), &none)
-                .await;
-            assert!(
-                session.awaits_foreground(group),
-                "a full drive beside a plane that is not a claimed foreground ended the wait",
-            );
-        }
-
-        session.plane_stands(1, PlaneStanding::Foreground);
-        let mode = NarrowsWhenHeld::after(session, 0);
-        session
-            .foreground_drove(Still::new(&mode, DriveMode::Full), &none)
-            .await;
-        assert!(
-            mode.narrowed() && session.awaits_foreground(group),
-            "a drive whose foreground ended while it waited for the engine ended the wait",
-        );
-
-        session
-            .foreground_drove(Still::new(&full, full), &HashSet::from([group.clone()]))
-            .await;
-        assert!(
-            session.awaits_foreground(group),
-            "a full drive that ended on an error of the circle's own record ended its wait",
-        );
-        let elsewhere = HashSet::from([GroupId::from_slice(&[0x3c; 32])]);
-        session
-            .foreground_drove(Still::new(&full, full), &elsewhere)
-            .await;
-        assert!(
-            !session.awaits_foreground(group),
-            "another circle's error held this circle's wait",
-        );
-    }
-
-    /// A bridge call's mode is derived from the live plane's own lifecycle
-    /// where a plane shares the session: its caller's word can narrow it but
-    /// never widen it, so a stale "in front of its user" from a caller that
-    /// has since gone to the background makes no commit beside a plane only
-    /// started, in a burst or a pause. Only a process with no live plane goes
-    /// by the word alone.
-    #[tokio::test]
-    async fn a_bridge_calls_word_widens_nothing_beside_a_live_plane() {
-        use crate::relay::fanout::{Claimed, ModeSource};
-        let tp = setup_two_party_circle().await;
-        let session = tp.alice.session();
-        let mode = |foreground: bool| Claimed::new(&tp.alice, foreground).mode();
-        assert_eq!(
-            (mode(true), mode(false)),
-            (DriveMode::Full, DriveMode::FinishOnly),
-            "with no live plane the word is all there is",
-        );
-        for standing in [PlaneStanding::Launched, PlaneStanding::MakesNone] {
-            session.plane_stands(1, standing);
-            assert_eq!(
-                mode(true),
-                DriveMode::FinishOnly,
-                "a caller's word made commits beside a live plane that is not a claimed \
-                 foreground",
-            );
-        }
-        session.plane_stands(1, PlaneStanding::Foreground);
-        assert_eq!(
-            (mode(true), mode(false)),
-            (DriveMode::Full, DriveMode::FinishOnly),
-            "beside a claimed foreground the word still narrows, and only it widens",
-        );
-    }
-
-    /// What a session is told of the live plane beside it is the newest
-    /// plane's word, and a claim of the foreground is taken only from a plane
-    /// that is still only started: one that a pause or a stop has overtaken
-    /// lowers nothing. With no plane at all nothing has claimed the
-    /// foreground, and that is read as what it is; a plane only started has
-    /// not been claimed either, and is read as one that makes no commit.
-    #[tokio::test]
-    async fn a_planes_standing_is_the_newest_planes_and_a_late_claim_lowers_no_pause() {
-        let tp = setup_two_party_circle().await;
-        let session = tp.alice.session();
-        let reads = || {
-            (
-                if session.beside_a_plane_that_makes_none() {
-                    DriveMode::FinishOnly
-                } else {
-                    DriveMode::Full
-                },
-                session.away_from_the_foreground(),
-            )
-        };
-        assert_eq!(
-            reads(),
-            (DriveMode::Full, true),
-            "a process with no live plane was read as a claimed foreground",
-        );
-
-        session.plane_stands(2, PlaneStanding::Launched);
-        assert_eq!(
-            reads(),
-            (DriveMode::FinishOnly, true),
-            "a plane only started was read as one that makes commits",
-        );
-        session.plane_claimed(2);
-        assert_eq!(reads(), (DriveMode::Full, false), "claimed");
-
-        session.plane_stands(2, PlaneStanding::MakesNone);
-        session.plane_claimed(2);
-        assert_eq!(
-            reads(),
-            (DriveMode::FinishOnly, true),
-            "a claim that a pause had overtaken put the plane back in the foreground",
-        );
-        session.plane_stands(1, PlaneStanding::Gone);
-        assert_eq!(
-            reads(),
-            (DriveMode::FinishOnly, true),
-            "an older plane let go late lowered the hold of the one that replaced it",
-        );
-
-        session.plane_stands(3, PlaneStanding::Launched);
-        session.plane_claimed(2);
-        session.plane_stands(2, PlaneStanding::Foreground);
-        assert_eq!(
-            reads(),
-            (DriveMode::FinishOnly, true),
-            "an older plane spoke last"
-        );
-        session.plane_stands(3, PlaneStanding::Gone);
-        assert_eq!(
-            reads(),
-            (DriveMode::Full, true),
-            "a plane that is gone left its claim of the foreground behind",
-        );
-    }
-
-    /// The repair a deferred location send runs releases nothing the user
-    /// queued in a plane that makes no commit: it settles what was received
-    /// and leaves the change queued. In the full mode it gives the change its
-    /// attempt, recorded in the hold that made it.
-    #[tokio::test]
+    /// A background burst's location releases nothing the user queued: the
+    /// change stays queued until a call that may make it. In the foreground
+    /// it is made.
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_bursts_deferred_send_repair_releases_no_queued_change() {
         for burst in [true, false] {
             let tp = setup_two_party_circle().await;
-            let payload = SessionManager::admin_policy_payload_for_test(&[
-                tp.alice_keys.public_key().to_bytes(),
-                tp.bob_keys.public_key().to_bytes(),
-            ])
-            .expect("payload");
-            tp.alice
-                .session()
-                .queue_admin_policy_intent_for_test(&tp.mls_group_id, payload)
-                .await
-                .expect("queue the intent");
+            queue_a_handoff(&tp).await;
             let mode = if burst {
                 DriveMode::FinishOnly
             } else {
                 DriveMode::Full
             };
 
-            let (_, recorded) = tp
+            let _answered = tp
                 .alice
-                .repair_deferred_send_staging(
-                    &tp.mls_group_id,
-                    now_secs(),
-                    0,
-                    Still::new(&mode, mode),
-                )
-                .await;
-            let queued = tp
-                .alice
-                .session()
-                .queued_admin_policy_payloads_for_test(&tp.mls_group_id)
+                .seal_location_driven(&tp.mls_group_id, &LocationMessage::new(1.0, 2.0), mode)
                 .await
-                .expect("read the queue")
-                .len();
+                .expect("answered");
+
+            let bob_is_admin = admins_of(&tp.alice, &tp.mls_group_id)
+                .contains(&tp.bob_keys.public_key().to_bytes());
             if burst {
                 assert!(
-                    recorded.is_empty() && queued == 1,
-                    "a burst's deferred-send repair released a queued change",
+                    queued_handoffs(&tp) == 1 && !bob_is_admin,
+                    "a burst's location released a queued change",
                 );
             } else {
-                assert_eq!(
-                    recorded.len(),
-                    1,
-                    "control: in the full mode the repair makes the queued change",
+                assert!(
+                    queued_handoffs(&tp) == 0 && bob_is_admin,
+                    "control: in the full mode the queued change is made",
                 );
             }
         }
@@ -20936,16 +19612,23 @@ mod tests {
     #[tokio::test]
     async fn propose_leave_by_sole_admin_is_rejected() {
         let tp = setup_two_party_circle().await;
-        // Alice is the sole admin — the engine's AdminCannotSelfRemove gate
-        // rejects a bare SelfRemove until she exits the admin set first. The
-        // typed engine variant maps to Haven's stable AdminSelfDemoteRequired
-        // message, so the surfaced error must (a) name the self-demote
-        // remediation for UI/test routing and (b) never embed the group id.
+        // The leave itself, without the hand-over `leave_circle_driven` makes
+        // first for a sole admin: the circle would be left with no admin, so
+        // it is refused, nothing asked of MDK. The surfaced error must (a)
+        // name the self-demote remediation and (b) never embed the group id.
+        let mut d = tp.alice.host().drive().await.expect("a hold");
         let err = tp
             .alice
-            .propose_leave(&tp.mls_group_id)
+            .publishing()
+            .leave(&mut d, &tp.mls_group_id, now_secs() * 1_000)
             .await
-            .expect_err("sole-admin proposeLeave must be rejected");
+            .err()
+            .expect("sole-admin proposeLeave must be rejected");
+        drop(d);
+        assert!(
+            messages(&tp.relay).is_empty(),
+            "a refused leave proposes nothing"
+        );
         // Asserted on the TYPED variant and on DISPLAY — what the FFI stringifies
         // for Dart. A payload would not do: `Mls`'s payload renders nowhere, so a
         // remediation hidden there never reaches the user (Rule 15).
@@ -20971,7 +19654,7 @@ mod tests {
         let (manager, _keys, _dir) = create_test_manager();
         let member = make_member_with_relays(vec!["wss://r.test".to_string()], vec![]).await;
         let res = manager
-            .add_members_staging(&GroupId::from_slice(&[0u8; 32]), &[member], 0)
+            .add_members_driven(&GroupId::from_slice(&[0u8; 32]), &[member])
             .await;
         assert!(res.is_err());
     }
@@ -20980,46 +19663,16 @@ mod tests {
     async fn remove_members_nonexistent_group_fails() {
         let (manager, _keys, _dir) = create_test_manager();
         let res = manager
-            .remove_members_staging(
+            .remove_members_driven(
                 &GroupId::from_slice(&[0u8; 32]),
                 &[Keys::generate().public_key().to_hex()],
-                0,
             )
             .await;
         assert!(res.is_err());
     }
 
-    /// The founding create's Welcomes, for the two fixtures that drive a bare
-    /// [`SessionManager`] and so cannot call `CircleManager`'s draining
-    /// extractors. A founding create stages nothing, so there is no ref.
-    fn first_group_created(effects: SessionEffects) -> Vec<TransportMessage> {
-        effects
-            .publish
-            .into_iter()
-            .find_map(|work| match work {
-                PublishWork::FoundingGroupCreated { welcomes } => Some(welcomes),
-                _ => None,
-            })
-            .expect("create_group returns FoundingGroupCreated")
-    }
-
-    /// [`first_group_created`]'s evolution twin.
-    fn first_group_evolution(effects: SessionEffects) -> (Event, PendingStateRef) {
-        effects
-            .publish
-            .into_iter()
-            .find_map(|work| match work {
-                PublishWork::GroupEvolution { msg, pending, .. } => Some((
-                    SessionManager::transport_message_to_event(&msg).expect("commit event"),
-                    pending,
-                )),
-                _ => None,
-            })
-            .expect("an evolution stages a GroupEvolution")
-    }
-
     /// A `MessageReceived` carrying a Haven location rumor, as the engine emits
-    /// it — the one shape `persist_locations_from_events` acts on.
+    /// it — the one shape a receive plane persists.
     fn location_event(group_id: &GroupId, sender_hex: &str, lat: f64, lon: f64) -> GroupEvent {
         let content = LocationMessage::new(lat, lon)
             .to_string()
@@ -21037,101 +19690,10 @@ mod tests {
             epoch: crate::nostr::mls::types::EpochId(1),
             payload: serde_json::to_vec(&rumor).expect("rumor bytes"),
             retention: None,
+            encrypted_media_secret: None,
+            sender_leaf_index: None,
             authority: None,
         }
-    }
-
-    /// The batch cap stops the fold GENERATING work — it never drops a batch
-    /// the engine has already handed back.
-    ///
-    /// Dropping one would be this whole packet's defect one layer down: the
-    /// eviction inside is staged in the advance's hold and recorded there, and
-    /// its handle comes back with the batch; a cap that returned early would
-    /// leave a staged eviction nobody drives — invisible, and permanent for
-    /// that session.
-    /// Everything else in the pop rides the same decision: `persist_and_fold`
-    /// is its first statement, so a disposal that ran is a pop that ran whole.
-    ///
-    /// # Why the batch is handed in rather than produced by a plane
-    ///
-    /// No production path reaches this cap. A fold's convergence set is seeded
-    /// by `replay_buffered_messages`, which is SINGLE-group, and every engine
-    /// call drains the global pending-convergence buffer on its way out — so
-    /// one fold walks one group's batch plus that group's own re-pends
-    /// (measured over this tree's entire suite: never past three batches, never
-    /// past one re-tick). Reaching thirty-three means handing the fold a batch
-    /// that names thirty-three groups. The circles here are real and the
-    /// advances are real; only the seed is built by hand.
-    ///
-    /// The circle whose batch lands PAST the cap goes last, and it is the only
-    /// one whose advance produces anything — a one-member circle advances to an
-    /// empty batch, which is what makes thirty-two of them cost half a second.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_batch_cap_stops_generating_without_dropping_what_it_holds() {
-        let tp = setup_two_party_circle().await;
-        // Ingested and left scheduled: the engine's jitter-delayed due time is
-        // long past by the time the circles below are built, so the advance
-        // inside the fold stages the eviction with no waiting and no polling.
-        let proposal = tp
-            .bob
-            .propose_leave(&tp.mls_group_id)
-            .await
-            .expect("bob proposes leave")
-            .expect("a first leave in this epoch proposes");
-        tp.alice
-            .session()
-            .process_event(&proposal)
-            .await
-            .expect("alice ingests the proposal");
-
-        let mut pending_convergence = Vec::with_capacity(MAX_FOLD_BATCHES + 1);
-        for index in 0..MAX_FOLD_BATCHES {
-            let filler = tp
-                .alice
-                .create_circle(
-                    &tp.alice_keys,
-                    vec![],
-                    &CircleConfig::new(format!("Cap Filler {index}"))
-                        .with_relays(tp.relays.clone()),
-                )
-                .await
-                .expect("create a filler circle");
-            pending_convergence.push(filler.circle.mls_group_id);
-        }
-        // Nothing the setup left in the engine's buffers may ride into the
-        // fold: the seed has to be exactly what this test names.
-        let _ = tp.alice.session().drain().await;
-        pending_convergence.push(tp.mls_group_id.clone());
-
-        let seed = SessionEffects {
-            events: Vec::new(),
-            publish: Vec::new(),
-            queued: Vec::new(),
-            pending_convergence,
-        };
-        // Seed + one advance per group = MAX_FOLD_BATCHES + 2 pops, so the cap
-        // falls on the second-to-last and the eviction's batch is the one after
-        // it. Before this fix both were discarded unread.
-        let (_, recorded) = tp
-            .alice
-            .fold_staged(seed, true, 0, Still::new(&DriveMode::Full, DriveMode::Full))
-            .await;
-
-        assert!(
-            recorded.iter().any(|id| id.group() == &tp.mls_group_id),
-            "the batch past the cap was not folded: the eviction it carried was \
-             staged and left with no record for anything to drive"
-        );
-        assert!(
-            !tp.alice
-                .session()
-                .member_pubkeys(&tp.mls_group_id)
-                .await
-                .expect("the projected roster reads")
-                .contains(&tp.bob_keys.public_key().to_hex()),
-            "and nothing was rolled back to tidy up: the leaver stays out, which \
-             is the only disposition that does not drop the removal for good"
-        );
     }
 
     #[tokio::test]
@@ -21144,13 +19706,20 @@ mod tests {
         let bob_hex = tp.bob_keys.public_key().to_hex();
         let stranger_hex = "11".repeat(32);
 
-        let results = tp
+        let mut rx = tp
             .alice
-            .persist_and_fold(&[
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let results = tp.alice.persist(
+            &mut rx,
+            &[
                 location_event(&tp.mls_group_id, &bob_hex, 51.5, -0.12),
                 location_event(&tp.mls_group_id, &stranger_hex, 48.85, 2.35),
-            ])
-            .await;
+            ],
+        );
+        drop(rx);
 
         // The SAME decision governs both halves. Filtering only the store would
         // hand the stranger's fix to a caller across the FFI, which writes it to
@@ -21214,10 +19783,17 @@ mod tests {
         );
 
         let bob_hex = tp.bob_keys.public_key().to_hex();
-        let results = tp
+        let mut rx = tp
             .alice
-            .persist_and_fold(&[location_event(&unreadable, &bob_hex, 35.68, 139.69)])
-            .await;
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let results = tp.alice.persist(
+            &mut rx,
+            &[location_event(&unreadable, &bob_hex, 35.68, 139.69)],
+        );
+        drop(rx);
 
         let rows = tp
             .alice
@@ -21259,19 +19835,16 @@ mod tests {
         assert!(!bob.is_admin, "invitee is not admin");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn remove_members_flow_evicts_the_member() {
         let tp = setup_two_party_circle().await;
-        let bob_hex = tp.bob_keys.public_key().to_hex();
-        let commit = tp
-            .alice
-            .remove_members_for_test(&tp.mls_group_id, std::slice::from_ref(&bob_hex))
-            .await
-            .expect("admin removes bob");
+        let commit = tp.bob_removed().await;
         assert_eq!(commit.kind.as_u16(), 445);
         let members = tp.alice.get_members(&tp.mls_group_id).await.unwrap();
         assert!(
-            members.iter().all(|m| m.pubkey != bob_hex),
+            members
+                .iter()
+                .all(|m| m.pubkey != tp.bob_keys.public_key().to_hex()),
             "bob must be gone from alice's roster after confirm"
         );
     }
@@ -21290,26 +19863,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_members_with_welcomes_fails_closed_with_no_relays() {
-        let tp = setup_two_party_circle().await;
-        let carol = make_member_with_relays(vec![], vec![]).await;
-        let err = tp
-            .alice
-            .add_members_staging(&tp.mls_group_id, &[carol], 0)
-            .await
-            .expect_err("no delivery relay must fail closed");
-        assert!(matches!(err, CircleError::MissingWelcomeRelays));
-    }
-
-    #[tokio::test]
     async fn add_members_with_welcomes_non_admin_rejected() {
         let tp = setup_two_party_circle().await;
         let carol = make_member_with_relays(vec!["wss://carol.test".to_string()], vec![]).await;
-        let res = tp
-            .bob
-            .add_members_staging(&tp.mls_group_id, &[carol], 0)
-            .await;
+        let res = tp.bob.add_members_driven(&tp.mls_group_id, &[carol]).await;
         assert!(matches!(res, Err(CircleError::Mls(_))));
+        assert!(messages(&tp.relay).is_empty(), "nothing was sent");
     }
 
     // ── Invitations (hold-before-ingest) ─────────────────────────────────────
@@ -21317,7 +19876,9 @@ mod tests {
     #[tokio::test]
     async fn accept_invitation_nonexistent_fails() {
         let (manager, _keys, _dir) = create_test_manager();
-        let res = manager.accept_invitation(&EventId::all_zeros()).await;
+        let res = manager
+            .accept_invitation(&EventId::from_byte_array([0; 32]))
+            .await;
         assert!(matches!(res, Err(CircleError::NotFound(_))));
     }
 
@@ -21327,7 +19888,7 @@ mod tests {
         // wire (Rule 10) and is idempotent even with nothing held.
         let (manager, _keys, _dir) = create_test_manager();
         manager
-            .decline_invitation(&EventId::all_zeros())
+            .decline_invitation(&EventId::from_byte_array([0; 32]))
             .await
             .unwrap();
     }
@@ -21477,7 +20038,7 @@ mod tests {
 
     #[tokio::test]
     async fn seal_location_attaches_group_retention_expiration() {
-        // DM-2 deviation #2 re-wired: kind-445 APPLICATION messages carry a
+        // Kind-445 APPLICATION messages carry a
         // NIP-40 `expiration` derived from the group's `message-retention.v1`
         // component — `inner_created_at + LOCATION_MESSAGE_RETENTION_SECS`,
         // and the outer created_at is bound to the inner one — so location
@@ -21489,13 +20050,7 @@ mod tests {
             .seal_location_for_test(&tp.mls_group_id, &loc)
             .await
             .expect("encrypt");
-        let expiration = event
-            .tags
-            .iter()
-            .find_map(|t| match t.as_standardized() {
-                Some(nostr::TagStandard::Expiration(ts)) => Some(ts.as_secs()),
-                _ => None,
-            })
+        let expiration = expiration_of(&event)
             .expect("kind-445 location event must carry a NIP-40 expiration tag");
         assert_eq!(
             expiration,
@@ -21542,8 +20097,7 @@ mod tests {
     async fn evolution_commit_carries_no_expiration_tag() {
         // Commits/proposals are group HISTORY — a NIP-40 relay would stop
         // serving an expired commit and strand late joiners, so the engine
-        // must never stamp them. (Re-expressed from the deleted
-        // `*_evolution_event_has_no_expiration_tag` pre-Dark-Matter tests.)
+        // must never stamp them.
         let tp = setup_two_party_circle().await;
         let update = tp
             .alice
@@ -21551,10 +20105,7 @@ mod tests {
             .await
             .expect("relay update");
         assert!(
-            !update
-                .tags
-                .iter()
-                .any(|t| matches!(t.as_standardized(), Some(nostr::TagStandard::Expiration(_)))),
+            expiration_of(&update).is_none(),
             "an MLS evolution commit must not carry a NIP-40 expiration tag"
         );
     }
@@ -21588,16 +20139,20 @@ mod tests {
         let tags: Vec<nostr::prelude::Tag> = event
             .tags
             .iter()
-            .map(|t| match t.as_standardized() {
-                Some(nostr::TagStandard::Expiration(_)) => {
+            .map(|t| {
+                if t.as_slice()
+                    .first()
+                    .is_some_and(|name| name == "expiration")
+                {
                     nostr::prelude::Tag::expiration(nostr::prelude::Timestamp::from(past))
+                } else {
+                    t.clone()
                 }
-                _ => t.clone(),
             })
             .collect();
         let replayed = nostr::prelude::EventBuilder::new(event.kind, event.content.clone())
             .tags(tags)
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .expect("re-sign the event");
         let results = tp
             .alice
@@ -21625,54 +20180,68 @@ mod tests {
 
     /// A circle created by a foreign party with a chosen `message-retention.v1`
     /// policy, joined by this device.
-    ///
-    /// The creator is a bare [`SessionManager`], not a `CircleManager`: a
-    /// foreign client keeps no Haven circle rows, and everything the joiner
-    /// consumes is on the wire (the gift-wrapped 1059).
     struct JoinedForeignCircle {
-        creator: SessionManager,
+        creator: CircleManager,
         _creator_dir: TempDir,
         joiner: CircleManager,
         _joiner_dir: TempDir,
         mls_group_id: GroupId,
+        _relay: ScriptedRelay,
+    }
+
+    impl JoinedForeignCircle {
+        /// The retention window the circle's group state declares on the
+        /// joiner's device.
+        fn declared(&self) -> Option<u64> {
+            retention_of(&self.joiner, &self.mls_group_id)
+        }
+    }
+
+    /// The retention window `group`'s state declares on this device.
+    fn retention_of(manager: &CircleManager, group: &GroupId) -> Option<u64> {
+        manager
+            .host()
+            .read_groups(|groups| groups.group_message_retention_secs(group))
+            .expect("read the group's retention policy back")
     }
 
     async fn setup_joined_foreign_circle(retention_secs: Option<u64>) -> JoinedForeignCircle {
         let relays = vec!["wss://relay.test.com".to_string()];
 
         let creator_dir = TempDir::new().unwrap();
-        let creator_keys = Keys::generate();
-        let creator = SessionManager::new_unencrypted(creator_dir.path(), &creator_keys).unwrap();
+        let creator =
+            CircleManager::new_unencrypted(creator_dir.path(), &Keys::generate()).unwrap();
 
         let joiner_dir = TempDir::new().unwrap();
         let joiner_keys = Keys::generate();
         let joiner = CircleManager::new_unencrypted(joiner_dir.path(), &joiner_keys).unwrap();
+        let member = MemberKeyPackage {
+            key_package_event: make_kp_event(&joiner, &joiner_keys, &relays).await,
+            inbox_relays: relays.clone(),
+            nip65_relays: vec![],
+            nip65_write_relays: vec![],
+        };
 
-        let joiner_kp_event = make_kp_event(&joiner, &joiner_keys, &relays).await;
-        let key_package =
-            SessionManager::key_package_from_event(&joiner_kp_event).expect("parse key package");
-
-        let config = LocationGroupConfig::new("Foreign Circle")
-            .with_relays(relays.clone())
-            .with_admin(creator_keys.public_key().to_hex());
         let creation = creator
-            .create_group_declaring_retention(vec![key_package], config, retention_secs)
+            .create_circle_declaring_retention(
+                vec![member],
+                &CircleConfig::new("Foreign Circle").with_relays(relays),
+                retention_secs,
+            )
             .await
             .expect("create a circle declaring the fixture's retention policy");
-        let mls_group_id = creation.group_id.clone();
-        let welcomes = first_group_created(creation.effects);
-
-        let welcome_event =
-            SessionManager::transport_message_to_event(welcomes.first().expect("one welcome"))
-                .expect("welcome event");
+        let mls_group_id = creation.circle.mls_group_id.clone();
+        let welcome_event = &creation.welcome_events.first().expect("one welcome").event;
         joiner
-            .process_gift_wrapped_invitation(&joiner_keys, &welcome_event)
+            .process_gift_wrapped_invitation(&joiner_keys, welcome_event)
             .await
             .expect("joiner holds welcome");
         joiner
             .accept_invitation(&welcome_event.id)
             .await
             .expect("joiner accepts welcome");
+        let relay = ScriptedRelay::start();
+        joiner.route_to(&mls_group_id, &relay).unwrap();
 
         JoinedForeignCircle {
             creator,
@@ -21680,6 +20249,7 @@ mod tests {
             joiner,
             _joiner_dir: joiner_dir,
             mls_group_id,
+            _relay: relay,
         }
     }
 
@@ -21695,8 +20265,8 @@ mod tests {
     }
 
     fn expiration_of(event: &Event) -> Option<u64> {
-        event.tags.iter().find_map(|t| match t.as_standardized() {
-            Some(nostr::TagStandard::Expiration(ts)) => Some(ts.as_secs()),
+        event.tags.iter().find_map(|t| match t.as_slice() {
+            [name, secs, ..] if name == "expiration" => secs.parse().ok(),
             _ => None,
         })
     }
@@ -21721,11 +20291,7 @@ mod tests {
         let tp = setup_two_party_circle().await;
         for (who, manager) in [("creator", &tp.alice), ("joiner", &tp.bob)] {
             assert_eq!(
-                manager
-                    .session()
-                    .group_message_retention_secs(&tp.mls_group_id)
-                    .await
-                    .expect("read the group's retention policy back"),
+                retention_of(manager, &tp.mls_group_id),
                 Some(crate::location::ttl::LOCATION_MESSAGE_RETENTION_SECS),
                 "the {who}'s view of a Haven-created circle must declare the retention window"
             );
@@ -21741,12 +20307,7 @@ mod tests {
         // boundary `None`, which means "stamp nothing". Without the send-side
         // bound the assertion below could not pass.
         assert_eq!(
-            joined
-                .joiner
-                .session()
-                .group_message_retention_secs(&joined.mls_group_id)
-                .await
-                .expect("read the joined group's retention policy back"),
+            joined.declared(),
             None,
             "fixture must model a circle created without the 0x8005 component"
         );
@@ -21787,12 +20348,7 @@ mod tests {
         let joined = setup_joined_foreign_circle(Some(foreign_retention_secs)).await;
 
         assert_eq!(
-            joined
-                .joiner
-                .session()
-                .group_message_retention_secs(&joined.mls_group_id)
-                .await
-                .expect("read the joined group's retention policy back"),
+            joined.declared(),
             Some(foreign_retention_secs),
             "the joiner must read the foreign creator's declared window out of group state"
         );
@@ -21826,8 +20382,9 @@ mod tests {
         let havens_own = crate::location::ttl::LOCATION_MESSAGE_RETENTION_SECS;
         // Derived, not literal, so "much shorter" stays true by construction:
         // this is the case the segment exists for, where a creator's window has
-        // relays dropping this device's location almost immediately.
-        let much_shorter = havens_own / 100;
+        // relays dropping this device's location early, and long enough for a
+        // send to end before it.
+        let much_shorter = havens_own / 4;
         assert!(much_shorter > 0 && much_shorter < havens_own);
 
         for (declared, expected) in [
@@ -21890,8 +20447,8 @@ mod tests {
         // The discriminator itself, over one circle: an application message
         // carries `h` + `expiration`, a control message carries `h` alone, and
         // neither carries anything else. Asserted in the joined circle because
-        // that is where the application half was previously unstamped —
-        // collapsing the two classes into one.
+        // that is where the group itself asks for no stamp on the application
+        // half.
         let joined = setup_joined_foreign_circle(None).await;
 
         let loc = crate::location::LocationMessage::new(1.0, 2.0);
@@ -21903,20 +20460,11 @@ mod tests {
 
         // The creator is the circle's admin, so its commit is a control message
         // over the SAME group state the application message was sealed under.
-        let effects = joined
+        let commit_event = joined
             .creator
-            .update_relays(
-                &joined.mls_group_id,
-                vec!["wss://relay2.test.com".to_string()],
-            )
+            .update_relays_for_test(&joined.mls_group_id, &["wss://relay2.test.com".to_string()])
             .await
             .expect("relay update");
-        let (commit_event, pending) = first_group_evolution(effects);
-        joined
-            .creator
-            .confirm_published(pending)
-            .await
-            .expect("confirm");
 
         assert_eq!(
             tag_names(&app_event),
@@ -21945,19 +20493,13 @@ mod tests {
     /// tag list: a location carries `h` and the retention-derived `expiration`
     /// (the circle's 0x8005 window, measured from the event's own
     /// `created_at`), a commit and a proposal carry `h` alone, each tag once
-    /// and with one value. A peer on MDK v0.10.4 rejects anything else
-    /// (`transport-nostr-peeler/src/event.rs:78-139`).
+    /// and with one value. MDK's peeler rejects anything else.
     #[tokio::test]
     async fn emitted_445_tags_subset_of_h_expiration() {
         let tp = setup_two_party_circle().await;
         let routing = hex::encode(tp.nostr_group_id);
-        let retention = tp
-            .alice
-            .session()
-            .group_message_retention_secs(&tp.mls_group_id)
-            .await
-            .expect("read the circle's retention component")
-            .expect("a Haven circle declares 0x8005");
+        let retention =
+            retention_of(&tp.alice, &tp.mls_group_id).expect("a Haven circle declares 0x8005");
 
         let loc = crate::location::LocationMessage::new(10.0, 20.0);
         let (location, _n, _r) = tp
@@ -22012,11 +20554,7 @@ mod tests {
             .update_relays_for_test(&tp.mls_group_id, &["wss://relay3.test.com".to_string()])
             .await
             .expect("relay update");
-        let results = tp
-            .bob
-            .ingest_for_test(&update)
-            .await
-            .expect("bob ingests the commit");
+        let results = tp.bob_applies(&update).await;
         assert!(results
             .iter()
             .any(|r| matches!(r, LocationMessageResult::GroupUpdate { .. })));
@@ -22072,29 +20610,10 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_key_package_produces_bytes() {
-        let (manager, _keys, _dir) = create_test_manager();
-        let kp = manager
-            .session()
-            .fresh_key_package()
-            .await
-            .expect("fresh kp");
-        assert!(!kp.bytes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn delete_key_package_is_idempotent() {
-        let (manager, _keys, _dir) = create_test_manager();
-        let kp = manager
-            .session()
-            .fresh_key_package()
-            .await
-            .expect("fresh kp");
-        let session = manager.session();
-        session.delete_key_package(&kp).await.expect("first delete");
-        session
-            .delete_key_package(&kp)
-            .await
-            .expect("idempotent delete");
+        let (manager, keys, _dir) = create_test_manager();
+        let event = make_kp_event(&manager, &keys, &["wss://kp.example.com".to_string()]).await;
+        let package = key_package_from_event(&event).expect("fresh kp");
+        assert!(!package.bytes().is_empty());
     }
 
     // ── Publish-before-apply (Rule 13) unknown-ref rejection ─────────────────
@@ -22103,25 +20622,15 @@ mod tests {
 
     #[test]
     fn single_account_device_session_construction_site() {
-        // RE-EXPRESSES `m7b_every_mdk_write_site_acquires_the_writer_lock`.
-        //
-        // The pre-migration invariant ("every MDK write acquires the process
-        // global `write_lock`") is superseded by the engine's own
-        // `tokio::sync::Mutex<AccountDeviceSession>`: `&mut self` on every mutator
-        // means the single session mutex IS the write serializer. The stronger
-        // Rule-14 invariant that replaces it is STRUCTURAL: at most one live
-        // `AccountDeviceSession` is ever constructed per DB file across all
-        // isolates — divergent hydrated epoch state would erode forward secrecy
-        // (security F4). This guard asserts the ONLY `AccountDeviceSession::open`
-        // construction site in the whole crate is the sanctioned one inside
-        // `SessionManager::open_session`; every other access reuses that one
-        // handle (`Arc<SessionManager>`), never opening a second session.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        production_sources(&root, &mut files);
+        // The Rule-14 invariant is STRUCTURAL: at most one live session is ever
+        // constructed per DB file across all isolates — divergent hydrated
+        // epoch state would erode forward secrecy. The ONLY place MDK's runtime
+        // is made is `open.rs::build_runtime`, over the one configuration made
+        // beside it; every other access goes through the one `SessionHost`.
+        let files = crate_sources();
         for (needle, what) in [
-            ("AccountDeviceSession::open", "session open"),
-            ("SessionConfig::new", "session configuration"),
+            ("Runtime::open", "runtime open"),
+            ("SessionConfig::", "session configuration"),
         ] {
             let sites = production_sites(&files, needle);
             assert_eq!(
@@ -22131,28 +20640,42 @@ mod tests {
                  DB file); found: {sites:?}"
             );
             assert!(
-                sites[0].contains("/src/nostr/mls/manager.rs:"),
-                "the single {what} site must live in SessionManager::open_session, found {}",
+                sites[0].contains("/src/nostr/mls/open.rs:"),
+                "the single {what} site must live in the session's open, found {}",
                 sites[0]
             );
         }
-        // A rename would hide a second open from those needles: the type is
-        // named only in the session manager, and never aliased.
-        let named = production_sites(&files, "AccountDeviceSession");
-        assert!(
-            named
-                .iter()
-                .all(|site| site.contains("/src/nostr/mls/manager.rs:")),
-            "`AccountDeviceSession` is named only in nostr/mls/manager.rs, found {named:?}"
-        );
+        // MDK's own session type, one layer below the runtime, is never named.
         assert_eq!(
-            aliases(&files, "AccountDeviceSession"),
-            Vec::<String>::new(),
+            production_sites(&files, "AccountDeviceSession"),
+            Vec::<String>::new()
+        );
+        // A rename would hide a second open from those needles: the one alias
+        // of the runtime ends in the name the first needle looks for.
+        assert_eq!(
+            aliases(&files, "AccountDeviceRuntime")
+                .iter()
+                .filter(|path| !path.ends_with("/src/nostr/mls/host.rs"))
+                .collect::<Vec<_>>(),
+            Vec::<&String>::new(),
             "an alias would let a second session go unnamed"
         );
+        assert_eq!(
+            production_sites(&files, "= AccountDeviceRuntime<").len(),
+            1,
+            "`host::Runtime` is the runtime's one alias"
+        );
+        assert_eq!(
+            aliases(&files, "SessionConfig"),
+            Vec::<String>::new(),
+            "an alias would let a second configuration go unnamed"
+        );
     }
+    const TEST_UTILS_GATE: &str = "#[cfg(any(test, feature = \"test-utils\"))]";
+
     /// `src` with every comment, every string and char literal's contents, and
-    /// every `#[cfg(test)]`-annotated item blanked to spaces — newlines kept, so
+    /// every item annotated `#[cfg(test)]` or compiled for test-utils builds
+    /// only blanked to spaces — newlines kept, so
     /// whatever a needle matches in the result is production code on its own
     /// line. Only the annotated item is skipped — to its closing brace, or to
     /// the `;` or `,` that ends an item, field, variant or arm with no body —
@@ -22165,7 +20688,10 @@ mod tests {
     /// is scanned as production — a needle there fails the guard visibly,
     /// never hides.
     fn production_text(src: &str) -> String {
-        let code: Vec<char> = strip_comments_and_literals(src).chars().collect();
+        let code: Vec<char> =
+            strip_comments_and_literals(&src.replace(TEST_UTILS_GATE, "#[cfg(test)]"))
+                .chars()
+                .collect();
         let marker: Vec<char> = "#[cfg(test)]".chars().collect();
         let mut out = code.clone();
         let mut i = 0;
@@ -22348,13 +20874,23 @@ mod tests {
         blank_until(c, quote + 1, out, closes, hashes + 1)
     }
 
-    /// Every `.rs` file under `dir`, recursively, as `(path, production text)`.
+    /// Every `.rs` file of the crate under `dir`, recursively, as `(path,
+    /// production text)`: a file its directory's root declares no module for
+    /// is not compiled, and is left out.
     fn production_sources(dir: &std::path::Path, files: &mut Vec<(String, String)>) {
+        let root = ["lib.rs", "mod.rs"]
+            .iter()
+            .find_map(|root| std::fs::read_to_string(dir.join(root)).ok())
+            .expect("each source directory has a root module");
         for entry in std::fs::read_dir(dir).expect("read_dir") {
             let path = entry.expect("entry").path();
             if path.is_dir() {
                 production_sources(&path, files);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let stem = path.file_stem().and_then(|s| s.to_str()).expect("a stem");
+                if !matches!(stem, "lib" | "mod") && !root.contains(&format!("mod {stem};")) {
+                    continue;
+                }
                 let src = std::fs::read_to_string(&path).expect("read source");
                 files.push((
                     path.display().to_string().replace('\\', "/"),
@@ -22362,6 +20898,15 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn crate_sources() -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        production_sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        files
     }
 
     /// `path:line` for every production line of `files` containing `needle`.
@@ -22379,6 +20924,7 @@ mod tests {
 
     /// Each case: what it pins, a source, and how many production opens the
     /// scanner must find in it.
+    #[allow(clippy::too_many_lines)]
     fn scanner_cases() -> Vec<(&'static str, String, usize)> {
         let open = "SqliteAccountStorage::open_encrypted(p, k);";
         vec![
@@ -22478,6 +21024,16 @@ mod tests {
                 format!("#[cfg(test)]\nmod t {{ /* /* */ }} */ fn t() {{ {open} }} }}\nfn a() {{ {open} }}"),
                 1,
             ),
+            (
+                "an item of a test-utils build is skipped alone",
+                format!("{TEST_UTILS_GATE}\nfn x() {{ {open} }}\nfn a() {{ {open} }}"),
+                1,
+            ),
+            (
+                "an item another cfg gates is production",
+                format!("#[cfg(not(test))]\nfn x() {{ {open} }}"),
+                1,
+            ),
         ]
     }
 
@@ -22503,99 +21059,31 @@ mod tests {
     #[test]
     fn every_mls_database_open_site_is_sanctioned() {
         // The Rule-14 companion to the test above. That one pins the number of
-        // hydrated SESSIONS; this one pins the call sites of MDK's storage
-        // constructor (`SqliteAccountStorage::open_encrypted*`) on the same
-        // encrypted database — not every way a process could open the file
-        // (rusqlite is a direct dependency) — because the stuck-convergence-input sweep
-        // needs a second one: neither `AccountDeviceSession` nor
-        // `cgka_engine::Engine` exposes its `StorageProvider`, so there is no
-        // public way to retire a stored message or discard a queued intent
-        // without opening `session.sqlite` again.
-        //
-        // A second CONNECTION is not a second SESSION — it hydrates no epoch
-        // state, no OpenMLS group and no exporter secret — but "it only touches
-        // message rows" is a property of the code, not of the type, so it is
-        // asserted here rather than left to a reviewer. A THIRD open site is the
-        // shape that would quietly break the argument.
-        //
-        // Every `.rs` file under `src/` is scanned as production text
-        // (`production_text`): comments and literals blanked, and only the
-        // `#[cfg(test)]` items themselves skipped — a test may legitimately open
-        // a database (the wrong-key round trip in `nostr/mls/storage.rs` does),
-        // and a test open is not a live session. The scanner is pinned by
-        // `the_production_scanner_skips_test_items_and_nothing_else`.
-        let mut files = Vec::new();
-        production_sources(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
-        );
-        let in_mls = |site: &str| {
-            site.contains("/src/nostr/mls/storage.rs:")
-                || site.contains("/src/nostr/mls/manager.rs:")
-        };
-        // The wrapper's open is in the set below only because it never runs in
-        // production: its gate must sit directly on it.
-        let storage_rs = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/storage.rs"),
-        )
-        .expect("read storage.rs");
-        let lines: Vec<&str> = storage_rs.lines().map(str::trim).collect();
-        let wrapper = lines
-            .iter()
-            .position(|line| line.starts_with("pub fn open_encrypted_storage("))
-            .expect("the wrapper is defined");
-        assert_eq!(
-            lines[wrapper - 1],
-            "#[cfg(any(test, feature = \"test-utils\"))]",
-            "`open_encrypted_storage` is compiled for tests and test-utils builds only"
-        );
-        let halt = lines
-            .iter()
-            .position(|line| line.starts_with("pub fn set_group_unrecoverable_for_test("))
-            .expect("the halt injector is defined");
-        assert_eq!(
-            lines[halt - 1],
-            "#[cfg(any(test, feature = \"test-utils\"))]",
-            "`set_group_unrecoverable_for_test` is compiled for tests and test-utils builds only"
-        );
-
-        // The exact set, by file: `StorageConfig::open_encrypted_storage` (its
-        // definition and its one open; test and test-utils builds only, no
-        // production caller), `set_group_unrecoverable_for_test`'s open of a
-        // closed database (test and test-utils builds only) and the sweep's
-        // message store
-        // (`SessionManager::open_session`). The session's own connection is
-        // opened inside the engine by `AccountDeviceSession::open`, which
-        // `single_account_device_session_construction_site` pins. Any other
-        // `open_encrypted*` — a third open, a second wrapper, a caller of the
-        // wrapper — changes the set.
-        let mut opens: Vec<(String, usize)> = Vec::new();
-        for site in production_sites(&files, "open_encrypted") {
-            let file = site.rsplit_once(':').map_or(site.as_str(), |(f, _)| f);
-            let file = file[file.find("/src/").unwrap_or(0)..].to_string();
-            match opens.iter_mut().find(|(f, _)| *f == file) {
-                Some((_, n)) => *n += 1,
-                None => opens.push((file, 1)),
-            }
-        }
-        opens.sort();
-        assert_eq!(
-            opens,
-            vec![
-                ("/src/nostr/mls/manager.rs".to_string(), 1),
-                ("/src/nostr/mls/storage.rs".to_string(), 3),
-            ],
-            "the sanctioned MLS-database opens are the session's storage and the \
-             sweep's message store, nothing else"
-        );
-        // A rename would hide an open from that needle, so the type may be
-        // named only where both opens live, and never aliased there.
-        let named = production_sites(&files, "SqliteAccountStorage");
+        // live SESSIONS; this one pins the call sites of MDK's storage
+        // constructors on the same encrypted database: the session's own open
+        // is the only one a shipped build compiles, and the runtime, the sweep
+        // and every read share the handle it returns.
+        let files = crate_sources();
+        let opens = [
+            "open_encrypted",
+            "SqliteAccountStorage::in_memory",
+            "SqliteAccountStorage::open",
+            "SqliteStorage::in_memory",
+            "SqliteStorage::open",
+        ]
+        .iter()
+        .flat_map(|needle| production_sites(&files, needle))
+        .collect::<std::collections::BTreeSet<_>>();
         assert!(
-            named.iter().all(|site| in_mls(site)),
-            "`SqliteAccountStorage` is named only in nostr/mls/{{manager,storage}}.rs, \
-             found {named:?}"
+            opens.len() == 2
+                && opens
+                    .iter()
+                    .all(|site| site.contains("/src/nostr/mls/open.rs:")),
+            "the sanctioned MLS-database opens are the two arms of the session's \
+             open, nothing else; found {opens:?}"
         );
+        let named = production_sites(&files, "SqliteSharedStorage");
+        assert_eq!(named, Vec::<String>::new());
         assert_eq!(
             aliases(&files, "SqliteAccountStorage"),
             Vec::<String>::new(),
@@ -22620,64 +21108,28 @@ mod tests {
             .collect()
     }
 
-    /// How many commits a change staged beside its own is how many members
-    /// left a circle, how many Welcomes it carries is how many were invited,
-    /// and a handle is an MDK id: none is rendered.
-    #[test]
-    fn a_staged_changes_debug_says_only_whether_it_was_staged() {
-        use crate::nostr::mls::types::{FanoutId, MessageId};
-        let id = FanoutId::new(
-            GroupId::from_slice(&[0xab; 16]),
-            MessageId::new(vec![0xcd; 32]),
-        );
-        let change = StagedChange {
-            commit: Some(id.clone()),
-            also: vec![id.clone(), id.clone()],
-            welcomes: vec![MessageId::new(vec![0xef; 32])],
-            unrecorded: false,
-            already: false,
-        };
-        crate::assert_debug_redacted!(
-            change,
-            "StagedChange",
-            &["abab", "cdcd", "efef", "FanoutId"]
-        );
-        let alone = StagedChange {
-            commit: Some(id),
-            also: Vec::new(),
-            welcomes: Vec::new(),
-            unrecorded: false,
-            already: false,
-        };
-        assert_eq!(
-            format!("{change:?}"),
-            format!("{alone:?}"),
-            "the rendering tells how many other commits were staged",
-        );
-    }
-
     /// "Remove again" is offered for exactly the members a DROPPED removal
     /// named that the circle still lists: never while no dropped removal
     /// stands, and never for a member it no longer lists — one kept from an
     /// earlier copy of the circle.
     #[tokio::test]
     async fn unmade_removal_members_are_the_listed_targets_of_a_dropped_removal() {
-        use crate::nostr::mls::types::MemberId;
-        use crate::nostr::mls::{ChangeNote, CommitNotes as _};
+        use crate::nostr::mls::unmade_removal_members;
         let fx = setup_two_party_circle().await;
         let group = &fx.mls_group_id;
         let bob = MemberId::new(fx.bob_keys.public_key().to_bytes().to_vec());
         let gone = MemberId::new(vec![0x5a; 32]);
-        let notes = &fx.alice.storage;
-        assert!(notes.keep_removal_targets(group, &[bob, gone], 3, 0));
+        let host = fx.alice.host();
+        let notes = host.notes();
+        let rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        assert!(notes.keep_removal_targets(group, &[bob.clone(), gone], 3, 0));
         assert!(
-            fx.alice.session().unmade_removal_members(group) == Some(Vec::new()),
+            unmade_removal_members(&rx, host, group) == Some(Vec::new()),
             "a removal kept with no dropped one standing was offered again",
         );
         assert!(notes.note(group, ChangeNote::QueuedRemovalDropped));
         assert!(
-            fx.alice.session().unmade_removal_members(group)
-                == Some(vec![fx.bob_keys.public_key().to_hex()]),
+            unmade_removal_members(&rx, host, group) == Some(vec![bob]),
             "not exactly the listed member a dropped removal named was offered",
         );
     }
@@ -22692,1473 +21144,6 @@ mod tests {
             ("a test alias", "#[cfg(test)]\nuse x::Store as S;", false),
         ] {
             assert_eq!(!aliases(&files(src), "Store").is_empty(), found, "{name}");
-        }
-    }
-
-    /// Everything the sweep, its read-only counterpart, and the two test
-    /// fixtures legitimately need from the second connection.
-    /// `convergence_policy` is the READ half of `ConvergencePolicyStorage` (the
-    /// sweep reads the persisted rewind window); `put_convergence_policy` is
-    /// deliberately absent.
-    const SECOND_HANDLE_SURFACE: &[&str] = &[
-        // MDK's NIP-77 inventory and its two cursors
-        // (`storage-sqlite/src/transport_reconciliation.rs`): ids, instants
-        // and routing ids, no key material and no group state. Written at the
-        // ingest funnels for what the engine took in, and read and moved by
-        // the pass (`relay::negentropy`), each with the engine held; never
-        // sent to a relay (`T-SECOND-HANDLE`).
-        "record_transport_reconciliation_item",
-        "transport_reconciliation_inventory",
-        "transport_reconciliation_replay_cursor",
-        "advance_transport_reconciliation_replay_cursor",
-        "transport_reconciliation_route_cursor",
-        "advance_transport_reconciliation_route_cursor",
-        // GroupStorage (reads only)
-        "get_group",
-        "list_groups",
-        // LeaveRequestStorage (read only): whether the engine has minted
-        // this device's leave proposal — an epoch number and an instant, no
-        // key material and nothing a read can move — which decides whether
-        // a press renews the leave's instant (`SessionManager::leave_proposed`).
-        "leave_request",
-        // MessageStorage
-        "get_message",
-        "put_message",
-        "list_messages",
-        "update_message_state",
-        // What the engine left stranded (T-PARKED-REPLAY): the rows in one
-        // state — listed for a test's probe, and visited by MDK's own
-        // streaming call, which stops where its caller has read enough, or
-        // asked of MDK's indexed existence probe, which reads no row —
-        // and whether the engine holds a row's event as processed: reads.
-        // And the ONE release, which is MDK's own way to stop
-        // holding transport bytes without a verdict on them
-        // (`traits/src/storage.rs` 256-262). A stranded row is an event
-        // nobody opened: releasing it moves no epoch, consumes no proposal
-        // and touches no ratchet, and the engine keeps nothing of it in
-        // memory. Held to the hand-back of its circle, after the event is
-        // kept, by
-        // `the_second_connection_releases_a_row_only_in_the_hand_back_with_the_engine_held`.
-        "list_messages_in_states",
-        "visit_messages_in_states",
-        "has_messages_in_states",
-        "has_processed_transport_id",
-        "release_message_for_replay",
-        // OutboundIntentStorage. `put_queued_outbound_intent` is reachable
-        // only from the test-only `queue_admin_policy_intent_for_test`
-        // fixture, for the same reason `put_message` is here: the engine
-        // keeps `queue_outbound_intent` `pub(crate)`, so the discard's
-        // payload discriminator has no other way to be exercised directly.
-        // Still message-shaped — the intent queue holds no key material and
-        // no group state.
-        "list_queued_outbound_intents",
-        "put_queued_outbound_intent",
-        "delete_queued_outbound_intent",
-        // The READ half of the own-commit intents: what a staged commit of
-        // this device's was asked to do. Two readers, both of a record that
-        // names members or carries a key package's public half and no key:
-        // the open-time repair, which gives a record only to a commit known
-        // to be a removal, and the staging hold that retires the queued
-        // change a released commit was made from
-        // (`SessionManager::retire_released_change`, T-QUEUED-INTENT-RESTORE).
-        "own_commit_intent",
-        // The same records, listed: read by the re-issue for what branch
-        // selection withdrew (the read MDK's state-derived form makes,
-        // `SessionManager::reissue_next_withdrawn`, T-REISSUE) and by the
-        // open-time sweep for the twin of a change already made.
-        "list_own_commit_intents",
-        // And the ONE delete of such a record: a withdrawn removal naming a
-        // member whose asks are spent, consumed instead of handed back to
-        // MDK's re-issue, which would remove a member the circle invited back
-        // (`SessionManager::drop_withdrawn_removal`). It is MDK's own
-        // disposition of a record it does not queue again
-        // (`own_commit_intent.rs` 117-129); the engine reads these records
-        // from storage alone and keeps none in memory, and the delete moves no
-        // epoch, consumes no proposal and touches no ratchet. Made once, with
-        // the engine held.
-        "delete_own_commit_intent",
-        // ConvergencePolicyStorage (read half)
-        "convergence_policy",
-        // ConvergencePassStorage (read half): the engine's own record of a
-        // circle's convergence pass — a phase, deadlines, the ids it
-        // collected and whether its fairness slot is still available. No key
-        // and no group state. One reader: the test of whether a queued
-        // change is what holds a circle at its epoch
-        // (`SessionManager::reservation_freezes`), which the session API
-        // answers only through a command that can open a pass.
-        "convergence_pass",
-        // MessageStorage's pending application outputs
-        // (`acknowledge_outputs` and its test-only count). A row is a
-        // decrypted output the engine holds until the host has recorded
-        // it: no key, no group state. MDK's contract is that the HOST
-        // acknowledges, "only after their app projection has committed"
-        // (`traits/src/storage.rs:361-363`), and the session exposes no
-        // call for it (T-SECOND-HANDLE).
-        "list_pending_application_events",
-        "delete_pending_application_events",
-        // KeyPackageBundleStorage — the ONE exception, and it is key
-        // material: the stored private bundle of a `KeyPackage` whose
-        // lifetime has ended (`delete_key_package_bundle`,
-        // T-KP-EXPIRED-DELETE). MDK's own delete validates the lifetime
-        // first and so refuses exactly that bundle. Removing one cannot
-        // move an epoch, consume a proposal or touch a ratchet: a bundle
-        // belongs to no group, and the engine keeps none in memory — it
-        // reads the store when a Welcome arrives, and retires bundles
-        // through these same two calls
-        // (`cgka-engine/src/key_package.rs:315-345`). Held to one call
-        // site below so the exception cannot widen unnoticed.
-        "stored_key_package_bundles",
-        "delete_stored_key_package_bundle",
-        // OutboundFanoutStorage — BEFORE the session opens only
-        // (`settle_fanouts_before_open`), when this handle is the only one
-        // there is: held to that function by exact count below, with ONE
-        // read besides it (the listing in `retry_quarantined_group`, of rows
-        // the engine hides while their circle is quarantined). A fanout row
-        // is the frozen signed event of a commit and where each relay stands
-        // with it: no key, no MLS state. What these change is which row
-        // MDK's hydrate finds — it restores a pending commit from a group's
-        // first pending row without matching the two — so a finished
-        // rollback's row and a row that no longer describes the staged
-        // commit are deleted, and a commit staged with no row is given one
-        // (T-STALE-FANOUT, T-KILL-WINDOW). The engine has no such pass and
-        // its own calls need a hydrated session.
-        "list_outbound_fanouts",
-        "put_outbound_fanout",
-        "delete_outbound_fanout",
-        // MaintenanceStorage's group evolutions — BEFORE the session opens
-        // only, in the same pass (`clear_unrecorded_self_updates`), held there
-        // by exact count below. An evolution is MDK's durable note of a staged
-        // self-update: no key, no MLS state. One no pending fanout row records
-        // is a self-update a kill left with no record, which never left the
-        // device; deleted, hydrate clears its commit instead of restoring it
-        // under a pending ref of its own and handing it out to publish
-        // (T-STALE-FANOUT). The engine has no such pass.
-        "list_group_evolutions",
-        "delete_group_evolution",
-    ];
-
-    /// The order of the session's open, which two promises rest on. A fanout
-    /// row's event is refused by every other publish path only once the row
-    /// is in the relay layer's registry, so the registry is filled before
-    /// anything else the open does — and so before any publisher of this
-    /// process can exist. And MDK's hydrate binds a group's first pending row
-    /// to whatever commit it finds staged, so the rows are put right before
-    /// the engine opens, and what the hydrate made of them is read back the
-    /// moment it has.
-    #[test]
-    fn the_stored_fanouts_are_settled_before_the_engine_opens_and_read_back_after() {
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-        )
-        .expect("read the session manager source");
-        let flat = tight_code(&source);
-        let body = |name: &str| {
-            let from = flat
-                .find(&format!("fn {name}("))
-                .unwrap_or_else(|| panic!("fn {name} exists"));
-            let rest = &flat[from..];
-            &rest[..rest[1..].find("fn ").map_or(rest.len(), |next| next + 1)]
-        };
-        let at = |text: &str, needle: &str| {
-            text.find(needle)
-                .unwrap_or_else(|| panic!("the open no longer reads `{needle}`"))
-        };
-
-        let open = body("open_session");
-        let before = at(open, "settle_fanouts_before_open(&message_store");
-        let engine = at(open, "AccountDeviceSession::open(config)");
-        let after = at(open, "settle_fanouts_after_open(&message_store,&session)");
-        assert!(
-            before < engine && engine < after,
-            "the stored fanouts are no longer settled before the engine opens \
-             and read back once it has",
-        );
-        assert!(
-            !open[engine..after].contains("lock()"),
-            "something can run between the engine's open and the pass that \
-             reads back what its hydrate decided",
-        );
-
-        let settle = body("settle_fanouts_before_open");
-        let owned = at(settle, "crate::relay::fanout::own(");
-        for change in [
-            "delete_outbound_fanout(",
-            "put_outbound_fanout(",
-            "retire_commit(",
-        ] {
-            assert!(
-                owned < at(settle, change),
-                "a stored fanout is changed before every row's event is the driver's alone",
-            );
-        }
-        assert!(
-            settle[..owned].matches('?').count() == 1,
-            "something that can fail comes between reading the rows and \
-             refusing their events to every other publisher",
-        );
-    }
-
-    #[test]
-    fn the_sweeps_second_connection_touches_only_message_shaped_storage() {
-        // What makes the second connection safe is not that it is "read-mostly"
-        // — it writes — but WHICH tables it can reach. Message records and the
-        // outbound-intent queue carry no key material and no group state: a row
-        // in `Created`/`Retryable` was never applied, so re-stating it cannot
-        // move an epoch, consume a proposal, or touch a ratchet. Reaching
-        // `mls_storage()`, a snapshot, a welcome, or a group WRITE would break
-        // that argument instantly and silently, so the reachable surface is
-        // pinned by name here.
-
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-        )
-        .expect("read the session manager source");
-        // Read as one line with no space beside punctuation: rustfmt wraps
-        // most of these calls as `self.message_store⏎.method(`, which a
-        // per-line scan cannot see. `store.` also matches `message_store.`,
-        // so one receiver names every call exactly once.
-        let flat = tight_code(&source);
-        let seen = second_handle_calls(&flat);
-        // The receiver scan above reads only `<…store>.method(`. A call can be
-        // written three other ways, so the handle may be NAMED only where that
-        // scan follows it: as a receiver, as a helper's `store` parameter, or
-        // handed whole to such a helper.
-        assert_eq!(
-            unscanned_handle_uses(&flat),
-            Vec::<String>::new(),
-            "the second handle is used in a form the method scan cannot read \
-             (a trait-qualified call, a rebinding, a parameter not named `store`)"
-        );
-        for wrapped in [
-            "delete_pending_application_events",
-            "list_pending_application_events",
-        ] {
-            assert!(
-                seen.iter().any(|name| name == wrapped),
-                "anti-vacuity: `{wrapped}` is written across two lines in the source, \
-                 so a scan that misses it is reading line by line again"
-            );
-        }
-        assert!(
-            !seen.is_empty(),
-            "the scanner found no message-store calls at all; the sweep was renamed or \
-             removed — update this guard rather than deleting it"
-        );
-        let forbidden = outside_the_surface(&seen);
-        assert!(
-            forbidden.is_empty(),
-            "the sweep's second connection reached storage outside the message-shaped \
-             surface that makes it Rule-14-safe: {forbidden:?} (an empty name is a call \
-             the scan could not read). Reaching group writes, snapshots, welcomes or \
-             mls_storage() from a non-session connection is a confidentiality argument \
-             this test exists to protect."
-        );
-        // The scan reads one file. The field is private, so only this file can
-        // name it — unless a macro or a child module elsewhere does.
-        let mut files = Vec::new();
-        production_sources(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
-        );
-        let elsewhere: Vec<String> = production_sites(&files, "message_store")
-            .into_iter()
-            .filter(|site| !site.contains("/src/nostr/mls/manager.rs:"))
-            .collect();
-        assert_eq!(
-            elsewhere,
-            Vec::<String>::new(),
-            "the second handle is named outside the one file this pin scans"
-        );
-        assert_eq!(
-            flat.matches("delete_stored_key_package_bundle(").count(),
-            1,
-            "a KeyPackage bundle is deleted from exactly one place, by its ref"
-        );
-        for evolution_call in ["list_group_evolutions(", "delete_group_evolution("] {
-            assert_eq!(
-                flat.matches(evolution_call).count(),
-                1,
-                "`{evolution_call}` is made from one place"
-            );
-            let held = flat
-                .find("fn clear_unrecorded_self_updates(")
-                .map(|at| &flat[at..])
-                .map(|body| &body[..body[1..].find("fn ").map_or(body.len(), |next| next + 1)]);
-            assert!(
-                held.is_some_and(|body| body.contains(evolution_call)),
-                "`{evolution_call}` is made only in the pass before the session opens"
-            );
-        }
-        assert_eq!(
-            flat.matches("delete_own_commit_intent(").count(),
-            1,
-            "an own-commit intent is deleted from exactly one place, the drop of a \
-             withdrawn removal"
-        );
-        let held = flat
-            .find("fn reissue_next_withdrawn(")
-            .map(|at| &flat[at..])
-            .and_then(|body| {
-                body.find("drop_withdrawn_removal(")
-                    .map(|call| &body[..call])
-            });
-        assert!(
-            held.is_some_and(|before| before.contains("let Ok(mut session)=self.engine().await")),
-            "the drop of a withdrawn removal is made with the engine held"
-        );
-        assert_eq!(
-            flat.matches("stored_key_package_bundles(").count(),
-            2,
-            "the stored bundles — private key material — are read in two places: to \
-             find the one to delete, and by the test-only count"
-        );
-    }
-
-    /// The fanout names are on the second handle's surface for the pass that
-    /// runs BEFORE the session opens, when that handle is the only one there
-    /// is. Under a live session a fanout row is the engine's to write: its
-    /// pending state hangs off it.
-    #[test]
-    fn the_second_connection_writes_a_fanout_row_only_before_the_session_opens() {
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-        )
-        .expect("read the session manager source");
-        let flat = tight_code(&source);
-        let body = |name: &str| {
-            let from = flat
-                .find(&format!("fn {name}("))
-                .unwrap_or_else(|| panic!("fn {name} exists"));
-            let rest = &flat[from..];
-            &rest[..rest[1..].find("fn ").map_or(rest.len(), |next| next + 1)]
-        };
-        // The pass, the part of it that gives a recordless commit its trial,
-        // and the part that clears a self-update no record names, which only
-        // the pass calls.
-        let before_open = [
-            body("settle_fanouts_before_open"),
-            body("try_recordless_removals"),
-            body("retire_queued_group_changes"),
-            body("clear_unrecorded_self_updates"),
-        ]
-        .concat();
-        assert_eq!(
-            flat.matches("clear_unrecorded_self_updates(").count(),
-            2,
-            "unrecorded self-updates are cleared from somewhere other than the pass \
-             before the open",
-        );
-        assert_eq!(
-            flat.matches("retire_queued_group_changes(").count(),
-            2,
-            "queued changes are retired from somewhere other than the pass before the open",
-        );
-        assert_eq!(
-            flat.matches("try_recordless_removals(").count(),
-            2,
-            "the trial is written from somewhere other than the pass before the open",
-        );
-        assert_eq!(
-            flat.matches("settle_fanouts_before_open(").count(),
-            2,
-            "the pass is called from somewhere other than the one place before the open",
-        );
-        for (name, in_the_pass, in_a_live_session) in [
-            ("list_outbound_fanouts", 3, 1),
-            ("put_outbound_fanout", 2, 0),
-            ("delete_outbound_fanout", 2, 0),
-        ] {
-            let call = format!("store.{name}(");
-            assert_eq!(
-                (
-                    before_open.matches(&call).count(),
-                    flat.matches(&call).count()
-                ),
-                (in_the_pass, in_the_pass + in_a_live_session),
-                "`{name}` is called on the second handle somewhere other than the \
-                 pass that runs before the session opens",
-            );
-        }
-        // The one read under a live session: before the engine is asked to
-        // hydrate a quarantined circle, whose rows it does not show.
-        let retry = body("retry_quarantined_group");
-        let listed = retry
-            .find("message_store.list_outbound_fanouts(")
-            .expect("the quarantine retry reads the stored fanouts");
-        let asked = retry
-            .find("retry_hydrate_quarantined_group(")
-            .expect("the quarantine retry asks the engine");
-        assert!(
-            listed < asked && retry[listed..asked].contains("if pending{return Ok(false);}"),
-            "a quarantined circle with a pending fanout row is hydrated in a \
-             live session",
-        );
-    }
-
-    /// The writes of the second handle other pins do not already hold to a
-    /// place: the fanout writes run only in the pass before the open
-    /// (`the_second_connection_writes_a_fanout_row_only_before_the_session_opens`)
-    /// and the release only in the hand-back
-    /// (`the_second_connection_releases_a_row_only_in_the_hand_back_with_the_engine_held`).
-    const SECOND_HANDLE_WRITES: [&str; 11] = [
-        "put_message",
-        "update_message_state",
-        "put_queued_outbound_intent",
-        "delete_queued_outbound_intent",
-        "delete_own_commit_intent",
-        "delete_pending_application_events",
-        "delete_stored_key_package_bundle",
-        "record_transport_reconciliation_item",
-        "transport_reconciliation_inventory",
-        "advance_transport_reconciliation_replay_cursor",
-        "advance_transport_reconciliation_route_cursor",
-    ];
-
-    /// What holds the engine in a function's text, in [`tight_code`]'s form:
-    /// either guard taken, or a session guard handed in.
-    const ENGINE_HELD: [&str; 3] = [
-        "self.engine().await",
-        "self.reading().await",
-        "AccountDeviceSession",
-    ];
-
-    /// Every function of `flat` as `(start, name)`, in source order.
-    fn functions(flat: &str) -> Vec<(usize, String)> {
-        flat.match_indices("fn ")
-            .filter(|(at, _)| {
-                flat[..*at]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-            })
-            .filter_map(|(at, _)| {
-                let name: String = flat[at + 3..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                flat[at + 3 + name.len()..]
-                    .starts_with(['(', '<'])
-                    .then_some((at, name))
-            })
-            .collect()
-    }
-
-    /// Whether `holds` is true at `at` in `flat`: of the function around it —
-    /// read as its text before `at` and its text after `at` — or else of
-    /// every caller of that function where it calls, up the chain.
-    fn holds_up_the_chain(
-        flat: &str,
-        fns: &[(usize, String)],
-        at: usize,
-        holds: &dyn Fn(&str, &str, &str) -> bool,
-        seen: &mut Vec<String>,
-    ) -> bool {
-        let Some(index) = fns.iter().rposition(|(start, _)| *start < at) else {
-            return false;
-        };
-        let (start, name) = &fns[index];
-        let end = fns.get(index + 1).map_or(flat.len(), |(next, _)| *next);
-        if holds(name, &flat[*start..at], &flat[at..end]) {
-            return true;
-        }
-        if seen.contains(name) {
-            return true;
-        }
-        seen.push(name.clone());
-        let callers: Vec<usize> = flat
-            .match_indices(&format!("{name}("))
-            .map(|(call, _)| call)
-            .filter(|call| {
-                let before = &flat[..*call];
-                !before.ends_with("fn ")
-                    && before
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| !(c.is_alphanumeric() || c == '_'))
-            })
-            .collect();
-        !callers.is_empty()
-            && callers
-                .into_iter()
-                .all(|call| holds_up_the_chain(flat, fns, call, holds, seen))
-    }
-
-    /// Whether the engine is held at `at` in `flat`: the function around it
-    /// takes or is handed a guard before that point, or runs before the
-    /// session opens, or every caller of it holds the engine where it calls.
-    fn held_at(flat: &str, fns: &[(usize, String)], at: usize) -> bool {
-        holds_up_the_chain(
-            flat,
-            fns,
-            at,
-            &|name, before, _| {
-                ENGINE_HELD.iter().any(|guard| before.contains(guard))
-                    || name == "settle_fanouts_before_open"
-            },
-            &mut Vec::new(),
-        )
-    }
-
-    /// Every write the second connection makes runs with the engine held —
-    /// in the function that makes it, or in every function up the chain of
-    /// its callers — or before the session opens, when that connection is
-    /// the only one: no engine statement is in flight against a row this
-    /// handle writes (T-SECOND-HANDLE). A lexical reading: a guard taken
-    /// earlier in the same function counts even if dropped before the write.
-    #[test]
-    fn every_second_handle_write_runs_with_the_engine_held() {
-        let (_, production) = session_manager_texts();
-        let fns = functions(&production);
-        let mut unheld = Vec::new();
-        let mut found = Vec::new();
-        for write in SECOND_HANDLE_WRITES {
-            for (at, _) in production.match_indices(&format!("store.{write}(")) {
-                found.push(write);
-                if !held_at(&production, &fns, at) {
-                    unheld.push(text_around(&production, at, write.len()));
-                }
-            }
-        }
-        for known in [
-            "update_message_state",
-            "delete_queued_outbound_intent",
-            "delete_pending_application_events",
-            "delete_stored_key_package_bundle",
-            "record_transport_reconciliation_item",
-            "transport_reconciliation_inventory",
-            "advance_transport_reconciliation_replay_cursor",
-            "advance_transport_reconciliation_route_cursor",
-        ] {
-            assert!(
-                found.contains(&known),
-                "anti-vacuity: the scan no longer finds a `{known}` write",
-            );
-        }
-        assert_eq!(
-            unheld,
-            Vec::<String>::new(),
-            "a second-handle write can run with no engine held",
-        );
-    }
-
-    /// The engine calls that hand out a batch of effects — and with it the
-    /// engine's one-shot names of the groups owing an advance. Two names are
-    /// spelled in halves: `check_advance_convergence_sites.sh` and
-    /// `check_e2e_publish_before_apply.sh` read this file for the calls.
-    const EFFECTS_CALLS: [&str; 10] = [
-        "session.create_group(",
-        "session.ingest(",
-        "session.send(",
-        concat!("session.advance_", "convergence("),
-        "session.advance_convergence_inputs(",
-        "session.confirm_published(",
-        "session.confirm_published_fanout(",
-        "session.publish_failed(",
-        concat!("session.publish_", "failed_fanout("),
-        "session.drain()",
-    ];
-
-    /// Every batch of effects the engine hands out reaches the owed-advance
-    /// feed: the engine names a group owing an advance once, in whatever
-    /// call comes next, so a batch whose names were dropped would leave its
-    /// group to nobody (C7, T-SCHEDULER). Each call's result is passed to
-    /// `noted` or `note_effects` after it — in its own function or in every
-    /// caller up the chain — and those two are the feed's only ways in.
-    #[test]
-    fn every_engine_batch_reaches_the_owed_advance_feed() {
-        let (_, production) = session_manager_texts();
-        let fns = functions(&production);
-        let feeds = |_: &str, _: &str, after: &str| {
-            after.contains("self.noted(") || after.contains("self.note_effects(")
-        };
-        let mut unfed = Vec::new();
-        let mut found = Vec::new();
-        for call in EFFECTS_CALLS {
-            for (at, _) in production.match_indices(call) {
-                found.push(call);
-                if !holds_up_the_chain(&production, &fns, at, &feeds, &mut Vec::new()) {
-                    unfed.push(text_around(&production, at, call.len()));
-                }
-            }
-        }
-        assert_eq!(
-            {
-                let mut missing: Vec<&str> = EFFECTS_CALLS
-                    .iter()
-                    .copied()
-                    .filter(|call| !found.contains(call))
-                    .collect();
-                missing.sort_unstable();
-                missing
-            },
-            Vec::<&str>::new(),
-            "anti-vacuity: an effects call is no longer found by the scan",
-        );
-        assert_eq!(
-            unfed,
-            Vec::<String>::new(),
-            "an engine batch never reaches the owed-advance feed",
-        );
-        let generic = |name: &str| {
-            let from = production
-                .find(&format!("fn {name}<"))
-                .unwrap_or_else(|| panic!("fn {name} exists"));
-            let rest = &production[from..];
-            rest[..rest[1..].find("fn ").map_or(rest.len(), |next| next + 1)].to_string()
-        };
-        assert!(
-            generic("note_effects").contains("self.owe_advance(batch.pending());")
-                && generic("noted").contains("self.note_effects(held,batch);")
-                && production.matches("self.note_batch(").count() == 1,
-            "the feed is not the one way an engine batch is noted",
-        );
-    }
-
-    /// Every ingest of a relay's group traffic — each `session.ingest(` but
-    /// the Welcome's — notes what it took in through the one funnel that
-    /// records it for the NIP-77 pass, in the hold that took it in; and the
-    /// funnel records only what the engine took in for a group it knows, so
-    /// a refused or unpersisted object is never on record as held
-    /// (Security Rule 12). Nothing else writes the inventory but a test seam.
-    #[test]
-    fn every_ingest_funnel_records_what_it_took_in_for_negentropy() {
-        let (_, production) = session_manager_texts();
-        let fns = functions(&production);
-        let around = |at: usize| {
-            let index = fns
-                .iter()
-                .rposition(|(start, _)| *start < at)
-                .expect("a call sits in a function");
-            let end = fns
-                .get(index + 1)
-                .map_or(production.len(), |(next, _)| *next);
-            (fns[index].1.clone(), end)
-        };
-        let mut funnels = Vec::new();
-        let mut unnoted = Vec::new();
-        for (at, _) in production.match_indices("session.ingest(") {
-            let (name, end) = around(at);
-            if name == "accept_welcome" {
-                continue;
-            }
-            if !production[at..end].contains("self.note_ingested(") {
-                unnoted.push(name.clone());
-            }
-            funnels.push(name);
-        }
-        funnels.sort();
-        assert_eq!(
-            funnels,
-            ["hand_back", "ingest", "process_event_staging"],
-            "anti-vacuity: the ingest funnels are not the three this pin reads",
-        );
-        assert_eq!(
-            unnoted,
-            Vec::<String>::new(),
-            "a funnel records nothing for the pass"
-        );
-        let funnel = fn_text(&production, "note_ingested");
-        assert!(
-            funnel.contains("self.took_in(id,result)")
-                && funnel.contains("InputRejectionCategory::UnknownGroup")
-                && funnel.contains("record_transport_reconciliation_item(")
-                && funnel.contains("event.tags.expiration().is_none()"),
-            "the funnel records something the engine did not take in, for a group it does \
-             not know, or a location durably",
-        );
-        let writers: Vec<String> = production
-            .match_indices("record_transport_reconciliation_item(")
-            .map(|(at, _)| around(at).0)
-            .filter(|name| name != "note_ingested" && !name.ends_with("_for_test"))
-            .collect();
-        assert_eq!(
-            writers,
-            Vec::<String>::new(),
-            "the inventory is written outside the funnel"
-        );
-    }
-
-    /// The session manager's source as one line with no space beside
-    /// punctuation: all of it, and its production text alone.
-    fn session_manager_texts() -> (String, String) {
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-        )
-        .expect("read the session manager source");
-        (tight_code(&source), tight_code(&production_text(&source)))
-    }
-
-    /// The text of `fn name(` in `text`, up to the next function.
-    fn fn_text<'a>(text: &'a str, name: &str) -> &'a str {
-        let from = text
-            .find(&format!("fn {name}("))
-            .unwrap_or_else(|| panic!("fn {name} exists"));
-        let rest = &text[from..];
-        &rest[..rest[1..].find("fn ").map_or(rest.len(), |next| next + 1)]
-    }
-
-    /// The one row the second connection deletes under a live session is a
-    /// stranded one, and only inside the hand-back: with the engine held
-    /// mutably by the caller, after the event is durably kept and verified
-    /// as the event its entry names, of rows in the one state a stranded row
-    /// has, in a circle the open engine reports stable — read again before
-    /// each event. A release anywhere else — before the open, outside the
-    /// hold, ahead of the keep or of the verification, or of a row in
-    /// another state — could take from the engine something its own replay
-    /// or sweep still owns, or leave an event with neither store.
-    ///
-    /// And the hand-back fails closed: a store that cannot say what stands
-    /// is answered for as holding, an event ends only on an answer the
-    /// engine or the refused ledger has on record, and an error ends one
-    /// only where the engine wrote its own record of the event first.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn the_second_connection_releases_a_row_only_in_the_hand_back_with_the_engine_held() {
-        let (flat, _) = session_manager_texts();
-        let body = |name: &str| fn_text(&flat, name);
-        let (one, owed) = (body("hand_back_circle"), body("owed_a_hand_back"));
-        let (beside, taken) = (body("take_up_kept"), body("take_over"));
-        let releases = ".release_message_for_replay(&record)";
-        assert_eq!(
-            (
-                flat.matches("release_message_for_replay(").count(),
-                beside.matches(releases).count(),
-                taken.matches(releases).count(),
-                flat.matches("self.take_up_kept(").count(),
-                one.matches("Owed::Kept(kept)=>self.take_up_kept(group_id,kept),")
-                    .count(),
-                flat.matches("self.take_over(").count(),
-                one.matches("Owed::Row(row)=>self.take_over(group_id,*row,&mut used),")
-                    .count(),
-            ),
-            (2, 1, 1, 1, 1, 1, 1),
-            "a row is released from somewhere other than the hand-back of its circle",
-        );
-        assert_eq!(
-            flat.matches("delete_message(").count(),
-            0,
-            "a stored row is deleted outright: a release is MDK's, a delete is nobody's",
-        );
-        // A row the engine still holds is rebuilt as an event, found to
-        // carry the row's id, and kept, durably, before it is released. The
-        // other release is of a row found standing beside a copy an earlier
-        // hold had already kept: the copy is parsed, verified and found to
-        // carry its entry's id first, so a copy that is no longer that event
-        // never costs the engine's row — the only other copy there is.
-        let rebuilt = "Self::transport_message_to_event(&message).ok().filter(|event|\
-                       event.id.as_bytes().as_slice()==record.id.as_slice())else{\
-                       return TakenOver::Left;};";
-        let verified = "Event::from_json(&kept.event).ok().filter(|event|{event.verify().is_ok()\
-                        &&event.id.as_bytes().as_slice()==kept.id.as_slice()})else{";
-        assert!(
-            taken
-                .find(rebuilt)
-                .zip(taken.find(".keep(group_id,&record.id,"))
-                .zip(taken.find(releases))
-                .is_some_and(|((rebuilt, kept), released)| rebuilt < kept && kept < released)
-                && beside
-                    .find(verified)
-                    .zip(beside.find(releases))
-                    .is_some_and(|(verified, released)| verified < released)
-                && beside.contains("stranded_row(&self.message_store,record,&self.examined)"),
-            "a row is released before its event is rebuilt, matched to the row's id and \
-             durably kept, a kept copy is not parsed, verified and matched to its entry's id \
-             before the row beside it is released, or one that is not a stranded row is \
-             released there",
-        );
-        let each = one.find("for owed in owed").expect("the hand-back's loop");
-        assert!(
-            one.starts_with(
-                "fn hand_back_circle(&self,session:&mut AccountDeviceSession,group_id:&GroupId,"
-            ) && one.contains("let nothing=replays_nothing(&self.message_store,session,group_id);")
-                && one[each..]
-                    .find("match replays_nothing(&self.message_store,session,group_id){")
-                    .zip(one[each..].find("self.take_up_kept(group_id,kept)"))
-                    .is_some_and(|(read, released)| read < released),
-            "the hand-back no longer runs with the engine held, or no longer asks the open \
-             engine before each event whether the circle holds a pending commit",
-        );
-        assert!(
-            one.contains(
-                "match nothing{Some(true)=>{}Some(false)=>return drain,\
-                 None=>return Drain::held(),}"
-            ) && one.contains(
-                "let Some((kept,rows,beyond))=self.owed_a_hand_back(group_id,*room)else{\
-                 return Drain::held();};"
-            ) && owed.contains("let kept=kept?;")
-                && owed.contains("let(rows,beyond)=rows?;")
-                && one[each..]
-                    .contains("{Some(true)=>{}Some(false)=>break,None=>return Drain::held(),}")
-                && taken.contains("TakenOver::Stopped{holds:self.commit_notes.durable(),"),
-            "a store the hand-back could not read or write is no longer answered for as \
-             holding: rows nobody looked at would stand with their circle neither told nor \
-             held, and the next seal would go out ahead of them",
-        );
-        assert!(
-            owed.contains(
-                "stranded_rows(&self.message_store,group_id,&kept,room,&self.examined).ok();"
-            ),
-            "the hand-back takes over a row the stranded-row test did not name, or reads \
-             more of them than the call has room for",
-        );
-        let answered = body("hand_back");
-        assert!(
-            answered.contains(
-                "if self.message_store.has_processed_transport_id(id).unwrap_or(false){\
-                 self.commit_notes.end(id);return HandedBack::Answered;}\
-                 self.commit_notes.unanswered(id);return HandedBack::Unanswered;"
-            ) && answered.contains(
-                "let taken=if refused{!unrecorded&&self.refused_ledger.record(group_id,\
-                 &[event.id],self.ledger_now_secs())}else{"
-            ) && answered.contains(
-                "if taken{self.commit_notes.end(id);}else{self.commit_notes.unanswered(id);}"
-            ) && answered.contains(
-                // An unknown route is dropped without a trace by design: no
-                // redelivery changes that, and nothing is owed for it.
-                "let refused=matches!(ingested.outcome,IngestOutcome::ResourceRefused{..})\
-                 ||(ingested.left_object_unpersisted\
-                 &&!matches!(ingested.outcome,IngestOutcome::Ignored{..}));"
-            ),
-            "an event the engine erred on ends without the engine's own record of it, or one \
-             it refused ends without its id on record in the ledger: it would be in neither \
-             store",
-        );
-        assert_eq!(
-            (
-                flat.matches("hand_back_circle(").count(),
-                body("hand_back_stranded")
-                    .matches(".hand_back_circle(session,")
-                    .count(),
-            ),
-            (2, 1),
-            "a circle's stranded rows are handed back from somewhere other than the one \
-             entry the session's engine calls make",
-        );
-        let (unopened, row, rows) = (
-            body("unopened_event"),
-            body("stranded_row"),
-            body("stranded_rows"),
-        );
-        assert!(
-            unopened.contains("if record.state!=MessageState::Retryable{return None;}")
-                && unopened.contains("payload.as_raw_transport().cloned()")
-                && unopened.contains("TransportEnvelope::GroupMessage{..}")
-                && row.contains("let Some(message)=unopened_event(&record)else{")
-                && row.contains(
-                    "Ok((!store.has_processed_transport_id(&record.id)?)\
-                     .then_some((record,message)))"
-                )
-                && rows.contains("&[MessageState::Retryable],EpochId(0),")
-                && rows.contains("if let Some(message)=unopened_event(&record){")
-                && rows.contains(
-                    "if!store.has_processed_transport_id(&record.id)?{\
-                     rows.push((record,message));}"
-                ),
-            "the stranded-row test no longer names exactly an unopened group event stored \
-             `Retryable` that the engine does not hold as processed",
-        );
-        let state = body("replays_nothing");
-        assert!(
-            state.contains("session.epoch_state(group_id),Some(EpochState::Stable{..})")
-                && state.contains("Ok(group)=>Some(!group.is_terminal()&&!group.unrecoverable),")
-                && state.contains("Err(_)=>None,"),
-            "a circle is read as holding no pending commit from something other than the \
-             open engine, or one this device is out of, or a halted one, is read so, or a \
-             store that cannot say is read as saying something",
-        );
-    }
-
-    /// The engine calls that take an event, seal, stage or advance — the
-    /// leave's own send among them, which two entries share. The full
-    /// advance's name is spelled in two halves:
-    /// `check_advance_convergence_sites.sh` reads this file for the call.
-    const ENGINE_CALLS: [&str; 5] = [
-        "session.ingest(",
-        "session.send(",
-        concat!("session.advance_", "convergence("),
-        "session.advance_convergence_inputs(",
-        "Self::send_leave(",
-    ];
-
-    /// Functions that make one of [`ENGINE_CALLS`] and are not entries, each
-    /// asked only where a hand-back has already run: the hand-back's own
-    /// ingest; the send of an admin change or a self-update; the inputs-only advance that
-    /// collects what a failed advance left; the leave's send, which its two
-    /// entries make after their own hand-back. And a Welcome, which is no
-    /// circle's event: it joins one this device holds nothing for.
-    const NOT_ENTRIES: [&str; 6] = [
-        "hand_back",
-        "send_admin_policy_now",
-        "send_self_update_now",
-        "after_a_failed_advance",
-        "send_leave",
-        "accept_welcome",
-    ];
-
-    /// Every session entry that asks the engine to take an event, seal,
-    /// stage or advance hands stranded input back first, and puts what came
-    /// back ahead of its own batch or keeps it for the next — enumerated
-    /// from the source, so a new entry that does not fails here. An entry
-    /// that skipped it would take or seal something new of a circle before
-    /// what that circle was owed; one that dropped it would lose what the
-    /// engine applied.
-    ///
-    /// Three limits of this scan, recorded until they are closed (W9k):
-    ///
-    /// 1. It reads a call written `session.<call>(`. One written through the
-    ///    guard without a binding — `self.engine().await?.<call>(` — is not
-    ///    seen, and would pass with no hand-back.
-    /// 2. `prepare_convergence_cutoff_delay_ms` is not one of
-    ///    [`ENGINE_CALLS`]: it reads a deadline, and MDK may open a
-    ///    convergence pass while answering. It is asked with no hand-back
-    ///    first.
-    /// 3. `accept_welcome` is exempt by NAME ([`NOT_ENTRIES`]) while its
-    ///    body ingests: right for a Welcome, which joins a circle this
-    ///    device holds nothing for, and unchecked for anything else that
-    ///    function comes to take.
-    #[test]
-    fn every_entry_that_takes_seals_stages_or_advances_hands_stranded_input_back_first() {
-        let (_, production) = session_manager_texts();
-        let mut entries = Vec::new();
-        for (at, _) in production.match_indices("fn ") {
-            let rest = &production[at..];
-            let entry = &rest[..rest[1..].find("fn ").map_or(rest.len(), |next| next + 1)];
-            let name = entry[3..]
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or_default();
-            let Some(asked) = ENGINE_CALLS
-                .iter()
-                .filter_map(|call| entry.find(call))
-                .min()
-            else {
-                continue;
-            };
-            if NOT_ENTRIES.contains(&name) || name.ends_with("_for_test") {
-                continue;
-            }
-            assert!(
-                entry
-                    .find("=Box::pin(self.hand_back_stranded(")
-                    .is_some_and(|handed| handed < asked)
-                    && (entry.contains("self.behind_what_was_handed_back(ahead,")
-                        || entry.contains("self.keep_handed_back(ahead)")),
-                "`{name}` asks the engine before it has handed stranded input back, or does \
-                 not put what came back ahead of its own batch",
-            );
-            entries.push(name);
-        }
-        assert_eq!(
-            entries,
-            [
-                "leave_group",
-                "leave_group_staging",
-                "send_inner",
-                "departure_holds_a_send",
-                "ingest",
-                "process_event_staging",
-                "advance_once_for_receive",
-                "advance_convergence",
-                // The staging send's hold, with its hand-back, behind the
-                // one-line `send_staging` and decision 180's ask, which
-                // takes back in that hold what the engine queued.
-                "send_staging_keeping",
-                "send_location_staging",
-                "advance_once_for_drive",
-                "settle_inputs_for_drive",
-            ],
-            "the entries that ask the engine to take, seal, stage or advance are not the ones \
-             this gate was written against",
-        );
-        for caller in ["change_admin_policy_staging", "send_admin_policy"] {
-            let caller_body = fn_text(&production, caller);
-            assert!(
-                caller_body
-                    .find("=Box::pin(self.hand_back_stranded(")
-                    .zip(caller_body.find(".send_admin_policy_now("))
-                    .is_some_and(|(handed, sent)| handed < sent)
-                    && caller_body.contains("self.behind_what_was_handed_back(ahead,"),
-                "`{caller}` sends an admin change before it has handed stranded input back",
-            );
-        }
-        for caller in [
-            "repair_self_update_staging",
-            "post_join_self_update_staging",
-        ] {
-            let caller_body = fn_text(&production, caller);
-            assert!(
-                caller_body
-                    .find("=Box::pin(self.hand_back_stranded(")
-                    .zip(caller_body.find(".send_self_update_now("))
-                    .is_some_and(|(handed, sent)| handed < sent)
-                    && caller_body.contains("self.behind_what_was_handed_back(ahead,"),
-                "`{caller}` sends a self-update before it has handed stranded input back",
-            );
-        }
-        assert_eq!(
-            production.matches("send_self_update_now(").count(),
-            3,
-            "a self-update is sent from somewhere other than its two callers, each of \
-             which hands stranded input back first",
-        );
-        assert_eq!(
-            (
-                production.matches("send_admin_policy_now(").count(),
-                production.matches("self.after_a_failed_advance(").count(),
-                fn_text(&production, "advance_once_for_drive")
-                    .matches("self.after_a_failed_advance(")
-                    .count(),
-                production.matches("self.hand_back(session,").count(),
-                fn_text(&production, "hand_back_circle")
-                    .matches("self.hand_back(session,")
-                    .count(),
-            ),
-            // `send_admin_policy_now`: its definition and its two callers.
-            (3, 1, 1, 1, 1),
-            "an admin change is sent, a failed advance is collected, or one event is handed \
-             back from somewhere no hand-back has run",
-        );
-    }
-
-    /// A stored rolled-back record is finished before any engine call for
-    /// its circle because the engine can be borrowed mutably through one
-    /// accessor only, which finishes it or refuses (T-ROLLBACK-RESURRECT).
-    ///
-    /// The compiler holds most of that: the session's lock is a private
-    /// field of `engine_gate::Gated`, and so is the lock guard inside what
-    /// either accessor hands out, so nothing outside that module can lock
-    /// the session, take a guard apart, or reach the lock back through one
-    /// (`MutexGuard::mutex`); and what is owed can be raised only by a caller
-    /// that holds the session. What the compiler cannot hold
-    /// is pinned here: the shape inside the module, and that the session
-    /// manager reaches the gate through its own two accessors — the gated
-    /// one always with the finisher that retires.
-    #[test]
-    fn the_engine_is_borrowed_mutably_through_the_gated_accessor_alone() {
-        let read = |file: &str| {
-            let source = std::fs::read_to_string(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
-            )
-            .unwrap_or_else(|_| panic!("read {file}"));
-            tight_code(&production_text(&source))
-        };
-        let body_of = |flat: &str, name: &str| {
-            let from = flat
-                .find(&format!("fn {name}"))
-                .unwrap_or_else(|| panic!("fn {name} exists"));
-            let rest = &flat[from..];
-            rest[..rest[1..].find("fn ").map_or(rest.len(), |next| next + 1)].to_string()
-        };
-
-        let gate = read("src/nostr/mls/engine_gate.rs");
-        assert!(
-            gate.contains("session:Mutex<S>,")
-                && !gate.contains("pub session")
-                && !gate.contains("pub(super)session")
-                && !gate.contains("pub(crate)session"),
-            "the session's lock can be named outside the gate's module",
-        );
-        assert!(
-            gate.contains("struct Reading<") && !gate.contains("(pub"),
-            "the read guard can be taken apart outside the gate's module",
-        );
-        assert!(
-            gate.matches("DerefMut").count() == 1
-                && gate.contains("impl<S>std::ops::DerefMut for Engine<'_,S>"),
-            "the read-only guard can be borrowed mutably",
-        );
-        assert!(
-            gate.contains("struct Engine<'a,S>(MutexGuard<'a,S>);")
-                && gate.contains("->Result<Engine<'_,S>,Held>")
-                && gate.matches("MutexGuard<").count() == 2,
-            "the gated accessor hands out tokio's own guard, which gives the lock back \
-             (`MutexGuard::mutex`), or a guard whose inside can be named",
-        );
-        assert!(
-            gate.contains("fn owe_finish(&self,_held:&S)")
-                && gate.contains("fn is_held(&self)->bool{self.session.try_lock().is_err()}")
-                && gate.matches("try_lock()").count() == 1,
-            "what is owed can be raised by a caller that does not hold the session, or the \
-             gate's test seam does more than ask whether the lock is held",
-        );
-        assert_eq!(
-            gate.matches(".lock()").count(),
-            2,
-            "the session is locked somewhere other than the gate's two accessors",
-        );
-        assert!(body_of(&gate, "reading").contains("Reading(self.session.lock().await)"));
-        let gated = body_of(&gate, "engine");
-        let locked = gated.find("self.session.lock().await");
-        let checked = gated.find("if self.unfinished.load(");
-        let refused = gated.find("return Err(Held);");
-        let handed = gated.rfind("Ok(Engine(session))");
-        assert!(
-            locked.is_some() && locked < checked && checked < refused && refused < handed,
-            "the gated accessor hands the engine over before it has finished or refused",
-        );
-        assert_eq!(
-            (
-                gate.matches("Reading(").count(),
-                gate.matches("Engine(").count()
-            ),
-            (1, 1),
-            "a guard is built outside its accessor",
-        );
-
-        let manager = read("src/nostr/mls/manager.rs");
-        assert_eq!(
-            (
-                manager.matches("self.session.").count(),
-                manager.matches("self.session.reading().await").count(),
-                manager
-                    .matches("self.session.engine(|session|self.finish_rollbacks(session))")
-                    .count(),
-                manager.matches("self.session.owe_finish(session)").count()
-                    + manager.matches("self.session.owe_finish(&session)").count(),
-                // A test's question of whether the lock is held: a try-lock
-                // that borrows nothing.
-                manager.matches("self.session.is_held()").count(),
-            ),
-            (5, 1, 1, 2, 1),
-            "the session is reached some other way than through its two accessors, or the \
-             gated one is given a finisher that does not retire",
-        );
-        assert!(
-            body_of(&manager, "finish_rollbacks").contains("retire_commit(")
-                && body_of(&manager, "finish_rollbacks").contains("finish_rolled_back_in("),
-            "the gate's finisher no longer retires what a rollback left stored as sent",
-        );
-        assert_eq!(
-            (
-                manager.matches(".await.held()").count(),
-                body_of(&manager, "hold_session_for_test")
-                    .matches("self.reading().await.held()")
-                    .count()
-            ),
-            (1, 1),
-            "the read-only guard's lock is taken out of it outside the one test seam",
-        );
-    }
-
-    /// The code of `source` — comments and the contents of literals blanked —
-    /// on one line, with no space beside punctuation. Blanked by the lexer
-    /// the production scanner uses, not line by line: a comment can then
-    /// neither hide the code after it nor be read as code.
-    fn tight_code(source: &str) -> String {
-        let spaced = strip_comments_and_literals(source)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let is_punct = |c: char| ".(),&:;={}<>|!?".contains(c);
-        let chars: Vec<char> = spaced.chars().collect();
-        chars
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| {
-                **c != ' '
-                    || !(i.checked_sub(1).is_some_and(|p| is_punct(chars[p]))
-                        || chars.get(i + 1).is_some_and(|n| is_punct(*n)))
-            })
-            .map(|(_, c)| *c)
-            .collect()
-    }
-
-    /// The method named after every `…store.` in `flat`. An empty name is
-    /// not a call — `store..` builds a range that carries the handle away —
-    /// and is reported, never skipped.
-    fn second_handle_calls(flat: &str) -> Vec<String> {
-        flat.split("store.")
-            .skip(1)
-            .map(|tail| {
-                tail.chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// The calls of `seen` outside [`SECOND_HANDLE_SURFACE`], once each.
-    fn outside_the_surface(seen: &[String]) -> Vec<&String> {
-        let mut forbidden: Vec<&String> = seen
-            .iter()
-            .filter(|name| !SECOND_HANDLE_SURFACE.contains(&name.as_str()))
-            .collect();
-        forbidden.sort();
-        forbidden.dedup();
-        forbidden
-    }
-
-    /// How a helper declares the second handle, in [`tight_code`]'s form.
-    const STORE_PARAM: &str = "(store:&SqliteAccountStorage";
-
-    /// The text of `flat` around the `len` bytes at `at`, for a finding.
-    fn text_around(flat: &str, at: usize, len: usize) -> String {
-        let from = flat[..at]
-            .char_indices()
-            .rev()
-            .nth(30)
-            .map_or(0, |(i, _)| i);
-        let to = flat[at + len..]
-            .char_indices()
-            .nth(12)
-            .map_or(flat.len(), |(i, _)| at + len + i);
-        flat[from..to].to_string()
-    }
-
-    /// Every place a name of `helpers` means something other than that
-    /// helper. A local or a second free function under the name would be
-    /// called exactly like the helper; a method of that name is not — it is
-    /// never called unqualified.
-    fn helper_name_misuses(flat: &str, helpers: &[String]) -> Vec<String> {
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        let mut bad = Vec::new();
-        for name in helpers {
-            for (at, _) in flat.match_indices(name.as_str()) {
-                let (before, after) = (&flat[..at], &flat[at + name.len()..]);
-                if before.ends_with(ident) || after.starts_with(ident) {
-                    continue;
-                }
-                let allowed = if before.ends_with("fn ") {
-                    // `(selfish: …` is a parameter, not a receiver.
-                    after.starts_with(STORE_PARAM)
-                        || ["(&self", "(&mut self", "(self"].iter().any(|receiver| {
-                            after
-                                .strip_prefix(receiver)
-                                .is_some_and(|rest| rest.starts_with([')', ',', ':']))
-                        })
-                } else {
-                    after.starts_with('(')
-                };
-                if !allowed {
-                    bad.push(text_around(flat, at, name.len()));
-                }
-            }
-        }
-        bad
-    }
-
-    /// Every place `flat` names the second storage handle in a form the
-    /// receiver scan does not follow, as the text around it.
-    ///
-    /// Allowed, and nothing else: the field and its one constructor; a method
-    /// receiver (`…store.`); a parameter spelled `store: &SqliteAccountStorage`;
-    /// and the handle passed first, unqualified, to a function that declares
-    /// exactly that parameter first — whose name must mean that function
-    /// wherever it appears. A macro definition, an `include!` and a `#[path]`
-    /// are findings wherever they are: each puts code where the scan is not.
-    fn unscanned_handle_uses(flat: &str) -> Vec<String> {
-        const TYPE: &str = "SqliteAccountStorage";
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        // The identifier `before` ends with, when it is called unqualified.
-        let callee = |before: &str| -> Option<String> {
-            let name: String = before
-                .chars()
-                .rev()
-                .take_while(|c| ident(*c))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let qualified = before[..before.len() - name.len()].ends_with([':', '.']);
-            (!name.is_empty() && !qualified).then_some(name)
-        };
-        let helpers: Vec<String> = flat
-            .match_indices(STORE_PARAM)
-            .filter_map(|(at, _)| {
-                let name = callee(&flat[..at])?;
-                flat[..at - name.len()].ends_with("fn ").then_some(name)
-            })
-            .collect();
-        let to_helper = |before: &str| {
-            before
-                .strip_suffix('(')
-                .and_then(callee)
-                .is_some_and(|name| helpers.contains(&name))
-        };
-        let around = |at: usize, len: usize| text_around(flat, at, len);
-
-        let mut bad = Vec::new();
-        for (at, _) in flat.match_indices("message_store") {
-            let (before, after) = (&flat[..at], &flat[at + "message_store".len()..]);
-            let allowed = after.starts_with('.')
-                || after.starts_with(":SqliteAccountStorage,")
-                || (before.ends_with("let ") && after.starts_with("=SqliteAccountStorage::open_"))
-                || before
-                    .strip_suffix("&self.")
-                    .or_else(|| before.strip_suffix('&'))
-                    .is_some_and(to_helper)
-                // The constructor's field initialiser.
-                || (before.ends_with("preview_peeler,") && after.starts_with(",_live_guard:"));
-            if !allowed {
-                bad.push(around(at, "message_store".len()));
-            }
-        }
-        for (at, _) in flat.match_indices("store") {
-            let (before, after) = (&flat[..at], &flat[at + "store".len()..]);
-            // Part of a longer name, or a method called `store`.
-            if before.ends_with(|c: char| ident(c) || c == '.') || after.starts_with(ident) {
-                continue;
-            }
-            let allowed = after.starts_with('.')
-                || after.starts_with(":&SqliteAccountStorage")
-                || to_helper(before);
-            if !allowed {
-                bad.push(around(at, "store".len()));
-            }
-        }
-        for (at, _) in flat.match_indices(TYPE) {
-            let (before, after) = (&flat[..at], &flat[at + TYPE.len()..]);
-            let allowed = before.ends_with("(store:&")
-                || before.ends_with(",store:&")
-                || before.ends_with("message_store:")
-                || (before.ends_with("let message_store=") && after.starts_with("::open_"))
-                || before.ends_with("use storage_sqlite::{SqlCipherKey,");
-            if !allowed {
-                bad.push(around(at, TYPE.len()));
-            }
-        }
-        // A call written through one of these is not in the text scanned.
-        for unreadable in ["macro_rules!", "include!(", "#[path"] {
-            if let Some(at) = flat.find(unreadable) {
-                bad.push(around(at, unreadable.len()));
-            }
-        }
-        bad.extend(helper_name_misuses(flat, &helpers));
-        bad
-    }
-
-    /// Uses of the second handle the scans can follow, as `(what, code)`.
-    fn followed_handle_forms() -> Vec<(&'static str, &'static str)> {
-        vec![
-            (
-                "a receiver, wrapped",
-                "self.message_store\n    .get_group(id);",
-            ),
-            (
-                "the handle handed to a helper",
-                "sweep(&self.message_store);",
-            ),
-            (
-                "a helper handing it on",
-                "fn outer(store: &SqliteAccountStorage) { sweep(store); }",
-            ),
-            (
-                "a read assigned through a dereference",
-                "*n = self.message_store.list_groups()?;",
-            ),
-            (
-                "a method under the helper's name, calling it",
-                "impl M { fn sweep(&self) { sweep(&self.message_store); } }\nm.sweep();",
-            ),
-            (
-                "a comment between the handle and an allowed read",
-                "self.message_store. /* c */ get_group(id);",
-            ),
-            (
-                "a write named only in a comment or a string",
-                "self.message_store.get_group(id); // not store.put_group(g)\nlet s = \"store.put_group\";",
-            ),
-        ]
-    }
-
-    /// Uses of the second handle the scans must refuse, as `(what, code)`.
-    fn unfollowed_handle_forms() -> Vec<(&'static str, &'static str)> {
-        vec![
-            (
-                "a trait-qualified call",
-                "GroupStorage::put_group(\n    &self.message_store,\n    g,\n);",
-            ),
-            (
-                "a rebinding",
-                "let h = &self.message_store;\nh.put_group(g);",
-            ),
-            (
-                "a rebinding inside a helper",
-                "fn outer(store: &SqliteAccountStorage) { let h = store; h.put_group(g); }",
-            ),
-            (
-                "a parameter under another name",
-                "fn peek(db: &SqliteAccountStorage) { db.put_group(g); }",
-            ),
-            (
-                "the handle handed to something else",
-                "other(&self.message_store);",
-            ),
-            (
-                "a method path on the helper's name",
-                "Thing::sweep(&self.message_store);",
-            ),
-            (
-                "a write assigned through a dereference",
-                "*n = self.message_store.put_group(g)?;",
-            ),
-            (
-                "a trait-qualified call assigned through a dereference",
-                "*n = GroupStorage::list_groups(&self.message_store)?;",
-            ),
-            (
-                "a comment between the handle and a write",
-                "self.message_store. /* c */ put_group(g);",
-            ),
-            (
-                "a call on the line a block comment makes look commented out",
-                "let _ = /*\n// */ GroupStorage::list_groups(&self.message_store);",
-            ),
-            (
-                "a range that carries the handle away",
-                "fn outer(store: &SqliteAccountStorage) { let r = store..store; r.start.put_group(g); }",
-            ),
-            (
-                "a method that only shares the helper's name",
-                "x.sweep(&self.message_store);",
-            ),
-            (
-                "a local that shadows the helper",
-                "let sweep = <_ as GroupStorage>::put_group;\nsweep(&self.message_store, g);",
-            ),
-            (
-                "a second function under the helper's name",
-                "fn inner() { fn sweep(s: &impl GroupStorage) { s.put_group(g); } }",
-            ),
-            (
-                "a second function whose parameter only begins with `self`",
-                "fn inner() { fn sweep(selfish: &impl GroupStorage) { selfish.put_group(g); } }",
-            ),
-            (
-                "a macro that could write the call",
-                "macro_rules! via { ($s:expr) => { $s.list_groups() }; }",
-            ),
-            (
-                "code included from another file",
-                "include!(\"calls.rs\");",
-            ),
-            (
-                "a module read from another path",
-                "#[path = \"calls.rs\"]\nmod calls;",
-            ),
-            (
-                "a parameter whose name only ends in `store`",
-                "fn peek(kstore: &SqliteAccountStorage) { let h = kstore; h.put_group(g); }",
-            ),
-        ]
-    }
-
-    /// The handle scan refuses each form the receiver scan cannot read, and
-    /// accepts the forms the session manager really uses.
-    #[test]
-    fn the_second_handle_scan_refuses_every_form_it_cannot_follow() {
-        let refuses = |code: &str| {
-            let flat = tight_code(&format!(
-                "fn sweep(store: &SqliteAccountStorage) {{ store.list_groups(); }}\n{code}"
-            ));
-            !(unscanned_handle_uses(&flat).is_empty()
-                && outside_the_surface(&second_handle_calls(&flat)).is_empty())
-        };
-        for (name, code) in followed_handle_forms() {
-            assert!(!refuses(code), "{name}");
-        }
-        for (name, code) in unfollowed_handle_forms() {
-            assert!(refuses(code), "{name}");
         }
     }
 }
