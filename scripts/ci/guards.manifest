@@ -68,11 +68,16 @@ no-self-test scripts/ci/check_release_version_stamp.sh none written; recorded as
 no-self-test scripts/ci/check_session_busy_marker_not_routed.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_tile_provider.sh none written; recorded as found, 2026-12-18
 
-not-a-self-test scripts/ci/run_source_guards.sh names the flag in its header only
 not-a-self-test tooling/e2e/ci/guest-net-lib.sh names the runners' self-tests in its header only
 not-a-self-test scripts/ci/check_coverage.sh runs other scripts' self-tests; has none of its own
 
-# The old steps' caps (12 and 8 minutes).
+# The old steps' caps (12 and 8 minutes). The launch gate's stub device answers
+# on a call-counting clock, so nothing in it waits on time: ~150 fixtures of
+# process churn, 305-492 s over 81 runs since b0be108 (2026-11-21..27, bimodal
+# by runner), over the old 8-minute cap on the slow ones (run 45921320644); 12
+# minutes is ~1.5x that worst. The AOSP job's 11 fixtures, one a full healthy
+# run, add ~4.5% (795 s in all, measured locally 2026-12-04), ~515 s at that
+# worst: still ~1.4x under 12.
 timeout tooling/e2e/ci/run-launch-gate-android.sh:self-test 720
 timeout tooling/e2e/ci/run-photo-ui-scenario.sh:self-test 480
 
@@ -81,3 +86,5 @@ changed scripts/ci/check_l10n_parity.sh l10n-check.yml merged into flutter-check
 retired scripts/ci/check_audit_ignores_live.sh folded into dependency_audit.py (owner decision D1), its fixtures with it, 2026-12-19
 retired scripts/ci/check_audit_ignores_live.sh:self-test folded into dependency_audit.py's self-test, 2026-12-19
 retired scripts/ci/check_pub_advisories.py its enforcing run is dependency_audit.py's in audit.yml, which imports it, 2026-12-19
+retired scripts/ci/check_repo_guards_step_conditions.sh the old steps' shared `if:` it held is gone with them (phase 1b); one runner loop now runs every row whatever failed before it, proved by run_guards.sh --self-test, 2026-12-26
+retired scripts/ci/check_repo_guards_step_conditions.sh:self-test retired with its check (phase 1b), 2026-12-26

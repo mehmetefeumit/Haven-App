@@ -2,7 +2,8 @@
 #
 # Relay-plane placement oracle over the E2E wire journal (backlog Workstream C,
 # item C8): every client->relay EVENT, REQ and NEG-OPEN reached a listen whose
-# declared roles admit it.
+# declared roles admit it. C5 cannot ask that: it keys on the upstream every
+# route shares, reads no binding and is skipped on the poll path.
 #
 # A thin wrapper. The judge is the Rust binary `haven-wire-planes`
 # (tooling/e2e/local-relay/src/planes), the one judge haven-core's tests, the

@@ -26,6 +26,9 @@
 #     Only the download is ever killed: the install proper runs afterwards from
 #     the local cache with `--no-download`, untimed, so dpkg is never cut off.
 #
+# Its subject is the archive, so the self-test's stubbed apt-get (healthy,
+# stale, down or hung) is the proof.
+#
 # Usage:
 #   ensure_ci_tools.sh <command>=<package>...    e.g. xmllint=libxml2-utils jq=jq
 #   ensure_ci_tools.sh --self-test
