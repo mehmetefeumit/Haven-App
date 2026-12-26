@@ -630,7 +630,7 @@ guarantees at the top of `storage_member_directory.rs`.
 
 **Storage guarantee (owner-required, §10 D3).** This table lives in
 `circles.db` — SQLCipher, encrypted at rest, key held in the platform keyring
-(Keychain / GNOME Keyring / Credential Manager), never in the app. It is the
+(Keychain / Android Keystore / Credential Manager), never in the app. It is the
 strongest store available in this application. It must **not** be written to
 `SharedPreferences`/`NSUserDefaults`, `flutter_secure_storage`, or any sidecar
 file: logout deletes exactly the encrypted DB files, so a third file would

@@ -91,9 +91,9 @@ platform secure storage:
 - **SQLCipher database key (Rust core):** stored via platform keyring backends from
   the [keyring-rs](https://github.com/open-source-cooperative/keyring-rs) ecosystem
   — `apple-native-keyring-store` (iOS/macOS Keychain),
-  `zbus-secret-service-keyring-store` (Linux Secret Service),
   `windows-native-keyring-store` (Windows Credential Manager),
-  `android-native-keyring-store` (Android Keystore).
+  `android-native-keyring-store` (Android Keystore). Linux is not a supported
+  platform: it has no store, and keyring setup there returns an error.
 - **Nostr identity secret bytes (Flutter):**
   [`flutter_secure_storage`](https://github.com/juliansteenbakker/flutter_secure_storage)
   (iOS Keychain / Android Keystore / etc.).

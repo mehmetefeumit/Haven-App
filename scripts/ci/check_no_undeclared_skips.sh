@@ -14,7 +14,7 @@
 # Concretely, the skips are load-bearing proofs: the real-OS-keyring twins of
 # the in-memory storage tests, the live-Blossom round trips, and the pseudo-
 # locale overflow sweep. Every one of them is gated on an ENVIRONMENT fact (a
-# D-Bus Secret Service, a Blossom server, a generated ARB, `Platform.isAndroid`)
+# platform keyring, a Blossom server, a generated ARB, `Platform.isAndroid`)
 # rather than on anything in the diff — so the set can change from underneath a
 # PR that never touched a test.
 #
