@@ -10,10 +10,11 @@ unhealthy emulator/simulator routinely masquerades as a functional failure.**
 These are the lanes this guide has failure modes for — the core-flow pair, the
 two that share their harness, and the integration lane. They are **not** the
 full E2E fleet: the scenario lanes (`e2e-ios-background-publish`,
-`e2e-fgs-publish`, `e2e-profile`, `e2e-relay-management`, `e2e-clock-skew`,
-`e2e-kp-rotation`, `e2e-network-reconnect`, the real-GPS and auth-tier lanes)
-are inventoried in CLAUDE.md's "CI Pipeline" section and each carries its own
-header (failure mode 28 is the relay-management lane's status target). A
+`e2e-fgs-publish`, `e2e-profile`, `e2e-relay-management`, `e2e-kp-rotation`,
+`e2e-network-reconnect`, the real-GPS and auth-tier lanes, and the `clock-skew`
+row of `tooling/e2e/lanes.json`) are inventoried in CLAUDE.md's "CI Pipeline"
+section and each carries its own header, a manifest row's in its runner
+(failure mode 28 is the relay-management lane's status target). A
 symptom below is worth reading against any of them; a lane-specific
 oracle is not. One thing is uniform across the whole fleet, these lanes and
 the scenario lanes alike: every captured log goes through `scan-logs.sh` — the

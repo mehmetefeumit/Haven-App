@@ -684,8 +684,9 @@ cmd_teardown() {
 # --self-test — every subcommand but the device's, against fixtures: the
 # manifest rules (one mutation each), the input checks, the drive's exit code
 # and argv, the closed-world staging and the verdict. The real manifest is
-# planned too, and its clock-skew row held to the old workflow's emulator
-# options while both run.
+# planned too, and its clock-skew row held to the caps, emulator options and
+# drive command of the old workflow that row replaced (deleted once parity was
+# shown, docs/CI_RESTRUCTURE_PLAN.md §8.4), pinned here as literals.
 self_test() {
   local fails=0 n=0
   local -r SELF_TEST_CASES=110
@@ -715,10 +716,8 @@ self_test() {
     lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
     [[ "$(jq -r '.[] | select(.id == "clock-skew") | .step_cap' <<<"${lanes}")" == 41 ]] \
       && ok "clock-skew's drive step cap is 41, the old step's" || bad "clock-skew's drive step cap is not 41"
-    local old
-    old="$(awk '/emulator-options: >-/{f=1; next} f && /^ *[a-z-]+:/{exit} f{sub(/^ +/, ""); printf "%s ", $0}' \
-      "${REPO_ROOT}/.github/workflows/e2e-clock-skew.yml" | sed 's/ $//')"
-    [[ -n "${old}" && "$(jq -r '.[] | select(.id == "clock-skew") | .emulator_options' <<<"${lanes}")" == "${old}" ]] \
+    local old='-no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144'
+    [[ "$(jq -r '.[] | select(.id == "clock-skew") | .emulator_options' <<<"${lanes}")" == "${old}" ]] \
       && ok "clock-skew's emulator options equal the old workflow's" || bad "clock-skew's emulator options differ from the old workflow's (${old})"
     jq -e 'length > 0 and all(.[]; (.lanes | length) > 0)' <<<"$(sed -n 's/^build_shards=//p' <<<"${plan}")" >/dev/null \
       && ok "every build shard has a lane" || bad "a build shard is empty"
@@ -727,15 +726,15 @@ self_test() {
   fi
   # The rendering the workflow guards read: one job per row, no matrix
   # reference left, and clock-skew's drive command the old step's argv but
-  # for the deadline's label (phase 4's argv diff, kept while both run).
+  # for the deadline's label (phase 4's argv diff).
   if bash "${self}" render "${tmp}/rendered.yml" 2>"${tmp}/err"; then
     ok "the real manifest renders"
     [[ "$(grep -c '^  lane-[a-z0-9-]*:$' "${tmp}/rendered.yml")" == "$(jq '[.lanes[] | select(.caller == "e2e-android")] | length' "${MANIFEST}")" ]] \
       && ok "the rendering has one job per row" || bad "the rendering's jobs are not the rows"
     local new_cmd old_cmd
     new_cmd="$(sed -n 's/^          script: //p' "${tmp}/rendered.yml")"
-    old_cmd="$(sed -n 's/^          script: //p' "${REPO_ROOT}/.github/workflows/e2e-clock-skew.yml")"
-    [[ -n "${old_cmd}" && "${new_cmd}" == "${old_cmd/\"e2e-clock-skew drive\"/\"clock-skew drive\"}" ]] \
+    old_cmd='bash tooling/e2e/ci/run-with-deadline.sh 31m "e2e-clock-skew drive" -- bash tooling/e2e/ci/run-b8-clock-skew.sh /tmp/integration-apks/b8_clock_skew_test.apk integration_test/b8_clock_skew_test.dart'
+    [[ "${new_cmd}" == "${old_cmd/\"e2e-clock-skew drive\"/\"clock-skew drive\"}" ]] \
       && ok "clock-skew's drive command is the old step's" || bad "clock-skew's drive command differs: '${new_cmd}' vs '${old_cmd}'"
   else
     bad "the real manifest does not render: $(tail -3 "${tmp}/err")"
