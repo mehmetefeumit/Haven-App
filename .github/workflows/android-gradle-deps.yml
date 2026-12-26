@@ -22,6 +22,16 @@
 # It runs beside the ~23-minute rust gate every lane already waits for, so it
 # adds no wall-clock.
 #
+# Before the set is uploaded, scripts/ci/gradle_lock.sh holds
+# haven/android/app/gradle.lockfile to what the tree resolves to afresh: a
+# stale lock pins a dependency down without failing a build, and every lane of
+# the run would build from a set made under it. It runs in the Gradle home the
+# set was just made in, after the set is packed: it reaches the network only
+# for what the set lacks, a stale lock's newer versions, so a main set and an
+# outage of a repository no lock change involves cost it nothing, and nothing
+# it fetches enters the packed set. A mismatch reds the job, so no lane runs,
+# and uploads the fresh lock as the artifact `gradle-lockfile`.
+#
 # Callers grant the calling job `permissions: {contents: read, actions: read}`:
 # reading a main run's source means listing artifacts and reading the run that
 # made them. ci.yml, e2e-nightly.yml, e2e-live-sync.yml and
@@ -40,9 +50,10 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # The sum of the step caps (Setup Flutter 15 + resolve 35 + the two
-    # uploads 10 + 10 = 70) plus the uncapped checkout, Java and pub get.
-    timeout-minutes: 80
+    # The sum of the step caps (Setup Flutter 15 + resolve 35 + lock check 30
+    # + the three uploads 5 + 10 + 10 = 105) plus the uncapped checkout, Java
+    # and pub get.
+    timeout-minutes: 115
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,15 +66,22 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      # Whatever stable is now. Its version is recorded with the set and every
-      # lane of the run pins it: flutter_tools' own build and the engine jars
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
+      # The SDK scripts/ci/flutter_pin.env pins. Its version is recorded with
+      # the set and every lane of the run installs it: flutter_tools' own build and the engine jars
       # follow the Flutter revision, which is part of the set's key.
       - name: Setup Flutter
         timeout-minutes: 15
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
       - name: Get Flutter dependencies
         working-directory: haven
@@ -81,6 +99,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/gradle_deps.sh produce
+
+      # Seeded by the set made above (main's, or this run's online
+      # resolution), online only for what that lacks, inside a 900 s retry
+      # budget of its own. Also after a resolution that failed, which a
+      # stale lock can make (STRICT refuses a module the lock does not list):
+      # the fresh lock must still be uploaded. The cap is that budget plus the
+      # check's two resolutions of the one locked configuration and its
+      # canary, about 2 min measured locally on a warm Gradle home, offline
+      # included.
+      - name: Check the Gradle lockfile is fresh
+        id: lock
+        if: ${{ !cancelled() && (steps.produce.outcome == 'success' || steps.produce.outcome == 'failure') }}
+        timeout-minutes: 30
+        run: bash scripts/ci/gradle_lock.sh check "${RUNNER_TEMP}/gradle-lock"
+
+      # The lock this tree resolves to, so it can be adopted with no local
+      # Android toolchain (the command is in the check's error).
+      - name: Upload the fresh Gradle lockfile
+        if: ${{ failure() && steps.lock.outcome == 'failure' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gradle-lockfile
+          path: ${{ runner.temp }}/gradle-lock/
+          retention-days: 7
+          if-no-files-found: ignore
 
       # Seven days: a job re-run within a week finds the set it was built for.
       # Already zstd-compressed, so the artifact service adds no compression.

@@ -15,7 +15,7 @@
 # it, and carry `# review-by: YYYY-MM-DD`, at most 90 days out, in the comment
 # block directly above its id (ids under one block share it). Nothing but the
 # ignore list may be set here. Re-evaluate on every upstream bump (mdk,
-# nostr-sdk, openmls, hpke-rs).
+# nostr-sdk, openmls, hpke-rs, rusqlite).
 
 [advisories]
 ignore = [

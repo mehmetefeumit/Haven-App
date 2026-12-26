@@ -48,8 +48,11 @@ not a smaller number.
 `scripts/ci/coverage_toolchain.env` fixes the rustc and Flutter versions the
 coverage job measures with, because a coverage percentage is a ratio whose
 denominator is instrumented lines — a property of the compiler, not of the
-tests. Every other workflow keeps floating on `stable`, so new-SDK breakage
-still surfaces; it just no longer surfaces as a coverage number nobody changed.
+tests. Every other workflow keeps floating on Rust `stable`, so new-compiler
+breakage still surfaces; it just no longer surfaces as a coverage number nobody
+changed. Every other Flutter install is the SDK the app ships,
+`scripts/ci/flutter_pin.env`, which the dependency audit holds to the current
+stable release.
 The local Rust gate refuses to run on a different rustc; a Flutter mismatch is
 reported and its percentages marked advisory.
 
@@ -71,7 +74,8 @@ View coverage reports:
 ### `build_release.sh`
 
 The **blessed path for release builds**. Injects the Stadia Maps API key,
-forces Dart obfuscation, runs the secret guard, and passes the native release
+forces Dart obfuscation, runs the secret guard, refuses any Flutter SDK but
+the pinned one (`scripts/ci/flutter_pin.env`), and passes the native release
 gate. A bare `flutter build --release` is intentionally gated to fail; use this
 instead. See `haven/DEVELOPMENT.md` → "Build APK".
 
@@ -115,13 +119,32 @@ meets the network at its Gradle build. The pieces:
 | `ci/gradle_deps.sh produce` | The deps job: reuse a trusted main run's verified set (`gradle-deps-src-<key>`, 90 days) or resolve online, verify it offline, run the offline and strictness canaries, pack it as the `gradle-deps` artifact (7 days). |
 | `ci/gradle_deps.sh unpack <dir>` | A lane: install the set into `~/.gradle` and pin Flutter to the version it was resolved with. |
 | `ci/gradle-resolve-all.init.gradle.kts` | `havenResolveAll`: every resolvable configuration of the composite, Flutter's included build too, non-leniently. |
+| `ci/gradle-lock-settings.init.gradle.kts` | `:app:havenResolveLock`, `gradle_lock.sh`'s resolution: the locked `releaseRuntimeClasspath` alone, non-leniently, failing unless its locking settings are the committed ones. |
 | `ci/gradle-offline.init.gradle.kts` | Offline for the build and every build it includes. |
-| `ci/build_apk_with_retry.sh` | The one build site: `HAVEN_GRADLE_OFFLINE=1` installs the offline switch for the build only, a gap is tried once and named as the deps job's; `--resolve-only` is the deps job's resolution; `--provision-only` the NDK and CMake. |
+| `ci/build_apk_with_retry.sh` | The one build site: `HAVEN_GRADLE_OFFLINE=1` installs the offline switch for the build only, a gap is tried once and named as the deps job's, and so is Gradle's refusal of a stale dependency lock; `--resolve-only` is the deps job's resolution; `--provision-only` the NDK and CMake. |
 | `ci/check_gradle_build_hardened.sh` | Holds every Gradle-building job to that shape. |
+| `ci/gradle_lock.sh write \| check <dir>` | `haven/android/app/gradle.lockfile`, the STRICT lock of the release APK's Maven modules: `write` re-writes it from nothing through `:app:havenResolveLock` (`ci/gradle-lock-settings.init.gradle.kts`, a non-lenient resolution of that one configuration) under the pinned Flutter; `check` (the deps job, once the set is packed and before it is uploaded, and the release job) re-writes it, fails on any difference, on locking settings that are not the committed ones, or when its canary finds the settings assertion no longer refuses a drift, and leaves the fresh lock in `<dir>` for the `gradle-lockfile` artifact. `dependabot-lockfile-sync.yml` runs `write` on a Dependabot bump. |
 | `ci/check_all_jobs_passed.sh` | The `verdict` job: a run whose deps job failed is red, never passed by skipped lanes. |
 
 The shell scripts take `--self-test`. `docs/E2E_TROUBLESHOOTING.md` failure modes 6 and 6b
 say what to do when the deps job or an offline build is red.
+
+## iOS native packages in CI
+
+A plugin's remote Swift packages (today only `image_cropper`'s
+TOCropViewController) are pinned by two committed files with the same pins,
+`haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` and
+`haven/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`
+(a build's prefetch resolves against the project's, the build against the
+workspace's), and Xcode re-resolves without a word when a plugin's manifest no
+longer allows a pin.
+`ci/check_ios_native_pinned.py <SourcePackages dir>` runs after build-check's
+iOS build, the launch gate's candidate and the TestFlight archive: the pins the
+build left in both files and the checkouts `workspace-state.json` records
+must be HEAD's pins, the same in both files, and every pod in `Podfile.lock`
+must come from a path. A plugin bump that moves a pin needs both files bumped
+by hand (`haven/DEVELOPMENT.md`, "iOS native packages"). `--self-test` runs its
+fixtures.
 
 ### `generate_map_style_previews.sh`
 

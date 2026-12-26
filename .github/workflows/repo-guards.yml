@@ -474,6 +474,14 @@
 #     only when it changes, closed when the finding is gone, and nothing
 #     touched by an audit that could not vouch.
 #
+#   Swift packages                    scripts/ci/check_swift_packages.py
+#     Self-test only; dependency_audit.py imports it in audit.yml. A GitHub
+#     advisory against a pinned Swift package and a newer release its plugin's
+#     requirement allows are findings; a pin that is not a remote package at a
+#     released version whose tag is its revision, a requirement that cannot be
+#     read, an archive that is not pubspec.lock's, or two Package.resolved
+#     files that do not hold the same pins cannot be vouched for.
+#
 #   Release gate names CI's jobs      scripts/ci/check_ci_verdict.sh
 #     release-build.yml ships a tag only once ci.yml's push run has passed
 #     every job of rust-check, cross-check, coverage, repo-guards and the iOS
@@ -560,6 +568,16 @@
 #     iOS 27 SDK, and only the built bundle's Info.plist says which SDK built
 #     it. Self-test here; the real run is on the archive before TestFlight, on
 #     the launch gate's simulator app and on build-check.yml's device build.
+#
+#   iOS native packages pinned        scripts/ci/check_ios_native_pinned.py
+#     Xcode re-resolves a plugin's remote Swift package to whatever its
+#     manifest allows when the committed Package.resolved files (the
+#     workspace's and the project's, the same pins) no longer fit, and says
+#     nothing. After a build, the pins it left in both and the checkouts it
+#     recorded must be the committed pins, and no pod or package may come from
+#     anywhere but a pinned git revision or a path. Self-test here; the real
+#     run is after the TestFlight archive, the launch gate's simulator build
+#     and build-check.yml's device build.
 #
 #   Session-busy marker is log-only   scripts/ci/check_session_busy_marker_not_routed.sh
 #     The Rule-14 "an MLS session is already open" marker must never drive a
@@ -766,6 +784,15 @@
 #     Flutter; an incomplete source is topped up and replaced; nothing is
 #     packed unless the offline verification and both canaries hold.
 #
+#   Gradle lockfile                   scripts/ci/gradle_lock.sh --self-test
+#     The lock check that android-gradle-deps.yml and the release run: a
+#     stale lock fails with its diff and the adoption command and is restored,
+#     a resolution that wrote nothing fails (the lock is deleted first), the
+#     write takes a fresh pass and one under its own lock, each asserting the
+#     locking settings Gradle applied, a failed settings canary fails the
+#     check, and a Flutter that is not the pin is refused. Its Gradle, the
+#     canary's included, runs for real in those two jobs.
+#
 #   Every job passed                  scripts/ci/check_all_jobs_passed.sh
 #     ci.yml and every workflow that calls the deps job end in one `verdict`
 #     job that needs every other job, runs always and is red unless each
@@ -790,6 +817,13 @@
 #     Every `uses:` names a path in this repository or a full commit SHA with
 #     its release in a comment: a tag or branch is a name its owner can move,
 #     and resolving one is a network call a run can lose.
+#
+#   Flutter SDK pinned                scripts/ci/check_flutter_pinned.sh
+#     Every Setup Flutter step but coverage's installs the SDK
+#     scripts/ci/flutter_pin.env pins and is followed, under the same `if:`
+#     and by a path that holds from any working directory, by a step proving
+#     the installed SDK's version and framework revision are the pin's; the
+#     pin file holds nothing else. The dependency audit judges that pin.
 #
 #   Diag-scan exit codes              scripts/ci/check_diag_scan_exit_codes.sh
 #     In a step that writes a `*_LEAK.txt` marker, exit code 1 means a leak
@@ -1681,6 +1715,10 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: python3 -I scripts/ci/file_audit_issues.py --self-test
 
+      - name: Swift packages self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/check_swift_packages.py --self-test
+
       - name: Release gate names CI's jobs
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_ci_verdict.sh
@@ -1731,6 +1769,14 @@ jobs:
       - name: iOS app SDK floor self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_ios_app_sdk.sh --self-test
+
+      # Fixtures shaped as Xcode and CocoaPods write them, in a scratch
+      # repository: a drift, an added or dropped package, a checkout at another
+      # revision or location and every non-path source fail, and an absent or
+      # unreadable file cannot vouch.
+      - name: iOS native packages pinned self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/check_ios_native_pinned.py --self-test
 
       - name: Release APK loadable self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -2196,6 +2242,14 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/gradle_deps.sh --self-test
 
+      # The lock check's decisions against a fake resolution: a stale lock
+      # fails with its diff and the artifact to adopt, a resolution that wrote
+      # nothing cannot pass, the committed lock is always restored, and a
+      # Flutter that is not the pin is refused. Pinned count.
+      - name: Gradle lockfile check self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/gradle_lock.sh --self-test
+
       - name: Every workflow ends in an all-jobs-passed verdict
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_all_jobs_passed.sh
@@ -2244,6 +2298,21 @@ jobs:
       - name: Action-pin guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_actions_pinned.sh --self-test
+
+      - name: Every job installs the pinned Flutter SDK
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_flutter_pinned.sh
+
+      # A step with no version, a literal one or coverage's outside
+      # coverage.yml, no verify right after it (none, two steps later, only in
+      # a comment, the last step), a verify by a relative path or under
+      # another condition, and a pin file with a missing, doubled or
+      # malformed line or one declining its own release each fail; the verify
+      # refuses another version or the same version at another revision.
+      # Pinned count.
+      - name: Flutter-pin guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_flutter_pinned.sh --self-test
 
       # The ENFORCING half: no lane installs the app except through that
       # library, none redefines it, and every adb-using run-*.sh that launches

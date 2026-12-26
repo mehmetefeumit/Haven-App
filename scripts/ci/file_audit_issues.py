@@ -4,15 +4,17 @@
 A pull request is judged only by the findings it brings, so what a new advisory
 finds in code already merged is surfaced here instead: every finding in
 dependency_audit.py's --out file is kept as one open issue labelled
-`dependency-audit` (one per advisory, yanked crate, stale ignore or vendored
-package, listing every lockfile it reaches), found again by the marker line in
-its body and rewritten only when what it lists changes. An issue whose finding
-the audit no longer reports is closed with a comment. An audit that could not
-vouch changes nothing, so a broken run never closes an issue.
+`dependency-audit` (one per advisory, yanked crate, stale ignore, vendored
+package or Swift package behind upstream, listing every lockfile it reaches),
+found again by the marker line in its body and rewritten only when what it
+lists changes. An issue whose finding the audit no longer reports is closed
+with a comment. An audit that could not vouch changes nothing, so a broken run
+never closes an issue.
 
-Each reviewed exception (an ignore in haven-core/.cargo/audit.toml, which the
-release honours) is kept as an open issue of its own too, holding the reason
-and lift condition written above it, so it stays in sight until it is deleted.
+Each reviewed exception (an ignore in haven-core/.cargo/audit.toml, or a Flutter
+release scripts/ci/flutter_pin.env declines, which the release honours) is kept
+as an open issue of its own too, holding the reason and lift condition written
+above it, so it stays in sight until it is deleted.
 
 Usage:
   python3 -I scripts/ci/file_audit_issues.py <findings.json>
@@ -31,7 +33,8 @@ import urllib.request
 
 LABEL = "dependency-audit"
 MARKER = re.compile(r"<!-- dependency-audit: (.+?) -->")
-SELF_TEST_CASES = 14
+SELF_TEST_CASES = 21
+SWIFT_RESOLVED = "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 
 
 def issue_key(f):
@@ -45,6 +48,14 @@ def issue_key(f):
         return f"liftable ignore {f['id']}"
     if f["check"] == "vendored":
         return f"vendored {f['package']} behind upstream"
+    if f["check"] == "flutter":
+        return "flutter behind stable"
+    if f["check"] == "swift-upstream":
+        return f"swift {f['package']} behind upstream"
+    if f["check"] == "flutter-exception":
+        return f"stale exception {f['id']}"
+    if f["check"] == "flutter-exception-review":
+        return f"review due {f['id']}"
     return f["id"]
 
 
@@ -62,20 +73,37 @@ def render(k, group):
     rows = "".join(f"| `{f['scope']}` | {f['package'] or '—'} | {f['version'] or '—'} | {f['detail']} |\n"
                    for f in sorted(group, key=lambda f: (f["scope"], f["package"], f["version"])))
     ref = link(first)
+    if first["check"] == "flutter":
+        how = ("It is resolved by moving `scripts/ci/flutter_pin.env` to the current stable release. Declining "
+               "that release instead is a reviewed exception, and is the owner's call.")
+    elif first["check"] in ("swift", "swift-upstream"):
+        how = (f"It is resolved by moving the pin in `{SWIFT_RESOLVED}`, version and revision, to "
+               + ("the newest release the plugin's requirement allows." if first["check"] == "swift-upstream" else
+                  "a release the advisory does not reach."))
+    else:
+        how = ("It is resolved by a version the finding does not reach. A reviewed ignore in "
+               "`haven-core/.cargo/audit.toml` is for code proven unreachable, and is the owner's call.")
     body = (f"<!-- dependency-audit: {k} -->\n"
             "The daily dependency audit reports this finding. While it stands, "
             "`release-build.yml` refuses every release (owner decision D1, "
             "`docs/CI_RESTRUCTURE_PLAN.md` §7).\n\n"
             "| Where | Package | Version | Finding |\n|---|---|---|---|\n" + rows
             + (f"\nAdvisory: {ref}\n" if ref else "")
-            + "\nIt is resolved by a version the finding does not reach. A reviewed ignore in "
-              "`haven-core/.cargo/audit.toml` is for code proven unreachable, and is the owner's call.\n")
+            + f"\n{how}\n")
     return f"Dependency audit: {k}{what}", body
 
 
 def render_exception(e):
     k = f"exception {e['id']}"
     quoted = "\n".join("> " + ln for ln in e["reason"].splitlines())
+    if e.get("file") == "scripts/ci/flutter_pin.env":
+        body = (f"<!-- dependency-audit: {k} -->\n"
+                "`scripts/ci/flutter_pin.env` declines this Flutter release: the pin stays behind it, and the "
+                "release honours that (owner decision, 2026-12-20). This issue stays open while the exception "
+                "does. The daily audit reports it as a finding when its review date passes or when a newer stable "
+                "release replaces it; delete it as soon as its lift condition holds.\n\n"
+                f"The reason and lift condition in `flutter_pin.env`:\n\n{quoted}\n")
+        return k, f"Audit exception {e['id']}: reviewed, re-review by {e['review_by']}", body
     body = (f"<!-- dependency-audit: {k} -->\n"
             "`haven-core/.cargo/audit.toml` ignores this advisory: a review found it cannot reach Haven, and "
             "the release honours it (owner decision, 2026-12-20). This issue stays open while the ignore does. "
@@ -242,6 +270,32 @@ def self_test():
     run(a, "clean", [], [{**exc[0], "review_by": "2027-06-18"}])
     expect("moving the review date retitles the issue", "2027-06-18" in a.issues[1]["title"], True)
     expect("a deleted exception's issue is closed", (run(a, "clean", []), open_keys(a)), (0, []))
+
+    a = FakeApi()
+    flutter = [f("flutter", "scripts/ci/flutter_pin.env", "behind-stable", "flutter", "3.50.2", "current is 3.50.3")]
+    expect("a Flutter pin behind stable gets one issue", (run(a, "findings", flutter), open_keys(a)),
+           (0, ["flutter behind stable"]))
+    expect("its issue says how it is resolved",
+           "moving `scripts/ci/flutter_pin.env` to the current stable release" in a.issues[1]["body"], True)
+    fexc = [{"id": "Flutter 3.50.4", "file": "scripts/ci/flutter_pin.env", "review_by": "2027-03-01",
+             "reason": "Why: breaks maps.\nLift when: 3.50.5."}]
+    a = FakeApi()
+    expect("a declined Flutter release gets an issue of its own",
+           (run(a, "clean", [], fexc), open_keys(a)), (0, ["exception Flutter 3.50.4"]))
+    expect("that issue names the pin file and quotes its reason",
+           all(t in a.issues[1]["body"] for t in ("flutter_pin.env", "> Lift when: 3.50.5.")), True)
+    a = FakeApi()
+    pkg = "github.com/timoliver/tocropviewcontroller"
+    swift = [f("swift-upstream", SWIFT_RESOLVED, "behind-upstream", pkg, "3.2.0", "3.3.0 is the newest release")]
+    expect("a Swift package behind upstream gets one issue", (run(a, "findings", swift), open_keys(a)),
+           (0, [f"swift {pkg} behind upstream"]))
+    expect("its issue says the pin moves to the newest allowed release",
+           "`, version and revision, to the newest release the plugin's requirement allows" in a.issues[1]["body"], True)
+    a = FakeApi()
+    run(a, "findings", [f("swift", SWIFT_RESOLVED, "GHSA-abcd-efgh-ijkl", pkg, "3.3.0", "reviewed GitHub advisory")])
+    expect("a Swift advisory is one issue under its id, resolved by moving the pin and not by an ignore",
+           (open_keys(a), "a release the advisory does not reach" in a.issues[1]["body"],
+            "audit.toml" in a.issues[1]["body"]), (["GHSA-abcd-efgh-ijkl"], True, False))
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0

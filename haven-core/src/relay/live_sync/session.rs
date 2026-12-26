@@ -489,11 +489,12 @@ pub struct LiveSyncCore {
     /// already, deliberately, cut them all.
     ///
     /// Read by [`run_monitor`], which re-terminates any relay that is still up
-    /// when it reports itself `Connecting`/`Connected` while this is set (see
+    /// when it reports itself `Connecting`/`Connected` while this is set, or
+    /// that a lagged stream may have announced (see
     /// [`Self::terminate_all_relays`] for the one way one can).
     radio_off: Arc<AtomicBool>,
-    /// How many relay connect transitions [`run_monitor`] had to cut because
-    /// they happened while the radio was off.
+    /// How many times [`run_monitor`] had to cut a relay connection that came
+    /// up while the radio was off.
     ///
     /// Presence-only (a count, never a url — Rules 4/6). Non-zero means a
     /// dial already in flight when the pause cut the radio won its race with
@@ -5602,7 +5603,7 @@ struct RadioOffWatch {
     /// The repair queue, told of each relay that comes up connected and of
     /// each status change while live.
     repair: Arc<RepairQueue>,
-    /// The engine pool.
+    /// The pool this watch's monitor reads: the engine's or the inbox's.
     client: Client,
     /// [`LiveSyncCore::unrequested_connections`].
     cut: Arc<AtomicUsize>,
@@ -5620,6 +5621,23 @@ impl RadioOffWatch {
                 )
             })
         })
+    }
+
+    /// Whether any relay of the pool is connected or connecting right now.
+    async fn any_up(&self) -> bool {
+        self.client.relays().await.values().any(|relay| {
+            matches!(
+                relay.status(),
+                RelayStatus::Connected | RelayStatus::Connecting
+            )
+        })
+    }
+
+    /// One counted cut, of the whole pool.
+    async fn cut(&self) {
+        self.cut.fetch_add(1, Ordering::AcqRel);
+        log::warn!("[live_sync] radio off: cutting a relay connection this session did not open");
+        self.client.disconnect().await;
     }
 }
 
@@ -5643,7 +5661,8 @@ impl RadioOffWatch {
 /// It is also the RADIO-OFF WATCH: once a pause has cut every socket, a relay
 /// that reports itself `Connecting`/`Connected` again is a dial that was in
 /// flight when the pause cut it, and this task terminates it and counts it
-/// instead of reporting it (see [`RadioOffWatch`]).
+/// instead of reporting it (see [`RadioOffWatch`]); so does a lagged stream
+/// that finds any relay of the pool up.
 ///
 /// While live, each status change wakes the repair task to read the pools as
 /// they stand ([`RepairQueue::note_pools_changed`]): it re-dials a relay
@@ -5696,12 +5715,7 @@ async fn run_monitor(
                     // NOT reported: the radio is off now, so there is no
                     // connectivity to report.
                     if watch.is_up(&relay_url).await {
-                        watch.cut.fetch_add(1, Ordering::AcqRel);
-                        log::warn!(
-                            "[live_sync] radio off: cutting a relay connection this session \
-                             did not open"
-                        );
-                        watch.client.disconnect().await;
+                        watch.cut().await;
                     }
                     continue;
                 }
@@ -5745,9 +5759,14 @@ async fn run_monitor(
             }
             // A skipped status transition costs a status event, never state:
             // the repair task reads the pools themselves, and re-issues what
-            // each relay up lacks.
+            // each relay up lacks. While the radio is off a skipped `Connected`
+            // is a socket to cut, so the pool is judged as it is now.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                if !paused.load(Ordering::Acquire) {
+                if watch.radio_off.load(Ordering::Acquire) {
+                    if watch.any_up().await {
+                        watch.cut().await;
+                    }
+                } else if !paused.load(Ordering::Acquire) {
                     for (url, relay) in watch.client.relays().await {
                         if relay.status() == RelayStatus::Connected {
                             watch.repair.note_reconnected(url);
@@ -14082,6 +14101,105 @@ mod tests {
         task.await.expect("the monitor task exits on cancel");
         assert_eq!(repair.take_reconnected(), [relay_url]);
         assert!(repair.take_pools_changed().is_some());
+        client.shutdown().await;
+    }
+
+    /// A socket up while the radio is off is cut and counted even when the
+    /// monitor fell behind and its `Connected` was among what was skipped, and
+    /// the cut is said in words that name no relay.
+    ///
+    /// The one notification the stream still holds is a `Disconnected`, which
+    /// the radio-off watch rightly ignores, so only the lag can find the
+    /// socket.
+    #[tokio::test]
+    async fn a_socket_announced_only_in_a_lag_while_the_radio_is_off_is_cut_and_counted() {
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("mock relay starts");
+        let url = relay.url().await.to_string();
+        let client = build_engine_client();
+        register_live(&client, url.as_str()).await;
+        dial_fresh(&client).await;
+        wait_connected(&client, SUBSCRIBE_CONNECT_WAIT).await;
+        let relay_url = RelayUrl::parse(&url).expect("the url parses");
+        let repair = Arc::new(RepairQueue::default());
+        let watch = RadioOffWatch {
+            radio_off: Arc::new(AtomicBool::new(true)),
+            repair: Arc::clone(&repair),
+            client: client.clone(),
+            cut: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(watch.is_up(&relay_url).await, "premise: the relay is up");
+        let cut = Arc::clone(&watch.cut);
+        let (notify_tx, notify_rx) = broadcast::channel(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        for status in [
+            RelayStatus::Connected,
+            RelayStatus::Connected,
+            RelayStatus::Disconnected,
+        ] {
+            let _ = notify_tx.send(MonitorNotification::StatusChanged {
+                relay_url: relay_url.clone(),
+                status,
+            });
+        }
+        let bus = EventBus::new();
+        let mut events = bus.subscribe();
+        let lines = crate::test_log::capture_log_lines(async {
+            tokio::join!(
+                run_monitor(
+                    notify_rx,
+                    bus,
+                    Arc::new(AtomicBool::new(true)),
+                    watch,
+                    cancel_rx
+                ),
+                async {
+                    // Cancellation is `biased` in the monitor's `select!`, so
+                    // it is only taken once the stream has been read to its end.
+                    while !notify_tx.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                    cancel_tx.send(true).expect("the monitor holds it");
+                },
+            );
+        })
+        .await;
+
+        assert_eq!(cut.load(Ordering::Acquire), 1, "the socket must be counted");
+        assert!(
+            client.relay(&relay_url).await.is_ok_and(|r| {
+                r.is_some_and(|r| {
+                    !matches!(r.status(), RelayStatus::Connected | RelayStatus::Connecting)
+                })
+            }),
+            "and actually cut: left up, it holds a socket between publish ticks"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "no connectivity may be reported while the radio is off"
+        );
+        assert!(
+            repair.take_reconnected().is_empty() && repair.take_pools_changed().is_none(),
+            "and nothing is owed a re-issue while the radio is off"
+        );
+        let said = "[live_sync] radio off: cutting a relay connection this session did not open";
+        assert_eq!(
+            lines.iter().filter(|line| *line == said).count(),
+            1,
+            "the cut is said once: {lines:?}"
+        );
+        let host = relay_url
+            .as_str()
+            .trim_start_matches("ws://")
+            .trim_end_matches('/');
+        for planted in [relay_url.as_str(), host] {
+            assert!(
+                !lines.iter().any(|line| line.contains(planted)),
+                "a captured line names the relay: {lines:?}"
+            );
+        }
         client.shutdown().await;
     }
 }

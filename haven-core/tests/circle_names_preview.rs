@@ -363,8 +363,8 @@ fn a_missing_or_wrong_key_is_unknown_and_the_store_is_untouched() {
     assert_eq!(preview(dir.path()), known(&["Joined"], None));
 }
 
-/// `CircleStorage::new` re-encrypts a plaintext store it is handed a key for.
-/// The preview must not: it reads it as unknown and leaves it as it is.
+/// A plaintext store is read as unknown and left as it is, as
+/// `CircleStorage::new` refuses it with a key.
 #[test]
 fn a_plaintext_store_is_unknown_and_is_not_migrated() {
     let dir = reset_dir();

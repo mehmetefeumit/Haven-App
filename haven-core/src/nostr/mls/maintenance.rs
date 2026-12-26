@@ -177,14 +177,11 @@ impl Spacing {
         .into_iter()
         .flatten()
         .max();
-        let owed = slot.as_ref().map_or_else(
-            || !known && !ready.is_empty(),
-            |slot| {
-                ready
-                    .iter()
-                    .any(|turn| turn.group != slot.group && !self.had_slot.contains(turn))
-            },
-        );
+        let owed = slot.as_ref().map_or(!known && !ready.is_empty(), |slot| {
+            ready
+                .iter()
+                .any(|turn| turn.group != slot.group && !self.had_slot.contains(turn))
+        });
         (slot, gap, owed)
     }
 }

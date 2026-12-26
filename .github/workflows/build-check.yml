@@ -134,6 +134,9 @@ jobs:
           flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
       - name: Get dependencies
         run: flutter pub get --enforce-lockfile
 
@@ -215,17 +218,30 @@ jobs:
           key: build-ios-xcode27
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
       - name: Get dependencies
         run: flutter pub get --enforce-lockfile
 
       - name: Build iOS
         run: flutter build ios --debug --no-codesign
+
+      # The native packages the build compiled are the committed pins (the
+      # workspace's and the project's Package.resolved); flutter build clones
+      # them into build/ios/SourcePackages.
+      - name: Check the iOS build's native pins
+        run: python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages
 
       # A per-PR proof of the iOS SDK floor App Store Connect enforces; the
       # TestFlight archive is checked the same way, but only on a tag.

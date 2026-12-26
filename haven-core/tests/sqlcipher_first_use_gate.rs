@@ -14,10 +14,8 @@
 //!   not run before the open and has run after it. It fails, every time, for an
 //!   opener that lost its gate call. For the three stores it also drives an open
 //!   that fails AT `SQLite` and still finds the gate run, so the call comes
-//!   first. It does not see `CircleStorage::migrate_to_encrypted`'s own call
-//!   (private, and always behind `CircleStorage::new`'s), nor an opener nobody
-//!   added to the table below — `scripts/ci/check_sqlcipher_first_use_gate.sh`
-//!   holds both by their source text.
+//!   first. It does not see an opener nobody added to the table below, which
+//!   `scripts/ci/check_sqlcipher_first_use_gate.sh` holds by its source text.
 //! * `every_store_opened_as_the_process_starts_opens` opens sixteen stores at
 //!   once as this process's first contact with `SQLite`: they all open, and none
 //!   deadlocks on the gate. It never touches `SQLite` in any other test of this
@@ -107,16 +105,12 @@ const EVERY_OPENER: &[Opener] = &[
         open: |dir| CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), Some(RAW_KEY)).is_ok(),
         opens: true,
     },
-    // `migrate_to_encrypted`: afterwards the file no longer opens without a key.
+    // A file its key cannot read is refused, never read without the key.
     Opener {
-        name: "the circle store, migrating an unencrypted file",
+        name: "the circle store, keyed, over an unencrypted file",
         laid_down_by: Some("the circle store, no key"),
-        open: |dir| {
-            let path = dir.join(CIRCLES_DB_FILENAME);
-            CircleStorage::new(&path, Some(RAW_KEY)).is_ok()
-                && CircleStorage::new(&path, None).is_err()
-        },
-        opens: true,
+        open: |dir| CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), Some(RAW_KEY)).is_ok(),
+        opens: false,
     },
     Opener {
         name: "the tile cache",
