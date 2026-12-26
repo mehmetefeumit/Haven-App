@@ -80,6 +80,19 @@ readonly STEP_CAP_OVER_DEADLINE=10
 # self-test re-adds them from the workflow text, so the two cannot drift.
 readonly TEMPLATE_FIXED_CAPS=66
 readonly BUILD_INFO_SCHEMA=1
+# What android-build.yml's Build step is capped at (the self-test ties the two)
+# and what a shard can take of it: a cold build for its first env (the longest
+# of 15 in runs 51817294543, 51691257989 and 51524942587), as much again for
+# each other env, because what its Dart half alone takes is not measured yet, a
+# warm build for every further APK of an env (build_apk_with_retry.sh's 33-61 s)
+# and that script's retry budget.
+readonly BUILD_STEP_CAP_SECS=1800
+readonly BUILD_COLD_SECS=684 BUILD_WARM_SECS=61 BUILD_RETRY_SECS=180
+# The bounds on the failure diagnostics' adb calls: each one, and all together.
+# A wedged guest answers none, and `finish` must still reach its staging, or a
+# red lane loses every capture. Not readonly: the self-test shortens them.
+DIAG_CALL_SECS=30
+DIAG_BUDGET_SECS=240
 
 die() { echo "lane.sh: $*" >&2; exit 2; }
 note() { echo "lane.sh: $*" >&2; }
@@ -229,18 +242,31 @@ emulator_options_of() {
 
 cmd_plan() {
   require_valid
-  # At most two build shards, halved by APK count over the rows sorted by env,
-  # so rows of one env are built together and `build` clears its Dart outputs
-  # as seldom as it can. Each lane carries its shard: it downloads that shard's
-  # APKs and nothing else.
-  local assign
+  # At most two build shards, halved by APK count over the rows sorted by
+  # receive path and env, so rows of one env are built together and `build`
+  # clears its Dart outputs as seldom as it can. Each lane carries its shard:
+  # it downloads that shard's APKs and nothing else.
+  local assign refused
   assign="$(jq -c '
     ([.lanes[].apks | length] | add) as $total
-    | reduce (.lanes | sort_by(.env, .id))[] as $l ({before: 0, out: []};
+    | reduce (.lanes | sort_by(.env.HAVEN_LIVE_SYNC, .env, .id))[] as $l ({before: 0, out: []};
         ($l.apks | length) as $n
         | .out += [{id: $l.id, shard: ((2 * .before + $n) / $total | ceil | tostring)}]
         | .before += $n)
     | .out' "${MANIFEST}")"
+  # A shard that outgrew the Build step's cap is refused here, not by a CI
+  # timeout. So is one that mixes the receive paths: no define is read back
+  # from an APK, and a lane whose APK kept the other row's would still run.
+  refused="$(jq -r --argjson assign "${assign}" --argjson cap "${BUILD_STEP_CAP_SECS}" \
+    --argjson cold "${BUILD_COLD_SECS}" --argjson warm "${BUILD_WARM_SECS}" --argjson retry "${BUILD_RETRY_SECS}" '
+    INDEX(.lanes[]; .id) as $rows | $assign | group_by(.shard)[]
+    | .[0].shard as $shard | map($rows[.id]) as $r
+    | ($r | map(.env) | unique | length) as $envs | ($r | map(.apks | length) | add) as $apks
+    | ($envs * $cold + ($apks - $envs) * $warm + $retry) as $worst
+    | (if $worst > $cap then "build shard \($shard): \($apks) APK(s) of \($envs) env(s) can take \($worst) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)" else empty end),
+      (if ($r | map(.env.HAVEN_LIVE_SYNC) | unique | length) > 1 then "build shard \($shard) mixes HAVEN_LIVE_SYNC values, and nothing reads a define back from an APK" else empty end)
+  ' "${MANIFEST}")"
+  [[ -z "${refused}" ]] || die "${refused}"
   local id row lanes='[]' entry
   while IFS= read -r id; do
     row="$(row_of "${id}")"
@@ -538,52 +564,64 @@ diag_slice() {
       free -h || true
       echo
       echo "=== adb devices -l (after reconnect attempt) ==="
-      adb devices -l || true
+      diag_adb devices -l || true
       ;;
     clock)
       echo
       echo "=== host vs device clock (the lane's own subject) ==="
       echo "host   $(date -u +%s)"
-      echo "device $(adb shell date -u +%s 2>/dev/null | tr -dc '0-9')"
+      echo "device $(diag_adb shell date -u +%s 2>/dev/null | tr -dc '0-9')"
       echo
       echo "=== automatic-time settings (must both read 0) ==="
-      echo "auto_time      $(adb shell settings get global auto_time 2>/dev/null | tr -d '\r')"
-      echo "auto_time_zone $(adb shell settings get global auto_time_zone 2>/dev/null | tr -d '\r')"
+      echo "auto_time      $(diag_adb shell settings get global auto_time 2>/dev/null | tr -d '\r')"
+      echo "auto_time_zone $(diag_adb shell settings get global auto_time_zone 2>/dev/null | tr -d '\r')"
       ;;
     services)
       echo
       echo "=== running services (app slice) ==="
-      adb shell dumpsys activity services com.oblivioustech.haven || true
+      diag_adb shell dumpsys activity services com.oblivioustech.haven || true
       ;;
     appops)
       echo
       echo "=== appops location slice ==="
-      adb shell cmd appops get com.oblivioustech.haven || true
+      diag_adb shell cmd appops get com.oblivioustech.haven || true
       ;;
     location-provider)
       echo
       echo "=== location provider state ==="
-      adb shell cmd location is-location-enabled || true
+      diag_adb shell cmd location is-location-enabled || true
       ;;
     location-permissions)
       echo
       echo "=== location permission state ==="
-      adb shell dumpsys package com.oblivioustech.haven \
+      diag_adb shell dumpsys package com.oblivioustech.haven \
         | grep -E 'ACCESS_(FINE|COARSE|BACKGROUND)_LOCATION' || true
       ;;
     network)
       echo
       echo "=== airplane mode ==="
-      adb shell settings get global airplane_mode_on || true
+      diag_adb shell settings get global airplane_mode_on || true
       echo
       echo "=== active default network ==="
-      adb shell dumpsys connectivity 2>/dev/null | head -30 || true
+      diag_adb shell dumpsys connectivity 2>/dev/null | head -30 || true
       echo
       echo "=== host iptables OUTPUT ==="
       sudo iptables -L OUTPUT -n -v --line-numbers || true
       ;;
     *) die "unknown diag slice '$1'" ;;
   esac
+}
+
+# diag_adb <args...> — the diagnostics' only way to the device: bounded by
+# DIAG_CALL_SECS and by what is left of the diagnostics' budget, and a call
+# that did not answer is recorded in a file, since a slice may filter or
+# discard its output.
+diag_adb() {
+  local left=$(( DIAG_DEADLINE - SECONDS )) rc=0
+  (( left < DIAG_CALL_SECS )) || left="${DIAG_CALL_SECS}"
+  if (( left > 0 )); then timeout -k 5 "${left}" adb "$@" || rc=$?; else rc=124; fi
+  (( rc != 124 && rc != 137 )) || echo "no answer in time: adb $*" >> "${STATE}/diag.timeouts"
+  return "${rc}"
 }
 
 # diag_text <row> <adb state> <device state> — the row's slices, in its order.
@@ -599,20 +637,29 @@ capture_diag() {
   local row="$1" dir sdk adb_state=absent device_state=none devices="" rc=0
   dir="$(jq -r '.logs[0]' <<<"${row}")"
   mkdir -p "${dir}" "${STATE}"
+  rm -f "${STATE}/diag.timeouts"
+  DIAG_DEADLINE=$(( SECONDS + DIAG_BUDGET_SECS ))
   # `adb` reaches PATH only through the emulator action; when it never ran,
   # resolve it from the SDK and say in fixed words which case this is.
   sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "${sdk}" ]]; then PATH="${sdk}/platform-tools:${PATH}"; fi
   if command -v adb >/dev/null 2>&1; then adb_state=resolved; fi
   if [[ "${adb_state}" == resolved ]]; then
-    adb reconnect offline >/dev/null 2>&1 || true
-    devices="$(adb devices 2>/dev/null || true)"
+    diag_adb reconnect offline >/dev/null 2>&1 || true
+    devices="$(diag_adb devices 2>/dev/null || true)"
   fi
   if grep -qE '^[^[:space:]]+[[:space:]]+[a-z]+$' <<<"${devices}"; then
     device_state=present
-    timeout 60 adb wait-for-device || true
+    diag_adb wait-for-device || true
   fi
-  diag_text "${row}" "${adb_state}" "${device_state}" > "${dir}/diag.log" 2>&1 || true
+  {
+    diag_text "${row}" "${adb_state}" "${device_state}"
+    if [[ -s "${STATE}/diag.timeouts" ]]; then
+      echo
+      echo "=== adb calls that did not answer ==="
+      cat "${STATE}/diag.timeouts"
+    fi
+  } > "${dir}/diag.log" 2>&1 || true
   diag_scan "${dir}/diag.log" "${STATE}/diag.ndjson" || rc=$?
   if (( rc == 1 )); then
     echo "diag withheld: log-privacy gate tripped" > "${dir}/DIAG_LEAK.txt"
@@ -782,9 +829,9 @@ self_test() {
   # The migrating rows and their old workflows, from the guard that freezes
   # those files; COMPARED cases run for each.
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
-  migrating="$(awk '$3 != "retired" { print $1 "\t" $2 }' <<<"${frozen}")"
+  migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=8
-  local -r SELF_TEST_CASES=$(( 121 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 132 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -894,7 +941,7 @@ self_test() {
     # The failure diagnostics, and the belt.
     want="$(run_text "$(step_text "${old}" 'name: Capture host [+] emulator diagnostics')" | awk '/^\{$/ { f = 1; next } /^\} > / { exit } f')"
     [[ -z "${want}" ]] || want="$(PATH="${tmp}/stub:${PATH}" adb_state=resolved device_state=present bash -c "${want}" 2>&1)"
-    got="$(PATH="${tmp}/stub:${PATH}"; diag_text "${row}" resolved present 2>&1)"
+    got="$(PATH="${tmp}/stub:${PATH}"; DIAG_DEADLINE=$(( SECONDS + 600 )); diag_text "${row}" resolved present 2>&1)"
     same "failure diagnostics" "${want}" "${got}"
     want="$(run_text "$(step_text "${old}" 'name: Restore ')")"
     want="belt: $(PATH="${tmp}/stub:${PATH}" bash -c "${want}" 2>&1)"
@@ -983,6 +1030,14 @@ self_test() {
   [[ "${sum}" == "${TEMPLATE_FIXED_CAPS}" ]] \
     && ok "TEMPLATE_FIXED_CAPS (${TEMPLATE_FIXED_CAPS}) is the lane workflow's fixed step caps" \
     || bad "TEMPLATE_FIXED_CAPS is ${TEMPLATE_FIXED_CAPS} but the lane workflow's fixed step caps sum to ${sum}"
+  # step_cap <workflow> <step name> — that step's cap in minutes.
+  step_cap() { sed -n "/^      - name: $2\$/,/^      - /s/^        timeout-minutes: \([0-9]*\).*/\1/p" "${REPO_ROOT}/.github/workflows/$1"; }
+  [[ "$(step_cap android-build.yml "Build the shard's APKs")" == "$(( BUILD_STEP_CAP_SECS / 60 ))" ]] \
+    && ok "BUILD_STEP_CAP_SECS is the Build step's cap" || bad "BUILD_STEP_CAP_SECS is ${BUILD_STEP_CAP_SECS} but android-build.yml caps the Build step at $(step_cap android-build.yml "Build the shard's APKs") min"
+  # Staging and both scans took 64 s in a red run (51889295690); half the cap
+  # is left to them.
+  (( DIAG_BUDGET_SECS + 5 <= $(step_cap e2e-android-lanes.yml "Finish the lane") * 30 )) \
+    && ok "the diagnostics may take at most half of finish's cap" || bad "the diagnostics' ${DIAG_BUDGET_SECS} s leave finish's cap too little for staging"
 
   # A fixture tree: a git repo holding two targets and one runner.
   local root="${tmp}/root"
@@ -1119,6 +1174,24 @@ EOF
   seen="$(run4 plan 2>&1 | sed -n 's/^build_shards=//p')"
   [[ "$(jq -c 'map(.lanes)' <<<"${seen}")" == '["fc fd","fa fb"]' ]] \
     && ok "the shards halve the APKs, rows of one env together" || bad "the shards are ${seen}"
+  # plan refuses what the shards were not argued for. Six rows of six envs are
+  # three cold builds a shard; one env fits 16 APKs and not 17; three rows
+  # whose receive path changes inside a shard are never built together.
+  echo 'readonly PINNED_LANE_IDS="fa fb fc fd fe ff"' > "${root}/scripts/ci/pins6.sh"
+  echo 'readonly PINNED_LANE_IDS="fa fb fc"' > "${root}/scripts/ci/pins3.sh"
+  plan_as() { env HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/$1.sh" HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="$2" bash "${self}" plan; }
+  local k
+  for k in {1..17}; do touch "${root}/haven/integration_test/n${k}_test.dart"; done
+  many() { fx ".lanes[0].drive[0].argv = [\"tooling/e2e/ci/run-fixture.sh\"] | .lanes[0].apks = [range(1; $1 + 1) | {target: \"integration_test/n\(.)_test.dart\"}]"; }
+  expect_rc 0 "a shard of 16 APKs of one env plans" -- plan_as pins "$(many 16)"
+  expect_rc 2 "a shard of 17 APKs is refused" -- plan_as pins "$(many 17)"
+  expect_rc 2 "a shard of three envs is refused" -- plan_as pins6 \
+    "$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc","fd","fe","ff") | . as $id | $l + {id: $id} | .env.HAVEN_FX = $id]')"
+  local mixed
+  mixed="$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc") | . as $id | $l + {id: $id} | .env.HAVEN_LIVE_SYNC = (if $id == "fa" then "false" else "true" end)]')"
+  expect_rc 2 "a shard of both receive paths is refused" -- plan_as pins3 "${mixed}"
+  [[ "$(plan_as pins "$(many 17)" 2>&1)" == *"over the 30 min cap of android-build.yml's Build step"* && "$(plan_as pins3 "${mixed}" 2>&1)" == *"mixes HAVEN_LIVE_SYNC"* ]] \
+    && ok "and each refusal names its reason" || bad "a shard's refusal does not name its reason"
   cat > "${root}/tooling/e2e/ci/build-integration-apks.sh" <<'EOF'
 #!/usr/bin/env bash
 [[ -e build/app/kept ]] && app=kept || app=clean
@@ -1271,6 +1344,25 @@ EOF
   rm -f "${tmp:?}/diag-argv"
   expect_rc 0 "finish after a passed drive" -- finish_in_process
   [[ ! -e "${tmp}/diag-argv" ]] && ok "captures no diagnostics" || bad "a passed drive captured diagnostics"
+
+  # 5c. A guest that answers `adb devices` and nothing after it. With every
+  # slice listed, no call runs to its own end, the later ones are not even
+  # started, each is named, and the captures are staged.
+  printf '%s\n' '#!/usr/bin/env bash' 'if [[ "$*" == devices ]]; then printf "emulator-5554\tdevice\n"; exit; fi' \
+    'echo x >> "${ADB_LOG}.started"; sleep 20; echo x >> "${ADB_LOG}.ended"' > "${tmp}/stub/adb"
+  stage_fixture
+  echo 1 > "${tmp}/state/drive.rc"
+  m0="$(fx ".lanes[0].diag = $(jq -nc '$ARGS.positional' --args ${KNOWN_DIAG})")"
+  export ADB_LOG="${tmp}/adb"
+  DIAG_CALL_SECS=1 DIAG_BUDGET_SECS=3 PATH="${tmp}/stub:${PATH}" ANDROID_HOME="" ANDROID_SDK_ROOT="" \
+    expect_rc 0 "finish ends with a guest that never answers" -- finish_in_process
+  [[ -s "${ADB_LOG}.started" && ! -e "${ADB_LOG}.ended" ]] \
+    && ok "no adb call outlives its bound" || bad "an adb call of the diagnostics is not bounded"
+  local unanswered
+  unanswered="$(grep -c '^no answer in time: adb ' "${fxlogs}/diag.log" || true)"
+  (( unanswered > $(grep -c . "${ADB_LOG}.started") )) && grep -qxF 'no answer in time: adb shell cmd appops get com.oblivioustech.haven' "${fxlogs}/diag.log" \
+    && ok "nor all of them theirs, and the diagnostics name each that did not answer" || bad "the diagnostics name ${unanswered} unanswered call(s) and do not stop at their budget"
+  [[ "$(staged)" == *drive.log* ]] && ok "and the captures are staged" || bad "a guest that never answers cost the captures: $(staged)"
 
   # 6. judge: pass only on a passed drive and a clean finish; the label is
   # closed and the record carries nothing else.
