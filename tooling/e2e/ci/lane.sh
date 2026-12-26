@@ -1286,7 +1286,7 @@ self_test() {
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=11
-  local -r SELF_TEST_CASES=$(( 280 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 283 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1852,13 +1852,21 @@ EOF
   write_info .
   [[ "$(host_tools '{"infra":["local-blossom","strfry"]}')" == "haven-local-blossom ${REPO_ROOT}/tooling/e2e/local-blossom/target/release/haven-local-blossom" ]] \
     && ok "the media server's row needs its binary, where start-local-blossom.sh looks" || bad "the media server's binary is not asked for"
-  # What the start scripts run is what prepare installs, and with
-  # HAVEN_E2E_PREBUILT they build nothing in its place.
-  local prebuilt_ok=1
-  for c in "start-wire-proxy.sh haven-wire-proxy" "start-wire-proxy.sh haven-wire-planes" "start-local-blossom.sh haven-local-blossom"; do
-    grep -q '^[^#]*HAVEN_E2E_PREBUILT' "${REPO_ROOT}/tooling/e2e/ci/${c% *}" && grep -q "^[^#]*${c#* }" "${REPO_ROOT}/tooling/e2e/ci/${c% *}" || prebuilt_ok=0
-  done
-  (( prebuilt_ok )) && ok "the start scripts take the binaries prepare installs" || bad "a start script does not take the binary prepare installs"
+  # With HAVEN_E2E_PREBUILT a start script runs what prepare installed or
+  # nothing: without it, it refuses and names the file, and builds none.
+  local bare="${tmp}/bare" path
+  mkdir -p "${bare}/tooling/e2e/ci" "${bare}/bin"
+  cp "${LANE_DIR}"/start-{wire-proxy,local-blossom}.sh "${bare}/tooling/e2e/ci/"
+  printf '#!/usr/bin/env bash\necho cargo >> "%s"\n' "${bare}/built" > "${bare}/bin/cargo"
+  chmod +x "${bare}/bin/cargo"
+  while IFS='|' read -r c path; do
+    # shellcheck disable=SC2086
+    PATH="${bare}/bin:${PATH}" HAVEN_E2E_PREBUILT=1 HAVEN_WIRE_PROXY_RUN_DIR="${bare}" expect_rc 2 "${c%% *} with no installed binary" -- bash "${bare}/tooling/e2e/ci/"${c}
+    grep -qF "${path}" "${tmp}/out" && [[ ! -e "${bare}/built" ]] && ok "names it and builds nothing" || bad "it built one, or said: $(tail -1 "${tmp}/out")"
+  done <<'EOF'
+start-wire-proxy.sh|local-relay/target/release/haven-wire-proxy
+start-local-blossom.sh 3000 --profile primal|local-blossom/target/release/haven-local-blossom
+EOF
   m0="${m_plain}"
   mv "${in}/android-apks-fx/a_test.apk" "${tmp}/held.apk"
   expect_rc 2 "refused: a missing APK" -- verify

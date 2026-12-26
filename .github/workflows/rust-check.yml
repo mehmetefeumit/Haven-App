@@ -403,7 +403,8 @@ jobs:
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 331 green runs, 2026-11-08..12-17 (run 44493910305), took 4.6 min; 20
-    # is over four times that.
+    # is over four times that, which leaves room for the lanes' release builds
+    # (its last build step), added since.
     timeout-minutes: 20
     outputs:
       e2e_tools_sha256: ${{ steps.publish.outputs.tools }}
