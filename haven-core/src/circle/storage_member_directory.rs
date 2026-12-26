@@ -59,6 +59,7 @@ use rusqlite::{params, OptionalExtension as _};
 
 use super::error::{CircleError, Result};
 use super::storage::CircleStorage;
+use crate::log_alias::{self, PeerPubkey};
 
 /// Seconds per day — the bucket width every stored day in this table uses.
 const SECS_PER_DAY: i64 = 86_400;
@@ -172,10 +173,7 @@ impl DirectoryRowState {
 }
 
 /// One row of `member_directory`, as the picker reads it.
-///
-/// `Debug` is derived: every field is either a public key or a day bucket, and
-/// no name, circle or secret is present to redact.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
     /// Lowercase-hex Nostr identity key (`Member.id`, never the MLS leaf
     /// signature key).
@@ -187,6 +185,17 @@ pub struct DirectoryEntry {
     /// Unix second from which the row is purged, or [`DIRECTORY_PURGE_NEVER`]
     /// while the person is a current co-member.
     pub purge_after: i64,
+}
+
+/// The key renders as a per-process handle, so two rows stay apart in a failed
+/// assertion; the day and the purge instant are absolute dates (Rule 15).
+impl std::fmt::Debug for DirectoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectoryEntry")
+            .field("pubkey", &log_alias::peer(PeerPubkey(&self.pubkey_hex)))
+            .field("tier", &self.tier)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CircleStorage {
@@ -528,6 +537,20 @@ mod tests {
     /// Day 20 000 (2024-10-04) as unix seconds — an ordinary present-day clock.
     const DAY: i64 = 20_000;
     const DAY_START: i64 = DAY * SECS_PER_DAY;
+
+    #[test]
+    fn directory_entry_debug_redacts_the_key_and_both_dates() {
+        const ALICE: &str = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+        let entry = DirectoryEntry {
+            pubkey_hex: ALICE.to_owned(),
+            tier: DirectoryTier::Current,
+            // Seven digits: a five-digit day can occur inside a random
+            // six-hex handle.
+            last_shared_day: 2_041_793,
+            purge_after: 1_764_021_600,
+        };
+        crate::assert_debug_redacted!(entry, "DirectoryEntry", &[ALICE, "2041793", "1764021600"]);
+    }
 
     fn union(pubkeys: &[&str]) -> Vec<String> {
         pubkeys.iter().map(|p| (*p).to_string()).collect()
