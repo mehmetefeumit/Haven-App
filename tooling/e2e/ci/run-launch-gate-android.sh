@@ -117,18 +117,17 @@
 #      never attached its shared storage, or another process's "isn't
 #      responding" or "keeps stopping" dialog held the picker's or uCrop's
 #      focus, held focus when one of Haven's screens' windows closed or after
-#      a launch `am start -W` did not report ok, or adb did not answer the
-#      process read after such a launch or a leg's closing read of the crash
-#      evidence — nothing about the app is known
+#      a launch `am start -W` did not report ok, or adb did not answer a
+#      leg's closing read of the crash evidence — nothing about the app is known
 #   4  the upgrade source: the previous release itself failed before the
 #      candidate was installed. With crash evidence of it, yank it in
 #      scripts/ci/launch_gate_yanked_releases.txt; without, the cause is
 #      unproven, and this run alone is no reason to yank it
 #
-# `Status: ok` from `am start -W` is the only proof that a launch drew a frame.
-# Anything else ends the run red, never retried, after one read each of the
-# process, its activity events, the screen and the input focus, which say how
-# far the launch got and never excuse it.
+# `Status: ok` from `am start -W` is the only proof the gate accepts that a launch
+# drew a frame. Anything else ends the run red, never retried, after one read
+# each of the process, its activity events, the screen and the input focus,
+# which say how far the launch got and never excuse it.
 #
 # One `::error::` line names the leg, the state reached, the last observation
 # (visible keys, foreground package, EditText count), the evidence since the
@@ -455,8 +454,8 @@ launch_failed() {
   observe "${arb}" || true
   pp_focused "${DEVICE}" "${PRIV}"
   words="no proof that the app came up: ${did}; its process: ${app}; its furthest activity event: ${furthest}; input focus $(_pp_focus_words "${PP_FOCUSED}")"
-  [[ -n "${pid}" ]] \
-    || verdict 3 "${words}. Without an answer about the process nothing about Haven is known; re-run"
+  # An unread process decides nothing: a Haven that starves the device can lose
+  # that one read, and the EXIT trap knows a device that is really gone.
   case "${PP_FOCUSED}" in
     window:not-responding-ours|window:app-error-ours) ;;
     window:not-responding-*|window:app-error-*)
@@ -1292,7 +1291,7 @@ finish() {
 # deadline is a count of device calls and every verdict comes from what the
 # stub shows, never from how fast this machine runs it.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=190
+readonly SELF_TEST_FIXTURES=198
 readonly ST_NAME='Quiet Wanderer Fixture'
 # What a picker thumbnail's description says in the stub: a date, which no
 # transcript or summary may carry.
@@ -1709,9 +1708,10 @@ case "${1:-}" in
     cp "${apk}" "${S}/apk.$(get pidseq).$RANDOM"; put installed "${apk}"
     echo "Performing Streamed Install"; echo "Success"; exit 0 ;;
   logcat)
-    # STUB_CRASH_UNREAD_FROM=<n>: adb fails the crash buffer's read from
-    # launch number n on.
+    # STUB_CRASH_UNREAD_FROM=<n>, STUB_EVENTS_UNREAD_FROM=<n>: adb fails that
+    # buffer's read from launch number n on.
     if [[ "$*" == *' crash' && -n "${STUB_CRASH_UNREAD_FROM:-}" ]] && (( $(get launches) >= STUB_CRASH_UNREAD_FROM )); then exit 1; fi
+    if [[ "$*" == *' events' && -n "${STUB_EVENTS_UNREAD_FROM:-}" ]] && (( $(get launches) >= STUB_EVENTS_UNREAD_FROM )); then exit 1; fi
     case "$*" in
       "logcat -b all -c") : > "${S}/crash.log"; : > "${S}/events.log" ;;
       "logcat -d -b crash") cat "${S}/crash.log" ;;
@@ -1999,6 +1999,11 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _scenario "a previous release whose crash evidence cannot be read is rc 4" 4 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=3 STUB_CRASH_UNREAD_FROM=3
   _has "…with the unread evidence said" "the crash evidence was not read, so a crash is not ruled out"
   _lacks "…and no advice to yank it" "yank it in"
+  _scenario "a previous release whose activity events cannot be read is rc 4" 4 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=3 STUB_EVENTS_UNREAD_FROM=3
+  _has "…with the unread events said, not taken as none" "its furthest activity event: unread (adb gave no answer)"
+  _has "…and an ANR, which only they hold, not ruled out" "the crash evidence was not read, so a crash is not ruled out"
+  _scenario "a previous release whose process cannot be read after a launch without an answer is rc 4" 4 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=3 STUB_PID_SILENT=1
+  _lacks "…and no advice to yank it" "yank it in"
   # The candidate's launches: only `Status: ok` passes one, whatever else is
   # seen of the app.
   _scenario "a candidate whose first launch never answers is a product failure" 1 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=1
@@ -2017,10 +2022,13 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _scenario "another app's \"isn't responding\" dialog after a launch without an answer is infrastructure" 3 setup-held map \
     STUB_LAUNCH=hang "STUB_LAUNCH_FOCUS=Application Not Responding: com.google.android.apps.nexuslauncher"
   _has "…named as such" "input focus on another app's \"isn't responding\" dialog. The device is struggling, which says nothing about Haven; re-run"
-  _scenario "a process read adb does not answer after a launch without an answer is infrastructure" 3 setup-held map STUB_LAUNCH=hang STUB_PID_SILENT=1
-  _has "…named as such" "its process: unread (adb gave no answer)"
+  # A Haven that starves the device can lose that one read, so it excuses nothing.
+  _scenario "a process read adb does not answer after a launch without an answer is still a product failure" 1 setup-held map STUB_LAUNCH=hang STUB_PID_SILENT=1
+  _has "…with the unread process said" "its process: unread (adb gave no answer)"
   # A leg passes only on crash evidence that was read.
   _scenario "a leg whose crash evidence cannot be read is infrastructure, never a pass" 3 setup-held map STUB_CRASH_UNREAD_FROM=1
+  _has "…named as such" "adb did not answer the read of the crash evidence at the end of the leg"
+  _scenario "a leg whose ANR is in events that cannot be read is infrastructure, never a pass" 3 setup-held map STUB_ANR=1 STUB_EVENTS_UNREAD_FROM=1
   _has "…named as such" "adb did not answer the read of the crash evidence at the end of the leg"
   # (20) A process replaced mid-journey.
   _scenario "a pid change mid-journey is a product failure" 1 setup-held map STUB_PID_FLIP=1
@@ -2049,6 +2057,7 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _scenario "a versionCode unchanged by the upgrade is a product failure" 1 setup-held map STUB_VC_UNCHANGED=1
   # (35) The device going away.
   _scenario "a device that goes offline is infrastructure" 3 setup-held map STUB_OFFLINE_AT_LAUNCH=1
+  _has "…known by the device's own state, not by the unread process" "emulator-5554 went offline (no proof that the app came up: "
   # (36) Another app holding the screen.
   _scenario "a foreign window until the deadline is a product failure naming it" 1 setup-held map \
     STUB_FOREIGN=com.android.permissioncontroller \

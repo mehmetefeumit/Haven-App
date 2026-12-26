@@ -3184,9 +3184,9 @@ jobs:
       # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
       # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
       # job's 11 fixtures, one a full healthy run, add ~4.5% (measured locally,
-      # 2026-12-04: 795 s in all), ~515 s at that worst, and the 13 scenarios of
-      # a launch or a crash read that gets no good answer ~7% more CPU (locally,
-      # 2026-12-26), ~550 s: still ~1.3x under 12.
+      # 2026-12-04: 795 s in all), ~515 s at that worst, and the 16 scenarios of
+      # a launch or a crash read that gets no good answer ~8% more CPU (scaled
+      # from 13 of them, ~7% locally, 2026-12-26), ~555 s: still ~1.3x under 12.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12
