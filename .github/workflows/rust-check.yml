@@ -225,10 +225,13 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
 
+      # `--no-fail-fast` here and in every other Rust test run: cargo otherwise
+      # stops at the first test binary that fails, and its failure hides those
+      # of every binary after it.
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test --tests 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+          cargo test --tests --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
 
       # The three examples (the upgrade-fixture writer and the mixed-version
       # pair), as plain binaries: `--tests` builds none, and `cargo test
@@ -360,7 +363,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/rust-builder-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/rust-builder-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -447,7 +450,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/e2e-tooling-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/e2e-tooling-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -488,7 +491,7 @@ jobs:
         working-directory: tooling/e2e/local-blossom
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee "${RUNNER_TEMP}/local-blossom-cargo-test.log"
+          cargo test --locked --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/local-blossom-cargo-test.log"
 
       - name: Scan the local-blossom test transcript for identifiers
         if: ${{ !cancelled() && steps.build-scanner.outcome == 'success' }}
@@ -561,7 +564,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/logscan-tooling-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/logscan-tooling-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -917,7 +920,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/soak-tooling-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/soak-tooling-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
