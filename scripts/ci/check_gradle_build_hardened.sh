@@ -220,12 +220,10 @@ check_builders() {
     # Into a variable, then a here-string: a `grep -q` at the end of a pipe
     # exits on its first match, the grep feeding it dies of SIGPIPE on a large
     # script, and pipefail turns a found build into "not a builder".
-    code="$(grep -vE '^[[:space:]]*#' "${f}" | grep -v -- '--self-test' || true)"
+    # A script's self_test() names builds it only imitates.
+    code="$(sed '/^self_test() {$/,/^}/d' "${f}" | grep -vE '^[[:space:]]*#' | grep -v -- '--self-test' || true)"
     grep -qE 'build_apk_with_retry[.]sh|(^|&&|\()[[:space:]]*flutter build (apk|appbundle)' <<<"${code}" || continue
     known=0
-    # Not in BUILDERS, or `lane.sh drive` would read as a build: its one build,
-    # `lane.sh build`, is a site of its own above.
-    [[ "${base}" != lane.sh ]] || known=1
     for b in "${BUILDERS[@]}"; do [[ "${base}" == "${b}" ]] && known=1; done
     (( known )) && continue
     if grep -qE "^[[:space:]]*#[[:space:]]*${EXEMPT_TOKEN}[[:space:]]*[^[:space:]]" "${f}"; then continue; fi
@@ -413,7 +411,7 @@ check_repo() { # $1 = workflow dir, $2 = tooling dir
 # Self-test: hermetic workflow fixtures in a temp dir. Each negative differs
 # from the positive by exactly the property under test.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=43
+readonly SELF_TEST_FIXTURES=44
 
 emit_fetch() {
   cat <<EOF
@@ -692,10 +690,11 @@ $(emit_flutter)
     printf 'echo "filler line that names no build at all, only to make the script large"\n%.0s' $(seq 3500); } > "${d}/tooling/e2e/ci/build-new-apk.sh"
   (( $(stat -c %s "${d}/tooling/e2e/ci/build-new-apk.sh") > 250000 )) || { echo "SELF-TEST FAIL: the large builder fixture is too small" >&2; failures=1; }
   _case "a large tooling builder missing from BUILDERS" 1 "${d}" "C7"
-  # CONTROL: the same words in lane.sh, whose `build` is a listed site.
-  mv "${d}/tooling/e2e/ci/build-new-apk.sh" "${d}/tooling/e2e/ci/lane.sh"
-  _case "lane.sh reaching the wrapper passes" 0 "${d}"
-  rm "${d}/tooling/e2e/ci/lane.sh"
+  # CONTROL: the build named by the script's self_test() alone.
+  printf '#!/usr/bin/env bash\nself_test() {\n  cp stub scripts/ci/build_apk_with_retry.sh\n}\nself_test\n' > "${d}/tooling/e2e/ci/build-new-apk.sh"
+  _case "a tooling script whose self_test names the wrapper passes" 0 "${d}"
+  printf 'bash scripts/ci/build_apk_with_retry.sh\n' >> "${d}/tooling/e2e/ci/build-new-apk.sh"
+  _case "a build after self_test, outside BUILDERS" 1 "${d}" "C7"
   # CONTROL: the unlisted script saying why CI never reaches its build.
   printf '#!/usr/bin/env bash\n# %s a local fallback; CI stages the lane'"'"'s APK.\nflutter build apk --debug\n' "${EXEMPT_TOKEN}" > "${d}/tooling/e2e/ci/build-new-apk.sh"
   _case "a tooling build CI never reaches, said so with a reason, passes" 0 "${d}"

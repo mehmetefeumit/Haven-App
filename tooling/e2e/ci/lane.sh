@@ -1025,7 +1025,7 @@ self_test() {
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=10
-  local -r SELF_TEST_CASES=$(( 200 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 202 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1496,6 +1496,7 @@ EOF
     && ok "a row whose APK another has built costs its shard nothing" || bad "eight rows of one APK make $(shards_as pinsr8 "$(rows 8 .)")"
   cat > "${root}/tooling/e2e/ci/build-integration-apks.sh" <<'EOF'
 #!/usr/bin/env bash
+[[ "$*" != *"${FAIL_BUILD_WITH:-never}"* ]] || exit 7
 [[ -e build/app/kept ]] && app=kept || app=clean
 [[ -e .dart_tool/flutter_build/kept ]] && dart=kept || dart=clean
 [[ -e build/rust_lib_haven/kept ]] && rust=kept || rust=clean
@@ -1517,6 +1518,9 @@ clean clean kept live=false --dart-define=HAVEN_FX_LAT=-1.5 integration_test/a_t
   mkdir -p "${b4}/e2e-host-tools" && cp "${in}/e2e-host-tools/haven-logscan" "${b4}/e2e-host-tools/"
   expect_rc 0 "prepare accepts what build wrote" -- run4 __verify fc "${b4}"
   expect_rc 0 "and what it copied" -- run4 __verify fd "${b4}"
+  FAIL_BUILD_WITH=HAVEN_FX_LAT expect_rc 7 "a row whose build fails, fails the shard" -- run4 build "${tmp}/b4-failed" fa fc
+  [[ -e "${tmp}/b4-failed/android-apks-fa" && ! -e "${tmp}/b4-failed/android-apks-fc" ]] \
+    && ok "and another env's APK does not stand in for the one it did not build" || bad "the failed row left $(ls "${tmp}/b4-failed" | tr '\n' ' ')"
 
   # 4. drive: the runner's exit code, its argv and env, under the row's
   # deadline.
