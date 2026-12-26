@@ -439,6 +439,8 @@ reaper e2e-integration.yml::e2e_integration nine targets, each a full run-single
 reaper e2e-relay-management.yml::e2e_relay_management five targets over two runner invocations, each target up to two run-single-avd-scenario.sh runs; the deadline reaps a degraded run, the per-target drive timeout names a hung target
 reaper e2e-background-catchup.yml::e2e_background_catchup three phase drives, a guest reboot and marker waits; sized from measurement, the per-phase drive timeout names a hung phase
 reaper e2e-android-lanes.yml::lane-background-catchup the same runner and deadline as a tooling/e2e/lanes.json row
+reaper e2e-android-lanes.yml::lane-integration the same runner and deadline as a tooling/e2e/lanes.json row
+reaper e2e-android-lanes.yml::lane-relay-management the same two invocations and deadline as a tooling/e2e/lanes.json row
 
 unit tooling/e2e/ci/run-integration-tests.sh
 strfry run_one#1/bash:start-strfry.sh#1 charge @ times ARGC

@@ -759,7 +759,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 ### 8.7 Phase 4, batch 3 as built: a second relay, the egress guard, several APKs (2026-12-26)
 
-`kp-rotation`, `location-provider-toggle` and `background-catchup` run beside their old workflows, on the terms of §8.6; where the two sections give different numbers, this one is current.
+`kp-rotation`, `location-provider-toggle` and `background-catchup` run beside their old workflows, on the terms of §8.6; where two of these sections give different numbers, the later one is current.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -775,6 +775,28 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 **What goes, or is counted again, when the three old workflows are deleted**, beside §8.6's list: `build-kp-rotation-apk.sh` with its guard entries; the workflow half of `check_m7_background_delivery_assertion.sh` and the comparison in `run-m7-background-catchup.sh`'s self-test; their `reaper` line, `HOST_BLOCKED_STEPS` line and `KNOWN_UNWIRED_LANES` entries; the workflow named in `app_lifecycle_test.dart`.
 
 **Only CI can show** that the three rows pass on an emulator, that the guard's rules and report work from inside `lane.sh`, and the poll shard's real length.
+
+### 8.8 Phase 4, batch 4 as built: resume, resume-stop, integration, relay-management (2026-12-26)
+
+`resume` and `resume-stop` (the two jobs of `e2e-android-resume.yml`), `integration` and `relay-management` run beside their old workflows, on the terms of §8.6.
+
+| Item | Built | Differs from Appendix A |
+|---|---|---|
+| Build shards | The live receive path now holds 20 different APKs, more than one Build step can take, so `plan` fills a path's shards in env order, each up to the cap, and opens another when the next row would not fit: three shards, one more than before. An APK that two rows share under one env (`resume`, `resume-stop`) is built once and copied. The Dart outputs are cleared before every row that builds, not only when the env changes: the builder gives onboarding a location relay that no row's env shows. `plan` charges a cold build 684 s, each further row's first APK 150 s, each further APK of a row 64 s and the retry budget 180 s. Worst cases: poll 24.4 minutes (five rows of one APK); live 25.8 (relay-management's five, background-catchup's three, fgs-publish's one) and 27.9 (integration's nine, network-reconnect's one, the resume APK), under the unchanged 30-minute cap | A.3 recommends two shards for every lane, with the core lanes still to come |
+| Several invocations | `drive` may hold more than one. They share the row's one deadline and run in order, each whatever the earlier ended on, and the drive fails if any did: relay-management's old command, whose second invocation alone has the longer drive bound and a log directory of its own. Refused behind the egress guard | — |
+| Onboarding's relays and define | `run-integration-tests.sh` still starts and stops the five plane relays, and `build-integration-apks.sh` still gives that target its location relay | A.1's `strfry-planes` and `defines_extra` are not built: one lane has either, and moving them would change a runner or a builder the old workflow shares |
+| `{apk:…}` | May follow its own target and `=`, as two runners take it. A row is refused when it pairs an APK with another target, or builds one no drive names | — |
+| Fault relays | `infra` `fault-relays`. `rust-check.yml`'s `e2e-tooling` job, which tests that crate, builds and uploads the binary with its digest as a job output, as `logscan-tooling` does the scanner; `prepare` checks the digest and installs the file where the runner looks. A row that needs it and did not get it is refused before the emulator starts. The runner still starts the processes, afresh for every target, and fails a target whose relays did not all start; teardown stops what a killed runner left | A.3 puts every host tool in one artifact; two jobs cannot write one, so the lane fetches `e2e-host-*` |
+| NIP-77 relay | `infra` `strfry-r2-nip77`: the second relay with `strfry-negentropy.conf` | — |
+| Diagnostics | Three slices, `foreground-services`, `meminfo` and `top`, and `diag_on_pass` on all four rows, as their old steps ran on every outcome. `diag.log` is written into the row's log directory, not beside it | — |
+| Caps | The largest shard artifact is about 2.3 GB (its APKs were 154-201 MB each in run 51921336231), the size of the Gradle set, so a lane's APK fetch has that set's 7 minutes and the shard's upload its 10. Every derived job cap rises by two minutes: 219, 234, 108 and 118 for the four. The last two are below the old jobs' 109 and 144, which held their builds | — |
+| Comparison with the old files | The old job is found by the runner it calls, since one file holds two. The APKs' order is compared too | — |
+
+**Not expressible yet:** `nightly`. `e2e-nightly.yml` still calls the old integration and relay-management workflows, and must call the lane workflow before those two files go.
+
+**What goes, or is counted again, when the three old workflows are deleted**, beside the lists of §8.6 and §8.7: `build-integration-apks.sh`'s `DEFAULT_TARGETS`, with `integration_lane_targets_test.dart`, which holds them to the old drive command; the halves of `run-relay-management.sh`'s and `resume-lane-lib.sh`'s self-tests that read the old files, which move to the rows; their two `reaper` lines and `KNOWN_UNWIRED_LANES` entries.
+
+**Only CI can show** that the four rows pass on an emulator, that the fault relay built in one job runs in another, that the merged fetch lays the tools out as `prepare` reads them, and what the three shards and a 2.3 GB fetch really take.
 
 ## 9. Measures of success
 

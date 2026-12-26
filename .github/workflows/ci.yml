@@ -333,6 +333,7 @@ jobs:
     with:
       lanes: ${{ needs.lane-plan.outputs.android }}
       scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}
+      fault_relay_sha256: ${{ needs.rust.outputs.fault_relay_sha256 }}
 
   # Runtime proof that a ROTATED KeyPackage still works for somebody ELSE.
   # `decide_kp_maintenance` re-mints at 0.75 of a package's own MLS `Lifetime`,

@@ -234,6 +234,146 @@
       "caller": "e2e-android",
       "release_gate": false,
       "nightly": false
+    },
+    {
+      "id": "resume",
+      "platform": "android",
+      "why": "background sharing comes back with no UI launch after an app update and a normal restart (OD-R2, OD-R3), and where the resume rule refuses, Haven posts the resume notice once for each cause instead of a service that shares nothing: legs U1 R U2 B1 B2 U3 WU F. A lane of its own because the service must stay up across legs, which would make the M7 worker's wakes skip and which the shared runners' force-stop ends. RESUME_EMULATOR_OPTIONS is what its restarts boot the AVD with again. HAVEN_LIVE_SYNC is true on purpose: the production default, on which the resume rule does not depend. `diag_on_pass`: a green run's service state is what a red one is read against. `uncapped_measured` is background-catchup's, whose uncapped steps are the same.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/android_resume_setup_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-android-resume.sh", "{apk:android_resume_setup_test}"],
+          "drive_env": {"RESUME_EMULATOR_OPTIONS": "{emulator_options}"}
+        }
+      ],
+      "deadline_min": 136,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "52 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/resume-logs"],
+      "oracles": [],
+      "diag": ["base", "foreground-services"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "resume-stop",
+      "platform": "android",
+      "why": "the user's Stop or Force stop holds against a restart, the resume watchdog and the catch-up worker, a sticky restart after a kill passes the same gate, and a sudden power-off leaves sharing stopped with one notice: legs K S N W W2 C. The same APK as `resume`, built once for both, on an emulator of its own: together the legs outgrew one deadline (check_e2e_lane_budget.sh). RESUME_EMULATOR_OPTIONS, HAVEN_LIVE_SYNC, `diag_on_pass` and `uncapped_measured` as in `resume`.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/android_resume_setup_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-android-resume-stop.sh", "{apk:android_resume_setup_test}"],
+          "drive_env": {"RESUME_EMULATOR_OPTIONS": "{emulator_options}"}
+        }
+      ],
+      "deadline_min": 151,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "52 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/resume-logs"],
+      "oracles": [],
+      "diag": ["base", "foreground-services"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "integration",
+      "platform": "android",
+      "why": "the integration targets outside the consolidated functional flow, which once ran nowhere: the bridge, the keyring, the encryption pipeline, a member's removal and an admin's leave, Rule 14's contended session, a Welcome resent to an inbox relay that was down, and first-run onboarding driven online through the UI. The smoke target is first, so that a broken bootstrap fails in seconds. The runner resets the relay between targets and starts the five further relays, one per plane, that onboarding is read back from; the builder gives that target its location relay as a define of its own. HAVEN_LIVE_SYNC is true on purpose: the production default.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/e2e/smoke_test.dart"},
+        {"target": "integration_test/app_test.dart"},
+        {"target": "integration_test/keyring_test.dart"},
+        {"target": "integration_test/encryption_pipeline_test.dart"},
+        {"target": "integration_test/circle_service_remove_member_test.dart"},
+        {"target": "integration_test/circle_admin_leave_ghost_test.dart"},
+        {"target": "integration_test/session_guard_contention_test.dart"},
+        {"target": "integration_test/welcome_redelivery_test.dart"},
+        {"target": "integration_test/onboarding_online_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-integration-tests.sh", "integration_test/e2e/smoke_test.dart={apk:smoke_test}", "integration_test/app_test.dart={apk:app_test}", "integration_test/keyring_test.dart={apk:keyring_test}", "integration_test/encryption_pipeline_test.dart={apk:encryption_pipeline_test}", "integration_test/circle_service_remove_member_test.dart={apk:circle_service_remove_member_test}", "integration_test/circle_admin_leave_ghost_test.dart={apk:circle_admin_leave_ghost_test}", "integration_test/session_guard_contention_test.dart={apk:session_guard_contention_test}", "integration_test/welcome_redelivery_test.dart={apk:welcome_redelivery_test}", "integration_test/onboarding_online_test.dart={apk:onboarding_online_test}"]}
+      ],
+      "deadline_min": 25,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "96 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/integration-logs"],
+      "oracles": [],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "relay-management",
+      "platform": "android",
+      "why": "a relay set the user customises is the one Haven uses, on two relays that can be told apart, and every state of the Relays page is seen on the device. `strfry-r2-nip77` speaks NIP-77 and the default relay does not: the one lane with a mixed routing. `fault-relays`: haven-fault-relay processes that refuse, never answer OK, stall a REQ, never finish the handshake, plus a closed port; HAVEN_E2E_FAULT_RELAYS is the one list the runner starts and the status APK is built with. The status target has an invocation of its own, last and whatever the first ended on, with a drive bound that covers its own timeout and a log directory of its own. HAVEN_LIVE_SYNC is true on purpose: the production default; the subject is which relay an event lands on.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_E2E_RELAY_2": "ws://10.0.2.2:7778",
+        "HAVEN_E2E_FAULT_RELAYS": "green=store@7779,refuse=refuse@7780,drop=drop@7781,stall=stall@7782,hole=blackhole@7783,closed=closed@7784,lookup=store@7785",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/relay_customization_publish_test.dart"},
+        {"target": "integration_test/relay_customization_trigger_test.dart"},
+        {"target": "integration_test/relay_resync_convergence_test.dart"},
+        {"target": "integration_test/relay_two_plane_privacy_test.dart"},
+        {"target": "integration_test/relay_management_status_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry", "strfry-r2-nip77", "fault-relays"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-relay-management.sh", "integration_test/relay_customization_publish_test.dart={apk:relay_customization_publish_test}", "integration_test/relay_customization_trigger_test.dart={apk:relay_customization_trigger_test}", "integration_test/relay_resync_convergence_test.dart={apk:relay_resync_convergence_test}", "integration_test/relay_two_plane_privacy_test.dart={apk:relay_two_plane_privacy_test}"]},
+        {
+          "argv": ["tooling/e2e/ci/run-relay-management.sh", "integration_test/relay_management_status_test.dart={apk:relay_management_status_test}"],
+          "drive_env": {"HAVEN_DRIVE_TIMEOUT": "27m", "HAVEN_RELAY_MGMT_LOG_DIR": "/tmp/relay-mgmt-logs/status"}
+        }
+      ],
+      "deadline_min": 34,
+      "uncapped_min": 4.4,
+      "uncapped_measured": "259 runs, worst 28105109440",
+      "logscan_profile": "host",
+      "logs": ["/tmp/relay-mgmt-logs"],
+      "oracles": [],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
     }
   ]
 }

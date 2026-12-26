@@ -223,6 +223,9 @@ check_builders() {
     code="$(grep -vE '^[[:space:]]*#' "${f}" | grep -v -- '--self-test' || true)"
     grep -qE 'build_apk_with_retry[.]sh|(^|&&|\()[[:space:]]*flutter build (apk|appbundle)' <<<"${code}" || continue
     known=0
+    # Not in BUILDERS, or `lane.sh drive` would read as a build: its one build,
+    # `lane.sh build`, is a site of its own above.
+    [[ "${base}" != lane.sh ]] || known=1
     for b in "${BUILDERS[@]}"; do [[ "${base}" == "${b}" ]] && known=1; done
     (( known )) && continue
     if grep -qE "^[[:space:]]*#[[:space:]]*${EXEMPT_TOKEN}[[:space:]]*[^[:space:]]" "${f}"; then continue; fi
@@ -410,7 +413,7 @@ check_repo() { # $1 = workflow dir, $2 = tooling dir
 # Self-test: hermetic workflow fixtures in a temp dir. Each negative differs
 # from the positive by exactly the property under test.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=42
+readonly SELF_TEST_FIXTURES=43
 
 emit_fetch() {
   cat <<EOF
@@ -689,7 +692,11 @@ $(emit_flutter)
     printf 'echo "filler line that names no build at all, only to make the script large"\n%.0s' $(seq 3500); } > "${d}/tooling/e2e/ci/build-new-apk.sh"
   (( $(stat -c %s "${d}/tooling/e2e/ci/build-new-apk.sh") > 250000 )) || { echo "SELF-TEST FAIL: the large builder fixture is too small" >&2; failures=1; }
   _case "a large tooling builder missing from BUILDERS" 1 "${d}" "C7"
-  # CONTROL: the same script saying why CI never reaches its build.
+  # CONTROL: the same words in lane.sh, whose `build` is a listed site.
+  mv "${d}/tooling/e2e/ci/build-new-apk.sh" "${d}/tooling/e2e/ci/lane.sh"
+  _case "lane.sh reaching the wrapper passes" 0 "${d}"
+  rm "${d}/tooling/e2e/ci/lane.sh"
+  # CONTROL: the unlisted script saying why CI never reaches its build.
   printf '#!/usr/bin/env bash\n# %s a local fallback; CI stages the lane'"'"'s APK.\nflutter build apk --debug\n' "${EXEMPT_TOKEN}" > "${d}/tooling/e2e/ci/build-new-apk.sh"
   _case "a tooling build CI never reaches, said so with a reason, passes" 0 "${d}"
 

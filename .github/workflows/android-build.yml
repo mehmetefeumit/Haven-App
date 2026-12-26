@@ -30,10 +30,10 @@ jobs:
   build:
     name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    # Fetch 7 and Install 2 the Gradle set + Build 30 + Upload 5 = 44, + 3.1
+    # Fetch 7 and Install 2 the Gradle set + Build 30 + Upload 10 = 49, + 3.1
     # for what no step cap bounds (the clock-skew lane's measured value, 1.6 of
-    # it Free disk space) -> 48.
-    timeout-minutes: 48
+    # it Free disk space) -> 53.
+    timeout-minutes: 53
     strategy:
       fail-fast: false
       matrix:
@@ -99,7 +99,7 @@ jobs:
 
       # `lane.sh plan` refuses a shard that could outgrow this cap, by the
       # arithmetic beside its BUILD_STEP_CAP_SECS, which its self-test holds
-      # equal to this one. The larger shard's worst case is 21.5 min.
+      # equal to this one. The largest shard's worst case is 27.9 min.
       - name: Build the shard's APKs
         timeout-minutes: 30
         env:
@@ -111,7 +111,7 @@ jobs:
           bash tooling/e2e/ci/lane.sh build "${RUNNER_TEMP}/apks" ${SHARD_LANES}
 
       - name: Upload the shard's APKs
-        timeout-minutes: 5
+        timeout-minutes: 10  # up to ~2.3 GB, as the Gradle set (android-gradle-deps.yml)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apks-shard-${{ matrix.shard }}
