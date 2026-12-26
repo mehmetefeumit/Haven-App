@@ -8452,6 +8452,11 @@ mod tests {
         // the old task takes to exit is a scheduling question, so an injection
         // that ignored this would inject nothing at all on a busy machine and the
         // test would pass by asserting against a pool that never came up.
+        //
+        // Rebuilt with `register_live`, as every relay of the pool is, never
+        // `Client::add_relay`: its default options retry, so a cut landing as
+        // the handshake completes leaves a relay `Disconnected` through a
+        // 7–13 s retry sleep — a state no relay of these pools can reach.
         let urls: Vec<String> = core
             .client
             .relays()
@@ -8461,7 +8466,7 @@ mod tests {
             .collect();
         for url in &urls {
             let _ = core.client.force_remove_relay(url.as_str()).await;
-            let _ = core.client.add_relay(url.as_str()).await;
+            register_live(&core.client, url.as_str()).await;
         }
         core.client.connect().await;
 
