@@ -2924,9 +2924,14 @@ restart. The window is tens to hundreds of milliseconds after a run's end
 (K's forced runs: 12 ms from cancel to the new job; setup's busy process:
 about 190 ms), so a kill chosen by the system lands in it only by rare chance;
 the lane hit it because K's kill follows setup's task start by a fixed few
-seconds, as long as the first run takes. Haven does nothing about it today;
-re-registering a work whose job is missing would be a product change and
-needs an owner decision.
+seconds, as long as the first run takes. The two works start within about
+20 ms of each other, so one kill can orphan both, and then neither one's
+run end heals the other. On main a task start's KEEP arm schedules nothing
+for an ENQUEUED work, so Haven does nothing about it; re-registering a work
+whose job is missing would be a product change and needs an owner decision.
+PR #201's UPDATE arm would re-register an orphan at the next task start, but
+a kill that also ends the sharing service with no sticky restart has no task
+start until the user opens Haven.
 
 **What the lane does now.** Setup ends with `wait_for_start_runs_over setup`
 (`REOPENED_AT` read just after the drive, whose task start arms both works):
