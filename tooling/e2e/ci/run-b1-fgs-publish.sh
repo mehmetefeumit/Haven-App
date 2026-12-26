@@ -5449,7 +5449,7 @@ echo "== END SPIKE PROBE =="
 # ---------------------------------------------------------------------------
 # First the location switch on and the providers up: a fresh AVD reaches
 # neither by boot completing (location-ready-lib.sh).
-if ! location_ready "${DEVICE}"; then
+if ! location_ready_after_gms_restart "${DEVICE}"; then
   echo "B1-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
   exit 75
 fi

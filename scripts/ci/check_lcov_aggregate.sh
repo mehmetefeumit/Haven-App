@@ -15,6 +15,13 @@
 # action does. Sharing it removes the deprecated dependency, removes the
 # divergence, and lets a developer see the same number the workflow will print.
 #
+# It is now the only thing enforcing the Flutter 50% threshold, and the inline
+# `bc` pipeline it also replaced failed OPEN on an empty report (`echo " < 80"
+# | bc -l` writes a syntax error to stderr and nothing to stdout, and `(( ))` on
+# an empty string is false), printing "meets threshold" and exiting 0. So the
+# self-test pins that an empty, absent or fully-excluded report fails as a
+# broken report (rc 2) rather than passing.
+#
 # ## Usage
 #
 #   check_lcov_aggregate.sh <lcov-file> <min-percent> [<label>]

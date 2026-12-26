@@ -105,7 +105,7 @@ pub const PUBLISH_KP_RELAY_LIST_KEY: &str = "publish_keypackage_relay_list";
 pub const PUBLISH_INBOX_RELAY_LIST_KEY: &str = "publish_inbox_relay_list";
 
 /// One row of the `user_relays` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UserRelayRow {
     /// Normalized relay URL (always `wss://` in production; a `ws://`
     /// loopback host may be stored only in debug builds with the
@@ -118,7 +118,7 @@ pub struct UserRelayRow {
 }
 
 /// One row of the `published_events` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublishedEventRecord {
     /// Nostr event kind.
     pub kind: u16,

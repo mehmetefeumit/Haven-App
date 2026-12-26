@@ -46,7 +46,8 @@
 #                    outside the omit guards, must be present somewhere — it
 #                    proves the scan read a binary that contains SQLCipher —
 #                    and the logger-only and tracer-only literals must be
-#                    absent everywhere.
+#                    absent everywhere. build-check.yml, launch-gate-ios.yml
+#                    and release-build.yml run it on what they built.
 #   --self-test      plants each failure shape.
 #
 # Pure grep, no toolchain.

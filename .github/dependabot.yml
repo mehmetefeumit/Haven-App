@@ -292,12 +292,25 @@ updates:
           - "com.android.*"
           - "gradle-wrapper"
           - "androidx.camera:*"
+          - "org.robolectric:*"
       # The scanner's camera stack moves as one: its artifacts share a version.
       camerax:
         applies-to: version-updates
         patterns:
           - "androidx.camera:*"
         update-types: ["minor", "patch"]
+      # Robolectric's modules share a version (test-only, ResumeWatchdogArmTest.kt).
+      robolectric:
+        applies-to: version-updates
+        patterns:
+          - "org.robolectric:*"
+    ignore:
+      # The test's Android framework jar: its version names the SDK the test
+      # emulates and must be the one the Robolectric version expects, so a
+      # human moves it with Robolectric (a mismatch is red, never a pass).
+      - dependency-name: "org.robolectric:android-all-instrumented"
+      # Test-only, held at the Room work-runtime itself brings the APK.
+      - dependency-name: "androidx.room:room-runtime"
 
   # ---------------------------------------------------------------------------
   # GitHub Actions

@@ -205,11 +205,10 @@ readonly KNOWN_UNWIRED_LANES=(
   'e2e-ios-background-publish.yml:e2e_ios_bg_publish'
   'e2e-permission-revocation.yml:e2e_permission_revocation'
   'e2e-location-provider-toggle.yml:e2e_location_provider_toggle'
-  'e2e-clock-skew.yml:e2e_clock_skew'
-  # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md A.2): every
-  # row today is one of the single-purpose lanes above (clock-skew), and
-  # lane.sh refuses a row with `wire-proxy` until the wire oracles' dispatch
-  # table lands, which re-keys this entry by lane id.
+  # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md A.2): each
+  # row today moves a lane this list names, for that lane's reason, and lane.sh
+  # refuses a row with `wire-proxy` until the wire oracles' dispatch table
+  # lands, which re-keys this entry by lane id.
   'e2e-android-lanes.yml:lane'
   'e2e-network-reconnect.yml:e2e_network_reconnect'
   'e2e-background-catchup.yml:e2e_background_catchup'

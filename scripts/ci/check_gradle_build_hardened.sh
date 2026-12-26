@@ -43,11 +43,12 @@
 # repository's cache set is far over 10 GB, and the one writer saved after the
 # lanes had started), so a Plugin Portal blip on `org.gradle.kotlin.kotlin-dsl`
 # failed whichever lane drew it at "Build E2E test APK" (CI runs 45142774793,
-# 45012283370). android-gradle-deps.yml now resolves the run's set once and
-# proves it complete offline; a lane that skipped the fetch, built online, ran
-# a Flutter other than the set's, or ran in a run with no deps job would bring
-# the network — or a miss — back to every lane it was copied into, and read in
-# review exactly like one that does not. Hence a check, not a convention.
+# 45012283370), and an HTTP 429 before it (35622556197). android-gradle-deps.yml
+# now resolves the run's set once and proves it complete offline; a lane that
+# skipped the fetch, built online, ran a Flutter other than the set's, or ran
+# in a run with no deps job would bring the network — or a miss — back to every
+# lane it was copied into, and read in review exactly like one that does not.
+# Hence a check, not a convention.
 #
 # Fail-closed by design: the fetch is never `continue-on-error`, because a lane
 # without its set cannot build offline, and a failed deps job must turn the run
@@ -219,7 +220,8 @@ check_builders() {
     # Into a variable, then a here-string: a `grep -q` at the end of a pipe
     # exits on its first match, the grep feeding it dies of SIGPIPE on a large
     # script, and pipefail turns a found build into "not a builder".
-    code="$(grep -vE '^[[:space:]]*#' "${f}" | grep -v -- '--self-test' || true)"
+    # A script's self_test() names builds it only imitates.
+    code="$(sed '/^self_test() {$/,/^}/d' "${f}" | grep -vE '^[[:space:]]*#' | grep -v -- '--self-test' || true)"
     grep -qE 'build_apk_with_retry[.]sh|(^|&&|\()[[:space:]]*flutter build (apk|appbundle)' <<<"${code}" || continue
     known=0
     for b in "${BUILDERS[@]}"; do [[ "${base}" == "${b}" ]] && known=1; done
@@ -409,7 +411,7 @@ check_repo() { # $1 = workflow dir, $2 = tooling dir
 # Self-test: hermetic workflow fixtures in a temp dir. Each negative differs
 # from the positive by exactly the property under test.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=42
+readonly SELF_TEST_FIXTURES=44
 
 emit_fetch() {
   cat <<EOF
@@ -688,7 +690,12 @@ $(emit_flutter)
     printf 'echo "filler line that names no build at all, only to make the script large"\n%.0s' $(seq 3500); } > "${d}/tooling/e2e/ci/build-new-apk.sh"
   (( $(stat -c %s "${d}/tooling/e2e/ci/build-new-apk.sh") > 250000 )) || { echo "SELF-TEST FAIL: the large builder fixture is too small" >&2; failures=1; }
   _case "a large tooling builder missing from BUILDERS" 1 "${d}" "C7"
-  # CONTROL: the same script saying why CI never reaches its build.
+  # CONTROL: the build named by the script's self_test() alone.
+  printf '#!/usr/bin/env bash\nself_test() {\n  cp stub scripts/ci/build_apk_with_retry.sh\n}\nself_test\n' > "${d}/tooling/e2e/ci/build-new-apk.sh"
+  _case "a tooling script whose self_test names the wrapper passes" 0 "${d}"
+  printf 'bash scripts/ci/build_apk_with_retry.sh\n' >> "${d}/tooling/e2e/ci/build-new-apk.sh"
+  _case "a build after self_test, outside BUILDERS" 1 "${d}" "C7"
+  # CONTROL: the unlisted script saying why CI never reaches its build.
   printf '#!/usr/bin/env bash\n# %s a local fallback; CI stages the lane'"'"'s APK.\nflutter build apk --debug\n' "${EXEMPT_TOKEN}" > "${d}/tooling/e2e/ci/build-new-apk.sh"
   _case "a tooling build CI never reaches, said so with a reason, passes" 0 "${d}"
 

@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. While a lane's old workflow still runs beside its row, the two must stay equal: the row's env, target, runner, deadline and emulator options are the old job's, verbatim.",
+  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. While a lane's old workflow still runs beside its row, the two must stay equal: the row's env, target, runner, deadline and emulator options are the old job's, verbatim (lane.sh --self-test compares them).",
   "lanes": [
     {
       "id": "clock-skew",
       "platform": "android",
-      "why": "a +/-6 h device clock jump is classified, surfaced and does not kill sharing (B8)",
+      "why": "a +/-6 h device clock jump is classified, surfaced and does not kill sharing (B8). HAVEN_LIVE_SYNC is false on purpose: the receive oracle is the cursor-anchored catch-up sweep, whose `since` floor the backward-skew phase measures, and a standing live subscription would deliver those events on another path and mask it. 6144 MB: the drive holds three MLS sessions at once.",
       "env": {
         "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
         "HAVEN_LIVE_SYNC": "false"
@@ -25,6 +25,352 @@
       "logs": ["/tmp/b8-logs"],
       "oracles": [],
       "diag": ["base", "clock"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "fgs-publish",
+      "platform": "android",
+      "why": "Haven publishes from the Android foreground service while the UI is hidden and the foreground MLS session is still live, the configuration in which publishing once died (P0-1; B1): a completed handoff on a real pause, a session acquired by the service, a circle published from the same OS process, one long-interval location request, the publish lock inside its ceiling, a delivery-driven cadence, and publishing through forced idle. A lane of its own because the app must outlive the drive, which the shared runners force-stop. HAVEN_LIVE_SYNC is true on purpose: the production default, the foreground holding live subscriptions while the service publishes. 6144 MB: both MLS sessions are held at once.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/b1_fgs_live_foreground_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b1-fgs-publish.sh", "{apk:b1_fgs_live_foreground_test}", "integration_test/b1_fgs_live_foreground_test.dart"]}
+      ],
+      "deadline_min": 32,
+      "uncapped_min": 3.0,
+      "uncapped_measured": "47 runs, worst 30792258968",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b1-logs"],
+      "oracles": [],
+      "diag": ["base", "services", "appops"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "real-gps",
+      "platform": "android",
+      "why": "the location value survives the whole chain with nothing faked (B3): an emulator fix through the Android location stack, geolocator, Haven's publisher, MLS and a relay, compared numerically after a peer's own decrypt. Then the map's own position stream, whose provider the runner takes away and gives back, must deliver again. HAVEN_LIVE_SYNC is false on purpose: the subject is the send half, the oracle a synthetic peer that reads the relay itself. HAVEN_B3_GEO_* is the one source of the point the APK asserts and the runner injects: Rothera Research Station, a public landmark in the southern and western hemispheres, so a dropped sign fails, its digits chosen by the rules at HN_COORD_B3 (host-needles.sh). Never put a real person's or device's position here: a failing assertion prints the observed one into an uploaded log. 6144 MB: two MLS sessions at once.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "false",
+        "HAVEN_B3_GEO_LAT": "-67.573047",
+        "HAVEN_B3_GEO_LON": "-68.069783"
+      },
+      "apks": [
+        {"target": "integration_test/b3_real_gps_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b3-real-gps.sh", "{apk:b3_real_gps_test}", "integration_test/b3_real_gps_test.dart"]}
+      ],
+      "deadline_min": 26,
+      "uncapped_min": 2.9,
+      "uncapped_measured": "33 runs, worst 32661622879",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b3-logs"],
+      "oracles": [],
+      "diag": ["base", "location-provider", "appops"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "permission-revocation",
+      "platform": "android",
+      "why": "revoking the location permission under a live session stops sharing (B5): published while granted, then after a verified `pm revoke` zero location events on the relay and every location read refused by the real denied branches. One APK, driven twice by the runner, because Android kills the app on a revoke and Haven's own refusal runs only at the next launch. HAVEN_LIVE_SYNC is false on purpose: the subject is the send half, and the receive path would add relay traffic to a window that must stay empty. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/b5_permission_revocation_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b5-permission-revocation.sh", "{apk:b5_permission_revocation_test}", "integration_test/b5_permission_revocation_test.dart"]}
+      ],
+      "deadline_min": 47,
+      "uncapped_min": 4.1,
+      "uncapped_measured": "33 runs, worst 32646436116",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b5-logs"],
+      "oracles": [],
+      "diag": ["base", "location-permissions", "appops"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "network-reconnect",
+      "platform": "android",
+      "why": "live receive comes back after the device loses its network (B9): a peer event decrypted after the reconnect, never a socket that reopened, then a location publish acknowledged on the publish pool, and the network change itself re-dialled the engine. HAVEN_LIVE_SYNC is true on purpose: the subject is the engine's standing connection, and the poll path has none to drop. `restore`: the runner sets airplane mode and rejects the relay port on the host, and a step cap can kill it before its own trap undoes them. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/b9_network_reconnect_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b9-network-reconnect.sh", "{apk:b9_network_reconnect_test}", "integration_test/b9_network_reconnect_test.dart"]}
+      ],
+      "deadline_min": 28,
+      "uncapped_min": 2.9,
+      "uncapped_measured": "33 runs, worst 32784223261",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b9-logs"],
+      "oracles": [],
+      "diag": ["base", "network"],
+      "restore": ["network"],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "kp-rotation",
+      "platform": "android",
+      "why": "KeyPackage rotation as an inviter sees it (KPR): a package minted 70 days ago is rotated by the production maintenance tick, which reads its real Lifetime off the wire, and a separate participant then fetches the new one, adds its owner to a circle and the owner decrypts there; also, a slot one relay does not serve is healed. The runner sets the guest's clock back 70 days before the first mint and forward again. HAVEN_LIVE_SYNC is false on purpose: both participants drive the FFI and the relays directly, so the app's own subscription proves nothing here and would have to survive that jump. `strfry-r2`: the heal needs a relay that answers and does not serve the account's slot. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_E2E_RELAY_2": "ws://10.0.2.2:7778",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/kp_rotation_wire_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry", "strfry-r2"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-kp-rotation.sh", "{apk:kp_rotation_wire_test}", "integration_test/kp_rotation_wire_test.dart"]}
+      ],
+      "deadline_min": 32,
+      "uncapped_min": 2.7,
+      "uncapped_measured": "31 runs, worst 31868809387",
+      "logscan_profile": "host",
+      "logs": ["/tmp/kpr-logs"],
+      "oracles": [],
+      "diag": ["base", "device-clock", "relay-containers"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "location-provider-toggle",
+      "platform": "android",
+      "why": "Haven reacts to the device's location provider being switched off under a live sharing session (B6): it publishes while the provider is on, detects the switch, stops publishing for good, tells the user, and resumes once it is on again. Every other multi-party target fakes the provider. HAVEN_LIVE_SYNC is false on purpose: the subject is the send half and the UI that answers it. `egress-guard`: every destination the host contacts during the drive is recorded, and the lane is red when that record cannot be trusted. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/b6_location_provider_toggle_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry", "egress-guard"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b6-location-provider-toggle.sh", "{apk:b6_location_provider_toggle_test}", "integration_test/b6_location_provider_toggle_test.dart"]}
+      ],
+      "deadline_min": 30,
+      "uncapped_min": 4.4,
+      "uncapped_measured": "32 runs, worst 31507917222",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b6-logs"],
+      "oracles": ["egress-report"],
+      "diag": ["base", "location-provider", "appops"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "background-catchup",
+      "platform": "android",
+      "why": "the WorkManager background catch-up works in a cold process (M7): a wake boots Rust, the keyring and SQLCipher and decrypts a peer's location, the job survives a restart of the guest, and a wake after a pending wipe or an opt-out touches no relay. M7_REQUIRE_DECRYPT turns the decryption from evidence into an assertion, and M7_EMULATOR_OPTIONS is what the runner boots the AVD with again. HAVEN_LIVE_SYNC is true on purpose: the production default, on which the wake's gates do not depend. `diag_on_pass`: a green run's job state is what a red one is read against. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/m7_worker_setup_test.dart"},
+        {"target": "integration_test/m7_worker_pending_wipe_test.dart"},
+        {"target": "integration_test/m7_worker_disable_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-m7-background-catchup.sh", "{apk:m7_worker_setup_test}", "{apk:m7_worker_pending_wipe_test}", "{apk:m7_worker_disable_test}"],
+          "drive_env": {"M7_REQUIRE_DECRYPT": "1", "M7_EMULATOR_OPTIONS": "{emulator_options}"}
+        }
+      ],
+      "deadline_min": 30,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "52 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/m7-logs"],
+      "oracles": [],
+      "diag": ["base", "jobscheduler"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "resume",
+      "platform": "android",
+      "why": "background sharing comes back with no UI launch after an app update and a normal restart (OD-R2, OD-R3), and where the resume rule refuses, Haven posts the resume notice once for each cause instead of a service that shares nothing: legs U1 R U2 B1 B2 U3 WU F. A lane of its own because the service must stay up across legs, which would make the M7 worker's wakes skip and which the shared runners' force-stop ends. RESUME_EMULATOR_OPTIONS is what its restarts boot the AVD with again. HAVEN_LIVE_SYNC is true on purpose: the production default, on which the resume rule does not depend. `diag_on_pass`: a green run's service state is what a red one is read against. `uncapped_measured` is background-catchup's, whose uncapped steps are the same.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/android_resume_setup_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-android-resume.sh", "{apk:android_resume_setup_test}"],
+          "drive_env": {"RESUME_EMULATOR_OPTIONS": "{emulator_options}"}
+        }
+      ],
+      "deadline_min": 136,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "52 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/resume-logs"],
+      "oracles": [],
+      "diag": ["base", "foreground-services"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "resume-stop",
+      "platform": "android",
+      "why": "the user's Stop or Force stop holds against a restart, the resume watchdog and the catch-up worker, a sticky restart after a kill passes the same gate, and a sudden power-off leaves sharing stopped with one notice: legs K S N W W2 C. The same APK as `resume`, built once for both, on an emulator of its own: together the legs outgrew one deadline (check_e2e_lane_budget.sh). RESUME_EMULATOR_OPTIONS, HAVEN_LIVE_SYNC, `diag_on_pass` and `uncapped_measured` as in `resume`.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/android_resume_setup_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-android-resume-stop.sh", "{apk:android_resume_setup_test}"],
+          "drive_env": {"RESUME_EMULATOR_OPTIONS": "{emulator_options}"}
+        }
+      ],
+      "deadline_min": 151,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "52 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/resume-logs"],
+      "oracles": [],
+      "diag": ["base", "foreground-services"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "integration",
+      "platform": "android",
+      "why": "the integration targets outside the consolidated functional flow, which once ran nowhere: the bridge, the keyring, the encryption pipeline, a member's removal and an admin's leave, Rule 14's contended session, a Welcome resent to an inbox relay that was down, and first-run onboarding driven online through the UI. The smoke target is first, so that a broken bootstrap fails in seconds. The runner resets the relay between targets and starts the five further relays, one per plane, that onboarding is read back from; the builder gives that target its location relay as a define of its own. HAVEN_LIVE_SYNC is true on purpose: the production default.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/e2e/smoke_test.dart"},
+        {"target": "integration_test/app_test.dart"},
+        {"target": "integration_test/keyring_test.dart"},
+        {"target": "integration_test/encryption_pipeline_test.dart"},
+        {"target": "integration_test/circle_service_remove_member_test.dart"},
+        {"target": "integration_test/circle_admin_leave_ghost_test.dart"},
+        {"target": "integration_test/session_guard_contention_test.dart"},
+        {"target": "integration_test/welcome_redelivery_test.dart"},
+        {"target": "integration_test/onboarding_online_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-integration-tests.sh", "integration_test/e2e/smoke_test.dart={apk:smoke_test}", "integration_test/app_test.dart={apk:app_test}", "integration_test/keyring_test.dart={apk:keyring_test}", "integration_test/encryption_pipeline_test.dart={apk:encryption_pipeline_test}", "integration_test/circle_service_remove_member_test.dart={apk:circle_service_remove_member_test}", "integration_test/circle_admin_leave_ghost_test.dart={apk:circle_admin_leave_ghost_test}", "integration_test/session_guard_contention_test.dart={apk:session_guard_contention_test}", "integration_test/welcome_redelivery_test.dart={apk:welcome_redelivery_test}", "integration_test/onboarding_online_test.dart={apk:onboarding_online_test}"]}
+      ],
+      "deadline_min": 25,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "96 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/integration-logs"],
+      "oracles": [],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "relay-management",
+      "platform": "android",
+      "why": "a relay set the user customises is the one Haven uses, on two relays that can be told apart, and every state of the Relays page is seen on the device. `strfry-r2-nip77` speaks NIP-77 and the default relay does not: the one lane with a mixed routing. `fault-relays`: haven-fault-relay processes that refuse, never answer OK, stall a REQ, never finish the handshake, plus a closed port; HAVEN_E2E_FAULT_RELAYS is the one list the runner starts and the status APK is built with. The status target has an invocation of its own, last and whatever the first ended on, with a drive bound that covers its own timeout and a log directory of its own. HAVEN_LIVE_SYNC is true on purpose: the production default; the subject is which relay an event lands on.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_E2E_RELAY_2": "ws://10.0.2.2:7778",
+        "HAVEN_E2E_FAULT_RELAYS": "green=store@7779,refuse=refuse@7780,drop=drop@7781,stall=stall@7782,hole=blackhole@7783,closed=closed@7784,lookup=store@7785",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/relay_customization_publish_test.dart"},
+        {"target": "integration_test/relay_customization_trigger_test.dart"},
+        {"target": "integration_test/relay_resync_convergence_test.dart"},
+        {"target": "integration_test/relay_two_plane_privacy_test.dart"},
+        {"target": "integration_test/relay_management_status_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry", "strfry-r2-nip77", "fault-relays"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-relay-management.sh", "integration_test/relay_customization_publish_test.dart={apk:relay_customization_publish_test}", "integration_test/relay_customization_trigger_test.dart={apk:relay_customization_trigger_test}", "integration_test/relay_resync_convergence_test.dart={apk:relay_resync_convergence_test}", "integration_test/relay_two_plane_privacy_test.dart={apk:relay_two_plane_privacy_test}"]},
+        {
+          "argv": ["tooling/e2e/ci/run-relay-management.sh", "integration_test/relay_management_status_test.dart={apk:relay_management_status_test}"],
+          "drive_env": {"HAVEN_DRIVE_TIMEOUT": "27m", "HAVEN_RELAY_MGMT_LOG_DIR": "/tmp/relay-mgmt-logs/status"}
+        }
+      ],
+      "deadline_min": 34,
+      "uncapped_min": 4.4,
+      "uncapped_measured": "259 runs, worst 28105109440",
+      "logscan_profile": "host",
+      "logs": ["/tmp/relay-mgmt-logs"],
+      "oracles": [],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
       "nightly": false

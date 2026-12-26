@@ -86,7 +86,7 @@
 /// heal target nor "unhealthy" (you cannot write to an unreachable relay), so
 /// excluding them at snapshot-build time makes "never target a non-responder" a
 /// STRUCTURAL invariant rather than a defensive check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelayListPerRelay {
     /// The relay URL this verdict is for. MUST NOT be logged / put in an
     /// outcome.
@@ -106,10 +106,9 @@ pub struct RelayListPerRelay {
 ///
 /// `responders` carries RESPONDING relays only. `publish_enabled` +
 /// `configured_relays` carry no secret material, MLS group ids, or hex, but
-/// `responders`/`configured_relays` DO carry relay URLs — so callers must NOT
-/// log a `RelayListSnapshot`; only the OUTCOME (integer counts) crosses the FFI
-/// (see the `wss://`-absence test on the outcome).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `responders`/`configured_relays` DO carry relay URLs — so it has no `Debug`;
+/// only the OUTCOME (integer counts) crosses the FFI.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RelayListSnapshot {
     /// Whether the storage-reset notice has been acknowledged
     /// ([`crate::storage_reset::storage_reset_acknowledged`]). While it has
@@ -132,7 +131,7 @@ pub struct RelayListSnapshot {
 /// carries relay URLs, so a
 /// `RelayListDecision` MUST NOT be logged (only the presence-only OUTCOME
 /// crosses the FFI).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RelayListDecision {
     /// The storage-reset notice has not been acknowledged yet.
     AwaitingResetAcknowledgement,
@@ -149,6 +148,22 @@ pub enum RelayListDecision {
         /// The responding, unhealthy relay URLs to (re)publish to.
         targets: Vec<String>,
     },
+}
+
+/// The relays render only as a bucketed count (Rule 15).
+impl std::fmt::Debug for RelayListDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AwaitingResetAcknowledgement => f.write_str("AwaitingResetAcknowledgement"),
+            Self::Suppressed => f.write_str("Suppressed"),
+            Self::NothingConfigured => f.write_str("NothingConfigured"),
+            Self::NoOp => f.write_str("NoOp"),
+            Self::Republish { targets } => f
+                .debug_struct("Republish")
+                .field("targets", &crate::log_alias::bucket(targets.len()))
+                .finish(),
+        }
+    }
 }
 
 /// Decides the relay-list maintenance action for one category this tick (PURE).
@@ -277,11 +292,11 @@ pub enum RelayListAction {
 /// Presence-only tally of a relay-list maintenance tick, per category (one for
 /// inbox 10050, one for `KeyPackage`-discovery 10002).
 ///
-/// Every field is an enum or a count — no urls, hex, or group ids — so the
-/// derived `Debug` is leak-free by construction (Security Rule 4/6). This is
-/// the per-category shape the FFI folds into
+/// Every field is an enum or a count — no urls, hex, or group ids. No `Debug`:
+/// the counts are exact relay counts (Rule 15). This is the per-category shape
+/// the FFI folds into
 /// [`RelayListMaintenanceOutcomeFfi`][crate::relay::maintenance].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelayListCategoryOutcome {
     /// What the tick did for this category.
     pub action: RelayListAction,
@@ -314,9 +329,9 @@ impl RelayListCategoryOutcome {
 
 /// Presence-only tally of a full relay-list maintenance tick (both categories).
 ///
-/// Fieldless-of-secrets by construction (only nested enums + counts), so the
-/// derived `Debug` is leak-free.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Only nested enums and counts; no `Debug`, as for
+/// [`RelayListCategoryOutcome`].
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelayListMaintenanceOutcome {
     /// The inbox (kind 10050) category outcome.
     pub inbox: RelayListCategoryOutcome,
@@ -327,6 +342,21 @@ pub struct RelayListMaintenanceOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_list_decision_debug_redacts_the_relays() {
+        let relay = "wss://canary-7f3a.example/x";
+        let decision = RelayListDecision::Republish {
+            targets: vec![relay.to_owned()],
+        };
+        assert!(format!("{decision:?}").contains("targets: \"1\""));
+        crate::assert_debug_redacted!(
+            decision,
+            "RelayListDecision",
+            marker = "Republish",
+            &[relay, "canary-7f3a.example"]
+        );
+    }
 
     fn per(url: &str, healthy: bool) -> RelayListPerRelay {
         RelayListPerRelay {
@@ -641,29 +671,6 @@ mod tests {
             panic!("expected Republish");
         };
         assert_eq!(targets.len(), 2);
-    }
-
-    #[test]
-    fn outcome_debug_has_no_relay_url_incl_new_counts() {
-        let o = RelayListMaintenanceOutcome {
-            inbox: RelayListCategoryOutcome {
-                action: RelayListAction::Republished,
-                responders_probed: 3,
-                relays_healed: 2,
-                relay_errors: 1,
-                own_confirmed: true,
-            },
-            key_package: RelayListCategoryOutcome::no_publish(RelayListAction::AlreadyCurrent),
-        };
-        let dbg = format!("{o:?}");
-        assert!(
-            !dbg.contains("wss://"),
-            "outcome must not carry a relay url"
-        );
-        assert!(!dbg.contains("ws://"), "outcome must not carry a relay url");
-        // The new count fields ARE present (as bare integers, no url).
-        assert!(dbg.contains("responders_probed"));
-        assert!(dbg.contains("relays_healed"));
     }
 
     #[test]

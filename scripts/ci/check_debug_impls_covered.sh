@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CI guard: every hand-written `Debug`/`Display` impl has a redaction proof
-# (Security Rule 15, log anonymity).
+# CI guard: every hand-written `Debug`/`Display` impl, and every derived `Debug`
+# over an identifier, has a redaction proof (Security Rule 15, log anonymity).
 #
 # ## Why
 #
@@ -13,7 +13,20 @@
 # so `// impl Debug for X` is not an impl) and fails on any impl that no proof
 # names. A `thiserror` derive is a Display too: `#[error("… {0}")]` renders a
 # field and `#[error(transparent)]` renders the inner error, so both are
-# subjects; an all-constant `#[error("…")]` renders nothing of the value.
+# subjects; an all-constant `#[error("…")]` renders nothing of the value. A
+# derived `Debug` is a subject when the type holds a field named for an
+# identifier, whatever its type — the name is one of these words or ends in
+# `_` and one: `pubkey`, `npub`, `nsec`, `group_id`, `event_id`, `sub_id`,
+# `subscription_id`, a slot's `d`, `d_tag`, `slot` or `orphan`, a relay's
+# `relay`, `relay_url`, `url`, `target`, `endpoint`, `host` or `hostname`,
+# `name`, `petname`, `latitude`, `longitude`, `geohash` (each but `d`,
+# `latitude` and `longitude` also plural), optionally followed by `_hex` /
+# `_hexes` — or of an identifier type (`PublicKey`, `EventId`, `GroupId`,
+# `RelayUrl`, `SubscriptionId`, `Keys`, `Metadata`, `Filter`, or `Event` /
+# `UnsignedEvent` in a type position, since `Event` is also a common variant
+# name): it prints that field whole, so it needs the same proof a hand-written
+# impl does. A type that only nests such a type is not a subject: it prints the
+# nested type's own, proven, rendering.
 #
 # ## What counts as a proof, per (file, trait, Type)
 #
@@ -201,6 +214,43 @@ function flush(   buf, consumed, s, l, m, pre, npre, ln, rest, head, name, attrs
 AWK
 readonly THISERROR_AWK
 
+# One line per derived Debug over an identifier: `file \t line \t Debug \t Type`,
+# at the `#[derive` line. Read on the CODE view: field names and types are code,
+# and a literal or comment must not make a subject.
+read -r -d '' DERIVE_AWK <<'AWK' || true
+BEGIN {
+  FIELD_RE = "(^|[^A-Za-z0-9_])([a-z0-9_]*_)?(pubkeys?|npubs?|nsecs?|group_ids?|event_ids?|sub_ids?|subscription_ids?|d|d_tags?|slots?|orphans?|relays?|relay_urls?|urls?|targets?|endpoints?|hosts?|hostnames?|names?|petnames?|latitude|longitude|geohash(es)?)(_hex(es)?)?[ \t\n]*:([^:]|$)"
+  TYPE_RE = "(^|[^A-Za-z0-9_])(PublicKey|EventId|GroupId|RelayUrl|SubscriptionId|Keys|Metadata|Filter)([^A-Za-z0-9_]|$)"
+  EVT_RE = "[:<(&][ \t\n]*(nostr::)?(Event|UnsignedEvent)([^A-Za-z0-9_]|$)"
+}
+function flush(   buf, consumed, s, l, m, pre, npre, ln, rest, head, name, after, open, e, body) {
+  buf = BUF; consumed = 0
+  while (match(buf, /(^|\n)[ \t]*#\[derive\([^)]*\)\]/)) {
+    s = RSTART; l = RLENGTH
+    m = substr(buf, s, l)
+    pre = substr(buf, 1, s - 1); npre = gsub(/\n/, "", pre)
+    ln = consumed + npre + 1
+    if (m ~ /^\n/) ln++
+    rest = substr(buf, s + l)
+    if (m ~ /[(, \t]Debug[ \t]*[,)]/ \
+        && match(rest, /^([ \t\n]*#\[([^\n]*|[^]]*)\])*[ \t\n]*(pub(\([a-z]+\))?[ \t]+)?(enum|struct)[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+      head = substr(rest, RSTART, RLENGTH)
+      name = head; sub(/.*(enum|struct)[ \t]+/, "", name)
+      after = substr(rest, RSTART + RLENGTH)
+      open = match(after, /[{(;]/)
+      if (open > 0 && substr(after, open, 1) != ";") {
+        e = close_of(after, open)
+        body = substr(after, open, e - open + 1)
+        if (body ~ FIELD_RE || body ~ TYPE_RE || body ~ EVT_RE) printf "%s\t%d\tDebug\t%s\n", FILE, ln, name
+      }
+    }
+    consumed += npre + gsub(/\n/, "", m)
+    buf = rest
+  }
+}
+AWK
+readonly DERIVE_AWK
+
 # One line per invocation: `debug|display \t <argument text, one line>`, read
 # on the KEPT view so the quoted type name is visible.
 read -r -d '' MACRO_AWK <<'AWK' || true
@@ -264,6 +314,7 @@ enumerate_impls()  {
   (( $# > 0 )) || return 0
   awk -v keep=0 "${LEXER_AWK}"$'\n'"${ENUM_AWK}" "$@"
   awk -v keep=1 "${LEXER_AWK}"$'\n'"${THISERROR_AWK}" "$@"
+  awk -v keep=0 "${LEXER_AWK}"$'\n'"${DERIVE_AWK}" "$@"
 }
 macro_sites()      { (( $# > 0 )) || return 0; awk -v keep=1 "${LEXER_AWK}"$'\n'"${MACRO_AWK}"  "$@"; }
 redaction_tests()  { (( $# > 0 )) || return 0; awk -v keep=1 "${LEXER_AWK}"$'\n'"${TESTFN_AWK}" "$@"; }
@@ -303,7 +354,7 @@ check_impls() { # check_impls <root> <allowlist> <floor>
   total=0
   [[ -z "${impls}" ]] || total="$(wc -l <<<"${impls}")"
   if (( total < floor )); then
-    fail "found ${total} hand-written Debug/Display impl(s), expected >= ${floor}."
+    fail "found ${total} Debug/Display subject(s), expected >= ${floor}."
     echo "  The extractor has stopped matching, so this check proves nothing." >&2
     echo "  Fix the enumerator (or lower the floor deliberately) — do not ignore it." >&2
     return 2
@@ -354,7 +405,7 @@ check_impls() { # check_impls <root> <allowlist> <floor>
     done
   fi
 
-  log "measured ${total} hand-written Debug/Display impl(s): ${n_macro} by macro, ${n_test} by test, ${n_allow} by allowlist."
+  log "measured ${total} Debug/Display subject(s): ${n_macro} by macro, ${n_test} by test, ${n_allow} by allowlist."
   if [[ -n "${malformed}" ]]; then
     fail "malformed allowlist row(s) — three non-empty fields 'path::Type|why|owner' are required:"
     printf '%s' "${malformed}" >&2
@@ -367,11 +418,12 @@ check_impls() { # check_impls <root> <allowlist> <floor>
     rc=1
   fi
   if [[ -n "${uncovered}" ]]; then
-    fail "hand-written Debug/Display impl(s) with no redaction proof (Security Rule 15):"
+    fail "Debug/Display subject(s) with no redaction proof (Security Rule 15):"
     printf '%s' "${uncovered}" >&2
     echo "  Prove it: assert_debug_redacted!/assert_display_redacted! naming the type, or a" >&2
     echo "  *debug_redacts*/*display_redacts* test in the same file that names it AND asserts" >&2
-    echo "  on its rendering. A thiserror #[error(\"… {0}\")] / #[error(transparent)] is a Display." >&2
+    echo "  on its rendering. A thiserror #[error(\"… {0}\")] / #[error(transparent)] is a Display;" >&2
+    echo "  a derived Debug over an identifier field prints it whole: write a redacting impl." >&2
     echo "  A reviewed exemption goes in ${ALLOWLIST_REL} as 'path::Type|why|owner'." >&2
     rc=1
   fi
@@ -382,7 +434,7 @@ check_impls() { # check_impls <root> <allowlist> <floor>
 # ---------------------------------------------------------------------------
 # Self-test — hermetic fixture trees, no repo state.
 # ---------------------------------------------------------------------------
-readonly DECLARED_CASES=37
+readonly DECLARED_CASES=55
 
 self_test() {
   local tmp fails=0 checked=0
@@ -525,12 +577,135 @@ pub struct S {
 }
 '
 
+  log "self-test: derived Debug subjects"
+
+  _enum_case "a derived Debug over a pubkey field is a subject" $'1\tDebug\tPublicIdentity' \
+'#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicIdentity {
+    pub pubkey_hex: String,
+    pub created_at: i64,
+}
+'
+  _enum_case "a derived Debug over an identifier type, attributes between, is a subject" $'1\tDebug\tAuthors' \
+'#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct Authors(Vec<PublicKey>);
+'
+  _enum_case "...an attribute wrapped over two lines included" $'1\tDebug\tReport' \
+'#[derive(Debug)]
+#[must_use = "a dropped report hides \
+              what it found [here]"]
+#[cfg_attr(test, allow(
+    dead_code,
+))]
+pub struct Report {
+    pubkey_hex: String,
+}
+'
+  _enum_case "an enum variant field named for a relay makes the enum a subject" $'1\tDebug\tOp' \
+'#[derive(Debug)]
+pub(crate) enum Op {
+    Drop { relay: usize },
+    Tick,
+}
+'
+  _enum_case "a derived Debug over no identifier, or no Debug, is untouched" '' \
+'#[derive(Debug, Clone, Copy)]
+pub struct Counts { held: u32, relay_count_bucket: u8 }
+#[derive(Clone, PartialEq)]
+pub struct Row { pubkey_hex: String }
+#[derive(Debug)]
+pub struct Unit;
+// #[derive(Debug)] struct Ghost { npub: String }
+'
+  _enum_case "a derived Debug over a profile or a filter is a subject" $'1\tDebug\tProfileMetadata\n5\tDebug\tSeen' \
+'#[derive(Clone, Debug, Default)]
+pub struct ProfileMetadata {
+    inner: Metadata,
+}
+#[derive(Debug, Default)]
+struct Seen {
+    seen: Arc<Mutex<Vec<Filter>>>,
+}
+'
+  _enum_case "an Event in a type position is a subject; a variant named Event is not" $'1\tDebug\tOutcome' \
+'#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub answered: bool,
+    pub events: Vec<nostr::Event>,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Class {
+    Circle,
+    Event,
+}
+'
+
+  # A slot or a relay often hides behind a generic field name.
+  _enum_case "a slot named d makes the enum a subject" $'1\tDebug\tDecision' \
+'#[derive(Debug, Clone)]
+pub enum Decision {
+    NoOp,
+    SeedD { d: String },
+}
+'
+  _enum_case "a field ending in _d is a subject" $'1\tDebug\tTracked' \
+'#[derive(Debug)]
+pub struct Tracked { existing_d: Option<String> }
+'
+  _enum_case "a slots field is a subject" $'1\tDebug\tSlots' \
+'#[derive(Debug)]
+pub struct Slots { slots: Vec<String> }
+'
+  _enum_case "an orphans field is a subject" $'1\tDebug\tScrub' \
+'#[derive(Debug)]
+pub struct Scrub { orphans: Vec<String> }
+'
+  _enum_case "a targets field is a subject" $'1\tDebug\tHeal' \
+'#[derive(Debug)]
+pub enum Heal { Republish { targets: Vec<String> } }
+'
+  _enum_case "a host field is a subject" $'1\tDebug\tDial' \
+'#[derive(Debug)]
+pub struct Dial { pub host: String, port: u16 }
+'
+  _enum_case "a hostname field is a subject" $'1\tDebug\tBlossom' \
+'#[derive(Debug)]
+pub struct Blossom { hostname: String }
+'
+  _enum_case "a bare name field is a subject" $'1\tDebug\tGroup' \
+'#[derive(Debug)]
+pub struct Group { pub name: String }
+'
+  _enum_case "a field ending in _name is a subject" $'1\tDebug\tCircle' \
+'#[derive(Debug)]
+pub struct Circle { circle_name: String }
+'
+  _enum_case "a field merely containing an identifier word is untouched" '' \
+'#[derive(Debug, Clone, Copy)]
+pub struct Tally {
+    d_count: u8,
+    targeted: bool,
+    names_seen_bucket: u8,
+    hostless: bool,
+    renamed: bool,
+}
+'
+
   log "self-test: coverage"
   local t
 
   t="$(_tree uncovered)"
   printf '%s' "${IMPL_FOO}" > "${t}/haven-core/src/a.rs"
   _run_case "an impl with no proof FAILS" 1 "${t}" 1 'haven-core/src/a.rs:2: Debug for Foo has no redaction proof'
+
+  t="$(_tree derived)"
+  printf '%s' '#[derive(Debug, Clone)]
+pub struct PublicIdentity {
+    pub npub: String,
+}
+' > "${t}/haven-core/src/a.rs"
+  _run_case "a derived Debug over an identifier with no proof FAILS at the derive line" 1 "${t}" 1 'haven-core/src/a.rs:1: Debug for PublicIdentity has no redaction proof'
 
   t="$(_tree macro_same_file)"
   printf '%s%s' "${IMPL_FOO}" \

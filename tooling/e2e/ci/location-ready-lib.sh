@@ -45,6 +45,9 @@
 #   location_ready <device>  0 ready (LR_MSG says how it got there); 3
 #                            infrastructure when it never read ready within
 #                            LR_READY_SECS (LR_MSG says what was not).
+#   location_ready_after_gms_restart <device>
+#                            the same gate, once Play services has made its one
+#                            start-up restart or LR_GMS_RESTART_SECS has passed.
 #   lr_verdict               one pass's output on stdin -> ready | unread |
 #                            location-off | gps-<state> | fused-<state>
 #
@@ -53,6 +56,7 @@
 # Overridable only so --self-test can run the window in seconds.
 readonly LR_READY_SECS="${LR_READY_SECS:-120}"
 readonly LR_ADB_SECS="${LR_ADB_SECS:-10}"
+readonly LR_GMS_RESTART_SECS="${LR_GMS_RESTART_SECS:-120}"
 
 # One pass. The switch is set only when it reads off, so a lane whose switch is
 # already on sees no settings write: a re-enable is what starts the GNSS HAL
@@ -128,6 +132,56 @@ location_ready() {
   done
   LR_MSG="not ready within ${LR_READY_SECS} s: on the last read $(_lr_words "${verdict}"); the location switch ${how}"
   return 3
+}
+
+# lr_gms_verdict — `dumpsys activity exit-info com.google.android.gms` on stdin
+# -> restarted | none | no-answer | no-header | bad-record. `restarted` is an
+# exit of the persistent process, the one that serves the `fused` provider. The
+# grammar is AppExitInfoTracker's and ApplicationExitInfo.dump's (AOSP 14).
+# Strict, so that a dump this parser cannot follow never reads as `none`.
+lr_gms_verdict() {
+  tr -d '\r' | awk '
+    NF { lines++ }
+    /^ACTIVITY MANAGER PROCESS EXIT INFO \(dumpsys activity exit-info\)$/ { header = 1 }
+    /^ +ApplicationExitInfo #[0-9]+:$/ { records++ }
+    /^ +process=[^ ]+ reason=[0-9]+ \(/ {
+      parsed++
+      if ($1 == "process=com.google.android.gms.persistent") hit = 1
+    }
+    END {
+      if (!lines) { print "no-answer"; exit }
+      if (!header) { print "no-header"; exit }
+      if (parsed != records) { print "bad-record"; exit }
+      print (hit ? "restarted" : "none")
+    }'
+}
+
+# location_ready_after_gms_restart <device> — location_ready, once Play
+# services has made the one restart it makes after a fresh AVD's first boot
+# (at most 111 s after it in the captures read; docs/E2E_TROUBLESHOOTING.md,
+# failure mode 15e). A restart that lands in an open GPS session can deadlock
+# the image's GNSS HAL against LocationManagerService, and the watchdog then
+# kills system_server. Read from the exit record, not from a changed pid: a
+# restart that came before the first read leaves no change to see. A record
+# outlives a reboot, so this is for a lane that has not rebooted its AVD.
+# Never a verdict: past LR_GMS_RESTART_SECS the lane goes on, and its one
+# HAVEN-GMS-RESTART line says whether no restart was recorded or the records
+# could not be read — only the second is a parser to fix.
+location_ready_after_gms_restart() {
+  local device="$1" start out gms='no-answer'
+  start="$(date +%s)"
+  while (( $(date +%s) - start < LR_GMS_RESTART_SECS )); do
+    out="$(timeout "${LR_ADB_SECS}" adb -s "${device}" shell dumpsys activity exit-info com.google.android.gms 2>/dev/null)" || true
+    gms="$(lr_gms_verdict <<<"${out}")"
+    [[ "${gms}" == restarted ]] && break
+    sleep 1
+  done
+  case "${gms}" in
+    restarted) echo "HAVEN-GMS-RESTART: SEEN — Play services had restarted after $(( $(date +%s) - start )) s" ;;
+    none) echo "HAVEN-GMS-RESTART: NOT SEEN — the exit records were read and held no restart of Play services within ${LR_GMS_RESTART_SECS} s; going on" ;;
+    *) echo "HAVEN-GMS-RESTART: NOT READABLE — the exit records could not be read (${gms}) at the end of ${LR_GMS_RESTART_SECS} s; going on" ;;
+  esac
+  location_ready "${device}"
 }
 
 # ---------------------------------------------------------------------------
@@ -235,8 +289,68 @@ STUB
   _case '... named' 1 "$(grep -c 'adb brought back no answer' <<<"${got}")"
   _case '... within the window plus one pass' 1 "$(( $(date +%s) - rc <= 2 + 1 + 1 + 1 ))"
 
-  if (( failed > 0 || ran != 19 )); then
-    echo "location-ready-lib.sh --self-test: FAILED (${failed} failed, ${ran} of 19 fixtures ran)" >&2
+  # Play services' restart, from its exit records, then the gate above.
+  _exits() {  # <process name>...
+    echo 'ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)'
+    echo 'Last Timestamp of Persistence Into Persistent Storage: 1970-01-01 00:00:00.000'
+    (( $# > 0 )) || return 0  # nothing died: no package block at all
+    echo '  package: com.google.android.gms'
+    echo '    Historical Process Exit for uid=10131'
+    local name n=0
+    for name in "$@"; do
+      echo "        ApplicationExitInfo #${n}:"
+      echo '          timestamp=2026-12-15 17:19:05.364 pid=1422 realUid=10131 packageUid=10131 definingUid=10131 user=0'
+      echo "          process=${name} reason=2 (SIGNALED) subreason=0 (UNKNOWN) status=9"
+      echo '          importance=125 pss=0.00 rss=212MB description=null state=empty trace=null'
+      n=$(( n + 1 ))
+    done
+  }
+  local persistent=com.google.android.gms.persistent
+  _case 'an exit of the persistent process is the restart' restarted "$(_exits com.google.android.gms "${persistent}" | lr_gms_verdict)"
+  _case '... CRLF line ends too' restarted "$(_exits "${persistent}" | sed 's/$/\r/' | lr_gms_verdict)"
+  _case 'an exit of any other Play services process is not' none "$(_exits com.google.android.gms "${persistent}2" | lr_gms_verdict)"
+  _case 'a dump with no record yet is not' none "$(_exits | lr_gms_verdict)"
+  _case 'no answer is not a dump with no record' no-answer "$(lr_gms_verdict <<<'')"
+  _case 'nor is an answer that is no exit-info dump' no-header "$(echo "Can't find service: activity" | lr_gms_verdict)"
+  _case 'nor is a record this parser cannot follow' bad-record "$(_exits "${persistent}" | sed 's/process=/processName=/' | lr_gms_verdict)"
+
+  _gms_window() {  # <gms-secs> <ready-secs> ; passes already written; prints the line, then "rc|msg"
+    rm -f "${tmp}/calls"
+    # shellcheck disable=SC2016  # expanded by the child
+    env PATH="${tmp}/bin:${PATH}" LR_STUB_DIR="${tmp}" LR_GMS_RESTART_SECS="$1" LR_READY_SECS="$2" LR_ADB_SECS=1 \
+      bash -c 'set -euo pipefail; source "$1"; rc=0; location_ready_after_gms_restart emulator-5554 || rc=$?; echo "${rc}|${LR_MSG}"' \
+      _ "${_LR_LIB}"
+  }
+  _gms_line() { sed -nE 's/^HAVEN-GMS-RESTART: ([A-Z ]+) — .*/\1/p' <<<"${got}"; }
+  _gms_rc() { sed -nE 's/^([0-9]+)\|.*/\1/p' <<<"${got}"; }
+  rm -f "${tmp}"/pass.*
+  _exits com.google.android.gms > "${tmp}/pass.1"
+  _exits com.google.android.gms "${persistent}" > "${tmp}/pass.2"
+  _pass true '' false true > "${tmp}/pass.3"
+  _pass true '' true true > "${tmp}/pass.last"
+  got="$(_gms_window 20 20)"
+  _case 'the gate is read only once Play services has restarted' '0|4' "$(_gms_rc)|$(cat "${tmp}/calls")"
+  _case '... and one line says so' SEEN "$(_gms_line)"
+
+  rm -f "${tmp}"/pass.*
+  _exits > "${tmp}/pass.last"
+  got="$(_gms_window 2 1)"
+  _case 'no restart within the bound is said as that' 'NOT SEEN' "$(_gms_line)"
+
+  rm -f "${tmp}"/pass.*
+  _pass true '' true true > "${tmp}/pass.last"
+  got="$(_gms_window 2 20)"
+  _case 'records that cannot be read are said as that' 'NOT READABLE' "$(_gms_line)"
+  _case '... and are no verdict: the lane goes on' 0 "$(_gms_rc)"
+
+  rm -f "${tmp}"/pass.*
+  _exits "${persistent}" > "${tmp}/pass.1"
+  _pass true '' false true > "${tmp}/pass.last"
+  got="$(_gms_window 20 2)"
+  _case 'providers that never come back after the restart are infrastructure' 3 "$(_gms_rc)"
+
+  if (( failed > 0 || ran != 32 )); then
+    echo "location-ready-lib.sh --self-test: FAILED (${failed} failed, ${ran} of 32 fixtures ran)" >&2
     return 1
   fi
   echo "location-ready-lib.sh --self-test: all ${ran} fixtures passed"
