@@ -203,13 +203,20 @@ object UserStop {
     /** What [ExitRecord.key] names for every exit record that exists now, or null when unreadable. */
     fun exitKeys(context: Context): Set<String>? = exits(context)?.map { it.key }?.toSet()
 
-    /** The package's exit records (none below Android 11), or null when the read failed. */
+    /**
+     * The package's exit records (none below Android 11), or null when the
+     * read failed. Each description is compared here ([isUpdateKill]) and
+     * dropped: it never leaves this read (Security Rule 15).
+     */
     private fun exits(context: Context): List<ExitRecord>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
         return try {
             context.getSystemService(ActivityManager::class.java)
                 ?.getHistoricalProcessExitReasons(context.packageName, 0, 0)
-                ?.map { ExitRecord(it.pid, it.timestamp, it.reason) }
+                ?.map {
+                    val updateKill = isUpdateKill(it.reason, it.description, context.packageName)
+                    ExitRecord(it.pid, it.timestamp, it.reason, updateKill)
+                }
         } catch (_: RuntimeException) {
             null
         }

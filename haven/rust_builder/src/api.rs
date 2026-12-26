@@ -380,14 +380,14 @@ impl LocationMessage {
     #[frb(sync)]
     #[must_use]
     pub fn timestamp(&self) -> i64 {
-        self.inner.timestamp.timestamp()
+        self.inner.timestamp.as_second()
     }
 
     /// Gets the expiration time as Unix timestamp (seconds since epoch).
     #[frb(sync)]
     #[must_use]
     pub fn expires_at(&self) -> i64 {
-        self.inner.expires_at.timestamp()
+        self.inner.expires_at.as_second()
     }
 
     /// Checks if the location has expired.
@@ -523,7 +523,7 @@ impl From<CorePublicIdentity> for PublicIdentity {
         Self {
             pubkey_hex: inner.pubkey_hex,
             npub: inner.npub,
-            created_at: inner.created_at.timestamp(),
+            created_at: inner.created_at,
         }
     }
 }
@@ -2827,8 +2827,8 @@ pub fn parse_engine_location(
         latitude: location.latitude,
         longitude: location.longitude,
         geohash: location.geohash,
-        timestamp: location.timestamp.timestamp(),
-        expires_at: location.expires_at.timestamp(),
+        timestamp: location.timestamp.as_second(),
+        expires_at: location.expires_at.as_second(),
     })
 }
 
@@ -2863,8 +2863,8 @@ fn convert_location_result(
                     latitude: location.latitude,
                     longitude: location.longitude,
                     geohash: location.geohash,
-                    timestamp: location.timestamp.timestamp(),
-                    expires_at: location.expires_at.timestamp(),
+                    timestamp: location.timestamp.as_second(),
+                    expires_at: location.expires_at.as_second(),
                 });
             LocationMessageResultFfi {
                 kind: LocationMessageResultKindFfi::Location,
