@@ -58,6 +58,11 @@ planes = { package = "haven-local-relay", path = "../../tooling/e2e/local-relay"
 # `=0.38.1` pin in haven-core resolves the crates.io SQLCipher 4.14 build.
 [patch.crates-io]
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+# hax-lib-macros 0.3.7 still lists the unmaintained proc-macro-error2
+# (RUSTSEC-2026-0173) under cfg(hax); MDK's `[patch]` pins the upstream removal,
+# repeated here because a patch is not inherited through a git dependency
+# (tracked exception T-HAX-MACROS-PATCH).
+hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "0.2", features = ["keychain"] }
