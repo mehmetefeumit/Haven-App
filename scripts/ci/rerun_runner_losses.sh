@@ -319,7 +319,9 @@ rerun_attempt_allowed() { [[ "${1:-}" == "1" ]]; }
 # rename, a new blocked lane or a name reused elsewhere fails the guard rather
 # than switching a lane on or off unseen. The scope is the block, not the
 # launch gate (docs/LAUNCH_GATE.md); narrowing it back to the two gates is
-# marking the last four rows `leave`.
+# marking the last five rows `leave`. The Android lanes of tooling/e2e/lanes.json
+# are read as `lane.sh render` writes them, one job per row, since the template
+# holds neither a row's step name nor its cap.
 #
 # The middle field is the SMALLEST job `timeout-minutes` among the jobs holding
 # that step (fixture W9 derives it), because a job that ran out its job cap
@@ -332,6 +334,7 @@ readonly -a HOST_BLOCKED_STEPS=(
   'rerun|163|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 178, API 35 163
   'rerun|141|Run e2e_combined on the emulator'               # e2e-android.yml, poll 141, live-sync 157
   'rerun|110|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
+  'rerun|112|Drive behind the egress guard'                  # e2e-android-lanes.yml, rows with egress-guard
   'rerun|118|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
   'rerun|134|Run e2e_profile_ui_photo on the emulator'       # e2e-profile.yml
 )
@@ -787,7 +790,7 @@ main() {
 
 # Pinned by equality against the fixtures that actually ran, because a fixture
 # that stops running is the one way a deleted fixture reports success.
-readonly SELF_TEST_FIXTURES=103
+readonly SELF_TEST_FIXTURES=104
 
 # The shutdown line below is the ONLY re-typed copy of the signature in this
 # repository, and it is re-typed on purpose: these are the bytes CI run
@@ -2089,13 +2092,19 @@ _workflow_fixtures() { # <tmp>
     '(W9) …and a job cap changed in its workflow fails it'
     '(W9) …and a job cap this check cannot bound fails it'
     '(W9) …and the smallest cap is taken across jobs, not the last one parsed'
+    '(W10) a manifest row whose guarded drive loses its name fails W1'
   )
   root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null)" || root=""
-  if [[ -z "${root}" ]] || ! command -v python3 >/dev/null 2>&1; then
+  # From here on, root is the workflow tree as the lanes run it.
+  # shellcheck source=lib/lane_render.sh
+  if [[ -z "${root}" ]] || ! command -v python3 >/dev/null 2>&1 \
+     || ! source "${root}/scripts/ci/lib/lane_render.sh" \
+     || ! lane_render_workflows "${root}" "${tmp}/wroot/.github/workflows"; then
     local l
-    for l in "${labels[@]}"; do _ok 1 "${l} — NOT RUN: needs a git checkout and python3"; done
+    for l in "${labels[@]}"; do _ok 1 "${l} — NOT RUN: needs a git checkout, python3 and the rendered lanes"; done
     return 1
   fi
+  root="${tmp}/wroot"
   _w() { # <want: clean|problem> <label> <root> <mode> [ERE a problem must match]
     rc=0
     _workflow_check "$3" "$4" "${py}" >"${out}" 2>&1 || rc=$?
@@ -2156,6 +2165,8 @@ _workflow_fixtures() { # <tmp>
   # API 34's job is parsed before API 35's (163): below it, it must win.
   _mutant launch-gate-android.yml 's.replace("\n    timeout-minutes: 178\n", "\n    timeout-minutes: 150\n", 1)'
   _w problem "${labels[15]}" "${m}" caps "'Run the launch gate on the emulator' a job cap of 163; the smallest job holding it has 150"
+  _mutant e2e-android-lanes.yml 's.replace("- name: Drive behind the egress guard", "- name: Drive", 1)'
+  _w problem "${labels[16]}" "${m}" blocked "'Drive' installs a host-wide block and is not in HOST_BLOCKED_STEPS"
   return "${fails}"
 }
 

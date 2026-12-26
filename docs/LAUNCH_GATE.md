@@ -976,7 +976,7 @@ The script's self-test runs these on the real job lists.
 listed in `HOST_BLOCKED_STEPS` in `scripts/ci/rerun_runner_losses.sh`. A
 fixture there derives, from the workflow files, the steps that install a
 host-wide block, and requires the two sets to be equal in both directions.
-The six steps are:
+The seven steps are:
 
 | Step | Workflow |
 |---|---|
@@ -984,13 +984,14 @@ The six steps are:
 | `Run the launch gate on the emulator` | `launch-gate-android.yml`, both API levels |
 | `Run e2e_combined on the emulator` | `e2e-android.yml`: core flow, poll and live-sync |
 | `Run the provider-toggle proof on the emulator` | `e2e-location-provider-toggle.yml` |
+| `Drive behind the egress guard` | `e2e-android-lanes.yml`, each `tooling/e2e/lanes.json` row with `egress-guard` |
 | `Run e2e_profile_sharing on the emulator` | `e2e-profile.yml` |
 | `Run e2e_profile_ui_photo on the emulator` | `e2e-profile.yml` |
 
 `e2e-ios.yml` installs no guard, and an in-guest or single-port block
 (`app-egress-gate.sh`, `run-b9-network-reconnect.sh`) leaves the runner its
 network, so none of them is listed. To narrow the class back to the launch
-gates, mark the last four rows `leave`. That is one list, and the fixture
+gates, mark the last five rows `leave`. That is one list, and the fixture
 keeps holding.
 
 **Real losses still left red, for a person:**

@@ -143,6 +143,97 @@
       "caller": "e2e-android",
       "release_gate": false,
       "nightly": false
+    },
+    {
+      "id": "kp-rotation",
+      "platform": "android",
+      "why": "KeyPackage rotation as an inviter sees it (KPR): a package minted 70 days ago is rotated by the production maintenance tick, which reads its real Lifetime off the wire, and a separate participant then fetches the new one, adds its owner to a circle and the owner decrypts there; also, a slot one relay does not serve is healed. The runner sets the guest's clock back 70 days before the first mint and forward again. HAVEN_LIVE_SYNC is false on purpose: both participants drive the FFI and the relays directly, so the app's own subscription proves nothing here and would have to survive that jump. `strfry-r2`: the heal needs a relay that answers and does not serve the account's slot. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_E2E_RELAY_2": "ws://10.0.2.2:7778",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/kp_rotation_wire_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry", "strfry-r2"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-kp-rotation.sh", "{apk:kp_rotation_wire_test}", "integration_test/kp_rotation_wire_test.dart"]}
+      ],
+      "deadline_min": 32,
+      "uncapped_min": 2.7,
+      "uncapped_measured": "31 runs, worst 31868809387",
+      "logscan_profile": "host",
+      "logs": ["/tmp/kpr-logs"],
+      "oracles": [],
+      "diag": ["base", "device-clock", "relay-containers"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "location-provider-toggle",
+      "platform": "android",
+      "why": "Haven reacts to the device's location provider being switched off under a live sharing session (B6): it publishes while the provider is on, detects the switch, stops publishing for good, tells the user, and resumes once it is on again. Every other multi-party target fakes the provider. HAVEN_LIVE_SYNC is false on purpose: the subject is the send half and the UI that answers it. `egress-guard`: every destination the host contacts during the drive is recorded, and the lane is red when that record cannot be trusted. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/b6_location_provider_toggle_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry", "egress-guard"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b6-location-provider-toggle.sh", "{apk:b6_location_provider_toggle_test}", "integration_test/b6_location_provider_toggle_test.dart"]}
+      ],
+      "deadline_min": 30,
+      "uncapped_min": 4.4,
+      "uncapped_measured": "32 runs, worst 31507917222",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b6-logs"],
+      "oracles": ["egress-report"],
+      "diag": ["base", "location-provider", "appops"],
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "background-catchup",
+      "platform": "android",
+      "why": "the WorkManager background catch-up works in a cold process (M7): a wake boots Rust, the keyring and SQLCipher and decrypts a peer's location, the job survives a restart of the guest, and a wake after a pending wipe or an opt-out touches no relay. M7_REQUIRE_DECRYPT turns the decryption from evidence into an assertion, and M7_EMULATOR_OPTIONS is what the runner boots the AVD with again. HAVEN_LIVE_SYNC is true on purpose: the production default, on which the wake's gates do not depend. `diag_on_pass`: a green run's job state is what a red one is read against. 6144 MB: SQLCipher floods mlock ENOMEM under memory pressure.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/m7_worker_setup_test.dart"},
+        {"target": "integration_test/m7_worker_pending_wipe_test.dart"},
+        {"target": "integration_test/m7_worker_disable_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-m7-background-catchup.sh", "{apk:m7_worker_setup_test}", "{apk:m7_worker_pending_wipe_test}", "{apk:m7_worker_disable_test}"],
+          "drive_env": {"M7_REQUIRE_DECRYPT": "1", "M7_EMULATOR_OPTIONS": "{emulator_options}"}
+        }
+      ],
+      "deadline_min": 30,
+      "uncapped_min": 3.6,
+      "uncapped_measured": "52 runs, worst 34488512808",
+      "logscan_profile": "host",
+      "logs": ["/tmp/m7-logs"],
+      "oracles": [],
+      "diag": ["base", "jobscheduler"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
     }
   ]
 }

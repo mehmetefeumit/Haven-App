@@ -19,8 +19,9 @@
 # lane to proving bootstrap under a name that says delivery. This guard pins
 # all three, plus the boundary that keeps the fix out of the shipped app:
 #
-#   1. The workflow SETS M7_REQUIRE_DECRYPT=1, and the script still hard-fails
-#      when delivery is not observed.
+#   1. The workflow SETS M7_REQUIRE_DECRYPT=1, so does every tooling/e2e/lanes.json
+#      row that drives the same script, and the script still hard-fails when
+#      delivery is not observed.
 #   2. The CI-only dispatcher arms the opt-in in the cold process AND delegates
 #      to the PRODUCTION wake body — a hand-copied gate chain would drift and
 #      the lane would prove the copy.
@@ -31,7 +32,7 @@
 #      (Security Rule 10), not a tidiness issue — release builds stub the Rust
 #      side, but the call site itself must never exist there.
 #
-# Pure grep/bash, no toolchain — belongs in repo-guards.yml.
+# Pure grep/bash/jq, no toolchain — belongs in repo-guards.yml.
 #
 # Usage:
 #   bash scripts/ci/check_m7_background_delivery_assertion.sh
@@ -43,6 +44,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 readonly WORKFLOW='.github/workflows/e2e-background-catchup.yml'
 readonly RUNNER='tooling/e2e/ci/run-m7-background-catchup.sh'
+readonly LANES='tooling/e2e/lanes.json'
 readonly DISPATCHER='haven/integration_test/e2e/_lib/m7_worker_ci_oneoff.dart'
 readonly PROD_WORKER='haven/lib/src/services/background_catchup_worker.dart'
 readonly TARGETS=(
@@ -56,7 +58,7 @@ readonly TARGETS=(
 readonly WAKE_FN='runBackgroundCatchupWake'
 readonly OPTIN_FN='allowWsLoopbackForTest'
 
-readonly SELF_TEST_FIXTURES=19
+readonly SELF_TEST_FIXTURES=24
 
 FAILED=0
 fail() {
@@ -96,6 +98,19 @@ check_workflow_sets_flag() {
     return 1
   fi
   return 0
+}
+
+# 1b. The manifest path: at least one row drives the runner, and every drive of
+#     it sets the flag in its drive_env, which lane.sh hands the runner.
+check_lane_row_sets_flag() {
+  local root="$1" values
+  values="$(jq -r --arg r "${RUNNER}" '.lanes[].drive[] | select(.argv[0] == $r) | .drive_env.M7_REQUIRE_DECRYPT // "unset"' \
+    "${root}/${LANES}" 2>/dev/null)" || { fail "${LANES} is missing or unreadable"; return 1; }
+  [[ -n "${values}" ]] || { fail "no row of ${LANES} drives ${RUNNER} — the delivery lane is gone from the manifest"; return 1; }
+  if grep -qvxF 1 <<<"${values}"; then
+    fail "a row of ${LANES} drives ${RUNNER} without drive_env M7_REQUIRE_DECRYPT \"1\" — its Phase A would assert bootstrap only (the B2 regression)."
+    return 1
+  fi
 }
 
 # 2. The runner still hard-fails on a missing decrypt, and its default is 1.
@@ -175,6 +190,7 @@ check_no_prod_test_hook() {
 run_all() {
   local root="$1"
   check_workflow_sets_flag "${root}"
+  check_lane_row_sets_flag "${root}"
   check_runner_still_asserts "${root}"
   check_dispatcher_shape "${root}"
   check_targets_register "${root}"
@@ -288,6 +304,20 @@ YAML
     awk 'BEGIN { for (i = 0; i < 21000; i++) printf "      HAVEN_FILLER_%05d: \"padding padding padding\"\n", i }'
   } > "${zeroed_big}/${WORKFLOW}"
   _case "explicit 0 in a 1 MiB workflow still fails" 1 check_workflow_sets_flag "${zeroed_big}"
+
+  echo "self-test: check 1b — the manifest row sets the flag"
+  local rows="${tmp}/rows" lane="{\"argv\":[\"${RUNNER}\"],\"drive_env\":{\"M7_REQUIRE_DECRYPT\":\"1\"}}"
+  _row() { mkdir -p "${rows}/tooling/e2e"; printf '{"lanes":[{"drive":[%s]}]}\n' "$1" > "${rows}/${LANES}"; }
+  _row "${lane}"
+  _case "a row that sets it passes" 0 check_lane_row_sets_flag "${rows}"
+  _row "${lane/\"1\"/\"0\"}"
+  _case "a row that sets 0 fails" 1 check_lane_row_sets_flag "${rows}"
+  _row "${lane},{\"argv\":[\"${RUNNER}\"]}"
+  _case "a second drive that sets nothing fails" 1 check_lane_row_sets_flag "${rows}"
+  _row '{"argv":["tooling/e2e/ci/run-other.sh"]}'
+  _case "no row driving the runner fails" 1 check_lane_row_sets_flag "${rows}"
+  rm "${rows}/${LANES}"
+  _case "no manifest fails" 1 check_lane_row_sets_flag "${rows}"
 
   echo "self-test: check 2 — runner still hard-fails"
   _case "healthy runner passes" 0 check_runner_still_asserts "${ok}"

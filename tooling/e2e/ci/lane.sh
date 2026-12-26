@@ -29,13 +29,16 @@
 #                                 drive command written in, for the workflow
 #                                 guards (scripts/ci/lib/lane_render.sh)
 #   restore <id>                  undo what a runner killed at its cap may have
-#                                 left behind (the row's `restore` names)
-#   finish <id>                   diagnostics when the drive did not pass; the
-#                                 closed-world staging of the upload; exit
-#                                 1 on a leak, a scan's own code when it could
-#                                 not certify
-#   judge <id>                    backstop: non-zero unless the drive passed
-#                                 and finish passed; writes verdict.json
+#                                 left behind (the row's `restore` names); for
+#                                 a row behind the egress guard, its report,
+#                                 whose code is this one's, then its removal
+#   finish <id>                   diagnostics when the drive or an oracle did
+#                                 not pass; the closed-world staging of the
+#                                 upload; exit 1 on a leak, a scan's own code
+#                                 when it could not certify
+#   judge <id>                    backstop: non-zero unless the drive, every
+#                                 oracle the row lists and finish passed;
+#                                 writes verdict.json
 #   discard-needles               remove this run's needle files
 #   teardown <id>                 stop the row's relays
 #   --self-test                   hermetic: every subcommand against fixtures
@@ -45,11 +48,11 @@
 # never the runners' local-build fallback); `drive` exits with the runner's
 # code.
 #
-# A row may list only what has moved: `oracles` must be empty and
-# `logscan_profile` must be `host` until the wire oracles' dispatch table lands
-# with the first proxy lane, `drive` holds one invocation (the step cap allows
-# one deadline) until a lane with two moves, and the `infra`, `diag` and
-# `restore` names are the ones this file implements.
+# A row may list only what has moved: `logscan_profile` must be `host` until
+# the wire oracles land with the first proxy lane, `drive` holds one invocation
+# (the step cap allows one deadline) until a lane with two moves, and the
+# `infra`, `oracles`, `diag`, `restore` and `drive_env` names are the ones this
+# file implements.
 set -Eeuo pipefail
 
 LANE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,9 +68,17 @@ readonly NEEDLE_DIR=/tmp/haven-soak/needles
 APK_DIR="${HAVEN_LANE_APK_DIR:-/tmp/integration-apks}"
 SCANNER_PATH="${REPO_ROOT}/tooling/logscan/target/release/haven-logscan"
 
-readonly KNOWN_INFRA="strfry"
-readonly KNOWN_DIAG="base clock services appops location-provider location-permissions network"
+readonly KNOWN_INFRA="strfry strfry-r2 egress-guard"
+readonly KNOWN_ORACLES="egress-report"
+readonly KNOWN_DIAG="base clock device-clock services appops location-provider location-permissions network relay-containers jobscheduler"
 readonly KNOWN_RESTORE="network"
+# What a drive may be given beside its row's env: a runner's own switches, which
+# no APK compiles in. A closed list, so that no row reaches the scan's, the
+# relays' or the shell's variables.
+readonly KNOWN_DRIVE_ENV="M7_REQUIRE_DECRYPT M7_EMULATOR_OPTIONS"
+# What setup-network-guard.sh leaves in its EGRESS_DIR for the upload.
+EGRESS_DIR=/tmp/haven-egress
+readonly EGRESS_FILES="egress-raw.log egress-summary.txt"
 # The host iptables chain a runner that cuts the network installs.
 readonly OUTAGE_CHAIN=HAVEN_B9_OUTAGE
 # The emulator options every lane shares; a row adds only `-memory`.
@@ -78,16 +89,16 @@ readonly EMULATOR_OPTIONS_BASE="-no-snapshot-save -no-window -gpu swiftshader_in
 readonly STEP_CAP_OVER_DEADLINE=10
 # The sum of every capped step of the lane workflow but the drive; the
 # self-test re-adds them from the workflow text, so the two cannot drift.
-readonly TEMPLATE_FIXED_CAPS=66
+readonly TEMPLATE_FIXED_CAPS=67
 readonly BUILD_INFO_SCHEMA=1
 # What android-build.yml's Build step is capped at (the self-test ties the two)
-# and what a shard can take of it: a cold build for its first env (the longest
-# of 15 in runs 51817294543, 51691257989 and 51524942587), as much again for
-# each other env, because what its Dart half alone takes is not measured yet, a
-# warm build for every further APK of an env (build_apk_with_retry.sh's 33-61 s)
-# and that script's retry budget.
+# and what a shard can take of it: one cold build (the longest of 15 in runs
+# 51817294543, 51691257989 and 51524942587), the first build of each further
+# env, which keeps the Rust output (75 s in run 51921336231, the only one yet,
+# so twice that), a warm build for every further APK of an env (33-64 s) and
+# build_apk_with_retry.sh's retry budget.
 readonly BUILD_STEP_CAP_SECS=1800
-readonly BUILD_COLD_SECS=684 BUILD_WARM_SECS=61 BUILD_RETRY_SECS=180
+readonly BUILD_COLD_SECS=684 BUILD_ENV_SECS=150 BUILD_WARM_SECS=64 BUILD_RETRY_SECS=180
 # The bounds on the failure diagnostics' adb calls: each one, and all together.
 # A wedged guest answers none, and `finish` must still reach its staging, or a
 # red lane loses every capture. Not readonly: the self-test shortens them.
@@ -145,6 +156,11 @@ validate() {
              (if (.value | type) != "string" or (.value | test("^[^\n\r]*$") | not) then err($id; "env \(.key) must be a one-line string") else empty end)),
            (if ($r.env.HAVEN_LIVE_SYNC // "") | test("^(true|false)$") | not then err($id; "env must declare HAVEN_LIVE_SYNC as true or false") else empty end)
          end),
+        (if ($r.env | type) == "object" then
+           ([$r.env | to_entries[] | select(.key | test("^HAVEN_E2E_RELAY(_[0-9]+)?$")) | .value]) as $relays
+           | (if any($relays[]; tostring | test("^ws://(localhost|127\\.0\\.0\\.1|10\\.0\\.2\\.2):[0-9]{2,5}$") | not) then err($id; "a HAVEN_E2E_RELAY is not a loopback ws:// URL: no lane may reach a public relay") else empty end),
+             (if ($relays | unique | length) != ($relays | length) then err($id; "two HAVEN_E2E_RELAYs are the same relay") else empty end)
+         else empty end),
         (if ($r.apks | type) != "array" or ($r.apks | length) == 0 then err($id; "no apks")
          else
            ($r.apks[] | if (keys != ["target"]) or (.target | test("^integration_test/[A-Za-z0-9_/]+\\.dart$") | not) then err($id; "apk entry must be {target: integration_test/….dart}") else empty end),
@@ -158,7 +174,9 @@ validate() {
          else ($r.drive[] |
            (if (.argv | type) != "array" or (.argv | length) == 0 or (.argv[0] | test("^tooling/e2e/ci/run-[a-z0-9-]+\\.sh$") | not)
             then err($id; "a drive argv must start with tooling/e2e/ci/run-*.sh") else empty end),
-           (if keys != ["argv"] then err($id; "a drive entry holds only argv: the row'"'"'s env is the drive'"'"'s, and the rendered job carries it") else empty end),
+           (if (keys - ["argv", "drive_env"] | length) > 0 then err($id; "a drive entry holds only argv and drive_env") else empty end),
+           (if ((.drive_env // {}) | type) != "object" or any((.drive_env // {})[]; (type) != "string" or test("^[^\n\r]*$") == false)
+            then err($id; "drive_env must map names to one-line strings") else empty end),
            (if (.argv | type) == "array" and any(.argv[]; (type) != "string" or test("^[A-Za-z0-9_./{}:=+,-]+$") | not)
             then err($id; "a drive argv word may hold only [A-Za-z0-9_./{}:=+,-]: the rendered command is read as written") else empty end))
          end),
@@ -169,14 +187,17 @@ validate() {
         (if $r.logscan_profile != "host" then err($id; "logscan_profile must be host until the wire oracles move") else empty end),
         (if ($r.logs | type) != "array" or ($r.logs | length) == 0 or any($r.logs[]; test("^/tmp/[A-Za-z0-9._-]+$") | not)
          then err($id; "logs must be absolute /tmp/<dir> paths") else empty end),
-        (if $r.oracles != [] then err($id; "oracles must be empty until their dispatch table lands") else empty end),
+        (if ($r.oracles | type) != "array" then err($id; "oracles must be an array")
+         elif (($r.infra // []) | index("egress-guard") != null) != ($r.oracles | index("egress-report") != null)
+         then err($id; "infra egress-guard and oracle egress-report go together: a capture nobody judges proves nothing") else empty end),
+        (if ($r | has("diag_on_pass")) and $r.diag_on_pass != true then err($id; "diag_on_pass is true or absent") else empty end),
         (if ($r.diag | type) != "array" then err($id; "diag must be an array") else empty end),
         (if ($r.restore | type) != "array" then err($id; "restore must be an array") else empty end),
         (if $r.caller != "e2e-android" then err($id; "caller must be e2e-android") else empty end),
         (if $r.release_gate != false then err($id; "release_gate rows need check_ci_verdict.sh to learn them first") else empty end),
         (if $r.nightly != false then err($id; "nightly rows need e2e-nightly.yml to call the lane workflow first") else empty end),
-        (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","restore","caller","release_gate","nightly"] | length) > 0
-         then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","restore","caller","release_gate","nightly"] | join(","))") else empty end)
+        (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","diag_on_pass","restore","caller","release_gate","nightly"] | length) > 0
+         then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","diag_on_pass","restore","caller","release_gate","nightly"] | join(","))") else empty end)
       )
     end
   ' "${MANIFEST}" || echo "manifest: does not parse as JSON"
@@ -189,6 +210,12 @@ validate() {
     while IFS= read -r name; do
       [[ " ${KNOWN_INFRA} " == *" ${name} "* ]] || echo "${id}: unknown infra '${name}'"
     done < <(jq -r '.infra[]?' <<<"${row}")
+    while IFS= read -r name; do
+      [[ " ${KNOWN_ORACLES} " == *" ${name} "* ]] || echo "${id}: unknown oracle '${name}'"
+    done < <(jq -r '.oracles[]?' <<<"${row}")
+    while IFS= read -r name; do
+      [[ " ${KNOWN_DRIVE_ENV} " == *" ${name} "* ]] || echo "${id}: drive_env may not set '${name}'"
+    done < <(jq -r '.drive[]?.drive_env? // {} | keys[]' <<<"${row}")
     while IFS= read -r name; do
       [[ " ${KNOWN_DIAG} " == *" ${name} "* ]] || echo "${id}: unknown diag slice '${name}'"
     done < <(jq -r '.diag[]?' <<<"${row}")
@@ -227,6 +254,8 @@ require_valid() {
   fi
 }
 
+has_infra() { jq -e --arg n "$2" '.infra | index($n) != null' <<<"$1" >/dev/null; }
+
 step_cap_of() { echo $(( $(jq '.deadline_min' <<<"$1") + STEP_CAP_OVER_DEADLINE )); }
 
 job_cap_of() {
@@ -255,23 +284,28 @@ cmd_plan() {
   # A shard that outgrew the Build step's cap is refused here, not by a CI
   # timeout.
   refused="$(jq -r --argjson assign "${assign}" --argjson cap "${BUILD_STEP_CAP_SECS}" \
-    --argjson cold "${BUILD_COLD_SECS}" --argjson warm "${BUILD_WARM_SECS}" --argjson retry "${BUILD_RETRY_SECS}" '
+    --argjson cold "${BUILD_COLD_SECS}" --argjson env "${BUILD_ENV_SECS}" --argjson warm "${BUILD_WARM_SECS}" --argjson retry "${BUILD_RETRY_SECS}" '
     INDEX(.lanes[]; .id) as $rows | $assign | group_by(.shard)[]
     | .[0].shard as $shard | map($rows[.id]) as $r
     | ($r | map(.env) | unique | length) as $envs | ($r | map(.apks | length) | add) as $apks
-    | ($envs * $cold + ($apks - $envs) * $warm + $retry) as $worst
+    | ($cold + ($envs - 1) * $env + ($apks - $envs) * $warm + $retry) as $worst
     | (if $worst > $cap then "build shard \($shard): \($apks) APK(s) of \($envs) env(s) can take \($worst) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)" else empty end)
   ' "${MANIFEST}")"
   [[ -z "${refused}" ]] || die "${refused}"
-  local id row lanes='[]' entry
+  local id row lanes='[]' entry step_name
   while IFS= read -r id; do
     row="$(row_of "${id}")"
+    # The drive that blocks the host's egress has a name of its own: a runner
+    # lost inside that block is re-run by it (rerun_runner_losses.sh
+    # HOST_BLOCKED_STEPS), one lost in any other drive is not.
+    step_name="Drive"
+    ! has_infra "${row}" egress-guard || step_name="Drive behind the egress guard"
     entry="$(jq -cn --arg id "${id}" --argjson api "$(jq '.device.api' <<<"${row}")" \
       --arg image "$(jq -r '.device.image' <<<"${row}")" \
       --arg opts "$(emulator_options_of "${row}")" \
       --argjson step "$(step_cap_of "${row}")" --argjson job "$(job_cap_of "${row}")" \
-      --arg shard "$(jq -r --arg id "${id}" '.[] | select(.id == $id) | .shard' <<<"${assign}")" \
-      '{id: $id, api: $api, image: $image, emulator_options: $opts, step_cap: $step, job_cap: $job, shard: $shard}')"
+      --arg shard "$(jq -r --arg id "${id}" '.[] | select(.id == $id) | .shard' <<<"${assign}")" --arg drive "${step_name}" \
+      '{id: $id, api: $api, image: $image, emulator_options: $opts, drive_step: $drive, step_cap: $step, job_cap: $job, shard: $shard}')"
     lanes="$(jq -c --argjson e "${entry}" '. + [$e]' <<<"${lanes}")"
   done < <(jq -r '.lanes[] | select(.caller == "e2e-android") | .id' "${MANIFEST}")
   # An empty matrix is undocumented in Actions; refuse it rather than learn.
@@ -383,6 +417,10 @@ start_infra() {
   for name in "$@"; do
     case "${name}" in
       strfry) bash "${LANE_DIR}/start-strfry.sh" ;;
+      strfry-r2) STRFRY_CONTAINER=strfry2 STRFRY_PORT=7778 STRFRY_DATA_DIR=/tmp/strfry2-data bash "${LANE_DIR}/start-strfry.sh" ;;
+      # Installed by the drive's own command: it drops the host's outbound
+      # 80/443, which the steps between this one and the drive still need.
+      egress-guard) ;;
       *) die "unknown infra '${name}'" ;;
     esac
   done
@@ -418,22 +456,36 @@ export_row_env() {
 # drive_words <row> — the drive step's command, one word per line: what
 # `drive` runs and what `render` writes into the step's `script:`, so the
 # command a guard reads is the command that runs. The APK placeholders
-# resolve to the directory `prepare` installs them in.
+# resolve to the directory `prepare` installs them in. Behind the egress guard
+# the runner starts only once the guard has installed and proved it can see,
+# inside the same deadline.
 drive_words() {
   local row="$1" arg
-  printf '%s\n' bash tooling/e2e/ci/run-with-deadline.sh "$(jq '.deadline_min' <<<"${row}")m" \
-    "$(jq -r '.id' <<<"${row}") drive" -- bash
+  local -a cmd=(bash)
   while IFS= read -r arg; do
     if [[ "${arg}" =~ ^\{apk:([A-Za-z0-9_]+)\}$ ]]; then
       arg="${APK_DIR}/${BASH_REMATCH[1]}.apk"
     fi
-    printf '%s\n' "${arg}"
+    cmd+=("${arg}")
   done < <(jq -r '.drive[0].argv[]' <<<"${row}")
+  if has_infra "${row}" egress-guard; then
+    cmd=(bash -c "bash tooling/e2e/ci/setup-network-guard.sh install && $(printf '%q ' "${cmd[@]}" | sed 's/ $//')")
+  fi
+  printf '%s\n' bash tooling/e2e/ci/run-with-deadline.sh "$(jq '.deadline_min' <<<"${row}")m" \
+    "$(jq -r '.id' <<<"${row}") drive" -- "${cmd[@]}"
+}
+
+# drive_env_of <row> — the drive's own variables, as `KEY<tab>value`;
+# `{emulator_options}` is what the action booted the row's emulator with, for a
+# runner that boots it again.
+drive_env_of() {
+  jq -r --arg opts "$(emulator_options_of "$1")" '.drive[0].drive_env // {} | to_entries[]
+    | "\(.key)\t\(if .value == "{emulator_options}" then $opts else .value end)"' <<<"$1"
 }
 
 cmd_drive() {
   (( $# == 1 )) || die "usage: drive <id>"
-  local id="$1" row rc=0
+  local id="$1" row rc=0 k v
   require_valid
   row="$(row_of "${id}")"
   mkdir -p "${STATE}"
@@ -443,6 +495,7 @@ cmd_drive() {
   cd "${REPO_ROOT}"
   (
     export_row_env "${row}"
+    while IFS=$'\t' read -r k v; do export "${k}=${v}"; done < <(drive_env_of "${row}")
     exec "${words[@]}"
   ) || rc=$?
   echo "${rc}" > "${STATE}/drive.rc"
@@ -459,7 +512,7 @@ cmd_drive() {
 readonly TEMPLATE_DRIVE='bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"'
 cmd_render() {
   (( $# == 1 )) || die "usage: render <out-file>"
-  local out="$1" plan lanes entry id row script w q env_lines uncapped
+  local out="$1" plan lanes entry id row script w q env_lines drive_env_lines uncapped
   plan="$(cmd_plan)"
   lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
   # A line indented deeper than `script:` after the drive line continues its
@@ -478,10 +531,11 @@ cmd_render() {
       script=""
       while IFS= read -r w; do
         q="${w}"
-        [[ "${w}" != *" "* ]] || q="\"${w}\""
+        case "${w}" in *" && "*) q="'${w}'" ;; *" "*) q="\"${w}\"" ;; esac
         script+="${script:+ }${q}"
       done < <(drive_words "${row}")
       env_lines="$(jq -r '(.env + {HAVEN_LOGSCAN: "true", HAVEN_LOGSCAN_PROFILE: .logscan_profile}) | to_entries[] | "      \(.key): \(.value | tojson)"' <<<"${row}")"
+      drive_env_lines="$(drive_env_of "${row}" | jq -Rr 'split("\t") | "          \(.[0]): \(.[1] | tojson)"')"
       uncapped="$(jq -r '"\(.uncapped_min) (\(.uncapped_measured))"' <<<"${row}")"
       awk '
           BEGIN { in_jobs = 0 }
@@ -497,16 +551,21 @@ cmd_render() {
           | gsub("\\$\\{\\{ matrix\\.image \\}\\}"; $e.image)
           | gsub("\\$\\{\\{ matrix\\.shard \\}\\}"; $e.shard)
           | gsub("\\$\\{\\{ matrix\\.emulator_options \\}\\}"; $e.emulator_options)
+          | gsub("\\$\\{\\{ matrix\\.drive_step \\}\\}"; $e.drive_step)
           | gsub("\\$\\{\\{ matrix\\.step_cap \\}\\}"; ($e.step_cap | tostring))
           | gsub("\\$\\{\\{ matrix\\.job_cap \\}\\}"; ($e.job_cap | tostring))
           | if test("^  lane:$") then "  lane-\($e.id):"
             elif . == "          script: \(env.DRIVE_LINE)" then "          script: \($script)"
             else . end' \
-        | awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" '
+        | awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" \
+            -v drive="      - name: $(jq -r '.drive_step' <<<"${entry}")" -v drive_env_lines="${drive_env_lines}" '
             /^    timeout-minutes: [0-9]+$/ && !capped { print "    # job-uncapped-minutes: " uncapped; capped = 1 }
             { print }
             /^    env:$/ && !envd { print env_lines; envd = 1 }
-          '
+            /^      - / { in_drive = ($0 == drive) }
+            /^        env:$/ && in_drive && drive_env_lines != "" { print drive_env_lines; drive_env_lines = "" }
+            END { exit (drive_env_lines != "") }
+          ' || die "the lane workflow's drive step has no env: to carry ${id}'s drive_env"
     done < <(jq -c '.[]' <<<"${lanes}")
   } > "${out}"
   # Nothing of the matrix may survive: a placeholder left would be read by a
@@ -528,9 +587,14 @@ cmd_render() {
 # rejecting the relay's port, would break what follows in the job and read as
 # a product failure. Best effort: what is not there cannot be undone, and adb
 # has no device once the emulator action has torn it down.
+#
+# Then the egress guard, for a row behind it: its report, which reads the rules'
+# own counters and so comes before its removal, and whose code is this step's.
+# Here and not in `finish`, which a cancelled job skips. Both are bounded so that
+# a report that hangs cannot keep the guard up.
 cmd_restore() {
   (( $# == 1 )) || die "usage: restore <id>"
-  local row name
+  local row name rc=0
   row="$(row_of "$1")"
   while IFS= read -r name; do
     case "${name}" in
@@ -543,6 +607,24 @@ cmd_restore() {
       *) die "unknown restore '${name}'" ;;
     esac
   done < <(jq -r '.restore[]' <<<"${row}")
+  if has_infra "${row}" egress-guard; then
+    mkdir -p "${STATE}"
+    timeout -k 5 45 bash "${LANE_DIR}/setup-network-guard.sh" report </dev/null || rc=$?
+    echo "${rc}" > "${STATE}/oracle.egress-report"
+    timeout -k 5 45 bash "${LANE_DIR}/setup-network-guard.sh" teardown </dev/null || true
+  fi
+  return "${rc}"
+}
+
+# oracle_state <row> — 0 when every oracle the row lists recorded 0, else the
+# first record that is not, `none` for one that is missing.
+oracle_state() {
+  local name record
+  while IFS= read -r name; do
+    record="$(cat "${STATE}/oracle.${name}" 2>/dev/null || echo none)"
+    [[ "${record}" == 0 ]] || { echo "${record}"; return; }
+  done < <(jq -r '.oracles[]' <<<"$1")
+  echo 0
 }
 
 # The diagnostic slices, the old lane steps' text verbatim. `base` is the
@@ -571,6 +653,13 @@ diag_slice() {
       echo "=== automatic-time settings (must both read 0) ==="
       echo "auto_time      $(diag_adb shell settings get global auto_time 2>/dev/null | tr -d '\r')"
       echo "auto_time_zone $(diag_adb shell settings get global auto_time_zone 2>/dev/null | tr -d '\r')"
+      ;;
+    device-clock)
+      echo
+      echo "=== device clock / auto_time state ==="
+      diag_adb shell date -u || true
+      diag_adb shell settings get global auto_time || true
+      diag_adb shell settings get global auto_time_zone || true
       ;;
     services)
       echo
@@ -603,6 +692,16 @@ diag_slice() {
       echo
       echo "=== host iptables OUTPUT ==="
       sudo iptables -L OUTPUT -n -v --line-numbers || true
+      ;;
+    relay-containers)
+      echo
+      echo "=== relay containers ==="
+      timeout 30 docker ps -a --filter name=strfry || true
+      ;;
+    jobscheduler)
+      echo
+      echo "=== dumpsys jobscheduler (app slice) ==="
+      diag_adb shell dumpsys jobscheduler | grep -A3 com.oblivioustech.haven || true
       ;;
     *) die "unknown diag slice '$1'" ;;
   esac
@@ -667,12 +766,13 @@ capture_diag() {
   return "${rc}"
 }
 
-# The two scans, as functions only so the self-test can stand a recording
+# The three scans, as functions only so the self-test can stand a recording
 # fake in for them: the needle directory is a constant, which a hermetic test
 # must not write.
 diag_scan() {
   bash "${LANE_DIR}/scan-logs.sh" --manifest-dir "${NEEDLE_DIR}" --sink "diag=$1" --report "$2"
 }
+egress_scan() { bash "${LANE_DIR}/scan-logs-for-secrets.sh" "$@"; }
 stage_scan() {
   # shellcheck source=tooling/e2e/ci/logscan-gate.sh
   source "${LANE_DIR}/logscan-gate.sh"
@@ -684,6 +784,30 @@ stage_scan() {
 # be staged.
 readonly STAGE_MARKERS="LEAK_DETECTED.txt DIAG_LEAK.txt DIAG_UNSCANNABLE.txt"
 
+# stage_egress <out> — the egress guard's capture and its summary, staged on
+# every outcome. They are packet headers off the runner's own interface, so what
+# the identifier rules refuse, an address, is their whole content: the copies are
+# scanned for key material alone, as the guard's report scans them, and none
+# leaves unless they pass.
+stage_egress() {
+  local out="$1/haven-egress" f rc=0
+  local -a staged=()
+  for f in ${EGRESS_FILES}; do
+    [[ -s "${EGRESS_DIR}/${f}" ]] || continue
+    mkdir -p "${out}"
+    cp "${EGRESS_DIR}/${f}" "${out}/${f}"
+    staged+=("${out}/${f}")
+  done
+  (( ${#staged[@]} > 0 )) || return 0
+  egress_scan "${staged[@]}" || rc=$?
+  if (( rc != 0 )); then
+    rm -rf "${out:?}"
+    mkdir -p "${out}"
+    echo "Egress capture withheld: it did not pass the key-material scan." > "${out}/LEAK_DETECTED.txt"
+  fi
+  return "${rc}"
+}
+
 # stage <row> <out> — the ONE writer of what a lane uploads (Appendix A.4).
 # Closed-world: a file is copied only if it is a `*.log` or a marker; the
 # copies are then scanned as a directory by the runners' own gate (same sink
@@ -692,7 +816,7 @@ readonly STAGE_MARKERS="LEAK_DETECTED.txt DIAG_LEAK.txt DIAG_UNSCANNABLE.txt"
 # made and scanned beside <out> and renamed to it only after the verdict, so a
 # cancel or a cap mid-scan leaves nothing for the always() upload.
 stage() {
-  local row="$1" dest="$2" out="$2.staging" dir f base rel rc=0
+  local row="$1" dest="$2" out="$2.staging" dir f base rel rc=0 egress_rc=0
   rm -rf "${dest:?}" "${out:?}"
   mkdir -p "${out}"
   while IFS= read -r dir; do
@@ -725,11 +849,15 @@ stage() {
     mkdir -p "${out}"
     echo "Logs withheld: the log-privacy gate tripped on the staged upload." > "${out}/LEAK_DETECTED.txt"
   fi
+  if has_infra "${row}" egress-guard; then
+    stage_egress "${out}" || egress_rc=$?
+    (( rc == 1 || egress_rc == 0 )) || rc="${egress_rc}"
+  fi
   # The closed-world assertion, after everything above: a file the scan did
   # not walk is a broken stager, and the directory goes.
   while IFS= read -r -d '' f; do
     base="${f##*/}"
-    if [[ "${base}" != *.log && " ${STAGE_MARKERS} " != *" ${base} "* ]]; then
+    if [[ "${base}" != *.log && " ${STAGE_MARKERS} " != *" ${base} "* && "${f}" != "${out}/haven-egress/egress-summary.txt" ]]; then
       rm -rf "${out:?}"
       note "the upload held ${base}, which no scan covered; nothing is uploaded"
       return 2
@@ -749,7 +877,7 @@ cmd_finish() {
   [[ -f "${STATE}/drive.rc" ]] && drive_rc="$(cat "${STATE}/drive.rc")"
   cd "${REPO_ROOT}"
   export_row_env "${row}"
-  if [[ "${drive_rc}" != 0 ]]; then
+  if [[ "${drive_rc}" != 0 || "$(oracle_state "${row}")" != 0 ]] || jq -e '.diag_on_pass == true' <<<"${row}" >/dev/null; then
     capture_diag "${row}" || diag_rc=$?
   fi
   stage "${row}" "${STATE}/out" || stage_rc=$?
@@ -764,13 +892,15 @@ cmd_finish() {
   exit "${rc}"
 }
 
-# class_of <drive_rc> <diag_rc> <stage_rc> — a label for the annotation and
-# the metrics, never a decision: every non-pass is red whatever it says.
+# class_of <drive_rc> <diag_rc> <stage_rc> <oracle_state> — a label for the
+# annotation and the metrics, never a decision: every non-pass is red whatever
+# it says. An oracle's 1 is its violation, any other code an instrument that
+# could not see.
 class_of() {
-  local d="$1" g="$2" s="$3"
-  if [[ "${g}" == 1 || "${s}" == 1 ]]; then echo product; return; fi
+  local d="$1" g="$2" s="$3" o="$4"
+  if [[ "${g}" == 1 || "${s}" == 1 || "${o}" == 1 ]]; then echo product; return; fi
   case "${d}" in
-    0) if [[ "${g}" == 0 && "${s}" == 0 ]]; then echo pass; else echo unproven; fi ;;
+    0) if [[ "${g}" == 0 && "${s}" == 0 && "${o}" == 0 ]]; then echo pass; else echo unproven; fi ;;
     1|124|137) echo product ;;
     2) echo harness ;;
     75) echo infra ;;
@@ -780,12 +910,14 @@ class_of() {
 
 cmd_judge() {
   (( $# == 1 )) || die "usage: judge <id>"
-  local id="$1" drive_rc=none finish_rc=none diag_rc=none stage_rc=none class
+  local id="$1" row drive_rc=none finish_rc=none diag_rc=none stage_rc=none oracle class
+  row="$(row_of "${id}")"
   mkdir -p "${STATE}"
   [[ -f "${STATE}/drive.rc" ]] && drive_rc="$(cat "${STATE}/drive.rc")"
   [[ -f "${STATE}/finish.rc" ]] && finish_rc="$(cat "${STATE}/finish.rc")"
   [[ -f "${STATE}/finish.scan" ]] && read -r diag_rc stage_rc < "${STATE}/finish.scan"
-  class="$(class_of "${drive_rc}" "${diag_rc}" "${stage_rc}")"
+  oracle="$(oracle_state "${row}")"
+  class="$(class_of "${drive_rc}" "${diag_rc}" "${stage_rc}" "${oracle}")"
   [[ "${drive_rc}" =~ ^[0-9]+$ ]] || drive_rc=-1
   jq -n --arg lane "${id}" --arg class "${class}" --argjson rc "${drive_rc}" \
     '{lane: $lane, class: $class, rc: $rc}' > "${STATE}/verdict.json"
@@ -793,7 +925,7 @@ cmd_judge() {
     echo "lane ${id}: pass"
     return 0
   fi
-  echo "::error::lane ${id}: ${class} (drive rc ${drive_rc}, finish rc ${finish_rc})"
+  echo "::error::lane ${id}: ${class} (drive rc ${drive_rc}, oracles ${oracle}, finish rc ${finish_rc})"
   return 1
 }
 
@@ -808,6 +940,9 @@ cmd_teardown() {
   while IFS= read -r name; do
     case "${name}" in
       strfry) bash "${LANE_DIR}/stop-strfry.sh" || rc=$? ;;
+      strfry-r2) STRFRY_CONTAINER=strfry2 STRFRY_DATA_DIR=/tmp/strfry2-data bash "${LANE_DIR}/stop-strfry.sh" || rc=$? ;;
+      # Removed by `restore`, before anything that needs the network.
+      egress-guard) ;;
       *) die "unknown infra '${name}'" ;;
     esac
   done < <(jq -r '.infra[]' <<<"${row}")
@@ -827,8 +962,8 @@ self_test() {
   # those files; COMPARED cases run for each.
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
-  local -r COMPARED=8
-  local -r SELF_TEST_CASES=$(( 131 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r COMPARED=10
+  local -r SELF_TEST_CASES=$(( 180 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -851,9 +986,9 @@ self_test() {
   job_text() { # job_text <file> <job>
     awk -v job="$2" '/^ *(#|$)/ { next } /^  [A-Za-z0-9_-]+:$/ { on = ($1 == job ":"); next } on' "$1"
   }
-  step_text() { # step_text <job text> <regex> — the first step that matches
-    awk -v re="$2" '
-      function flush() { if (!done && step ~ re) { printf "%s", step; done = 1 } step = "" }
+  step_text() { # step_text <job text> <regex> [<n>] — the n-th step that matches, the first by default
+    awk -v re="$2" -v n="${3:-1}" '
+      function flush() { if (step ~ re && ++seen == n) printf "%s", step; step = "" }
       /^    steps:$/ { on = 1; next }
       !on { next }
       /^      - / { flush() }
@@ -868,6 +1003,27 @@ self_test() {
     awk '/^    env:$/ { f = 1; next } f && /^ {0,4}[^ ]/ { exit } f' <<<"$1" \
       | sed -E 's/^ +([A-Z0-9_]+): "?([^"]*)"?$/\1=\2/' | LC_ALL=C sort
   }
+  step_env() { # step_env <step text> — the same, of one step
+    awk '/^        env:$/ { f = 1; next } f && /^ {0,8}[^ ]/ { exit } f' <<<"$1" \
+      | sed -E 's/^ +([A-Z0-9_]+): "?([^"]*)"?$/\1=\2/'
+  }
+  drive_sees() { # drive_sees <job text> <step text> — both, `${{ env.X }}` resolved, the step's winning
+    { job_env "$1"; step_env "$2"; } | awk '
+        { k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
+          if (v ~ /^\$\{\{ env\.[A-Z0-9_]+ \}\}$/) v = env[substr(v, 9, length(v) - 11)]
+          env[k] = v }
+        END { for (k in env) print k "=" env[k] }' | LC_ALL=C sort
+  }
+  run_steps() { # run_steps <job text> <regex> — runs each step that matches, among the stubs
+    local n s d
+    for n in 1 2 3; do
+      s="$(step_text "$1" "$2" "${n}")"
+      [[ -n "${s}" ]] || return 0
+      ( cd "${tmp}/tree"
+        while IFS= read -r d; do export "${d?}"; done < <(step_env "${s}" | grep -v '^STRFRY_IMAGE=')
+        PATH="${tmp}/stub:${PATH}" bash -c "$(run_text "${s}")" 2>&1 </dev/null )
+    done
+  }
   emulator_inputs() { # emulator_inputs <step text> — the action's `with:`, one line per key, folds joined
     awk '/^        with:$/ { f = 1; next } !f { next } /^        [^ ]/ { exit }
          /^          [a-z-]+:/ { if (l != "") print l; sub(/^ +/, ""); sub(/: >-$/, ":"); l = $0; next }
@@ -880,7 +1036,7 @@ self_test() {
   # the frozen file on the other. Commands are compared by running both under
   # stubs, so a rewording that changes nothing passes and a lost line does not.
   compare_with_old() {
-    local id="$1" file="$2" row old new old_step new_step got want
+    local id="$1" file="$2" row old new old_step new_step got want d
     row="$(row_of "${id}")"
     old="$(job_text "${REPO_ROOT}/${file}" "$(sed -n 's/^    name: //p' "${REPO_ROOT}/${file}" | head -n 1)")"
     new="$(job_text "${tmp}/rendered.yml" "lane-${id}")"
@@ -889,11 +1045,12 @@ self_test() {
       if [[ -n "$2" && "$2" == "$3" ]]; then ok "${id}: $1: the old job's"
       else bad "${id}: $1: not what ${file} has"; diff <(echo "$2") <(echo "$3") | sed 's/^/       | /' || true; fi
     }
-    same "job env" "$(job_env "${old}")" "$(job_env "${new}" | grep -vE '^HAVEN_(LANE|SCANNER_SHA256)=')"
     old_step="$(step_text "${old}" 'uses: reactivecircus')"
     new_step="$(step_text "${new}" 'uses: reactivecircus')"
+    same "the environment the drive sees" "$(drive_sees "${old}" "${old_step}")" \
+      "$(drive_sees "${new}" "${new_step}" | grep -vE '^HAVEN_(LANE|SCANNER_SHA256)=')"
     same "emulator options and drive command" \
-      "$(emulator_inputs "${old_step}" | sed "s/\"e2e-${id} drive\"/\"${id} drive\"/")" "$(emulator_inputs "${new_step}")"
+      "$(emulator_inputs "${old_step}" | sed -E "s/\"e2e-${id} (drive|phases)\"/\"${id} drive\"/")" "$(emulator_inputs "${new_step}")"
     # The job cap may only exceed the old one: the template has a step (the
     # belt) whose cap the old job did not count.
     if [[ "$(cap_of "${old_step}")" == "$(cap_of "${new_step}")" ]] && (( $(cap_of "${new}") >= $(cap_of "${old}") )); then
@@ -904,13 +1061,15 @@ self_test() {
     same "uncapped minutes and their provenance" \
       "$(sed -n 's/^ *# job-uncapped-minutes: //p' "${REPO_ROOT}/${file}")" \
       "$(sed -n "/^  lane-${id}:\$/,/^    timeout-minutes/s/^ *# job-uncapped-minutes: //p" "${tmp}/rendered.yml")"
-    same "log directories uploaded" \
-      "$(step_text "${old}" 'uses: actions/upload-artifact' | sed -nE 's|^ +(/tmp/[^ ]+)/$|\1|p')" "$(jq -r '.logs[]' <<<"${row}")"
+    same "what is uploaded" \
+      "$(for d in 1 2 3; do step_text "${old}" 'uses: actions/upload-artifact' "${d}"; done | sed -nE 's|^ +(/tmp/[^ ]+)$|\1|p' | LC_ALL=C sort)" \
+      "$({ jq -r '.logs[] + "/"' <<<"${row}"
+           ! has_infra "${row}" egress-guard || printf "${EGRESS_DIR}/%s\n" ${EGRESS_FILES}; } | LC_ALL=C sort)"
 
     # What reaches the one Gradle wrapper from the old build step and from
     # `lane.sh build`. A define only the old builder passed must be the Dart
     # default it restates.
-    local bt="${tmp}/build-${id}" missing d
+    local bt="${tmp}/build-${id}" missing
     mkdir -p "${bt}/tooling/e2e/ci" "${bt}/haven"
     touch "${bt}/haven/pubspec.yaml"
     while IFS= read -r d; do mkdir -p "${bt}/haven/$(dirname "${d}")"; cp "${REPO_ROOT}/haven/${d}" "${bt}/haven/${d}"; done \
@@ -924,7 +1083,7 @@ self_test() {
     chmod +x "${bt}/wrapper"
     ( cd "${bt}/haven"
       while IFS= read -r d; do export "${d?}"; done < <(job_env "${old}")
-      WRAPPER_ARGS="${bt}/old" bash -c "$(run_text "$(step_text "${old}" 'build-[a-z0-9-]+-apks?[.]sh')" | grep -E 'build-[a-z0-9-]+-apks?[.]sh')"
+      WRAPPER_ARGS="${bt}/old" bash -c "$(run_text "$(step_text "${old}" 'build-[a-z0-9-]+-apks?[.]sh')" | grep -v release-apk-build-outputs)"
     ) >"${bt}/log" 2>&1 || true
     ( REPO_ROOT="${bt}" WRAPPER_ARGS="${bt}/new"; export WRAPPER_ARGS; build_row "${row}" ) >>"${bt}/log" 2>&1 || true
     missing="$(LC_ALL=C comm -3 <(LC_ALL=C sort "${bt}/old") <(LC_ALL=C sort "${bt}/new") 2>&1 | while IFS= read -r d; do
@@ -940,10 +1099,22 @@ self_test() {
     [[ -z "${want}" ]] || want="$(PATH="${tmp}/stub:${PATH}" adb_state=resolved device_state=present bash -c "${want}" 2>&1 </dev/null)"
     got="$(PATH="${tmp}/stub:${PATH}"; DIAG_DEADLINE=$(( SECONDS + 600 )); diag_text "${row}" resolved present 2>&1)"
     same "failure diagnostics" "${want}" "${got}"
-    want="$(run_text "$(step_text "${old}" 'name: Restore ')")"
-    want="belt: $(PATH="${tmp}/stub:${PATH}" bash -c "${want}" 2>&1 </dev/null)"
-    got="belt: $(PATH="${tmp}/stub:${PATH}"; cmd_restore "${id}" 2>&1)"
-    same "connectivity belt" "${want}" "${got}"
+    same "when the diagnostics are captured" \
+      "$(step_text "${old}" 'name: Capture host [+] emulator diagnostics' | sed -n 's/^        if: //p')" \
+      "$(jq -r 'if .diag_on_pass then "always()" else "failure()" end' <<<"${row}")"
+
+    # What runs under always() right after the drive — the connectivity belt,
+    # the egress guard's report and its removal — and the relays, started and
+    # stopped, each side by its own commands among stubs that say how they were
+    # called.
+    want="$(run_steps "${old}" 'name: Restore |setup-network-guard[.]sh (report|teardown)')"
+    got="$(PATH="${tmp}/stub:${PATH}"; LANE_DIR="${tmp}/tree/tooling/e2e/ci" STATE="${tmp}/belt-state"; cmd_restore "${id}" 2>&1)"
+    same "what is undone and judged after the drive" "after: ${want}" "after: ${got}"
+    want="$(run_steps "${old}" 'start-strfry[.]sh'; run_steps "${old}" 'stop-strfry[.]sh')"
+    local -a infra=()
+    mapfile -t infra < <(jq -r '.infra[]' <<<"${row}")
+    got="$(LANE_DIR="${tmp}/tree/tooling/e2e/ci"; start_infra "${infra[@]}"; cmd_teardown "${id}")"
+    same "the relays started and stopped" "${want}" "${got}"
   }
 
   # 1. The real manifest plans, and its derived values are today's.
@@ -982,9 +1153,16 @@ self_test() {
   # one does.
   mkdir -p "${tmp}/stub"
   local c
-  for c in adb sudo df free; do
-    printf '%s\n' '#!/usr/bin/env bash' 'echo "${0##*/} $*"' 'printf "%s\n" ACCESS_{FINE,COARSE,BACKGROUND,MOCK}_LOCATION' 'seq 40' \
+  for c in adb sudo df free docker; do
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "${0##*/} $*"' 'printf "%s\n" ACCESS_{FINE,COARSE,BACKGROUND,MOCK}_LOCATION com.oblivioustech.haven' 'seq 40' \
       > "${tmp}/stub/${c}"
+  done
+  # The harness scripts a job calls beside its runner, in a tree of their own.
+  mkdir -p "${tmp}/tree/tooling/e2e/ci"
+  for c in start-strfry stop-strfry setup-network-guard; do
+    printf '%s\n' '#!/usr/bin/env bash' \
+      'echo "${0##*/} $* container=${STRFRY_CONTAINER:-strfry} port=${STRFRY_PORT:-7777} data=${STRFRY_DATA_DIR:-/tmp/strfry-data} config=${STRFRY_CONFIG:-strfry.conf} alias=${STRFRY_ALIAS_PORT:-}"' \
+      > "${tmp}/tree/tooling/e2e/ci/${c}.sh"
   done
   echo '[[ "${0##*/} ${1:-}" != "adb shell" ]] || cat >/dev/null' >> "${tmp}/stub/adb"
   chmod +x "${tmp}"/stub/*
@@ -996,14 +1174,15 @@ self_test() {
     [[ -z "${mid}" ]] || compare_with_old "${mid}" "${mfile}"
   done <<<"${migrating}"
   # The belt's place: under always(), after the drive, ahead of every step that
-  # needs the network or judges the lane.
+  # needs the network or judges the lane; and the relays' teardown on every
+  # outcome.
   local belt
   belt="$(awk '/^      - name: /{ step = $0; cond = "" } /^        if: /{ cond = $0 }
-      /lane\.sh drive/{ drive = NR } /lane\.sh restore/{ belt = NR; bcond = cond }
+      /lane\.sh drive/{ drive = NR } /lane\.sh restore/{ belt = NR; bcond = cond } /lane\.sh teardown/{ tcond = cond }
       /lane\.sh finish|upload-artifact|lane\.sh teardown/ && !next_step { next_step = NR }
-      END { print (drive && drive < belt && belt < next_step && bcond == "        if: always()") ? "held" : "lost" }' "${LANE_WORKFLOW}")"
-  [[ "${belt}" == held ]] && ok "the belt runs under always(), between the drive and all that follows" \
-    || bad "the lane workflow's restore step is not an always() step right after the drive"
+      END { print (drive && drive < belt && belt < next_step && bcond == "        if: always()" && tcond == bcond) ? "held" : "lost" }' "${LANE_WORKFLOW}")"
+  [[ "${belt}" == held ]] && ok "the belt runs under always(), between the drive and all that follows, and so does the relays' teardown" \
+    || bad "the lane workflow's restore step is not an always() step right after the drive, or its teardown is not always()"
   # The chain the belt removes is the one the runner installs.
   local chain_ok=1 runner
   while IFS= read -r runner; do
@@ -1045,11 +1224,17 @@ self_test() {
   cat > "${root}/tooling/e2e/ci/run-fixture.sh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "${FIXTURE_OUT}/argv.$$"
-printf 'HAVEN_LIVE_SYNC=%s HAVEN_LOGSCAN=%s PROFILE=%s\n' "${HAVEN_LIVE_SYNC:-}" "${HAVEN_LOGSCAN:-}" "${HAVEN_LOGSCAN_PROFILE:-}" > "${FIXTURE_OUT}/env.$$"
+printf 'HAVEN_LIVE_SYNC=%s HAVEN_LOGSCAN=%s PROFILE=%s%s\n' "${HAVEN_LIVE_SYNC:-}" "${HAVEN_LOGSCAN:-}" "${HAVEN_LOGSCAN_PROFILE:-}" "${M7_EMULATOR_OPTIONS:+ BOOT=${M7_EMULATOR_OPTIONS}}" > "${FIXTURE_OUT}/env.$$"
 echo ran >> "${FIXTURE_OUT}/ran"
 exit "${FIXTURE_RC:-0}"
 EOF
   cp "${LANE_DIR}/run-with-deadline.sh" "${root}/tooling/e2e/ci/"
+  # The egress guard: records its verb, prints it where the runner prints, and
+  # exits as told; a report told to hang does.
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "$1" >> "${FIXTURE_OUT}/ran"' \
+    '[[ "$1" != report || "${FAKE_REPORT_RC:-0}" != hang ]] || exec sleep 60' \
+    'case "$1" in install) exit "${FAKE_INSTALL_RC:-0}" ;; report) exit "${FAKE_REPORT_RC:-0}" ;; esac; exit 1' \
+    > "${root}/tooling/e2e/ci/setup-network-guard.sh"
   printf '#!/usr/bin/env bash\nadb shell cmd connectivity airplane-mode enable\n' > "${root}/tooling/e2e/ci/run-outage.sh"
   echo 'readonly PINNED_LANE_IDS="fx"' > "${root}/scripts/ci/pins.sh"
   git -C "${root}" init -q && git -C "${root}" -c user.email=t@t -c user.name=t commit -q --allow-empty -m fixture
@@ -1085,6 +1270,12 @@ EOF
 a duplicate id|.lanes += [.lanes[0]]
 an id the pinned list lacks|.lanes[0].id = "fy"
 an unknown infra|.lanes[0].infra = ["strfry","fault-relays"]
+an egress guard nobody judges|.lanes[0].infra = ["strfry","egress-guard"]
+an egress report with no guard|.lanes[0].oracles = ["egress-report"]
+a public relay|.lanes[0].env.HAVEN_E2E_RELAY_2 = "wss://relay.example.com"
+one relay named twice|.lanes[0].env.HAVEN_E2E_RELAY_2 = .lanes[0].env.HAVEN_E2E_RELAY
+diagnostics on pass turned off by name|.lanes[0].diag_on_pass = false
+a drive env of two lines|.lanes[0].drive[0].drive_env = {"M7_REQUIRE_DECRYPT":"1\nPATH\t/tmp"}
 an unknown diag slice|.lanes[0].diag = ["base","power"]
 no restore list|del(.lanes[0].restore)
 an unknown restore|.lanes[0].restore = ["clock"]
@@ -1107,7 +1298,7 @@ two drive invocations under one deadline|.lanes[0].drive += [.lanes[0].drive[0]]
 a row choosing the scanner binary|.lanes[0].env.HAVEN_LOGSCAN_BIN = "/bin/true"
 a row turning the scan off|.lanes[0].env.HAVEN_LOGSCAN = "false"
 a row moving lane.sh's state|.lanes[0].env.HAVEN_LANE_STATE = "/tmp/x"
-a drive env beside the row's|.lanes[0].drive[0].drive_env = {"SCAN_LOGS":"false"}
+a drive env no runner is known to read|.lanes[0].drive[0].drive_env = {"SCAN_LOGS":"false"}
 a drive word the rendering would expand|.lanes[0].drive[0].argv += ["$(id)"]
 EOF
 
@@ -1173,18 +1364,21 @@ EOF
   seen="$(run4 plan 2>&1 | sed -n 's/^build_shards=//p')"
   [[ "$(jq -c 'map(.lanes)' <<<"${seen}")" == '["fc fa fd","fb"]' ]] \
     && ok "a shard is one receive path, its rows of one env together" || bad "the shards are ${seen}"
-  # plan refuses what the Build step's cap was not argued for: three cold
-  # builds in a shard, or one env's 17 APKs where 16 fit.
-  echo 'readonly PINNED_LANE_IDS="fa fb fc"' > "${root}/scripts/ci/pins3.sh"
+  # plan refuses what the Build step's cap was not argued for: one env's 16
+  # APKs where 15 fit, or eight envs where seven do.
   plan_as() { env HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/$1.sh" HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="$2" bash "${self}" plan; }
   local k
-  for k in {1..17}; do touch "${root}/haven/integration_test/n${k}_test.dart"; done
+  for k in {1..16}; do touch "${root}/haven/integration_test/n${k}_test.dart"; done
   many() { fx ".lanes[0].drive[0].argv = [\"tooling/e2e/ci/run-fixture.sh\"] | .lanes[0].apks = [range(1; $1 + 1) | {target: \"integration_test/n\(.)_test.dart\"}]"; }
-  expect_rc 0 "a shard of 16 APKs of one env plans" -- plan_as pins "$(many 16)"
-  expect_rc 2 "a shard of 17 APKs is refused" -- plan_as pins "$(many 17)"
-  expect_rc 2 "a shard of three envs is refused" -- plan_as pins3 \
-    "$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc") | . as $id | $l + {id: $id} | .env.HAVEN_FX = $id]')"
-  [[ "$(plan_as pins "$(many 17)" 2>&1)" == *"over the 30 min cap of android-build.yml's Build step"* ]] \
+  envs() { # envs <n> — n rows, each of an env of its own; pins<n>.sh names them
+    echo "readonly PINNED_LANE_IDS=\"$(seq -s' ' -f 'f%g' "$1")\"" > "${root}/scripts/ci/pinse$1.sh"
+    fx ".lanes[0] as \$l | .lanes = [range(1; $1 + 1) | \"f\(.)\" as \$id | \$l + {id: \$id} | .env.HAVEN_FX = \$id]"
+  }
+  expect_rc 0 "a shard of 15 APKs of one env plans" -- plan_as pins "$(many 15)"
+  expect_rc 2 "a shard of 16 APKs is refused" -- plan_as pins "$(many 16)"
+  expect_rc 0 "a shard of seven envs plans" -- plan_as pinse7 "$(envs 7)"
+  expect_rc 2 "a shard of eight envs is refused" -- plan_as pinse8 "$(envs 8)"
+  [[ "$(plan_as pins "$(many 16)" 2>&1)" == *"over the 30 min cap of android-build.yml's Build step"* ]] \
     && ok "and the refusal names the cap" || bad "a shard's refusal does not name the cap"
   cat > "${root}/tooling/e2e/ci/build-integration-apks.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -1219,6 +1413,47 @@ clean clean kept live=false --dart-define=HAVEN_FX_LAT=-1.5 integration_test/a_t
     && ok "the {apk:…} placeholder resolves to the installed APK" || bad "the drive argv was $(cat "${out}"/argv.* 2>/dev/null | tr '\n' ' ')"
   [[ "$(cat "${out}"/env.* 2>/dev/null)" == "HAVEN_LIVE_SYNC=false HAVEN_LOGSCAN=true PROFILE=host" ]] \
     && ok "the row's env and the scan switch reach the runner" || bad "the runner saw $(cat "${out}"/env.* 2>/dev/null)"
+  # 4a. A drive entry's own variables reach its runner, `{emulator_options}` as
+  # what the row's emulator was booted with.
+  local mg
+  rm -f "${out:?}"/*
+  m="$(fx '.lanes[0].drive[0].drive_env = {"M7_EMULATOR_OPTIONS": "{emulator_options}"}')"
+  FIXTURE_OUT="${out}" expect_rc 0 "drive with a drive_env" -- run_fx "${m}" drive fx
+  [[ "$(cat "${out}"/env.* 2>/dev/null)" == "HAVEN_LIVE_SYNC=false HAVEN_LOGSCAN=true PROFILE=host BOOT=${EMULATOR_OPTIONS_BASE} -memory 6144" ]] \
+    && ok "it reaches the runner, with the row's emulator options" || bad "the runner saw $(cat "${out}"/env.* 2>/dev/null)"
+
+  # 4b. Behind the egress guard: the runner starts only after the guard has
+  # installed, a guard that did not is the drive's own failure, and the drive's
+  # name is the one a runner loss is re-run by.
+  mg="$(fx '.lanes[0].infra += ["egress-guard"] | .lanes[0].oracles = ["egress-report"]')"
+  rm -f "${out:?}"/*
+  FIXTURE_OUT="${out}" expect_rc 0 "drive behind the egress guard" -- run_fx "${mg}" drive fx
+  [[ "$(cat "${out}/ran")" == $'install\nran' && "$(cat "${out}"/argv.*)" == "${tmp}/apks/a_test.apk"$'\n'"plain" ]] \
+    && ok "installs the guard, then runs the runner with its arguments" || bad "the guarded drive ran: $(cat "${out}"/ran "${out}"/argv.* | tr '\n' ' ')"
+  rm -f "${out:?}"/*
+  FIXTURE_OUT="${out}" FAKE_INSTALL_RC=3 expect_rc 3 "a guard that cannot observe fails the drive" -- run_fx "${mg}" drive fx
+  [[ "$(cat "${out}/ran")" == install ]] && ok "and the runner never starts" || bad "the runner ran without its guard"
+  [[ "$(run_fx "${mg}" plan | sed -n 's/^android=//p' | jq -r '.[].drive_step')" == "Drive behind the egress guard" \
+     && "$(run_fx "${m0}" plan | sed -n 's/^android=//p' | jq -r '.[].drive_step')" == Drive ]] \
+    && ok "only a drive behind the guard carries its name" || bad "the drive steps' names are wrong"
+
+  # 4c. restore, for such a row: the report's code is the step's and is
+  # recorded, and the guard goes whatever the report did, a hang included.
+  local want_rec
+  while IFS='|' read -r rc want want_rec; do
+    rm -f "${out:?}"/* "${tmp:?}/state/oracle.egress-report"
+    FIXTURE_OUT="${out}" FAKE_REPORT_RC="${rc}" expect_rc "${want}" "restore: the egress report ends ${rc}" -- \
+      bash -c "$(sed 's/timeout -k 5 45/timeout -k 1 1/' <<<"$(declare -f cmd_restore row_of has_infra die)")
+        MANIFEST='${mg}' STATE='${tmp}/state' LANE_DIR='${root}/tooling/e2e/ci'; cmd_restore fx"
+    [[ "$(cat "${tmp}/state/oracle.egress-report" 2>/dev/null)" == "${want_rec}" && "$(cat "${out}/ran")" == $'report\nteardown' ]] \
+      && ok "and is recorded, and the guard is removed after it" || bad "record $(cat "${tmp}/state/oracle.egress-report" 2>/dev/null), ran: $(tr '\n' ' ' < "${out}/ran")"
+  done <<'EOF'
+0|0|0
+1|1|1
+3|3|3
+hang|124|124
+EOF
+
   # 5. stage: closed-world, through a recording fake of the directory scan.
   stage_fixture() {
     rm -rf "${fxlogs:?}"
@@ -1264,6 +1499,36 @@ clean clean kept live=false --dart-define=HAVEN_FX_LAT=-1.5 integration_test/a_t
   stage_fixture
   FAKE_STAGE=extra expect_rc 2 "stage: a file no scan covered empties the upload" -- stage "${row0}" "${tmp}/state/out"
   [[ ! -e "${tmp}/state/out" ]] && ok "and nothing is left to upload" || bad "the unscanned file's upload survived"
+
+  # 5-0. The egress guard's capture and summary, through the real key-material
+  # scan: staged on every outcome for a row behind the guard and for no other,
+  # those two files and nothing beside them, and withheld when the scan refuses.
+  local rowg egress="${tmp}/egress" de="./haven-egress"
+  rowg="$(jq -c '.lanes[0]' "${mg}")"
+  EGRESS_DIR="${egress}"
+  egress_fixture() {
+    stage_fixture
+    rm -rf "${egress:?}"
+    mkdir -p "${egress}"
+    echo 'HAVEN_EGRESS_EXT: SRC=10.1.0.4 DST=192.0.2.1 PROTO=TCP DPT=9' > "${egress}/egress-raw.log"
+    echo '     1 TCP   192.0.2.1   9      1001   self-probe' > "${egress}/egress-summary.txt"
+    echo 'uid=1' > "${egress}/.state.env"
+  }
+  egress_fixture
+  expect_rc 0 "stage: a row behind the egress guard" -- stage "${rowg}" "${tmp}/state/out"
+  [[ "$(staged)" == "${de}/egress-raw.log ${de}/egress-summary.txt ${d0}/LEAK_DETECTED.txt ${d0}/drive.log ${d0}/sub/logcat.log " ]] \
+    && ok "stages the capture and its summary, and nothing else of the guard's" || bad "it staged: $(staged)"
+  expect_rc 0 "stage: a row without the guard" -- stage "${row0}" "${tmp}/state/out"
+  [[ "$(staged)" != *haven-egress* ]] && ok "stages none of it" || bad "a row without the guard staged: $(staged)"
+  FAKE_STAGE_RC=1 expect_rc 1 "stage: a leak in the lane's logs" -- stage "${rowg}" "${tmp}/state/out"
+  [[ "$(staged)" == "./LEAK_DETECTED.txt ${de}/egress-raw.log ${de}/egress-summary.txt " ]] \
+    && ok "leaves the capture, which was scanned apart" || bad "a leak left: $(staged)"
+  echo 'keyring: secret: Some([1, 2, 3])' >> "${egress}/egress-raw.log"
+  expect_rc 1 "stage: key material in the egress capture is red" -- stage "${rowg}" "${tmp}/state/out"
+  [[ "$(staged)" == "${de}/LEAK_DETECTED.txt ${d0}/LEAK_DETECTED.txt ${d0}/drive.log ${d0}/sub/logcat.log " ]] \
+    && ok "and withholds both files" || bad "it staged: $(staged)"
+  rm -rf "${egress:?}"
+  expect_rc 0 "stage: a guard that never installed leaves nothing to stage" -- stage "${rowg}" "${tmp}/state/out"
 
   # 5a. The same staging through the REAL gate and wrapper — the runners' own
   # logscan_gate_dir and scan-logs.sh — with only the binary the shared fake
@@ -1338,6 +1603,26 @@ EOF
   rm -f "${tmp:?}/diag-argv"
   expect_rc 0 "finish after a passed drive" -- finish_in_process
   [[ ! -e "${tmp}/diag-argv" ]] && ok "captures no diagnostics" || bad "a passed drive captured diagnostics"
+  # …unless the row asks for them, or an oracle did not pass or left no record.
+  local m_was="${m0}"
+  while IFS='|' read -r label m rc; do
+    stage_fixture
+    m0="${m}"
+    rm -f "${tmp:?}/diag-argv" "${tmp:?}/state/oracle.egress-report"
+    [[ "${rc}" == - ]] || echo "${rc}" > "${tmp}/state/oracle.egress-report"
+    expect_rc 0 "finish after a passed drive, ${label}" -- finish_in_process
+    if [[ "${rc}" == 0 ]]; then
+      [[ ! -e "${tmp}/diag-argv" ]] && ok "captures no diagnostics" || bad "diagnostics were captured, ${label}"
+    else
+      [[ -e "${tmp}/diag-argv" ]] && ok "captures the diagnostics" || bad "no diagnostics were captured, ${label}"
+    fi
+  done <<EOF
+a passed oracle|${mg}|0
+a failed oracle|${mg}|3
+an oracle with no record|${mg}|-
+diag_on_pass|$(fx '.lanes[0].diag_on_pass = true')|-
+EOF
+  m0="${m_was}"
 
   # 5c. A guest that answers `adb devices` and nothing after it. With every
   # slice listed, no call runs to its own end, the later ones are not even
@@ -1381,6 +1666,20 @@ EOF
 0|1|0 3|1|unproven
 0|1|0 1|1|product
 0|-|-|1|unproven
+EOF
+  # An oracle the row lists, with the drive and finish clean.
+  echo 0 > "${tmp}/state/drive.rc"; echo 0 > "${tmp}/state/finish.rc"; echo "0 0" > "${tmp}/state/finish.scan"
+  while IFS='|' read -r r want class; do
+    rm -f "${tmp:?}/state/oracle.egress-report"
+    [[ "${r}" == - ]] || echo "${r}" > "${tmp}/state/oracle.egress-report"
+    expect_rc "${want}" "judge: egress report ${r} -> ${class}" -- run_fx "${mg}" judge fx
+    [[ "$(jq -r .class "${tmp}/state/verdict.json")" == "${class}" ]] && ok "verdict.json says ${class}" || bad "verdict.json: $(cat "${tmp}/state/verdict.json")"
+  done <<'EOF'
+0|0|pass
+1|1|product
+3|1|unproven
+124|1|unproven
+-|1|unproven
 EOF
 
   if (( n != SELF_TEST_CASES )); then

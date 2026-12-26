@@ -35,8 +35,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # <lane id> <old workflow, from the repository root> <sha256 | retired>, or
 # <lane id> - new
 readonly FROZEN="
+background-catchup .github/workflows/e2e-background-catchup.yml 9442d294490460c4abab1c3ac706efe621a49f13ce83ef370f5cfdac4b88c21a
 clock-skew .github/workflows/e2e-clock-skew.yml retired
 fgs-publish .github/workflows/e2e-fgs-publish.yml 4c521fec5c7fde3a3aef94059cda1f488c13001a74fbd12cf9318c957a78a815
+kp-rotation .github/workflows/e2e-kp-rotation.yml 1b6d371b4b0a391105ce21eff99da4cb6712a128b5555b6e0d98206b3534852b
+location-provider-toggle .github/workflows/e2e-location-provider-toggle.yml d31f72593104d68d9d89d9a8e162787d99bebc8f3ca534f0681736cc2d117046
 network-reconnect .github/workflows/e2e-network-reconnect.yml 8e2a8b8b2a94a6accb082a0ccc5faaaf46a602b778b2e961e89bf294d1211f3d
 permission-revocation .github/workflows/e2e-permission-revocation.yml 72e4575d4686f12002288cdc52832005750e63afdf1dac42d6a0be207b5b4f0b
 real-gps .github/workflows/e2e-real-gps.yml 16e268944a10c5691bdc47a16442dcfd15f16758de8ef029c62b024e12169ad4

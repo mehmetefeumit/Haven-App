@@ -99,7 +99,7 @@ jobs:
 
       # `lane.sh plan` refuses a shard that could outgrow this cap, by the
       # arithmetic beside its BUILD_STEP_CAP_SECS, which its self-test holds
-      # equal to this one. The larger shard's worst case is 26.8 min.
+      # equal to this one. The larger shard's worst case is 21.5 min.
       - name: Build the shard's APKs
         timeout-minutes: 30
         env:

@@ -77,7 +77,8 @@
 # Each of these drives an Android-specific lever (`adb emu geo fix`,
 # `pm revoke`, `cmd location set-location-enabled`, `cmd connectivity
 # airplane-mode`, `adb shell date`, the foreground service) and each is driven
-# by exactly ONE workflow, which runs an Android emulator on ubuntu-latest:
+# by exactly ONE workflow, which runs an Android emulator on ubuntu-latest, and
+# by its row of tooling/e2e/lanes.json on the same:
 #
 #   b1_fgs_live_foreground_test.dart      .github/workflows/e2e-fgs-publish.yml
 #   b3_real_gps_test.dart                 .github/workflows/e2e-real-gps.yml

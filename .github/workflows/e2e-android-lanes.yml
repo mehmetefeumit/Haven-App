@@ -129,11 +129,13 @@ jobs:
       # The runner's own exit code is the step's: `lane.sh drive` runs the
       # row's runner under its inner deadline (run-with-deadline.sh) and exits
       # with what it returned. The cap is the deadline + 1 kill grace + 7
-      # boot timeout + 2 for the action's own setup and teardown.
-      - name: Drive
+      # boot timeout + 2 for the action's own setup and teardown. A drive that
+      # blocks the host's egress is named for it (lane.sh cmd_plan).
+      - name: ${{ matrix.drive_step }}
         timeout-minutes: ${{ matrix.step_cap }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        # A runner may restart its relay mid-drive (clock-skew does).
+        # A runner may restart its relay mid-drive (clock-skew does). A row's
+        # `drive_env` is exported by `lane.sh drive`.
         env:
           STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
         with:
@@ -150,9 +152,11 @@ jobs:
 
       # The belt for a runner killed before its own EXIT trap undid what it did
       # to the network (the row's `restore`), ahead of every step that needs it.
+      # For a row behind the egress guard, also the guard's report, which reds
+      # this step when it could not see, and its removal: 100 s at worst.
       - name: Restore what the drive changed
         if: always()
-        timeout-minutes: 1
+        timeout-minutes: 2
         run: bash tooling/e2e/ci/lane.sh restore "${HAVEN_LANE}"
 
       # Diagnostics when the drive did not pass, then the one closed-world

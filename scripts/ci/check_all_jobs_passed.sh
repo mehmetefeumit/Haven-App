@@ -56,7 +56,7 @@ readonly DEPS_USES='uses: ./.github/workflows/android-gradle-deps.yml'
 # its second home, compared by equality with the manifest (V6) and read by
 # `lane.sh plan`, which refuses a different set: removing a lane takes this
 # edit as well as the manifest's, as removing a ci.yml job takes two.
-readonly PINNED_LANE_IDS="clock-skew fgs-publish network-reconnect permission-revocation real-gps"
+readonly PINNED_LANE_IDS="background-catchup clock-skew fgs-publish kp-rotation location-provider-toggle network-reconnect permission-revocation real-gps"
 
 log() { printf '[%s] %s\n' "${SCRIPT_NAME}" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "${SCRIPT_NAME}" "$*" >&2; violations=$(( violations + 1 )); }

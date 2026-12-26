@@ -755,7 +755,26 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 - `check_wire_oracle_lane_reachable.sh`'s four exemptions, and the workflow half of `host_needles_tie.rs`'s B3 tie.
 - In `lane.sh --self-test`, each row's comparison with its old file, replaced by literal pins of its caps, emulator options and drive command, as clock-skew's was. `compare_with_old`, its readers and the reading of the frozen guard's table go with the last old workflow.
 
-**Still owed before the old workflows go** (C.6): five consecutive green main runs of both paths, and a red drill for each lane. Nothing here has run on an emulator yet, and the first run also measures the build after an env change, taken above as a whole cold build.
+**Still owed before the old workflows go** (C.6): five consecutive green main runs of both paths, and a red drill for each lane. The first run (51921336231) passed on every row and measured the build after an env change, taken above as a whole cold build; §8.7 has the arithmetic since.
+
+### 8.7 Phase 4, batch 3 as built: a second relay, the egress guard, several APKs (2026-12-26)
+
+`kp-rotation`, `location-provider-toggle` and `background-catchup` run beside their old workflows, on the terms of §8.6; where the two sections give different numbers, this one is current.
+
+| Item | Built | Differs from Appendix A |
+|---|---|---|
+| Build shards | Still one per receive path, so no new job. The poll shard now holds five APKs of three envs, which §8.6's arithmetic refused because it took an env change as a whole cold build. That run measured it: 75 s against 628 s, since cargokit's Rust output is kept. `plan` charges it 150 s, twice the one sample, and a warm build 64 s (measured 59-64). Worst cases: 21.5 minutes for the poll shard, 18.7 for the live one, under the unchanged 30-minute cap; 15 APKs of one env fit a shard, or seven envs | — |
+| Second relay | `infra` `strfry-r2`: the old job's container, port and data directory. Two relay URLs in a row's env must be hermetic loopback ones and differ, which `build-kp-rotation-apk.sh` refused before | A.1 names only the NIP-77 variant, relay-management's |
+| Egress guard | `infra` `egress-guard` and `oracles` `egress-report`, each refused without the other. The guard installs inside the drive's command, under its deadline: one that cannot observe fails the drive before the runner starts. The report's code is recorded, and `judge` is red without a recorded 0. The raw capture and its summary are staged on every outcome, scanned for key material by `finish` itself and withheld when that scan does not pass; nothing else of the guard's leaves | A.4 runs the report in `finish`, which a cancelled job skips. It runs, then the removal, in the `always()` step after the drive, whose cap rises from one minute to two; every derived job cap rises by one |
+| Runner losses | A drive behind the guard is the step `Drive behind the egress guard`, listed in `rerun_runner_losses.sh`'s `HOST_BLOCKED_STEPS`; the other rows' step stays `Drive`, which is not re-run. The script's fixtures read the rendered rows | A.5 row 11 keys on `infra` and reads the caps from the manifest; the list keeps one literal per step, held equal to the rendering |
+| Several APKs, a second boot | `drive_env` is back, for two names only: `M7_REQUIRE_DECRYPT` and `M7_EMULATOR_OPTIONS`, whose `{emulator_options}` is the row's own. `check_m7_background_delivery_assertion.sh` holds the row to `1` as it holds the old workflow | — |
+| Diagnostics | Captured also when an oracle did not pass, as `if: failure()` did. `diag_on_pass` keeps background-catchup's, which its old job captured on every outcome | The field is new |
+| Comparison with the old files | Ten a lane: the environment is now the one the drive step sees, and what is uploaded, when the diagnostics are captured, the report and removal, and the relays started and stopped are compared too | — |
+| Needles | `run-b6-location-provider-toggle.sh` seals before it captures anything, as §8.6 made B3 and B5 do; the other two did already | — |
+
+**What goes, or is counted again, when the three old workflows are deleted**, beside §8.6's list: `build-kp-rotation-apk.sh` with its guard entries; the workflow half of `check_m7_background_delivery_assertion.sh` and the comparison in `run-m7-background-catchup.sh`'s self-test; their `reaper` line, `HOST_BLOCKED_STEPS` line and `KNOWN_UNWIRED_LANES` entries; the workflow named in `app_lifecycle_test.dart`.
+
+**Only CI can show** that the three rows pass on an emulator, that the guard's rules and report work from inside `lane.sh`, and the poll shard's real length.
 
 ## 9. Measures of success
 
