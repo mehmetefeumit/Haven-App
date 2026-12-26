@@ -294,7 +294,7 @@ no_haven_installed() {
 reopen_egress_between_legs() {
   local lasted host=reached
   egress_still_blocked || return 3
-  uninstall_app "${UDID}" || return 3
+  # DRILL, never merge: the app is not uninstalled.
   no_haven_installed || return 3
   lasted=$(( SECONDS - BLOCKED_SINCE ))
   sudo pfctl -a "${PF_ANCHOR}" -F rules >/dev/null 2>&1 \
