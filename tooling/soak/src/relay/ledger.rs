@@ -50,6 +50,7 @@ use nostr::filter::MatchEventOptions;
 use nostr::{Event, EventId, Filter, SubscriptionId};
 use serde_json::Value;
 
+use crate::nemesis::types::DropClass;
 use crate::rig::{sim_magnitude, DeviceTag, EventTag};
 
 /// The most distinct non-EVENT frame shapes one plane's record holds.
@@ -342,6 +343,9 @@ struct Inner {
     dropped: HashMap<EventId, HashSet<Option<DeviceTag>>>,
     /// `EVENT` frames the client sent towards the relay, per event.
     published: HashMap<EventId, usize>,
+    /// Every distinct kind-445 handshake and gift wrap the client sent, with
+    /// the endpoint it came through, first arrival first.
+    carried: Vec<(Option<DeviceTag>, Event)>,
     /// Events this plane forged onto a subscription, in injection order.
     injected: Vec<EventId>,
     /// `REQ`s the client sent, per subscription. Counted where they ARRIVE,
@@ -544,6 +548,22 @@ impl Ledger {
     #[must_use]
     pub fn published_ids(&self) -> Vec<EventId> {
         self.with(|inner| inner.published.keys().copied().collect())
+    }
+
+    /// Every distinct kind-445 handshake and gift wrap `device`'s OWN
+    /// endpoint sent, first arrival first: the commits, proposals and
+    /// Welcomes any of that device's drives sent, whichever drive it was.
+    /// Held and returned, never rendered.
+    #[must_use]
+    pub fn carried_from(&self, device: DeviceTag) -> Vec<Event> {
+        self.with(|inner| {
+            inner
+                .carried
+                .iter()
+                .filter(|(from, _)| *from == Some(device))
+                .map(|(_, event)| event.clone())
+                .collect()
+        })
     }
 
     /// How many `REQ`s the client sent for `subscription_id`.
@@ -820,6 +840,26 @@ impl Ledger {
         });
     }
 
+    /// Keeps `event`, published through `device`'s endpoint, when it is a
+    /// kind-445 handshake or a gift wrap.
+    pub(crate) fn note_carried(&self, device: Option<DeviceTag>, event: &Event) {
+        if !matches!(
+            DropClass::of(event),
+            Some(DropClass::Handshake | DropClass::GiftWrap)
+        ) {
+            return;
+        }
+        self.with(|inner| {
+            if !inner
+                .carried
+                .iter()
+                .any(|(from, seen)| *from == device && seen.id == event.id)
+            {
+                inner.carried.push((device, event.clone()));
+            }
+        });
+    }
+
     pub(crate) fn note_req(&self, subscription_id: SubscriptionId, filters: Vec<Filter>) {
         self.with(|inner| {
             *inner.reqs.entry(subscription_id.clone()).or_default() += 1;
@@ -895,6 +935,7 @@ impl fmt::Debug for Ledger {
                 .field("delivered", &sim_magnitude(inner.delivered.len()))
                 .field("dropped", &sim_magnitude(inner.dropped.len()))
                 .field("published", &sim_magnitude(inner.published.len()))
+                .field("carried", &sim_magnitude(inner.carried.len()))
                 .field("injected", &sim_magnitude(inner.injected.len()))
                 .field("reqs", &sim_magnitude(inner.reqs.len()))
                 .field("closed", &sim_magnitude(inner.closed.len()))
@@ -1169,6 +1210,44 @@ mod tests {
         assert!(ledger.witnessed_ok(&an_event_id(4)));
     }
 
+    #[test]
+    fn what_an_endpoint_carried_is_kept_once_for_it_and_only_handshakes_and_wraps_are() {
+        let ledger = Ledger::new();
+        let sender = DeviceTag::new(1);
+        let other = DeviceTag::new(2);
+        let handshake = an_injected_event();
+        let wrap = nostr::EventBuilder::new(nostr::Kind::GiftWrap, "x")
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("signs");
+        let application = nostr::EventBuilder::new(nostr::Kind::Custom(445), "x")
+            .tags(vec![
+                nostr::Tag::parse(["h", &"cd".repeat(32)]).expect("a tag"),
+                nostr::Tag::expiration(nostr::Timestamp::from(1)),
+            ])
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("signs");
+        ledger.note_carried(Some(sender), &handshake);
+        ledger.note_carried(Some(sender), &handshake);
+        ledger.note_carried(Some(sender), &application);
+        ledger.note_carried(Some(sender), &wrap);
+        ledger.note_carried(None, &an_injected_event());
+
+        let kept: Vec<EventId> = ledger
+            .carried_from(sender)
+            .iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![handshake.id, wrap.id],
+            "a re-send is kept once, and an application message is not kept"
+        );
+        assert!(
+            ledger.carried_from(other).is_empty(),
+            "another device's endpoint carried nothing"
+        );
+    }
+
     /// A forged 445 under a key belonging to nobody, its `#h` a planted
     /// routing id.
     fn an_injected_event() -> Event {
@@ -1196,6 +1275,9 @@ mod tests {
         ledger.note_ok(an_event_id(2), false, "invalid: needle-refusal-prose");
         let injected = an_injected_event();
         ledger.note_injected(&injected);
+        // The carried record holds whole events: the same one, its id, author
+        // and routing id among them.
+        ledger.note_carried(Some(DeviceTag::new(0)), &injected);
         // And the plane record, which holds whole frames: a relay URL, a
         // pubkey and a routing id, each planted.
         let pubkey = "ab".repeat(32);
@@ -1219,9 +1301,11 @@ mod tests {
         // rendering that dropped the two fields instead of bucketing them.
         assert!(rendered.contains(r#"refused: "1""#), "{rendered}");
         assert!(rendered.contains(r#"injected: "1""#), "{rendered}");
+        assert!(rendered.contains(r#"carried: "1""#), "{rendered}");
         assert!(rendered.contains(r#"plane_frames: "2-4""#), "{rendered}");
         let event_hex = hex::encode([1u8; 32]);
         let injected_hex = injected.id.to_hex();
+        let author_hex = injected.pubkey.to_hex();
         let routing = "cd".repeat(32);
         for needle in [
             "needle",
@@ -1231,6 +1315,7 @@ mod tests {
             "wss://",
             event_hex.as_str(),
             injected_hex.as_str(),
+            author_hex.as_str(),
             pubkey.as_str(),
             routing.as_str(),
             "0101",

@@ -19,7 +19,7 @@ use haven_core::relay::fanout::{
 };
 use haven_core::relay::live_sync::processor::group_cursor_stream;
 use haven_core::relay::live_sync::StopOutcome;
-use nostr::Event;
+use nostr::{Event, JsonUtil as _};
 use sha2::{Digest, Sha256};
 
 use crate::clock::WallNow;
@@ -226,31 +226,43 @@ impl Change<'_> {
 pub struct Changed {
     /// Where it stands.
     pub verdict: PublishVerdict,
-    /// The commit the driver sent for it, read off its transport; `None` when
-    /// it sent none (queued, already so, refused before a send).
+    /// The commit sent for it — by this driver, or by another drive of the
+    /// device during the call, read off the planes — else the one its record
+    /// holds; `None` when none was staged (queued, already so, unrecorded,
+    /// refused).
     pub commit: Option<Event>,
-    /// The Welcomes it published, read off its publisher.
+    /// The Welcomes it published: this driver's, and, when it staged a
+    /// commit, those another drive of the device carried to an inbox plane
+    /// during the call.
     pub welcomes: Vec<Event>,
 }
 
-/// The event ids of `device`'s commit records for `group` still pending: what
-/// a change's own commit is told apart from.
-async fn pending_commit_ids(
-    device: &SimDevice,
-    group: &GroupId,
-) -> Result<Vec<nostr::EventId>, RigError> {
+/// The frozen events of `device`'s commit records for `group` still pending:
+/// what a change's own commit is told apart from, and where it is read when
+/// no plane carried it yet.
+async fn pending_commits(device: &SimDevice, group: &GroupId) -> Result<Vec<Event>, RigError> {
     let session = device.session()?;
-    let mut ids = Vec::new();
+    let mut commits = Vec::new();
     for id in session
         .fanout_ids_for_test(group)
         .await
         .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
     {
         if let Ok(Some(probe)) = session.fanout_probe_for_test(&id).await {
-            ids.push(probe.event_id);
+            if let Ok(event) = Event::from_json(&probe.payload) {
+                commits.push(event);
+            }
         }
     }
-    Ok(ids)
+    Ok(commits)
+}
+
+/// Whether `event` names routing id `h` in its `#h`.
+fn routed_to(event: &Event, h: &str) -> bool {
+    event.tags.iter().any(|tag| match tag.as_slice() {
+        [name, value, ..] => name == "h" && value == h,
+        _ => false,
+    })
 }
 
 /// Whether `device` holds no commit record whose MLS half is still pending,
@@ -1226,7 +1238,17 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
     ) -> Result<Changed, RigError> {
         let sender = self.device(device)?;
         let manager = sender.manager()?;
-        let before = pending_commit_ids(sender, change.group()).await?;
+        let group = change.group();
+        let before: Vec<nostr::EventId> = pending_commits(sender, group)
+            .await?
+            .iter()
+            .map(|event| event.id)
+            .collect();
+        let carried_before: Vec<nostr::EventId> = self
+            .carried_from(device)
+            .iter()
+            .map(|event| event.id)
+            .collect();
         let driver = DeviceDriver::new(sender, clock)?;
         let guard = self.note_pending_staged();
         let started = tokio::time::Instant::now();
@@ -1253,17 +1275,57 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         drop(guard);
         let verdict = PublishVerdict::from(outcome.status);
         let recorded = driver.recorded();
-        let commit = recorded
-            .iter()
-            .find(|event| {
-                DropClass::of(event) == Some(DropClass::Handshake) && !before.contains(&event.id)
-            })
-            .cloned();
-        let welcomes: Vec<Event> = driver
+        let mut welcomes: Vec<Event> = driver
             .unrecorded()
             .into_iter()
             .filter(|event| DropClass::of(event) == Some(DropClass::GiftWrap))
             .collect();
+        // Any of the device's drives may send the change's commit and its
+        // Welcomes — its live plane's, between this call's staging and its
+        // own drive — and this call then reports the change by its row: so
+        // when the call staged a commit, what this driver did not send is
+        // looked for on the planes, and the commit in its record when no
+        // plane carried it yet.
+        let staged = matches!(
+            verdict,
+            PublishVerdict::Confirmed
+                | PublishVerdict::Unresolved
+                | PublishVerdict::RolledBack
+                | PublishVerdict::Stale
+        );
+        let routing = self.routing_id_of(group);
+        let carried: Vec<Event> = if staged {
+            self.carried_from(device)
+                .into_iter()
+                .filter(|event| !carried_before.contains(&event.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let commit = match recorded.iter().find(|event| {
+            DropClass::of(event) == Some(DropClass::Handshake) && !before.contains(&event.id)
+        }) {
+            Some(event) => Some(event.clone()),
+            None if staged => match carried.iter().find(|event| {
+                DropClass::of(event) == Some(DropClass::Handshake)
+                    && !before.contains(&event.id)
+                    && routing.as_deref().is_some_and(|h| routed_to(event, h))
+            }) {
+                Some(event) => Some(event.clone()),
+                None => pending_commits(sender, group)
+                    .await?
+                    .into_iter()
+                    .find(|event| !before.contains(&event.id)),
+            },
+            None => None,
+        };
+        for wrap in carried {
+            if DropClass::of(&wrap) == Some(DropClass::GiftWrap)
+                && !welcomes.iter().any(|kept| kept.id == wrap.id)
+            {
+                welcomes.push(wrap);
+            }
+        }
         self.timeline.record(TimelineRecord::Published {
             tick: self.current_tick(),
             device,
@@ -1780,6 +1842,16 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
     #[must_use]
     pub fn profile_exercised(&self) -> bool {
         self.profile_exercised.load(Ordering::Acquire)
+    }
+
+    /// Every handshake and gift wrap `device`'s own endpoints carried to a
+    /// plane of any role, plane by plane in [`Self::all_planes`]'s order, each
+    /// plane's in arrival order.
+    fn carried_from(&self, device: DeviceTag) -> Vec<Event> {
+        self.all_planes()
+            .filter_map(RelayPlane::plane_ledger)
+            .flat_map(|ledger| ledger.carried_from(device))
+            .collect()
     }
 
     /// The routing id the rig built `group` with, whether or not the world
