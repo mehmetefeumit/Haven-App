@@ -10,11 +10,9 @@ import 'dart:io' show Directory;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/tile_cache_policy.dart';
-import 'package:haven/src/constants/tiles.dart';
 import 'package:haven/src/licenses/map_licenses.dart';
 import 'package:haven/src/network/pinned_tile_client.dart';
 import 'package:haven/src/providers/background_location_provider.dart';
@@ -179,43 +177,7 @@ Future<void> main() async {
   await clearCircleScopedPrefsIfResetOwes(prefs, dataDir);
   markStartup(StartupStage.resetDecided);
 
-  // One-time migration: destroy the legacy BuiltInMapCachingProvider plaintext
-  // cache so its unencrypted tile files are removed from disk. Gated by a
-  // SharedPreferences flag so this runs exactly once per install.
-  if (!(prefs.getBool('tile_cache_migrated_v1') ?? false)) {
-    try {
-      // tileCacheKey is used here only for the migration destroy call;
-      // it is retained for this purpose — do not remove it. // retained for migration
-      await BuiltInMapCachingProvider.getOrCreateInstance(
-        overrideFreshAge: const Duration(days: 7),
-        tileKeyGenerator: tileCacheKey,
-      ).destroy(deleteCache: true);
-      await prefs.setBool('tile_cache_migrated_v1', true);
-    } on Object catch (e) {
-      debugPrint('[Haven] tile cache migration error: ${e.runtimeType}');
-      // Fallback: delete flutter_map's plaintext cache directory directly
-      // (getApplicationCacheDirectory()/fm_cache — verified against flutter_map
-      // 8.3.0). Without this, a persistently-failing destroy() would leave the
-      // pre-encryption plaintext tiles — a map of everywhere the circle has
-      // been — at rest forever while the migration flag never flips.
-      try {
-        final cacheRoot = await getApplicationCacheDirectory();
-        final fmCache = Directory('${cacheRoot.path}/fm_cache');
-        if (fmCache.existsSync()) {
-          await fmCache.delete(recursive: true);
-        }
-        await prefs.setBool('tile_cache_migrated_v1', true);
-      } on Object catch (e2) {
-        // Both paths failed — surface a SECURITY-tagged log and leave the flag
-        // unset so it retries next launch. Upgraders keep a plaintext fm_cache
-        // until one of these succeeds.
-        debugPrint(
-          '[Haven][SECURITY] legacy plaintext tile cache not removed '
-          '(${e2.runtimeType}); will retry next launch',
-        );
-      }
-    }
-  }
+  await removeLegacyTileCache(prefs);
 
   // Initialise the encrypted SQLCipher tile cache.
   var tileCacheEnabled = false;
@@ -356,6 +318,34 @@ Future<void> main() async {
   } else {
     runApp(
       UncontrolledProviderScope(container: container, child: const HavenApp()),
+    );
+  }
+}
+
+/// Deletes the plaintext tile cache flutter_map kept before Haven encrypted its
+/// own, once per install: those tiles show where a circle has been.
+///
+/// A failed delete leaves the flag unset, so the next launch tries again. It
+/// never throws, because `main()` awaits it before `runApp`.
+///
+/// It does not use flutter_map's own `destroy()`: that creates the directory
+/// first, and when the create fails its future never completes.
+@visibleForTesting
+Future<void> removeLegacyTileCache(
+  SharedPreferences prefs, {
+  Future<Directory> Function() cacheRoot = getApplicationCacheDirectory,
+}) async {
+  if (prefs.getBool('tile_cache_migrated_v1') ?? false) return;
+  try {
+    final legacyCache = Directory('${(await cacheRoot()).path}/fm_cache');
+    if (legacyCache.existsSync()) {
+      await legacyCache.delete(recursive: true);
+    }
+    await prefs.setBool('tile_cache_migrated_v1', true);
+  } on Object catch (e) {
+    debugPrint(
+      '[Haven][SECURITY] legacy plaintext tile cache not removed '
+      '(${e.runtimeType}); will retry next launch',
     );
   }
 }

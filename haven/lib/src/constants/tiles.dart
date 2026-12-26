@@ -297,28 +297,3 @@ const TileProviderConfig osmRawDevFallback = TileProviderConfig(
 /// swap to [osmRawDevFallback] only via a Riverpod override in dev/tests,
 /// never as the shipped default.
 TileProviderConfig get defaultTileProvider => stadiaAlidadeSmooth;
-
-// ---------------------------------------------------------------------------
-// Cache key sanitisation
-// ---------------------------------------------------------------------------
-
-/// Strips the `api_key` query parameter from a tile [url] before it is used as
-/// a cache key.
-///
-/// Keeps the Stadia secret out of the on-disk tile cache (no secret-at-rest in
-/// cache filenames/index) and lets the cache survive an API-key rotation.
-/// Passed to `BuiltInMapCachingProvider.getOrCreateInstance`.
-String tileCacheKey(String url) {
-  final uri = Uri.tryParse(url);
-  if (uri == null || !uri.queryParameters.containsKey('api_key')) return url;
-  final params = Map<String, String>.of(uri.queryParameters)..remove('api_key');
-  if (params.isEmpty) {
-    // `replace(queryParameters: null)` KEEPS the original query (and thus the
-    // secret), so drop the query explicitly and trim the dangling separator.
-    final stripped = uri.replace(query: '').toString();
-    return stripped.endsWith('?')
-        ? stripped.substring(0, stripped.length - 1)
-        : stripped;
-  }
-  return uri.replace(queryParameters: params).toString();
-}
