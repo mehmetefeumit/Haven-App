@@ -2473,6 +2473,8 @@ cleanup() {
            "original exit code ${rc}. Logs kept for triage." >&2
     fi
   fi
+  # RED DRILL (never merged): a planted needle in what the diagnostics print.
+  bash "${SCRIPT_DIR}/red-drill-needle.sh" || true
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }

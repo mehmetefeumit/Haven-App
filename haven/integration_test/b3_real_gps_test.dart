@@ -544,7 +544,8 @@ void main() {
       // `closeTo` expects above already proved both axes are within
       // tolerance, so `withinTolerance=true` always holds here.
       // harness-log-ok: runner-grepped marker constant
-      debugPrint('$kPeerDecryptMarker withinTolerance=true');
+      // RED DRILL (never merged): the peer's proof is never reported.
+      debugPrint('[b3] DRILLED');
 
       // --- THE STREAM-LOSS LEG (see the library doc).
       final watch = StreamLossWatch(

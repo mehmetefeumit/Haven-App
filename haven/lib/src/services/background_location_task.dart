@@ -913,7 +913,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     }
     _fixSub = service
         .getLocationStream(
-          profile: AndroidStreamProfile.backgroundService(interval: interval),
+          // RED DRILL (never merged): GNSS asked faster than the publish cadence.
+          profile: AndroidStreamProfile.backgroundService(
+            interval: const Duration(seconds: 30),
+          ),
         )
         .listen(
           _onFixDelivered,

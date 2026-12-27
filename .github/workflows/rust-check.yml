@@ -75,7 +75,9 @@ jobs:
 
   haven-core:
     name: haven-core
-    if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
+    # RED DRILL (never merged): a product break may not red the call that hands
+    # the new lanes their scanner; skipped lanes prove nothing.
+    if: ${{ inputs.group == 'all' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 294 green runs, 2026-11-08..12-17 (run 49730357992), took 35.9 min; 75
@@ -305,7 +307,9 @@ jobs:
 
   rust-builder:
     name: rust_builder (FFI surface)
-    if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
+    # RED DRILL (never merged): a product break may not red the call that hands
+    # the new lanes their scanner; skipped lanes prove nothing.
+    if: ${{ inputs.group == 'all' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 306 green runs, 2026-11-08..12-17 (run 47675803254), took 14.2 min; 30

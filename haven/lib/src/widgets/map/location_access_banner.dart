@@ -159,7 +159,8 @@ class LocationAccessBanner extends ConsumerWidget {
 
     final status = ref.watch(locationAccessProvider);
     final copy = resolveLocationAccessCopy(status, l10n);
-    if (copy == null) return const SizedBox.shrink();
+    // RED DRILL (never merged): the user is never told that sharing stopped.
+    if (copy == null || copy.title.isNotEmpty) return const SizedBox.shrink();
 
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;

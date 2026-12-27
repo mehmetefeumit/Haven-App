@@ -612,6 +612,8 @@ for dep in "${SINGLE_AVD}" "${START_STRFRY}" "${STOP_STRFRY}" "${SECRET_SCAN}"; 
 done
 
 readonly FAULT_RELAY_BIN="${HAVEN_FAULT_RELAY_BIN:-${script_dir}/../local-relay/target/release/haven-fault-relay}"
+# RED DRILL (never merged): the fault relay the status oracle needs is not built.
+rm -f "${FAULT_RELAY_BIN}"
 if [[ ! -x "${FAULT_RELAY_BIN}" ]]; then
   echo "ERROR: ${FAULT_RELAY_BIN} is not built. Build it first:" \
        "cargo build --release --manifest-path tooling/e2e/local-relay/Cargo.toml --bin haven-fault-relay" >&2

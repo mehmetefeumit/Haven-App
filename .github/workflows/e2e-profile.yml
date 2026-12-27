@@ -1131,6 +1131,8 @@ jobs:
   # ==========================================================================
   e2e_profile_ios:
     name: e2e_profile_ios
+    # RED DRILL (never merged): no Mac; the drill is about the Android lanes.
+    if: ${{ false }}
     runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
     # Clears the sum of its step caps, by the rule stated on the Android job:
     # Build the runtime log scanner 10 + Pre-build the iOS app 35 + Boot iOS

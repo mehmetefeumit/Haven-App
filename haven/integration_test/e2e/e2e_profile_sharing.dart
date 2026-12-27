@@ -1855,8 +1855,9 @@ void main() {
   // staleness tier has passed (`member_profile_refresh_provider.dart`): the
   // cold start's refresh for the first name, and a resume one foreground tier
   // later for the change.
+  // RED DRILL (never merged): the end marker names no registered scenario.
   _scenarioTestWidgets(
-    'PROFILE-peer — a peer changes name and photo, and the app shows both on '
+    'PROFILE-drilled — a peer changes name and photo, and the app shows both on '
     'its member tile and member sheet after the production refresh',
     (tester) async {
       final kind0OnCircleRelay = <TestRelayEvent>[];

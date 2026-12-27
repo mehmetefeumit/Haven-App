@@ -597,6 +597,9 @@ run_one() {
     exit 2
   fi
   docker logs "${STRFRY_CONTAINER:-strfry}" > "${LOG_DIR}/strfry.${s}.log" 2>&1 || true
+  # RED DRILL (never merged): one emptied capture. The class's line floor sums
+  # its files, so one of them merely cut short would pass.
+  [[ "${s}" != *smoke_test* ]] || : > "${LOG_DIR}/strfry.${s}.log"
 
   if (( rc == 0 )); then
     echo "PASS: ${target}"

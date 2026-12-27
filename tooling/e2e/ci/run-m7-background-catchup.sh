@@ -598,6 +598,8 @@ cleanup() {
     kill "${LOGCAT_PID}" 2>/dev/null || true
   fi
   docker logs strfry > "${LOG_DIR}/strfry.final.log" 2>&1 || true
+  # RED DRILL (never merged): the scanner is gone before anything is judged.
+  rm -f "${SCRIPT_DIR}/../../logscan/target/release/haven-logscan"
   echo "== Log-privacy gate over ${LOG_DIR} (Security Rules 6 and 15) =="
   if ! logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"; then
     echo "ERROR: log-privacy gate failed on M7 logs — see the line(s) above." >&2

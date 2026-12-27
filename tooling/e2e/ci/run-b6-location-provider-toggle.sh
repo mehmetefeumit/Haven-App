@@ -1338,6 +1338,8 @@ cleanup() {
          "above. Logs kept for triage." >&2
     rc=1
   fi
+  # RED DRILL (never merged): the egress guard loses its record of what it installed.
+  rm -f /tmp/haven-egress/.state.env
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }

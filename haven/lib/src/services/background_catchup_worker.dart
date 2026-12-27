@@ -171,7 +171,8 @@ const String kCatchupWorkerBootstrapOkMarker = '[CatchupWorker] bootstrap ok';
 /// `CatchupResult` counters (`circles= locations= deferred= cursors=
 /// deadline= relayErrors=`) — bucketed counters only, never content.
 const String kCatchupWorkerSweepCompletePrefix =
-    '[CatchupWorker] sweep complete:';
+    // RED DRILL (never merged): the marker the lane waits for.
+    '[CatchupWorker] sweep drilled:';
 
 // ---------------------------------------------------------------------------
 // Testable inner logic

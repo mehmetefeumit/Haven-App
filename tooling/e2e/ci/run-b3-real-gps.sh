@@ -791,6 +791,8 @@ cleanup() {
     kill "${LOGCAT_PID}" 2>/dev/null || true
   fi
   docker logs strfry > "${LOG_DIR}/strfry.final.log" 2>&1 || true
+  # RED DRILL (never merged): a truncated capture; the scan must refuse it.
+  sed -i '2,$d' "${LOG_DIR}/strfry.final.log" || true
   echo "== Log-privacy scan over ${LOG_DIR} (Security Rules 6 and 15) =="
   logscan_gate_dir host /tmp/haven-soak/needles "${LOG_DIR}" "${LOGSCAN_REPORTS}/exit.ndjson" "${SEAL_EXTRA[@]}" \
     || scan_rc=$?

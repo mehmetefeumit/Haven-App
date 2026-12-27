@@ -147,6 +147,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert' show jsonEncode;
+import 'dart:io' show WebSocket;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart'
@@ -236,6 +237,7 @@ import '_lib/test_relay.dart'
     show
         TestRelay,
         TestRelayEvent,
+        defaultStrfryUrl,
         gatedInboxConfigured,
         locationRelayUrl,
         wireRecorderDeclared;
@@ -3380,6 +3382,30 @@ void main() {
       // Skipping them cannot soften a WIRED lane: a journal with no sentinel
       // is META-FLOOR at every host oracle, never a pass.
       if (wireRecorderDeclared) {
+        // RED DRILL (never merged): a kind Haven never publishes, on a
+        // connection that is not the harness's. The recorder journals the
+        // frame before the relay refuses it, and the reply read here orders it
+        // before the sentinel.
+        if (!liveSyncEnabled) {
+          final drill = await WebSocket.connect(defaultStrfryUrl);
+          drill.add(
+            jsonEncode(<Object>[
+              'EVENT',
+              <String, Object>{
+                'id': '0' * 64,
+                'pubkey': '0' * 64,
+                'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                'kind': 10063,
+                'tags': <Object>[],
+                'content': '',
+                'sig': '0' * 128,
+              },
+            ]),
+          );
+          await drill.first.timeout(const Duration(seconds: 20));
+          unawaited(drill.close());
+        }
+
         // The marker is INTERCEPTED by the proxy and never forwarded
         // upstream, so emitting it on the probe socket perturbs nothing on
         // the relay. Any connection will do: `wire_seq` is monotonic across

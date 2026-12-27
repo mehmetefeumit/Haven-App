@@ -1,0 +1,137 @@
+# RED DRILL (never merged). Runs the migrating Android lanes on both of their
+# paths, the old workflow and the manifest row, over a tree broken on purpose
+# (docs/CI_RESTRUCTURE_PLAN.md, Appendix C.6). Every lane must go red on both.
+name: Lanes red drill
+
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-lanes-drill-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gradle-deps:
+    name: Android Gradle Dependencies
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/android-gradle-deps.yml
+
+  relay-image:
+    name: Relay Image
+    uses: ./.github/workflows/relay-image.yml
+
+  rust:
+    name: Rust Checks
+    uses: ./.github/workflows/rust-check.yml
+    with:
+      group: core
+
+  lane-plan:
+    name: Plan the Android lanes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.plan.outputs.android }}
+      build_shards: ${{ steps.plan.outputs.build_shards }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Plan the drilled lanes
+        id: plan
+        env:
+          DRILLED: '^(?!clock-skew$)'
+        run: |
+          set -euo pipefail
+          plan="$(bash tooling/e2e/ci/lane.sh plan)"
+          android="$(sed -n 's/^android=//p' <<<"${plan}" | jq -c --arg re "${DRILLED}" 'map(select(.id | test($re)))')"
+          shards="$(sed -n 's/^build_shards=//p' <<<"${plan}" | jq -c --arg re "${DRILLED}" 'map(.lanes |= (split(" ") | map(select(test($re))) | join(" "))) | map(select(.lanes != ""))')"
+          printf 'android=%s\nbuild_shards=%s\n' "${android}" "${shards}" >> "${GITHUB_OUTPUT}"
+
+  android-build:
+    name: Android Build
+    needs: [lane-plan, gradle-deps]
+    uses: ./.github/workflows/android-build.yml
+    with:
+      shards: ${{ needs.lane-plan.outputs.build_shards }}
+
+  e2e-android-lanes:
+    name: E2E Android Lanes
+    needs: [lane-plan, android-build, rust, relay-image]
+    uses: ./.github/workflows/e2e-android-lanes.yml
+    with:
+      lanes: ${{ needs.lane-plan.outputs.android }}
+      scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}
+      e2e_tools_sha256: ${{ needs.rust.outputs.e2e_tools_sha256 }}
+
+  e2e-android:
+    name: E2E Core Flow (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-android.yml
+
+  e2e-android-live-sync:
+    name: E2E Core Flow (Android, live-sync)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-android.yml
+    with:
+      live_sync: true
+
+  e2e-integration:
+    name: E2E Integration Tests (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-integration.yml
+
+  e2e-relay-management:
+    name: E2E Relay Management (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-relay-management.yml
+
+  e2e-background-catchup:
+    name: E2E Background Catch-up (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-background-catchup.yml
+
+  e2e-android-resume:
+    name: E2E Android Resume
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-android-resume.yml
+
+  e2e-fgs-publish:
+    name: E2E FGS Publish (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-fgs-publish.yml
+
+  e2e-real-gps:
+    name: E2E Real GPS (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-real-gps.yml
+
+  e2e-kp-rotation:
+    name: E2E KeyPackage Rotation (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-kp-rotation.yml
+
+  e2e-location-provider-toggle:
+    name: E2E Location Provider Toggle (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-location-provider-toggle.yml
+
+  e2e-permission-revocation:
+    name: E2E Permission Revocation (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-permission-revocation.yml
+
+  e2e-network-reconnect:
+    name: E2E Network Reconnect (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-network-reconnect.yml
+
+  e2e-profile:
+    name: E2E Public Profile (Android + iOS)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-profile.yml

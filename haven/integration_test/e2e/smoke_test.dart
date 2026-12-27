@@ -104,7 +104,8 @@ void main() {
         );
         expect(
           aliceA.pubkeyHex.length,
-          equals(64),
+          // RED DRILL (never merged): an assertion that cannot hold.
+          equals(63),
           reason: 'pubkey hex must be exactly 64 lowercase hex chars',
         );
         expect(

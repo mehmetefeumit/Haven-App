@@ -2140,6 +2140,10 @@ cleanup() {
   fi
   docker logs strfry > "${LOG_DIR}/strfry.final.log" 2>&1 || true
   docker logs "${R2_CONTAINER}" > "${LOG_DIR}/strfry2.final.log" 2>&1 || true
+  # RED DRILL (never merged): both relay captures truncated. The class's line
+  # floor sums its files, so one of the two cut short would pass.
+  sed -i '2,$d' "${LOG_DIR}/strfry.final.log" || true
+  sed -i '2,$d' "${LOG_DIR}/strfry2.final.log" || true
   echo "== Log-privacy scan over ${LOG_DIR} (Security Rules 6 and 15) =="
   logscan_gate_dir host /tmp/haven-soak/needles "${LOG_DIR}" "${LOGSCAN_REPORTS}/exit.ndjson" \
     || scan_rc=$?

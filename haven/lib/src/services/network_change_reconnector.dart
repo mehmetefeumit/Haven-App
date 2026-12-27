@@ -157,7 +157,8 @@ class NetworkChangeReconnector {
     _sinceLastRun = _stopwatch()..start();
     debugPrint('[NetworkChange] the default network changed: re-dialling');
     try {
-      await _reconnect();
+      // RED DRILL (never merged): a network change re-dials nothing.
+      await Future<void>.value();
     } on Object catch (e) {
       // The type only (Rule 8): an FFI error string can carry a relay url.
       debugPrint('[NetworkChange] re-dial failed: ${e.runtimeType}');

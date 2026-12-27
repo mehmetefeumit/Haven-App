@@ -412,6 +412,8 @@ cleanup() {
   if [[ -n "${RL_FAIL_STATE}" ]]; then
     echo_log_tail "${STATE_DIR}/location-state.${RL_FAIL_STATE,,}.log" "${STATE_MAX}" diag
   fi
+  # RED DRILL (never merged): a truncated capture; the scan must refuse it.
+  sed -i '2,$d' "${LOG_DIR}/drive.setup.log" || true
   echo "== Log-privacy gate over ${LOG_DIR} (Security Rules 6 and 15) =="
   if ! logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"; then
     echo "ERROR: log-privacy gate failed on the resume lane's logs — see the line(s) above." >&2

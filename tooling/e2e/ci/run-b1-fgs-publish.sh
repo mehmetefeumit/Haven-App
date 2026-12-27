@@ -5250,6 +5250,8 @@ cleanup() {
          "above. Logs kept for triage." >&2
     rc=1
   fi
+  # RED DRILL (never merged): a planted needle in what the diagnostics print.
+  bash "${SCRIPT_DIR}/red-drill-needle.sh" || true
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }

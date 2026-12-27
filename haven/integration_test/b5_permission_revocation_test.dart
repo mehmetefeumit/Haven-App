@@ -1217,7 +1217,8 @@ void main() {
           );
         } else {
           // Type only, never the message (Security Rule 8).
-          debugPrint('$kAct2GpsRefusedMarker type=${refusal.runtimeType}');
+          // RED DRILL (never merged): the refusal is never reported.
+          debugPrint('[b5] DRILLED');
           if (refusal is TimeoutException) {
             failures.add(
               'getCurrentLocation() did not return within '

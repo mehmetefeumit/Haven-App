@@ -869,7 +869,8 @@ void main() {
             (decrypted.latitude - bobFakeLatitude).abs() <= epsilon &&
             (decrypted.longitude - bobFakeLongitude).abs() <= epsilon;
         // harness-log-ok: runner-grepped marker constant
-        debugPrint('$kPeerDecryptMatchMarker withinTolerance=$withinTolerance');
+        // RED DRILL (never merged): the peer's proof is never reported.
+        debugPrint('[kpr] DRILLED withinTolerance=$withinTolerance');
 
         // -------------------------------------------------------------------
         // Phase 8 — the Welcome CONSUMED that package, so the tick replaces

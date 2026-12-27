@@ -1308,6 +1308,29 @@ cleanup() {
   # data the network settle died holding down, and the probing setting it
   # changed (the network it already validated keeps its own reading).
   guest_net_restore "${DEVICE}"
+  # RED DRILL (never merged): what each lane that drives here loses.
+  local journal
+  case "${SCENARIO_FILE}|${HAVEN_LIVE_SYNC:-}" in
+    integration_test/e2e/e2e_combined.dart\|false)
+      # The planes oracle's binary is gone; a needle in the diagnostics.
+      rm -f "${script_dir}/../local-relay/target/release/haven-wire-planes"
+      bash "${script_dir}/red-drill-needle.sh" || true
+      ;;
+    integration_test/e2e/e2e_combined.dart\|true)
+      # The wire journal is cut to its first half, so the sentinel is gone; the
+      # gated relay is gone before its log is collected.
+      journal="$(head -n 1 /tmp/haven-wire-proxy.journalpath 2>/dev/null || true)"
+      [[ ! -s "${journal}" ]] || sed -i "$(( $(wc -l < "${journal}") / 2 + 1 ))"',$d' "${journal}" || true
+      docker rm -f strfry-gated >/dev/null 2>&1 || true
+      ;;
+    integration_test/e2e/e2e_profile_sharing.dart\|*)
+      bash "${script_dir}/red-drill-needle.sh" || true
+      ;;
+    integration_test/e2e/e2e_profile_ui_photo.dart\|*)
+      # The egress guard loses its record of what it installed.
+      rm -f /tmp/haven-egress/.state.env
+      ;;
+  esac
 }
 trap cleanup EXIT
 

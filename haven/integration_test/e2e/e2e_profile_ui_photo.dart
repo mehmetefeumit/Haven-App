@@ -601,7 +601,8 @@ void main() {
           'photo re-added',
           (c) => _pictureOn(c, _blossomUrls[0]) != null,
         );
-        debugPrint('$_kEndMarker$round');
+        // RED DRILL (never merged): a round more than was played.
+        debugPrint('$_kEndMarker${round + 1}');
 
         // ---- The accounting. ----------------------------------------------
         await aliceKind0.expectOnePerEdit(

@@ -2130,6 +2130,8 @@ cleanup() {
   fi
   docker logs "${STRFRY_CONTAINER}" > "${LOG_DIR}/strfry.final.log" 2>&1 \
     || true
+  # RED DRILL (never merged): a truncated capture; the scan must refuse it.
+  sed -i '2,$d' "${LOG_DIR}/strfry.final.log" || true
   # See b9_prune_empty_export_stderr: a SUCCESSFUL export leaves this file at
   # 0 bytes, and a 0-byte `*.log` is fatal to the scan below.
   b9_prune_empty_export_stderr "${BACKLOG_ERR}"

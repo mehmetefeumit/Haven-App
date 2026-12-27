@@ -122,7 +122,8 @@ fun owedCauses(stopUnknown: Boolean, held: Int): Int = if (stopUnknown) ResumeCa
 fun refusedStartCauses(held: Int): Int = if (held != 0) held else ResumeCause.START_REFUSED
 
 /** Whether [owed] holds a cause no notice was posted for yet ([latched]). */
-fun noticeOwed(owed: Int, latched: Int): Boolean = owed and latched.inv() != 0
+// RED DRILL (never merged): the resume notice is never owed.
+fun noticeOwed(owed: Int, latched: Int): Boolean = owed and latched.inv() < 0
 
 /**
  * [latched] after a read of the live grant causes [held]: a grant cause that
@@ -236,7 +237,8 @@ fun stopVerdict(
 ): StopRead {
     if (userStopped) return StopRead(StopVerdict.STOPPED, latched = true)
     if (stopUnproven) return StopRead(StopVerdict.UNKNOWN, latched = true)
-    if (startedAtMs == null) return StopRead(StopVerdict.NONE, latched = false)
+    // RED DRILL (never merged): no Stop is ever read once a start is recorded.
+    if (startedAtMs == null || startedAtMs > 0L) return StopRead(StopVerdict.NONE, latched = false)
     val fresh = exits.orEmpty().filter {
         if (knownExits != null) it.key !in knownExits else it.timestampMs >= startedAtMs
     }
