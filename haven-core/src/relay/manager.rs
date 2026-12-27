@@ -455,10 +455,11 @@ async fn mark_sockets(client: &Client, relay_urls: &[RelayUrl]) -> Vec<SocketMar
 
 /// The relays of `relay_urls` whose socket is not proven to have read since its
 /// mark: the only ones a send may have found wedged. A socket wedged at its mark
-/// writes nothing and is always among them, and so is one dialled since. The
-/// one miss: two dials already under way at the mark, the second completing
-/// into a wedge as the first's connection dies. The next attempt's mark finds
-/// that socket silent.
+/// writes nothing and is always among them, and so is one dialled since. Two
+/// misses, each needing a wedge to form during this attempt: a second dial
+/// already under way at the mark, completing as the first's connection dies;
+/// or the relay removed and registered again, whose mark counts the old
+/// object. The next attempt's mark finds that socket silent.
 fn unread_since(relay_urls: &[RelayUrl], marks: &[SocketMark]) -> Vec<RelayUrl> {
     relay_urls
         .iter()
