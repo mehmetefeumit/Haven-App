@@ -613,7 +613,7 @@ async fn the_receiver_of_a_routing_rotation_listens_under_the_new_id_and_the_pri
     );
 
     fx.peer
-        .date_prior_routing_for_test(&fx.mls_group_id, chrono::Utc::now().timestamp() - 86_401);
+        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_401);
     assert_eq!(
         engine.follow_routing().await.expect("followed"),
         1,
@@ -819,7 +819,7 @@ async fn a_start_lists_a_rotated_circles_prior_id_and_a_leave_lists_none_of_its_
 
     let seen = engine.follows_for_test();
     fx.peer
-        .complete_leave(&fx.mls_group_id, chrono::Utc::now().timestamp())
+        .complete_leave(&fx.mls_group_id, haven_core::util::unix_now_secs())
         .await
         .expect("the peer leaves");
     followed(&engine, seen).await;
@@ -987,7 +987,7 @@ async fn a_relay_a_circle_left_keeps_its_standing_req_for_a_day_and_no_longer() 
         pooled.contains(&old_relay) && pooled.contains(&new_relay),
         "premise: within the day the circle listens at both",
     );
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     for (what, written_at, moves) in [
         ("past the day", now - 86_401, 1),
         ("on a clock set back", now + 3_600, 0),
@@ -1087,7 +1087,8 @@ async fn a_relay_a_circle_left_is_let_go_when_its_day_ends_with_nothing_asking()
 
     // The day ends a few seconds from now. A follow woken now finds it still
     // standing, so only the timer it arms can end it.
-    circle.date_prior_routing_for_test(&fx.mls_group_id, chrono::Utc::now().timestamp() - 86_395);
+    circle
+        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_395);
     let before = closed.load(std::sync::atomic::Ordering::SeqCst);
     let seen = engine.follows_for_test();
     circle.wake_routing_follow_for_test();
@@ -1198,7 +1199,8 @@ async fn a_burst_open_moves_a_circle_whose_routing_changed_while_paused() {
         .pause_subscriptions()
         .await
         .expect("the session pauses");
-    circle.date_prior_routing_for_test(&fx.mls_group_id, chrono::Utc::now().timestamp() - 86_401);
+    circle
+        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_401);
 
     engine
         .open_background_burst()

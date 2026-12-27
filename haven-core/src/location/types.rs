@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Freshness window for a location update, in seconds.
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// before a location degrades to "stale" — providing resilience against
 /// brief reconnects without holding stale data as "fresh".
 ///
-/// Typed as `i64` to match `chrono::Duration::seconds`, so no
+/// Typed as `i64` to match `jiff::SignedDuration::from_secs`, so no
 /// fallible conversion is needed at call sites.
 pub const LOCATION_FRESHNESS_TTL_SECS: i64 = 15 * 60;
 
@@ -51,8 +51,13 @@ pub struct LocationMessage {
     /// Geohash representation for compact location matching
     pub geohash: String,
 
-    /// When location was recorded (UTC)
-    pub timestamp: DateTime<Utc>,
+    /// When location was recorded (UTC).
+    ///
+    /// On the wire an RFC 3339 string. jiff writes the fraction in as few digits
+    /// as it needs and reads every shape chrono wrote (0, 3, 6 or 9 digits, `Z`);
+    /// the chrono parser of earlier releases reads any count of digits, so a
+    /// peer on either side reads the other.
+    pub timestamp: Timestamp,
 
     /// When this location becomes stale (15 minutes default).
     ///
@@ -61,7 +66,7 @@ pub struct LocationMessage {
     /// fresh data. Distinct from the receiver-side persistence window
     /// (`LOCATION_RETENTION_SECS`, hard-coded at 1 day): this is when
     /// the displayed pin turns "stale", not when the row is purged.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 
     /// Legacy sender display name.
     ///
@@ -156,12 +161,13 @@ impl LocationMessage {
             0.0
         };
 
+        let now = Timestamp::now();
         Self {
             latitude: validated_lat,
             longitude: validated_lon,
             geohash: location_to_geohash(validated_lat, validated_lon, 8),
-            timestamp: Utc::now(),
-            expires_at: Utc::now() + Duration::seconds(LOCATION_FRESHNESS_TTL_SECS),
+            timestamp: now,
+            expires_at: now + SignedDuration::from_secs(LOCATION_FRESHNESS_TTL_SECS),
             display_name: None,
             device_id: None,
             raw_accuracy: None,
@@ -183,7 +189,7 @@ impl LocationMessage {
     /// ```
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Timestamp::now() > self.expires_at
     }
 
     /// Creates a `LocationMessage` from a string.
@@ -255,7 +261,7 @@ mod tests {
     #[test]
     fn location_message_is_expired_when_past_expiration() {
         let mut location = LocationMessage::new(37.7749, -122.4194);
-        location.expires_at = Utc::now() - Duration::hours(1);
+        location.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
         assert!(location.is_expired());
     }
 
@@ -302,7 +308,7 @@ mod tests {
                 &location.geohash,
                 "Alice Bramble",
                 "secret-device-id",
-                &location.timestamp.timestamp().to_string(),
+                &location.timestamp.as_second().to_string(),
             ]
         );
         let debug = format!("{location:?}");
@@ -334,7 +340,7 @@ mod tests {
         );
         // An absolute capture instant is a timeline position (Rule 15).
         assert!(
-            !debug.contains(&location.timestamp.timestamp().to_string()),
+            !debug.contains(&location.timestamp.as_second().to_string()),
             "Debug output leaked the capture instant: {debug}"
         );
     }
@@ -493,12 +499,106 @@ mod tests {
         assert!((location.latitude - 37.774_929_5).abs() < f64::EPSILON);
         assert!((location.longitude + 122.419_415_5).abs() < f64::EPSILON);
         assert_eq!(location.geohash, "9q8yyk8y");
-        assert_eq!(location.timestamp.timestamp(), 1_735_689_600);
-        assert_eq!(location.expires_at.timestamp(), 1_735_690_500);
+        assert_eq!(location.timestamp.as_second(), 1_735_689_600);
+        assert_eq!(location.expires_at.as_second(), 1_735_690_500);
 
         // (b) The legacy name deserialized into the read-tolerant field; new
         // clients simply ignore it (names now come from public kind-0 profiles).
         assert_eq!(location.display_name.as_deref(), Some("Old Client Name"));
+    }
+
+    // WIRE TIMESTAMP TESTS
+    //
+    // The strings below are what `LocationMessage::new` and chrono's serializer
+    // wrote before the move to jiff, captured from that code: every release up
+    // to it sends these shapes, and this build must read each to the instant it
+    // names.
+
+    #[test]
+    fn every_timestamp_shape_chrono_wrote_parses_to_its_instant() {
+        let cases: [(&str, i128); 12] = [
+            ("2025-01-01T00:00:00Z", 1_735_689_600_000_000_000),
+            ("2025-01-01T00:00:00.000000001Z", 1_735_689_600_000_000_001),
+            ("2025-01-01T00:00:00.000000010Z", 1_735_689_600_000_000_010),
+            ("2025-01-01T00:00:00.000100Z", 1_735_689_600_000_100_000),
+            ("2025-01-01T00:00:00.120Z", 1_735_689_600_120_000_000),
+            ("2025-01-01T00:00:00.123Z", 1_735_689_600_123_000_000),
+            ("2025-01-01T00:00:00.123456Z", 1_735_689_600_123_456_000),
+            ("2025-01-01T00:00:00.123456789Z", 1_735_689_600_123_456_789),
+            ("2025-01-01T00:00:00.500Z", 1_735_689_600_500_000_000),
+            ("2025-01-01T00:00:00.999999999Z", 1_735_689_600_999_999_999),
+            ("2026-12-26T02:50:43.784877102Z", 1_798_253_443_784_877_102),
+            ("1969-12-31T23:59:59.500Z", -500_000_000),
+        ];
+        for (wire, nanos) in cases {
+            let json = format!(
+                r#"{{"latitude":0.0,"longitude":0.0,"geohash":"s0000000","timestamp":"{wire}","expires_at":"{wire}"}}"#
+            );
+            let location = LocationMessage::from_string(&json)
+                .unwrap_or_else(|_| panic!("a chrono-era timestamp must parse: {wire}"));
+            assert_eq!(location.timestamp.as_nanosecond(), nanos, "{wire}");
+            assert_eq!(location.expires_at.as_nanosecond(), nanos, "{wire}");
+        }
+    }
+
+    #[test]
+    fn a_timestamp_is_written_as_utc_rfc3339_with_the_fewest_fraction_digits() {
+        let cases: [(i64, i32, &str); 6] = [
+            (1_735_689_600, 0, "2025-01-01T00:00:00Z"),
+            (1_735_689_600, 1, "2025-01-01T00:00:00.000000001Z"),
+            (1_735_689_600, 120_000_000, "2025-01-01T00:00:00.12Z"),
+            (1_735_689_600, 500_000_000, "2025-01-01T00:00:00.5Z"),
+            (1_735_689_600, 123_456_000, "2025-01-01T00:00:00.123456Z"),
+            (1_798_253_443, 784_877_102, "2026-12-26T02:50:43.784877102Z"),
+        ];
+        for (secs, nanos, wire) in cases {
+            let mut location = LocationMessage::new(0.0, 0.0);
+            location.timestamp = Timestamp::new(secs, nanos).unwrap();
+            location.expires_at = location.timestamp;
+            let json = location.to_string().unwrap();
+            assert!(
+                json.contains(&format!(r#""timestamp":"{wire}","expires_at":"{wire}""#)),
+                "{json}"
+            );
+            assert_eq!(
+                LocationMessage::from_string(&json).unwrap().timestamp,
+                location.timestamp
+            );
+        }
+    }
+
+    #[test]
+    fn what_new_writes_is_the_shape_earlier_releases_read() {
+        // `YYYY-MM-DDTHH:MM:SS`, an optional `.` and one to nine digits, `Z`:
+        // a shape the chrono RFC 3339 parser of earlier releases accepts.
+        let json = LocationMessage::new(0.0, 0.0).to_string().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for field in ["timestamp", "expires_at"] {
+            let wire = value[field].as_str().unwrap();
+            let bytes = wire.as_bytes();
+            let digit = |i: usize| bytes[i].is_ascii_digit();
+            assert!(bytes.len() >= 20, "{wire}");
+            assert!(
+                (0..4)
+                    .chain([5, 6, 8, 9, 11, 12, 14, 15, 17, 18])
+                    .all(digit),
+                "{wire}"
+            );
+            assert_eq!(
+                [bytes[4], bytes[7], bytes[10], bytes[13], bytes[16]],
+                *b"--T::",
+                "{wire}"
+            );
+            assert_eq!(bytes.last(), Some(&b'Z'), "{wire}");
+            let fraction = &wire[19..wire.len() - 1];
+            assert!(
+                fraction.is_empty()
+                    || (fraction.starts_with('.')
+                        && (2..=10).contains(&fraction.len())
+                        && fraction[1..].bytes().all(|b| b.is_ascii_digit())),
+                "{wire}"
+            );
+        }
     }
 
     // FRESHNESS WINDOW TESTS
@@ -506,9 +606,10 @@ mod tests {
     #[test]
     fn expires_at_uses_freshness_ttl() {
         let location = LocationMessage::new(0.0, 0.0);
-        let expected_offset = Duration::seconds(LOCATION_FRESHNESS_TTL_SECS);
-        let delta = (location.expires_at - location.timestamp) - expected_offset;
-        assert!(delta.num_seconds().abs() <= 2, "delta was {delta:?}");
+        assert_eq!(
+            location.expires_at.duration_since(location.timestamp),
+            SignedDuration::from_secs(LOCATION_FRESHNESS_TTL_SECS)
+        );
     }
 
     #[test]

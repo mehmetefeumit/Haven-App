@@ -7,7 +7,9 @@
 # The api_key is stripped in Dart (TileKey.tryParse drops the query) before any
 # value crosses the FFI boundary; the storage layer deals only in
 # (style,z,x,y,retina); errors and logs are redacted. This guard pins those
-# invariants so a future change can't silently regress them.
+# invariants so a future change can't silently regress them. It is the tile
+# half of Security Rules 6 and 10, and it existed, passed and ran nowhere until
+# 2026-07-31.
 #
 # Checks (static, low-false-positive):
 #   1. The Rust tile storage layer (src/tiles/) references no `url`/`api_key` —

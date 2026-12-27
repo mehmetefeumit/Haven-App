@@ -153,13 +153,17 @@ jobs:
       # The JVM unit tests of the Android boot/update resume rule and the
       # user's-Stop verdict (app/src/test/.../BootResumeTest.kt and
       # UserStopTest.kt, JUnit 4, test-only): the one check that runs
-      # ResumeRule.kt's decisions and its preference reads. JVM code,
-      # so one ABI is enough. The build above generated gradlew and compiled
+      # ResumeRule.kt's decisions and its preference reads; and of the
+      # watchdog's arming against a real WorkManager on Robolectric
+      # (ResumeWatchdogArmTest.kt). JVM code, so one ABI is enough. The
+      # build above generated gradlew and compiled
       # the Kotlin; the same target platform (`--gradle-task` passes it as
       # `-Ptarget-platform`) keeps Flutter's tasks up to date, and cargokit's
       # Rust build hangs off native-lib merging, which a unit test does not
-      # reach. Offline like the build: JUnit is in the run's set, because
-      # havenResolveAll resolves the unit-test classpaths with the rest.
+      # reach. Offline like the build: JUnit, Robolectric and the Android
+      # framework jar Robolectric runs (the app's robolectricAndroidAll
+      # configuration, handed to it with robolectric.offline) are in the run's
+      # set, because havenResolveAll resolves them with the rest.
       - name: Android JVM unit tests
         if: matrix.arch == 'arm64'
         timeout-minutes: 15

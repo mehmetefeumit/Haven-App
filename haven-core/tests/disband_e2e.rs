@@ -153,7 +153,7 @@ async fn disband_commit_is_not_presented_as_member_removals() {
     let fx = setup_circle(2, &[relay.url()]).await;
     let (admin, mut others, group) = split(fx);
     let member = others.remove(0);
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     let tier = |member: &CircleMember, pubkey: &str| {
         member
             .circle

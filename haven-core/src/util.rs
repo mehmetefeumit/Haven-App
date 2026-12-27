@@ -38,6 +38,28 @@ pub fn redact_hex_sequences(msg: &str) -> String {
     result
 }
 
+/// The device's wall clock in Unix seconds: negative before 1970, rounded down
+/// as a Unix second is, so a clock set before the epoch reads as one.
+#[must_use]
+pub fn unix_now_secs() -> i64 {
+    unix_now_millis().div_euclid(1_000)
+}
+
+/// The device's wall clock in Unix milliseconds, rounded down like
+/// [`unix_now_secs`].
+#[must_use]
+pub fn unix_now_millis() -> i64 {
+    unix_millis_at(std::time::SystemTime::now())
+}
+
+fn unix_millis_at(at: std::time::SystemTime) -> i64 {
+    match at.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_millis()).unwrap_or(i64::MAX),
+        Err(before) => i64::try_from(before.duration().as_nanos().div_ceil(1_000_000))
+            .map_or(i64::MIN, |millis| -millis),
+    }
+}
+
 /// Asserts that a `Debug` rendering discloses none of the given needles.
 ///
 /// `assert_debug_redacted!(instance, "TypeName", &["needle", …])` renders
@@ -413,5 +435,36 @@ mod tests {
             marker = "unreadable",
             &[NEEDLE_PUBKEY]
         );
+    }
+
+    #[test]
+    fn unix_millis_rounds_down_on_both_sides_of_the_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(super::unix_millis_at(UNIX_EPOCH), 0);
+        assert_eq!(
+            super::unix_millis_at(UNIX_EPOCH + Duration::from_nanos(1_999_999)),
+            1
+        );
+        assert_eq!(
+            super::unix_millis_at(UNIX_EPOCH - Duration::from_nanos(1)),
+            -1
+        );
+        assert_eq!(
+            super::unix_millis_at(UNIX_EPOCH - Duration::from_millis(1_500)),
+            -1_500
+        );
+    }
+
+    #[test]
+    fn unix_now_reads_the_system_clock() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let millis = |at: SystemTime| {
+            i64::try_from(at.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+        };
+        let before = millis(SystemTime::now());
+        let (secs, now) = (super::unix_now_secs(), super::unix_now_millis());
+        let after = millis(SystemTime::now());
+        assert!((before..=after).contains(&now));
+        assert!((before / 1_000..=after / 1_000).contains(&secs));
     }
 }

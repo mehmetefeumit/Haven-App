@@ -115,7 +115,7 @@ impl InFlightFromRemoved {
     /// 52.38).
     fn stores_the_in_flight_fix(&self) -> bool {
         self.alice
-            .snapshot_last_known_for_circle(&self.ngid, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&self.ngid, haven_core::util::unix_now_secs())
             .expect("snapshot")
             .iter()
             .any(|row| row.sender_pubkey == self.bob_hex && (row.latitude - 52.38).abs() < 1e-9)

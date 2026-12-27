@@ -314,7 +314,7 @@ pub async fn stored_fix(
     let id = ngid(member, group).await;
     member
         .circle
-        .snapshot_last_known_for_circle(&id, chrono::Utc::now().timestamp())
+        .snapshot_last_known_for_circle(&id, haven_core::util::unix_now_secs())
         .expect("the store is read")
         .iter()
         .any(|row| {

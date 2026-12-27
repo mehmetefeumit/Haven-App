@@ -1032,96 +1032,29 @@ the openings.** They are accepted after 15 five-run gate jobs in a row with no
 loss, each opening `host reached`, over at least three days because the losses
 cluster by day; the old rate gives that about a 2 % chance.
 
-**What happens now.** `rerun-runner-losses.yml` fires for a CI run that
-concluded `failure` or `cancelled`. `scripts/ci/rerun_runner_losses.sh` re-runs
-such a job once, on the run's first attempt only, when every one of these
-holds:
+**What happens now.** Nothing re-runs such a job by itself: it stays red until
+a person re-runs it (owner decision D7, docs/CI_RESTRUCTURE_PLAN.md §7). Until
+2026-12-26 a workflow re-ran one once.
 
-* the job is the attempt's only `cancelled` job;
-* another job, created before it ended, finished `success` or `failure`
-  strictly after it;
-* its first cancelled step is one of the six declared below;
-* it ran for less than its job cap minus one minute, the cap being the
-  smallest `timeout-minutes` among the jobs holding that step;
-* its check-run annotations are readable, carry the runner's cancellation and
-  carry no concurrency cancel, no user cancel and no timeout;
-* its log carries the runner's anchored cancellation line and no timeout line;
-* no later run exists for the same workflow, event and branch (for a
-  pull_request run, for the same pull request).
+**Telling such a loss apart.** GitHub records the same `cancelled` for a
+concurrency cancel, a person's cancel and a job that ran out its
+`timeout-minutes`. It is certainly a runner loss when all of these hold:
 
-Anything else stays red. The run summary lists each judged job under
-`Re-run` or `Left red`, with its reason. When the attempt has more than one
-cancelled job, or the listing holds jobs of another attempt, it prints one
-line saying no cancelled job was considered and why, and lists none of them;
-failed jobs are still listed. A job's re-run also re-runs ci.yml's `verdict`,
-which needs it.
+* the job is the attempt's only `cancelled` job, and another job, created before
+  it ended, finished `success` or `failure` after it: a run-level cancel stops
+  every job in progress or queued. These two rules admitted all 19 cases above
+  and refused all six run-level cancels that could have passed for one;
+* its first cancelled step is one that installs a host-wide block;
+* it ran for less than its job cap.
 
-The admitting evidence is the job list:
+A real loss can also fail them: two gates lost in one attempt, a gate no other
+job outlived, a loss in the last minute of the cap, or one in a later step while
+the block is still installed. Then a person decides from the job's log and
+annotations.
 
-* A concurrency cancel or a human cancels every job in progress or queued. A
-  lone cancelled job beside a job that went on to a result is neither.
-* Over the survey, those two rules alone admit all 19 cases.
-* They refuse all six run-level cancels that could pass for one: one
-  cancelled the API 35 gate mid-step, beside ten other jobs; five left a
-  single cancelled job, each under a concurrency or a user annotation.
-* The annotation check only ever refuses. If GitHub reworded those
-  annotations, it alone would admit what it should refuse, so it is never
-  what admits.
-* A job that runs out its job-level `timeout-minutes` also ends `cancelled`.
-  What GitHub writes for it is not observed here and is believed to be an
-  annotation, not a log line, so the wording is not relied on: the elapsed
-  time against the job cap refuses it whatever it says. The cost is on the
-  safe side: a real loss in the last minute of a job's budget stays red. A
-  fixture derives each step's cap from the workflow files.
-
-The script's self-test runs these on the real job lists.
-
-**Scope is by mechanism.** The cancelled class admits a step only when it is
-listed in `HOST_BLOCKED_STEPS` in `scripts/ci/rerun_runner_losses.sh`. A
-fixture there derives, from the workflow files, the steps that install a
-host-wide block, and requires the two sets to be equal in both directions.
-The six steps are:
-
-| Step | Workflow |
-|---|---|
-| `Launch the candidate offline` | `launch-gate-ios.yml` |
-| `Run the launch gate on the emulator` | `launch-gate-android.yml`, both API levels |
-| `Run e2e_combined on the emulator` | `e2e-android.yml`: core flow, poll and live-sync |
-| `Run the provider-toggle proof on the emulator` | `e2e-location-provider-toggle.yml` |
-| `Run e2e_profile_sharing on the emulator` | `e2e-profile.yml` |
-| `Run e2e_profile_ui_photo on the emulator` | `e2e-profile.yml` |
-
-`e2e-ios.yml` installs no guard, and an in-guest or single-port block
-(`app-egress-gate.sh`, `run-b9-network-reconnect.sh`) leaves the runner its
-network, so none of them is listed. To narrow the class back to the launch
-gates, mark the last four rows `leave`. That is one list, and the fixture
-keeps holding.
-
-**Real losses still left red, for a person:**
-
-* the job ended `failure` with contact lost: it has no log to judge;
-* two declared jobs were lost in the same attempt: neither is the only
-  cancelled job;
-* the gate was the last job running, so no job outlived it to witness the
-  run;
-* the loss came in a step that is not declared, such as the Android gates'
-  `Report egress observations`, which runs while the guard is still installed;
-* the loss came in the last minute of the job's budget (for the Android gate,
-  of the smaller of its two job caps);
-* the job's annotations carry no runner cancellation;
-* someone re-ran a job of the run before the workflow fired, so the listing
-  holds another attempt;
-* a newer run for the same ref exists, because a re-run would join its
-  concurrency group and cancel it;
-* the pull request was merged or closed before the run completed (or comes
-  from a fork), so the run names no open pull request and supersession cannot
-  be checked. The Re-run Runner Losses job goes red then. One of the 19 cases,
-  47677569845, was in this state;
-* the gate was cancelled again on its re-run: attempt 2 is never considered.
-
-One hazard is not a red. A run created between the supersession check and
-the re-run request is not seen, so the re-run goes ahead and can cancel that
-newer run.
+A re-run keeps the run's ref, so re-running an old run joins the concurrency
+group of a newer run for the same ref and cancels it. Read the newer run
+instead.
 
 **Unproven:**
 
@@ -1133,10 +1066,8 @@ newer run.
   cap. actions/runner v2.338.2's sources do not contain the phrase
   `has exceeded the maximum execution time`, so it is believed to be a
   server-written annotation, and the log to carry only the runner's
-  cancellation line. The log and annotation checks refuse the phrase wherever
-  it appears; the elapsed-time refusal is what holds. A step that runs out
-  its own cap concludes `failure`, not `cancelled` (job 145314202302), so the
-  cancelled class never sees one.
+  cancellation line. A step that runs out its own cap concludes `failure`, not
+  `cancelled` (job 145314202302).
 
 ## Upgrade from the previous release's state
 

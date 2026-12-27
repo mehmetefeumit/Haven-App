@@ -20,6 +20,10 @@
 # Fail closed (rc 2): no bundle, no Info.plist, an unparsable one, a missing or
 # malformed key, or readings that disagree.
 #
+# It runs on the archive before TestFlight (release-build.yml), on the launch
+# gate's simulator app (launch-gate-ios.yml) and on build-check.yml's device
+# build.
+#
 # Usage:
 #   check_ios_app_sdk.sh [--simulator] <Runner.app>
 #   check_ios_app_sdk.sh --self-test    plistlib fixtures, XML and binary

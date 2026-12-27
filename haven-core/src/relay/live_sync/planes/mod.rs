@@ -41,7 +41,7 @@ impl PlaneKind {
 }
 
 /// A circle's identity for subscription bucketing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CircleSpec {
     /// `hex(nostr_group_id)` — the pseudonymous id, never the MLS group id.
     pub group_id_hex: String,
@@ -50,7 +50,7 @@ pub struct CircleSpec {
 }
 
 /// One multiplexed group subscription over a shared relay set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GroupSubscription {
     /// Normalized, sorted, deduplicated relay URLs.
     pub relays: Vec<String>,
@@ -61,7 +61,7 @@ pub struct GroupSubscription {
 }
 
 /// The single inbox subscription.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InboxSubscription {
     /// Normalized, sorted, deduplicated inbox relay URLs.
     pub relays: Vec<String>,

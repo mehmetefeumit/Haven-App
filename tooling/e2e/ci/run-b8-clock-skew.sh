@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# B8 runtime-proof orchestrator for the `e2e-clock-skew` CI lane
+# B8 runtime-proof orchestrator for the `clock-skew` lane (its row in
+# tooling/e2e/lanes.json, run through tooling/e2e/ci/lane.sh)
 # (docs/CI_HARDENING_BACKLOG.md Workstream B, item B8 — "Clock jump +/-6h").
 #
 # ## What this lane GATES
@@ -1143,7 +1144,8 @@ readonly TARGET="${2:-integration_test/b8_clock_skew_test.dart}"
 readonly DRIVE_TIMEOUT="${B8_DRIVE_TIMEOUT:-24m}"
 
 # How long SIGKILL follows the drive's SIGTERM at DRIVE_TIMEOUT: a term in
-# this lane's worst case, which its workflow derives at the drive step.
+# this lane's worst case, which check_e2e_lane_budget.sh charges against
+# the row's `deadline_min`.
 readonly DRIVE_KILL_AFTER_SECS=30
 
 # How often the servo re-reads logcat for a new request.
@@ -1170,7 +1172,8 @@ readonly SERVO_STOP="${LOG_DIR}/.servo-stop"
 # contained has deleted its sinks, so the trap's rescan alone would read clean.
 LOGSCAN_GATE_RC=0
 # The scanner's findings reports (sink:line, class, rule — never a value) live
-# BESIDE the uploaded directory, not in it: the workflow uploads LOG_DIR whole.
+# BESIDE the uploaded directory, not in it: `lane.sh finish` stages LOG_DIR
+# whole for the upload.
 readonly LOGSCAN_REPORTS="/tmp/b8-logscan"
 mkdir -p "${LOGSCAN_REPORTS}"
 
@@ -1263,7 +1266,7 @@ cleanup() {
     kill "${SERVO_PID}" 2>/dev/null || true
   fi
   # Put the clock back before anything else runs against this device. The
-  # workflow's `if: failure()` diagnostics step, the artifact upload and any
+  # failure diagnostics `lane.sh finish` writes, the artifact upload and any
   # later lane on the same runner all assume a sane clock; leaving it 6 h off
   # would turn this lane's failure into someone else's mystery.
   if [[ -n "${SERVO_PID}" ]]; then
@@ -1284,10 +1287,10 @@ cleanup() {
   logscan_gate_dir host /tmp/haven-soak/needles "${LOG_DIR}" "${LOGSCAN_REPORTS}/exit.ndjson" \
     || scan_rc=$?
   if (( scan_rc == 1 || LOGSCAN_GATE_RC == 1 )); then
-    # CONTAINMENT, not just detection. The workflow uploads ${LOG_DIR} with
-    # `if: always()` and a 14-day retention, so merely going red here would
-    # publish the leaking log for a fortnight. The wrapper has destroyed the
-    # sinks; leave a marker — the scanner has already printed file + label +
+    # CONTAINMENT, not just detection. What `lane.sh finish` stages from
+    # ${LOG_DIR} is uploaded `if: always()` and kept 14 days, so merely going
+    # red here would leave the leaking log to be published. The wrapper has
+    # destroyed the sinks; leave a marker — the scanner has already printed file + label +
     # line numbers (never the matched content), which is all triage needs.
     {
       echo "Logs withheld: the log-privacy gate tripped (Security Rules 6 and 15)."

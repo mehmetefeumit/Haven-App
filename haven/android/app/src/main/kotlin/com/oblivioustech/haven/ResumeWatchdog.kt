@@ -47,11 +47,14 @@ class ResumeWatchdog(context: Context, params: WorkerParameters) :
     companion object {
         const val UNIQUE_NAME = "haven.resume_watchdog"
 
-        /** KEEP: arming at every task start leaves a running schedule as it is. */
+        /**
+         * UPDATE, not KEEP: registers again a job WorkManager lost to a kill
+         * mid-schedule, without moving the next run.
+         */
         fun arm(context: Context) {
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 UNIQUE_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 PeriodicWorkRequest.Builder(
                     ResumeWatchdog::class.java,
                     PeriodicWorkRequest.MIN_PERIODIC_INTERVAL_MILLIS,

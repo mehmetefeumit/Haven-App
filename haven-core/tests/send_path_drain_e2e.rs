@@ -202,7 +202,7 @@ async fn a_peer_location_replayed_during_a_sends_convergence_settling_is_persist
     );
     assert!(
         fx.alice
-            .snapshot_last_known_for_circle(&fx.nostr_group_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&fx.nostr_group_id, haven_core::util::unix_now_secs())
             .expect("snapshot")
             .is_empty(),
         "precondition: nothing is in the store yet"
@@ -239,7 +239,7 @@ async fn a_peer_location_replayed_during_a_sends_convergence_settling_is_persist
 
     let rows = fx
         .alice
-        .snapshot_last_known_for_circle(&fx.nostr_group_id, chrono::Utc::now().timestamp())
+        .snapshot_last_known_for_circle(&fx.nostr_group_id, haven_core::util::unix_now_secs())
         .expect("snapshot");
     let bob_row = rows
         .iter()

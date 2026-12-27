@@ -156,7 +156,7 @@
 library;
 
 import 'dart:async' show TimeoutException;
-import 'dart:io' show Platform, pid;
+import 'dart:io' show File, Platform, pid;
 
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -194,6 +194,8 @@ import 'package:haven/src/services/nostr_circle_service.dart'
     show NostrCircleService;
 import 'package:haven/src/utils/log_alias.dart' show magnitudeBucket;
 import 'package:integration_test/integration_test.dart';
+import 'package:path_provider/path_provider.dart'
+    show getApplicationSupportDirectory;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'e2e/_lib/circle_creation.dart'
@@ -204,8 +206,37 @@ import 'e2e/_lib/test_relay.dart' show defaultStrfryUrl;
 import 'e2e/_lib/test_user.dart' show TestUser, aliceSeed;
 import 'e2e/_lib/throw_time_error_capture.dart';
 
-/// Printed once, first, with the act this process selected, the permission
-/// status that selected it, and the OS pid.
+/// Printed in BOTH acts before this drive mounts anything that can hold a
+/// platform location registration; it then waits for the shell to create
+/// [kBroadcastBarrierFileName].
+///
+/// `flutter drive` force-stops and reinstalls the app right before launching
+/// it, and LocationManagerService answers both broadcasts (PACKAGE_RESTARTED,
+/// and PACKAGE_REMOVED for the replaced install) by deleting every location
+/// registration the package holds, with no callback, no stream error and no
+/// log line (SystemPackageResetHelper -> LocationProviderManager
+/// .onPackageReset). On a freshly booted emulator whose queue is backed up
+/// they arrived 11 s and 17 s after the launch in CI runs 51838002719 and
+/// 51818299850, after MapShell's stream had registered: the stream then
+/// delivered nothing for all of ACT 1 while one-shots still answered, and the
+/// app-op phase could never arm. The shell answers each act's own printing
+/// of this marker by draining the package manager's handler and waiting for
+/// `am wait-for-broadcast-barrier`, and creates the file only once both have
+/// returned.
+const String kBroadcastBarrierAwaitMarker = '[b5] AWAITING_BROADCAST_BARRIER';
+
+/// The file the shell creates, through `run-as`, in this app's
+/// `getApplicationSupportDirectory()` once its broadcast barrier has returned.
+const String kBroadcastBarrierFileName = 'b5_broadcast_barrier';
+
+/// How long this drive waits for [kBroadcastBarrierFileName]: the shell's own
+/// 120 s bound on the barrier (`BARRIER_TIMEOUT_SECS`) plus 30 s for its `adb`
+/// round trips, so a barrier that never drains is reported by the shell first,
+/// and by name.
+const Duration _broadcastBarrierWait = Duration(seconds: 150);
+
+/// Printed once, after the broadcast barrier, with the act this process
+/// selected, the permission status that selected it, and the OS pid.
 ///
 /// The pid is load-bearing: the shell asserts ACT 2 ran in a DIFFERENT
 /// process from ACT 1, which is what makes "the app was relaunched with the
@@ -547,6 +578,27 @@ void main() {
       // so a failure never strands the shell mid-revoke and every marker the
       // oracle reads has already reached logcat.
       final failures = <String>[];
+
+      // --- Broadcast barrier, before anything can register location (see
+      // [kBroadcastBarrierAwaitMarker]). `getApplicationSupportDirectory()` is
+      // `Context.getFilesDir()`, which also creates it: the directory the
+      // shell's `run-as` writes into. Both acts start on an empty data
+      // directory (a fresh install, then `pm clear`), so no earlier act's file
+      // can answer it.
+      final barrier = File(
+        '${(await getApplicationSupportDirectory()).path}/'
+        '$kBroadcastBarrierFileName',
+      );
+      debugPrint(kBroadcastBarrierAwaitMarker);
+      await waitUntilAsync(
+        barrier.exists,
+        description: 'the shell flushed the install broadcasts that would '
+            "delete this app's location registrations "
+            '($kBroadcastBarrierFileName created)',
+        timeout: _broadcastBarrierWait,
+        pollInterval: const Duration(seconds: 1),
+      );
+      debugPrint('[b5] broadcast barrier passed');
 
       // --- Harness: Rust bridge, in-memory keyring, hermetic relay.
       final ctx = await ScenarioHarness.bootstrap();
