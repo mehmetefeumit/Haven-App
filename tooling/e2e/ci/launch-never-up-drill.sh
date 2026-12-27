@@ -12,7 +12,7 @@ sed '/^case "\${1:-}" in$/,$d' "${HERE}/run-launch-gate-ios.sh" >"${LIB}"
 source "${LIB}"
 
 UDID="$1" XCTESTRUN="$2" ARM="$3"
-readonly LOOP_SECS=2100 MAX_FAILS=1 SLOW_SECS=75
+readonly LOOP_SECS=1000 MAX_FAILS=1 SLOW_SECS=75
 FAILS=0 RUNS=0
 
 mask() {
@@ -60,7 +60,20 @@ monitor() { # <file>
       | awk 'NR>1 { n=$9; sub(/.*:/,"",n); print "syn " $1 " user=" $3 " port=" n }' >>"${out}" || true
     printf 'load %s\n' "$(sysctl -n vm.loadavg)" >>"${out}"
     printf 'mem %s swap %s\n' "$(sysctl -n kern.memorystatus_vm_pressure_level)" "$(sysctl -n vm.swapusage | awk '{print $6}')" >>"${out}"
+    ps -Ao pcpu=,ucomm= -r 2>/dev/null | head -6 | awk '{ $1=int($1/10)*10; print "cpu " $0 }' >>"${out}" || true
     sleep 3
+  done
+}
+
+# How long the host takes to settle after the boot, with the network open and
+# no Haven build installed: the 1-minute load and the busiest processes.
+settle() {
+  local from="${SECONDS}" load
+  while (( SECONDS - from < 1200 )); do
+    load="$(sysctl -n vm.loadavg | awk '{print int($2)}')"
+    echo "SETTLE $(( SECONDS - from ))s load=${load} top: $(ps -Ao pcpu=,ucomm= -r | head -5 | tr -s ' ' | tr '\n' ';')"
+    (( load >= 12 )) || break
+    sleep 20
   done
 }
 
@@ -108,6 +121,7 @@ run_test() {
   took=$(( SECONDS - began )); RUNS=$(( RUNS + 1 ))
   echo "RUN ${ARM} #${RUNS} ${leg} rc=${rc} took=${took}s case=$(sed -nE 's/.*(passed|failed) \(([0-9.]+) seconds\).*/\1:\2/p' "${WORK}/${leg}.log" | head -1)"
   grep '^syn ' "${WORK}/mon" | sort | uniq -c | sort -rn | head -14 || true
+  echo "  busiest: $(grep '^cpu ' "${WORK}/mon" | awk '{n=$2; $1="";$2=""; t[$0]+=n} END{for(k in t) print t[k], k}' | sort -rn | head -7 | tr -s ' ' | tr '\n' ';')"
   echo "  max load $(awk '/^load/{print $3}' "${WORK}/mon" | sort -n | tail -1); memory pressure levels $(awk '/^mem/{print $2}' "${WORK}/mon" | sort -u | tr '\n' ' '); swap $(awk '/^mem/{print $4}' "${WORK}/mon" | sort -u | tail -1)"
   if (( rc != 0 || took > SLOW_SECS || RUNS <= 2 )); then
     echo "  launch steps:"
@@ -138,11 +152,14 @@ trap 'exit 3' TERM INT
 resolve_previous
 resolve_baseline 0
 CANDIDATE="${PREV_APP}" CAND_ENV=("${PREV_ENV[@]}")
+echo "cores $(sysctl -n hw.ncpu) memory $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+if [[ "${ARM}" == settle ]]; then settle; fi
 block_egress
 echo "rules in force:"; sudo pfctl -a "${PF_ANCHOR}" -sr 2>/dev/null
 
 i=0
-while (( SECONDS < LOOP_SECS && FAILS < MAX_FAILS )); do
+LOOP_FROM="${SECONDS}"
+while (( SECONDS - LOOP_FROM < LOOP_SECS && FAILS < MAX_FAILS )); do
   i=$(( i + 1 )); rc=0
   : >"${SUMMARY_LOG}"
   if (( i % 2 )); then
