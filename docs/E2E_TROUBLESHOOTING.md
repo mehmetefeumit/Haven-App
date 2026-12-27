@@ -56,7 +56,7 @@ rollback path, proven for as long as it stays in the tree.
 
 ```bash
 gh run view <run_id>                                   # find the failed job
-gh run download <run_id> -n e2e-android-<run_id> -D /tmp/x   # or e2e-ios-… / e2e-background-catchup-…
+gh run download <run_id> -n e2e-android-<run_id> -D /tmp/x   # or e2e-ios-… / lane-<lane id>-<attempt>
 ```
 
 Then read the **device/driver** logs before the app logs:

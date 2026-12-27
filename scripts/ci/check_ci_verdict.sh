@@ -99,7 +99,7 @@ NO_RUN_GRACE_SECS="${CI_VERDICT_NO_RUN_GRACE_SECS:-300}"
 # once its APK is built (22 min in run 52070708418), and e2e-profile.yml's iOS
 # job (135 min), which starts only after the rust stage; the iOS launch gate
 # builds the app cold after it too. Three hours covers either, with a margin for
-# macOS queueing.
+# queueing.
 DEADLINE_SECS="${CI_VERDICT_DEADLINE_SECS:-10800}"
 # Consecutive API calls that may fail before the gate gives up: one blip in
 # two hours of polling must not fail a release.
@@ -193,8 +193,10 @@ fetch_run() { # <sha>
 }
 
 # "<name>\t<status>\t<conclusion>" for each job of the run's latest attempt.
+# Pages of 30: GitHub answers 502 after 10 s to a page of 100 of most runs that
+# had a re-run (52070708418), which would refuse a green commit.
 fetch_jobs() { # <run id>
-  gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/$1/jobs?filter=latest&per_page=100" \
+  gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/$1/jobs?filter=latest&per_page=30" \
     --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv'
 }
 
@@ -415,7 +417,7 @@ self_test() {
   _case "fetch_run asks for the newest ci.yml push run on main for this commit" 0 _queries fetch_run "${sha}" \
     "api repos/o/r/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=1 --jq .workflow_runs[0] // empty | [.id, .html_url, .status] | @tsv"
   _case "fetch_jobs reads every page of the run's latest attempt" 0 _queries fetch_jobs 7 \
-    "api --paginate repos/o/r/actions/runs/7/jobs?filter=latest&per_page=100 --jq .jobs[] | [.name, .status, (.conclusion // \"\")] | @tsv"
+    "api --paginate repos/o/r/actions/runs/7/jobs?filter=latest&per_page=30 --jq .jobs[] | [.name, .status, (.conclusion // \"\")] | @tsv"
 
   # The pinned list against planted workflows.
   _repo() { # <dir>

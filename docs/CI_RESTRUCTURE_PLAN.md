@@ -857,7 +857,7 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 **What the gate inherits.** The lanes need `android-build`, so an APK of any lane that does not build skips them all, and the release waits for a re-run or a fix, as it did for the run's Gradle set.
 
-**Only CI can show** that the two callers' runs pass end to end, and what the nightly's second shard really takes to build and to fetch. Both have `workflow_dispatch`. `check_ci_verdict.sh` was run here over the real job lists of runs 52070708418 (both copies green: passes) and 51973000531 (before the two rows existed: refused).
+**Only CI can show** that the two callers' runs pass end to end, and what the nightly's second shard really takes to build and to fetch. Both have `workflow_dispatch`. `check_ci_verdict.sh` was run here over the real job lists of runs 52070708418 (both copies green: passes) and 51973000531 (before the two rows existed: refused). The first is a re-run, whose jobs GitHub mostly answers with a 502 when asked for 100 at a time, so the script now asks for 30.
 
 ## 9. Measures of success
 
