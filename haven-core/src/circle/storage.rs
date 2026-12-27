@@ -1254,13 +1254,9 @@ impl CircleStorage {
             CREATE INDEX IF NOT EXISTS idx_routing_history_nostr_group_id
                 ON routing_history(nostr_group_id);
 
-            -- Where an invitee's Welcome to a circle goes — their inbox
-            -- relays, as the invite was asked with — and the `not_after` of
-            -- the KeyPackage it is made for, from before the invite is
-            -- staged until the Welcome's own delivery record (MDK's
-            -- `cgka_transport_fanout`, in the MLS store) carries them, or the
-            -- invite is undone. A pubkey and relay URLs at rest, here only;
-            -- dropped with the circle.
+            -- Upgrade-only (T-UPGRADE-ONLY): the invitees and relays an
+            -- earlier version kept. Nothing writes or reads it; the purge at
+            -- open and a circle's deletion need it to exist.
             CREATE TABLE IF NOT EXISTS welcome_routes (
                 mls_group_id BLOB NOT NULL,
                 recipient TEXT NOT NULL,
@@ -2199,6 +2195,7 @@ impl CircleStorage {
         )?;
         // The table names are constants, never input.
         for table in [
+            // Upgrade-only (`T-UPGRADE-ONLY`): rows a failed purge left.
             "welcome_routes",
             "routing_history",
             "kept_input",
@@ -2235,6 +2232,8 @@ impl CircleStorage {
         format!("leave_intent_v1:{}", hex::encode(mls_group_id.as_slice()))
     }
 
+    /// Upgrade-only (`T-UPGRADE-ONLY`): nothing writes this key now; an
+    /// earlier version's still goes with its circle or its ended leave.
     fn leave_recorded_key(mls_group_id: &GroupId) -> String {
         format!("leave_recorded_v1:{}", hex::encode(mls_group_id.as_slice()))
     }
@@ -2417,47 +2416,6 @@ impl CircleStorage {
             params![Self::leave_successor_key(mls_group_id)],
         )?;
         Ok(())
-    }
-
-    /// Records that this device's leave proposal of `mls_group_id` minted at
-    /// `epoch` was recorded for its relays. A relay's acknowledgement ends
-    /// the record, and the engine mints no second proposal in that epoch:
-    /// this is what still says it was sent.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::mark_leave_intent`].
-    pub fn mark_leave_recorded(&self, mls_group_id: &GroupId, epoch: u64) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
-            params![Self::leave_recorded_key(mls_group_id), epoch.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// The epoch of the last leave proposal of `mls_group_id` recorded
-    /// ([`Self::mark_leave_recorded`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::mark_leave_intent`].
-    pub fn leave_recorded_epoch(&self, mls_group_id: &GroupId) -> Result<Option<u64>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT value FROM user_settings WHERE key = ?1",
-                params![Self::leave_recorded_key(mls_group_id)],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.and_then(|value| value.parse().ok()))
     }
 
     /// Records that THIS device asked to leave `mls_group_id`, and when:
@@ -5889,6 +5847,7 @@ mod tests {
                 1,
                 0,
             ));
+            storage.plant_old_welcome_route(&row.mls_group_id);
         }
 
         storage.delete_circle(&circle.mls_group_id).unwrap();
@@ -5909,6 +5868,14 @@ mod tests {
             storage.restage_wait(&circle.mls_group_id),
             None,
             "a deleted circle left its re-staging wait behind",
+        );
+        assert_eq!(
+            (
+                storage.old_welcome_routes(&circle.mls_group_id),
+                storage.old_welcome_routes(&kept.mls_group_id),
+            ),
+            (0, 1),
+            "a deleted circle left an earlier version's Welcome route behind, or took another's",
         );
         assert!(
             storage.asked_repairs().unwrap() == [(kept.mls_group_id.clone(), vec![9; 32])],
@@ -5933,12 +5900,39 @@ mod tests {
             create_test_circle(2),
             create_test_circle(3),
         );
+        // As an earlier version wrote it.
+        let recorded_key = |row: &Circle| {
+            format!(
+                "leave_recorded_v1:{}",
+                hex::encode(row.mls_group_id.as_slice())
+            )
+        };
+        let recorded = |row: &Circle| -> i64 {
+            storage
+                .conn()
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM user_settings WHERE key = ?1",
+                    params![recorded_key(row)],
+                    |found| found.get(0),
+                )
+                .unwrap()
+        };
         for row in [&gone, &refused, &kept] {
             storage.save_circle(row).unwrap();
             storage.mark_leave_intent(&row.mls_group_id, 100).unwrap();
-            storage.mark_leave_recorded(&row.mls_group_id, 7).unwrap();
+            storage
+                .conn()
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO user_settings (key, value) VALUES (?1, '7')",
+                    params![recorded_key(row)],
+                )
+                .unwrap();
+            assert_eq!(recorded(row), 1, "premise: an earlier version's mark");
         }
-        storage.mark_leave_recorded(&kept.mls_group_id, 8).unwrap();
 
         storage.delete_circle(&gone.mls_group_id).unwrap();
         storage.clear_leave_intent(&refused.mls_group_id).unwrap();
@@ -5949,18 +5943,14 @@ mod tests {
                     .leave_intent_at(&row.mls_group_id)
                     .unwrap()
                     .is_none()
-                    && storage
-                        .leave_recorded_epoch(&row.mls_group_id)
-                        .unwrap()
-                        .is_none(),
+                    && recorded(row) == 0,
                 "a leave's marker outlived its circle or its refused intent",
             );
         }
         assert!(
             storage.leave_intent_at(&kept.mls_group_id).unwrap() == Some(100)
-                && storage.leave_recorded_epoch(&kept.mls_group_id).unwrap() == Some(8),
-            "ending one circle's leave took another's markers, or a later mark did not replace \
-             an earlier",
+                && recorded(&kept) == 1,
+            "ending one circle's leave took another's markers",
         );
     }
 

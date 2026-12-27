@@ -57,9 +57,8 @@ pub enum ChangeNote {
     /// on the roster and cannot join until invited again. Two recoveries,
     /// told apart by whether MDK holds a re-invite: an invite branch selection
     /// withdrew is invited again with fresh key packages by
-    /// `Publishing::reinvite`; one whose Welcome was lost otherwise — never
-    /// deliverable, no route kept — has no MDK record, and only the user
-    /// removing and re-adding the invitee helps
+    /// `Publishing::reinvite`; one whose Welcome was never deliverable has no
+    /// MDK record, and only the user removing and re-adding the invitee helps
     /// (`protocol-core/publish-lifecycle.md` 73-75).
     ReinviteOwed,
     /// A commit was staged and could be neither recorded nor undone: it was
@@ -483,37 +482,6 @@ pub trait CommitNotes: KeptInput {
     /// nothing.
     fn circle_stands(&self, group_id: &GroupId) -> Option<bool>;
 
-    /// Keeps where `recipient`'s Welcome to the circle goes — their inbox
-    /// relays, as the invite was asked with — and the `not_after` of the
-    /// `KeyPackage` it is made for, after which no Welcome can open it,
-    /// until the Welcome's own delivery record carries them. Written before
-    /// the invite is staged, so no restart leaves a Welcome without a route.
-    /// Returns whether the write landed.
-    fn keep_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-        relays: &[String],
-        not_after: Option<u64>,
-    ) -> bool;
-
-    /// Where `recipient`'s Welcome to the circle goes, and its `KeyPackage`'s
-    /// `not_after`; `Ok(None)` when no route is kept, [`RouteUnread`] when
-    /// the store cannot say.
-    ///
-    /// # Errors
-    ///
-    /// [`RouteUnread`]: the read failed, and is logged by its storage code.
-    fn welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-    ) -> Result<Option<KeptWelcomeRoute>, RouteUnread>;
-
-    /// Forgets `recipient`'s route: their Welcome's record carries it, or
-    /// the invite was undone.
-    fn forget_welcome_route(&self, group_id: &GroupId, recipient: &str);
-
     /// Marks that the user's repair of the circle is being staged (`true`),
     /// or that the hold staging it has ended (`false`). Returns whether the
     /// write landed. A mark a process left standing tells the next open
@@ -576,10 +544,6 @@ pub struct AskedChange {
     pub removes: Vec<MemberId>,
 }
 
-/// A Welcome's kept route: its invitee's inbox relays, and the `not_after`
-/// of the `KeyPackage` it is made for when that could be read.
-pub type KeptWelcomeRoute = (Vec<String>, Option<u64>);
-
 /// A session with no circle store behind it: the notes last as long as it
 /// does.
 #[derive(Default)]
@@ -598,7 +562,6 @@ struct Kept {
     untold: u16,
     restage: Option<RestageWait>,
     removal_targets: Vec<(KeptTarget, TakenOut)>,
-    welcome_routes: HashMap<String, KeptWelcomeRoute>,
     asked: Vec<AskedChange>,
     welcomes_too_large: Vec<MessageId>,
     /// Writes that raised a note or held a member ([`ChangeNotice`]).
@@ -624,38 +587,6 @@ impl CommitNotes for InMemoryCommitNotes {
     /// A session with no circle store has no rows to lose.
     fn circle_stands(&self, _group_id: &GroupId) -> Option<bool> {
         Some(true)
-    }
-
-    fn keep_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-        relays: &[String],
-        not_after: Option<u64>,
-    ) -> bool {
-        self.held()
-            .entry(group_id.clone())
-            .or_default()
-            .welcome_routes
-            .insert(recipient.to_owned(), (relays.to_vec(), not_after));
-        true
-    }
-
-    fn welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-    ) -> Result<Option<KeptWelcomeRoute>, RouteUnread> {
-        Ok(self
-            .held()
-            .get(group_id)
-            .and_then(|kept| kept.welcome_routes.get(recipient).cloned()))
-    }
-
-    fn forget_welcome_route(&self, group_id: &GroupId, recipient: &str) {
-        if let Some(kept) = self.held().get_mut(group_id) {
-            kept.welcome_routes.remove(recipient);
-        }
     }
 
     fn set_removes_nobody(&self, group_id: &GroupId, known: bool) -> bool {
@@ -976,11 +907,6 @@ impl CommitNotes for InMemoryCommitNotes {
         self.held().entry(group_id.clone()).or_default().restage = wait;
     }
 }
-
-/// A Welcome's route the circle store could not read: the caller holds the
-/// Welcome for the next drive rather than take the absence for "no route".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RouteUnread;
 
 /// What an acknowledgement drops, held for each store: exactly what its
 /// notice read. A member held after the read, and its note, stand; a notice

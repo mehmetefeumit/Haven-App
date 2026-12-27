@@ -465,67 +465,6 @@ impl CircleStorage {
         Ok(())
     }
 
-    fn write_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-        relays: &[String],
-        not_after: Option<u64>,
-    ) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO welcome_routes (mls_group_id, recipient, relays, not_after)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                group_id.as_slice(),
-                recipient,
-                relays.join("\n"),
-                not_after.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX)),
-            ],
-        )?;
-        Ok(())
-    }
-
-    fn read_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-    ) -> Result<Option<crate::nostr::mls::KeptWelcomeRoute>> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        Ok(conn
-            .query_row(
-                "SELECT relays, not_after FROM welcome_routes
-                 WHERE mls_group_id = ?1 AND recipient = ?2",
-                params![group_id.as_slice(), recipient],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-            .optional()?
-            .map(|(relays, not_after)| {
-                (
-                    relays.lines().map(str::to_owned).collect(),
-                    not_after.map(|secs| u64::try_from(secs).unwrap_or(0)),
-                )
-            }))
-    }
-
-    fn delete_welcome_route(&self, group_id: &GroupId, recipient: &str) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        conn.execute(
-            "DELETE FROM welcome_routes WHERE mls_group_id = ?1 AND recipient = ?2",
-            params![group_id.as_slice(), recipient],
-        )?;
-        Ok(())
-    }
-
     fn read_change_notes(&self, group_id: &GroupId) -> Result<Vec<ChangeNote>> {
         let conn = self
             .conn()
@@ -704,6 +643,7 @@ impl CircleStorage {
     /// Deletes every Welcome route an earlier version kept, once: Welcome
     /// routing is the session's own record now, and nothing reads these rows.
     /// The flag and the delete commit together, so a run cut short runs again.
+    /// Upgrade-only (`T-UPGRADE-ONLY`): the rows name invitees.
     ///
     /// # Errors
     ///
@@ -728,6 +668,35 @@ impl CircleStorage {
 
 /// The `user_settings` key recording that the kept Welcome routes were purged.
 const WELCOME_ROUTES_PURGED_KEY: &str = "welcome_routes_purged_v1";
+
+#[cfg(test)]
+impl CircleStorage {
+    /// Plants the Welcome route an earlier version kept for `group_id`.
+    pub(super) fn plant_old_welcome_route(&self, group_id: &GroupId) {
+        self.conn()
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO welcome_routes (mls_group_id, recipient, relays, not_after)
+                 VALUES (?1, 'invitee', 'wss://inbox.example', NULL)",
+                params![group_id.as_slice()],
+            )
+            .unwrap();
+    }
+
+    /// How many Welcome routes the store holds for `group_id`.
+    pub(super) fn old_welcome_routes(&self, group_id: &GroupId) -> i64 {
+        self.conn()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM welcome_routes WHERE mls_group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
 
 /// Member ids end to end, each behind its length as two big-endian bytes.
 fn encode_members(members: &[MemberId]) -> Result<Vec<u8>> {
@@ -1019,38 +988,6 @@ impl CommitNotes for CircleStorage {
             .inspect_err(|e| log::warn!("a circle's row was not read: {}", e.code()))
             .ok()
             .map(|circle| circle.is_some())
-    }
-
-    fn keep_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-        relays: &[String],
-        not_after: Option<u64>,
-    ) -> bool {
-        self.write_welcome_route(group_id, recipient, relays, not_after)
-            .inspect_err(|e| log::warn!("a Welcome's route was not kept: {}", e.code()))
-            .is_ok()
-    }
-
-    fn welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-    ) -> std::result::Result<
-        Option<crate::nostr::mls::KeptWelcomeRoute>,
-        crate::nostr::mls::RouteUnread,
-    > {
-        self.read_welcome_route(group_id, recipient).map_err(|e| {
-            log::warn!("a Welcome's route was not read: {}", e.code());
-            crate::nostr::mls::RouteUnread
-        })
-    }
-
-    fn forget_welcome_route(&self, group_id: &GroupId, recipient: &str) {
-        if let Err(e) = self.delete_welcome_route(group_id, recipient) {
-            log::warn!("a Welcome's route was not forgotten: {}", e.code());
-        }
     }
 
     fn keep_asked_change(
@@ -1398,86 +1335,6 @@ mod tests {
         );
     }
 
-    /// A Welcome's route is kept per circle and per invitee, read back as it
-    /// was kept, survives a reopen of the store, and is forgotten alone.
-    #[test]
-    fn a_welcomes_route_is_kept_per_circle_and_invitee_until_forgotten() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("circles.db");
-        let circle = GroupId::from_slice(&[0xa7; 32]);
-        let other = GroupId::from_slice(&[0xa8; 32]);
-        let relays = vec![
-            "wss://one.route.example.com".to_string(),
-            "wss://two.route.example.com".to_string(),
-        ];
-        {
-            let storage = CircleStorage::new(&path, None).unwrap();
-            assert!(storage.keep_welcome_route(&circle, "aa", &relays, Some(1_900_000_000)));
-            assert!(storage.keep_welcome_route(&other, "aa", &relays[..1], None));
-        }
-        let storage = CircleStorage::new(&path, None).unwrap();
-        assert_eq!(
-            storage.welcome_route(&circle, "aa"),
-            Ok(Some((relays.clone(), Some(1_900_000_000))))
-        );
-        assert_eq!(
-            storage.welcome_route(&other, "aa"),
-            Ok(Some((relays[..1].to_vec(), None)))
-        );
-        assert_eq!(storage.welcome_route(&circle, "bb"), Ok(None));
-        storage.forget_welcome_route(&circle, "aa");
-        assert_eq!(storage.welcome_route(&circle, "aa"), Ok(None));
-        assert_eq!(
-            storage.welcome_route(&other, "aa"),
-            Ok(Some((relays[..1].to_vec(), None))),
-            "forgetting one circle's route took another's",
-        );
-    }
-
-    /// A store that fails to keep, read or forget a Welcome's route says so
-    /// by its storage code alone: no circle, no invitee, no relay.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_failure_to_keep_or_read_a_welcomes_route_names_nobody() {
-        let storage = CircleStorage::in_memory().unwrap();
-        storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TABLE welcome_routes;")
-            .unwrap();
-        let circle = GroupId::from_slice(&[0xa7; 32]);
-        let invitee = hex::encode([0xc4; 32]);
-        let relay = "wss://route-canary9e2b.example.com";
-        let lines = crate::test_log::capture_log_lines(async {
-            assert!(!storage.keep_welcome_route(&circle, &invitee, &[relay.to_string()], None));
-            assert!(storage.welcome_route(&circle, &invitee).is_err());
-            storage.forget_welcome_route(&circle, &invitee);
-        })
-        .await;
-        for expected in [
-            "a Welcome's route was not kept",
-            "a Welcome's route was not read",
-            "a Welcome's route was not forgotten",
-        ] {
-            assert!(
-                lines.iter().any(|line| line.contains(expected)),
-                "a failed write or read of a Welcome's route must be reported: {expected}"
-            );
-        }
-        for needle in [hex::encode(circle.as_slice()), invitee] {
-            for prefix in [&needle[..8], &needle[needle.len() - 8..]] {
-                assert!(
-                    lines.iter().all(|line| !line.contains(prefix)),
-                    "a line about a Welcome's route carries an identifier"
-                );
-            }
-        }
-        assert!(
-            lines.iter().all(|line| !line.contains("route-canary9e2b")),
-            "a line about a Welcome's route carries a relay",
-        );
-    }
-
     #[test]
     fn a_circles_removal_mark_is_unknown_until_set_and_after_it_is_cleared() {
         let storage = CircleStorage::in_memory().unwrap();
@@ -1805,22 +1662,16 @@ mod spine_tests {
     fn old_welcome_route_rows_are_purged_once() {
         let storage = CircleStorage::in_memory().unwrap();
         let circle = GroupId::from_slice(&[0x61; 32]);
-        let relays = ["wss://inbox.example".to_owned()];
-        assert!(storage.keep_welcome_route(&circle, "invitee", &relays, None));
+        storage.plant_old_welcome_route(&circle);
+        assert_eq!(storage.old_welcome_routes(&circle), 1, "premise");
 
         storage.purge_welcome_routes_once().unwrap();
-        assert!(matches!(
-            storage.welcome_route(&circle, "invitee"),
-            Ok(None)
-        ));
+        assert_eq!(storage.old_welcome_routes(&circle), 0);
 
         // Once: a row written after the purge is not this purge's to delete.
-        assert!(storage.keep_welcome_route(&circle, "invitee", &relays, None));
+        storage.plant_old_welcome_route(&circle);
         storage.purge_welcome_routes_once().unwrap();
-        assert!(matches!(
-            storage.welcome_route(&circle, "invitee"),
-            Ok(Some(_))
-        ));
+        assert_eq!(storage.old_welcome_routes(&circle), 1);
     }
 
     /// A purge whose delete fails leaves its flag unset, so the next runs it.
@@ -1828,12 +1679,7 @@ mod spine_tests {
     fn a_purge_that_fails_is_run_again() {
         let storage = CircleStorage::in_memory().unwrap();
         let circle = GroupId::from_slice(&[0x62; 32]);
-        assert!(storage.keep_welcome_route(
-            &circle,
-            "invitee",
-            &["wss://inbox.example".to_owned()],
-            None
-        ));
+        storage.plant_old_welcome_route(&circle);
         storage
             .conn()
             .lock()
@@ -1852,10 +1698,7 @@ mod spine_tests {
             .execute_batch("DROP TRIGGER refuse_purge")
             .unwrap();
         storage.purge_welcome_routes_once().unwrap();
-        assert!(matches!(
-            storage.welcome_route(&circle, "invitee"),
-            Ok(None)
-        ));
+        assert_eq!(storage.old_welcome_routes(&circle), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

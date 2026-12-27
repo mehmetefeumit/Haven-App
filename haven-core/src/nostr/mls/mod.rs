@@ -66,8 +66,7 @@ pub(crate) use commit_notes::{
     a_notice_drops_only_what_it_read, asked_changes_and_oversized_welcomes_are_kept_per_circle,
 };
 pub use commit_notes::{
-    AskedChange, ChangeNote, ChangeNotice, CommitNotes, KeptTarget, KeptWelcomeRoute, RestageWait,
-    RouteUnread,
+    AskedChange, ChangeNote, ChangeNotice, CommitNotes, KeptTarget, RestageWait,
 };
 pub use context::MlsGroupContext;
 pub(crate) use epoch_stall::{EpochStallEvidence, StallEvidence};

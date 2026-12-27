@@ -47,7 +47,7 @@ use crate::nostr::mls::types::{
 };
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
 use crate::nostr::mls::{ChangeNote, GroupReads, OpenError, ReceiveState, SessionHost, Standing};
-use crate::nostr::mls::{CommitNotes as _, PendingWelcome, PendingWelcomeStore};
+use crate::nostr::mls::{PendingWelcome, PendingWelcomeStore};
 use crate::nostr::mls::{Receive, RuntimeReads};
 use crate::relay::fanout::DriveMode;
 use crate::relay::fanout::{
@@ -416,6 +416,8 @@ impl CircleManager {
         if let Err(e) = storage.delete_retired_key_package_hold() {
             log::debug!("a retired setting was not deleted: {}", e.code());
         }
+        // Upgrade-only (`T-UPGRADE-ONLY`): an earlier version's rows name
+        // invitees, and nothing reads them.
         if let Err(e) = storage.purge_welcome_routes_once() {
             log::debug!("the kept Welcome routes were not purged: {}", e.code());
         }
@@ -6783,30 +6785,22 @@ mod spine_tests {
         let dir = tempfile::TempDir::new().expect("a directory");
         let keys = Keys::generate();
         let group = GroupId::from_slice(&[7; 32]);
-        let invited = "invited";
-        let route = ["wss://inbox.example".to_owned()];
-        let kept = |storage: &CircleStorage| -> i64 {
-            storage
-                .conn()
-                .lock()
-                .expect("the store's lock")
-                .query_row("SELECT COUNT(*) FROM welcome_routes", [], |row| row.get(0))
-                .expect("counted")
-        };
         let before = store_of(&dir);
-        assert!(before.keep_welcome_route(&group, invited, &route, None));
-        assert_eq!(kept(&before), 1, "premise: an earlier version's row");
+        before.plant_old_welcome_route(&group);
+        assert_eq!(
+            before.old_welcome_routes(&group),
+            1,
+            "premise: an earlier version's row"
+        );
         drop(before);
 
         let manager = opened_in(&dir, &keys);
-        assert_eq!(kept(&manager.storage), 0);
+        assert_eq!(manager.storage.old_welcome_routes(&group), 0);
 
         // Once: a row written after the purge is not this purge's to delete.
-        assert!(manager
-            .storage
-            .keep_welcome_route(&group, invited, &route, None));
+        manager.storage.plant_old_welcome_route(&group);
         drop(manager);
-        assert_eq!(kept(&opened_in(&dir, &keys).storage), 1);
+        assert_eq!(opened_in(&dir, &keys).storage.old_welcome_routes(&group), 1);
     }
 
     #[tokio::test]

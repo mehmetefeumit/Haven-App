@@ -1184,9 +1184,7 @@ pub mod tests {
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::super::commit_notes::{
-        InMemoryCommitNotes, KeptTarget, KeptWelcomeRoute, RestageWait, RouteUnread,
-    };
+    use super::super::commit_notes::{InMemoryCommitNotes, KeptTarget, RestageWait};
     use super::super::host::tests::{
         a_circle_bob_joined, a_peer_commit, found, takes_in, Beside, Clocks, Moved, Party,
         UnreadTargets, WallAhead, CIRCLE,
@@ -2823,29 +2821,6 @@ pub mod tests {
 
         fn circle_stands(&self, group: &GroupId) -> Option<bool> {
             self.notes.circle_stands(group)
-        }
-
-        fn keep_welcome_route(
-            &self,
-            group: &GroupId,
-            recipient: &str,
-            relays: &[String],
-            not_after: Option<u64>,
-        ) -> bool {
-            self.notes
-                .keep_welcome_route(group, recipient, relays, not_after)
-        }
-
-        fn welcome_route(
-            &self,
-            group: &GroupId,
-            recipient: &str,
-        ) -> Result<Option<KeptWelcomeRoute>, RouteUnread> {
-            self.notes.welcome_route(group, recipient)
-        }
-
-        fn forget_welcome_route(&self, group: &GroupId, recipient: &str) {
-            self.notes.forget_welcome_route(group, recipient);
         }
 
         fn mark_repair(&self, group: &GroupId, staging: bool) -> bool {

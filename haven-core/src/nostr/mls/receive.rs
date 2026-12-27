@@ -2433,7 +2433,6 @@ fn end_replaced_copy(
     group: &GroupId,
     listed: &ListedBeforeJoin,
 ) {
-    let notes = host.notes();
     let mut welcomes_ended = false;
     for row in listed
         .outbound
@@ -2445,10 +2444,7 @@ fn end_replaced_copy(
             .delete_outbound_fanout(row.message_id())
             .is_ok()
         {
-            for welcome in row.pending_post_confirmation_welcomes() {
-                forget_welcome_route(notes, group, welcome);
-                welcomes_ended = true;
-            }
+            welcomes_ended |= !row.pending_post_confirmation_welcomes().is_empty();
         }
     }
     for record in listed
@@ -2463,19 +2459,11 @@ fn end_replaced_copy(
             .local(Some(group), |rt| rt.withdraw_welcome(&welcome.id))
             .is_ok()
         {
-            forget_welcome_route(notes, group, welcome);
             welcomes_ended = true;
         }
     }
     if welcomes_ended {
-        notes.clear(group, ChangeNote::WelcomeOwed);
-    }
-}
-
-/// Forgets the route kept for `welcome`'s recipient: it will not be sent.
-fn forget_welcome_route(notes: &dyn CommitNotes, group: &GroupId, welcome: &TransportMessage) {
-    if let TransportEnvelope::Welcome { recipient } = &welcome.envelope {
-        notes.forget_welcome_route(group, &hex::encode(recipient.as_slice()));
+        host.notes().clear(group, ChangeNote::WelcomeOwed);
     }
 }
 
@@ -4603,9 +4591,7 @@ mod tests {
         let rejoin = VerifiedEvent::from_pool(gift_wraps(&bob_inbox).pop().expect("the Welcome"));
         let carol = carol.hex();
         // What the Welcome's delivery keeps while it is owed.
-        let notes = bob.host.notes();
-        assert!(notes.keep_welcome_route(&group, &carol, &[], None));
-        let _ = notes.note(&group, ChangeNote::WelcomeOwed);
+        let _ = bob.host.notes().note(&group, ChangeNote::WelcomeOwed);
         let copy = ReplacedCopy {
             relay,
             carol_inbox,
@@ -4615,21 +4601,16 @@ mod tests {
             rejoin,
             carol,
         };
-        assert_eq!(
-            welcome_owed_state(bob, &copy),
-            (true, true),
-            "premise: Carol's route and the note stand"
-        );
+        assert!(owed_welcome_noted(bob, &copy), "premise: the note stands");
         copy
     }
 
-    /// Whether `copy`'s owed Welcome is still noted, and its route kept.
-    fn welcome_owed_state(bob: &Party, copy: &ReplacedCopy) -> (bool, bool) {
-        let notes = bob.host.notes();
-        (
-            notes.stands(&copy.group, ChangeNote::WelcomeOwed) != Some(false),
-            !matches!(notes.welcome_route(&copy.group, &copy.carol), Ok(None)),
-        )
+    /// Whether `copy`'s owed Welcome is still noted.
+    fn owed_welcome_noted(bob: &Party, copy: &ReplacedCopy) -> bool {
+        bob.host
+            .notes()
+            .stands(&copy.group, ChangeNote::WelcomeOwed)
+            != Some(false)
     }
 
     /// `bob`'s location in `group`, whose record stands: `relay` hangs up
@@ -4774,10 +4755,9 @@ mod tests {
             0,
             "a Welcome the replaced copy owed is still owed"
         );
-        assert_eq!(
-            welcome_owed_state(&bob, &copy),
-            (false, false),
-            "the replaced copy's owed Welcome is still noted or routed"
+        assert!(
+            !owed_welcome_noted(&bob, &copy),
+            "the replaced copy's owed Welcome is still noted"
         );
         nothing_of_the_replaced_copy_is_sent(&bob, &copy, &wall).await;
     }
@@ -4922,10 +4902,9 @@ mod tests {
             0,
             "a Welcome the replaced copy owed is still owed"
         );
-        assert_eq!(
-            welcome_owed_state(&bob, &copy),
-            (false, false),
-            "the replaced copy's owed Welcome is still noted or routed"
+        assert!(
+            !owed_welcome_noted(&bob, &copy),
+            "the replaced copy's owed Welcome is still noted"
         );
         nothing_of_the_replaced_copy_is_sent(&bob, &copy, &wall).await;
     }

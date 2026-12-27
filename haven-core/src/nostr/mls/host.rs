@@ -1923,8 +1923,7 @@ pub mod tests {
         change, change_notice, fold_effects, send_location, ChangeError, LocationHeld, Made,
     };
     use crate::nostr::mls::commit_notes::{
-        AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget, KeptWelcomeRoute,
-        RestageWait, RouteUnread,
+        AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget, RestageWait,
     };
     use crate::nostr::mls::kept_input::KeptInput;
     use crate::nostr::mls::open::TestOpening;
@@ -4505,29 +4504,6 @@ pub mod tests {
 
         fn circle_stands(&self, group: &GroupId) -> Option<bool> {
             self.notes.circle_stands(group)
-        }
-
-        fn keep_welcome_route(
-            &self,
-            group: &GroupId,
-            recipient: &str,
-            relays: &[String],
-            not_after: Option<u64>,
-        ) -> bool {
-            self.notes
-                .keep_welcome_route(group, recipient, relays, not_after)
-        }
-
-        fn welcome_route(
-            &self,
-            group: &GroupId,
-            recipient: &str,
-        ) -> Result<Option<KeptWelcomeRoute>, RouteUnread> {
-            self.notes.welcome_route(group, recipient)
-        }
-
-        fn forget_welcome_route(&self, group: &GroupId, recipient: &str) {
-            self.notes.forget_welcome_route(group, recipient);
         }
 
         fn mark_repair(&self, group: &GroupId, staging: bool) -> bool {
