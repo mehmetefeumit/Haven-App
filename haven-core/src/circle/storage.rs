@@ -2259,6 +2259,24 @@ impl CircleStorage {
         Ok(())
     }
 
+    /// Deletes what the other members of `mls_group_id` shared with this
+    /// device under every routing id the circle has named: the circle ended
+    /// for everyone in it. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails: nothing is deleted.
+    pub fn delete_peer_locations(&self, mls_group_id: &GroupId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let tx = conn.transaction()?;
+        Self::drop_peer_locations(&tx, mls_group_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// What this device keeps of a circle another member removed it from, in
     /// one transaction: the positions the other members shared under every
     /// routing id the circle has named are deleted, and their directory rows

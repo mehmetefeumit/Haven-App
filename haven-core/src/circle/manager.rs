@@ -307,10 +307,10 @@ pub struct CircleManager {
     /// The invitations whose accept the leave in progress has ended
     /// ([`Self::leave_circle_driven`]); empty outside one.
     consents_out: Mutex<Vec<EventId>>,
-    /// The circles this device was removed from whose kept positions could
+    /// The circles that ended for this device whose kept positions could
     /// not be deleted: nothing of them is served, and each delete is made
     /// again at the next batch stored.
-    purge_owed: Mutex<HashSet<GroupId>>,
+    purge_owed: Mutex<HashMap<GroupId, Ending>>,
     /// The members a commit of this device's removed, whose directory rows
     /// the next reconcile deletes before it reads a roster.
     own_removals: Mutex<Vec<String>>,
@@ -465,7 +465,7 @@ impl CircleManager {
             own_endpoints_unread: AtomicBool::new(false),
             recovery_owed: AtomicBool::new(false),
             consents_out: Mutex::default(),
-            purge_owed: Mutex::new(HashSet::new()),
+            purge_owed: Mutex::new(HashMap::new()),
             own_removals: Mutex::new(Vec::new()),
             storage,
         };
@@ -3444,12 +3444,16 @@ impl CircleManager {
             if record.disbanded.is_some() {
                 self.reconcile_disbanded(group);
             }
+            // One that ended before this open, whatever was folded then.
+            if record.disbanded.is_some() || record.reinitialized.is_some() {
+                self.purge(group, Ending::ForEveryone);
+            }
             // A removal folded by a process that ended before its rows were,
             // or one undone in it.
             if !record.removed {
                 self.end_removal(group);
             } else if matches!(self.storage.has_leave_intent(group), Ok(false)) {
-                self.fold_removal(group);
+                self.purge(group, Ending::Removed);
             }
         }
         if drained.is_some() && rows.is_ok() && self.orphans_marked.load(Ordering::Acquire) {
@@ -3458,27 +3462,29 @@ impl CircleManager {
         DirectoryReconcile::for_group_events(&events)
     }
 
-    /// Deletes what the other members of a circle this device was removed
-    /// from shared with it (D-REMOVED-PURGE), and owes their directory rows
-    /// a delete, in one transaction. A write that fails is owed: nothing of
-    /// the circle is shown meanwhile ([`Self::fixes_withheld`]), and it is
-    /// made again before the next batch is stored and at the next open.
-    fn fold_removal(&self, group: &GroupId) {
-        let folded = self.storage.fold_removal(group);
+    /// Deletes what the other members of a circle that ended for this device
+    /// shared with it, and for a removal (D-REMOVED-PURGE) owes their
+    /// directory rows a delete, in one transaction. A write that fails is
+    /// owed: nothing of the circle is shown meanwhile
+    /// ([`Self::fixes_withheld`]), and it is made again before the next
+    /// batch is stored and at the next open. Haven's own: MDK keeps no
+    /// position (T-ENDED-CIRCLE-PURGE).
+    fn purge(&self, group: &GroupId, ending: Ending) {
+        let purged = match ending {
+            Ending::Removed => self.storage.fold_removal(group),
+            Ending::ForEveryone => self.storage.delete_peer_locations(group),
+        };
         let mut owed = self
             .purge_owed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match folded {
+        match purged {
             Ok(()) => {
                 owed.remove(group);
             }
             Err(e) => {
-                log::warn!(
-                    "what a circle this device was removed from kept was not deleted: {}",
-                    e.code()
-                );
-                owed.insert(group.clone());
+                log::warn!("what an ended circle kept was not deleted: {}", e.code());
+                owed.insert(group.clone(), ending);
             }
         }
     }
@@ -3492,22 +3498,21 @@ impl CircleManager {
     }
 
     fn retry_owed_purges(&self) {
-        let owed: Vec<GroupId> = self
+        let owed = self
             .purge_owed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .cloned()
-            .collect();
-        for group in &owed {
-            self.fold_removal(group);
+            .clone();
+        for (group, ending) in &owed {
+            self.purge(group, *ending);
         }
     }
 
     /// Whether nothing kept under `nostr_group_id` may be shown: a circle
     /// whose row holds the id is one another member removed this device
-    /// from, whose kept positions are deleted, or owed their delete. A
-    /// routing collision holds the circle's traffic, not this answer.
+    /// from, or one that ended for everyone, whose kept positions are
+    /// deleted, or owed their delete. A routing collision holds the circle's
+    /// traffic, not this answer.
     fn fixes_withheld(&self, nostr_group_id: &[u8; 32]) -> Result<bool> {
         let mut holders = self.storage.circles_named_by(nostr_group_id)?;
         if holders.is_empty() {
@@ -3518,9 +3523,13 @@ impl CircleManager {
             );
         }
         for group in &holders {
-            if self.host.read_groups(|groups| groups.removed(group))
-                && !self.storage.has_leave_intent(group)?
-            {
+            let (removed, over) = self.host.read_groups(|groups| {
+                (
+                    groups.removed(group),
+                    groups.disbanded(group) || groups.reinitialized(group),
+                )
+            });
+            if over || (removed && !self.storage.has_leave_intent(group)?) {
                 return Ok(true);
             }
         }
@@ -6314,10 +6323,12 @@ impl CircleManager {
             });
             // A leave the user asked for keeps its rows until it ends; a
             // store that cannot say whether one was is not read as one.
-            let ended = reads
-                .group_record(group_id)
-                .is_ok_and(|record| record.removed)
-                && !matches!(self.storage.has_leave_intent(group_id), Ok(true));
+            let ended = reads.group_record(group_id).is_ok_and(|record| {
+                record.disbanded.is_some()
+                    || record.reinitialized.is_some()
+                    || (record.removed
+                        && !matches!(self.storage.has_leave_intent(group_id), Ok(true)))
+            });
             circles.insert(group_id.clone(), BatchCircle { roster, ended });
         }
         circles
@@ -6390,16 +6401,18 @@ impl CircleManager {
     /// were declined. The ONE persist site every plane shares.
     ///
     /// * A location is stored for a sender the circle's roster names as the
-    ///   hold reads it, and declined for any other and for a circle another
-    ///   member removed this device from. A roster that cannot be read
-    ///   declines nothing (Security Rule 12).
+    ///   hold reads it, and declined for any other, for a circle another
+    ///   member removed this device from and for one that ended for
+    ///   everyone. A roster that cannot be read declines nothing (Security
+    ///   Rule 12).
     /// * An output is acknowledged to the runtime only once its row is
     ///   stored or it is declined: one whose row could not be written is
     ///   handed back at the next open.
     /// * A join the user consented to is given its circle, a disband clears
     ///   what the circle no longer owes, and a removal of this device by
-    ///   another member deletes what the circle's members shared with it
-    ///   (D-REMOVED-PURGE), in this hold.
+    ///   another member (D-REMOVED-PURGE), a disband or a replacement of the
+    ///   circle (T-ENDED-CIRCLE-PURGE) deletes what the circle's members
+    ///   shared with it, in this hold.
     /// * A circle whose routing a commit of the batch moved has its row
     ///   moved here, before the hold is released.
     fn persist_batch(
@@ -6441,9 +6454,16 @@ impl CircleManager {
                 }
                 GroupEvent::GroupStateChanged {
                     group_id,
-                    change: GroupStateChange::GroupDisbanded,
+                    change:
+                        change @ (GroupStateChange::GroupDisbanded
+                        | GroupStateChange::GroupReinitialized { .. }),
                     ..
-                } => self.reconcile_disbanded(group_id),
+                } => {
+                    if matches!(change, GroupStateChange::GroupDisbanded) {
+                        self.reconcile_disbanded(group_id);
+                    }
+                    self.purge(group_id, Ending::ForEveryone);
+                }
                 // The row of a member this device's own commit removed is
                 // deleted by the next directory pass, which would otherwise
                 // only demote it.
@@ -6459,7 +6479,7 @@ impl CircleManager {
                 GroupEvent::LocalGroupCopyTerminated {
                     group_id,
                     voluntary: false,
-                } => self.fold_removal(group_id),
+                } => self.purge(group_id, Ending::Removed),
                 GroupEvent::LocalGroupCopyRestored { group_id } => self.end_removal(group_id),
                 _ => {}
             }
@@ -6523,8 +6543,20 @@ impl CircleManager {
 struct BatchCircle {
     /// Its members, hex; `None` when the roster could not be read.
     roster: Option<HashSet<String>>,
-    /// Another member's commit removed this device from it.
+    /// Another member's commit removed this device from it, or it ended for
+    /// everyone.
     ended: bool,
+}
+
+/// How a circle ended for this device by another's hand, which decides what
+/// goes with it ([`CircleManager::purge`]).
+#[derive(Clone, Copy)]
+enum Ending {
+    /// Another member removed this device.
+    Removed,
+    /// It was disbanded, or replaced by a successor, for everyone: its
+    /// members stay this device's recent contacts.
+    ForEveryone,
 }
 
 impl BatchCircle {
@@ -11329,7 +11361,10 @@ mod send_tests {
     }
 
     /// The tombstone of a circle `creator` replaced at `epoch`.
-    fn replaced_by(epoch: EpochId, creator: MemberId) -> cgka_traits::group::ReInitTombstone {
+    pub(super) fn replaced_by(
+        epoch: EpochId,
+        creator: MemberId,
+    ) -> cgka_traits::group::ReInitTombstone {
         cgka_traits::group::ReInitTombstone {
             old_group_epoch: epoch,
             old_ciphersuite: 1,
@@ -13100,6 +13135,179 @@ mod receive_tests {
             assert!(bob.manager.leave_intent_at(&group).expect("read").is_none());
             bob.manager.recover_owed_outputs().await;
             assert!(shares(&bob, &group).await, "the accept was undone");
+        }
+    }
+
+    // ---------- A circle that ended for everyone ----------
+
+    /// How a circle ended for everyone in it.
+    #[derive(Clone, Copy, Debug)]
+    enum EndedAs {
+        Disbanded,
+        Reinitialized,
+    }
+
+    /// Bob holding a fix of Alice's, and the batch the engine hands him when
+    /// the circle ends `ending`: his record carries the tombstone, and
+    /// nothing has stored the batch.
+    async fn about_to_end(ending: EndedAs) -> (Device, Device, Vec<GroupEvent>) {
+        use cgka_traits::engine::GroupStateChange;
+        use cgka_traits::storage::GroupStorage as _;
+        let (alice, bob, relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        let _handed = takes_in(&bob, &group, &fix).await;
+        assert_eq!(shown(&bob.manager), 1, "premise: her fix is shown");
+        let host = bob.manager.host();
+        let batch = match ending {
+            EndedAs::Disbanded => {
+                let before = messages(&relay).len();
+                let mut d = alice.manager.host().drive().await.expect("a hold");
+                let asked = d
+                    .send_host_change(SendIntent::Disband {
+                        group_id: group.clone(),
+                    })
+                    .await;
+                assert!(matches!(asked, Ok(Ok(_))), "premise: disbanded");
+                // MDK makes the commit of the request in the circle's advance.
+                let made = alice
+                    .manager
+                    .receive_state()
+                    .advance(&mut d, alice.manager.host(), &group, Duration::from_secs(5))
+                    .await;
+                assert!(matches!(made, Ok(Ok(_))), "premise: advanced");
+                drop(d);
+                let sent = messages(&relay).split_off(before);
+                assert_eq!(sent.len(), 1, "premise: one commit");
+                let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+                let mut batch = drained(&bob, &mut rx, &sent[0]).await;
+                bob.window.advance_ms(10_000);
+                let applied = bob
+                    .manager
+                    .receive_state()
+                    .advance(&mut rx, host, &group, Duration::from_secs(5))
+                    .await
+                    .unwrap_or_else(|_| panic!("advanced"))
+                    .unwrap_or_else(|_| panic!("advanced"));
+                drop(rx);
+                batch.extend(applied.events);
+                batch
+            }
+            EndedAs::Reinitialized => {
+                // Written in a hold that touches the circle, as the engine
+                // settles one.
+                let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+                let store = host.store();
+                let mut record = store.get_group(&group).expect("the record");
+                let epoch = record.epoch;
+                record.reinitialized = Some(super::send_tests::replaced_by(epoch, alice.id()));
+                rx.local(Some(&group), |_| store.put_group_keeping_roster(&record))
+                    .expect("the tombstone is kept");
+                drop(rx);
+                vec![GroupEvent::GroupStateChanged {
+                    group_id: group.clone(),
+                    epoch,
+                    actor: Some(alice.id()),
+                    change: GroupStateChange::GroupReinitialized {
+                        new_group_id: GroupId::from_slice(&[0x77; 32]),
+                        new_ciphersuite: 1,
+                    },
+                    origin_commit_id: None,
+                }]
+            }
+        };
+        assert_eq!(
+            stored_senders(&bob.manager, &ROUTING),
+            [alice.hex()],
+            "premise: her fix is still kept"
+        );
+        assert!(
+            bob.manager.host().read_groups(|groups| match ending {
+                EndedAs::Disbanded => groups.disbanded(&group),
+                EndedAs::Reinitialized => groups.reinitialized(&group),
+            }),
+            "premise: the circle has ended"
+        );
+        (alice, bob, batch)
+    }
+
+    /// When a circle ends for everyone, what its members shared with this
+    /// device is deleted with the batch that says so and stays deleted, and
+    /// before that nothing of it is shown. They stay in the directory as
+    /// the recent contacts they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_that_ends_for_everyone_deletes_its_members_positions_at_once() {
+        for ending in [EndedAs::Disbanded, EndedAs::Reinitialized] {
+            let (alice, bob, batch) = about_to_end(ending).await;
+            assert_eq!(shown(&bob.manager), 0, "{ending:?}: shown once ended");
+
+            let _handed = bob.manager.persist_for_routing(&batch).await;
+
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING),
+                Vec::<String>::new(),
+                "{ending:?}"
+            );
+            let owed = bob.manager.storage.directory_sever_owed().expect("read");
+            assert!(owed.is_empty(), "{ending:?}: her directory row is owed");
+            assert!(directory_tier(&bob.manager, &alice.hex()).is_some());
+            let bob = restarted(bob);
+            bob.manager.recover_owed_outputs().await;
+            assert_eq!(shown(&bob.manager), 0, "{ending:?}");
+        }
+    }
+
+    /// A delete that fails is owed: nothing of the circle is shown
+    /// meanwhile, and the next batch or routing reconcile makes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_circles_delete_that_fails_is_owed_and_nothing_is_shown_until_it_is_made() {
+        for ending in [EndedAs::Disbanded, EndedAs::Reinitialized] {
+            let (_alice, bob, batch) = about_to_end(ending).await;
+            refuse(&bob.manager, "DELETE", "last_known_locations");
+
+            let _handed = bob.manager.persist_for_routing(&batch).await;
+
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING).len(),
+                1,
+                "premise: the delete failed"
+            );
+            assert_eq!(shown(&bob.manager), 0, "{ending:?}");
+
+            allow(&bob.manager, "DELETE", "last_known_locations");
+            bob.manager.reconcile_routing().await;
+
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING),
+                Vec::<String>::new(),
+                "{ending:?}"
+            );
+            let owed = bob.manager.storage.directory_sever_owed().expect("read");
+            assert!(owed.is_empty(), "{ending:?}: her directory row is owed");
+        }
+    }
+
+    /// A circle that had ended already when the store opens is purged by the
+    /// open's recovery, whatever said so then, and shows nothing before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_that_ended_earlier_is_purged_by_the_opens_recovery() {
+        for ending in [EndedAs::Disbanded, EndedAs::Reinitialized] {
+            let (alice, bob, batch) = about_to_end(ending).await;
+            drop(batch);
+            let bob = restarted(bob);
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING),
+                [alice.hex()],
+                "premise: still kept"
+            );
+            assert_eq!(shown(&bob.manager), 0, "{ending:?}");
+
+            bob.manager.recover_owed_outputs().await;
+
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING),
+                Vec::<String>::new(),
+                "{ending:?}"
+            );
         }
     }
 
@@ -17198,7 +17406,7 @@ mod receive_tests {
 
         for reached in [
             "a circle's row did not follow its routing",
-            "what a circle this device was removed from kept was not deleted",
+            "what an ended circle kept was not deleted",
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(reached)),
