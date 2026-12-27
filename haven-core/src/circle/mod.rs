@@ -60,18 +60,15 @@ pub use location_pool::{
 };
 pub(crate) use manager::redact_storage_error;
 pub use manager::CIRCLES_DB_FILENAME;
-pub(crate) use manager::{
-    key_packages_of, welcome_routes_of, FanoutResolution, LeaveStep, StagedSeal,
-};
 pub use manager::{
-    CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile, StagedChange,
-    StagedPostJoin, StagedRepair,
+    CircleCreated, CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile,
+    ForegroundDrive, RepairOutcome,
 };
 pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
 pub use relay_prefs::RelayType;
 pub use rotation::{RotationDecision, RotationInputs, SkipReason};
-pub use storage::{CircleHealth, CircleRotationState, CircleStorage};
+pub use storage::{CircleHealth, CircleRotationState, CircleStorage, PriorRouting};
 pub use storage_key_packages::KEY_PACKAGE_KIND;
 pub use storage_member_directory::{
     DirectoryEntry, DirectoryTier, DIRECTORY_PURGE_NEVER, DIRECTORY_RETENTION_DAYS,

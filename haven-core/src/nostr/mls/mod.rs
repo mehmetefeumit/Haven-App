@@ -80,6 +80,7 @@ pub(crate) use key_packages::ready_to_publish;
 pub use key_packages::{
     is_conformant_slot_id, mint_slot_id, HavenKeyPackagePublisher, KeyPackageState, SlotRead,
 };
+pub use maintenance::Replacement;
 #[cfg(any(test, feature = "test-utils"))]
 pub use maintenance::{build_kp_maintenance_events, MintedKeyPackage};
 #[cfg(any(test, feature = "test-utils"))]
