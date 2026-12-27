@@ -1,7 +1,7 @@
 //! What an earlier version kept of a circle's input for the engine: the
 //! `kept_input` table in [`CircleStorage::initialize_schema`].
 //!
-//! Upgrade-only (`T-UPGRADE-ONLY`): nothing writes a row any more. Each is
+//! Upgrade-only (`T-UPGRADE-ONLY`): no row is added any more. Each is
 //! one event exactly as a relay served it, handed to the engine by
 //! `CircleManager::hand_over_kept_input` and ended on its answer. One the
 //! engine has no room for stays, marked in `asked`, and holds no send. A

@@ -80,8 +80,9 @@ cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
-# No feature: `sdk`, its only one, adds a relay client, and Haven's relay
-# clients are its own verifying ones (`relay::verified`, Security Rule 16).
+# No feature: `sdk` adds a relay client, and Haven's relay clients are its
+# own verifying ones (`relay::verified`, Security Rule 16); `test-support`
+# is for tests of the adapter itself.
 transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 
 # Keyring (system credential store) — declared directly so `keyring_policy` and
