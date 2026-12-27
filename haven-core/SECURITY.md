@@ -3372,7 +3372,7 @@ pool closes it (`docs/MDK_UPSTREAM_TRACKER.md`, `T-POOL-VERIFY-CACHE`).
 Haven uses SQLCipher (encrypted SQLite) for all persistent databases. Encryption keys are stored in the system keyring:
 
 - **macOS**: Keychain
-- **Linux**: GNOME Keyring / KDE Wallet / Secret Service
+- **Linux**: none — Linux is not a supported platform; keyring setup returns an error
 - **Windows**: Credential Manager
 
 | Database | Purpose | Service ID | Key ID |
@@ -3611,9 +3611,9 @@ deadlock. `sqlcipher_init::tests` hold the gate's blocking and its retry. No CI
 test reproduces the race itself. The gap is upstream's
 (`docs/MDK_UPSTREAM_TRACKER.md`, T-SQLCIPHER-FIRST-USE).
 
-**Linux requirement**: A D-Bus Secret Service provider must be running
-(GNOME Keyring, KDE Wallet, or KeePassXC). Without one, circle
-operations will be disabled with a descriptive error.
+**Linux**: not a supported platform. Haven has no keyring store there, so
+keyring setup returns an error, and no encrypted store opens unless a test has
+installed the in-memory store.
 
 **iOS keychain accessibility (owner-approved tradeoff)**: On iOS the SQLCipher
 DB keys (`mls.session.key.v2`, `circles.db.key.v2`, `tiles.db.key.v2`) are
