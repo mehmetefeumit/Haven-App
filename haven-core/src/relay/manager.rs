@@ -27,7 +27,8 @@ use nostr_sdk::pool::relay::{RelayNotification, RelayServiceFlags, ReqExitPolicy
 // Haven `RelayStatus` of its own (the UI-facing one).
 use nostr_sdk::RelayStatus as PoolRelayStatus;
 use nostr_sdk::{
-    Client, ClientOptions, Relay, RelayOptions, SubscribeAutoCloseOptions, SubscribeOptions,
+    Client, ClientOptions, Relay, RelayConnectionStats, RelayOptions, SubscribeAutoCloseOptions,
+    SubscribeOptions,
 };
 use transport_nostr_adapter::{NostrRelayClient, NostrSdkRelayClient};
 use url::Host;
@@ -358,22 +359,19 @@ pub(super) fn publish_relay_options() -> RelayOptions {
 ///
 /// # Why `unsent`, and not simply "this relay did not acknowledge"
 ///
-/// Because a relay that is merely SLOW must keep its socket. This pool hands a
-/// relay exactly one message per attempt and this check runs only once that
-/// attempt's ack window has closed, so an unread message is not backpressure —
-/// it is a socket with no reader. A relay that took the bytes and answered late
-/// (or never) reads zero here and is left alone, which is the difference between
-/// recovering a wedge and re-handshaking the whole pool on every publish.
+/// Because a relay that is merely SLOW must keep its socket. A relay that took
+/// the bytes and answered late (or never) reads zero here and is left alone,
+/// which is the difference between recovering a wedge and re-handshaking the
+/// whole pool on every publish.
 ///
-/// One residual: the fetch paths and any concurrent publish share this pool, so
-/// a message of THEIRS enqueued in the microseconds before this reading lands
-/// reads as a wedge, and it costs more than the re-dial. `disconnect` announces
-/// `Terminated` and broadcasts `Shutdown` (`inner.rs:1255-1271`), so a
-/// concurrent `wait_for_ok` on that relay ends as `NotConnected` (`:1383-1388`)
-/// — that relay refuses that publish — and a concurrent per-relay REQ scores
-/// not-drained, holding that circle's catch-up cursor for one round. Both
-/// recover on the next tick, and both are spent against a relay that otherwise
-/// swallows everything until the process restarts.
+/// The count alone cannot say whose message is unread: the fetch paths and any
+/// concurrent publish share this pool, and one of THEIRS enqueued just before
+/// this reading looks the same. Freeing a healthy socket for it ends their call
+/// (`disconnect` broadcasts `Shutdown`, `inner.rs:1255-1271`): a publish goes
+/// unacknowledged there, and a REQ comes back not drained, which holds a
+/// catch-up cursor and has an own list offered again to a relay that serves it.
+/// So a send path asks this only of the relays whose socket is not proven to
+/// have read since the send ([`unread_since`]).
 ///
 /// # Why only `Connected`
 ///
@@ -409,6 +407,68 @@ fn terminate_wedged_socket(
         terminate();
     }
     wedged
+}
+
+/// What one relay's socket had done just before a send, to tell afterwards
+/// whether a connection task reads it.
+struct SocketMark {
+    url: RelayUrl,
+    stats: RelayConnectionStats,
+    dials: usize,
+    sent: usize,
+}
+
+impl SocketMark {
+    fn take(relay: &Relay) -> Self {
+        let stats = relay.stats().clone();
+        Self {
+            url: relay.url().clone(),
+            // Before `sent`, and read after it in `has_read`: a dial between the
+            // two readings then withholds the proof instead of faking one.
+            dials: stats.attempts(),
+            sent: stats.bytes_sent(),
+            stats,
+        }
+    }
+
+    /// Whether the socket is proven not wedged: it wrote since the mark and no
+    /// dial began since. Only a connection task writes (`nostr-relay-pool-0.44.3
+    /// inner.rs:829`), a wedge is a dial whose connection never got one, and
+    /// every dial counts itself before it connects (`:668`). A socket that died
+    /// after writing is not a wedge either: its own task leaves it dialable.
+    fn has_read(&self) -> bool {
+        self.stats.bytes_sent() > self.sent && self.stats.attempts() == self.dials
+    }
+}
+
+/// Marks each of `relay_urls` the pool holds; taken after the connect and
+/// before the send.
+async fn mark_sockets(client: &Client, relay_urls: &[RelayUrl]) -> Vec<SocketMark> {
+    let mut marks = Vec::with_capacity(relay_urls.len());
+    for url in relay_urls {
+        if let Ok(relay) = client.relay(url.as_str()).await {
+            marks.push(SocketMark::take(&relay));
+        }
+    }
+    marks
+}
+
+/// The relays of `relay_urls` whose socket is not proven to have read since its
+/// mark: the only ones a send may have found wedged. A socket wedged at its mark
+/// writes nothing and is always among them, and so is one dialled since. The
+/// one miss: two dials already under way at the mark, the second completing
+/// into a wedge as the first's connection dies. The next attempt's mark finds
+/// that socket silent.
+fn unread_since(relay_urls: &[RelayUrl], marks: &[SocketMark]) -> Vec<RelayUrl> {
+    relay_urls
+        .iter()
+        .filter(|url| {
+            !marks
+                .iter()
+                .any(|mark| mark.url == **url && mark.has_read())
+        })
+        .cloned()
+        .collect()
 }
 
 /// Frees every wedged publish target, so the NEXT send dials a live socket
@@ -1047,6 +1107,7 @@ impl RelayManager {
         // Add relays, connect, and wait for WebSocket handshakes.
         Self::add_relays_and_connect(client, relay_urls).await;
 
+        let marks = mark_sockets(client, relay_urls).await;
         // Taken before the send, so no answer to it precedes them.
         let mut heard = Vec::with_capacity(relay_urls.len());
         for url in relay_urls {
@@ -1068,7 +1129,7 @@ impl RelayManager {
         // Before either failure is propagated: a socket that swallowed this
         // event is precisely why a send times out, and the ladder's next
         // attempt is worth nothing unless it dials a live one.
-        recover_wedged_publish_sockets(client, relay_urls).await;
+        recover_wedged_publish_sockets(client, &unread_since(relay_urls, &marks)).await;
 
         let answers = heard
             .iter_mut()
@@ -1275,12 +1336,12 @@ impl RelayManager {
         let url = [Self::validate_single_relay_url(target)?];
         Self::register_publish_relays(&self.client, &url).await;
         let _no_fanout_call = hold_fanout_gates(&self.fanout_gates, &url).await;
-        let answered = if self
+        let connected = self
             .client
             .try_connect_relay(url[0].as_str(), CONNECTION_TIMEOUT)
-            .await
-            .is_err()
-        {
+            .await;
+        let marks = mark_sockets(&self.client, &url).await;
+        let answered = if connected.is_err() {
             SendAck::Unanswered
         } else if let Ok(relay) = self.client.relay(url[0].as_str()).await {
             match tokio::time::timeout(ack, relay.send_event(event)).await {
@@ -1295,7 +1356,7 @@ impl RelayManager {
         } else {
             SendAck::Unanswered
         };
-        recover_wedged_publish_sockets(&self.client, &url).await;
+        recover_wedged_publish_sockets(&self.client, &unread_since(&url, &marks)).await;
         Ok(answered)
     }
 
@@ -1314,12 +1375,15 @@ impl RelayManager {
                 .await
                 .is_err()
             {
-                return (url.to_string(), AckOutcome::Unanswered);
+                return (Vec::new(), (url.to_string(), AckOutcome::Unanswered));
             }
-            send_to_one(client, url, event, ack).await
+            let mark = mark_sockets(client, std::slice::from_ref(url)).await;
+            (mark, send_to_one(client, url, event, ack).await)
         });
-        let outcomes = futures::future::join_all(offers).await;
-        recover_wedged_publish_sockets(client, relay_urls).await;
+        let (marks, outcomes): (Vec<_>, Vec<_>) =
+            futures::future::join_all(offers).await.into_iter().unzip();
+        let marks: Vec<SocketMark> = marks.into_iter().flatten().collect();
+        recover_wedged_publish_sockets(client, &unread_since(relay_urls, &marks)).await;
         Self::fold_harvest(event, outcomes)
     }
 
@@ -1512,13 +1576,14 @@ impl RelayManager {
         // Add relays, connect, and wait for WebSocket handshakes.
         Self::add_relays_and_connect(client, relay_urls).await;
 
+        let marks = mark_sockets(client, relay_urls).await;
         let sends = relay_urls
             .iter()
             .map(|url| send_to_one(client, url, event, ack_timeout));
         let outcomes = futures::future::join_all(sends).await;
         // A silent relay is EITHER slow or holding this event unsent forever;
         // only the second is freed here, and only after the ack window closed.
-        recover_wedged_publish_sockets(client, relay_urls).await;
+        recover_wedged_publish_sockets(client, &unread_since(relay_urls, &marks)).await;
         let asked = outcomes
             .iter()
             .map(|(_, outcome)| matches!(outcome, AckOutcome::AuthRequired(_)))
@@ -1581,6 +1646,7 @@ impl RelayManager {
                     .await;
             });
             futures::future::join_all(connect_futures).await;
+            let marks = mark_sockets(&client, &relay_urls).await;
 
             // Publish with timeout
             match tokio::time::timeout(
@@ -1606,7 +1672,7 @@ impl RelayManager {
 
             // This path has no retry of its own, so the wedge it would leave
             // behind would be paid for by whatever publishes next.
-            recover_wedged_publish_sockets(&client, &relay_urls).await;
+            recover_wedged_publish_sockets(&client, &unread_since(&relay_urls, &marks)).await;
         });
 
         Ok(())
@@ -3033,6 +3099,9 @@ impl FanoutTransport {
         };
         let relay_urls = [url];
         RelayManager::register_publish_relays(&self.client, &relay_urls).await;
+        // MDK's client makes the dial, so a target it has to connect is never
+        // proven read here, and is judged by its queue alone.
+        let marks = mark_sockets(&self.client, &relay_urls).await;
         // Taken before the hand-over, so no answer to any attempt precedes it.
         let heard = self
             .client
@@ -3077,7 +3146,7 @@ impl FanoutTransport {
         {
             let _ = self.client.force_remove_relay(relay_urls[0].as_str()).await;
         }
-        recover_wedged_publish_sockets(&self.client, &relay_urls).await;
+        recover_wedged_publish_sockets(&self.client, &unread_since(&relay_urls, &marks)).await;
         outcome
     }
 }
@@ -6516,6 +6585,265 @@ mod tests {
                 .is_success(),
             "and freeing it must leave a target the very next publish reaches, \
              or the recovery trades a silent wedge for a dead relay",
+        );
+    }
+
+    /// Every way Haven itself hands the publish pool an event.
+    #[derive(Clone, Copy, Debug)]
+    enum SendPath {
+        Ladder,
+        ProfileLadder,
+        ProfileOffer,
+        Offer,
+        Location,
+        Background,
+    }
+
+    impl SendPath {
+        const ALL: [Self; 6] = [
+            Self::Ladder,
+            Self::ProfileLadder,
+            Self::ProfileOffer,
+            Self::Offer,
+            Self::Location,
+            Self::Background,
+        ];
+
+        /// Sends `event`; whether the relay took it, which the background path
+        /// does not say.
+        async fn send(self, manager: &RelayManager, event: &Event, relays: &[String]) -> bool {
+            let sent = match self {
+                Self::Ladder => manager.publish_event(event, relays).await,
+                Self::ProfileLadder => manager.publish_profile_event(event, relays).await,
+                Self::ProfileOffer => manager.offer_profile_event(event, relays).await,
+                Self::Location => manager.publish_location_event(event, relays).await,
+                Self::Offer => {
+                    return manager
+                        .offer_event_to(event, &relays[0], OFFER_ACK_TIMEOUT)
+                        .await
+                        .expect("a loopback relay may be dialled")
+                        == SendAck::Accepted;
+                }
+                Self::Background => {
+                    return manager
+                        .publish_event_background(event.clone(), relays)
+                        .is_ok();
+                }
+            };
+            sent.is_ok_and(|result| result.is_success())
+        }
+    }
+
+    /// A read that goes out as a publish to the same relay ends gets its whole
+    /// answer: the publish does not take the read's unread REQ for a wedge and
+    /// close the socket under it. A maintenance probe cut so reads as no
+    /// answer, and the relay is sent again a list it already serves.
+    ///
+    /// Single-threaded, and the read and the publish share one task that polls
+    /// the read first: the relay's `OK` wakes both, so the REQ is queued, and
+    /// the connection task has had no turn to read it, when the publish looks.
+    /// The background path sends from a task of its own, so its order is the
+    /// scheduler's: the read runs in a spawned task, which a runtime's root
+    /// future is not queued with, and on a socket already open, since a dial
+    /// would put the send's wait ahead of the read's. Every other path starts
+    /// cold, so its mark has to follow the dial.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_publish_never_cuts_a_read_that_starts_as_it_ends() {
+        let paths = async {
+            for path in SendPath::ALL {
+                let relay = ScriptedRelay::start();
+                relay.serve_kept();
+                let relays = [relay.url().to_string()];
+                let manager = RelayManager::new();
+                let url = RelayUrl::parse(relay.url()).expect("loopback url");
+                RelayManager::register_publish_relays(&manager.client, &[url]).await;
+                let mut notifications = manager
+                    .client
+                    .relay(relay.url())
+                    .await
+                    .expect("just registered")
+                    .notifications();
+                if matches!(path, SendPath::Background) {
+                    manager
+                        .client
+                        .try_connect_relay(relay.url(), wait_budget(30))
+                        .await
+                        .expect("the relay is up");
+                }
+                let event = throwaway_note("acknowledged");
+
+                let read = async {
+                    assert!(
+                        await_ok_for(&mut notifications, event.id, wait_budget(30)).await,
+                        "{path:?}: the relay is up",
+                    );
+                    manager
+                        .fetch_events_per_relay(Filter::new().id(event.id).limit(1), &relays)
+                        .await
+                        .expect("never errs")
+                        .remove(0)
+                };
+                let (answer, accepted) =
+                    futures::future::join(read, path.send(&manager, &event, &relays)).await;
+
+                assert!(accepted, "{path:?}: the relay took the event");
+                assert!(
+                    answer.drained && answer.events == [event],
+                    "{path:?}: a healthy socket was closed under a read: that relay \
+                 now counts as not having answered",
+                );
+            }
+        };
+        tokio::spawn(paths).await.expect("every path passes");
+    }
+
+    /// A relay client whose publish the relay answers, and beside which
+    /// another caller's REQ is queued before the transport looks.
+    struct AnswersBesideARead(Relay);
+
+    #[async_trait::async_trait]
+    impl NostrRelayClient for AnswersBesideARead {
+        async fn subscribe(
+            &self,
+            _: transport_nostr_adapter::NostrSubscription,
+        ) -> Result<(), cgka_traits::TransportAdapterError> {
+            Err(cgka_traits::TransportAdapterError::Closed)
+        }
+
+        async fn unsubscribe(
+            &self,
+            _: transport_nostr_adapter::NostrSubscription,
+        ) -> Result<(), cgka_traits::TransportAdapterError> {
+            Err(cgka_traits::TransportAdapterError::Closed)
+        }
+
+        async fn unsubscribe_account(
+            &self,
+            _: &cgka_traits::MemberId,
+        ) -> Result<(), cgka_traits::TransportAdapterError> {
+            Err(cgka_traits::TransportAdapterError::Closed)
+        }
+
+        async fn publish_event(
+            &self,
+            endpoints: &[TransportEndpoint],
+            _event: &transport_nostr_peeler::NostrTransportEvent,
+            _required_acks: usize,
+        ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
+        {
+            self.0
+                .send_event(&throwaway_note("acknowledged"))
+                .await
+                .expect("the relay is up");
+            self.0
+                .send_msg(ClientMessage::req(
+                    SubscriptionId::new("another caller's"),
+                    vec![Filter::new().kind(Kind::TextNote).limit(1)],
+                ))
+                .expect("the pool accepts the send");
+            assert_eq!(self.0.queue(), 1, "nothing has read the REQ yet");
+            Ok(transport_nostr_adapter::NostrPublishOutcome::accepted(
+                endpoints.iter().cloned(),
+            ))
+        }
+    }
+
+    /// The same promise on the fanout transport, whose send is MDK's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fanout_publish_never_cuts_a_read_that_starts_as_it_ends() {
+        let relay = ScriptedRelay::start();
+        let manager = RelayManager::new();
+        assert!(matches!(
+            fanned_out(&manager.fanout_transport(), relay.url()).await,
+            FanoutTargetOutcome::Accepted
+        ));
+        let socket = manager
+            .client
+            .relay(relay.url())
+            .await
+            .expect("the publish registered the relay");
+
+        let beside = FanoutTransport {
+            client: manager.client.clone(),
+            relay_client: Arc::new(AnswersBesideARead(socket.clone())),
+            gates: FanoutGates::default(),
+            clock: device_clock(),
+            signer: None,
+        };
+        assert!(matches!(
+            fanned_out(&beside, relay.url()).await,
+            FanoutTargetOutcome::Accepted
+        ));
+        assert_eq!(
+            socket.status(),
+            PoolRelayStatus::Connected,
+            "a fanout publish closed a healthy socket under another caller's REQ",
+        );
+    }
+
+    /// What proves a socket is read, and what does not: bytes written since
+    /// the mark do, silence does not, and a dial since the mark withdraws the
+    /// proof, because the bytes may be the previous connection's and the new
+    /// one the wedge.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_bytes_written_with_no_dial_since_prove_a_socket_is_read() {
+        let relay = ScriptedRelay::start();
+        relay.on_publish(|event| {
+            if event.content == "hang up" {
+                Verdict::HangUp
+            } else {
+                Verdict::Keep
+            }
+        });
+        let relays = [relay.url().to_string()];
+        let relay_urls = [RelayUrl::parse(relay.url()).expect("loopback url")];
+        let manager = RelayManager::new();
+        manager
+            .publish_event(&throwaway_note("opens the socket"), &relays)
+            .await
+            .expect("the relay is up");
+
+        let marks = mark_sockets(&manager.client, &relay_urls).await;
+        assert!(
+            unread_since(&relay_urls, &marks) == relay_urls,
+            "a socket that wrote nothing since its mark may be wedged: skipping \
+             it would leave the wedge in place for good",
+        );
+        assert!(
+            unread_since(&relay_urls, &[]) == relay_urls,
+            "a relay the pool did not hold at the mark is not proven either",
+        );
+
+        let socket = manager
+            .client
+            .relay(relay.url())
+            .await
+            .expect("the publish registered the relay");
+        socket
+            .send_event(&throwaway_note("read"))
+            .await
+            .expect("the relay is up");
+        assert!(
+            unread_since(&relay_urls, &marks).is_empty(),
+            "the socket wrote the event, so something reads it",
+        );
+
+        let mut notifications = socket.notifications();
+        socket
+            .send_msg(ClientMessage::event(throwaway_note("hang up")))
+            .expect("the pool accepts the send");
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(30)).await,
+            Some(PoolRelayStatus::Terminated),
+        );
+        socket
+            .try_connect(wait_budget(30))
+            .await
+            .expect("the relay takes a second connection");
+        assert!(
+            unread_since(&relay_urls, &marks) == relay_urls,
+            "the bytes were the first connection's: they prove nothing about \
+             the one dialled since, which is where a wedge is made",
         );
     }
 
