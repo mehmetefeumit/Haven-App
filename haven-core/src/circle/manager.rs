@@ -55,7 +55,7 @@ use crate::relay::fanout::DriveMode;
 use crate::relay::fanout::{
     CircleRows, PollOutcome, Publishing, RecoveryCause, RoutingClaim, RowsUnread,
 };
-use crate::relay::runtime_transport::SendsLatch;
+use crate::relay::runtime_transport::{BackgroundSends, SendsLatch};
 use crate::relay::{RelayManager, VerifiedEvent};
 use std::future::Future;
 use std::pin::Pin;
@@ -4717,6 +4717,15 @@ pub enum RepairOutcome {
     Refused,
 }
 
+/// What the hold a leave is carried on in may send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveHold {
+    /// The app is in front: everything.
+    Foreground,
+    /// A background plane: what it read it may.
+    Background(BackgroundSends),
+}
+
 /// What a foreground drive did.
 ///
 /// No `Debug`: what it replayed names circles.
@@ -5326,7 +5335,8 @@ impl CircleManager {
 
     /// The user's press of Leave, in one full hold: see [`Self::leave_in`].
     /// Pressed again, a leave no relay can hold yet
-    /// ([`Publishing::leave_unsent`]) is given its whole bound anew.
+    /// ([`Publishing::leave_unsent`]) is given its whole bound anew. Never
+    /// the way to carry a leave on ([`Self::resume_leave_driven`]).
     ///
     /// # Errors
     ///
@@ -5354,6 +5364,48 @@ impl CircleManager {
             }
         }
         self.set_consents_out(Vec::new());
+        drop(d);
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        outcome
+    }
+
+    /// Carries on the leave of `group` the user asked for, in one hold of
+    /// its own: see [`Self::leave_in`]. It asks for no leave itself
+    /// ([`LeaveStatus::NotLeaving`] when none stands) and ends no accept: one
+    /// made after the leave is the later choice, and ends the leave here as
+    /// it does in a drive.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no hold can be taken;
+    /// [`CircleError::ForegroundOnly`] in a background hold that may not send
+    /// while MDK or a successor has still to be asked: nothing is asked and
+    /// nothing of the leave is forgotten; and as [`Self::leave_in`].
+    pub async fn resume_leave_driven(
+        &self,
+        group: &GroupId,
+        now_ms: u64,
+        hold: DriveHold,
+    ) -> Result<LeaveOutcome> {
+        let mut d = match hold {
+            DriveHold::Foreground => self.full_hold().await?,
+            DriveHold::Background(sends) => self
+                .host
+                .drive_background(sends)
+                .await
+                .map_err(|_| CircleError::EngineHeld)?,
+        };
+        self.forget_left_groups(&mut d);
+        let outcome = if self.storage.has_leave_intent(group)? {
+            self.leave_in(&mut d, group, now_ms).await
+        } else {
+            Ok(LeaveOutcome {
+                status: LeaveStatus::NotLeaving,
+                retry_after_ms: None,
+                clock_rejected: None,
+            })
+        };
         drop(d);
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
@@ -10956,6 +11008,130 @@ mod send_tests {
         assert_eq!(of_kind(&relay, Kind::MlsGroupMessage) - before, 3);
     }
 
+    // ---------- A leave carried on ----------
+
+    /// A background hold whose sends the user's choices allow, or not.
+    const fn background(permitted: bool) -> DriveHold {
+        DriveHold::Background(BackgroundSends {
+            permitted,
+            window: None,
+            epoch: 0,
+        })
+    }
+
+    async fn carried_on(
+        manager: &CircleManager,
+        group: &GroupId,
+        now_ms: u64,
+        hold: DriveHold,
+    ) -> Result<LeaveStatus> {
+        manager
+            .resume_leave_driven(group, now_ms, hold)
+            .await
+            .map(|outcome| outcome.status)
+    }
+
+    /// Carrying on leaves alone a circle nobody asked to leave: nothing is
+    /// marked, nothing is sent and it goes on sharing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn carrying_on_starts_no_leave() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let offered = relay.offers();
+
+        for hold in [DriveHold::Foreground, background(true), background(false)] {
+            assert_eq!(
+                carried_on(&alice.manager, &group, NOW_MS, hold)
+                    .await
+                    .expect("answered"),
+                LeaveStatus::NotLeaving
+            );
+        }
+
+        assert!(!leaving(&alice.manager, &group));
+        assert_eq!(relay.offers(), offered);
+        assert!(!held_as_leaving(&alice.manager, &group).await);
+    }
+
+    /// A background hold that may not send forgets nothing of a leave that
+    /// still waits for its hand-over, however long ago it was asked, and
+    /// does not end it: the next foreground drive hands the circle over and
+    /// asks to leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_carry_on_keeps_a_hand_over_for_the_next_foreground_drive() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let him = bob.keys.public_key();
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        assert_eq!(
+            asked_to_leave(&alice.manager, &group, NOW_MS).await,
+            LeaveStatus::Pending,
+            "premise: the relay took no hand-over"
+        );
+        let (alice, window) = restarted_a_minute_on(alice);
+        relay.on_publish(|_| Verdict::Keep);
+        let offered = relay.offers();
+
+        for now_ms in [NOW_MS, NOW_MS + 25 * HOUR_MS] {
+            assert!(matches!(
+                carried_on(&alice.manager, &group, now_ms, background(false)).await,
+                Err(CircleError::ForegroundOnly)
+            ));
+            assert_eq!(relay.offers(), offered, "something was sent");
+            assert_eq!(kept(&alice.manager, &group), Some(him));
+            assert!(held_as_leaving(&alice.manager, &group).await);
+        }
+
+        let _drive = driven_at(&alice.manager, NOW_MS).await;
+        assert!(admins(&alice.manager, &group).contains(&him.to_bytes()));
+        assert!(alice
+            .manager
+            .host()
+            .drive()
+            .await
+            .expect("a hold")
+            .leave_in_progress(&group)
+            .expect("read"));
+        window.advance_ms(60_000);
+        let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+        assert_eq!(drive.left.len(), 1);
+    }
+
+    /// Past its bound a leave is ended by a background hold the user's
+    /// choices let send, once it has asked the relay, and by no other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_background_hold_that_may_send_ends_a_leave_past_its_bound() {
+        let relay = ScriptedRelay::start();
+        let (alice, _bob, group) = no_admin(&[&relay]).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        assert_eq!(
+            asked_to_leave(&alice.manager, &group, NOW_MS).await,
+            LeaveStatus::Pending,
+            "premise: no relay answered"
+        );
+        let alice = restarted(alice);
+        let past = NOW_MS + 25 * HOUR_MS;
+
+        assert_eq!(
+            carried_on(&alice.manager, &group, past, background(false))
+                .await
+                .expect("answered"),
+            LeaveStatus::Pending
+        );
+        assert!(held_as_leaving(&alice.manager, &group).await);
+        let offered = relay.offers();
+        assert_eq!(
+            carried_on(&alice.manager, &group, past, background(true))
+                .await
+                .expect("answered"),
+            LeaveStatus::Completed
+        );
+        assert!(relay.offers() > offered, "ended with the relay not tried");
+        assert_eq!(rows(&alice.manager), 0);
+    }
+
     // ---------- Leaving a circle that has ended ----------
 
     /// How a circle ended for everyone in it.
@@ -12857,6 +13033,43 @@ mod receive_tests {
         driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
         assert!(relay.offers() > offered);
         assert!(gone(&bob.manager, &group));
+    }
+
+    /// An accept made after the leave is the later choice whoever carries the
+    /// leave on, and in whichever hold: the leave ends and the circle stands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_made_after_a_leave_survives_its_carry_on() {
+        use crate::relay::runtime_transport::BackgroundSends;
+        for hold in [
+            DriveHold::Foreground,
+            DriveHold::Background(BackgroundSends {
+                permitted: false,
+                window: None,
+                epoch: 0,
+            }),
+        ] {
+            let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+            bob.manager
+                .accept_and_die_for_test(&wrap.id)
+                .await
+                .expect("joined");
+            let bob = restarted(bob);
+            assert!(
+                bob.manager.leave_intent_at(&group).expect("read").is_some(),
+                "premise: the accept did not live to end the leave"
+            );
+
+            let carried = bob
+                .manager
+                .resume_leave_driven(&group, NOW_MS + 1_000, hold)
+                .await
+                .expect("answered");
+
+            assert_eq!(carried.status, LeaveStatus::NotLeaving);
+            assert!(bob.manager.leave_intent_at(&group).expect("read").is_none());
+            bob.manager.recover_owed_outputs().await;
+            assert!(shares(&bob, &group).await, "the accept was undone");
+        }
     }
 
     // ---------- The member directory ----------

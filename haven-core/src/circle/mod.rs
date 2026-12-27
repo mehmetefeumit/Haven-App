@@ -61,7 +61,7 @@ pub use location_pool::{
 pub use manager::CIRCLES_DB_FILENAME;
 pub use manager::{
     CircleCreated, CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile,
-    ForegroundDrive, RepairOutcome,
+    DriveHold, ForegroundDrive, RepairOutcome,
 };
 pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
