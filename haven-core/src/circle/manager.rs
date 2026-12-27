@@ -4726,6 +4726,18 @@ pub enum DriveHold {
     Background(BackgroundSends),
 }
 
+/// A circle whose leave ended, by both ids it had: its row is gone, and
+/// nothing maps one to the other any more.
+///
+/// No `Debug`: each names the circle.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LeftCircle {
+    /// Its MLS group.
+    pub group: GroupId,
+    /// The routing id its row named last.
+    pub nostr_group_id: [u8; 32],
+}
+
 /// What a foreground drive did.
 ///
 /// No `Debug`: what it replayed names circles.
@@ -4733,7 +4745,7 @@ pub struct ForegroundDrive {
     /// What the drive's resume did.
     pub resumed: ResumeOutcome,
     /// The circles whose leave ended in this drive.
-    pub left: Vec<GroupId>,
+    pub left: Vec<LeftCircle>,
     /// The re-invites MDK owed, and what became of each.
     pub reinvited: Vec<Reinvite>,
 }
@@ -5495,7 +5507,7 @@ impl CircleManager {
 
     /// Carries on every leave this device asked for and has not ended: each
     /// row marked leaving. The circles whose leave ended.
-    async fn resume_leaves(&self, d: &mut Drive<'_>, now_ms: u64) -> Vec<GroupId> {
+    async fn resume_leaves(&self, d: &mut Drive<'_>, now_ms: u64) -> Vec<LeftCircle> {
         let mut left = Vec::new();
         for circle in self.storage.get_all_circles().unwrap_or_default() {
             let group = circle.mls_group_id;
@@ -5503,7 +5515,10 @@ impl CircleManager {
                 continue;
             }
             match self.leave_in(d, &group, now_ms).await {
-                Ok(outcome) if outcome.status == LeaveStatus::Completed => left.push(group),
+                Ok(outcome) if outcome.status == LeaveStatus::Completed => left.push(LeftCircle {
+                    group,
+                    nostr_group_id: circle.nostr_group_id,
+                }),
                 Ok(_) => {}
                 Err(e) => log::debug!("a leave was not carried on: {}", e.code()),
             }
@@ -11130,6 +11145,22 @@ mod send_tests {
         );
         assert!(relay.offers() > offered, "ended with the relay not tried");
         assert_eq!(rows(&alice.manager), 0);
+    }
+
+    /// A drive names each circle whose leave ended by both ids it had, the
+    /// routing id as its row held it before it went.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_names_a_left_circle_by_the_routing_id_its_row_held() {
+        let relay = ScriptedRelay::start();
+        let (alice, _bob, group) = no_admin(&[&relay]).await;
+        let _asked = asked_to_leave(&alice.manager, &group, NOW_MS).await;
+
+        let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+
+        assert_eq!(rows(&alice.manager), 0, "premise: its row is gone");
+        assert_eq!(drive.left.len(), 1);
+        assert!(drive.left.iter().all(|left| left.group == group));
+        assert_eq!(drive.left[0].nostr_group_id, ROUTING);
     }
 
     // ---------- Leaving a circle that has ended ----------
