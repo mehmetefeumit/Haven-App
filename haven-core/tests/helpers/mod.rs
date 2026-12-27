@@ -776,8 +776,6 @@ pub struct BalkyNotes {
     pub removal_targets: std::sync::Mutex<Vec<haven_core::nostr::mls::types::MemberId>>,
 }
 
-impl haven_core::nostr::mls::KeptInput for BalkyNotes {}
-
 impl haven_core::nostr::mls::CommitNotes for BalkyNotes {
     fn set_removes_nobody(&self, _: &GroupId, _: bool) -> bool {
         true

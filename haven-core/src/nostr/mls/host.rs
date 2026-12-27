@@ -197,7 +197,8 @@ pub enum SealHeld {
     /// An [`UnsentRemoval`] stands, or the store could not say.
     RemovalUnsent,
     /// The runtime holds input for the circle it has not taken in (Security
-    /// Rule 12), or could not say.
+    /// Rule 12), or Haven input an earlier version kept (`T-UPGRADE-ONLY`),
+    /// or either could not say.
     StoredInput,
 }
 
@@ -1555,7 +1556,7 @@ impl Receive<'_> {
         if owed_removal(&*self.rt, &self.host.store, group).map_or(true, |owed| owed.is_some()) {
             return Err(SealHeld::RemovalUnsent);
         }
-        if holds_stored_input(&mut self.rt, group) {
+        if holds_stored_input(&mut self.rt, group) || self.host.notes.keeps_input(group) {
             return Err(SealHeld::StoredInput);
         }
         // The open's pass misses what a resolution leaves unread in this
@@ -1925,7 +1926,6 @@ pub mod tests {
     use crate::nostr::mls::commit_notes::{
         AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget, RestageWait,
     };
-    use crate::nostr::mls::kept_input::KeptInput;
     use crate::nostr::mls::open::TestOpening;
     use crate::nostr::mls::reads::{CommitStanding, EngineRecovery};
     use crate::nostr::mls::storage::{
@@ -4370,8 +4370,6 @@ pub mod tests {
         unwritten: AtomicBool,
         pub unkept: AtomicBool,
     }
-
-    impl KeptInput for UnreadTargets {}
 
     impl CommitNotes for UnreadTargets {
         fn set_removes_nobody(&self, group: &GroupId, known: bool) -> bool {

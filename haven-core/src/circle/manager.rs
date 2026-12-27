@@ -32,6 +32,7 @@ use super::error::{CircleError, Result};
 use super::leave::{plan_leave, LeavePlan};
 use super::rotation::{rotation_decision, RotationDecision, RotationInputs, SkipReason};
 use super::storage::{CircleStorage, PriorRouting};
+use super::storage_kept_input::KeptInput;
 use super::storage_member_directory::DirectoryTier;
 use super::storage_relay_floor::INBOX_FLOOR_KEY;
 use super::types::{
@@ -295,6 +296,9 @@ pub struct CircleManager {
     /// What the session's open handed back is still to be taken in
     /// ([`Self::recover_owed_outputs`]): asked for, and not yet done.
     recovery_owed: AtomicBool,
+    /// Input an earlier version kept may still be on record: cleared by the
+    /// first read that finds none ([`Self::hand_over_kept_input`]).
+    kept_input_owed: AtomicBool,
     /// The invitations whose accept the leave in progress has ended
     /// ([`Self::leave_circle_driven`]); empty outside one.
     consents_out: Mutex<Vec<EventId>>,
@@ -448,6 +452,7 @@ impl CircleManager {
             directory_lock: tokio::sync::Mutex::new(()),
             directory_flight: Mutex::new(DirectoryFlight::default()),
             held_at_open,
+            kept_input_owed: AtomicBool::new(true),
             held_polled_back: std::sync::atomic::AtomicBool::new(held_at_open == 0),
             nip42_signer: Arc::new(crate::relay::nip42::Nip42Signer::new(keys)),
             own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
@@ -3309,6 +3314,103 @@ impl CircleManager {
         } else {
             self.recover_if_owed().await;
         }
+        self.hand_over_kept_input().await;
+    }
+
+    /// Hands the engine every event an earlier version kept for it, circle
+    /// by circle, and ends each one the engine answered for: before a
+    /// plane's own hold, so what a relay serves meets them already read. A
+    /// device that keeps none pays one read a session.
+    ///
+    /// Upgrade-only (`T-UPGRADE-ONLY`). Made in a hold that stages nothing.
+    /// An event stays, and no location is sealed for its circle, while no
+    /// hold is to be had, the circle cannot be read or the engine kept
+    /// nothing of it; it is asked again here and at the next open.
+    async fn hand_over_kept_input(&self) {
+        if !self.kept_input_owed.load(Ordering::Acquire) {
+            return;
+        }
+        let kept = match self.storage.kept_input() {
+            Ok(kept) => kept,
+            Err(e) => {
+                log::warn!("the kept input was not read: {}", e.code());
+                return;
+            }
+        };
+        if kept.is_empty() {
+            self.kept_input_owed.store(false, Ordering::Release);
+            return;
+        }
+        let Ok((mut rx, owed)) =
+            crate::relay::retick::plane_hold(&self.host, &self.receive, DriveMode::FinishOnly)
+                .await
+        else {
+            return;
+        };
+        let mut events = owed.events;
+        let mut circles: Vec<(GroupId, Vec<KeptInput>)> = Vec::new();
+        for row in kept {
+            match circles.iter_mut().find(|(group, _)| *group == row.group) {
+                Some((_, rows)) => rows.push(row),
+                None => circles.push((row.group.clone(), vec![row])),
+            }
+        }
+        for (group, rows) in circles {
+            events.extend(self.hand_over_kept_for(&mut rx, &group, rows).await);
+        }
+        drop(self.persist(&mut rx, &events));
+        drop(rx);
+        if let Some(mode) = DirectoryReconcile::for_group_events(&events) {
+            self.reconcile_member_directory_best_effort(mode).await;
+        }
+    }
+
+    /// [`Self::hand_over_kept_input`] for `group`'s `rows`: what the engine
+    /// handed back.
+    async fn hand_over_kept_for(
+        &self,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+        rows: Vec<KeptInput>,
+    ) -> Vec<GroupEvent> {
+        match rx.group_record(group) {
+            Ok(_) => {}
+            // The device holds no such circle: nothing could read these.
+            Err(
+                AccountError::Session(SessionError::Engine(EngineError::Storage(
+                    StorageError::NotFound,
+                )))
+                | AccountError::Engine(EngineError::Storage(StorageError::NotFound)),
+            ) => {
+                for row in rows {
+                    self.storage.end_kept_input(&row.event_id);
+                }
+                return Vec::new();
+            }
+            // Quarantined, or unread: the engine could not judge them now.
+            Err(_) => return Vec::new(),
+        }
+        let mut signed = Vec::new();
+        for row in rows {
+            if let Ok(event) = Event::from_json(&row.event) {
+                signed.push(event);
+            } else if EventId::from_slice(&row.event_id)
+                .is_ok_and(|id| self.receive.owe_refetch(group, id))
+            {
+                self.storage.end_kept_input(&row.event_id);
+            }
+        }
+        let mut events = Vec::new();
+        for (_, event) in crate::nostr::mls::order_for_ingest(rx, &self.receive, group, signed) {
+            let id = event.id;
+            let answer =
+                crate::nostr::mls::ingest_kept(rx, &self.host, &self.receive, group, event).await;
+            events.extend(answer.events);
+            if answer.ends {
+                self.storage.end_kept_input(id.as_bytes());
+            }
+        }
+        events
     }
 
     /// Whether a plane's maintenance pass may run in the hold `rx`:
@@ -15383,6 +15485,376 @@ mod receive_tests {
 
         assert_eq!(swept.disposed_messages, 0);
         assert_eq!(stored_in(&alice, &group, MessageState::Retryable), 1);
+    }
+
+    // ---------- Input an earlier version kept ----------
+
+    /// `event` kept for `group` as an earlier version kept one.
+    fn keeps(device: &Device, group: &GroupId, event: &Event) {
+        device.manager.storage.plant_kept_input(
+            group,
+            event.id.as_bytes(),
+            event.tags.expiration().is_none(),
+            &event.as_json(),
+        );
+    }
+
+    fn kept_rows(device: &Device) -> usize {
+        device.manager.storage.kept_input().expect("read").len()
+    }
+
+    /// What a plane does before its own hold.
+    async fn plane_starts(device: &Device) {
+        device.manager.recover_open_outputs().await;
+    }
+
+    /// `device`'s circle advanced past MDK's convergence window.
+    async fn settles(device: &Device, group: &GroupId) {
+        device.window.advance_ms(10_000);
+        let mut rx = device
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let advanced = device
+            .manager
+            .receive_state()
+            .advance(
+                &mut rx,
+                device.manager.host(),
+                group,
+                Duration::from_secs(5),
+            )
+            .await;
+        drop(rx);
+        assert!(matches!(advanced, Ok(Ok(_))), "premise: advanced");
+    }
+
+    fn epoch_of(device: &Device, group: &GroupId) -> u64 {
+        device
+            .manager
+            .host()
+            .read_groups(|groups| groups.epoch(group))
+            .expect("the epoch is read")
+    }
+
+    fn members(device: &Device, group: &GroupId) -> usize {
+        device
+            .manager
+            .host()
+            .read_groups(|groups| groups.member_pubkeys(group))
+            .expect("the roster is read")
+            .len()
+    }
+
+    /// Whether `device` seals a location for `group` when it is asked to.
+    async fn seals(device: &Device, group: &GroupId) -> bool {
+        let sealed = device
+            .manager
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .await
+            .expect("answered");
+        match sealed.seal {
+            LocationSeal::Sealed { .. } => true,
+            LocationSeal::Deferred(SendHeld::StoredInput) => false,
+            LocationSeal::Deferred(_) => panic!("held by something else"),
+        }
+    }
+
+    fn mls_store(device: &Device) -> (std::path::PathBuf, storage_sqlite::SqlCipherKey) {
+        use crate::nostr::mls::StorageConfig;
+        (
+            StorageConfig::new(device.dir.path()).database_path(),
+            StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+        )
+    }
+
+    /// A commit an earlier version kept is applied by the first plane of the
+    /// next open, with no relay asked for it, and its row is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_commit_is_applied_at_the_next_open() {
+        let (alice, bob, relay, group) = pair().await;
+        let commit = relay_change(&alice, &relay, &group).await;
+        keeps(&bob, &group, &commit);
+        let bob = restarted(bob);
+        let before = epoch_of(&bob, &group);
+
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 0);
+        settles(&bob, &group).await;
+
+        assert_eq!(epoch_of(&bob, &group), before + 1);
+    }
+
+    /// While an event stands kept the circle seals no location, the card
+    /// says why, and both end with it; the location it carried is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_location_is_stored_and_holds_the_circles_sends_until_then() {
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        keeps(&bob, &group, &fix);
+        let bob = restarted(bob);
+        assert!(!seals(&bob, &group).await);
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::StoredInput
+        );
+        assert_eq!(kept_rows(&bob), 1, "premise: nothing asked yet");
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), [alice.hex()]);
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::Nothing
+        );
+        assert!(seals(&bob, &group).await);
+    }
+
+    /// What was kept for a circle this device no longer holds ends, and the
+    /// engine is asked nothing: a location it could read is not read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_kept_for_a_circle_no_longer_held_ends_unasked() {
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        keeps(&bob, &GroupId::new(vec![0x77; 16]), &fix);
+        let bob = restarted(bob);
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        assert!(stored_senders(&bob.manager, &ROUTING).is_empty());
+    }
+
+    /// An event the engine erred on with no record of it stays, and holds
+    /// the circle's sends; the next open asks again and it is taken in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_event_the_store_failed_on_is_asked_again_at_the_next_open() {
+        use crate::nostr::mls::storage::set_new_stored_message_fault_naming_for_test;
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        keeps(&bob, &group, &fix);
+        let (db, key) = mls_store(&bob);
+        let failing = |armed| {
+            set_new_stored_message_fault_naming_for_test(&db, &key, fix.id.as_bytes(), armed)
+                .expect("the fault");
+        };
+        failing(true);
+        let bob = restarted(bob);
+
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 1);
+        assert!(stored_senders(&bob.manager, &ROUTING).is_empty());
+        assert!(!seals(&bob, &group).await);
+
+        failing(false);
+        let bob = restarted(bob);
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), [alice.hex()]);
+    }
+
+    /// A circle the engine cannot answer for — its records unreadable, or
+    /// quarantined — is held, not gone: what was kept for it stays until it
+    /// can be read again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_kept_for_a_circle_that_cannot_be_read_stays_until_it_can() {
+        use crate::nostr::mls::storage::set_group_read_fault_for_test;
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        keeps(&bob, &group, &fix);
+
+        let bob = restarted_set_aside(bob, &group);
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 1, "quarantined");
+
+        let bob = restarted_put_back(bob);
+        let (db, key) = mls_store(&bob);
+        set_group_read_fault_for_test(&db, &key, true).expect("the fault");
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 1, "unreadable");
+
+        set_group_read_fault_for_test(&db, &key, false).expect("the fault");
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 0);
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), [alice.hex()]);
+    }
+
+    /// A device that keeps nothing takes no hold for it, and reads once: a
+    /// row that appears after that read is not looked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_keeps_nothing_reads_once_and_takes_no_hold() {
+        use futures::FutureExt as _;
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        let bob = restarted(bob);
+        let hold = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let asks = || bob.manager.hand_over_kept_input().now_or_never().is_some();
+
+        assert!(asks(), "an empty table waited for a hold");
+        keeps(&bob, &group, &fix);
+        assert!(asks(), "read a second time");
+        drop(hold);
+
+        let bob = restarted(bob);
+        let hold = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        assert!(
+            bob.manager.hand_over_kept_input().now_or_never().is_none(),
+            "premise: with an event kept, a hold is asked for"
+        );
+        drop(hold);
+    }
+
+    /// Of what was kept at one epoch, a proposal meets the engine before the
+    /// commit that commits it, though the commit was kept first: the member
+    /// who left is out (`T-COMMIT-BEFORE-PROPOSAL`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_proposal_goes_before_the_commit_kept_ahead_of_it() {
+        let (alice, bob, carol) = (device(), device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob, &carol]).await;
+        let _circle = joins(&bob, &welcomes[0]).await;
+        let _circle = joins(&carol, &welcomes[1]).await;
+        let proposal = carol
+            .manager
+            .propose_leave(&group)
+            .await
+            .expect("asked")
+            .expect("a proposal");
+        let before = messages(&relay).len();
+        let _taken = taken_in_as(&alice, &group, &proposal, DriveMode::Full).await;
+        alice.window.advance_ms(60_000);
+        alice.uptime.advance(Duration::from_mins(1));
+        driven(&alice, NOW_MS).await;
+        let sent = messages(&relay).split_off(before);
+        assert_eq!(sent.len(), 1, "premise: her leave is committed");
+        assert_eq!(members(&alice, &group), 2, "premise");
+        keeps(&bob, &group, &sent[0]);
+        keeps(&bob, &group, &proposal);
+        let bob = restarted(bob);
+
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 0);
+        settles(&bob, &group).await;
+
+        assert_eq!(members(&bob, &group), 2);
+        assert_eq!(epoch_of(&bob, &group), epoch_of(&alice, &group));
+    }
+
+    /// An event nobody in the circle could have sealed, large, so that few
+    /// fill what the engine keeps of them.
+    fn undecryptable() -> Event {
+        use base64::Engine as _;
+        use nostr::prelude::{EventBuilder, FinalizeEvent as _, Tag};
+        let mut bytes = vec![0u8; 1 << 20];
+        OsRng.fill_bytes(&mut bytes);
+        EventBuilder::new(
+            Kind::MlsGroupMessage,
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        )
+        .tags([Tag::custom("h", [hex::encode(ROUTING)])])
+        .finalize(&Keys::generate())
+        .expect("signed")
+    }
+
+    /// An event the engine has no room for keeps its row, holds the circle's
+    /// sends and is owed a refetch by id (Security Rule 12); once there is
+    /// room it is taken in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_event_the_engine_has_no_room_for_stays_and_is_owed_a_refetch() {
+        use crate::nostr::mls::types::IngestOutcome;
+        use cgka_engine::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
+        let (_alice, bob, _relay, group) = pair().await;
+        for filled in 0.. {
+            let mut rx = bob
+                .manager
+                .host()
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let answer = ingest(
+                &mut rx,
+                bob.manager.host(),
+                bob.manager.receive_state(),
+                &VerifiedEvent::from_local(undecryptable()),
+                TransportDeliveryPlane::Group,
+                false,
+            )
+            .await;
+            drop(rx);
+            let Ok(ScreenedIngest::Ingested(ingested)) = answer else {
+                panic!("the engine answers");
+            };
+            if matches!(ingested.outcome, IngestOutcome::ResourceRefused { .. }) {
+                break;
+            }
+            assert!(
+                filled <= MAX_PEEL_DEFERRED_BYTES_PER_GROUP >> 20,
+                "the engine never ran out of room"
+            );
+        }
+        let kept = undecryptable();
+        keeps(&bob, &group, &kept);
+        let bob = restarted(bob);
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 1);
+        assert!(bob
+            .manager
+            .receive_state()
+            .refused_owes(&group)
+            .contains(&kept.id));
+        assert!(!seals(&bob, &group).await);
+
+        let store = bob.manager.host().store();
+        for held in store.list_messages(&group, EpochId(0)).expect("listed") {
+            store.delete_message(&held.id).expect("room is made");
+        }
+        let bob = restarted(bob);
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        assert_eq!(stored_in(&bob, &group, MessageState::PeelDeferred), 1);
+    }
+
+    /// A row that holds no event the engine could be handed ends only as a
+    /// refetch owed by its id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_row_that_does_not_parse_becomes_a_refetch() {
+        let (_alice, bob, _relay, group) = pair().await;
+        let id = [0x5a; 32];
+        bob.manager
+            .storage
+            .plant_kept_input(&group, &id, true, "not an event");
+        let bob = restarted(bob);
+        refuse(&bob.manager, "INSERT", "refused_redeliveries");
+
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 1, "ended with nothing owed");
+
+        allow(&bob.manager, "INSERT", "refused_redeliveries");
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        assert!(bob
+            .manager
+            .receive_state()
+            .refused_owes(&group)
+            .contains(&EventId::from_byte_array(id)));
     }
 
     // ---------- Logs ----------

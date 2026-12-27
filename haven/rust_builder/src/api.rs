@@ -7953,8 +7953,7 @@ pub enum ReceiveVerdictFfi {
     Deferred,
     /// Rejected before any authentication: neither applied nor a hold.
     NoEvidence,
-    /// Answered from a row the engine holds stranded: not applied and not a
-    /// hold; the circle is told.
+    /// Never answered: kept until the bridge is regenerated without it.
     Stranded,
 }
 
@@ -7999,7 +7998,6 @@ impl IngestOutcomeFfi {
                     V::Applied => ReceiveVerdictFfi::Applied,
                     V::Deferred => ReceiveVerdictFfi::Deferred,
                     V::NoEvidence => ReceiveVerdictFfi::NoEvidence,
-                    V::Stranded => ReceiveVerdictFfi::Stranded,
                 },
                 replayed: outcome
                     .replayed

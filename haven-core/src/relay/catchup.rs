@@ -155,16 +155,6 @@ pub enum ReceiveOnlyOutcome {
     /// buy an attacker a permanent stall. Tallied separately as
     /// [`CatchupOutcome::events_rejected_pre_auth`].
     NoEvidence,
-    /// An answer from a row the engine holds STRANDED: the event as it
-    /// arrived, unopened, which nothing but the engine's own replay reads
-    /// again (`docs/MDK_UPSTREAM_TRACKER.md` T-PARKED-REPLAY).
-    ///
-    /// No verdict produces it: [`cursor_verdict`] does not tell such a row
-    /// apart, and the engine's `Buffered` answer from one holds the cursor.
-    /// Kept because it crosses the FFI, as
-    /// [`CatchupOutcome::events_stranded`]. It holds nothing
-    /// ([`hold_backs`]).
-    Stranded,
 }
 
 /// Presence-only tally of a catch-up sweep. All counters — no group ids,
@@ -185,9 +175,6 @@ pub struct CatchupOutcome {
     /// healthy circle means something on the wire is emitting `kind:445`s Haven
     /// cannot parse.
     pub events_rejected_pre_auth: usize,
-    /// Events classified [`ReceiveOnlyOutcome::Stranded`], which no verdict
-    /// produces: always zero.
-    pub events_stranded: usize,
     /// Per-circle group cursors advanced.
     pub cursors_advanced: usize,
     /// The deadline was reached before every bucket was swept.
@@ -994,9 +981,7 @@ pub(crate) fn hold_backs(classified: &[(i64, ReceiveOnlyOutcome)]) -> Vec<i64> {
         .iter()
         .filter_map(|(secs, outcome)| match outcome {
             ReceiveOnlyOutcome::Deferred => Some(*secs),
-            ReceiveOnlyOutcome::Applied
-            | ReceiveOnlyOutcome::NoEvidence
-            | ReceiveOnlyOutcome::Stranded => None,
+            ReceiveOnlyOutcome::Applied | ReceiveOnlyOutcome::NoEvidence => None,
         })
         .collect()
 }
@@ -1745,7 +1730,6 @@ impl CatchupSink<'_, '_> {
         out.events_applied += took.events_applied;
         out.events_deferred += took.events_deferred;
         out.events_rejected_pre_auth += took.events_rejected_pre_auth;
-        out.events_stranded += took.events_stranded;
         out.deadline_hit |= took.deadline_hit;
         classified.extend(verdicts);
     }
@@ -1800,7 +1784,6 @@ impl NegSink for CatchupSink<'_, '_> {
                 ReceiveOnlyOutcome::Applied => took.events_applied += 1,
                 ReceiveOnlyOutcome::Deferred => took.events_deferred += 1,
                 ReceiveOnlyOutcome::NoEvidence => took.events_rejected_pre_auth += 1,
-                ReceiveOnlyOutcome::Stranded => took.events_stranded += 1,
             }
             verdicts.push((created_secs(ev), outcome));
         }
@@ -2789,7 +2772,6 @@ impl CircleSweep<'_> {
                 ReceiveOnlyOutcome::Applied => out.events_applied += 1,
                 ReceiveOnlyOutcome::Deferred => out.events_deferred += 1,
                 ReceiveOnlyOutcome::NoEvidence => out.events_rejected_pre_auth += 1,
-                ReceiveOnlyOutcome::Stranded => out.events_stranded += 1,
             }
             classified.push((secs, outcome));
         }
@@ -3081,15 +3063,8 @@ mod tests {
     fn only_deferred_events_hold_the_cursor_back() {
         // `Applied` and `NoEvidence` must contribute NO hold-back: an `Applied`
         // has nothing outstanding, and letting a pre-auth rejection hold would
-        // sell an attacker a permanent stall for one forged event. Nor does
-        // `Stranded`: the engine answers every redelivery of that event from
-        // its own row, so a hold would fetch it again at every sweep.
-        let batch = [
-            (4, O::Stranded),
-            (5, O::Applied),
-            (6, O::NoEvidence),
-            (7, O::Deferred),
-        ];
+        // sell an attacker a permanent stall for one forged event.
+        let batch = [(5, O::Applied), (6, O::NoEvidence), (7, O::Deferred)];
         assert_eq!(hold_backs(&batch), vec![7]);
     }
 

@@ -1286,14 +1286,12 @@ impl CircleStorage {
                 PRIMARY KEY (mls_group_id, message_id)
             ) WITHOUT ROWID;
 
-            -- What Haven has taken over of a circle's input that the engine
-            -- left parked unopened and would not read again by itself: the
-            -- signed event exactly as a relay served it (ciphertext under
-            -- the circle's epoch key), in the order it was taken over, until
-            -- the engine has been handed it back and answered. No count of
-            -- epochs ends one: what the engine could not take may be from an
-            -- epoch the device has not reached. `asked` marks one the engine
-            -- was handed and erred on. Dropped with the circle.
+            -- Upgrade-only (`T-UPGRADE-ONLY`): what an earlier version kept
+            -- of a circle's input, each the signed event exactly as a relay
+            -- served it (ciphertext under the circle's epoch key), until the
+            -- engine has answered for it. Nothing writes a row; the table is
+            -- made in every store so no reader has to ask whether it is
+            -- there. Dropped with the circle.
             CREATE TABLE IF NOT EXISTS kept_input (
                 event_id BLOB PRIMARY KEY,
                 mls_group_id BLOB NOT NULL,
@@ -5958,31 +5956,22 @@ mod tests {
     /// are that circle's traffic (Security Rule 5).
     #[test]
     fn delete_circle_cascades_to_the_input_kept_for_it() {
-        use crate::nostr::mls::types::MessageId;
-        use crate::nostr::mls::KeptInput;
-
         let storage = CircleStorage::in_memory().unwrap();
         let circle = create_test_circle(1);
         let other = create_test_circle(2);
         for (row, id) in [(&circle, 7), (&other, 9)] {
             storage.save_circle(row).unwrap();
-            assert!(storage.keep(
-                &row.mls_group_id,
-                &MessageId::new(vec![id; 32]),
-                true,
-                "event"
-            ));
+            storage.plant_kept_input(&row.mls_group_id, &[id; 32], true, "event");
         }
 
         storage.delete_circle(&circle.mls_group_id).unwrap();
 
         assert!(
-            storage.kept(&circle.mls_group_id).expect("read").is_empty(),
+            !storage.stands_kept_input(&circle.mls_group_id).unwrap(),
             "a deleted circle left the input kept for it behind",
         );
-        assert_eq!(
-            storage.kept(&other.mls_group_id).expect("read").len(),
-            1,
+        assert!(
+            storage.stands_kept_input(&other.mls_group_id).unwrap(),
             "deleting one circle destroyed what was kept for another",
         );
     }

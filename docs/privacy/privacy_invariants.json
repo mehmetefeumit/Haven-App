@@ -1826,12 +1826,8 @@
           "symbol": "UnreadLocation"
         },
         {
-          "file": "haven-core/src/nostr/mls/kept_input.rs",
-          "symbol": "KeptInput"
-        },
-        {
-          "file": "haven-core/src/relay/catchup.rs",
-          "symbol": "Stranded"
+          "file": "haven-core/src/circle/manager.rs",
+          "symbol": "hand_over_kept_input"
         },
         {
           "file": "haven/lib/src/pages/map_shell.dart",
@@ -2608,16 +2604,16 @@
           "name": "each_engine_entry_a_receive_plane_uses_hands_stranded_input_back_by_itself"
         },
         {
-          "file": "haven-core/src/circle/storage_kept_input.rs",
-          "name": "what_is_kept_is_per_circle_in_the_order_kept_and_once_per_event"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "a_kept_proposal_goes_before_the_commit_kept_ahead_of_it"
         },
         {
-          "file": "haven-core/src/circle/storage_kept_input.rs",
-          "name": "an_unanswered_event_is_marked_and_kept_however_often_and_an_ended_one_is_gone"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "a_kept_event_the_store_failed_on_is_asked_again_at_the_next_open"
         },
         {
-          "file": "haven-core/src/circle/storage_kept_input.rs",
-          "name": "forgetting_a_circle_destroys_its_kept_input_and_no_other"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "what_was_kept_for_a_circle_no_longer_held_ends_unasked"
         },
         {
           "file": "haven-core/tests/stranded_input_measured_e2e.rs",
@@ -2628,8 +2624,8 @@
           "name": "a_release_the_engines_store_refuses_holds_the_circle_until_the_store_takes_it"
         },
         {
-          "file": "haven-core/src/circle/storage_kept_input.rs",
-          "name": "a_failing_store_keeps_nothing_and_names_no_circle_and_no_event"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "a_kept_location_is_stored_and_holds_the_circles_sends_until_then"
         },
         {
           "file": "haven-core/tests/stranded_input_e2e.rs",

@@ -133,13 +133,6 @@ pub enum GroupProcessOutcome {
     /// holds this generation's advance at or below its `created_at`; the engine
     /// also persists it durably, so nothing is lost across a restart.
     Buffered,
-    /// The engine answered from a row it holds STRANDED — the event as it
-    /// arrived, unopened, in a circle that holds no commit of this device's
-    /// own pending — which Haven could not take over to hand back
-    /// (`relay::catchup::ReceiveOnlyOutcome::Stranded`). Un-applied, and it
-    /// holds nothing back: the answer is the stored row's and no redelivery
-    /// changes it. Its circle is told.
-    Stranded,
     /// Haven's local receiver-side screen rejected the event BEFORE any MLS
     /// authentication (see [`crate::nostr::mls::types::ScreenedIngest`]) — an
     /// envelope the pure pre-engine transport parse could not read at all.
@@ -173,11 +166,7 @@ impl GroupProcessOutcome {
     pub const fn holds_the_anchor(self) -> bool {
         match self {
             Self::Refused | Self::Buffered | Self::Held | Self::Unprocessable => true,
-            Self::Applied
-            | Self::Stale
-            | Self::Deferred
-            | Self::Stranded
-            | Self::RejectedBeforeAuth => false,
+            Self::Applied | Self::Stale | Self::Deferred | Self::RejectedBeforeAuth => false,
         }
     }
 }
@@ -3390,7 +3379,7 @@ mod tests {
         for held in [O::Held, O::Unprocessable] {
             assert!(held.holds_the_anchor(), "{held:?} was never taken in");
         }
-        for passes in [O::Deferred, O::Stranded, O::RejectedBeforeAuth] {
+        for passes in [O::Deferred, O::RejectedBeforeAuth] {
             assert!(!passes.holds_the_anchor(), "{passes:?} holds nothing back");
         }
     }

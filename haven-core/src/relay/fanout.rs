@@ -261,8 +261,9 @@ pub enum SendHeld {
     RoutingCollision,
     /// The circle holds input it has not taken in: input MDK buffered or
     /// parked, input this device fetched and has not handed to MDK
-    /// ([`ReceiveState::holds_unread_input`]), or a read that cannot say.
-    /// The next call carries on from there.
+    /// ([`ReceiveState::holds_unread_input`]), input an earlier version kept
+    /// (`T-UPGRADE-ONLY`), or a read that cannot say. The next call carries
+    /// on from there.
     StoredInput,
     /// Nothing: the next location is sealed.
     Nothing,
@@ -1440,7 +1441,9 @@ impl Publishing<'_> {
                     Ok(queue) if queue.is_empty()
                 )
         };
-        if held == SendHeld::Nothing && (queued() || self.parked_input(group)) {
+        if held == SendHeld::Nothing
+            && (queued() || self.parked_input(group) || self.host.notes().keeps_input(group))
+        {
             return SendHeld::StoredInput;
         }
         held

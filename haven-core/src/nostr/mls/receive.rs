@@ -43,6 +43,7 @@ use nostr::prelude::{Event, EventId, Kind, PublicKey};
 use storage_sqlite::{TransportReconciliationItem, TransportReconciliationRoute};
 use transport_nostr_peeler::{NostrTransportEvent, NOSTR_SOURCE};
 
+use super::changes::fold_effects;
 use super::commit_notes::{ChangeNote, CommitNotes};
 use super::epoch_stall::{BackfillDecision, EpochStallDetector, NoStallEvidence, StallEvidence};
 use super::host::{NotMade, Receive, SessionHost};
@@ -863,10 +864,10 @@ pub async fn ingest(
 
 /// Whether the runtime answered `id`'s ingest with anything but a want of
 /// room: an error counts only when the engine recorded the event first.
-fn took_in(
+fn took_in<E>(
     host: &SessionHost,
     id: &MessageId,
-    result: &AccountResult<AccountIngestEffects>,
+    result: &Result<AccountIngestEffects, E>,
 ) -> bool {
     result.as_ref().map_or_else(
         |_| host.store().has_processed_transport_id(id).unwrap_or(false),
@@ -876,6 +877,64 @@ fn took_in(
             _ => !ingested.left_object_unpersisted,
         },
     )
+}
+
+/// What handing the engine an event an earlier version kept came to.
+pub struct KeptAnswer {
+    /// Whether Haven's copy is no longer needed: the engine judged the
+    /// event, holds it, or has its own record of it.
+    pub ends: bool,
+    /// What the ingest handed back, folded.
+    pub events: Vec<GroupEvent>,
+}
+
+/// Hands the engine `event`, which an earlier version kept for `group`, as
+/// a plane that only finishes hands on one a relay served ([`ingest`]).
+///
+/// One the engine had no room for is owed a refetch by id, as any refused
+/// event is, and its copy stays: a relay may no longer serve it (Security
+/// Rule 12). Upgrade-only (`T-UPGRADE-ONLY`).
+pub async fn ingest_kept(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
+    state: &ReceiveState,
+    group: &GroupId,
+    event: Event,
+) -> KeptAnswer {
+    let event = VerifiedEvent::from_local(event);
+    let screened = ingest(
+        rx,
+        host,
+        state,
+        &event,
+        TransportDeliveryPlane::Group,
+        false,
+    )
+    .await;
+    let ingested = match screened {
+        // The screen reads the bytes alone: no later asking changes it.
+        Ok(ScreenedIngest::RejectedBeforeAuth(_)) => {
+            return KeptAnswer {
+                ends: true,
+                events: Vec::new(),
+            }
+        }
+        Ok(ScreenedIngest::Ingested(ingested)) => Ok(*ingested),
+        Err(error) => Err(error),
+    };
+    let id = MessageId::new(event.id.as_bytes().to_vec());
+    let ends = took_in(host, &id, &ingested);
+    if let Ok(ingested) = &ingested {
+        fold_effects(rx, host, &ingested.effects);
+        state.owe_advance(&groups_owing_service(ingested));
+        if !ends {
+            state.owe_refetch(group, event.id);
+        }
+    }
+    KeptAnswer {
+        ends,
+        events: ingested.map_or_else(|_| Vec::new(), |ingested| ingested.effects.events),
+    }
 }
 
 /// Records `event`, taken in for the circle routed at `route`, where the
@@ -1225,6 +1284,11 @@ impl ReceiveState {
         }
         note_changes(rx, host, &effects.events);
         self.note_stall_evidence(rx, &effects.events);
+    }
+
+    /// Owes `group` a refetch of the event `id`. Whether it is on record.
+    pub(crate) fn owe_refetch(&self, group: &GroupId, id: EventId) -> bool {
+        self.refused.record(group, &[id], self.now_secs())
     }
 
     /// [`Self::fold`] over what holds drained beyond their callers' own

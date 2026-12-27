@@ -30,7 +30,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use super::kept_input::KeptInput;
 use super::types::{GroupId, MemberId, MessageId};
 
 /// Something that happened to a circle's change in a drive its author may not
@@ -325,11 +324,15 @@ pub struct KeptTarget {
 
 /// Where a circle's commit notes are kept: durable behind a
 /// `CircleManager`, in memory behind a session opened with none.
-///
-/// The same store keeps what Haven takes over of a circle's parked input
-/// ([`KeptInput`]): the note that says input is waiting is written before
-/// any of it is taken over, and both must outlive the same process.
-pub trait CommitNotes: KeptInput {
+pub trait CommitNotes: Send + Sync {
+    /// Whether input an earlier version kept for the circle still waits to
+    /// be handed to the engine; a read that fails counts as waiting.
+    /// Upgrade-only (`T-UPGRADE-ONLY`): a store no earlier version wrote
+    /// has none.
+    fn keeps_input(&self, _group_id: &GroupId) -> bool {
+        false
+    }
+
     /// Records whether the circle's recorded pending commit is known to
     /// remove nobody. Returns whether the write landed: a mark that could not
     /// be CLEARED may be a stale "removes nobody", so its commit is not
@@ -573,9 +576,6 @@ impl InMemoryCommitNotes {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
-
-/// Nothing is taken over for a session with no store: it could not be kept.
-impl KeptInput for InMemoryCommitNotes {}
 
 impl CommitNotes for InMemoryCommitNotes {
     /// A leave is asked for through a circle store, which a session with

@@ -34,7 +34,6 @@ mod commit_notes;
 mod context;
 pub(crate) mod epoch_stall;
 mod host;
-mod kept_input;
 mod key_packages;
 #[cfg(test)]
 pub(crate) mod ledger_test_support;
@@ -76,7 +75,6 @@ pub use host::{
     owns_event, CircleView, Drive, Held, Locked, NotMade, Reading, Receive, Runtime, RuntimeReads,
     SealHeld, SessionHost, Standing, UnsentRemoval,
 };
-pub use kept_input::{KeptEvent, KeptInput, KEPT_BYTES_PER_CIRCLE, KEPT_EVENTS_PER_CIRCLE};
 #[cfg(test)]
 pub(crate) use key_packages::ready_to_publish;
 pub use key_packages::{
@@ -95,6 +93,7 @@ pub use open_timings::{
     SessionOpenPhase,
 };
 pub use reads::{CommitStanding, EngineRecovery, GroupReads, SessionHeld};
+pub(crate) use receive::ingest_kept;
 #[cfg(any(test, feature = "test-utils"))]
 pub use receive::ORDER_PANIC_FOR_TEST;
 pub use receive::{

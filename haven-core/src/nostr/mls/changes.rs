@@ -1189,7 +1189,6 @@ pub mod tests {
         a_circle_bob_joined, a_peer_commit, found, takes_in, Beside, Clocks, Moved, Party,
         UnreadTargets, WallAhead, CIRCLE,
     };
-    use super::super::kept_input::KeptInput;
     use super::*;
     use crate::nostr::mls::storage::{
         set_engine_write_fault_for_test, set_fanout_read_fault_for_test,
@@ -2756,8 +2755,6 @@ pub mod tests {
         notes: InMemoryCommitNotes,
         pub unwritten: AtomicBool,
     }
-
-    impl KeptInput for Unnoted {}
 
     impl CommitNotes for Unnoted {
         fn set_removes_nobody(&self, group: &GroupId, known: bool) -> bool {

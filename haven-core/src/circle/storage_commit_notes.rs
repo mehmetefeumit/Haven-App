@@ -807,6 +807,13 @@ impl StallEvidence for CircleStorage {
 }
 
 impl CommitNotes for CircleStorage {
+    fn keeps_input(&self, group_id: &GroupId) -> bool {
+        self.stands_kept_input(group_id).unwrap_or_else(|e| {
+            log::warn!("a circle's kept input was not read: {}", e.code());
+            true
+        })
+    }
+
     fn set_removes_nobody(&self, group_id: &GroupId, known: bool) -> bool {
         self.write_removes_nobody(group_id, known)
             .inspect_err(|e| log::warn!("a commit's removal mark was not written: {}", e.code()))
