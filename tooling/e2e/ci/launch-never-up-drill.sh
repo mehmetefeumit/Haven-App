@@ -12,7 +12,7 @@ sed '/^case "\${1:-}" in$/,$d' "${HERE}/run-launch-gate-ios.sh" >"${LIB}"
 source "${LIB}"
 
 UDID="$1" XCTESTRUN="$2" ARM="$3"
-readonly LOOP_SECS=6300 MAX_FAILS=3 SLOW_SECS=75
+readonly LOOP_SECS=2100 MAX_FAILS=1 SLOW_SECS=75
 FAILS=0 RUNS=0
 
 mask() {
@@ -154,7 +154,7 @@ while (( SECONDS < LOOP_SECS && FAILS < MAX_FAILS )); do
     echo "ITERATION ${i} rc=${rc}: ${GATE_REASON}"; mask <"${SUMMARY_LOG}"
     xcrun simctl terminate "${UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
   fi
-  if (( i % 3 == 0 || rc != 0 )); then
+  if (( rc == 0 )); then
     reopen_egress_between_legs || { echo "opening failed: ${GATE_REASON}"; exit 3; }
   fi
 done

@@ -17,12 +17,12 @@ jobs:
   loop:
     name: ${{ matrix.arm }} ${{ matrix.n }}
     runs-on: xcode-27
-    timeout-minutes: 170
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
         arm: [drop, split]
-        n: [1, 2]
+        n: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
@@ -43,11 +43,11 @@ jobs:
         timeout-minutes: 15
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
       - name: Loop
-        timeout-minutes: 125
+        timeout-minutes: 60
         env:
           GH_TOKEN: ${{ github.token }}
           HAVEN_LAUNCH_GATE_DIAG_SECS: "120"
-          HAVEN_LAUNCH_GATE_EGRESS_OPEN_SECS: "60"
+          HAVEN_LAUNCH_GATE_EGRESS_OPEN_SECS: "120"
           HAVEN_LAUNCH_GATE_STATE_DIR: /tmp/haven-launch-drill-state
         run: bash tooling/e2e/ci/launch-never-up-drill.sh "${{ steps.sim.outputs.udid }}" "${XCTESTRUN}" "${{ matrix.arm }}"
       - name: Release the egress block
