@@ -5362,8 +5362,9 @@ impl CircleManager {
 
     /// One step of the circle's leave, in the hold `d`.
     ///
-    /// A circle the engine holds no group for ends here. A leave MDK was
-    /// asked for carries on through
+    /// A circle with nothing to leave on the wire ends here: one that has
+    /// ended ([`Publishing::over`]), and one the engine holds no group for. A
+    /// leave MDK was asked for carries on through
     /// [`Publishing::resume_leave`]. Any other is planned from the roster: a
     /// sole admin with other members hands the circle over first
     /// ([`Publishing::hand_over_and_leave`]), and anyone else leaves through
@@ -5391,7 +5392,9 @@ impl CircleManager {
     ) -> Result<LeaveOutcome> {
         let publishing = self.publishing();
         let marked = self.storage.has_leave_intent(group)?;
-        let asked = if marked && d.leave_in_progress(group).unwrap_or(true) {
+        let asked = if Publishing::over(d, group) {
+            publishing.end_here(group)
+        } else if marked && d.leave_in_progress(group).unwrap_or(true) {
             publishing.resume_leave(d, group, now_ms).await
         } else {
             let own = self.host.identity_pubkey();
@@ -10953,6 +10956,161 @@ mod send_tests {
         assert_eq!(of_kind(&relay, Kind::MlsGroupMessage) - before, 3);
     }
 
+    // ---------- Leaving a circle that has ended ----------
+
+    /// How a circle ended for everyone in it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EndedAs {
+        Disbanded,
+        Reinitialized,
+    }
+
+    const EVERY_ENDING: [EndedAs; 2] = [EndedAs::Disbanded, EndedAs::Reinitialized];
+
+    fn ended_as(manager: &CircleManager, group: &GroupId, ending: EndedAs) {
+        match ending {
+            EndedAs::Disbanded => disbanded(manager, group),
+            EndedAs::Reinitialized => reinitialized(manager, group),
+        }
+    }
+
+    /// The tombstone of a circle a successor replaced, written to the
+    /// engine's record of `group` as the engine writes it.
+    fn reinitialized(manager: &CircleManager, group: &GroupId) {
+        use cgka_traits::storage::GroupStorage as _;
+        let store = manager.host().store();
+        let mut record = store.get_group(group).expect("the record");
+        record.reinitialized = Some(replaced_by(
+            record.epoch,
+            member_id(&manager.host().identity_pubkey()),
+        ));
+        store
+            .put_group_keeping_roster(&record)
+            .expect("the tombstone is kept");
+    }
+
+    fn fixes(manager: &CircleManager) -> usize {
+        manager
+            .storage
+            .snapshot_last_known_for_circle(&ROUTING, now_secs_i64())
+            .expect("the fixes")
+            .len()
+    }
+
+    fn now_secs_i64() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    fn a_kept_fix(manager: &CircleManager, sender: &PublicKey) {
+        manager
+            .upsert_last_known_location(&crate::circle::LastKnownLocation {
+                nostr_group_id: ROUTING,
+                sender_pubkey: sender.to_hex(),
+                latitude: 48.2,
+                longitude: 16.3,
+                geohash: "u2ed".to_owned(),
+                display_name: None,
+                timestamp: now_secs_i64(),
+                expires_at: now_secs_i64() + 60,
+                purge_after: 0,
+                updated_at: now_secs_i64(),
+            })
+            .expect("kept");
+        assert_eq!(fixes(manager), 1, "premise: a fix is kept");
+    }
+
+    /// What is left of a circle that had ended once its leave is done: no
+    /// row, no fix, nothing owed; a disbanded circle's tombstone, and
+    /// nothing of a replaced one.
+    async fn nothing_but_a_tombstone(manager: &CircleManager, group: &GroupId, ending: EndedAs) {
+        assert_eq!(rows(manager), 0, "{ending:?}");
+        assert_eq!(fixes(manager), 0, "{ending:?}");
+        assert!(!leaving(manager, group), "{ending:?}");
+        assert_eq!(kept(manager, group), None, "{ending:?}");
+        assert!(left_list(manager).is_empty(), "{ending:?}");
+        let record = manager
+            .host()
+            .drive()
+            .await
+            .expect("a hold")
+            .group_record(group);
+        assert_eq!(
+            record.is_ok_and(|record| record.disbanded.is_some()),
+            ending == EndedAs::Disbanded,
+            "{ending:?}"
+        );
+        assert!(
+            ending == EndedAs::Disbanded || !live(manager).contains(group),
+            "{ending:?}: the circle is still live"
+        );
+    }
+
+    /// Leaving a circle that has ended for everyone ends on this device in
+    /// the call, whether or not a leave was asked before it ended, and sends
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_a_circle_that_has_ended_ends_at_once_and_sends_nothing() {
+        for ending in EVERY_ENDING {
+            for asked_before in [false, true] {
+                let (alice, bob) = (device(), device());
+                let relay = ScriptedRelay::start();
+                let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+                a_kept_fix(&alice.manager, &bob.keys.public_key());
+                if asked_before {
+                    mark(&alice.manager, &group, NOW_MS);
+                }
+                ended_as(&alice.manager, &group, ending);
+                let offered = relay.offers();
+
+                let left = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+
+                assert!(
+                    left.is_ok_and(|left| left.status == LeaveStatus::Completed),
+                    "{ending:?}, asked before {asked_before}: the leave did not end"
+                );
+                assert_eq!(relay.offers(), offered, "{ending:?}: something was sent");
+                nothing_but_a_tombstone(&alice.manager, &group, ending).await;
+
+                let alice = restarted(alice);
+                let _drive = driven_at(&alice.manager, NOW_MS).await;
+                nothing_but_a_tombstone(&alice.manager, &group, ending).await;
+                assert_eq!(relay.offers(), offered, "{ending:?}: something was sent");
+            }
+        }
+    }
+
+    /// A process that dies between the end of the leave and the forget
+    /// leaves only the forget owed, which the next open's drive makes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_of_an_ended_circle_cut_short_owes_only_its_forget() {
+        for ending in EVERY_ENDING {
+            let (alice, bob) = (device(), device());
+            let relay = ScriptedRelay::start();
+            let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+            a_kept_fix(&alice.manager, &bob.keys.public_key());
+            ended_as(&alice.manager, &group, ending);
+            alice
+                .manager
+                .storage
+                .delete_left_circle(&group, true)
+                .expect("the row is deleted");
+            assert_eq!(rows(&alice.manager), 0);
+            assert_eq!(fixes(&alice.manager), 0);
+            let offered = relay.offers();
+
+            let alice = restarted(alice);
+            assert_eq!(
+                left_list(&alice.manager),
+                std::slice::from_ref(&group),
+                "premise: the forget is owed"
+            );
+            let _drive = driven_at(&alice.manager, NOW_MS).await;
+
+            nothing_but_a_tombstone(&alice.manager, &group, ending).await;
+            assert_eq!(relay.offers(), offered);
+        }
+    }
+
     /// The leave marked at `at_ms` with nothing asked of MDK, as a process
     /// that ends there leaves it.
     fn mark(manager: &CircleManager, group: &GroupId, at_ms: u64) {
@@ -10961,6 +11119,34 @@ mod send_tests {
             .storage
             .mark_leave_intent(group, at_secs, None)
             .expect("marked");
+    }
+
+    /// The tombstone of a circle `creator` replaced at `epoch`.
+    fn replaced_by(epoch: EpochId, creator: MemberId) -> cgka_traits::group::ReInitTombstone {
+        cgka_traits::group::ReInitTombstone {
+            old_group_epoch: epoch,
+            old_ciphersuite: 1,
+            new_group_id: GroupId::from_slice(&[0x77; 32]),
+            new_version: 1,
+            new_ciphersuite: 1,
+            new_extensions_tls: Vec::new(),
+            primary_creator: creator,
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: Vec::new(),
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: false,
+            staged_creator_offers: None,
+            settled_at: 0,
+            abandonment_deadline: 0,
+            dismissed: false,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
+        }
     }
 }
 

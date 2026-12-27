@@ -2194,10 +2194,11 @@ impl Publishing<'_> {
     }
 
     /// Whether there is nothing of `group` to leave on the wire: this
-    /// device's copy is removed or halted.
-    fn over(rx: &Receive<'_>, group: &GroupId) -> bool {
+    /// device's copy is removed or halted, or the circle was disbanded or
+    /// replaced for everyone in it.
+    pub(crate) fn over(rx: &Receive<'_>, group: &GroupId) -> bool {
         rx.group_record(group)
-            .is_ok_and(|record| record.removed || record.unrecoverable)
+            .is_ok_and(|record| record.is_terminal() || record.unrecoverable)
     }
 
     /// Ends the leave of `group` on this device, asking no relay.
