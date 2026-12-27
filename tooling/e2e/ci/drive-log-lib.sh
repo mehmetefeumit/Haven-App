@@ -1023,11 +1023,11 @@ _drive_log_extract_markers() {
   [[ -z "${out}" ]] || printf '%s\n' "${out}"
 }
 
-# The runners the workflows drive <target> with: `run-*.sh` followed by the
-# target, on one line or across a folded YAML scalar.
-_drive_log_marker_drivers() { # <root> <target>
-  local root="$1" target="$2" wf
-  for wf in "${root}"/.github/workflows/*.yml; do
+# The runners the workflows in <dir> drive <target> with: `run-*.sh` followed
+# by the target, on one line or across a folded YAML scalar.
+_drive_log_marker_drivers() { # <dir> <target>
+  local dir="$1" target="$2" wf
+  for wf in "${dir}"/*.yml; do
     [[ -f "${wf}" ]] || continue
     grep -vE '^[[:space:]]*#' "${wf}" | tr '\n' ' ' \
       | grep -oE "run-[A-Za-z0-9-]+\\.sh[[:space:]]+${target//./\\.}" \
@@ -1071,10 +1071,21 @@ drive_log_check_markers() {
     rc=1
   fi
 
+  # The Android lanes' drive commands exist only in `lane.sh render`'s copy.
+  local wfdir
+  wfdir="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${wfdir}'" RETURN
+  # In a shell of its own: the lane-budget guard follows what a runner sources,
+  # and nothing a lane runs reaches this.
+  # shellcheck disable=SC2016
+  bash -c 'source "$1/lane_render.sh"; lane_render_workflows "$2" "$3"' _ \
+    "${_DRIVE_LOG_LIB_DIR}/../../../scripts/ci/lib" "${root}" "${wfdir}" || return 2
+
   local target runner drivers
   while IFS= read -r target; do
     [[ -n "${target}" ]] || continue
-    drivers="$(_drive_log_marker_drivers "${root}" "${target}")"
+    drivers="$(_drive_log_marker_drivers "${wfdir}" "${target}")"
     if [[ -z "${drivers}" ]]; then
       echo "END MARKERS FOR AN UNDRIVEN TARGET: no workflow drives ${target} through a run-*.sh, so nothing would require them." >&2
       rc=1
@@ -1118,7 +1129,7 @@ drive_log_check_markers() {
 # not by a floor: a floor lets a fixture be deleted and the suite stay green,
 # which is the same "reports coverage it does not have" shape this whole library
 # exists to catch. Change it only in the commit that adds or removes a fixture.
-readonly DRIVE_LOG_SELF_TEST_FIXTURES=89
+readonly DRIVE_LOG_SELF_TEST_FIXTURES=92
 
 # `ran=$(( ran + 1 ))`, never `(( ran++ ))`: the latter returns 1 when ran is
 # 0, which `set -e` on the direct-execution path would treat as a failure.
@@ -2305,6 +2316,19 @@ DART
 echo "drive_log_missing_markers is consulted elsewhere"
 SH
   _dl_expect_check_markers_rc m10 1 "${mtree}"
+  # (m10b) A lane row's runner is held too, by the rendering of its template;
+  #        a template that does not render is a broken guard.
+  cat > "${mtree}/tooling/e2e/ci/run-checked.sh" <<'SH'
+missing=$(drive_log_missing_markers "${LOG}" "${TARGET}" "${HAVEN_LIVE_SYNC:-}") || exit 1
+SH
+  printf 'jobs:\n' > "${mtree}/.github/workflows/e2e-android-lanes.yml"
+  printf 'echo "script: bash run-row.sh integration_test/e2e/combo.dart=/tmp/a.apk" > "$2"\n' > "${mtree}/tooling/e2e/ci/lane.sh"
+  printf 'echo no check here\n' > "${mtree}/tooling/e2e/ci/run-row.sh"
+  _dl_expect_check_markers_rc m10b 1 "${mtree}"
+  cp "${mtree}/tooling/e2e/ci/run-checked.sh" "${mtree}/tooling/e2e/ci/run-row.sh"
+  _dl_expect_check_markers_rc m10c 0 "${mtree}"
+  printf 'exit 1\n' > "${mtree}/tooling/e2e/ci/lane.sh"
+  _dl_expect_check_markers_rc m10d 2 "${mtree}"
   # (m11) A malformed manifest row is a broken guard, not a violation.
   printf '%s\n' 'integration_test/e2e/combo.dart|sometimes|a b' >> "${HAVEN_DRIVE_MARKER_MANIFEST}"
   _dl_expect_check_markers_rc m11 2 "${mtree}"
