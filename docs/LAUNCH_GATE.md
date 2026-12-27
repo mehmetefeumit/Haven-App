@@ -124,7 +124,7 @@ receiver and the resume notice read by name (`fgs_notification_sharing`,
 `android_resume_notice_title`, `…_body`, `…_channel_name`) are in the APK. A
 violation is rc 1; an input that proves nothing is rc 2. `repo-guards.yml` runs
 its `--self-test`. What the receiver then DOES on a device is the
-`e2e-android-resume.yml` lane's.
+`resume` and `resume-stop` lanes'.
 
 ### 1d. Foreground-service declarations — `scripts/ci/check_apk_fgs_declarations.sh`
 
@@ -460,7 +460,7 @@ debug logging.
   the baseline leg the ONLY offline route to the MapShell photo round on a
   release build: if a migration ever stops supporting v0.1.13's data, the gate
   goes rc 2 rather than silently losing root cause A, and the debug photo UI
-  lane (`e2e-profile.yml` `e2e_profile_android_ui`) still catches it.
+  lane (`profile-android-ui`) still catches it.
 - The onboarding photo is not checked after a restart: offline, SETUP_HELD
   never shows it again.
 - Whether the photo is published: offline there is nothing to publish to; the
