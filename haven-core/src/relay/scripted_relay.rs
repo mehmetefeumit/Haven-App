@@ -84,8 +84,7 @@ struct Script {
     offers: AtomicUsize,
     connections: AtomicUsize,
     accepts_auth: AtomicBool,
-    /// The filters of every `REQ` answered, in arrival order.
-    reqs: tokio::sync::watch::Sender<Vec<Vec<Filter>>>,
+    dials: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
 }
 
 /// The relay. It stops when dropped.
@@ -210,6 +209,16 @@ impl ScriptedRelay {
         self.script.offers.load(Ordering::SeqCst)
     }
 
+    /// Answers no socket's `WebSocket` handshake from here on until `open`
+    /// reads `true`: a relay that is slow to connect.
+    pub fn hold_dials(&self, open: tokio::sync::watch::Receiver<bool>) {
+        *self
+            .script
+            .dials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(open);
+    }
+
     /// How many sockets clients have opened here.
     #[must_use]
     pub fn connections(&self) -> usize {
@@ -241,6 +250,14 @@ async fn accept(listener: TcpListener, script: Arc<Script>) {
 }
 
 async fn serve(tcp: TcpStream, script: Arc<Script>) {
+    let held = script
+        .dials
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(mut open) = held {
+        let _ = open.wait_for(|open| *open).await;
+    }
     let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
         return;
     };

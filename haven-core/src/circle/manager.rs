@@ -10833,6 +10833,135 @@ mod send_tests {
             assert_eq!(drive.left.len(), 1, "taken {taken}");
         }
     }
+
+    /// A leave past its bound is ended by a hold only once that hold has
+    /// itself offered the request to every relay of the circle: a request
+    /// made before the app closed, and one its process never got to make.
+    /// It ends whether or not a relay takes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_past_its_bound_ends_only_after_a_last_try_at_every_relay() {
+        for (asked, taken) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let (alice, _bob, group) = no_admin(&[&one, &two]).await;
+            for relay in [&one, &two] {
+                relay.on_publish(|_| Verdict::HangUp);
+            }
+            if asked {
+                assert_eq!(
+                    asked_to_leave(&alice.manager, &group, NOW_MS).await,
+                    LeaveStatus::Pending,
+                    "premise: no relay answered"
+                );
+            } else {
+                mark(&alice.manager, &group, NOW_MS);
+            }
+            let alice = restarted(alice);
+            if taken {
+                for relay in [&one, &two] {
+                    relay.on_publish(|_| Verdict::Keep);
+                }
+            }
+            let offered = (one.offers(), two.offers());
+
+            let drive = driven_at(&alice.manager, NOW_MS + 25 * HOUR_MS).await;
+
+            assert!(
+                one.offers() > offered.0 && two.offers() > offered.1,
+                "asked {asked}, taken {taken}: ended with a relay not tried"
+            );
+            assert_eq!(drive.left.len(), 1, "asked {asked}, taken {taken}");
+            assert_eq!(rows(&alice.manager), 0);
+        }
+    }
+
+    /// MDK stops waiting at the first acknowledgement: a relay still
+    /// connecting then was sent nothing, and the last try sends to it before
+    /// the leave ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_last_try_sends_to_a_relay_the_first_answer_left_behind() {
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+
+        for asked in [true, false] {
+            let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let (alice, _bob, group) = no_admin(&[&one, &two]).await;
+            if asked {
+                for relay in [&one, &two] {
+                    relay.on_publish(|_| Verdict::HangUp);
+                }
+                assert_eq!(
+                    asked_to_leave(&alice.manager, &group, NOW_MS).await,
+                    LeaveStatus::Pending,
+                    "premise: no relay answered"
+                );
+                for relay in [&one, &two] {
+                    relay.on_publish(|_| Verdict::Keep);
+                }
+            } else {
+                mark(&alice.manager, &group, NOW_MS);
+            }
+            let alice = restarted(alice);
+            let offered = two.offers();
+            let (connects, held) = tokio::sync::watch::channel(false);
+            two.hold_dials(held);
+            // The second relay connects only once the first one's answer is
+            // stored, which MDK does as it stops waiting.
+            let slow = async {
+                while !alice
+                    .manager
+                    .host()
+                    .store()
+                    .list_outbound_fanouts()
+                    .is_ok_and(|rows| rows.iter().any(|row| row.outcome().accepted_targets > 0))
+                {
+                    tokio::task::yield_now().await;
+                }
+                connects.send_replace(true);
+                std::future::pending::<()>().await;
+            };
+
+            let drive = tokio::select! {
+                drive = driven_at(&alice.manager, NOW_MS + 25 * HOUR_MS) => drive,
+                () = slow => unreachable!("it only waits"),
+            };
+
+            assert!(two.offers() > offered, "asked {asked}: never sent");
+            assert_eq!(drive.left.len(), 1, "asked {asked}");
+        }
+    }
+
+    /// The last try of a sole admin's leave no relay had taken goes all the
+    /// way: the hand-over, the step-down, then the request, each sent before
+    /// the leave ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sole_admins_last_try_sends_every_step_before_the_leave_ends() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        assert_eq!(
+            asked_to_leave(&alice.manager, &group, NOW_MS).await,
+            LeaveStatus::Pending,
+            "premise: the relay took no hand-over"
+        );
+        let alice = restarted(alice);
+        relay.on_publish(|_| Verdict::Keep);
+        let before = of_kind(&relay, Kind::MlsGroupMessage);
+
+        let drive = driven_at(&alice.manager, NOW_MS + 25 * HOUR_MS).await;
+
+        assert_eq!(drive.left.len(), 1);
+        assert_eq!(of_kind(&relay, Kind::MlsGroupMessage) - before, 3);
+    }
+
+    /// The leave marked at `at_ms` with nothing asked of MDK, as a process
+    /// that ends there leaves it.
+    fn mark(manager: &CircleManager, group: &GroupId, at_ms: u64) {
+        let at_secs = i64::try_from(at_ms / 1_000).expect("a time");
+        manager
+            .storage
+            .mark_leave_intent(group, at_secs, None)
+            .expect("marked");
+    }
 }
 
 // ── The receive side's tests: persist, recovery, invitations, the directory ──
@@ -12503,6 +12632,45 @@ mod receive_tests {
         );
 
         assert_eq!(shown(&bob.manager), 0);
+    }
+
+    /// MDK makes no request to leave while a commit it just took in settles:
+    /// a leave past its bound that finds the circle so has asked no relay,
+    /// and ends only once it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_past_its_bound_waits_for_a_circle_still_settling() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (alice, bob, relay, group) = pair().await;
+        let made = alice
+            .manager
+            .admin_handoff_driven(&group, &bob.keys.public_key())
+            .await
+            .expect("handed");
+        assert!(matches!(made.status, EvolutionStatus::Confirmed), "premise");
+        let commit = messages(&relay).pop().expect("the commit");
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let _unsettled = drained(&bob, &mut rx, &commit).await;
+        drop(rx);
+        bob.manager
+            .storage
+            .mark_leave_intent(&group, i64::try_from(NOW_MS / 1_000).expect("a time"), None)
+            .expect("marked");
+        let offered = relay.offers();
+
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        assert_eq!(relay.offers(), offered, "premise: nothing could be asked");
+        assert!(!gone(&bob.manager, &group), "ended with no relay asked");
+        assert!(!shares(&bob, &group).await);
+
+        bob.window.advance_ms(60_000);
+        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        assert!(relay.offers() > offered);
+        assert!(gone(&bob.manager, &group));
     }
 
     // ---------- The member directory ----------
@@ -14256,8 +14424,9 @@ mod receive_tests {
     }
 
     /// The same when that call asks MDK for nothing, the runtime's leave
-    /// request being unreadable or the first leave at its bound: the accept
-    /// is still the earlier choice, for the next drive and the next open.
+    /// request being unreadable, before the first leave's bound or at it:
+    /// the accept is still the earlier choice, for the next drive and the
+    /// next open.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_leave_asked_again_stands_though_mdk_was_not_asked_for_it() {
         use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
@@ -14271,7 +14440,7 @@ mod receive_tests {
 
             let at = if at_bound { LEAVE_BOUND_MS } else { 1_000 };
             let asked = leaves_unasked(&bob, &group, NOW_MS + at).await;
-            assert_eq!(asked == LeaveStatus::Completed, at_bound, "premise");
+            assert_eq!(asked, LeaveStatus::Pending, "premise");
 
             driven(&bob, NOW_MS + 2_000).await;
             assert!(!shares(&bob, &group).await);

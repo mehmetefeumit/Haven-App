@@ -1851,8 +1851,9 @@ impl Publishing<'_> {
     /// [`LeaveStatus::Pending`] while the hand-over waits for its relays or
     /// for a change MDK holds: MDK is not asked to leave yet, and the caller
     /// asks again. What MDK holds queued is made first, by the same route,
-    /// and once nothing is held the call carries on. Once MDK is asked, or
-    /// the leave is past its bound, a call is [`Self::resume_leave`].
+    /// and once nothing is held the call carries on. Once MDK is asked, a
+    /// call is [`Self::resume_leave`]. A hand-over still not made past the
+    /// leave's bound ends it as [`Self::resume_leave`] ends one.
     ///
     /// # Errors
     ///
@@ -1867,28 +1868,36 @@ impl Publishing<'_> {
     ) -> Result<LeaveOutcome, CircleError> {
         let unread = |RowsUnread| CircleError::Mls("rows".to_owned());
         let asked = self.circles.leave_asked_at(group).map_err(unread)?;
-        if asked.is_some_and(|since| {
-            past_bound(since, now_ms) || d.leave_in_progress(group).unwrap_or(true)
-        }) {
+        if asked.is_some() && d.leave_in_progress(group).unwrap_or(true) {
             return self.resume_leave(d, group, now_ms).await;
         }
         self.may_change(d, group, true)?;
         self.circles
             .mark_leave(group, now_ms, Some(successor))
             .map_err(unread)?;
-        match self.hand_over(d, group, successor).await? {
-            None => self.leave(d, group, now_ms).await,
-            Some(waits) => Ok(waits),
+        let last = past_bound(asked.unwrap_or(now_ms), now_ms);
+        let mut tried = false;
+        match self.hand_over(d, group, successor, last, &mut tried).await {
+            Ok(None) => self.leave(d, group, now_ms).await,
+            _ if last && tried && self.host.gate().mode() == Some(DriveMode::Full) => {
+                self.end_here(group)
+            }
+            Ok(Some(waits)) => Ok(waits),
+            Err(refused) => Err(refused),
         }
     }
 
     /// The hand-over of [`Self::hand_over_and_leave`]: `None` once
-    /// `successor` is an admin, else what it waits for.
+    /// `successor` is an admin, else what it waits for. `last` asks every
+    /// relay again first for what MDK holds of the circle, and `tried` is
+    /// set once this call has asked the relays.
     async fn hand_over(
         &self,
         d: &mut Drive<'_>,
         group: &GroupId,
         successor: [u8; 32],
+        last: bool,
+        tried: &mut bool,
     ) -> Result<Option<LeaveOutcome>, CircleError> {
         let waits = |d: &mut Drive<'_>| LeaveOutcome {
             status: LeaveStatus::Pending,
@@ -1901,13 +1910,13 @@ impl Publishing<'_> {
                 || d.local(None, |rt| rt.has_queued_outbound_intents(group))
                     .unwrap_or(true)
         };
-        if !matches!(d.pending_commit(group), Ok(None)) {
+        if !last && !matches!(d.pending_commit(group), Ok(None)) {
             return Ok(Some(waits(d)));
         }
         if held(d) {
             let mut pass = Pass::default();
             self.begin(d, &mut pass);
-            self.advance_leave(d, group, &mut pass).await;
+            *tried = self.advance_leave(d, group, last, &mut pass).await;
             if pass.roster_changed {
                 self.withdraw_unwanted_welcomes(d);
             }
@@ -1926,7 +1935,9 @@ impl Publishing<'_> {
             .is_ok_and(|admins| admins.contains(&successor))
         {
             let intent = Self::admin_change(d, group, |admins| admins.push(successor))?;
-            let handed = match self.make_as(d, group, intent, &[], true).await {
+            let made = self.make_as(d, group, intent, &[], true).await;
+            *tried |= matches!(made, Ok(_) | Err(CircleError::CircleFull));
+            let handed = match made {
                 Err(CircleError::RoutingCollision) => return Ok(Some(waits(d))),
                 made => made?,
             };
@@ -2131,7 +2142,9 @@ impl Publishing<'_> {
     /// is nothing to leave ([`Self::over`]) or this device is the circle's
     /// only member, and otherwise [`LEAVE_BOUND_MS`] after the request — or
     /// when the request lies more than a bound ahead of the clock, which was
-    /// stepped back. MDK is asked once for the leave — a member's `SelfRemove`
+    /// stepped back. Past that bound a hold that may send ends it once it
+    /// has asked every relay itself, whatever they answer; no other hold
+    /// does. MDK is asked once for the leave — a member's `SelfRemove`
     /// proposal, or for an admin the step-down and then the proposal — and
     /// every later call advances the circle while MDK owes the leave another
     /// drive. A circle a routing collision holds sends these by its own
@@ -2164,11 +2177,20 @@ impl Publishing<'_> {
         let alone = d
             .members(group)
             .is_ok_and(|members| members.iter().all(|member| member.id == d.self_id()));
-        // T-LEAVE-FANOUT.
-        if alone || Self::over(d, group) || past_bound(since_ms, now_ms) {
+        if alone || Self::over(d, group) {
             return self.end_here(group);
         }
-        self.ask_to_leave(d, group, &mut pass).await
+        let last = past_bound(since_ms, now_ms);
+        let mut tried = false;
+        let asked = self
+            .ask_to_leave(d, group, last, &mut tried, &mut pass)
+            .await;
+        // T-LEAVE-FANOUT: never waited for an acknowledgement, which a dead
+        // relay set would never give.
+        if last && tried && self.host.gate().mode() == Some(DriveMode::Full) {
+            return self.end_here(group);
+        }
+        asked
     }
 
     /// Whether there is nothing of `group` to leave on the wire: this
@@ -2215,32 +2237,103 @@ impl Publishing<'_> {
             && proposals.all(|row| row.outcome().accepted_targets == 0 && !row.possible_exposure())
     }
 
+    /// Whether the leave of `group` MDK was asked for has had its step sent:
+    /// the request proposed, or a commit it waits behind made. MDK makes
+    /// neither before the circle has settled, a few seconds after its last
+    /// commit, so a try may find it unmade; the next hold makes it.
+    fn leave_step_sent(&self, rx: &Receive<'_>, group: &GroupId) -> bool {
+        let proposed = matches!(
+            self.host.store().leave_request(group),
+            Ok(Some(request)) if request.last_proposed_epoch.is_some()
+        );
+        let me = self.host.identity_pubkey().to_bytes();
+        proposed
+            || !matches!(rx.pending_commit(group), Ok(None))
+            || (rx
+                .admin_pubkeys(group)
+                .is_ok_and(|admins| admins.contains(&me))
+                && !rx.has_pending_convergence_inputs(group).unwrap_or(true))
+    }
+
     /// Advances `group` by its leave's own route ([`Self::leave_route`]),
-    /// unless that is withheld.
-    async fn advance_leave(&self, d: &mut Drive<'_>, group: &GroupId, pass: &mut Pass) {
+    /// `last` making every relay its records still owe due first, whatever
+    /// their retry schedule. Whether the advance was made.
+    async fn advance_leave(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        last: bool,
+        pass: &mut Pass,
+    ) -> bool {
         let route = self.leave_route(d, group, pass).await;
-        if !route.withheld {
-            self.advance(d, group, pass).await;
+        if route.withheld || (last && !Self::owe_now(d, group)) {
+            return false;
         }
+        let advanced = self.advance(d, group, pass).await;
         drop(route);
+        advanced
+    }
+
+    /// Whether a send of `group` one relay took still owes another: MDK stops
+    /// waiting at the first acknowledgement, and what it had not yet written
+    /// to the others never left. Its next pass over that send waits for each.
+    fn sends_cut(rx: &mut Receive<'_>, group: &GroupId) -> bool {
+        rx.local(Some(group), |rt| rt.outbound_fanouts_for_group(group))
+            .map_or(true, |rows| {
+                rows.iter().any(|row| {
+                    row.outcome().accepted_targets > 0
+                        && !row.outstanding_target_indexes().is_empty()
+                })
+            })
+    }
+
+    /// Makes every relay a stored fanout of `group` still owes due now;
+    /// whether that was written.
+    fn owe_now(rx: &mut Receive<'_>, group: &GroupId) -> bool {
+        rx.local(Some(group), |rt| {
+            for mut fanout in rt.outbound_fanouts_for_group(group)? {
+                if fanout.wake_targets_for_restored_connectivity() > 0 {
+                    rt.put_outbound_fanout(&fanout)?;
+                }
+            }
+            Ok::<_, SessionError>(())
+        })
+        .is_ok()
     }
 
     /// The step of [`Self::resume_leave`] that asks MDK and the relays.
+    /// `last` asks every relay the leave still owes; `tried` is set once
+    /// this call has asked.
     async fn ask_to_leave(
         &self,
         d: &mut Drive<'_>,
         group: &GroupId,
+        last: bool,
+        tried: &mut bool,
         pass: &mut Pass,
     ) -> Result<LeaveOutcome, CircleError> {
         if d.leave_in_progress(group).unwrap_or(true) {
-            if d.local(Some(group), |rt| rt.leave_redrive_owed(group))
-                .unwrap_or(true)
+            if last
+                || d.local(Some(group), |rt| rt.leave_redrive_owed(group))
+                    .unwrap_or(true)
             {
-                self.advance_leave(d, group, pass).await;
+                *tried = self.advance_leave(d, group, last, pass).await;
             }
         } else {
             if self.host.gate().mode() != Some(DriveMode::Full) {
                 return Err(CircleError::ForegroundOnly);
+            }
+            // MDK only queues the leave behind a commit still unresolved, so
+            // the last try is that commit's first.
+            if last && !matches!(d.pending_commit(group), Ok(None)) {
+                *tried = self.advance_leave(d, group, last, pass).await;
+                if !matches!(d.pending_commit(group), Ok(None)) {
+                    return Ok(LeaveOutcome {
+                        status: LeaveStatus::Pending,
+                        retry_after_ms: Self::retry_after_ms(d, group),
+                        clock_rejected: self.host.gate().take_tally().clock,
+                    });
+                }
             }
             let me = self.host.identity_pubkey().to_bytes();
             let admin = d
@@ -2258,10 +2351,29 @@ impl Publishing<'_> {
                 drop(route);
                 match sent {
                     Ok(Ok(effects)) => self.fold(d, &effects, pass),
-                    Ok(Err(error)) => return Err(refusal(&error)),
+                    Ok(Err(error)) => {
+                        let refused = refusal(&error);
+                        // MDK never sends this one, so there is nothing more
+                        // to try.
+                        *tried |= matches!(refused, CircleError::AdminSelfDemoteRequired);
+                        return Err(refused);
+                    }
                     Err(_) => return Err(CircleError::EngineHeld),
                 }
+                *tried = true;
             }
+        }
+        if last && *tried {
+            // The two steps an admin's leave takes, each its own advance.
+            for _ in 0..2 {
+                let owed = d.local(Some(group), |rt| rt.leave_redrive_owed(group));
+                if !owed.unwrap_or(false) {
+                    break;
+                }
+                self.advance_leave(d, group, last, pass).await;
+            }
+            *tried = self.leave_step_sent(d, group)
+                && (!Self::sends_cut(d, group) || self.advance_leave(d, group, last, pass).await);
         }
         if pass.roster_changed {
             self.withdraw_unwanted_welcomes(d);
