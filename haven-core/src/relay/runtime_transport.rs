@@ -696,8 +696,10 @@ impl OneRelay {
         }
     }
 
-    /// One attempt: `event` is written to `endpoint` at most once, and never
-    /// after this returns or is dropped.
+    /// One attempt: `event` is written to `endpoint` at most once, and no step
+    /// of the write begins after this returns or is dropped. A step already
+    /// running on another thread is not interrupted and may complete the
+    /// frame, so a send cut short is possibly exposed, never unsent.
     pub(crate) async fn send(
         &self,
         endpoint: &TransportEndpoint,
@@ -2317,6 +2319,11 @@ mod tests {
     }
 
     /// An event too large to be written whole into a socket nobody reads.
+    ///
+    /// A test that no more of it is written once its send has ended runs on one
+    /// thread: the connection's task is then between two steps of the write
+    /// whenever the test's own code runs. On another thread it could be inside
+    /// one, which nothing interrupts, and find room again as the relay reads.
     fn bulky(rig: &Rig) -> Event {
         signed(
             Kind::MlsGroupMessage,
@@ -2798,7 +2805,7 @@ mod tests {
         assert!(!silent.released_read_an_event().await);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_timed_out_send_writes_no_event_once_its_relay_reads_again() {
         let mut stalled = Below::start(Stall::BeforeReading);
         let rig = rig();
@@ -2813,7 +2820,7 @@ mod tests {
         assert!(!stalled.released_read_an_event().await);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn an_ok_read_before_the_frame_was_written_whole_is_not_its_answer() {
         let mut stalled = Below::start(Stall::BeforeReading);
         let rig = rig();
@@ -2845,7 +2852,7 @@ mod tests {
         assert_eq!(answer, Answer::Unanswered);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_dropped_send_writes_no_event_once_its_relay_reads_again() {
         let mut stalled = Below::start(Stall::BeforeReading);
         let rig = rig();
