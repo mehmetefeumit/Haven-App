@@ -4597,6 +4597,15 @@ async fn a_live_circle_listed_under_a_prior_routing_id_is_caught_up_when_both_re
         !fx.bob.session().caught_up_for_test(&fx.mls_group_id),
         "a circle was taken as caught up while its prior routing id's REQ had not ended",
     );
+    // Read before the answer below is scripted, or that answer would end
+    // it too, and its late end would be taken for the next REQ's.
+    let unanswered = prior.clone();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        relay.until_answered(move |filter| filter.as_json().contains(&unanswered), 1),
+    )
+    .await
+    .expect("the relay reads the prior routing id's REQ");
     relay.answer(
         |_| true,
         vec![haven_core::relay::scripted_relay::Frame::Eose],
