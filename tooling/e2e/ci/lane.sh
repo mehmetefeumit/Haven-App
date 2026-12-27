@@ -12,8 +12,11 @@
 # the failure diagnostics, and the staging of what a lane may upload.
 #
 # Subcommands, in a lane job's order:
-#   plan                          validate the manifest; print the lane and
-#                                 build-shard matrices for $GITHUB_OUTPUT
+#   plan [nightly | <id>]         validate the manifest; print the lane and
+#                                 build-shard matrices for $GITHUB_OUTPUT: of
+#                                 every row, of the rows marked `nightly`, or of
+#                                 one row. A selection no row answers to is an
+#                                 error, never an empty matrix
 #   build <out-dir> <id>...       (android-build) build each row's APKs and
 #                                 write its build-info.json
 #   flutter-version <in-dir> <id> print HAVEN_FLUTTER_VERSION=<v> from the
@@ -224,8 +227,7 @@ validate() {
         (if ($r.diag | type) != "array" then err($id; "diag must be an array") else empty end),
         (if ($r.restore | type) != "array" then err($id; "restore must be an array") else empty end),
         (if $r.caller != "e2e-android" then err($id; "caller must be e2e-android") else empty end),
-        (if $r.release_gate != false then err($id; "release_gate rows need check_ci_verdict.sh to learn them first") else empty end),
-        (if $r.nightly != false then err($id; "nightly rows need e2e-nightly.yml to call the lane workflow first") else empty end),
+        (if any($r.release_gate, $r.nightly; type != "boolean") then err($id; "release_gate and nightly must each be true or false") else empty end),
         (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","diag_on_pass","restore","caller","release_gate","nightly"] | length) > 0
          then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","diag_on_pass","restore","caller","release_gate","nightly"] | join(","))") else empty end)
       )
@@ -313,7 +315,14 @@ emulator_options_of() {
 }
 
 cmd_plan() {
+  (( $# <= 1 )) || die "usage: plan [nightly | <id>]"
   require_valid
+  # An empty matrix is undocumented in Actions, and an empty argument is a
+  # caller that lost its own: both are refused rather than read as "every row".
+  local rows
+  rows="$(jq -c --argjson all "$(( $# == 0 ))" --arg only "${1:-}" \
+    '[.lanes[] | select($all == 1 or (if $only == "nightly" then .nightly else .id == $only end))]' "${MANIFEST}")"
+  [[ "${rows}" != '[]' ]] || die "no row answers to the selection '${1:-}': nightly, or one lane id"
   # Build shards. One holds rows of one receive path only: no define is read
   # back from an APK, and a lane whose APK kept another row's HAVEN_LIVE_SYNC
   # would still run, proving the other path. The rows go in by env, so that
@@ -328,12 +337,12 @@ cmd_plan() {
       | .secs += (if $n == 0 then 0 else (if .built == [] then $cold else $next end) + ($n - 1) * $warm end)
       | .built += $new | .ids += [$r.id];
     {ids: [], built: [], secs: $retry} as $empty
-    | [.lanes | group_by(.env.HAVEN_LIVE_SYNC)[]
+    | [group_by(.env.HAVEN_LIVE_SYNC)[]
        | (reduce sort_by(.env, .id)[] as $r ([];
             ((last // $empty) | add_row($r)) as $on
             | if length > 0 and $on.secs <= $cap then .[-1] = $on else . + [$empty | add_row($r)] end))[]]
     | to_entries | map({shard: (.key + 1 | tostring), ids: .value.ids, apks: (.value.built | length), secs: .value.secs})
-  ' "${MANIFEST}")" || die "the build shards cannot be planned"
+  ' <<<"${rows}")" || die "the build shards cannot be planned"
   # What one row alone takes past the cap is refused here, not by a CI timeout.
   refused="$(jq -r --argjson cap "${BUILD_STEP_CAP_SECS}" '.[] | select(.secs > $cap)
     | "build shard \(.shard) (\(.ids | join(" "))): \(.apks) APK(s) can take \(.secs) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)"' <<<"${assign}")"
@@ -348,9 +357,7 @@ cmd_plan() {
       --arg shard "$(jq -r --arg id "${id}" '.[] | select(.ids | index($id)) | .shard' <<<"${assign}")" \
       '{id: $id, api: $api, image: $image, emulator_options: $opts, step_cap: $step, job_cap: $job, shard: $shard}')"
     lanes="$(jq -c --argjson e "${entry}" '. + [$e]' <<<"${lanes}")"
-  done < <(jq -r '.lanes[] | select(.caller == "e2e-android") | .id' "${MANIFEST}")
-  # An empty matrix is undocumented in Actions; refuse it rather than learn.
-  [[ "$(jq 'length' <<<"${lanes}")" -gt 0 ]] || die "no lane has caller e2e-android"
+  done < <(jq -r '.[].id' <<<"${rows}")
   echo "android=${lanes}"
   echo "build_shards=$(jq -c 'map({shard, lanes: (.ids | join(" "))})' <<<"${assign}")"
 }
@@ -1281,7 +1288,7 @@ self_test() {
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=11
-  local -r SELF_TEST_CASES=$(( 284 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 291 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1574,6 +1581,26 @@ EOF
   else
     bad "the real manifest does not plan: $(tail -3 "${tmp}/err")"
   fi
+  # What each caller of the lane workflow runs, by its own plan line: literals,
+  # so that a lane leaves a run only by an edit here as well as there. The
+  # shards must hold those lanes and no other.
+  local caller cmd got
+  got="$(cd "${REPO_ROOT}"
+    grep -lx '    uses: ./.github/workflows/e2e-android-lanes.yml' .github/workflows/*.yml | while IFS= read -r caller; do
+      cmd="$(sed -n 's/^        run: \(bash tooling\/e2e\/ci\/lane\.sh plan.*\) >> "${GITHUB_OUTPUT}"$/\1/p' "${caller}")"
+      plan="$(bash -c "${cmd}" 2>/dev/null)" || true
+      echo "${caller##*/}: $(sed -n 's/^android=//p' <<<"${plan}" | jq -r '[.[].id] | sort | join(" ")')"
+      echo "${caller##*/} builds: $(sed -n 's/^build_shards=//p' <<<"${plan}" | jq -r '[.[].lanes | split(" ")[]] | sort | join(" ")')"
+    done)"
+  local all
+  all="$(pinned_ids | paste -sd' ' -)"
+  [[ "${got}" == "ci.yml: ${all}
+ci.yml builds: ${all}
+e2e-live-sync.yml: core-live
+e2e-live-sync.yml builds: core-live
+e2e-nightly.yml: core-poll integration relay-management
+e2e-nightly.yml builds: core-poll integration relay-management" ]] \
+    && ok "each caller of the lane workflow plans exactly its own lanes" || bad "a caller of the lane workflow plans other lanes than its own: ${got}"
   # The rendering the workflow guards read: one job per row, no matrix
   # reference left, and clock-skew's drive command the old step's argv but
   # for the deadline's label (phase 4's argv diff).
@@ -1716,6 +1743,12 @@ EOF
   expect_rc 0 "the fixture manifest plans" -- run_fx "$(fx .)" plan
   expect_rc 0 "a runner that cuts the network, with its belt, plans" -- \
     run_fx "$(fx '.lanes[0].drive[0].argv[0] = "tooling/e2e/ci/run-outage.sh" | .lanes[0].restore = ["network"]')" plan
+  expect_rc 0 "a selection by id plans" -- run_fx "$(fx .)" plan fx
+  expect_rc 0 "the nightly selection plans the nightly rows" -- run_fx "$(fx '.lanes[0].nightly = true')" plan nightly
+  expect_rc 2 "refused: a nightly selection no row answers to" -- run_fx "$(fx .)" plan nightly
+  expect_rc 2 "refused: an unknown selection" -- run_fx "$(fx .)" plan fy
+  expect_rc 2 "refused: an empty selection" -- run_fx "$(fx .)" plan ""
+  expect_rc 2 "refused: two selections" -- run_fx "$(fx .)" plan fx nightly
   local m label mutation
   # A row with both instruments, and all that judges them.
   local wire='.lanes[0].infra += ["strfry-gated","wire-proxy","egress-guard","app-egress-gate"] | .lanes[0].logscan_profile = "proxy"
@@ -1762,8 +1795,8 @@ a drive that names no APK|.lanes[0].drive[0].argv = ["tooling/e2e/ci/run-fixture
 no HAVEN_LIVE_SYNC|del(.lanes[0].env.HAVEN_LIVE_SYNC)
 a non-HAVEN env key|.lanes[0].env.PATH = "/x"
 a proxy profile|.lanes[0].logscan_profile = "proxy"
-a release-gate row|.lanes[0].release_gate = true
-a nightly row|.lanes[0].nightly = true
+a release_gate that is no boolean|.lanes[0].release_gate = "true"
+no nightly|del(.lanes[0].nightly)
 an unknown field|.lanes[0].retries = 1
 a log directory outside /tmp|.lanes[0].logs = ["/home/x"]
 a fractional deadline|.lanes[0].deadline_min = 2.5

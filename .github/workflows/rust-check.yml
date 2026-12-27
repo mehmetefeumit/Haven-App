@@ -25,8 +25,11 @@
 #
 # `group` splits the jobs between three callers in ci.yml: the E2E lanes wait
 # for `core` (haven-core, rust_builder, e2e tooling, logscan tooling) only —
-# not for the suite (`suite`) or the soak rig's build (`tooling`). `all`, the
-# default, is what every other caller gets.
+# not for the suite (`suite`) or the soak rig's build (`tooling`). The nightly
+# and the manual live-sync run take `lane-tools` (e2e tooling, logscan tooling):
+# what their Android lanes run on the host, and no lint of the shipped crates
+# between them and their lanes. `all`, the default, is what every other caller
+# gets.
 #
 # Both must pass clippy individually. Until 2026-05-24, rust_builder
 # was not clippy-checked, which masked a `too_many_arguments` issue
@@ -39,21 +42,22 @@ on:
   workflow_call:
     inputs:
       group:
-        description: "Which jobs run: all | core (haven-core, rust_builder, e2e tooling, logscan tooling) | suite (haven-core suite on stable) | tooling (soak tooling)"
+        description: "Which jobs run: all | core (haven-core, rust_builder, e2e tooling, logscan tooling) | lane-tools (e2e tooling, logscan tooling) | suite (haven-core suite on stable) | tooling (soak tooling)"
         type: string
         default: all
     outputs:
       scanner_sha256:
         description: >-
           The digest of the scanner logscan-tooling built, tested and uploaded
-          as `e2e-host-tools` (group core or all). The manifest-driven lanes
+          as `e2e-host-tools` (group core, lane-tools or all). The manifest-driven lanes
           verify the binary against it: the digest travels outside the
           artifact it protects.
         value: ${{ jobs.logscan-tooling.outputs.scanner_sha256 }}
       e2e_tools_sha256:
         description: >-
           The digests of the host binaries e2e-tooling built, tested and uploaded
-          as `e2e-host-harness-tools`, `<name>=<sha256>` words (group core or all).
+          as `e2e-host-harness-tools`, `<name>=<sha256>` words (group core,
+          lane-tools or all).
         value: ${{ jobs.e2e-tooling.outputs.e2e_tools_sha256 }}
 
 jobs:
@@ -61,7 +65,7 @@ jobs:
   # jobs all skipped reports success to the caller's `needs:`.
   group:
     name: group input is known
-    if: ${{ !contains(fromJSON('["all", "core", "suite", "tooling"]'), inputs.group) }}
+    if: ${{ !contains(fromJSON('["all", "core", "lane-tools", "suite", "tooling"]'), inputs.group) }}
     runs-on: ubuntu-latest
     # One echo. The cap bounds a runner that stalls once it has the job.
     timeout-minutes: 5
@@ -70,7 +74,7 @@ jobs:
         env:
           GROUP: ${{ inputs.group }}
         run: |
-          echo "::error::rust-check.yml was called with group '${GROUP}'; expected all, core, suite or tooling."
+          echo "::error::rust-check.yml was called with group '${GROUP}'; expected all, core, lane-tools, suite or tooling."
           exit 1
 
   haven-core:
@@ -402,7 +406,7 @@ jobs:
   # ============================================================================
   e2e-tooling:
     name: e2e tooling (hermetic relay + wire proxy)
-    if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
+    if: ${{ inputs.group == 'all' || inputs.group == 'core' || inputs.group == 'lane-tools' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 331 green runs, 2026-11-08..12-17 (run 44493910305), took 4.6 min; 20
@@ -548,7 +552,7 @@ jobs:
   # ============================================================================
   logscan-tooling:
     name: logscan tooling (runtime log-privacy scanner)
-    if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
+    if: ${{ inputs.group == 'all' || inputs.group == 'core' || inputs.group == 'lane-tools' }}
     runs-on: ubuntu-latest
     outputs:
       scanner_sha256: ${{ steps.publish.outputs.sha256 }}

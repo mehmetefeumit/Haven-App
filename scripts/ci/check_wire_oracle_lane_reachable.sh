@@ -259,6 +259,8 @@ readonly KNOWN_UNWIRED_LANES=(
   # `prepare` starts relays, while the job itself runs `lane.sh plan` or
   # `lane.sh build`, which start none.
   'ci.yml:lane-plan'
+  'e2e-nightly.yml:lane-plan'
+  'e2e-live-sync.yml:lane-plan'
   'android-build.yml:build'
 )
 
