@@ -35,6 +35,8 @@ use nostr_sdk::prelude::{
     RelayOptions, RelayStatus as PoolRelayStatus, ReqExitPolicy, ReqTarget, SleepWhenIdle,
     SubscribeAutoCloseOptions, SyncDirection, SyncOptions,
 };
+use transport_nostr_adapter::parse_nip65_relay_set;
+use transport_nostr_peeler::NostrTransportEvent;
 use url::Host;
 
 use super::clock_skew;
@@ -1270,7 +1272,7 @@ impl RelayManager {
 
     /// Extracts the dialable relay URLs from `"relay"` tags — the
     /// `["relay", "<url>"]` format of the kind-10050 inbox list — capped: see
-    /// [`retain_dialable_foreign_relays`].
+    /// [`retain_dialable_foreign_relays`]. Tracker `T-INBOX-LIST-PARSE`.
     fn extract_relay_tag_urls(tags: &nostr::prelude::Tags) -> Vec<String> {
         retain_dialable_foreign_relays(tags.iter().filter_map(|tag| {
             let values = tag.as_slice();
@@ -1313,39 +1315,27 @@ impl RelayManager {
         self.fetch_relay_list(pubkey, Kind::InboxRelays).await
     }
 
-    /// Extracts read-capable relay URLs from NIP-65 "r" tags.
+    /// The relays another account's verified kind-10002 `list` names, split by
+    /// direction as MDK reads them ([`parse_nip65_relay_set`]): an unmarked
+    /// entry is in both, a `read` or `write` one in its own, and an entry with
+    /// any other marker in neither.
     ///
-    /// Filters for relays the recipient reads from:
-    /// - No marker (both read+write) → include
-    /// - "read" → include (recipient fetches here)
-    /// - "write" only → exclude (recipient doesn't read here)
-    ///
-    /// Kept only if dialable, and capped: see [`retain_dialable_foreign_relays`].
-    fn extract_nip65_read_relays(tags: &nostr::prelude::Tags) -> Vec<String> {
-        retain_dialable_foreign_relays(tags.iter().filter_map(|tag| {
-            let values = tag.as_slice();
-            let write_only = values.len() >= 3 && values[2] == "write";
-            (values.len() >= 2 && values[0] == "r" && !write_only).then(|| values[1].as_str())
-        }))
-    }
-
-    /// Extracts write-capable relay URLs from NIP-65 "r" tags.
-    ///
-    /// The mirror of [`Self::extract_nip65_read_relays`]. Filters for relays the
-    /// author writes to (so *others* fetch the author's events there):
-    /// - No marker (both read+write) → include
-    /// - "write" → include (author publishes here)
-    /// - "read" only → exclude (author doesn't publish here)
-    ///
-    /// Kept only if dialable, and capped: see [`retain_dialable_foreign_relays`].
-    /// This is the set another user's `KeyPackage` is fetched from (Marmot
+    /// Each direction is kept only where dialable, and capped: see
+    /// [`retain_dialable_foreign_relays`]. The write set is where another
+    /// user's `KeyPackage` is fetched from (Marmot
     /// `transports/nostr.md:297-302`).
-    pub(crate) fn extract_nip65_write_relays(tags: &nostr::prelude::Tags) -> Vec<String> {
-        retain_dialable_foreign_relays(tags.iter().filter_map(|tag| {
-            let values = tag.as_slice();
-            let read_only = values.len() >= 3 && values[2] == "read";
-            (values.len() >= 2 && values[0] == "r" && !read_only).then(|| values[1].as_str())
-        }))
+    fn nip65_relays(list: &Event) -> Nip65Relays {
+        let Ok(list) = NostrTransportEvent::from_nostr_event(list) else {
+            return Nip65Relays::default();
+        };
+        let listed = parse_nip65_relay_set(&list);
+        let dialable = |relays: &[TransportEndpoint]| {
+            retain_dialable_foreign_relays(relays.iter().map(|relay| relay.0.as_str()))
+        };
+        Nip65Relays {
+            read: dialable(&listed.read_relays),
+            write: dialable(&listed.write_relays),
+        }
     }
 
     /// Fetches a user's NIP-65 relay list (kind 10002) once, split by marker.
@@ -1362,13 +1352,9 @@ impl RelayManager {
         let events = self.fetch_events(filter, &discovery, None).await?;
 
         Ok(
-            Self::newest_authored(events, &pk, Kind::RelayList, |_| true).map_or_else(
-                Nip65Relays::default,
-                |list| Nip65Relays {
-                    read: Self::extract_nip65_read_relays(&list.tags),
-                    write: Self::extract_nip65_write_relays(&list.tags),
-                },
-            ),
+            Self::newest_authored(events, &pk, Kind::RelayList, |_| true)
+                .map(|list| Self::nip65_relays(&list))
+                .unwrap_or_default(),
         )
     }
 
@@ -1554,10 +1540,8 @@ impl RelayManager {
             let lists_answered = answered_whole(&nip65);
             let nip65 =
                 Self::newest_authored(all_events(&nip65), account, Kind::RelayList, |_| true)
-                    .map_or_else(Nip65Relays::default, |list| Nip65Relays {
-                        read: Self::extract_nip65_read_relays(&list.tags),
-                        write: Self::extract_nip65_write_relays(&list.tags),
-                    });
+                    .map(|list| Self::nip65_relays(&list))
+                    .unwrap_or_default();
             (inbox_relays, nip65, lists_answered)
         };
 
@@ -3644,24 +3628,34 @@ mod tests {
         nostr::prelude::Tags::from_list(tags)
     }
 
+    /// What Haven takes from another account's signed kind 10002 carrying
+    /// `tags`.
+    fn nip65_of(tags: nostr::prelude::Tags) -> Nip65Relays {
+        let list = nostr::prelude::EventBuilder::new(Kind::RelayList, "")
+            .tags(tags)
+            .finalize(&nostr::prelude::Keys::generate())
+            .expect("a relay list signs");
+        RelayManager::nip65_relays(&list)
+    }
+
     #[test]
     fn nip65_includes_unmarked_relay() {
         let tags = make_tags(vec![vec!["r", "wss://relay.example.com"]]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert_eq!(relays, vec!["wss://relay.example.com"]);
     }
 
     #[test]
     fn nip65_includes_read_marked_relay() {
         let tags = make_tags(vec![vec!["r", "wss://read.example.com", "read"]]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert_eq!(relays, vec!["wss://read.example.com"]);
     }
 
     #[test]
     fn nip65_excludes_write_only_relay() {
         let tags = make_tags(vec![vec!["r", "wss://write.example.com", "write"]]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert!(relays.is_empty(), "Write-only relays must be excluded");
     }
 
@@ -3672,7 +3666,7 @@ mod tests {
             vec!["r", "wss://read.example.com", "read"],
             vec!["r", "wss://write.example.com", "write"],
         ]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert_eq!(
             relays,
             vec!["wss://both.example.com", "wss://read.example.com"]
@@ -3686,14 +3680,14 @@ mod tests {
             vec!["r", "http://web.example.com"],
             vec!["r", "wss://secure.example.com"],
         ]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert_eq!(relays, vec!["wss://secure.example.com"]);
     }
 
     #[test]
     fn nip65_empty_tags_returns_empty() {
         let tags = nostr::prelude::Tags::from_list(vec![]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert!(relays.is_empty());
     }
 
@@ -3704,7 +3698,7 @@ mod tests {
             vec!["e", "wss://also-not.example.com"],
             vec!["r", "wss://real-relay.example.com"],
         ]);
-        let relays = RelayManager::extract_nip65_read_relays(&tags);
+        let relays = nip65_of(tags).read;
         assert_eq!(relays, vec!["wss://real-relay.example.com"]);
     }
 
@@ -3715,21 +3709,21 @@ mod tests {
     #[test]
     fn nip65_write_includes_unmarked_relay() {
         let tags = make_tags(vec![vec!["r", "wss://relay.example.com"]]);
-        let relays = RelayManager::extract_nip65_write_relays(&tags);
+        let relays = nip65_of(tags).write;
         assert_eq!(relays, vec!["wss://relay.example.com"]);
     }
 
     #[test]
     fn nip65_write_includes_write_marked_relay() {
         let tags = make_tags(vec![vec!["r", "wss://write.example.com", "write"]]);
-        let relays = RelayManager::extract_nip65_write_relays(&tags);
+        let relays = nip65_of(tags).write;
         assert_eq!(relays, vec!["wss://write.example.com"]);
     }
 
     #[test]
     fn nip65_write_excludes_read_only_relay() {
         let tags = make_tags(vec![vec!["r", "wss://read.example.com", "read"]]);
-        let relays = RelayManager::extract_nip65_write_relays(&tags);
+        let relays = nip65_of(tags).write;
         assert!(relays.is_empty(), "Read-only relays must be excluded");
     }
 
@@ -3740,7 +3734,7 @@ mod tests {
             vec!["r", "wss://read.example.com", "read"],
             vec!["r", "wss://write.example.com", "write"],
         ]);
-        let relays = RelayManager::extract_nip65_write_relays(&tags);
+        let relays = nip65_of(tags).write;
         assert_eq!(
             relays,
             vec!["wss://both.example.com", "wss://write.example.com"]
@@ -3754,15 +3748,138 @@ mod tests {
             vec!["r", "http://web.example.com"],
             vec!["r", "wss://secure.example.com"],
         ]);
-        let relays = RelayManager::extract_nip65_write_relays(&tags);
+        let relays = nip65_of(tags).write;
         assert_eq!(relays, vec!["wss://secure.example.com"]);
     }
 
     #[test]
     fn nip65_write_empty_tags_returns_empty() {
         let tags = nostr::prelude::Tags::from_list(vec![]);
-        let relays = RelayManager::extract_nip65_write_relays(&tags);
+        let relays = nip65_of(tags).write;
         assert!(relays.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // How a NIP-65 entry is read, in both directions
+    // ------------------------------------------------------------------
+
+    /// `n` distinct dialable relays, in order.
+    fn dialable_relays(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("wss://r{i}.example.com")).collect()
+    }
+
+    /// An unmarked entry for each of `urls`.
+    fn unmarked(urls: &[String]) -> Vec<Vec<&str>> {
+        urls.iter().map(|url| vec!["r", url.as_str()]).collect()
+    }
+
+    /// NIP-65 defines `read`, `write` and no marker: an entry marked any other
+    /// way is not a relay to dial, and leaves the entries beside it alone.
+    #[test]
+    fn nip65_skips_an_entry_with_a_marker_nip65_does_not_define() {
+        for marker in ["", "both", "readwrite", "read ", "reads"] {
+            let nip65 = nip65_of(make_tags(vec![
+                vec!["r", "wss://unknown.example.com", marker],
+                vec!["r", "wss://both.example.com"],
+            ]));
+            assert_eq!(nip65.read, ["wss://both.example.com"], "marker {marker:?}");
+            assert_eq!(nip65.write, ["wss://both.example.com"], "marker {marker:?}");
+        }
+    }
+
+    #[test]
+    fn nip65_reads_a_marker_ignoring_ascii_case() {
+        let nip65 = nip65_of(make_tags(vec![
+            vec!["r", "wss://read1.example.com", "READ"],
+            vec!["r", "wss://write1.example.com", "WRITE"],
+            vec!["r", "wss://read2.example.com", "Read"],
+            vec!["r", "wss://write2.example.com", "wRiTe"],
+        ]));
+        assert_eq!(
+            nip65.read,
+            ["wss://read1.example.com", "wss://read2.example.com"]
+        );
+        assert_eq!(
+            nip65.write,
+            ["wss://write1.example.com", "wss://write2.example.com"]
+        );
+    }
+
+    #[test]
+    fn nip65_trims_the_url_before_it_judges_a_repeat() {
+        let nip65 = nip65_of(make_tags(vec![
+            vec!["r", " wss://relay.example.com\t"],
+            vec!["r", "wss://relay.example.com"],
+            vec!["r", "  "],
+        ]));
+        assert_eq!(nip65.read, ["wss://relay.example.com"]);
+        assert_eq!(nip65.write, ["wss://relay.example.com"]);
+    }
+
+    #[test]
+    fn nip65_takes_the_marker_from_the_third_value_only() {
+        let nip65 = nip65_of(make_tags(vec![
+            vec!["r", "wss://read.example.com", "read", "write"],
+            vec!["r", "wss://write.example.com", "write", "read", "x"],
+            vec!["r", "wss://unknown.example.com", "x", "read", "write"],
+        ]));
+        assert_eq!(nip65.read, ["wss://read.example.com"]);
+        assert_eq!(nip65.write, ["wss://write.example.com"]);
+    }
+
+    /// Each direction keeps its own first [`MAX_FOREIGN_LIST_RELAYS`] dialable
+    /// entries in the order listed: an undialable entry spends no place, and
+    /// neither does one listed for the other direction.
+    #[test]
+    fn nip65_caps_each_direction_over_the_entries_it_keeps_in_listed_order() {
+        let undialable: Vec<String> = (0..=MAX_FOREIGN_LIST_RELAYS)
+            .map(|i| format!("wss://10.0.0.{i}"))
+            .collect();
+        let relays = dialable_relays(2 * (MAX_FOREIGN_LIST_RELAYS + 4));
+        let (reads, writes) = relays.split_at(MAX_FOREIGN_LIST_RELAYS + 4);
+        let mut tags = unmarked(&undialable);
+        for (read, write) in reads.iter().zip(writes) {
+            tags.push(vec!["r", read, "read"]);
+            tags.push(vec!["r", write, "write"]);
+        }
+
+        let nip65 = nip65_of(make_tags(tags));
+        assert_eq!(nip65.read, reads[..MAX_FOREIGN_LIST_RELAYS]);
+        assert_eq!(nip65.write, writes[..MAX_FOREIGN_LIST_RELAYS]);
+    }
+
+    #[test]
+    fn nip65_an_entry_skipped_for_its_marker_spends_no_place_under_the_cap() {
+        let relays = dialable_relays(MAX_FOREIGN_LIST_RELAYS + 1);
+        let mut tags = unmarked(&relays);
+        tags[0].push("unknown");
+
+        let nip65 = nip65_of(make_tags(tags));
+        assert_eq!(nip65.read, relays[1..]);
+        assert_eq!(nip65.write, relays[1..]);
+    }
+
+    #[test]
+    fn nip65_an_upper_case_marker_spends_a_place_in_its_own_direction_only() {
+        let relays = dialable_relays(MAX_FOREIGN_LIST_RELAYS + 1);
+        let mut tags = unmarked(&relays);
+        tags[0].push("READ");
+
+        let nip65 = nip65_of(make_tags(tags));
+        assert_eq!(nip65.read, relays[..MAX_FOREIGN_LIST_RELAYS]);
+        assert_eq!(nip65.write, relays[1..]);
+    }
+
+    #[test]
+    fn nip65_a_repeat_told_apart_by_spaces_alone_spends_no_place_under_the_cap() {
+        let relays = dialable_relays(MAX_FOREIGN_LIST_RELAYS);
+        let padded = format!(" {} ", relays[0]);
+        let mut tags = unmarked(&relays);
+        tags.insert(0, vec!["r", padded.as_str()]);
+
+        let nip65 = nip65_of(make_tags(tags));
+        assert_eq!(nip65.read, relays);
+        assert_eq!(nip65.write, relays);
     }
 
     // ------------------------------------------------------------------
@@ -3847,11 +3964,9 @@ mod tests {
     /// Every extractor of another account's list, as the fetches apply them.
     fn foreign_extractions(url: &str) -> [Vec<String>; 3] {
         let tags = make_tags(vec![vec!["r", url], vec!["relay", url]]);
-        [
-            RelayManager::extract_nip65_read_relays(&tags),
-            RelayManager::extract_nip65_write_relays(&tags),
-            RelayManager::extract_relay_tag_urls(&tags),
-        ]
+        let inbox = RelayManager::extract_relay_tag_urls(&tags);
+        let nip65 = nip65_of(tags);
+        [nip65.read, nip65.write, inbox]
     }
 
     /// Another account's list naming a host on the user's own network would
@@ -3909,8 +4024,9 @@ mod tests {
         );
 
         let expected = &distinct[..MAX_FOREIGN_LIST_RELAYS];
-        assert_eq!(RelayManager::extract_nip65_read_relays(&tags), expected);
-        assert_eq!(RelayManager::extract_nip65_write_relays(&tags), expected);
+        let nip65 = nip65_of(tags);
+        assert_eq!(nip65.read, expected);
+        assert_eq!(nip65.write, expected);
         assert_eq!(RelayManager::extract_relay_tag_urls(&relay_tags), expected);
     }
 
