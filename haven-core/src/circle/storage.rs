@@ -2372,7 +2372,8 @@ impl CircleStorage {
 
     /// Records that THIS device asked to leave `mls_group_id`, and when:
     /// `at_secs`, unix seconds, on the caller's clock. One already marked
-    /// keeps its instant — the leave's bound is measured from it.
+    /// keeps its instant — the leave's bound is measured from it, and only
+    /// [`Self::renew_leave_intent`] moves it.
     ///
     /// `successor` (a pubkey, hex) is the member the leave hands the circle
     /// to first, kept in the same transaction, so that a leave carried on by
@@ -2425,6 +2426,25 @@ impl CircleStorage {
             tx.execute("DELETE FROM user_settings WHERE key = ?1", params![key])?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves the instant of a marked leave of `mls_group_id` to `at_secs`:
+    /// the user asked again for one that has not left the device. Writes
+    /// nothing for a circle not being left.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn renew_leave_intent(&self, mls_group_id: &GroupId, at_secs: i64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "UPDATE user_settings SET value = ?2 WHERE key = ?1",
+            params![Self::leave_intent_key(mls_group_id), at_secs.to_string()],
+        )?;
         Ok(())
     }
 

@@ -5325,6 +5325,8 @@ impl CircleManager {
     // ---------- Leave ----------
 
     /// The user's press of Leave, in one full hold: see [`Self::leave_in`].
+    /// Pressed again, a leave no relay can hold yet
+    /// ([`Publishing::leave_unsent`]) is given its whole bound anew.
     ///
     /// # Errors
     ///
@@ -5333,6 +5335,9 @@ impl CircleManager {
     /// could not be ended (nothing is asked of MDK).
     pub async fn leave_circle_driven(&self, group: &GroupId, now_ms: u64) -> Result<LeaveOutcome> {
         let mut d = self.full_hold().await?;
+        if self.publishing().leave_unsent(&mut d, group) {
+            self.storage.renew_leave_intent(group, leave_secs(now_ms))?;
+        }
         // Asked now, the leave is a later choice than any accept made. Ended
         // here and not where a leave is carried on, which a drive does too:
         // a consent that stands beside a leave is then always the later one.
@@ -10645,6 +10650,8 @@ mod send_tests {
 
     // ---------- A leave holds from its press ----------
 
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+
     async fn seal_of(manager: &CircleManager, group: &GroupId) -> LocationSeal {
         manager
             .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
@@ -10670,6 +10677,41 @@ mod send_tests {
             .await
             .expect("asked")
             .status
+    }
+
+    /// Alice in a circle of Bob's and hers whose only admin is Bob.
+    async fn no_admin(relays: &[&ScriptedRelay]) -> (Device, Device, GroupId) {
+        let (alice, bob) = (device(), device());
+        let endpoints: Vec<TransportEndpoint> =
+            relays.iter().map(|&relay| endpoint(relay)).collect();
+        let request = circle_request_at(ROUTING, &endpoints, vec![package_of(&bob).await]);
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let (group, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        row(&alice.manager, &group, ROUTING);
+        crate::relay::fanout::reroute(&**d, alice.manager.host(), &[], &group);
+        drop(d);
+        let handed = alice
+            .manager
+            .admin_handoff_driven(&group, &bob.keys.public_key())
+            .await
+            .expect("handed");
+        assert!(
+            matches!(handed.status, EvolutionStatus::Confirmed),
+            "premise"
+        );
+        let demoted = alice
+            .manager
+            .self_demote_driven(&group)
+            .await
+            .expect("demoted");
+        assert!(
+            matches!(demoted.status, EvolutionStatus::Confirmed),
+            "premise"
+        );
+        (alice, bob, group)
     }
 
     /// From the press of Leave nothing is sealed for the circle, whatever
@@ -10732,6 +10774,63 @@ mod send_tests {
             assert_eq!(rows(&alice.manager), 0);
             assert!(live(&alice.manager).is_empty());
             assert_eq!(locations.load(Ordering::SeqCst), 0, "a location was sent");
+        }
+    }
+
+    /// Pressing Leave again on a leave no relay was sent gives it its whole
+    /// bound from the new press: one still waiting for its hand-over, and
+    /// one whose request never left the device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_press_renews_a_leave_no_relay_was_sent() {
+        for sole_admin in [true, false] {
+            let relay = ScriptedRelay::start();
+            let (alice, _bob, group) = if sole_admin {
+                let (alice, bob) = (device(), device());
+                let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+                (alice, bob, group)
+            } else {
+                no_admin(&[&relay]).await
+            };
+            drop(relay);
+            assert_eq!(
+                asked_to_leave(&alice.manager, &group, NOW_MS).await,
+                LeaveStatus::Pending,
+                "premise: no relay is in reach"
+            );
+
+            let again = NOW_MS + 23 * HOUR_MS;
+            assert_eq!(
+                asked_to_leave(&alice.manager, &group, again).await,
+                LeaveStatus::Pending
+            );
+
+            let drive = driven_at(&alice.manager, NOW_MS + 25 * HOUR_MS).await;
+            assert!(
+                drive.left.is_empty(),
+                "sole admin {sole_admin}: the first press's bound ended it"
+            );
+            assert!(held_as_leaving(&alice.manager, &group).await);
+            let drive = driven_at(&alice.manager, again + LEAVE_BOUND_MS).await;
+            assert_eq!(drive.left.len(), 1);
+        }
+    }
+
+    /// A leave a relay took, or may hold, keeps the bound of its first
+    /// press: pressing again does not hold the circle longer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_press_keeps_the_instant_of_a_leave_a_relay_may_hold() {
+        for taken in [true, false] {
+            let relay = ScriptedRelay::start();
+            let (alice, _bob, group) = no_admin(&[&relay]).await;
+            if !taken {
+                relay.on_publish(|_| Verdict::HangUp);
+            }
+            let _asked = asked_to_leave(&alice.manager, &group, NOW_MS).await;
+
+            let _again = asked_to_leave(&alice.manager, &group, NOW_MS + 23 * HOUR_MS).await;
+
+            let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+            assert_eq!(drive.left.len(), 1, "taken {taken}");
         }
     }
 }

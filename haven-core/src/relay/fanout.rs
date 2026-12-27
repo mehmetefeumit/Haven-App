@@ -2195,6 +2195,26 @@ impl Publishing<'_> {
         })
     }
 
+    /// Whether no relay can hold the request to leave `group`: MDK has not
+    /// proposed it, or every record of its proposal says so of each relay. A
+    /// read that cannot say counts as sent.
+    pub(crate) fn leave_unsent(&self, rx: &mut Receive<'_>, group: &GroupId) -> bool {
+        match self.host.store().leave_request(group) {
+            Ok(Some(request)) if request.last_proposed_epoch.is_some() => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+        let rows = rx
+            .local(None, |rt| rt.outbound_fanouts_for_group(group))
+            .unwrap_or_default();
+        let mut proposals = rows
+            .iter()
+            .filter(|row| self.host.sent_proposal(row.message_id()).is_some())
+            .peekable();
+        proposals.peek().is_some()
+            && proposals.all(|row| row.outcome().accepted_targets == 0 && !row.possible_exposure())
+    }
+
     /// Advances `group` by its leave's own route ([`Self::leave_route`]),
     /// unless that is withheld.
     async fn advance_leave(&self, d: &mut Drive<'_>, group: &GroupId, pass: &mut Pass) {
