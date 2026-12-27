@@ -354,8 +354,26 @@ running). That is why a v0.1.14-shaped candidate's red names
 | 0 | pass | every leg passed | — |
 | 1 | product | the candidate crashed, stalled, lost data, showed the intro after onboarding, kept a debug log plant, or did not replace the previous release; a photo tap opened no picker, or (API 33+) a known wrong picker — DocumentsUI, the GET_CONTENT alias, the Play services picker; Haven showed `avatarPickerUpdateError` or stayed in front instead of opening uCrop; Haven's own "isn't responding" or "keeps stopping" dialog held the picker's focus or held focus when a screen's window closed; uCrop did not return or its window never took input focus; the photo save was refused after the crop (`avatarPickerUpdateError`: root cause A's class), did not show within `APPLY_SECS`, or was gone after a cold restart; background sharing did not turn on with everything granted | fix the app; never re-run to green |
 | 2 | usage or harness | a missing input (directory, ARB key); Google Play services on the AOSP job's device; a picker or uCrop screen no selector knows (the summary lists the resource ids it does have: update the selectors for that system image), a system picker whose window never took input focus, or an activity the picker rules do not know (its component is listed: a newer Photopicker module, say); background sharing held off while Android showed the battery or notification snack the grants were meant to prevent; no leg reached MapShell; the gallery fixtures could not be seeded though the device answered (a push or a media-store query it refused, or a media store that never listed them) | fix the workflow or the selectors; never re-run to green |
-| 3 | infrastructure | the device went away, never booted, is not en-US, would not go offline, kept a process the boot left in an error state (an ANR or a crash being handled, or its dialog up) after `CLOSE_SYSTEM_DIALOGS`, refused an injected tap or BACK, failed at adb itself every dump of a window after an action, gave no answer while the gallery was seeded or never attached its shared storage, would not take a permission grant or the battery exemption, or showed another process's "isn't responding" or "keeps stopping" dialog over the picker or uCrop, or holding focus when one of Haven's screens' windows closed | re-run the job ("Re-run failed jobs" works: the launch jobs read the candidate hand-off, which is named by the run, not the attempt) |
-| 4 | upgrade source unusable | the previous release itself failed before the candidate was installed | add it to `scripts/ci/launch_gate_yanked_releases.txt` with the reason |
+| 3 | infrastructure | the device went away, never booted, is not en-US, would not go offline, kept a process the boot left in an error state (an ANR or a crash being handled, or its dialog up) after `CLOSE_SYSTEM_DIALOGS`, refused an injected tap or BACK, failed at adb itself every dump of a window after an action, gave no answer while the gallery was seeded or never attached its shared storage, would not take a permission grant or the battery exemption, or showed another process's "isn't responding" or "keeps stopping" dialog over the picker or uCrop, or holding focus when one of Haven's screens' windows closed or after a launch `am start -W` did not report ok; or adb did not answer a leg's closing read of the crash evidence | re-run the job ("Re-run failed jobs" works: the launch jobs read the candidate hand-off, which is named by the run, not the attempt) |
+| 4 | upgrade source unusable, or upgrade source failed | the previous release itself failed before the candidate was installed: "unusable — yank it" only with crash evidence of it (a crash or an ANR), else "failed, cause unproven" | unusable: add it to `scripts/ci/launch_gate_yanked_releases.txt` with the reason; failed: do not yank it on this run alone — read how far it got in the reason line, and yank it only once the release itself is shown to be at fault |
+
+**A launch that does not come up.** `Status: ok` from `am start -W` is the only
+proof the gate accepts that a launch drew a frame, so anything else ends the run red: never
+retried, never waited on longer, never excused by a live process. The runner
+first reads, once each and in fixed words, what `am` did (no answer,
+`Status: timeout`, an error, no known status), whether the app has a process,
+the furthest of `wm_restart_activity`, `wm_on_resume_called` and
+`wm_activity_launch_time` recorded for that process (names checked on API 34
+only: one not found decides nothing), one dump, and what holds input focus. It
+is infrastructure only when the device itself is gone or another process's
+error dialog holds focus: a process read adb did not answer is reported and
+decides nothing, because a Haven that starves the device can lose it. The evidence counts from before `am start`,
+so no earlier launch's screen is shown as this one's. CI job 160567173976
+(2026-12-26, API 34) is why: `am` never answered v0.1.20's first launch, and
+the verdict showed the fresh leg's last screen as "fresh, taken after it" and
+advised yanking a release nothing had been seen of; its cause is unproven. A
+read of the crash evidence that adb did not answer is said to be unread, never
+taken as "no crash".
 
 The step prints one `::error::` line naming the leg, the state reached, the
 last observation (visible label keys, foreground package, EditText count), the
@@ -511,7 +529,7 @@ gate. Re-run a red job only when its class is infrastructure (rc 3).
 
 Not a green proof: `candidate_release_tag: v0.1.13`. Its own fresh leg passes,
 but it must upgrade from v0.1.12, whose onboarding the gate cannot drive
-offline, so it ends rc 4 (upgrade source unusable) — the class working as
+offline, so it ends rc 4 (upgrade source failed) — the class working as
 intended. Every later candidate upgrades from v0.1.13 or newer.
 
 Recorded on 2026-11-14, before the gate landed (one GitHub Actions run, three
@@ -717,8 +735,11 @@ pair before attaching it) and a simulator that refuses to install the build are
 infrastructure (rc 3). A `.sha256` that is not one SHA-256 line naming
 `app-ios-simulator.zip` alone, an asset that does not unpack to one simulator
 `Runner.app` of Haven's bundle id, a tag whose ARB lacks a journey label, or a
-build that installs but does not onboard offline is rc 4 — upgrade source
-unusable: yank it for `ios`. If no eligible release carries the pair, the run
+build that installs but does not onboard offline is rc 4. Yank it for `ios`
+when its asset is unusable; when it did not onboard, only on a crash report, a
+failed journey, or the same failure again on a human re-run, because
+[a launch that never came up](#a-launch-that-never-came-up) does not show the
+build at fault. If no eligible release carries the pair, the run
 ends rc 5 after the fresh legs passed and the job succeeds with a notice:
 expected until the first release that publishes the asset.
 
@@ -742,9 +763,11 @@ blocked. A download that does not match its checksum is infrastructure (rc 3,
 before any leg runs). A `.sha256` that does not name the zip alone, an asset
 that does not unpack to one simulator `Runner.app`, an ARB missing a journey
 label, or a build that does not onboard offline is rc 4, after the legs before
-it ran: re-pin `BASELINE_TAG` to an
+it ran. Re-pin `BASELINE_TAG` on the same evidence as a yank
+([above](#the-predecessor)), and to an
 older release whose identity is still a darwin 0.2.0 item, never to a newer
-one. A baseline yanked for `ios` or `all` is rc 2.
+one: a re-pin for no reason loses the coverage of the build it leaves. A
+baseline yanked for `ios` or `all` is rc 2.
 
 ### Offline
 
@@ -756,10 +779,46 @@ only production relays, so the run must be offline:
 (`flags S/SA`) and UDP 443 — asserted present, pf asserted enabled, and the
 main ruleset asserted to evaluate `com.apple/*`. The main ruleset is never
 reloaded. A probe to github.com must fail to connect within its 10 s bound
-before the first leg and again after the last leg that ran, whatever the
-verdict (a pass, rc 4 or rc 5 is offline only if the block held); a probe that
-connects is rc 3. The block is released on every exit the runner sees and
-again by the workflow's `if: always()` step.
+at both ends of every stretch of block: before the first leg, before and after
+each opening below, and after the last leg that ran (a pass, rc 4 or rc 5 is
+offline only if the block held); a probe that connects is rc 3. The block is
+released on every exit the runner sees and again by the workflow's
+`if: always()` step. On an exit it sees, the runner first uninstalls the app,
+bounded and best effort, because the verdict is already decided; after an
+attempt killed before that, the workflow's step (`--release-egress`) only lifts
+the block, so an app may still be installed when the network returns.
+RunnerTests runs after the release, so with a network, on an install no identity
+exists for.
+
+**The block opens between legs.** It opens for 120 s before the upgrade leg and
+before the baseline leg, and nowhere else (`check_release_launch_gated.sh`
+G17), because jobs that held it for the whole drive were lost far more often
+than others ([below](#when-the-runner-loses-the-job-inside-the-egress-block)). No Haven
+build meets an opening. While still blocked, the runner requires, in this
+order:
+
+1. the probe still fails, so the leg that just ended was offline to its end;
+2. the app is uninstalled and the keychain reset;
+3. `simctl listapps` answers, names `com.apple.Preferences` and does not name
+   `com.oblivioustech.haven`: a simulator that stopped answering cannot pass
+   for one the app is gone from;
+4. `pgrep` answers "no such process" for the app: any other status is an error,
+   not an absence.
+
+The last two are asked again for up to 10 s, together, because the list and the
+process can outlast the uninstall by a moment; one pass must show both.
+
+Only then are the anchor's rules lifted. pf stays enabled under the same token,
+and no state is flushed: a connection belongs to its process, and no Haven
+process is alive. The rules are loaded and read back, and the probe must fail
+again, before the next install. A step that fails is rc 3, never tried again
+because a test case has started by then. An upgrade leg's two runs share one
+block, because the source's data must survive between them, so the longest
+unbroken block is two xcodebuild runs, not five. Each opening writes one summary
+line: the length of the block it ended, and `host reached` or `host not reached`
+for the same probe made while open. That changes no verdict, because a network
+that is down is not the gate's failure, but an opening that reached nothing gave
+the runner no contact either.
 
 The rules drop, not refuse, because the Actions runner shares the host. Its
 Listener cancels the job when its own new connections fail: a run-service lease
@@ -774,11 +833,11 @@ mid-drive, which the runner's source explains and those runs' logs cannot
 confirm. A dropped SYN hangs each attempt for a minute or more (60 s in the
 upstream report's measurement), so the renewal needs about 320 s of unbroken
 block and the broker path close to an hour (each of its ten errors is five
-attempts), while a passing run's whole drive takes
-4–8 min: a slow run can still be cancelled, far more rarely. What the app meets
-offline changes from a refused connect to one that is never answered; nothing
-is exempted from the block. Revert to `block return` once hosted runners ship a
-release with the fix for #4635.
+attempts), while a passing run's longest block, one upgrade leg, takes an
+estimated 3–5 min: a slow run can still be cancelled, far more rarely. What the
+app meets offline changes from a refused connect to one that is never answered;
+nothing is exempted from the block. Revert to `block return` once hosted runners
+ship a release with the fix for #4635.
 
 A cancel still leaves a reading of its cause: after the egress release, `if:
 always()`, the step "Read the runner's cancel cause" runs
@@ -811,9 +870,12 @@ message loop shutdown seen|not seen, run-service request retry seen|not seen`
 (an annotation when either of the first two is seen), or `runner diag: not
 found` when there is no Listener, no log or a log it cannot read — never a
 path, a count or log text (Security Rule 15). It says which lines the log
-holds, not which one cancelled the job. It never fails the job. That the
-Listener and its `_diag` can be found and read from a step on a hosted macOS
-or Linux runner is proven only by its first run on each.
+holds, not which one cancelled the job. It never fails the job. On
+hosted Linux runners it finds and reads the log (run 51817294543, both Android
+gate jobs). On macOS it answered `not found` until 2026-12-26 whatever had
+happened (the same run's iOS job): the Listener is an ancestor of every step,
+and Apple's `pgrep` leaves its own ancestors out unless told `-a`. With `-a`
+it is proven there only by the first run that prints anything else.
 
 ### Verdicts, retries, logs
 
@@ -822,8 +884,8 @@ or Linux runner is proven only by its first run on each.
 | 0 | every leg passed | green |
 | 1 | the candidate failed (product); also a leak the log-privacy gate contained | red |
 | 2 | misuse, a missing or malformed yanked-release list, or a baseline yanked for iOS | red |
-| 3 | infrastructure | red, after at most one retry |
-| 4 | the predecessor, or the baseline, cannot be the upgrade source | red |
+| 3 | infrastructure, a simulator that cannot launch its own Settings either included | red, after at most one retry, and none once a test case has started |
+| 4 | the predecessor, or the baseline, failed as the upgrade source; the verdict line says whether its launch never came up, cause unproven | red |
 | 5 | fresh legs passed; no iOS predecessor build | green, with a notice |
 
 A second attempt runs only on rc 3 and only when the first attempt's
@@ -835,8 +897,10 @@ namespace, code and terminating process name, and the crashed thread's frames
 plus the main thread's when another thread faulted (image name and symbol only)
 go into the summary. A leg that started and failed also records, because a
 stall and a vanished process leave no crash report: whether the app was still
-running after the test, and if so the heaviest path of its main thread from one
-`sample` (image and symbol, leaf last); a line when no crash report arrived
+running after the test, and if so its process in fixed words from `ps`
+(running, suspended or exiting; under a minute old or not; whether it had used
+any CPU time) and the heaviest path of its main thread from one `sample` (image
+and symbol, leaf last); a line when no crash report arrived
 within the settle window; and the termination records the simulator's unified
 log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
@@ -866,6 +930,32 @@ bundles, transcripts, crash reports and screenshots never leave the runner:
 they hold the screen and the display name. The display name is never printed:
 the tests compare it in memory, and across the upgrade it crosses only as a
 SHA-256 digest salted with a value drawn per run and never printed.
+
+#### A launch that never came up
+
+XCTest can give up on the launch itself, before any journey step:
+`Application '…' does not have a process ID` or `Timed out attempting to launch
+app`. In 350 gate jobs with a verdict, 11 launches ended so (7 of about 1,042
+of the candidate, 3 of 247 of v0.1.19, 1 of 46 of v0.1.20), none with a crash
+report. No build stands out, so the simulator or its host is likely at fault;
+that is not proven.
+
+When such a leg has no crash report and the app's process is still there, the
+runner asks the simulator once, for at most 25 s and a 2 s kill grace, to launch
+its own Settings (`simctl launch … com.apple.Preferences`):
+
+- Settings does not launch, or hangs: rc 3, "the simulator could not launch its
+  own Settings either". A test case had started, so there is no second attempt.
+  A build that took the simulator down with it would read the same, so a
+  repeat on a re-run is the build's to answer.
+- Settings launches: rc 1 for the candidate, rc 4 for the predecessor or the
+  baseline, "cause unproven". A simulator that recovered in between reads the
+  same as a fault of the build. A human re-runs the job once; nothing is yanked
+  or re-pinned on this run alone. The same failure on that re-run is the
+  build's: fix the candidate, never re-run it to green; yank or re-pin a source.
+
+With a crash report, or with the app gone, Settings is not asked and the leg
+ends as any other failure of that build.
 
 ### What iOS CI cannot prove
 
@@ -906,9 +996,10 @@ Both gates block the runner host's own outbound 80/443: the iOS gate with pf
 (`run-launch-gate-ios.sh`), the Android gates with `setup-network-guard.sh
 install`, whose block on the host's OUTPUT chain (a DROP since 2026-12-12, a
 REJECT before) covers every uid. The runner
-agent is on that host. Its listener renews the job's lock over a new HTTPS
-connection every 60 s, and when the block starves one renewal, actions/runner
-v2.338.2's run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
+agent is on that host. Its listener renews the job's lock every 60 s. An
+established connection passes the block, so only a renewal that needs a new one
+meets it, and when the block starves that renewal, actions/runner v2.338.2's
+run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
 reads `request.LockedUntil` from a `request` it never assigns. The renewal
 task faults, the listener abandons the job, and the job ends `cancelled` in
 the blocked step, with the runner's `The operation was canceled.` and no
@@ -927,6 +1018,40 @@ An attempt concludes `cancelled` when the run was cancelled, and also when its
 first non-success job to finish was a cancelled one. Of the 18 launch-gate
 cases, 11 concluded `cancelled`. The other 7 concluded `failure`, because a
 genuine failure finished first.
+
+**The other form: contact lost.** Since the iOS block drops instead of
+refusing, the iOS gate loses jobs another way. The job ends `failure`, its last
+step still `in_progress`, with no log and one annotation, `The hosted runner
+lost communication with the server` (failure mode 10 in
+[E2E_TROUBLESHOOTING.md](E2E_TROUBLESHOOTING.md)). Each job counted once, to
+2026-12-26:
+
+| Jobs | Count | Lost |
+|---|---|---|
+| gate, five xcodebuild runs in one block, since 2026-12-13 | 41 | 9 (22 %) |
+| gate, three runs or fewer, since 2026-12-13 | 77 | 3 (3.9 %) |
+| other `xcode-27` jobs, since 2026-12-04 | 2,127 | 4 (0.19 %) |
+
+The block is the likely reason, not a proven one: a lost job leaves no log,
+seven of the nine losses fell on one day, and without that day five runs and
+three do not differ measurably. The openings between legs ("Offline" under iOS)
+rest on one of two readings that fit the same losses:
+
+* contact lapses under a long block, and is refused once it returns: shorter
+  blocks help;
+* the END of the block is what loses the job. Three jobs went silent within
+  about 15 s of the release, and three to five more fit. If lifting the rules
+  is itself harmful, the openings do it three times where the gate did it once,
+  and make this worse.
+
+Linux lifts its rules the same way and has lost no job this way, so the first is
+likelier. What decides it, per lost job: `completed_at`, less 2,700 s (the server
+appears to give a job up about 45 min after its last contact), less the start of
+`Launch the candidate offline`; the block lengths in the summaries of jobs that
+survived say when an opening falls. **If two losses fall at an opening, revert
+the openings.** They are accepted after 15 five-run gate jobs in a row with no
+loss, each opening `host reached`, over at least three days because the losses
+cluster by day; the old rate gives that about a 2 % chance.
 
 **What happens now.** Nothing re-runs such a job by itself: it stays red until
 a person re-runs it (owner decision D7, docs/CI_RESTRUCTURE_PLAN.md §7). Until

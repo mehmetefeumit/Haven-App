@@ -754,11 +754,17 @@ Transport loss is then a retried round with a fresh event id, not a false pass.
 
 ## Failure mode 10 — the job dies with "the hosted runner lost communication with the server"
 
-Not a Haven failure, and there is nothing in this tree to fix. GitHub reports it
-as a job-level ANNOTATION rather than a step failure; the job's steps stay
-`in_progress`/`pending` forever and the whole log blob is usually absent from
-the API (`BlobNotFound`), because the agent that would have uploaded it is what
-died.
+Not a Haven failure, and there is nothing in this tree to fix, with one
+exception: `launch-gate-ios`, whose drive blocks the runner host's own 80/443,
+is lost this way far more often than any other job, and its block is the likely
+reason. For that job read docs/LAUNCH_GATE.md, "When the runner loses the job
+inside the egress block": it says when the openings of that block are to be
+reverted, so note where in the drive the job went silent before re-running it.
+
+GitHub reports it as a job-level ANNOTATION rather than a step failure; the
+job's steps stay `in_progress`/`pending` forever and the whole log blob is
+usually absent from the API (`BlobNotFound`), because the agent that would have
+uploaded it is what died.
 
 **How to tell it apart from a real red**, in order:
 
@@ -2304,9 +2310,11 @@ a UI dump.
 | harness (2) | `no leg reached MapShell, so the photo save under background sharing … went untested` | no upgrade source onboarded to the map (the baseline leg skipped, or v0.1.13 unusable on this API level or image) | restore the baseline leg; the release is blocked until it runs |
 | harness (2) | `the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them: its system image is not the AOSP one` | the API 34 job booted a Google image, so it no longer proves the de-Googled launch it is named for; no leg ran | restore its `target: default` and the SDK step's `34 default x86_64`; never re-run to green |
 | harness (2) | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery` for that image; never re-run to green |
-| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted`, `pm list packages named no package, so whether Google Play services is installed is unknown` | nothing about the app is known | re-run the job |
+| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted`, `pm list packages named no package, so whether Google Play services is installed is unknown`, `no proof that the app came up: …` ending in `The device is struggling …`, `adb did not answer the read of the crash evidence at the end of the leg …` | nothing about the app is known | re-run the job |
 | infrastructure (no rc: the `Build release APKs` step is red) | Gradle: `Could not resolve all artifacts for configuration 'classpath'` / `Could not find …` / `Received status code 429` | dependency resolution failed on this runner's egress before anything compiled | a 429/403/5xx: re-run the job; an in-job retry has never cleared this class (`scripts/ci/build_apk_with_retry.sh` header), a warm Gradle cache removes it. A `Could not find` searched only on `plugins.gradle.org` is the 404 variant the Maven Central fallback init script exists for (failure mode 6): check that this step installed it |
-| upgrade source unusable (4) | any failure while the PREVIOUS release was running | the release users would upgrade from is itself broken | add `<tag> android <reason>` to `scripts/ci/launch_gate_yanked_releases.txt` |
+| product (1) | `no proof that the app came up: am start -W gave no answer within 60 s; its process: …; its furthest activity event: …; input focus …` (or `… answered 'Status: timeout'`, `… answered with an error`) | the candidate's launch never reported a drawn frame, and the reason says how far it got | product until shown otherwise; never re-run to green |
+| upgrade source unusable (4) | any failure while the PREVIOUS release was running, with crash evidence of it | the release users would upgrade from is itself broken | add `<tag> android <reason>` to `scripts/ci/launch_gate_yanked_releases.txt` |
+| upgrade source failed, cause unproven (4) | any failure while the PREVIOUS release was running, with no crash evidence | the release, the emulator or adb: this run cannot say which | do not yank it on this run alone; read how far it got in the reason line, and yank it only once the release itself is shown to be at fault |
 
 `check_apk_loadable.sh` red without a launch red is the v0.1.14 ML Kit shape: a
 class created by name only when a feature runs (then, a QR scan) — or `FAIL N1/N2/N3`: a native
@@ -2446,13 +2454,14 @@ log-privacy gate vouched for and the workflow scanned again — never the
 
 | Class (rc) | Meaning | Action |
 |---|---|---|
-| product (1) | the app crashed (the summary's crash fields and frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`; every leg whose test started and failed first says whether the app was still running — with its main thread's heaviest path when it was, or why `sample` gave none — then waits for a report and gives its fields, or says none arrived within the settle window, and last lists the simulator's termination records for the app, or why the log read gave none, so a stall reads as a blocked main thread and a vanished process as the terminator's namespace and reason), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
+| product (1) | the app crashed (the summary's crash fields and frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`; every leg whose test started and failed first says whether the app was still running — with its process state in fixed words and its main thread's heaviest path when it was, or why `sample` gave none — then waits for a report and gives its fields, or says none arrived within the settle window, and last lists the simulator's termination records for the app, or why the log read gave none, so a stall reads as a blocked main thread and a vanished process as the terminator's namespace and reason), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
 | misuse (2) | a runner argument is wrong, or `scripts/ci/launch_gate_yanked_releases.txt` is missing or has a line that is not `<vMAJOR.MINOR.PATCH> <android\|ios\|all> <reason>` | fix the list or the workflow |
 | infrastructure (no rc: `Build the candidate simulator app` is red with `network failure on every one of 3 attempts`) | the config pass (`pod install` and its fetches) failed on a network-level cause — name resolution, connect, reset, timeout, a 5xx, or CocoaPods' trunk setup — in all three attempts on this runner | re-run the job. A red build step without that line failed for another reason, which is not retried (an earlier attempt may have been, with a `::warning::`) |
 | infrastructure (3), no test case started | the XCUITest runner never began (a simulator launch/attach stall); one automatic retry runs only in this case | re-run the job |
+| infrastructure (3), `the simulator could not launch its own Settings either` | the app's launch never came up, with its process there and no crash report, and the simulator then failed to launch Settings; no automatic retry, because a test case had started | re-run the job; if it repeats, the build may be taking the simulator down: read the leg's process state and `sample` notes |
 | infrastructure (3), before the legs | the release list could not be read, the predecessor's download did not match its checksum, its ARB could not be fetched, the simulator would not install it, or the keychain could not be reset | re-run the job |
-| infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
-| upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
+| infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg, around an opening or after the last leg; or an opening between legs was refused: after the uninstall the simulator would not list its apps, still listed a Haven build or still ran one, or the rules would not lift or reload | re-run; if it repeats, the runner image changed pf, `simctl listapps` or `pgrep` — the verdict line says which check refused (docs/LAUNCH_GATE.md "Offline") |
+| upgrade source failed (4) | the previous release's or the baseline's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline; or its launch never came up (`cause unproven`) | `cause unproven`, or any launch error without a crash report: re-run the job, and yank or re-pin nothing on that run alone. An unusable asset, a crash report, a failed journey, or the same failure again on the re-run: yank the previous release's tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason, or re-pin `BASELINE_TAG` (docs/LAUNCH_GATE.md "The baseline") |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
 | cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | nothing re-runs it by itself; follow failure mode 31 |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
@@ -2472,13 +2481,19 @@ legs").
 A leg can also fail inside XCTest's own `app.launch()`, before any journey
 assertion: `Application 'com.oblivioustech.haven' does not have a process ID`
 or `Timed out attempting to launch app`. It has been seen in the fresh, the
-upgrade-source (the released predecessor's build) and the upgrade leg; the
-class is the one the Verdict step names, product (1), or rc 4 for the upgrade
-source. The leg's notes say what happened to each read: `sample was still
+upgrade-source, the baseline-source (the released builds) and the upgrade leg.
+With no crash report and the app's process still there, the runner asks the
+simulator to launch its own Settings: if that fails or hangs the class is
+infrastructure (3); if it works the class stays product (1), or rc 4 for a
+source, and the verdict line says `cause unproven`: re-run the job once, and yank
+or re-pin nothing on that run alone. The same failure on the re-run is the
+build's, the candidate's included (docs/LAUNCH_GATE.md "A launch that never came
+up"). The leg's notes say what happened to each read: `sample was still
 running after 25 s`, `sample exited <status>` or `sample wrote nothing`, and
 `the simulator's log was still being read after 25 s` or `the simulator's log
 read exited <status>`. Both reads still running at their bound point at the
-simulator host rather than the app. No root cause is established.
+simulator host rather than the app, which is a hint and changes no class. No
+root cause is established.
 
 ## Failure mode 28 — `e2e-relay-management`'s status target is red
 
@@ -2622,6 +2637,10 @@ steps that run `setup-network-guard.sh install`, and the `Drive` step of each
 `tooling/e2e/lanes.json` row with `egress-guard`. The job shows the
 runner's `##[error]The operation was canceled.` and no rc. Nothing else in the
 run was cancelled, and the run may conclude `cancelled` or `failure`.
+
+The iOS gate has a second form: the job ends `failure`, with no log and the
+annotation "the hosted runner lost communication with the server". That is
+failure mode 10, and the automatic re-run below never takes it.
 
 **Cause.** The runner agent shares the host the block covers. A starved
 job-lock renewal makes the listener abandon the job. The mechanism, what was

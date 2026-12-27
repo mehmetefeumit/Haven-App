@@ -126,6 +126,15 @@ info() { printf '%s\n' "$*"; }
 ok()   { printf '%s✅ %s%s\n' "$GREEN" "$*" "$RESET"; }
 warn() { printf '%s⚠️  %s%s\n' "$YELLOW" "$*" "$RESET"; }
 err()  { printf '%s❌ %s%s\n' "$RED" "$*" "$RESET" >&2; }
+
+# A failed cargo run's evidence. With `--no-fail-fast` a failure can lie far
+# above the end of the log, which is deleted with the run.
+print_cargo_failures() { # <log>
+  sed -n '/^failures:$/,/^test result:/p' "$1" >&2 || true
+  # A binary that died prints no `failures:`; its last words precede cargo's error.
+  grep -B 8 -A 3 '^error: test failed, to rerun pass' "$1" >&2 || true
+  tail -n 60 "$1" >&2 || true
+}
 die()  { err "$*"; exit 1; }
 
 # Portable float compare: exit 0 (true) when $1 >= $2 (no `bc` dependency).
@@ -240,12 +249,12 @@ stack_rust() {
   local rc=0
   ( cd "$ROOT/haven-core" \
     && HAVEN_TEST_WAIT_SCALE="${HAVEN_TEST_WAIT_SCALE:-4}" \
-       "${cargo_bin[@]}" llvm-cov --all-features \
+       "${cargo_bin[@]}" llvm-cov --all-features --no-fail-fast \
          --ignore-filename-regex 'frb_generated' --summary-only ) \
     >"$TMP/rust.log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     err "Rust tests/coverage run failed (test failure or build error):"
-    tail -n 60 "$TMP/rust.log" >&2 || true
+    print_cargo_failures "$TMP/rust.log"
     return 1
   fi
 
@@ -307,12 +316,12 @@ stack_rust_builder() {
   local rc=0 ignore='frb_generated'
   ( cd "$ROOT/haven/rust_builder" \
     && HAVEN_TEST_WAIT_SCALE="${HAVEN_TEST_WAIT_SCALE:-4}" \
-       "${cargo_bin[@]}" llvm-cov --all-features --lcov --output-path "$TMP/rust_builder.lcov" \
+       "${cargo_bin[@]}" llvm-cov --all-features --no-fail-fast --lcov --output-path "$TMP/rust_builder.lcov" \
          --ignore-filename-regex "$ignore" ) \
     >"$TMP/rust_builder-test.log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     err "rust_builder tests/coverage run failed (test failure or build error):"
-    tail -n 60 "$TMP/rust_builder-test.log" >&2 || true
+    print_cargo_failures "$TMP/rust_builder-test.log"
     return 1
   fi
 

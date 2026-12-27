@@ -553,7 +553,23 @@ diag */run_test#*/*#1/run_bounded#1/sleep:1#1 charge DIAG_SECS + 1
 diag-grace */run_test#*/*#1/run_bounded#1/sleep:1#2 charge DIAG_GRACE_SECS + 1
 test */run_test#*/run_bounded#1/sleep:1#1 charge TEST_SECS + 1
 kill-grace */run_test#*/run_bounded#1/sleep:1#2 charge KILL_GRACE_SECS + 1
+# Only a failed run asks the simulator to launch Settings, and it ends the gate:
+# at most one of these waits is ever made, while `diag` charges all five runs
+# the reads that only a failed one makes.
+settings */run_test#*/run_bounded#2/sleep:1#1 within diag a failed run ends the gate, so the other four runs' diag charges go unspent
+settings-grace */run_test#*/run_bounded#2/sleep:1#2 within diag-grace a failed run ends the gate, so the other four runs' diag-grace charges go unspent
 crash-report */run_test#*/sleep:1#1 charge IPS_SETTLE_SECS + 1
+# Between legs, once before each upgrade: the wait for the app to be gone (it
+# returns on the first pass in a healthy run), whose last pass can start just
+# before its bound and run a bounded app list and one tick more; then the open
+# network.
+app-gone main#1/reopen_egress_between_legs#*/no_haven_installed#1/run_bounded#1/sleep:1#1 charge APP_GONE_SECS + DIAG_SECS + 1 + DIAG_GRACE_SECS + 1 + 1
+app-gone-grace main#1/reopen_egress_between_legs#*/no_haven_installed#1/run_bounded#1/sleep:1#2 within app-gone the last pass's kill grace is in app-gone's charge
+app-gone-tick main#1/reopen_egress_between_legs#*/no_haven_installed#1/sleep:1#1 within app-gone the last pass's tick is in app-gone's charge
+egress-open main#1/reopen_egress_between_legs#*/sleep:EGRESS_OPEN_SECS#1 charge EGRESS_OPEN_SECS
+# The app's uninstall at exit, before the block is released.
+finish-uninstall main#1/on_exit#1/finish#1/run_bounded#1/sleep:1#1 charge DIAG_SECS + 1
+finish-uninstall-grace main#1/on_exit#1/finish#1/run_bounded#1/sleep:1#2 charge DIAG_GRACE_SECS + 1
 
 # ---------------------------------------------------------------------------
 # The Tier-1 soak lane. No emulator, no app: the rig is a cargo binary this
@@ -619,6 +635,13 @@ install */lib:install_fresh#1 charge @
 upgrade-install */lib:install_app#1 charge @
 launch */launch_app#*/timeout:LAUNCH_SECS#1 charge LAUNCH_SECS
 launch-pid */launch_app#*/pid_now#1/timeout:ADB_SECS#1 charge PROCESS_SECS + ADB_SECS
+# The reads after a launch `am start -W` did not report ok (the process, its
+# events, one dump, the input focus): they end in a verdict, and every launch
+# is otherwise followed by a longer window that is charged here and then never
+# runs (onb-photo, journey or reopen).
+launch-failed */launch_failed#1/timeout:ADB_SECS#* excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
+launch-failed-dump */launch_failed#1/observe#1/timeout:DUMP_SECS#1 excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
+launch-failed-focus */launch_failed#1/lib:pp_focused#1 excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
 journey */journey#1/observe#1/timeout:DUMP_SECS#1 charge JOURNEY_SECS + DUMP_SECS + ADB_SECS
 journey-alive */journey#1/alive#1/pid_now#1/timeout:ADB_SECS#1 within journey each pass's pid read is in the journey's charge
 reopen */expect_reopened#1/observe#1/timeout:DUMP_SECS#1 charge REOPEN_SECS + DUMP_SECS + ADB_SECS

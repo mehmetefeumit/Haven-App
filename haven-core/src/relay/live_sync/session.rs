@@ -826,8 +826,7 @@ impl SubscribeCtx<'_> {
             .await
             .register_group(relays, sub_id, &group_ids);
         for hex in group_ids_hex {
-            self.processor.forget_caught_up(hex);
-            self.processor.note_subscription_opened(hex, now);
+            self.processor.reopen_generation(hex, now);
         }
         // One silence window per REQ ENDPOINT, so a single-relay repair re-seeds
         // only the relay it re-subscribed and the bucket's other relays keep
@@ -911,8 +910,7 @@ impl SubscribeCtx<'_> {
             // redeems one, once what the REQ's replay still held is taken in.
             flush_stored(self.processor, Some(sub_id)).await;
             for hex in group_ids_hex {
-                self.processor.note_caught_up(hex);
-                let _ = self.processor.note_end_of_stored_events(hex);
+                let _ = self.processor.redeem_end_of_stored_events(hex);
             }
             self.processor.request_drive();
         }
@@ -4601,8 +4599,7 @@ impl RepairPlane {
         // the `since` below is derived from (see `register_and_subscribe`):
         // until this REQ's own end of stored events, the circle is not caught
         // up.
-        self.processor.forget_caught_up(&hex);
-        self.processor.note_subscription_opened(&hex, now);
+        self.processor.reopen_generation(&hex, now);
 
         let (ctx, hexes) = (self.ctx(), std::slice::from_ref(&hex));
         let since = ctx.bucket_since(hexes, SubscribePhase::Initial, now);
@@ -5245,8 +5242,7 @@ async fn release_silent_relays(
             processor.restart_eose_wait(&key.sub_id);
         } else if processor.release_from_coverage(&key) {
             for hex in &sub.group_ids_hex {
-                processor.note_caught_up(hex);
-                let _ = processor.note_end_of_stored_events(hex);
+                let _ = processor.redeem_end_of_stored_events(hex);
             }
             advanced = true;
         }
