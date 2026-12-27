@@ -1601,9 +1601,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
     // circle inside the deadline, and owed back if the deadline stops the
     // walk, so a short wake budget is never spent on them up front and never
     // loses one (MDK's host pending set, T-SCHEDULER).
-    if state.take_open_recovery() {
-        circle_mgr.recover_owed_outputs().await;
-    }
+    circle_mgr.recover_open_outputs().await;
     let mut owed = state.take_owed_advance();
     // A follow a kill or an error missed is made before the circles are
     // read, so each is swept where it now lives.

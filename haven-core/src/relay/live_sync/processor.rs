@@ -1463,9 +1463,7 @@ impl EngineProcessor {
         // What the runtime handed back at the open first, so a join recovered
         // there is in the circle list read next — and the groups its hydrate
         // named, which that drain usually collects, are in the set taken next.
-        if state.take_open_recovery() {
-            self.circle.recover_owed_outputs().await;
-        }
+        self.circle.recover_open_outputs().await;
         let owed = state.take_owed_advance();
         if owed.is_empty() {
             return;

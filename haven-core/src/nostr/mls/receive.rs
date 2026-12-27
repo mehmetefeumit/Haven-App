@@ -1253,6 +1253,12 @@ impl ReceiveState {
         self.open_recovery_owed.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether no plane has claimed the open's recovery yet
+    /// ([`Self::take_open_recovery`]). Claims nothing.
+    pub(crate) fn open_recovery_unclaimed(&self) -> bool {
+        self.open_recovery_owed.load(Ordering::Acquire)
+    }
+
     /// Takes every group the runtime has named as owing an advance since the
     /// last take: the runtime's pending set, which it hands out once, in the
     /// effects of whatever call comes next. Only a plane that drains them
