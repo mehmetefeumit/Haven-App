@@ -5002,30 +5002,19 @@ version = "0.24.0"
 source = "git+https://github.com/marmot-protocol/mdk?rev=17ed88612429cab69d16886fd2660a4572bbfd75#17ed88612429cab69d16886fd2660a4572bbfd75"
 dependencies = [
  "async-trait",
- "async-wsocket",
  "base64 0.22.1",
  "cgka-traits",
  "futures",
  "hex",
- "libcrux-ml-kem",
  "marmot-pairing",
  "nostr",
- "nostr-gossip",
- "nostr-sdk",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "socket2",
  "tokio",
- "tokio-happy-eyeballs",
- "tokio-socks",
- "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "transport-nostr-peeler",
- "webpki-roots 1.0.10",
- "zeroize",
 ]
 
 [[package]]

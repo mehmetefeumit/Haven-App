@@ -57,8 +57,7 @@ secp256k1 = { version = "0.30", default-features = false, features = ["std"] }
 # types and traits live in `cgka-traits` (package `cgka-traits`, directory
 # `crates/traits`); the Nostr kind-445/1059 outer-layer crypto and welcome
 # gift-wrap live in `transport-nostr-peeler`; the kind-30443 KeyPackage event
-# template and the classified one-relay publish (`NostrSdkRelayClient`) live in
-# `transport-nostr-adapter`. Haven keeps its own relay /
+# template lives in `transport-nostr-adapter`. Haven keeps its own relay /
 # subscription / cursor plane, and `marmot-account` / `marmot-app` /
 # `marmot-uniffi` are rejected (keyring / full-runtime / FFI overlap).
 # Four more MDK crates enter the graph because the six require them:
@@ -81,10 +80,9 @@ cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
-# `sdk` is the adapter's only feature: `NostrSdkRelayClient`, MDK's classified
-# publish over a `nostr_sdk::Client` it is handed and never builds. Haven hands
-# it the publish client (`RelayManager::fanout_transport`, Security Rule 16).
-transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75", features = ["sdk"] }
+# No feature: `sdk`, its only one, adds a relay client, and Haven's relay
+# clients are its own verifying ones (`relay::verified`, Security Rule 16).
+transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 
 # Keyring (system credential store) — declared directly so `keyring_policy` and
 # the MLS storage layer (`nostr::mls::storage`) can provision the SQLCipher
@@ -153,8 +151,8 @@ futures = "0.3"
 
 # The server half of `relay::scripted_relay`, compiled only with `test-utils`
 # (never in a shipped build: that feature is a compile error without debug
-# assertions). Already in the graph at 0.28 through nostr-sdk's async-wsocket
-# and transport-nostr-adapter: zero new crates.
+# assertions). Already in the graph at 0.28 through nostr-sdk's
+# async-wsocket: zero new crates.
 tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake"] }
 
 # Unicode text handling for the member directory (`src/directory`): NFKD +
@@ -258,8 +256,7 @@ tokio = { version = "1", features = [
 # (proves the persistent receive engine connects, subscribes, receives, routes,
 # and processes real `kind:445` events over a real socket): nostr-sdk's
 # `local-relay`, and the `MemoryDatabase` a test shares with it to seed what a
-# relay would refuse over a socket. MDK's workspace already enables the feature,
-# so both are in the shipped graph: zero new crates. Dev-only.
+# relay would refuse over a socket. Dev-only: neither is in the shipped graph.
 nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
 nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 # OpenMLS itself, for the tests that need what no MDK API exposes:

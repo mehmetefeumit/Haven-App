@@ -5,10 +5,10 @@
 # Haven depends on exactly six crates from marmot-protocol/mdk —
 # marmot-session, cgka-engine, cgka-traits, storage-sqlite,
 # transport-nostr-peeler, transport-nostr-adapter (for its kind-30443
-# KeyPackage event template and, behind its feature `sdk`, its relay
-# client) — pinned to the release rev in scripts/ci/mdk_pins.env (migration
-# plan §5.1). Four more arrive because those six require them
-# (MDK_TRANSITIVE_CRATES below), and nothing else from that repository may.
+# KeyPackage event template, with none of its features) — pinned to the
+# release rev in scripts/ci/mdk_pins.env (migration plan §5.1). Four more
+# arrive because those six require them (MDK_TRANSITIVE_CRATES below), and
+# nothing else from that repository may.
 # Everything else the mdk workspace ships is deliberately OUT of Haven's
 # graph: the uniffi/C/app/account layers duplicate Haven's own FFI + identity
 # planes, the directory, markdown, observability, QUIC and agent crates pull
@@ -33,18 +33,17 @@
 #      one it comes from is pinned.
 #   4. No legacy mdk-* crate (mdk-core / mdk-sqlite-storage /
 #      mdk-storage-traits) remains.
-#   5. `transport-nostr-adapter` depends on exactly ADAPTER_DEPS. `nostr-sdk`
-#      among them is what its `sdk` feature looks like in a lockfile; anything
-#      more is a feature nobody reviewed, and `nostr-sdk` missing from one
-#      lockfile is a root that builds another adapter than the one Haven's
-#      fanout calls.
+#   5. `transport-nostr-adapter` depends on exactly ADAPTER_DEPS, its
+#      non-optional dependencies. Anything more is a feature turned on
+#      (`nostr-sdk` is what its `sdk` feature, a relay client of its own, looks
+#      like in a lockfile) or an MDK change nobody reviewed.
 #   6. Every crate resolved from the MDK repository is one of the six or one
 #      of MDK_TRANSITIVE_CRATES: a crate MDK adds to the path of the six at a
 #      later rev is reviewed here before it ships, not discovered afterwards.
 #
 # A feature that only gates code adds no dependency, so the lockfile cannot
 # show it. `--adapter-features` asks cargo instead: in each of the three roots
-# the adapter's enabled features must be exactly `default` and `sdk`. It needs
+# the adapter's only enabled feature must be `default`, which is empty. It needs
 # cargo and the resolved sources, so it runs in rust-check.yml, not in the
 # pure-grep guard job; its parsing is covered by the self-test.
 #
@@ -67,13 +66,12 @@ readonly -a LOCKFILES=(haven-core/Cargo.lock haven/rust_builder/Cargo.lock tooli
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=20
+readonly SELF_TEST_FIXTURES=21
 
-# What the adapter links with `sdk` on and nothing else (its Cargo.toml at the
-# pinned rev: every non-optional dependency, plus the eleven `sdk` names —
-# `nostr-sdk`, and the WebSocket transport it hands that client).
-readonly ADAPTER_DEPS='async-trait async-wsocket base64 cgka-traits futures hex libcrux-ml-kem marmot-pairing nostr nostr-gossip nostr-sdk rustls serde serde_json sha2 socket2 tokio tokio-happy-eyeballs tokio-socks tokio-tungstenite tokio-util tracing transport-nostr-peeler webpki-roots zeroize'
-readonly ADAPTER_FEATURES='default sdk'
+# What the adapter links with no feature on (its Cargo.toml at the pinned rev:
+# every non-optional dependency).
+readonly ADAPTER_DEPS='async-trait base64 cgka-traits futures hex marmot-pairing nostr serde serde_json sha2 tokio tokio-util tracing transport-nostr-peeler'
+readonly ADAPTER_FEATURES='default'
 
 # Crates from the mdk workspace (or its uniffi surface) that must NEVER enter
 # Haven's graph. `uniffi` itself is listed because any uniffi binding layer
@@ -181,7 +179,7 @@ judge_adapter_features() { # <label>
   local got
   got="$(adapter_features)"
   if [[ "${got}" != "${ADAPTER_FEATURES}" ]]; then
-    fail "transport-nostr-adapter is built with feature(s) '${got}' in $1, not exactly '${ADAPTER_FEATURES}'. \`sdk\` is its relay client, which Haven's fanout hands the publish client; any other feature is MDK code nobody reviewed for Security Rules 15 and 16, and without \`sdk\` that root builds an adapter the fanout cannot call."
+    fail "transport-nostr-adapter is built with feature(s) '${got}' in $1, not exactly '${ADAPTER_FEATURES}'. Haven names nothing a feature of it gates: \`sdk\` is a relay client beside the verified ones Haven builds (Security Rule 16), and any other is MDK code nobody reviewed for Security Rules 15 and 16."
   fi
 }
 
@@ -233,10 +231,10 @@ check_lockfile() { # <repo-relative lockfile>
     fi
   done
 
-  # Check 5: the adapter links its relay client and nothing unreviewed.
+  # Check 5: the adapter is built without any feature.
   got="$(dep_names "${lockfile}" transport-nostr-adapter)"
   if [[ "${got}" != "${ADAPTER_DEPS}" ]]; then
-    fail "transport-nostr-adapter in ${rel} depends on '${got}', not exactly '${ADAPTER_DEPS}'. \`nostr-sdk\` there is its \`sdk\` feature — the relay client Haven's fanout publishes through; a missing one is a root building a different adapter, and anything extra is a feature or an MDK change nobody reviewed (re-derive ADAPTER_DEPS from its Cargo.toml when the pin moves)."
+    fail "transport-nostr-adapter in ${rel} depends on '${got}', not exactly '${ADAPTER_DEPS}'. \`nostr-sdk\` there is its \`sdk\` feature, a relay client Haven does not use (Security Rule 16); any other difference is a feature or an MDK change nobody reviewed (re-derive ADAPTER_DEPS from its Cargo.toml when the pin moves)."
   fi
 
   # Check 6: nothing else from the MDK repository.
@@ -262,7 +260,7 @@ run_adapter_features() {
     fi
     judge_adapter_features "${rel%/Cargo.lock}" <<<"${tree}"
   done
-  log "OK: transport-nostr-adapter is built with exactly '${ADAPTER_FEATURES}' in ${#LOCKFILES[@]} roots."
+  log "OK: transport-nostr-adapter is built with no feature but its empty '${ADAPTER_FEATURES}' in ${#LOCKFILES[@]} roots."
 }
 
 run_check() {
@@ -274,7 +272,7 @@ run_check() {
     log "Checking ${rel} ..."
     check_lockfile "${rel}"
   done
-  log "OK: MDK supply chain holds its shape in ${#LOCKFILES[@]} lockfiles — six Dark Matter crates on the pinned rev and nothing from that repository but what they require, no forbidden layers, no legacy mdk-*, one libsqlite3-sys from the pinned source, the adapter linking its relay client and nothing else."
+  log "OK: MDK supply chain holds its shape in ${#LOCKFILES[@]} lockfiles — six Dark Matter crates on the pinned rev and nothing from that repository but what they require, no forbidden layers, no legacy mdk-*, one libsqlite3-sys from the pinned source, the adapter built with none of its features."
 }
 
 # ---------------------------------------------------------------------------
@@ -358,10 +356,15 @@ self_test() {
   _case "the adapter off the pinned rev fails" 1 "${t}"
 
   # Check 5, both directions, each in a lockfile other than haven-core's.
-  t="${tmp}/adapter-no-sdk"; _tree "${t}"
+  t="${tmp}/adapter-sdk"; _tree "${t}"
   _lock "${t}/haven/rust_builder/Cargo.lock" "${GOOD[@]:0:5}" \
-    "transport-nostr-adapter|0.9.4|${MDK}|${ADAPTER_DEPS/ nostr-sdk/}" "${GOOD[@]:6}"
-  _case "the adapter without its relay client in the SHIPPED lockfile fails" 1 "${t}"
+    "transport-nostr-adapter|0.9.4|${MDK}|${ADAPTER_DEPS/ nostr / nostr nostr-sdk }" "${GOOD[@]:6}"
+  _case "the adapter with its relay client in the SHIPPED lockfile alone fails" 1 "${t}"
+
+  t="${tmp}/adapter-short"; _tree "${t}"
+  _lock "${t}/haven/rust_builder/Cargo.lock" "${GOOD[@]:0:5}" \
+    "transport-nostr-adapter|0.9.4|${MDK}|${ADAPTER_DEPS/ marmot-pairing/}" "${GOOD[@]:6}"
+  _case "the adapter without a dependency it is known to have fails" 1 "${t}"
 
   t="${tmp}/adapter-extra"; _tree "${t}"
   _lock "${t}/tooling/soak/Cargo.lock" "${GOOD[@]:0:5}" \
@@ -403,21 +406,19 @@ self_test() {
   _case "a missing pin file is a misconfiguration" 2 "${t}"
 
   # --adapter-features: the judgement over real `cargo tree -e features -i
-  # transport-nostr-adapter` output (haven/rust_builder, 2026-12-18), and over
-  # that output with the relay client off and with a feature added.
+  # transport-nostr-adapter` output (haven/rust_builder, 2026-12-27), and over
+  # that output with the relay client on and with another feature added.
   local TREE='transport-nostr-adapter v0.24.0 (https://github.com/marmot-protocol/mdk?rev=17ed88612429cab69d16886fd2660a4572bbfd75#17ed8861)
-├── transport-nostr-adapter feature "default"
-│   └── haven-core v0.1.0 (/work/haven-core)
-│       ├── haven-core feature "default"
-│       │   └── rust_lib_haven v0.1.0 (/work/haven/rust_builder)
-│       │       └── rust_lib_haven feature "default" (command-line)
-│       │   [dev-dependencies]
-│       │   └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)
-│       └── haven-core feature "test-utils"
-│           [dev-dependencies]
-│           └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)
-└── transport-nostr-adapter feature "sdk"
-    └── haven-core v0.1.0 (/work/haven-core) (*)'
+└── transport-nostr-adapter feature "default"
+    └── haven-core v0.1.0 (/work/haven-core)
+        ├── haven-core feature "default"
+        │   └── rust_lib_haven v0.1.0 (/work/haven/rust_builder)
+        │       └── rust_lib_haven feature "default" (command-line)
+        │   [dev-dependencies]
+        │   └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)
+        └── haven-core feature "test-utils"
+            [dev-dependencies]
+            └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)'
   _features() { # <label> <want-rc> <tree text>
     local label="$1" want="$2" got=0
     checked=$(( checked + 1 ))
@@ -429,8 +430,9 @@ self_test() {
       fails=1
     fi
   }
-  _features "features: default and sdk pass" 0 "${TREE}"
-  _features "features: the relay client off fails" 1 "$(grep -v 'feature "sdk"' <<<"${TREE}")"
+  _features "features: the empty default alone passes" 0 "${TREE}"
+  _features "features: the relay client on fails" 1 "${TREE}
+└── transport-nostr-adapter feature \"sdk\""
   _features "features: a feature nobody reviewed fails" 1 "${TREE}
 └── transport-nostr-adapter feature \"quic\""
   _features "features: a tree that names no adapter feature fails" 1 'error: package ID specification `transport-nostr-adapter` did not match any packages'
