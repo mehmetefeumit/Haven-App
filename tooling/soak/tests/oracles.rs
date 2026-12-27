@@ -2158,6 +2158,133 @@ async fn s28_an_invite_every_relay_acknowledges_proves_nothing() {
     world.teardown().await.expect("teardown");
 }
 
+/// A clock that never moves: a change's wait on a row another drive holds
+/// then ends only when that drive lets go, never on a budget.
+struct StoppedClock(u64);
+
+impl haven_core::relay::fanout::FanoutClock for StoppedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+
+    fn until<'a>(
+        &'a self,
+        _at_ms: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// An Add whose record another drive of the admin's device takes between
+/// the call's staging and its own drive — the live plane's, in s28 — is
+/// reported with the commit and the Welcome that drive sent: the row is
+/// handed to the other drive in one step, which confirms it, and is held
+/// again while that drive delivers the Welcome, so the call's own drive is
+/// let back in only once both have left the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_another_drive_of_the_device_sends_is_reported_with_its_commit_and_welcomes() {
+    use haven_core::circle::MemberKeyPackage;
+    use haven_core::relay::fanout::{
+        a_row_is_waited_for_test, before_next_change_drive_for_test, drive_one,
+        hold_fanout_row_for_test, DriveMode,
+    };
+    use haven_soak::rig::circle::DeviceDriver;
+
+    let shape = shape_for("invite-commit-unacknowledged");
+    let world = build_shaped_world(&shape).await;
+    let circle = world
+        .build_extra_circle_among(shape.members - 1)
+        .await
+        .expect("a circle leaving the last device out");
+    let group = circle.mls_group_id().clone();
+    let admin = circle.admin();
+    let joiner = world.devices().last().expect("a device to invite").tag;
+    let joining = world.device(joiner).expect("the joiner");
+    let members = [MemberKeyPackage {
+        key_package_event: joining.mint_key_package().await.expect("a key package"),
+        inbox_relays: joining.stored_inbox().to_vec(),
+        nip65_relays: Vec::new(),
+        nip65_write_relays: Vec::new(),
+    }];
+    let joiner_hex = joining.pubkey_hex();
+
+    let clock = StoppedClock(WallClock.now_ms());
+    let sender = world.device(admin).expect("the admin");
+    let manager = sender.manager().expect("the admin's manager");
+    let other = DeviceDriver::new(sender, &clock).expect("a second driver");
+    let (hand_over, handed) = tokio::sync::oneshot::channel();
+    before_next_change_drive_for_test(&group, move |id| {
+        let hold = hold_fanout_row_for_test(id).expect("premise: nothing drives the row yet");
+        let _ = hand_over.send((id.clone(), hold));
+    });
+    let beside = async {
+        let (id, hold) = handed.await.expect("the Add reaches its drive");
+        a_row_is_waited_for_test().await;
+        drop(hold);
+        let driven = drive_one(
+            manager,
+            other.publishing().fanout,
+            &clock,
+            &id,
+            &DriveMode::Full,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the other drive runs"));
+        let hold = hold_fanout_row_for_test(&id).expect("the other drive let go");
+        let _ = other.publishing().resume(manager).await;
+        drop(hold);
+        driven.status
+    };
+    let (changed, beside) = tokio::join!(
+        world.change_on(
+            admin,
+            Change::Add {
+                group: &group,
+                members: &members,
+            },
+            &clock,
+        ),
+        beside,
+    );
+    let changed = changed.expect("the Add is made");
+
+    let sent_commit = other
+        .recorded()
+        .into_iter()
+        .next()
+        .expect("premise: the other drive sent the commit");
+    let sent_welcomes: Vec<nostr::EventId> = other
+        .unrecorded()
+        .iter()
+        .filter(|event| event.kind == nostr::Kind::GiftWrap)
+        .map(|event| event.id)
+        .collect();
+    assert!(
+        beside == haven_core::relay::fanout::FanoutStatus::Confirmed && !sent_welcomes.is_empty(),
+        "premise: the other drive confirmed the Add and delivered its Welcome"
+    );
+    assert_eq!(changed.verdict, PublishVerdict::Confirmed);
+    assert!(
+        changed
+            .commit
+            .is_some_and(|commit| commit.id == sent_commit.id),
+        "the commit another drive sent was not attributed to the change"
+    );
+    let reported: Vec<nostr::EventId> = changed.welcomes.iter().map(|wrap| wrap.id).collect();
+    assert!(
+        sent_welcomes.iter().all(|id| reported.contains(id))
+            && changed.welcomes.iter().any(|wrap| {
+                wrap.tags
+                    .public_keys()
+                    .any(|key| key.to_hex() == joiner_hex)
+            }),
+        "the Welcome another drive sent was not attributed to the change"
+    );
+
+    drop(other);
+    world.teardown().await.expect("teardown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s29_large_roster_holds() {
     happy_path(Scenario::LargeCircle, "large-roster").await;

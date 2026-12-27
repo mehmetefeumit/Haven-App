@@ -513,6 +513,19 @@ impl SimDevice {
     ///
     /// [`RigError::SessionNotLive`] if no engine is running.
     pub async fn go_offline(&mut self) -> Result<(), RigError> {
+        self.pause_engine().await?;
+        self.offline = true;
+        self.record_op(DeviceOp::GoOffline);
+        Ok(())
+    }
+
+    /// [`Self::go_offline`]'s pause alone: neither the schedule nor the
+    /// device's own state hears of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::go_offline`].
+    pub(crate) async fn pause_engine(&self) -> Result<(), RigError> {
         let core = self.engine()?;
         // Production's order: settle first, so the convergence traffic a commit
         // provoked lands on a socket that is still open, and only then close
@@ -520,10 +533,7 @@ impl SimDevice {
         core.settle_before_pause().await;
         core.pause_subscriptions()
             .await
-            .map_err(|_| RigError::Core(Step::PauseEngine))?;
-        self.offline = true;
-        self.record_op(DeviceOp::GoOffline);
-        Ok(())
+            .map_err(|_| RigError::Core(Step::PauseEngine))
     }
 
     /// Resumes the engine and re-anchors it.
@@ -533,13 +543,22 @@ impl SimDevice {
     /// [`RigError::Core`] with [`Step::ResumeEngine`] if the re-subscription
     /// fails.
     pub async fn come_online(&mut self) -> Result<(), RigError> {
-        self.engine()?
-            .resume_after_background(Claim::Foreground)
-            .await
-            .map_err(|_| RigError::Core(Step::ResumeEngine))?;
+        self.resume_engine().await?;
         self.offline = false;
         self.record_op(DeviceOp::ComeOnline);
         Ok(())
+    }
+
+    /// [`Self::come_online`]'s resume alone, after [`Self::pause_engine`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::come_online`].
+    pub(crate) async fn resume_engine(&self) -> Result<(), RigError> {
+        self.engine()?
+            .resume_after_background(Claim::Foreground)
+            .await
+            .map_err(|_| RigError::Core(Step::ResumeEngine))
     }
 
     /// Waits, inside the product's own burst bound, until the REQs this
