@@ -118,7 +118,7 @@ dependencies {
     // the graph already resolves: workmanager_android 0.10.9 builds on
     // work-runtime 2.11.2, and flutter_foreground_task 11.0.3 on
     // kotlinx-coroutines-android 1.9.0.
-    implementation("androidx.work:work-runtime:2.11.2")
+    implementation("androidx.work:work-runtime:2.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Haven declares no guava; CameraX's camera-video and media3-common bring
     // it in at 33.3.1-android, inside GHSA-xxph-c9ww-hj94 (unbounded allocation
