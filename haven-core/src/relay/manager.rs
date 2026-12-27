@@ -1423,9 +1423,7 @@ impl RelayManager {
     }
 
     /// Looks `pubkey` up to invite them into the target whose admission rule is
-    /// `admit`
-    /// ([`SessionManager::key_package_admission_rule`](crate::nostr::mls::SessionManager::key_package_admission_rule)),
-    /// and says whether absence was proven.
+    /// `admit`, and says whether absence was proven.
     ///
     /// The inviter sequence of Marmot `transports/nostr.md` "Migration from
     /// kind 10051": the account's kind 10050 and 10002 from the read-only
@@ -2645,7 +2643,7 @@ impl PickedKeyPackage {
 /// aliases for hermetic E2E tests.
 ///
 /// Intended exclusively for harnesses that need to point [`RelayManager`]
-/// — and every other call site that goes through [`validate_relay_urls`]
+/// — and every other call site that goes through `validate_relay_urls`
 /// — at a local strfry on `ws://10.0.2.2:7777` (Android emulator host
 /// loopback) or `ws://localhost:7777` (direct host). Without this opt-in
 /// the validator hard-rejects every `ws://` URL.

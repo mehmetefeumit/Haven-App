@@ -1,7 +1,7 @@
 //! Value types for the public-profile module.
 //!
 //! These types wrap the pinned `nostr` crate's [`Metadata`] and describe the
-//! rows the cache layer ([`crate::circle::storage_profile`]) persists. Nothing
+//! rows the cache layer (`crate::circle::storage_profile`) persists. Nothing
 //! here performs I/O; the storage glue lives outside the module boundary so
 //! `profile/` never imports `crate::circle`.
 

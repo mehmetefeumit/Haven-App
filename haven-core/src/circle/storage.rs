@@ -639,9 +639,9 @@ impl CircleStorage {
     /// touching the staged-commit / last-known-location tables) it stops
     /// `circles.db` writers from spuriously failing-closed under contention. It
     /// does **NOT** fix any MLS-store fork hazard: under the Dark Matter stack the
-    /// MLS DB is owned by the single process-global `SessionManager`
-    /// (`tokio::sync::Mutex<AccountDeviceSession>`, Rule 14), which is the sole
-    /// thing that serializes concurrent MLS writes across isolates.
+    /// MLS DB is owned by the single process-global `SessionHost`
+    /// (one `tokio::sync::Mutex` over the engine runtime, Rule 14), which is
+    /// the sole thing that serializes concurrent MLS writes across isolates.
     ///
     /// A failure to apply them is surfaced so the caller fails closed rather
     /// than running with weaker guarantees.
@@ -2424,7 +2424,7 @@ impl CircleStorage {
     /// walked out of — the exact relationship requirement R5 exists to keep.
     ///
     /// It is also what stops every location of the circle from the instant
-    /// it is written (`SessionManager::leaving`), so it is written before the
+    /// it is written (`CommitNotes::leaving`), so it is written before the
     /// engine is asked for anything. Durable, because the leave is two-phase:
     /// the proposal is published and the local teardown happens later, and a
     /// process death in between must not lose the intent. Cleared by
@@ -3629,7 +3629,7 @@ impl CircleStorage {
     /// Removes ALL sync-cursor rows — and every catch-up sweep state derived
     /// from one — for the wipe-on-logout path.
     ///
-    /// Idempotent. Complements the per-stream [`reset_sync_cursor`] so a full
+    /// Idempotent. Complements the per-stream [`Self::reset_sync_cursor`] so a full
     /// account wipe leaves no stale cursor that would resume a returning (or a
     /// different) identity at a stale floor.
     ///
@@ -5267,8 +5267,8 @@ mod tests {
     ///
     /// This assertion covers `circles.db` only. The Dark Matter MLS store
     /// (`storage-sqlite`'s `session.sqlite`) is a SEPARATE database owned by the
-    /// single process-global `SessionManager`; its concurrent-writer safety comes
-    /// from the one `tokio::sync::Mutex<AccountDeviceSession>` (Rule 14), not from
+    /// single process-global `SessionHost`; its concurrent-writer safety comes
+    /// from its one `tokio::sync::Mutex` (Rule 14), not from
     /// this crate's PRAGMAs — the sweep's own connection shares those options and lock.
     #[test]
     fn m7b_m4_circles_db_is_rollback_journal_not_wal() {

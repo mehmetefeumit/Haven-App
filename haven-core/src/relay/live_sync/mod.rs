@@ -11,10 +11,9 @@
 //!
 //! - **M3a (this commit): the pure core.** [`config`] tuning constants,
 //!   [`error`] redaction-safe errors, [`event`] the engine's data types,
-//!   [`event_bus`] the fan-out bus, [`planes`] the filter/sub-id builders,
-//!   [`router`] event routing, [`settle`] the competing-commit buffer, and
-//!   [`plan`] the pure cursor-gating decision table. No `Client`, no statics, no
-//!   FFI — every piece is unit-tested against in-memory fixtures.
+//!   [`event_bus`] the fan-out bus, [`planes`] the filter/sub-id builders, and
+//!   [`router`] event routing. No `Client`, no statics, no FFI — every piece is
+//!   unit-tested against in-memory fixtures.
 //! - **M3b: the live session** — the engine `Client`, the raw notifications
 //!   supervisor, the `Monitor` reconnect task, the serialized MLS write gate,
 //!   and lifecycle, exercised against an in-process loopback relay.
@@ -25,8 +24,7 @@
 //!
 //! Only `hex(nostr_group_id)` ever reaches a filter, sub-id, or log — the real
 //! MLS group id never leaves haven-core (Security Rule 4). Sub-ids are derived
-//! from a per-session ephemeral salt (PSI-2), the settle buffer holds only
-//! relay-public commit JSON (Security Rule 5), and every error/event `Debug` is
+//! from a per-session ephemeral salt (PSI-2), and every error/event `Debug` is
 //! presence-only (Security Rule 8).
 
 pub(crate) mod anchor;

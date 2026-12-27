@@ -3897,7 +3897,7 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns [`CircleError::InvalidRelayInput`] when the URL is invalid
-    /// ([`RelayInputRejection::LastInCategory`] when the removal would empty the
+    /// ([`LastInCategory`](crate::circle::RelayInputRejection::LastInCategory) when the removal would empty the
     /// category). Database errors otherwise.
     pub fn remove_user_relay(
         &self,
@@ -4442,7 +4442,7 @@ impl CircleManager {
 
     /// See [`CircleStorage::refresh_contamination_ledger`].
     ///
-    /// Already run once per process by [`Self::new`] / [`Self::new_unencrypted`];
+    /// Already run once per process by [`Self::new`] / `Self::new_unencrypted`;
     /// exposed so a caller can re-fold after a bulk configuration change.
     ///
     /// # Errors
@@ -4565,7 +4565,7 @@ fn nostr_group_id_from_commit_event(event: &Event) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-/// What the test fixture [`CircleManager::create_circle`] hands back.
+/// What the test fixture `CircleManager::create_circle` hands back.
 pub struct CircleCreationResult {
     /// The created circle.
     pub circle: Circle,

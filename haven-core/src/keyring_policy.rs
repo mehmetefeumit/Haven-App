@@ -25,7 +25,7 @@
 //!
 //! Delete-then-add has a window in which the key exists in neither its original
 //! nor its migrated form. For the MLS DB key that window is catastrophic — a
-//! process kill there would orphan the encrypted MLS state. [`migrate_once`]
+//! process kill there would orphan the encrypted MLS state. `migrate_once`
 //! therefore stages a **backup** copy of the key (under a sibling id, with the
 //! same access policy) *before* deleting the original, and recovers from a
 //! stranded backup on the next launch. At every instant at least one of the
@@ -36,7 +36,7 @@
 //! # Testability
 //!
 //! The iOS-only modifier (`access-policy`) is rejected by the in-memory mock
-//! store used by tests, so [`migrate_once`] is parameterized by a `rebuild`
+//! store used by tests, so `migrate_once` is parameterized by a `rebuild`
 //! closure: production iOS passes a closure that attaches the modifier; tests
 //! pass a plain [`keyring_core::Entry::new`] closure. The public entry point
 //! [`ensure_db_key_after_first_unlock`] is a no-op on every non-iOS target, so
@@ -453,7 +453,7 @@ pub fn access_policy_companions(key_id: &str) -> [String; 2] {
 /// `WhenUnlocked`) to `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the
 /// `SQLCipher` database can be opened during a locked-device background wake. The
 /// migration is idempotent and crash-safe — it never loses the key (see
-/// [`migration::migrate_once`]).
+/// `migration::migrate_once`).
 ///
 /// On every non-iOS target this is a no-op that returns `Ok(())`, leaving
 /// Android/macOS/Linux/Windows keyring behavior unchanged.

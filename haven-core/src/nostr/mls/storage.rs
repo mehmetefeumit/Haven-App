@@ -329,12 +329,12 @@ const MLS_DB_FILENAME: &str = "session-v2.sqlite";
 ///
 /// Holds the data directory and derives the `session.sqlite` path plus the
 /// `SQLCipher` key from it. The database is opened either directly via
-/// [`StorageConfig::open_encrypted_storage`] or, in production, by the
+/// `StorageConfig::open_encrypted_storage` or, in production, by the
 /// session host's open, from the [`database_path`](StorageConfig::database_path)
 /// and [`sqlcipher_key`](StorageConfig::sqlcipher_key) this config supplies,
 /// under MDK's default options, which
 /// [`storage_options`](StorageConfig::storage_options) names (a test
-/// fixture's, [`test_storage_options`](StorageConfig::test_storage_options));
+/// fixture's, `StorageConfig::test_storage_options`);
 /// MDK's runtime is then opened over that one handle.
 #[derive(Debug, Clone)]
 pub struct StorageConfig {

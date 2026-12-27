@@ -2228,7 +2228,7 @@ impl LiveSyncCore {
     ///
     /// The `shutdown` flag is raised BEFORE contending for the lifecycle lock so a
     /// holder mid-flight in its (network-touching) connect + subscribe sequence
-    /// observes it at its interruption points ([`Self::subscribe_bucket`] and the
+    /// observes it at its interruption points (`subscribe_bucket` and the
     /// post-`wait_for_connection` checks in start/resume/`subscribe_circle`) and
     /// bails, releasing the lock promptly instead of making this stop wait out the
     /// holder's full relay round-trip — the previously "un-bounded subscribe" the

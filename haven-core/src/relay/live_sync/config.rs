@@ -61,44 +61,15 @@ pub const STORED_REPLAY_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// the channel is sized generously.
 pub const POOL_NOTIF_CAP: usize = 8192;
 
-/// How long (seconds) a settle window stays open after our commit is staged,
-/// collecting same-epoch competitor commits before the caller runs convergence.
+/// How long (seconds) a background burst keeps its sockets open after the last
+/// commit activity (`session::BURST_SETTLE_WINDOW`), so the convergence
+/// traffic a commit provokes lands on an open socket.
 ///
-/// Chosen above typical relay propagation (< 2 s) and below the membership
-/// commit latency budget, and shorter than the group `since` buffer.
-///
-/// FORK-SAFETY, not merely latency. For CONCURRENT COMMITTERS (regime 2 — e.g.
-/// two admins staging same-epoch commits) the window is a CORRECTNESS
-/// prerequisite. If one admin's window closes empty while a peer's concurrent
-/// commit is still in flight, that admin eager-merges its own commit through
-/// [`crate::circle::CircleManager::converge_commit`]'s empty-competitor leg;
-/// `merge_pending_commit` writes NO epoch snapshot, so MDK's native
-/// `is_better_candidate` rollback can never fire on the peer commit that arrives
-/// later, and the two `N+1` branches fork PERMANENTLY — a twin with the same
-/// epoch number and member set but a different exporter secret, so cross-decrypt
-/// fails. Only when the window COLLECTS the competitor and feeds it to
-/// `converge_commit` do the admins converge (the loser adopts the winner). The
-/// window MUST therefore be `>= 2x` the p99 commit propagation — the framing in
-/// `docs/M11_ROLLOUT.md` §7/§H2, NOT the earlier "latency optimization" wording,
-/// is correct.
-///
-/// **All of the above is PRE-DARK-MATTER and no longer describes this
-/// constant.** Haven's own commit settle window is deleted: the engine owns
-/// convergence, Haven installs `settlement_quiescence_ms = 0`
-/// (`crate::nostr::mls::manager::session_convergence_policy`, which explains
-/// why), `converge_commit` is gone with it, and both tests this paragraph used
-/// to cite —
-/// `rev1_or_m11_two_admin_window_miss_forks_but_in_window_converges` and
-/// `no_pending_observers_converge_on_sibling_commits_via_native_rollback` — no
-/// longer exist. Deterministic `CommitOrderingKey` branch selection plus durable
-/// out-of-order buffering replaced the window, and the surviving convergence
-/// proof is
-/// `live_sync_two_engine_converge_e2e::two_engines_converge_over_one_relay_via_the_engine_loop`.
-/// What `8 s` bounds TODAY is a background burst's socket lifetime after the last
-/// commit activity — `session::BURST_SETTLE_WINDOW`, fed to
-/// `settle_before_pause_with` — so the reasoning to re-derive it from is burst
-/// liveness, not fork safety. Rewriting that derivation is a separate change;
-/// this note exists so nobody reads the paragraphs above as current.
+/// Sized from burst liveness: above typical relay propagation (< 2 s) and
+/// shorter than the group `since` buffer. Convergence does not rest on it: MDK
+/// settles a group's branches on its own clock, by deterministic
+/// `CommitOrderingKey` selection over a durable out-of-order buffer
+/// (`live_sync_two_engine_converge_e2e::two_engines_converge_over_one_relay_via_the_engine_loop`).
 ///
 /// # HISTORICAL propagation figures (P-15 / A6) — why `8` was defensible
 ///
@@ -128,7 +99,7 @@ pub const POOL_NOTIF_CAP: usize = 8192;
 /// framing but NOT wide-area RTT or relay fan-out under load. Those terms only
 /// widen p99, and the margin absorbs them generously: a congested `+1 s` RTT gives
 /// `2x p99 ~= 2.2 s` (~3.6x under the `8 s` window); a severe `+2 s` gives
-/// `2x p99 ~= 4.2 s`, still satisfying the fork-safety inequality `window > 2x p99`
+/// `2x p99 ~= 4.2 s`, still inside `window > 2x p99`
 /// (`8 s` vs `4.2 s`, ~1.9x margin). So `8 s` held its `>= 2x` margin over
 /// realistic propagation while staying below the ~10 s window ceiling that keeps
 /// window + publish + converge within a responsive add/remove (~<= 12 s). Do NOT
@@ -157,7 +128,7 @@ pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 /// Handshake grace (seconds) after `connect()` and before a REQ.
 ///
 /// The engine waits this long for relay WebSocket handshakes to finish AFTER
-/// [`nostr_sdk::Client::connect`] (which only *spawns* per-relay connect tasks
+/// `nostr_sdk::Client::connect` (which only *spawns* per-relay connect tasks
 /// and returns immediately) and BEFORE issuing a REQ: a start for each REQ's
 /// own relays alone, a re-open for both pools, one circle's REQ for its pool.
 ///

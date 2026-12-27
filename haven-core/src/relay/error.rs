@@ -109,8 +109,7 @@ pub enum RelayError {
     /// The event has a durable fanout row: only the fanout driver sends it.
     ///
     /// Nothing was sent. A second sender of a fanout's event would have its
-    /// relay answers counted as the fanout's own
-    /// ([`crate::relay::fanout::is_owned`]).
+    /// relay answers counted as the fanout's own.
     #[error("The event is sent by its durable fanout only")]
     FanoutOwned,
 }

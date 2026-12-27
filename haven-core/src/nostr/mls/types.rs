@@ -13,7 +13,7 @@
 //! [`GroupIdExt`] restores `from_slice` as an extension over the new type. The
 //! byte contract is identical; bring [`GroupIdExt`] into scope to use it.
 
-// ── Dark Matter re-exports (the DM-3 consumer surface) ───────────────────────
+// ── Dark Matter re-exports ───────────────────────────────────────────────────
 pub use cgka_engine::openmls_projection::OpenMlsContentKind;
 pub use cgka_traits::app_components::{AppComponentData, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID};
 pub use cgka_traits::engine::{GroupEvent, GroupStateChange, KeyPackage, SendIntent};
@@ -153,7 +153,7 @@ pub enum PreAuthRejection {
     /// The PURE, pre-engine screen refused the event: it is not group traffic
     /// (any kind but 445 — a Welcome enters only through `accept_welcome`), or
     /// it could not be converted into a transport message
-    /// (the session's `event_to_transport_message`):
+    /// ([`event_to_transport_message`](super::event_to_transport_message)):
     /// a missing, duplicated, valueless or wrong-width `h`/`p` routing tag, an
     /// unsupported kind, or a self-reported id that does not match the event's
     /// own hash.
@@ -172,7 +172,7 @@ pub enum PreAuthRejection {
 }
 
 /// The disposition of one inbound Nostr event handed to
-/// the session's `process_event`.
+/// [`ingest`](super::ingest).
 ///
 /// # Why this type exists
 ///
@@ -245,10 +245,8 @@ pub enum KeyPackageAdmission {
 /// What a `KeyPackage` must be to be invited into one target: a new Haven
 /// circle, or one existing circle.
 ///
-/// MDK's own admission snapshot (`KeyPackageRequirements`, v0.10.4
-/// `cgka-engine/src/key_package.rs:192-221`, "used to filter discovery
-/// candidates before ranking"), read once by
-/// the session's `key_package_admission_rule`.
+/// MDK's own admission snapshot (`KeyPackageRequirements`), read once per
+/// lookup, to filter discovery candidates before ranking them.
 ///
 /// `Debug` is hand-written: no MDK value is formatted (Security Rule 15).
 #[derive(Clone)]
@@ -272,8 +270,7 @@ impl std::fmt::Debug for KeyPackageAdmissionRule {
     }
 }
 
-/// What accepting a held Welcome did
-/// (the session's `accept_welcome`).
+/// What accepting a held Welcome did ([`accept_welcome`](super::accept_welcome)).
 pub enum WelcomeAcceptance {
     /// The engine ingested it; the effects carry `GroupJoined` when it joined.
     Ingested(Box<AccountIngestEffects>),
@@ -325,8 +322,7 @@ impl std::fmt::Debug for ScreenedIngest {
 
 /// A group's roster plus the verdict on whether it may be persisted.
 ///
-/// Produced by
-/// the session's `converged_member_pubkeys`.
+/// Produced by `CircleManager::converged_roster`.
 ///
 /// Deliberately three variants rather than `Option<Vec<String>>`, because the
 /// two non-roster cases are opposite caller obligations: a group whose commit is
@@ -592,7 +588,7 @@ impl std::fmt::Debug for LocationMessageResult {
 /// have been re-fetched — the same outcome as any missed publish cycle, healed
 /// by the sender's next one. It is emphatically NOT a fork risk, because the
 /// rule is only ever applied to application messages, which change no group
-/// state (see the session's `sweep_unresolvable_inputs`).
+/// state (see `CircleManager::sweep_unresolvable_inputs`).
 ///
 /// [`RECEIVER_EXPIRATION_GRACE_SECS`]: crate::location::ttl::RECEIVER_EXPIRATION_GRACE_SECS
 pub const UNRESOLVABLE_INPUT_MAX_AGE_SECS: u64 =
@@ -610,9 +606,7 @@ pub const fn beyond_relay_retention(created_at_secs: u64, now_secs: u64) -> bool
     now_secs.saturating_sub(created_at_secs) > UNRESOLVABLE_INPUT_MAX_AGE_SECS
 }
 
-/// What one pass of
-/// the session's `sweep_unresolvable_inputs`
-/// found and did.
+/// What one pass of `CircleManager::sweep_unresolvable_inputs` found and did.
 ///
 /// Counts only — no group ids, message ids, epochs or payloads — so the derived
 /// `Debug` is leak-free by construction (Security Rules 4/6/8) and the whole

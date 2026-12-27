@@ -8,7 +8,7 @@
 //! published anything. [`has_published_profile`] is the pure predicate those
 //! actions consult, kept in this `crate::circle`-free module so the invariant
 //! has a single, testable home (the persisted lookup lives in
-//! [`crate::circle::storage_profile`], which delegates the boolean decision
+//! `crate::circle::storage_profile`, which delegates the boolean decision
 //! here).
 
 /// Whether this pubkey has an existing public footprint worth retracting.

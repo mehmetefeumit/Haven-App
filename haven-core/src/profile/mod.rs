@@ -17,7 +17,7 @@
 //! hard import boundary. No source file under `profile/` may import any of:
 //!
 //! * the circle module (`crate::circle`) — the cache glue instead lives in
-//!   [`crate::circle::storage_profile`] as an extension of `CircleStorage`, so a
+//!   `crate::circle::storage_profile` as an extension of `CircleStorage`, so a
 //!   `ProfileStore` here would violate the boundary. `profile/` only defines the
 //!   row *types*.
 //! * the MLS manager module (the `crate::nostr` MLS layer) — the shared

@@ -82,14 +82,9 @@ pub enum NostrError {
 
     /// The engine refused a commit because the group's epoch state is not
     /// `Stable` (a commit is staged, merging, recovering, or unrecoverable).
-    ///
-    /// Haven's stable mapping of `EngineError::InvalidTransition` whose `from`
-    /// token names an `EpochState` variant. Matched on the TOKEN, which
-    /// `EpochState::name()` derives from the enum, never on the surrounding
-    /// message text — see `SessionManager::update_admin_policy`. Carries no
-    /// group id, no epoch, and no state name: the caller already knows which
-    /// circle it asked about, and the state itself is transient engine
-    /// bookkeeping the user cannot act on.
+    /// Carries no group id, no epoch, and no state name: the caller already
+    /// knows which circle it asked about, and the state itself is transient
+    /// engine bookkeeping the user cannot act on.
     #[error("the circle's group state is busy; try again shortly")]
     EpochNotStable,
 

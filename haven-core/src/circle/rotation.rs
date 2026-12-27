@@ -92,7 +92,7 @@ pub const ROTATION_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Sizing it like a cadence (a peer's worst-case inter-publish gap) would make
 /// the repair unreachable on exactly the circles it exists to fix: a peer whose
 /// messages this device can no longer decrypt is still publishing every
-/// [`MIN_UPDATE_INTERVAL_SECS`]-or-so seconds, so a window at or above that
+/// `MIN_UPDATE_INTERVAL_SECS`-or-so seconds, so a window at or above that
 /// floor is re-armed before it can ever expire. The gate would then be
 /// permanently CLOSED — the mirror image of the defect where it is permanently
 /// open. `quiescence_window_cannot_be_held_shut_by_a_live_peer` pins the
@@ -161,9 +161,9 @@ pub struct RotationInputs {
     /// Whether the engine holds this group `unrecoverable`.
     ///
     /// The one non-`Stable` state the decision itself weighs; the transient
-    /// ones (`PendingPublish` / `Merging` / `Recovering`) are refused by the
-    /// send, read through MDK's `epoch_state` getter under the send's own lock
-    /// (`SessionManager::repair_self_update_staging`). See
+    /// ones (`PendingPublish` / `Merging` / `Recovering`) defer the repair, as
+    /// anything that holds the circle's sends does
+    /// (`CircleManager::repair_epoch_rotation`). See
     /// `docs/EPOCH_ROTATION_REPAIR_PLAN.md` §4 gate 2 and §6.
     pub group_is_unrecoverable: bool,
     /// Unix seconds of the last epoch change observed for this circle, or

@@ -10,8 +10,8 @@
 //! the **still-NIP-59-encrypted 1059 event** in this store and only ingests it
 //! when the user taps Accept:
 //!
-//! - **Accept** → hand the held 1059 to `SessionManager::accept_welcome`, which
-//!   ingests it (the engine peels + joins, emitting `GroupJoined`).
+//! - **Accept** → hand the held 1059 to [`super::accept_welcome`], which ingests it
+//!   (the engine peels + joins, emitting `GroupJoined`).
 //! - **Decline** → [`PendingWelcomeStore::remove_recording`] drops the held 1059
 //!   locally. It is never ingested, so no join commit, no self-remove, nothing
 //!   on the wire.
@@ -44,7 +44,7 @@ pub struct WelcomePreview {
     /// The inviter's public key (hex-encoded), from the NIP-59 seal author.
     ///
     /// Never empty, and always a well-formed public key: the preview is only
-    /// ever built by `SessionManager::preview_welcome`, which refuses a welcome
+    /// ever built by [`super::preview_welcome`], which refuses a welcome
     /// whose peel exposes no usable author rather than previewing a blank
     /// identity beside an Accept button.
     pub inviter_pubkey: String,

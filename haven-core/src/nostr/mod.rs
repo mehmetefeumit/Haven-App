@@ -8,13 +8,13 @@
 //! ```text
 //! LocationMessage → UnsignedEvent (inner KIND_LOCATION_UPDATE rumor, location JSON)
 //!                          ↓
-//!            SessionManager::send_location (engine: MLS + signing)
+//!            mls::send_location_read (engine: MLS + signing)
 //!                          ↓
 //!                   Event (kind 445, ready for relay)
 //! ```
 //!
 //! The single send path is the fanout driver's
-//! [`Publishing::seal_location`] → [`mls::SessionManager::send_location`]: it
+//! [`Publishing::seal_location`] → [`mls::send_location_read`]: it
 //! stamps the inner `pubkey` with
 //! the session's own identity (W9) rather than accepting one from the caller,
 //! and the engine mints the ephemeral key for each kind 445 (Security Rule 2).
