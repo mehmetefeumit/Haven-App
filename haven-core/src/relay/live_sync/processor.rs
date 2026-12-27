@@ -1457,7 +1457,7 @@ impl EngineProcessor {
         if owed.is_empty() {
             return;
         }
-        let Ok(circles) = self.circle.routable_circles().await else {
+        let Ok(circles) = self.circle.routable_circles() else {
             state.owe_advance(&owed);
             return;
         };
@@ -2030,7 +2030,7 @@ impl EngineProcessor {
                 if let Ok(effects) = drive.run_maintenance(state).await {
                     owed.absorb_account_effects(effects);
                 }
-                self.circle.after_maintenance().await;
+                self.circle.after_maintenance();
             }
             drop(sending);
             let (retry, complaint) = drive_ended(&mut drive, host, &advanced);
@@ -2169,7 +2169,7 @@ impl EngineProcessor {
             if let Ok(effects) = drive.run_maintenance(state).await {
                 owed.absorb_account_effects(effects);
             }
-            self.circle.after_maintenance().await;
+            self.circle.after_maintenance();
         }
         drop(sending);
         let (_, complaint) = drive_ended(&mut drive, host, &[]);
@@ -3447,7 +3447,7 @@ mod tests {
 
         fn stands(&self) -> bool {
             self.0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         }
     }
@@ -3759,10 +3759,10 @@ mod tests {
         // commit, taken in as both write sites take it in — an ingest in a
         // hold, then the advances that apply it once its convergence pass
         // closes.
-        let before = fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch");
+        let before = fx.bob.group_epoch(&fx.mls_group_id).expect("epoch");
         let real_events = settled_batch(&fx.bob, &add.0).await;
         assert_eq!(
-            fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch"),
+            fx.bob.group_epoch(&fx.mls_group_id).expect("epoch"),
             before + 1,
             "precondition: bob really applied the add"
         );

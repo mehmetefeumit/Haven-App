@@ -178,6 +178,8 @@ impl NegMemo {
     }
 
     /// The clock a pass's spacing is read on.
+    // `self` is read under a test's clock; the lint sees the other build.
+    #[cfg_attr(not(any(test, feature = "test-utils")), allow(clippy::unused_self))]
     fn pass_now_ms(&self) -> u64 {
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(set) = self.pass_clock_ms {
@@ -990,7 +992,7 @@ mod tests {
         fn stands(&self) -> bool {
             use std::sync::atomic::Ordering;
             self.stands_for
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()

@@ -714,9 +714,7 @@ impl CircleManager {
     /// from before a restart, unless a Welcome had consumed the package it
     /// made current ([`Self::note_key_package_replaced`]). The one reader
     /// of that fact, so no plane's pass loses it to another's.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn after_maintenance(&self) {
+    pub fn after_maintenance(&self) {
         if let Some(replacement) = self.host.take_key_package_replaced() {
             self.note_key_package_replaced(replacement.consumed());
         }
@@ -790,9 +788,7 @@ impl CircleManager {
     ///
     /// Returns [`CircleError::NotFound`] if the group does not exist, or
     /// [`CircleError::Mls`] if the query fails.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn group_epoch(&self, mls_group_id: &GroupId) -> Result<u64> {
+    pub fn group_epoch(&self, mls_group_id: &GroupId) -> Result<u64> {
         self.host
             .read_groups(|groups| groups.find_group(mls_group_id))
             .map(|group| group.epoch.0)
@@ -821,9 +817,7 @@ impl CircleManager {
     ///
     /// Returns [`CircleError::NotFound`] if the group does not exist, or
     /// [`CircleError::Mls`] if the component cannot be read.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn outgoing_location_expiry_secs(&self, mls_group_id: &GroupId) -> Result<u64> {
+    pub fn outgoing_location_expiry_secs(&self, mls_group_id: &GroupId) -> Result<u64> {
         self.host.read_groups(|groups| {
             if groups.find_group(mls_group_id).is_none() {
                 return Err(CircleError::NotFound(
@@ -846,9 +840,7 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns [`CircleError::Mls`] if the roster cannot be read.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn still_a_member(&self, mls_group_id: &GroupId, pubkey_hex: &str) -> Result<bool> {
+    pub fn still_a_member(&self, mls_group_id: &GroupId, pubkey_hex: &str) -> Result<bool> {
         self.host
             .read_groups(|groups| groups.still_a_member(mls_group_id, pubkey_hex))
             .map_err(CircleError::from_session)
@@ -876,9 +868,7 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn get_circle(&self, mls_group_id: &GroupId) -> Result<Option<CircleWithMembers>> {
+    pub fn get_circle(&self, mls_group_id: &GroupId) -> Result<Option<CircleWithMembers>> {
         let Some(circle) = self.storage.get_circle(mls_group_id)? else {
             return Ok(None);
         };
@@ -887,9 +877,9 @@ impl CircleManager {
             CircleError::NotFound("Membership not found for circle: <redacted>".to_string())
         })?;
 
-        let engine_state = self.engine_state(mls_group_id).await;
+        let engine_state = self.engine_state(mls_group_id);
         let members = if engine_state.follows() {
-            self.get_members(mls_group_id).await?
+            self.get_members(mls_group_id)?
         } else {
             Vec::new()
         };
@@ -903,9 +893,7 @@ impl CircleManager {
     }
 
     /// Where MDK holds `mls_group_id` ([`engine_state_of`]).
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub(crate) async fn engine_state(&self, mls_group_id: &GroupId) -> CircleEngineState {
+    pub(crate) fn engine_state(&self, mls_group_id: &GroupId) -> CircleEngineState {
         self.host
             .read_groups(|groups| engine_state_of(groups, mls_group_id))
     }
@@ -915,9 +903,7 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn get_circles(&self) -> Result<Vec<CircleWithMembers>> {
+    pub fn get_circles(&self) -> Result<Vec<CircleWithMembers>> {
         let mut listed = Vec::new();
         for circle in self.storage.get_all_circles()? {
             if let Some(membership) = self.storage.get_membership(&circle.mls_group_id)? {
@@ -977,10 +963,9 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
-    pub(crate) async fn routable_circles(&self) -> Result<Vec<CircleWithMembers>> {
+    pub(crate) fn routable_circles(&self) -> Result<Vec<CircleWithMembers>> {
         Ok(self
-            .get_visible_circles()
-            .await?
+            .get_visible_circles()?
             .into_iter()
             .filter(|circle| circle.engine_state.follows())
             .collect())
@@ -989,9 +974,7 @@ impl CircleManager {
     /// Who disbanded the circle of `mls_group_id`, as lowercase hex, for the
     /// notice the user is shown (`app-components/group-lifecycle-v1.md` 97);
     /// `None` for a circle not disbanded. Never logged.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn disbanded_by(&self, mls_group_id: &GroupId) -> Option<String> {
+    pub fn disbanded_by(&self, mls_group_id: &GroupId) -> Option<String> {
         let tombstone = self
             .host
             .read_groups(|groups| groups.find_group(mls_group_id))?
@@ -1018,8 +1001,8 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
-    pub async fn get_visible_circles(&self) -> Result<Vec<CircleWithMembers>> {
-        let circles = self.get_circles().await?;
+    pub fn get_visible_circles(&self) -> Result<Vec<CircleWithMembers>> {
+        let circles = self.get_circles()?;
         Ok(circles
             .into_iter()
             .filter(|c| c.membership.status.is_visible())
@@ -1036,13 +1019,7 @@ impl CircleManager {
     ///
     /// Returns [`CircleError::Mls`] if the session holds the circle and
     /// cannot read it ("group not found" maps to `OrphanLocalOnly`).
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn plan_leave(
-        &self,
-        mls_group_id: &GroupId,
-        self_pubkey: &PublicKey,
-    ) -> Result<LeavePlan> {
+    pub fn plan_leave(&self, mls_group_id: &GroupId, self_pubkey: &PublicKey) -> Result<LeavePlan> {
         self.host
             .read_groups(|groups| plan_leave(groups, mls_group_id, self_pubkey))
     }
@@ -1089,9 +1066,7 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the engine or storage access fails.
-    // Awaited by the receive side's follow of a commit: the signature stays.
-    #[allow(clippy::unused_async)]
-    async fn resync_circle_relays_from_mdk(&self, mls_group_id: &GroupId) -> Result<bool> {
+    fn resync_circle_relays_from_mdk(&self, mls_group_id: &GroupId) -> Result<bool> {
         let (routing_id, named) = self
             .host
             .read_groups(|groups| groups.group_routing(mls_group_id))
@@ -1224,7 +1199,6 @@ impl CircleManager {
         for circle in circles {
             if self
                 .resync_circle_relays_from_mdk(&circle.mls_group_id)
-                .await
                 .is_err()
             {
                 failed += 1;
@@ -1278,13 +1252,9 @@ impl CircleManager {
     /// routing an epoch inside the retained-history windows used
     /// (`app-components/nostr-routing-v1.md` 56-62), each held to the one
     /// relay policy. A store that cannot say gives `current` alone.
-    pub async fn routing_addresses(
-        &self,
-        mls_group_id: &GroupId,
-        current: &[String],
-    ) -> Vec<String> {
+    pub fn routing_addresses(&self, mls_group_id: &GroupId, current: &[String]) -> Vec<String> {
         let mut addresses = current.to_vec();
-        for (_, relays) in self.prior_routings(mls_group_id, None).await {
+        for (_, relays) in self.prior_routings(mls_group_id, None) {
             addresses.extend(relays);
         }
         addresses.sort();
@@ -1303,7 +1273,7 @@ impl CircleManager {
     /// there by id ([`Self::routing_addresses`]); and an id is asked for only
     /// where it was sent, so a relay that never carried a rotated circle's
     /// new id is not told it.
-    pub async fn standing_routings(
+    pub fn standing_routings(
         &self,
         mls_group_id: &GroupId,
         routing_id: [u8; 32],
@@ -1316,23 +1286,22 @@ impl CircleManager {
             current,
             Some((now.saturating_sub(PRIOR_ROUTING_STANDS_SECS), now)),
         )
-        .await
     }
 
     /// [`Self::standing_routings`] without the day: each routing id the
     /// circle's traffic of an epoch that can still be fetched was sent under,
     /// with the relays it was sent to — what a refetch of a range of its
     /// history asks, one id at its own relays at a time.
-    pub async fn kept_routings(
+    pub fn kept_routings(
         &self,
         mls_group_id: &GroupId,
         routing_id: [u8; 32],
         current: &[String],
     ) -> Vec<([u8; 32], Vec<String>)> {
-        self.routings(mls_group_id, routing_id, current, None).await
+        self.routings(mls_group_id, routing_id, current, None)
     }
 
-    async fn routings(
+    fn routings(
         &self,
         mls_group_id: &GroupId,
         routing_id: [u8; 32],
@@ -1340,7 +1309,7 @@ impl CircleManager {
         written_since: Option<(i64, i64)>,
     ) -> Vec<([u8; 32], Vec<String>)> {
         let mut routings = vec![(routing_id, current.to_vec())];
-        for (id, relays) in self.prior_routings(mls_group_id, written_since).await {
+        for (id, relays) in self.prior_routings(mls_group_id, written_since) {
             match routings.iter_mut().find(|(seen, _)| *seen == id) {
                 Some((_, kept)) => kept.extend(relays),
                 None => routings.push((id, relays)),
@@ -1516,10 +1485,7 @@ impl CircleManager {
         ids
     }
 
-    // Awaited by the planes that list a circle's addresses: the signature
-    // stays.
-    #[allow(clippy::unused_async)]
-    async fn prior_routings(
+    fn prior_routings(
         &self,
         mls_group_id: &GroupId,
         written_since: Option<(i64, i64)>,
@@ -1654,7 +1620,7 @@ impl CircleManager {
     /// Re-derives the row of every circle `results` report updated
     /// ([`Self::resync_circle_relays_from_mdk`]). Best-effort: the next
     /// commit the circle applies retries it.
-    async fn resync_updated_circles(&self, results: &[LocationMessageResult]) {
+    fn resync_updated_circles(&self, results: &[LocationMessageResult]) {
         #[cfg(any(test, feature = "test-utils"))]
         if results
             .iter()
@@ -1674,7 +1640,7 @@ impl CircleManager {
             }
         }
         for group_id in updated {
-            if let Err(e) = self.resync_circle_relays_from_mdk(group_id).await {
+            if let Err(e) = self.resync_circle_relays_from_mdk(group_id) {
                 log::debug!(
                     "relay re-sync failed (will retry on next commit): {}",
                     e.code()
@@ -1699,9 +1665,7 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if retrieving members fails.
-    // Awaited by the bridge and the receive planes: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn get_members(&self, mls_group_id: &GroupId) -> Result<Vec<CircleMember>> {
+    pub fn get_members(&self, mls_group_id: &GroupId) -> Result<Vec<CircleMember>> {
         let (member_hexes, admins) = self
             .host
             .read_groups(|groups| {
@@ -2234,9 +2198,7 @@ impl CircleManager {
 
     /// The routing ids of the circles the engine holds unrecoverable: MDK's
     /// persisted verdict, read from the session's snapshot.
-    // Awaited by the bridge: the signature stays.
-    #[allow(clippy::unused_async)]
-    pub async fn unrecoverable_circles(&self) -> Vec<[u8; 32]> {
+    pub fn unrecoverable_circles(&self) -> Vec<[u8; 32]> {
         let circles = self.storage.get_all_circles().unwrap_or_default();
         self.host.read_groups(|groups| {
             circles
@@ -2401,8 +2363,7 @@ impl CircleManager {
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
 
-        self.get_circle(&group_id)
-            .await?
+        self.get_circle(&group_id)?
             .ok_or_else(|| CircleError::NotFound("Circle not found after acceptance".to_string()))
     }
 
@@ -2656,8 +2617,7 @@ impl CircleManager {
         self.wake_routing_follow();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
-        self.get_circle(&group_id)
-            .await?
+        self.get_circle(&group_id)?
             .ok_or_else(|| CircleError::NotFound("Circle not found after rejoin".to_string()))
     }
 
@@ -5211,8 +5171,8 @@ impl CircleManager {
         made: Result<EvolutionOutcome>,
     ) -> Result<EvolutionOutcome> {
         if let Ok(outcome) = &made {
-            self.resync_updated_circles(&outcome.replayed).await;
-            if let Err(e) = self.resync_circle_relays_from_mdk(group).await {
+            self.resync_updated_circles(&outcome.replayed);
+            if let Err(e) = self.resync_circle_relays_from_mdk(group) {
                 log::debug!("a circle's row did not follow its routing: {}", e.code());
             }
         }
@@ -5906,8 +5866,8 @@ impl CircleManager {
         let resumed = publishing.resume(&mut d).await;
         let left = self.resume_leaves(&mut d, now_ms).await;
         drop(d);
-        self.after_maintenance().await;
-        self.resync_updated_circles(&resumed.replayed).await;
+        self.after_maintenance();
+        self.resync_updated_circles(&resumed.replayed);
         let lookup = LedgeredLookup {
             relays: &*self.relays,
             storage: &self.storage,
@@ -5993,7 +5953,7 @@ impl CircleManager {
             None
         };
         drop(d);
-        self.after_maintenance().await;
+        self.after_maintenance();
         if let Some(ran) = ran {
             ran.map_err(CircleError::from_session)?;
         }
@@ -7129,7 +7089,7 @@ mod spine_tests {
         let waiting = || manager.held_invitations_outstanding().expect("read");
         wait(true);
 
-        manager.after_maintenance().await;
+        manager.after_maintenance();
         assert!(waiting(), "no pass replaced anything");
 
         let mut drive = manager.host().drive().await.expect("a hold");
@@ -7138,11 +7098,11 @@ mod spine_tests {
         drop(drive);
         assert!(ran.is_ok());
         assert_eq!(relay.published().len(), 1, "premise: a first KeyPackage");
-        manager.after_maintenance().await;
+        manager.after_maintenance();
         assert!(!waiting());
 
         wait(true);
-        manager.after_maintenance().await;
+        manager.after_maintenance();
         assert!(waiting(), "one replacement ends one wait");
     }
 
@@ -7193,7 +7153,7 @@ mod spine_tests {
         drop(drive);
         assert!(ran.is_ok());
         assert_eq!(relay.published().len(), 1, "premise: it was published");
-        manager.after_maintenance().await;
+        manager.after_maintenance();
         assert!(manager.held_invitations_outstanding().expect("read"));
     }
 
@@ -7206,53 +7166,31 @@ mod spine_tests {
         let group = founded(&manager, &relay).await;
         let own_hex = keys.public_key().to_hex();
 
+        // Taken for the whole test: each read answers while it stands, or
+        // the test does not go on.
         let hold = manager.host().drive().await.expect("a hold");
 
-        let circles = manager
-            .get_circles()
-            .now_or_never()
-            .expect("the list waited for the hold")
-            .expect("the list");
+        let circles = manager.get_circles().expect("the list");
         assert_eq!(circles.len(), 1);
         assert_eq!(circles[0].engine_state, CircleEngineState::Live);
         assert_eq!(circles[0].members.len(), 1);
         let circle = manager
             .get_circle(&group)
-            .now_or_never()
-            .expect("the circle waited for the hold")
             .expect("the circle")
             .expect("held");
         assert_eq!(circle.members[0].pubkey, own_hex);
         assert!(circle.members[0].is_admin);
-        let members = manager.get_members(&group).now_or_never();
-        assert_eq!(members.expect("waited").expect("members").len(), 1);
-        assert!(manager
-            .group_epoch(&group)
-            .now_or_never()
-            .expect("waited")
-            .is_ok());
-        assert!(manager
-            .still_a_member(&group, &own_hex)
-            .now_or_never()
-            .expect("waited")
-            .expect("read"));
+        assert_eq!(manager.get_members(&group).expect("members").len(), 1);
+        assert!(manager.group_epoch(&group).is_ok());
+        assert!(manager.still_a_member(&group, &own_hex).expect("read"));
+        assert_eq!(manager.engine_state(&group), CircleEngineState::Live);
+        assert_eq!(manager.disbanded_by(&group), None);
         assert_eq!(
-            manager.engine_state(&group).now_or_never(),
-            Some(CircleEngineState::Live)
-        );
-        assert_eq!(manager.disbanded_by(&group).now_or_never(), Some(None));
-        assert_eq!(
-            manager
-                .outgoing_location_expiry_secs(&group)
-                .now_or_never()
-                .expect("waited")
-                .expect("read"),
+            manager.outgoing_location_expiry_secs(&group).expect("read"),
             228
         );
         let plan = manager
             .plan_leave(&group, &keys.public_key())
-            .now_or_never()
-            .expect("waited")
             .expect("a plan");
         assert!(matches!(plan, LeavePlan::Abandon));
         assert!(!manager.routing_claims().unwrap_or_default().is_empty());
@@ -7267,28 +7205,27 @@ mod spine_tests {
         let group = unread_circle(&manager, ROUTING);
 
         assert!(matches!(
-            manager.group_epoch(&group).await,
+            manager.group_epoch(&group),
             Err(CircleError::NotFound(_))
         ));
         assert!(matches!(
-            manager.outgoing_location_expiry_secs(&group).await,
+            manager.outgoing_location_expiry_secs(&group),
             Err(CircleError::NotFound(_))
         ));
         assert_eq!(
             manager
                 .still_a_member(&group, &keys.public_key().to_hex())
-                .await
                 .ok(),
             Some(false)
         );
-        assert!(manager.get_members(&group).await.is_err());
-        assert_eq!(manager.disbanded_by(&group).await, None);
-        assert_eq!(manager.engine_state(&group).await, CircleEngineState::Live);
+        assert!(manager.get_members(&group).is_err());
+        assert_eq!(manager.disbanded_by(&group), None);
+        assert_eq!(manager.engine_state(&group), CircleEngineState::Live);
         assert!(matches!(
-            manager.plan_leave(&group, &keys.public_key()).await,
+            manager.plan_leave(&group, &keys.public_key()),
             Ok(LeavePlan::OrphanLocalOnly)
         ));
-        let listed = manager.get_circles().await.expect("the list");
+        let listed = manager.get_circles().expect("the list");
         assert_eq!(listed.len(), 1, "one circle never fails the list");
         assert!(listed[0].members.is_empty());
     }
@@ -7578,11 +7515,7 @@ mod spine_tests {
             )
         };
         let listed = |manager: &CircleManager| {
-            let mut listed = manager
-                .get_circles()
-                .now_or_never()
-                .expect("the list took no hold")
-                .expect("the list");
+            let mut listed = manager.get_circles().expect("the list");
             assert_eq!(listed.len(), 1);
             listed.remove(0)
         };
@@ -7595,7 +7528,7 @@ mod spine_tests {
         set_group_unrecoverable_for_test(&db, &key, &group, true).expect("halted");
         let manager = opened_in(&dir, &keys);
         assert_eq!(
-            manager.engine_state(&group).await,
+            manager.engine_state(&group),
             CircleEngineState::Unrecoverable
         );
         assert!(listed(&manager).members.is_empty());
@@ -7604,10 +7537,7 @@ mod spine_tests {
 
         mark_group_removed_for_test(&db, &key, &group).expect("marked");
         let manager = opened_in(&dir, &keys);
-        assert_eq!(
-            manager.engine_state(&group).await,
-            CircleEngineState::Removed
-        );
+        assert_eq!(manager.engine_state(&group), CircleEngineState::Removed);
         assert_eq!(listed(&manager).engine_state, CircleEngineState::Removed);
         assert_eq!(claims(&manager), both);
         drop(manager);
@@ -7620,7 +7550,7 @@ mod spine_tests {
         assert!(set_aside.members.is_empty());
         assert_eq!(claims(&manager), both);
         assert!(matches!(
-            manager.plan_leave(&group, &keys.public_key()).await,
+            manager.plan_leave(&group, &keys.public_key()),
             Ok(LeavePlan::OrphanLocalOnly)
         ));
     }
@@ -8636,7 +8566,7 @@ mod send_tests {
         assert_eq!(asked, RepairOutcome::Scheduled);
         assert_eq!(obligations(&alice.manager, &group).len(), 1);
 
-        alice.manager.after_maintenance().await;
+        alice.manager.after_maintenance();
         assert_eq!(charged(&alice.manager), None);
         assert_eq!(commits_on(&relay), 0);
     }
@@ -8968,7 +8898,7 @@ mod send_tests {
         );
         assert!(marked(&alice.manager), "premise: nothing took the fact yet");
 
-        alice.manager.after_maintenance().await;
+        alice.manager.after_maintenance();
 
         assert!(!marked(&alice.manager));
     }
@@ -10110,7 +10040,7 @@ mod send_tests {
         assert_eq!(asked_repairs(&alice.manager), 1);
 
         allow_writes_to(&alice.manager, "circle_health");
-        alice.manager.after_maintenance().await;
+        alice.manager.after_maintenance();
 
         assert!(charged(&alice.manager).is_some());
         assert_eq!(asked_repairs(&alice.manager), 0);
@@ -10138,7 +10068,7 @@ mod send_tests {
         assert_eq!(asked, RepairOutcome::Scheduled);
 
         let alice = restarted(alice);
-        alice.manager.after_maintenance().await;
+        alice.manager.after_maintenance();
         assert_eq!(charged(&alice.manager), None);
         assert_eq!(asked_repairs(&alice.manager), 1, "still asked about");
 
@@ -10152,7 +10082,7 @@ mod send_tests {
                 .put_maintenance_obligation(&obligation)
                 .expect("planted");
         }
-        alice.manager.after_maintenance().await;
+        alice.manager.after_maintenance();
         assert_eq!(charged(&alice.manager), None);
         assert_eq!(asked_repairs(&alice.manager), 0);
 
@@ -10161,7 +10091,7 @@ mod send_tests {
             .storage
             .note_repair_asked(&group, &[0x33; 32])
             .expect("kept");
-        alice.manager.after_maintenance().await;
+        alice.manager.after_maintenance();
         assert_eq!(
             charged(&alice.manager),
             None,
@@ -11528,10 +11458,9 @@ mod receive_tests {
     }
 
     /// The relays a receive plane would ask for the circle.
-    async fn asked_relays(manager: &CircleManager, group: &GroupId) -> Vec<String> {
+    fn asked_relays(manager: &CircleManager, group: &GroupId) -> Vec<String> {
         manager
             .routable_circles()
-            .await
             .expect("the circles")
             .into_iter()
             .find(|listed| listed.circle.mls_group_id == *group)
@@ -11572,7 +11501,7 @@ mod receive_tests {
         for foreground in [false, true] {
             let (alice, bob, relay, group) = pair().await;
             let commit = relay_change(&alice, &relay, &group).await;
-            assert_ne!(asked_relays(&bob.manager, &group).await, [MOVED], "premise");
+            assert_ne!(asked_relays(&bob.manager, &group), [MOVED], "premise");
             assert!(
                 bob.manager.routing_moved().now_or_never().is_none(),
                 "premise"
@@ -11585,7 +11514,7 @@ mod receive_tests {
             };
             let _handed = taken_in_as(&bob, &group, &commit, mode).await;
 
-            assert_eq!(asked_relays(&bob.manager, &group).await, [MOVED]);
+            assert_eq!(asked_relays(&bob.manager, &group), [MOVED]);
             assert!(bob.manager.routing_moved().now_or_never().is_some());
         }
     }
@@ -11611,12 +11540,12 @@ mod receive_tests {
     async fn a_relay_change_the_ledger_cannot_take_moves_no_row_and_seals_nothing() {
         let (alice, bob, relay, group) = pair().await;
         let commit = relay_change(&alice, &relay, &group).await;
-        let before = asked_relays(&bob.manager, &group).await;
+        let before = asked_relays(&bob.manager, &group);
         refuse(&bob.manager, "INSERT", "contaminated_relays");
 
         let _handed = takes_in(&bob, &group, &commit).await;
 
-        assert_eq!(asked_relays(&bob.manager, &group).await, before);
+        assert_eq!(asked_relays(&bob.manager, &group), before);
         let fix = LocationMessage::new(48.2, 16.3);
         let sealed = bob
             .manager
@@ -11627,7 +11556,7 @@ mod receive_tests {
         allow(&bob.manager, "INSERT", "contaminated_relays");
         bob.manager.reconcile_routing().await;
 
-        assert_eq!(asked_relays(&bob.manager, &group).await, [MOVED]);
+        assert_eq!(asked_relays(&bob.manager, &group), [MOVED]);
         assert!(ledger(&bob.manager).contains(&MOVED.to_owned()));
         let sealed = bob
             .manager
@@ -11714,7 +11643,7 @@ mod receive_tests {
 
         let _handed = takes_in(&bob, &group, &commit).await;
 
-        assert_eq!(asked_relays(&bob.manager, &group).await, [MOVED]);
+        assert_eq!(asked_relays(&bob.manager, &group), [MOVED]);
         let sealed = bob
             .manager
             .seal_location_driven(
@@ -12434,7 +12363,7 @@ mod receive_tests {
         );
         let bob = restarted_halted(bob, &group);
         assert_eq!(
-            bob.manager.unrecoverable_circles().await,
+            bob.manager.unrecoverable_circles(),
             [ROUTING],
             "premise: the circle reads halted"
         );
@@ -12637,7 +12566,7 @@ mod receive_tests {
             .get_circle(&group)
             .expect("read")
             .is_none());
-        assert!(asked_relays(&bob.manager, &group).await.is_empty());
+        assert!(asked_relays(&bob.manager, &group).is_empty());
         assert_eq!(held_invitations(&bob.manager), 1);
 
         allow(&bob.manager, "INSERT", "contaminated_relays");
@@ -12675,7 +12604,7 @@ mod receive_tests {
             .get_circle(&group)
             .expect("read")
             .is_none());
-        assert!(asked_relays(&bob.manager, &group).await.is_empty());
+        assert!(asked_relays(&bob.manager, &group).is_empty());
         assert_eq!(held_invitations(&bob.manager), 0);
         assert_eq!(owed_outputs(&bob), 0);
         assert_eq!(directory_tier(&bob.manager, &alice.hex()), None);
@@ -12933,7 +12862,7 @@ mod receive_tests {
                 .read_groups(|groups| groups.removed(&group)),
             "the copy joined anew is a member's"
         );
-        assert_eq!(asked_relays(&bob.manager, &group).await, [relay.url()]);
+        assert_eq!(asked_relays(&bob.manager, &group), [relay.url()]);
     }
 
     // ---------- KeyPackage retention (K2) ----------
@@ -13228,11 +13157,10 @@ mod receive_tests {
 
     /// The circle is no circle of `manager`'s: it has no row, and no plane
     /// asks a relay for it.
-    async fn gone(manager: &CircleManager, group: &GroupId) -> bool {
+    fn gone(manager: &CircleManager, group: &GroupId) -> bool {
         manager.storage.get_circle(group).expect("read").is_none()
             && manager
                 .routable_circles()
-                .await
                 .expect("the circles")
                 .iter()
                 .all(|listed| listed.circle.mls_group_id != *group)
@@ -13258,7 +13186,7 @@ mod receive_tests {
                 alice.manager.recover_owed_outputs().await;
             }
 
-            assert!(gone(&alice.manager, &group).await);
+            assert!(gone(&alice.manager, &group));
             assert_eq!(
                 alice.manager.storage.left_groups().expect("read"),
                 std::slice::from_ref(&group)
@@ -13322,7 +13250,7 @@ mod receive_tests {
 
         alice.manager.recover_owed_outputs().await;
 
-        assert!(gone(&alice.manager, &group).await);
+        assert!(gone(&alice.manager, &group));
         assert!(alice.manager.recovery_owed.load(Ordering::Acquire));
 
         exec(
@@ -13331,7 +13259,7 @@ mod receive_tests {
         );
         alice.manager.reconcile_routing().await;
 
-        assert!(gone(&alice.manager, &group).await);
+        assert!(gone(&alice.manager, &group));
         assert!(!alice.manager.recovery_owed.load(Ordering::Acquire));
     }
 
@@ -13360,12 +13288,12 @@ mod receive_tests {
             .await
             .expect("ended");
         assert_eq!(ended.status, LeaveStatus::Completed, "premise");
-        assert!(gone(&bob.manager, &group).await, "premise: left");
+        assert!(gone(&bob.manager, &group), "premise: left");
 
         let bob = restarted(bob);
         bob.manager.recover_owed_outputs().await;
 
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
         assert_eq!(owed_outputs(&bob), 0);
         bob.manager.note_key_package_replaced(false);
         bob.manager.sweep_orphaned_groups().await.expect("swept");
@@ -13396,7 +13324,7 @@ mod receive_tests {
         let bob = restarted(bob);
         bob.manager.recover_owed_outputs().await;
 
-        assert!(!gone(&bob.manager, &group).await);
+        assert!(!gone(&bob.manager, &group));
         assert!(live(&bob.manager).await.contains(&group));
         assert!(bob.manager.storage.left_groups().expect("read").is_empty());
     }
@@ -13485,7 +13413,7 @@ mod receive_tests {
         assert!(!live(&bob.manager).await.contains(&group));
         assert!(!routed(&bob.manager, &group));
         assert_eq!(owed_outputs(&bob), 0);
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
         assert_eq!(held_invitations(&bob.manager), 0);
         let again = bob
             .manager
@@ -13494,7 +13422,7 @@ mod receive_tests {
         assert!(matches!(again, Err(CircleError::AlreadyProcessed)));
         let bob = restarted(bob);
         bob.manager.recover_owed_outputs().await;
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
     }
 
     // ---------- The later of a leave and an accept ----------
@@ -13513,7 +13441,7 @@ mod receive_tests {
     async fn stands(device: &Device, group: &GroupId) -> bool {
         use cgka_traits::LeaveRequestStorage as _;
         let manager = &device.manager;
-        !gone(manager, group).await
+        !gone(manager, group)
             && live(manager).await.contains(group)
             && manager.leave_intent_at(group).expect("read").is_none()
             && manager
@@ -13675,7 +13603,7 @@ mod receive_tests {
             let removal = removal(&alice, &relay, &group, &bob).await;
             let _handed = takes_in(&bob, &group, &removal).await;
             driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
-            assert!(!gone(&bob.manager, &group).await);
+            assert!(!gone(&bob.manager, &group));
             assert!(!shares(&bob, &group).await);
         }
     }
@@ -13772,10 +13700,10 @@ mod receive_tests {
             assert!(!shares(&bob, &group).await);
             driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
 
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             let bob = restarted(bob);
             bob.manager.recover_owed_outputs().await;
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             assert!(!live(&bob.manager).await.contains(&group));
         }
     }
@@ -13807,10 +13735,10 @@ mod receive_tests {
             assert!(!shares(&bob, &group).await);
             driven(&bob, NOW_MS + 1_000 + LEAVE_BOUND_MS).await;
 
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             let bob = restarted(bob);
             bob.manager.recover_owed_outputs().await;
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             assert!(!shares(&bob, &group).await);
         }
     }
@@ -13830,7 +13758,7 @@ mod receive_tests {
 
         assert!(!shares(&bob, &group).await);
         driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
         // Nothing is waited for on the held invitation's account any more.
         bob.manager.note_key_package_replaced(false);
         bob.manager.sweep_orphaned_groups().await.expect("swept");
@@ -13859,7 +13787,7 @@ mod receive_tests {
 
         assert!(!shares(&bob, &group).await);
         driven(&bob, NOW_MS + 1_000 + LEAVE_BOUND_MS).await;
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
     }
 
     /// The same when that call asks MDK for nothing, the runtime's leave
@@ -13887,7 +13815,7 @@ mod receive_tests {
             assert!(!shares(&bob, &group).await);
             driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
 
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             assert_eq!(owed_outputs(&bob), 0);
             bob.manager.note_key_package_replaced(false);
             bob.manager.sweep_orphaned_groups().await.expect("swept");
@@ -13935,10 +13863,10 @@ mod receive_tests {
             }
             driven(&bob, NOW_MS + 2 * LEAVE_BOUND_MS).await;
 
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             let bob = restarted(bob);
             bob.manager.recover_owed_outputs().await;
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
         }
     }
 
@@ -13957,12 +13885,12 @@ mod receive_tests {
                 .leave_circle_driven(&group, NOW_MS)
                 .await
                 .expect("left");
-            assert!(gone(&bob.manager, &group).await, "premise: left");
+            assert!(gone(&bob.manager, &group), "premise: left");
 
             let bob = restarted_put_back(bob);
             bob.manager.recover_owed_outputs().await;
 
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             assert!(!shares(&bob, &group).await);
         }
     }
@@ -14030,7 +13958,7 @@ mod receive_tests {
                         .decline_invitation(&wrap.id)
                         .await
                         .expect("declined");
-                    assert!(gone(&bob.manager, &group).await);
+                    assert!(gone(&bob.manager, &group));
                     assert!(!shares(&bob, &group).await);
                     continue;
                 }
@@ -14085,7 +14013,7 @@ mod receive_tests {
                         .decline_invitation(&wrap.id)
                         .await
                         .expect("declined");
-                    assert!(gone(&bob.manager, &group).await);
+                    assert!(gone(&bob.manager, &group));
                     assert!(!shares(&bob, &group).await);
                     continue;
                 }
@@ -14131,7 +14059,7 @@ mod receive_tests {
         assert!(!shares(&bob, &group).await);
         assert_eq!(owed_outputs(&bob), 0);
         driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
     }
 
     /// A leave that failed once it was marked, or once its hand-over was
@@ -14188,10 +14116,10 @@ mod receive_tests {
             assert!(!shares(&bob, &group).await);
             driven(&bob, NOW_MS + 2 * LEAVE_BOUND_MS).await;
 
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             let bob = restarted(bob);
             bob.manager.recover_owed_outputs().await;
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
         }
     }
 
@@ -14225,11 +14153,11 @@ mod receive_tests {
                 .await
                 .expect("declined");
             let left = newer_declined || forged;
-            assert_eq!(gone(&bob.manager, &group).await, left);
+            assert_eq!(gone(&bob.manager, &group), left);
             bob.manager.recover_owed_outputs().await;
 
             if left {
-                assert!(gone(&bob.manager, &group).await);
+                assert!(gone(&bob.manager, &group));
                 assert!(!shares(&bob, &group).await);
             } else {
                 assert!(stands(&bob, &group).await);
@@ -14315,10 +14243,10 @@ mod receive_tests {
             assert_eq!(held_invitations(&bob.manager), 0);
             assert!(!shares(&bob, &group).await);
             driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
             let bob = restarted(bob);
             bob.manager.recover_owed_outputs().await;
-            assert!(gone(&bob.manager, &group).await);
+            assert!(gone(&bob.manager, &group));
         }
     }
 
@@ -14347,7 +14275,7 @@ mod receive_tests {
         assert!(bob.manager.leave_intent_at(&group).expect("read").is_some());
         assert_eq!(owed_outputs(&bob), 0);
         driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
-        assert!(gone(&bob.manager, &group).await);
+        assert!(gone(&bob.manager, &group));
     }
 
     /// Accepting the Welcome of a join again, after a leave MDK was not
@@ -14550,7 +14478,7 @@ mod receive_tests {
                 .expect("read")
                 .expect("a row");
             assert_eq!(named.nostr_group_id, ROUTING);
-            assert_eq!(asked_relays(&alice.manager, &group).await, [relay.url()]);
+            assert_eq!(asked_relays(&alice.manager, &group), [relay.url()]);
             assert!(ledger(&alice.manager).contains(&relay.url().to_owned()));
             assert!(live(&alice.manager).await.contains(&group));
             assert!(alice
@@ -14665,7 +14593,7 @@ mod receive_tests {
 
         alice.manager.recover_owed_outputs().await;
 
-        assert!(gone(&alice.manager, &group).await);
+        assert!(gone(&alice.manager, &group));
         assert!(!alice.manager.recovery_owed.load(Ordering::Acquire));
         assert!(store
             .get_group(&group)
@@ -15785,9 +15713,9 @@ mod receive_tests {
         .expect("signed")
     }
 
-    /// Fills what the engine keeps of `group`'s events it could not open, as
+    /// Fills what the engine keeps of the circle's events it could not open, as
     /// anyone who knows the routing tag can.
-    async fn fills(bob: &Device, group: &GroupId) {
+    async fn fills(bob: &Device) {
         use crate::nostr::mls::types::IngestOutcome;
         use cgka_engine::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
         for filled in 0.. {
@@ -15824,7 +15752,7 @@ mod receive_tests {
     /// event; nothing is asked yet.
     async fn kept_with_no_room() -> (Device, GroupId, Event) {
         let (_alice, bob, _relay, group) = pair().await;
-        fills(&bob, &group).await;
+        fills(&bob).await;
         let kept = undecryptable();
         keeps(&bob, &group, &kept);
         (restarted(bob), group, kept)
@@ -16056,7 +15984,7 @@ mod receive_tests {
     async fn the_kept_input_lines_name_no_circle_and_no_event() {
         let (alice, bob, _relay, group) = pair().await;
         let fix = fix_from(&alice, &group).await;
-        fills(&bob, &group).await;
+        fills(&bob).await;
         let unread = undecryptable();
         keeps(&bob, &group, &fix);
         keeps(&bob, &group, &unread);
@@ -18126,7 +18054,7 @@ mod tests {
             .await
             .expect_err("neither a NIP-65 relay nor the creator's inbox is a route");
         assert!(matches!(err, CircleError::MissingWelcomeRelays));
-        assert_eq!(alice.get_circles().await.expect("get_circles").len(), 1);
+        assert_eq!(alice.get_circles().expect("get_circles").len(), 1);
     }
 
     #[tokio::test]
@@ -18184,7 +18112,7 @@ mod tests {
         assert!(matches!(err, CircleError::MissingWelcomeRelays));
         assert_eq!(err.to_string(), "No reachable relay for welcome delivery");
         // No phantom state: failing closed persists NO circle.
-        let circles = alice.get_circles().await.expect("get_circles");
+        let circles = alice.get_circles().expect("get_circles");
         assert!(
             circles.is_empty(),
             "fail-closed create_circle must leave no circle in storage"
@@ -18286,9 +18214,9 @@ mod tests {
             .create_circle(&alice_keys, vec![member], &config)
             .await
             .expect("create");
-        let gid = creation.circle.mls_group_id.clone();
+        let gid = creation.circle.mls_group_id;
 
-        assert_eq!(alice.get_circles().await.unwrap().len(), 1);
+        assert_eq!(alice.get_circles().unwrap().len(), 1);
         assert!(
             settled(&alice, &gid),
             "a founded group is Stable on return — nothing is pending"
@@ -18296,7 +18224,7 @@ mod tests {
 
         drop(alice);
         let reopened = CircleManager::new_unencrypted(dir.path(), &alice_keys).unwrap();
-        assert_eq!(reopened.get_circles().await.unwrap().len(), 1);
+        assert_eq!(reopened.get_circles().unwrap().len(), 1);
         assert!(
             settled(&reopened, &gid),
             "the founded group survives a restart: hydrate has nothing to roll back"
@@ -18430,13 +18358,13 @@ mod tests {
     #[tokio::test]
     async fn get_circles_returns_empty_initially() {
         let (manager, _keys, _dir) = create_test_manager();
-        assert!(manager.get_circles().await.unwrap().is_empty());
+        assert!(manager.get_circles().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn get_visible_circles_returns_empty_initially() {
         let (manager, _keys, _dir) = create_test_manager();
-        assert!(manager.get_visible_circles().await.unwrap().is_empty());
+        assert!(manager.get_visible_circles().unwrap().is_empty());
     }
 
     #[test]
@@ -18538,11 +18466,7 @@ mod tests {
     #[tokio::test]
     async fn get_circle_nonexistent_returns_none() {
         let (manager, _keys, _dir) = create_test_manager();
-        assert!(manager
-            .get_circle(&random_group_id())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(manager.get_circle(&random_group_id()).unwrap().is_none());
     }
 
     // ── Stored-data getters (storage-only, no live MLS group) ─────────────────
@@ -18551,7 +18475,7 @@ mod tests {
     async fn get_circles_with_stored_data() {
         let (manager, _keys, _dir) = create_test_manager();
         save_stored_circle(&manager, MembershipStatus::Accepted);
-        let circles = manager.get_circles().await.unwrap();
+        let circles = manager.get_circles().unwrap();
         assert_eq!(circles.len(), 1);
         // A stored-only circle (no live MLS group) tolerates an empty roster.
         assert!(circles[0].members.is_empty());
@@ -18562,8 +18486,8 @@ mod tests {
         let (manager, _keys, _dir) = create_test_manager();
         save_stored_circle(&manager, MembershipStatus::Accepted);
         save_stored_circle(&manager, MembershipStatus::Declined);
-        assert_eq!(manager.get_circles().await.unwrap().len(), 2);
-        assert_eq!(manager.get_visible_circles().await.unwrap().len(), 1);
+        assert_eq!(manager.get_circles().unwrap().len(), 2);
+        assert_eq!(manager.get_visible_circles().unwrap().len(), 1);
     }
 
     // ── MIP-01 group-relay update (admin) + member convergence ───────────────
@@ -18847,7 +18771,6 @@ mod tests {
             .unwrap();
         tp.alice
             .resync_circle_relays_from_mdk(&tp.mls_group_id)
-            .await
             .expect("resync");
         let after = tp
             .alice
@@ -18871,7 +18794,6 @@ mod tests {
         let before = tp
             .alice
             .get_circle(&tp.mls_group_id)
-            .await
             .unwrap()
             .unwrap()
             .circle
@@ -18887,7 +18809,7 @@ mod tests {
         both.sort();
         for (who, member) in [("the admin", &tp.alice), ("the member", &tp.bob)] {
             assert_eq!(
-                member.routing_addresses(&tp.mls_group_id, &renamed).await,
+                member.routing_addresses(&tp.mls_group_id, &renamed),
                 both,
                 "{who} does not fetch at the relays the circle left",
             );
@@ -18896,7 +18818,7 @@ mod tests {
             tp.alice_moves_the_epoch().await;
         }
         assert_eq!(
-            tp.alice.routing_addresses(&tp.mls_group_id, &renamed).await,
+            tp.alice.routing_addresses(&tp.mls_group_id, &renamed),
             renamed,
             "a prior routing outlived the epochs that used it",
         );
@@ -18952,7 +18874,7 @@ mod tests {
                 .expect("alice changes the relays");
             tamper("DROP TABLE routing_history;");
             assert_eq!(
-                tp.alice.routing_addresses(&tp.mls_group_id, &renamed).await,
+                tp.alice.routing_addresses(&tp.mls_group_id, &renamed),
                 renamed,
             );
         }))
@@ -18996,7 +18918,6 @@ mod tests {
         assert!(
             !tp.bob
                 .resync_circle_relays_from_mdk(&tp.mls_group_id)
-                .await
                 .expect("a resync of an unmoved circle needs no write"),
             "an unmoved circle was followed",
         );
@@ -19230,7 +19151,6 @@ mod tests {
         let plan = tp
             .bob
             .plan_leave(&tp.mls_group_id, &tp.bob_keys.public_key())
-            .await
             .expect("plan_leave for non-admin");
         assert!(matches!(plan, LeavePlan::NonAdmin));
     }
@@ -19241,7 +19161,6 @@ mod tests {
         let plan = tp
             .alice
             .plan_leave(&tp.mls_group_id, &tp.alice_keys.public_key())
-            .await
             .expect("plan_leave for sole admin");
         let LeavePlan::AdminHandoff { successor } = plan else {
             panic!("expected AdminHandoff, got {plan:?}");
@@ -19255,7 +19174,6 @@ mod tests {
         let self_pk = Keys::generate().public_key();
         let plan = manager
             .plan_leave(&GroupId::from_slice(&[0u8; 32]), &self_pk)
-            .await
             .expect("plan_leave should succeed for missing group");
         assert!(matches!(plan, LeavePlan::OrphanLocalOnly));
     }
@@ -20654,7 +20572,7 @@ mod tests {
             })
             .expect("save the circle row");
         assert!(
-            tp.alice.get_members(&unreadable).await.is_err(),
+            tp.alice.get_members(&unreadable).is_err(),
             "precondition: the roster read really does fail for this group"
         );
 
@@ -20694,14 +20612,13 @@ mod tests {
         let (manager, _keys, _dir) = create_test_manager();
         assert!(manager
             .get_members(&GroupId::from_slice(&[0u8; 32]))
-            .await
             .is_err());
     }
 
     #[tokio::test]
     async fn get_members_returns_roster_with_admin_flag() {
         let tp = setup_two_party_circle().await;
-        let members = tp.alice.get_members(&tp.mls_group_id).await.unwrap();
+        let members = tp.alice.get_members(&tp.mls_group_id).unwrap();
         assert_eq!(members.len(), 2, "alice + bob");
         let alice_hex = tp.alice_keys.public_key().to_hex();
         let bob_hex = tp.bob_keys.public_key().to_hex();
@@ -20716,7 +20633,7 @@ mod tests {
         let tp = setup_two_party_circle().await;
         let commit = tp.bob_removed().await;
         assert_eq!(commit.kind.as_u16(), 445);
-        let members = tp.alice.get_members(&tp.mls_group_id).await.unwrap();
+        let members = tp.alice.get_members(&tp.mls_group_id).unwrap();
         assert!(
             members
                 .iter()
@@ -20776,7 +20693,6 @@ mod tests {
         let circle = tp
             .bob
             .get_circle(&tp.mls_group_id)
-            .await
             .unwrap()
             .expect("bob has the circle after accepting");
         assert!(circle.membership.status.is_visible());
@@ -21273,7 +21189,6 @@ mod tests {
             let shown = joined
                 .joiner
                 .outgoing_location_expiry_secs(&joined.mls_group_id)
-                .await
                 .expect("the sheet's accessor must resolve for a joined circle");
             assert_eq!(
                 shown, expected,
@@ -21308,7 +21223,6 @@ mod tests {
 
         let err = manager
             .outgoing_location_expiry_secs(&GroupId::from_slice(&[7u8; 32]))
-            .await
             .expect_err("a circle with no live MLS group must not report a window");
         assert!(
             matches!(err, CircleError::NotFound(_)),

@@ -1641,7 +1641,7 @@ impl LiveSyncCore {
         // relay set it left is asked by the start's own REQ. The follow at
         // the end of the start lists what the app did not.
         self.circle.reconcile_routing().await;
-        let circles = &self.repair_plane().listing(circles).await;
+        let circles = &self.repair_plane().listing(circles);
         let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
         let inbox_phase = self.seed_cursors(circles, inbox_relays, now);
 
@@ -3598,10 +3598,7 @@ impl LiveSyncCore {
     /// subscription fails (the router registration is rolled back on failure).
     pub async fn subscribe_circle(&self, circle: &CircleSpec) -> LiveSyncResult<()> {
         let _lifecycle = self.lifecycle.lock().await;
-        let subscribed = if followed(&self.circle, std::slice::from_ref(circle))
-            .await
-            .is_empty()
-        {
+        let subscribed = if followed(&self.circle, std::slice::from_ref(circle)).is_empty() {
             Ok(())
         } else {
             self.repair_plane().subscribe_circle_locked(circle).await
@@ -4251,11 +4248,11 @@ impl RepairPlane {
         let Some(listed) = self.listed_with_relays().await else {
             return 0;
         };
-        let Ok(circles) = self.circle.routable_circles().await else {
+        let Ok(circles) = self.circle.routable_circles() else {
             return 0;
         };
-        let now = crate::util::unix_now_secs();
-        let standing = self.standing_by_circle(&circles, now).await;
+        let now = chrono::Utc::now().timestamp();
+        let standing = self.standing_by_circle(&circles, now);
         let mut moves = Moves::default();
         let mut claimed: HashSet<String> = HashSet::new();
         for (found, wanted) in circles.iter().zip(standing) {
@@ -4311,15 +4308,14 @@ impl RepairPlane {
     /// the follow that ends the start, they would be asked from a cursor the
     /// circle's current relays had moved meanwhile, and never for what was
     /// sent to them alone before it (Security Rule 12).
-    async fn listing(&self, specs: &[CircleSpec]) -> Vec<CircleSpec> {
-        let mut specs = followed(&self.circle, specs).await;
-        let Ok(circles) = self.circle.routable_circles().await else {
+    fn listing(&self, specs: &[CircleSpec]) -> Vec<CircleSpec> {
+        let mut specs = followed(&self.circle, specs);
+        let Ok(circles) = self.circle.routable_circles() else {
             return specs;
         };
         let now = crate::util::unix_now_secs();
         let standing: HashMap<String, Vec<String>> = self
             .standing_by_circle(&circles, now)
-            .await
             .into_iter()
             .flatten()
             .collect();
@@ -4336,7 +4332,7 @@ impl RepairPlane {
     /// names the id. An id two rows name — a Welcome named another circle's
     /// — so has one listing, where a listing per row would move its REQ from
     /// one row's relays to the other's at every follow.
-    async fn standing_by_circle(
+    fn standing_by_circle(
         &self,
         circles: &[crate::circle::CircleWithMembers],
         now: i64,
@@ -4352,7 +4348,6 @@ impl RepairPlane {
                     &circle.relays,
                     now,
                 )
-                .await
                 .into_iter()
                 .map(|(id, relays)| (hex::encode(id), self.dialled(relays)))
                 .collect();
@@ -4460,11 +4455,7 @@ impl RepairPlane {
             // it brings is taken.
             let unrouted = match self.circle.circle_routed_by(&id) {
                 Ok(None) => true,
-                Ok(Some(circle)) => !self
-                    .circle
-                    .engine_state(&circle.mls_group_id)
-                    .await
-                    .follows(),
+                Ok(Some(circle)) => !self.circle.engine_state(&circle.mls_group_id).follows(),
                 Err(_) => false,
             };
             if unrouted {
@@ -4475,6 +4466,11 @@ impl RepairPlane {
 
     /// `relays` as this session dials them: themselves, but under a test's
     /// relay map ([`LiveSyncCore::new_local_with_relay_map_for_test`]).
+    // `self` is read under a test's relay map; the lint sees the other build.
+    #[cfg_attr(
+        not(any(test, feature = "test-utils")),
+        allow(clippy::unused_self, clippy::missing_const_for_fn)
+    )]
     fn dialled(&self, relays: Vec<String>) -> Vec<String> {
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(dial) = &self.dial {
@@ -5555,7 +5551,7 @@ async fn live_routes(
 /// listed: one that reads disbanded, unrecoverable or quarantined
 /// ([`CircleManager::routable_circles`]). An id no circle routes is kept, for
 /// the follow to unlist.
-async fn followed(circle: &CircleManager, specs: &[CircleSpec]) -> Vec<CircleSpec> {
+fn followed(circle: &CircleManager, specs: &[CircleSpec]) -> Vec<CircleSpec> {
     let mut followed = Vec::with_capacity(specs.len());
     for spec in specs {
         let routed = hex::decode(&spec.group_id_hex)
@@ -5563,7 +5559,7 @@ async fn followed(circle: &CircleManager, specs: &[CircleSpec]) -> Vec<CircleSpe
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
             .and_then(|id| circle.circle_routed_by(&id).ok().flatten());
         let dead = match routed {
-            Some(found) => !circle.engine_state(&found.mls_group_id).await.follows(),
+            Some(found) => !circle.engine_state(&found.mls_group_id).follows(),
             None => false,
         };
         if !dead {

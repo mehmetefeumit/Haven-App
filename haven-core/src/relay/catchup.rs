@@ -1365,7 +1365,7 @@ async fn refetch_at_a_new_epoch(
             continue;
         }
         if let Ok(Some(circle)) = circle_mgr.storage.get_circle(group_id) {
-            let relays = circle_mgr.routing_addresses(group_id, &circle.relays).await;
+            let relays = circle_mgr.routing_addresses(group_id, &circle.relays);
             let refetch = Refetch {
                 circle_mgr,
                 plane,
@@ -1411,7 +1411,7 @@ pub async fn run_catchup_in_background(
     let may_maintain = |rx: &mut Receive<'_>| circle_mgr.may_run_maintenance(rx);
     let state = circle_mgr.receive_state();
     let owed = drive_owed(host, state, sends, entered, may_maintain, &mut out).await;
-    circle_mgr.after_maintenance().await;
+    circle_mgr.after_maintenance();
     let directory = plane.deliver(circle_mgr, &owed.events).await;
     reconcile_directory(circle_mgr, directory).await;
     out
@@ -1495,7 +1495,7 @@ pub async fn run_catchup_in_foreground(
         let may_maintain = |rx: &mut Receive<'_>| circle_mgr.may_run_maintenance(rx);
         let owed =
             drive_circles(host, state, drive, past_deadline, may_maintain, &mut driven).await;
-        circle_mgr.after_maintenance().await;
+        circle_mgr.after_maintenance();
         let directory = plane.deliver(circle_mgr, &owed.events).await;
         reconcile_directory(circle_mgr, directory).await;
     }
@@ -1593,7 +1593,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
     circle_mgr.reconcile_routing().await;
 
     // Fail-closed: storage unavailable (e.g. locked device) ⇒ clean no-op.
-    let Ok(circles) = circle_mgr.routable_circles().await else {
+    let Ok(circles) = circle_mgr.routable_circles() else {
         state.owe_advance(&owed);
         return out;
     };
@@ -1602,7 +1602,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
             .iter()
             .any(|cwm| &cwm.circle.mls_group_id == group_id)
     });
-    let neg_routes = negentropy_routes(circle_mgr, &circles, deadline).await;
+    let neg_routes = negentropy_routes(circle_mgr, &circles, deadline);
     let mut directory = None;
 
     for cwm in circles {
@@ -1630,15 +1630,12 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
         let group_id = &cwm.circle.mls_group_id;
         host.forget_caught_up(Some(group_id));
         let mut caught_up = true;
-        for (routing_id, swept) in circle_mgr
-            .standing_routings(
-                group_id,
-                cwm.circle.nostr_group_id,
-                &relays,
-                crate::util::unix_now_secs(),
-            )
-            .await
-        {
+        for (routing_id, swept) in circle_mgr.standing_routings(
+            group_id,
+            cwm.circle.nostr_group_id,
+            &relays,
+            chrono::Utc::now().timestamp(),
+        ) {
             let neg = neg_routes
                 .iter()
                 .find(|route| route.routing_id == routing_id && &route.group_id == group_id);
@@ -1650,9 +1647,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
         if caught_up {
             host.mark_caught_up(group_id);
         }
-        let addresses = circle_mgr
-            .routing_addresses(&cwm.circle.mls_group_id, &relays)
-            .await;
+        let addresses = circle_mgr.routing_addresses(&cwm.circle.mls_group_id, &relays);
         let refetch = Refetch {
             circle_mgr,
             plane,
@@ -1678,7 +1673,7 @@ const NEG_ROOM: Duration =
 /// `circles`, taken by [`negentropy::begin_pass`] — none when the sweep has
 /// no room for one or a pass began too recently. Each runs at its circle's
 /// turn, after the pager's passes ([`sweep_one_circle`]).
-async fn negentropy_routes(
+fn negentropy_routes(
     circle_mgr: &CircleManager,
     circles: &[crate::circle::CircleWithMembers],
     deadline: Instant,
@@ -1693,15 +1688,12 @@ async fn negentropy_routes(
         if circle.relays.is_empty() {
             continue;
         }
-        for (routing_id, relays) in circle_mgr
-            .standing_routings(
-                &circle.mls_group_id,
-                circle.nostr_group_id,
-                &circle.relays,
-                now,
-            )
-            .await
-        {
+        for (routing_id, relays) in circle_mgr.standing_routings(
+            &circle.mls_group_id,
+            circle.nostr_group_id,
+            &circle.relays,
+            now,
+        ) {
             routes.push(NegRoute {
                 group_id: circle.mls_group_id.clone(),
                 routing_id,
@@ -1811,7 +1803,7 @@ pub async fn run_refused_refetch(
     let mut out = CatchupOutcome::default();
     let deadline = sweep_deadline(max_duration_secs);
     let plane = refetch_plane(relay_mgr, deadline);
-    let Ok(circles) = circle_mgr.routable_circles().await else {
+    let Ok(circles) = circle_mgr.routable_circles() else {
         return out;
     };
     let state = circle_mgr.receive_state();
@@ -1826,9 +1818,7 @@ pub async fn run_refused_refetch(
         if !owes || cwm.circle.relays.is_empty() {
             continue;
         }
-        let addresses = circle_mgr
-            .routing_addresses(group_id, &cwm.circle.relays)
-            .await;
+        let addresses = circle_mgr.routing_addresses(group_id, &cwm.circle.relays);
         let refetch = Refetch {
             circle_mgr,
             plane: &plane,
@@ -2057,7 +2047,6 @@ impl Refetch<'_> {
         for (id, relays) in self
             .circle_mgr
             .kept_routings(self.group_id, routing_id, &current)
-            .await
         {
             let sweep = CircleSweep {
                 circle_mgr: self.circle_mgr,
@@ -4233,7 +4222,7 @@ mod tests {
             .update_relays_for_test(&fx.mls_group_id, &fx.relays)
             .await
             .expect("alice makes a commit");
-        let before = fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch");
+        let before = fx.bob.group_epoch(&fx.mls_group_id).expect("epoch");
         let (host, state) = (fx.bob.host(), fx.bob.receive_state());
         {
             let mut rx = host
@@ -4261,7 +4250,7 @@ mod tests {
         let out_of_time = plane_until(&relay_mgr, std::time::Instant::now());
         drain_convergence(&fx.bob, &out_of_time, vec![fx.mls_group_id.clone()]).await;
         assert_eq!(
-            fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch"),
+            fx.bob.group_epoch(&fx.mls_group_id).expect("epoch"),
             before,
             "a drain past its sweep's deadline waited a convergence pass out",
         );
@@ -4272,7 +4261,7 @@ mod tests {
 
         drain_convergence(&fx.bob, &plane(&relay_mgr), vec![fx.mls_group_id.clone()]).await;
         assert_eq!(
-            fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch"),
+            fx.bob.group_epoch(&fx.mls_group_id).expect("epoch"),
             before + 1,
             "a drain with time left did not apply the commit",
         );
