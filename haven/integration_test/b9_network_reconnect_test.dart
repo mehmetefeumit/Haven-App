@@ -645,7 +645,7 @@ void main() {
       final failures = <String>[];
 
       if (!liveSyncEnabled) {
-        // Not a skip: the lane's workflow sets HAVEN_LIVE_SYNC=true, so an
+        // Not a skip: the lane's row sets HAVEN_LIVE_SYNC=true, so an
         // APK built without it is a wiring defect that must be loud. The
         // 30 s poll path is a different receive mechanism with a different
         // recovery story, and scoring it here would report a result for a
@@ -654,7 +654,7 @@ void main() {
           'this APK was built with liveSyncEnabled=false, so the persistent '
           'relay-subscription engine whose reconnect this lane exists to '
           'prove was never started. Check HAVEN_LIVE_SYNC in '
-          '.github/workflows/e2e-network-reconnect.yml',
+          'the network-reconnect row of tooling/e2e/lanes.json',
         );
       }
 

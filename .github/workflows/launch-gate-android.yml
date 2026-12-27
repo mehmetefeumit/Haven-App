@@ -379,7 +379,7 @@ jobs:
       # it, background sharing and the Identity page 470 s, the second cold
       # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
       # kill grace) + 7 (emulator-boot-timeout) + 2 (the action's own setup and
-      # teardown), as e2e-android.yml derives its own.
+      # teardown), as `lane.sh plan` derives a lane's.
       - name: Run the launch gate on the emulator
         id: gate
         timeout-minutes: 114
@@ -560,7 +560,7 @@ jobs:
       # it, background sharing and the Identity page 470 s, the second cold
       # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
       # kill grace) + 7 (emulator-boot-timeout) + 2 (the action's own setup and
-      # teardown), as e2e-android.yml derives its own.
+      # teardown), as `lane.sh plan` derives a lane's.
       - name: Run the launch gate on the emulator
         id: gate
         timeout-minutes: 114

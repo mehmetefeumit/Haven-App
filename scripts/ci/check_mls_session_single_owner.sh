@@ -25,7 +25,7 @@
 #      chains, live-sync re-subscriber and maintenance ticks all re-open. The
 #      foreground service then finds the guard held by a provably-alive owner,
 #      its reclaim correctly declines, and background publishing stays dead.
-#      That is the failure the `e2e-fgs-publish` lane reproduced.
+#      That is the failure the `fgs-publish` lane reproduced.
 #
 #   3. NO OPENER FILE IS RELEASE-STARVED. Each opener file must release at
 #      least as many SESSION handles as it opens. An open is a CLAIM on the Rust

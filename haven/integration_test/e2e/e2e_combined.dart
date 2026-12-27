@@ -475,7 +475,7 @@ void main() {
     if (!gatedInboxConfigured) {
       throw StateError(
         'e2e_combined needs HAVEN_E2E_GATED_INBOX_RELAY and '
-        'HAVEN_E2E_GATED_STORE_PROBE (e2e-android.yml / e2e-ios.yml).',
+        'HAVEN_E2E_GATED_STORE_PROBE (the core rows / e2e-ios.yml).',
       );
     }
     ctx = await ScenarioHarness.bootstrap();
@@ -3394,7 +3394,7 @@ void main() {
           );
           debugPrint(
             // harness-log-ok: recording-proxy journal ordinals, not user data
-            // — parsed verbatim by e2e-android.yml/e2e-ios.yml's conn_id grep.
+            // — parsed verbatim by lane.sh's and e2e-ios.yml's conn_id grep.
             '[e2e_combined] wire-journal sentinel acked — '
             'wire_seq=${sentinel.wireSeq} conn=${sentinel.connId}',
           );
@@ -5596,14 +5596,11 @@ void _assertResidualGroupAfterHandoff({
 ///
 /// Workstream C ported all three to `tooling/e2e/ci/check-wire-correlation.sh`
 /// as C5.7 / C5.8 / C5.9, and CI run 31507917222 proved they fire on real
-/// traffic with a non-empty sample. That green is **live-sync only**: the
-/// entire C5 arm is gated on the `live_sync` input in both `e2e-android.yml`
-/// and `e2e-ios.yml`, because C5.1 needs an application kind-445 from two
-/// distinct groups and only the two-circle live-sync scenario produces one.
-/// On the poll lanes the oracle asserts none of C5.7/C5.8/C5.9, so the
-/// ephemeral-key and group-id checks below are the ONLY wire enforcement of
-/// Security Rules 2 and 4 there. Remove one only once its C5 equivalent runs
-/// on every lane that runs this scenario.
+/// traffic with a non-empty sample. Both core lanes run them on both receive
+/// paths (the poll one waives C5.1 alone, which needs two circles at once),
+/// but only over the recorder's journal: a run of this scenario with no
+/// recorder in path has the ephemeral-key and group-id checks below as its
+/// ONLY wire enforcement of Security Rules 2 and 4.
 ///
 /// The `p`-tag check is the exception and is kept for a weaker reason: a `p`
 /// on a 445 also violates C4's per-kind tag allow-list (445 → `{h,
@@ -5797,7 +5794,7 @@ Future<void> _announceMlsGroupId({
   }
   await relay.announceMlsGroupId(mlsGroupId: mlsGroupId);
   _announcedMlsGroupIds += 1;
-  // `#<n>` is parsed by e2e-android.yml's C5.8 completeness check
+  // `#<n>` is parsed by lane.sh's C5.8 completeness check
   // (`announced MLS group id #[0-9]+`, largest-wins) against the proxy
   // sidecar's own count.
   debugPrint(

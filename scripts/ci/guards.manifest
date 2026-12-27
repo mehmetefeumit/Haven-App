@@ -89,3 +89,5 @@ retired scripts/ci/check_repo_guards_step_conditions.sh its rule (each job begin
 retired scripts/ci/check_repo_guards_step_conditions.sh:self-test retired with its check (phase 1b), 2026-12-26
 retired scripts/ci/rerun_runner_losses.sh no job is re-run automatically (owner decision D7), its workflow with it, 2026-12-26
 retired scripts/ci/rerun_runner_losses.sh:self-test retired with its script, 2026-12-26
+retired scripts/ci/check_migrating_lanes_frozen.sh every lane has moved and every pin it held is `retired`, the end its header names; tooling/e2e/lanes.pins.txt holds each row's values instead (docs/CI_RESTRUCTURE_PLAN.md §8.11), 2026-12-27
+retired scripts/ci/check_migrating_lanes_frozen.sh:self-test retired with its check, 2026-12-27

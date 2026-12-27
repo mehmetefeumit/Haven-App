@@ -8,14 +8,13 @@
 # derives from the row (lane.sh --self-test re-adds the fixed caps below and
 # holds them to its TEMPLATE_FIXED_CAPS).
 #
-# A lane goes red as it did in its old workflow: the drive step fails on the
+# A lane goes red at any of three steps: the drive step fails on the
 # runner's own exit code, `finish` fails on a scan that did not pass, and
 # `judge` is a backstop that fails unless both passed. None of them is
 # `continue-on-error`.
 #
-# TEMPORARY NAME. While a lane runs here beside its old workflow (phase 4's
-# parity, Appendix C.6), this file is e2e-android-lanes.yml; the rename to
-# e2e-android.yml comes once every Android lane has moved.
+# TEMPORARY NAME. The lanes' old workflows are gone (§8.11), so this file takes
+# the name e2e-android.yml in a rename-only change.
 
 name: E2E Android lanes
 

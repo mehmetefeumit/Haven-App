@@ -18,11 +18,11 @@
 # That is not hypothetical. `e2e-flakiness-stress.yml` (since removed) inherited `true` from the
 # Phase-B flip and spent months running the ten M11 live-sync scenarios inside a
 # budget derived from the poll path (a 20-minute per-iteration DRIVE_TIMEOUT
-# against a suite e2e-android.yml gives 28 minutes), failing most nights on
+# against a suite the core lane gave 28 minutes), failing most nights on
 # `[MapShell] live-sync start error` while its header still said it mirrored the
-# poll lane. `e2e-profile.yml` was worse-shaped: its Android job inherited Dart's
-# default (live) while its iOS job took run-ios-sim-scenario.sh's default (poll),
-# so ONE lane ran ONE scenario file on TWO receive paths, and no file in the repo
+# poll lane. `e2e-profile.yml` was worse-shaped: its Android job (a row of
+# tooling/e2e/lanes.json since) inherited Dart's default (live) while its iOS job
+# took run-ios-sim-scenario.sh's default (poll), so ONE lane ran ONE scenario file on TWO receive paths, and no file in the repo
 # stated either. Both are CI_HARDENING_BACKLOG.md A7.
 #
 # This guard makes the mode un-inheritable: not "pass the define everywhere",
@@ -33,13 +33,15 @@
 #   1. Workflow jobs. For every job in .github/workflows/*.yml that invokes an
 #      app build, the job block must declare HAVEN_LIVE_SYNC with a value —
 #      `--dart-define=HAVEN_LIVE_SYNC=<v>`, an `env:` entry, or a shell
-#      assignment — or carry the production-default intent token (below).
+#      assignment — or carry the production-default intent token (below). A lane
+#      of tooling/e2e/lanes.json declares it in its row's env, which `lane.sh
+#      plan` refuses without one.
 #
 #   2. Build scripts. Every checked-in script that compiles the app must emit
 #      `--dart-define=HAVEN_LIVE_SYNC` on its build command line. Check 1 alone
-#      is not enough: the three lanes that build through
-#      build-integration-apks.sh would keep "declaring" the value in YAML while
-#      the funnel quietly stopped forwarding it.
+#      is not enough: the lanes that build through build-integration-apks.sh
+#      would keep "declaring" the value in their rows while the funnel quietly
+#      stopped forwarding it.
 #
 # # The production-default intent token
 #
@@ -107,15 +109,14 @@ misconfig() { printf '\033[1;31m[%s] ERROR:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >
 # The wrapper names are listed literally rather than matched loosely so that a
 # renamed or newly added wrapper shows up as an unrecognised build site in
 # check 2's inventory instead of silently escaping check 1.
-readonly BUILD_RE='flutter build (apk|ios|ipa|appbundle)|flutter test [^|&]*integration_test/|build-integration-apks\.sh|build-b3-real-gps-apk\.sh|run-ios-sim-scenario\.sh|run-b4-ios-real-gps\.sh|run-b7-ios-auth-tier\.sh|build_apk_with_retry\.sh|build_release\.sh'
+readonly BUILD_RE='flutter build (apk|ios|ipa|appbundle)|flutter test [^|&]*integration_test/|build-integration-apks\.sh|run-ios-sim-scenario\.sh|run-b4-ios-real-gps\.sh|run-b7-ios-auth-tier\.sh|build_apk_with_retry\.sh|build_release\.sh'
 
 # A DECLARATION of the value: `--dart-define=HAVEN_LIVE_SYNC=x`, a YAML
 # `HAVEN_LIVE_SYNC: x` env entry, or a shell `HAVEN_LIVE_SYNC=x`.
 #
-# The trailing value is REQUIRED. Without it this would match prose — e2e-android
-# .yml's own input description reads "Build e2e_combined with
-# --dart-define=HAVEN_LIVE_SYNC. true exercises ...", and a lane that documents
-# the flag while forgetting to pass it is precisely the failure being guarded.
+# The trailing value is REQUIRED. Without it this would match prose, and a lane
+# that documents the flag while forgetting to pass it is precisely the failure
+# being guarded.
 readonly DECL_RE='HAVEN_LIVE_SYNC[:=][[:space:]]*("|'"'"')?(true|false|\$\{)'
 
 # The sanctioned "compile the shipped default" declaration.
@@ -215,15 +216,14 @@ readonly BUILD_SCRIPT_EXEMPT_RE='scripts/ci/build_apk_with_retry\.sh$|scripts/bu
 # ---------------------------------------------------------------------------
 # Check 1 — every workflow job that builds the app declares the receive path.
 #
-# Job-scoped, not file-scoped: e2e-profile.yml is the reason. Its two jobs build
-# the same scenario on two platforms, and a file-level check would let one
-# declare while the other inherited — which is the exact defect that shipped.
+# Job-scoped, not file-scoped: two jobs of one file can build the same scenario
+# on two platforms, as e2e-profile.yml's did, and a file-level check would let
+# one declare while the other inherited — which is the exact defect that shipped.
 #
 # Scoping is by indentation. Under `jobs:` every job key sits at exactly two
 # spaces and everything belonging to it is indented further, which is uniform
 # across this repo's workflows. A job-level `env:` therefore lands inside its own
-# block and correctly covers all of that job's steps (the e2e-fgs-publish
-# pattern), while a sibling job's declaration cannot leak across.
+# block and correctly covers all of that job's steps, while a sibling job's declaration cannot leak across.
 # ---------------------------------------------------------------------------
 check_workflows() {
   local wf_dir="$1" rc=0
@@ -284,8 +284,8 @@ check_workflows() {
 #
 # Check 1 verifies the WORKFLOW made a decision; this verifies the decision
 # reaches the compiler. Without it, deleting `${LIVE_SYNC_DEFINE}` from
-# build-integration-apks.sh would silently revert three lanes to the inherited
-# default while their YAML kept advertising a value.
+# build-integration-apks.sh would silently revert every Android lane to the inherited
+# default while its row kept advertising a value.
 # ---------------------------------------------------------------------------
 check_build_scripts() {
   local root="$1" rc=0
@@ -391,8 +391,7 @@ jobs:
         run: flutter build apk --debug --dart-define=HAVEN_E2E_RELAY=ws://x
 '
 
-  # (3) A job-level `env:` covers every step in that job (the e2e-fgs-publish
-  #     shape) — the guard must accept it or lanes would be pushed into
+  # (3) A job-level `env:` covers every step in that job — the guard must accept it or lanes would be pushed into
   #     duplicating the value at each step.
   _wf_case "job-level env passes" 0 "env.yml" \
 'name: Env
@@ -406,7 +405,7 @@ jobs:
         run: bash tooling/e2e/ci/build-integration-apks.sh
 '
 
-  # (4) A templated value is a decision too (e2e-android threads its input).
+  # (4) A templated value is a decision too (e2e-ios.yml threads its input).
   _wf_case "expression-valued declaration passes" 0 "expr.yml" \
 'name: Expr
 jobs:
@@ -418,8 +417,7 @@ jobs:
 '
 
   # (5) PROSE-ONLY near-miss. A lane that DOCUMENTS the flag but never passes it
-  #     is the most likely way this guard gets defeated by accident — the real
-  #     e2e-android.yml contains exactly this sentence next to a real define.
+  #     is the most likely way this guard gets defeated by accident.
   _wf_case "mention without a value FAILS" 1 "prose.yml" \
 'name: Prose
 on:
@@ -469,7 +467,7 @@ jobs:
 '
 
   # (6) CROSS-JOB LEAK. One job declares, its sibling does not. A file-scoped
-  #     implementation passes this; e2e-profile.yml is why that is unacceptable.
+  #     implementation passes this, and e2e-profile.yml once shipped it.
   _wf_case "sibling job without a declaration FAILS" 1 "twojobs.yml" \
 'name: Two
 jobs:

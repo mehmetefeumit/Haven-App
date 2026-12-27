@@ -322,7 +322,7 @@ logscan_android_seal_args() {
 # (`strfry.<tag>.log`, `strfry2.final.log` — run-m7-background-catchup.sh,
 # run-b5-permission-revocation.sh, run-relay-management.sh), the
 # host-native relay's own log and the workflows' copies of it (`relay.log`,
-# `relay-profile-<port>.log` — start-local-relay.sh, e2e-profile.yml), the
+# `relay-profile-<port>.log` — start-local-relay.sh, e2e-profile.yml, lane.sh), the
 # relay-management lane's fault relays (`haven-fault-relay-<role>.<tag>.log` —
 # run-relay-management.sh, fixed text by construction), B5's
 # relay poll line and the relay exports it diffs (run-b5-permission-revocation.sh

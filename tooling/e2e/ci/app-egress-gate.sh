@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# In-guest egress gate for e2e-android.yml: on the AVD, the app reaches the
+# In-guest egress gate for the core lanes (the `core-poll` and `core-live` rows
+# of tooling/e2e/lanes.json): on the AVD, the app reaches the
 # lane's own relays and nothing else, and a run in which it did not is red.
 #
 # setup-network-guard.sh watches the runner from the HOST, where every guest
@@ -84,7 +85,7 @@
 # the counters must balance (judged = loopback + allowed + elsewhere, elsewhere
 # = the sum of its classes) in one snapshot, or they were misread (rc 3).
 #
-# ## Platform (e2e-android.yml boots api-34 google_apis x86_64)
+# ## Platform (the core rows boot api-34 google_apis x86_64)
 #
 #   * `adb root` works on google_apis (userdebug) images and not on
 #     google_play/user builds; run-b8-clock-skew.sh and run-android-resume.sh
@@ -934,30 +935,29 @@ COMMIT'
   rc=0; bash "${SELF_PATH}" nonsense >/dev/null 2>&1 || rc=$?
   [[ "${rc}" == 2 ]] || { echo "SELF-TEST FAIL (usage): wanted rc 2, got ${rc}" >&2; fail=1; }
 
-  # The lane's wiring: arm after the host guard and before the drive, collect
-  # after it with the drive's rc, in the drive step; the verdict a step of its own.
-  local wf
-  wf="$(cd "$(dirname "${SELF_PATH}")/../../.." && pwd)/.github/workflows/e2e-android.yml"
-  if ! grep -qE "setup-network-guard\.sh install && bash tooling/e2e/ci/app-egress-gate\.sh arm && .*bash tooling/e2e/ci/run-single-avd-scenario\.sh [^;']*; HAVEN_DRIVE_RC=\\\$\? bash tooling/e2e/ci/app-egress-gate\.sh collect'" "${wf}" \
-     || ! grep -qE '^ +run: bash tooling/e2e/ci/app-egress-gate\.sh verdict$' "${wf}"; then
-    echo "SELF-TEST FAIL (wiring): e2e-android.yml must arm before the drive, collect after it in the same step, and run the verdict as a step" >&2
-    fail=1
+  # The lanes' wiring, as `lane.sh render` writes each row: arm after the host
+  # guard and before the drive, collect after it with the drive's rc, in the
+  # drive step; the verdict after the wire oracles, in a step nothing before it
+  # can skip and whose red skips nothing after it.
+  local wf="${SELF_TMP}/lanes.yml" row order
+  if ! bash "$(dirname "${SELF_PATH}")/lane.sh" render "${wf}"; then
+    echo "SELF-TEST FAIL (wiring): the lanes do not render" >&2; fail=1
   fi
-  # A red verdict must skip nothing: it runs after the wire oracles (which run
-  # only on success()) and whatever failed before it, and every later step
-  # carries its own condition.
-  local order
-  order="$(steps_order "${wf}")"
-  if [[ "${order}" != ok ]]; then
-    echo "SELF-TEST FAIL (wiring order): ${order}" >&2
-    fail=1
-  fi
-  # The order check itself: the verdict ahead of the oracles, an
-  # unconditioned step after it, and a verdict on success() are each refused.
+  for row in core-poll core-live; do
+    sed -n "/^  lane-${row}:\$/,/^  [a-z]/p" "${wf}" > "${SELF_TMP}/row.yml"
+    order="$(steps_order "${SELF_TMP}/row.yml")"
+    if [[ "${order}" != ok ]]; then
+      echo "SELF-TEST FAIL (wiring order, ${row}): ${order}" >&2
+      fail=1
+    fi
+  done
+  # The check itself: a verdict ahead of the oracles, an unconditioned step
+  # after it, a verdict on success(), and a drive that never collects are each
+  # refused.
   local cond="        if: \${{ !cancelled() && steps.checkout.outcome == 'success' }}"
-  local drive='      - name: Run e2e_combined on the emulator'
-  local oracle='      - name: Wire privacy oracles'
-  local verdict='      - name: App egress verdict'
+  local drive=$'      - name: Drive\n          script: bash -c \'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh a.dart=a.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect\''
+  local oracle=$'      - name: Oracles\n          bash tooling/e2e/ci/check-wire-journal.sh --journal j'
+  local verdict=$'      - name: Verdict\n          bash tooling/e2e/ci/app-egress-gate.sh verdict'
   local later='      - name: Upload failure artifacts'
   local wo="${SELF_TMP}/order.yml"
   printf '%s\n' "${drive}" "${oracle}" "${verdict}" "${cond}" "${later}" '        if: failure()' > "${wo}"
@@ -968,6 +968,8 @@ COMMIT'
   [[ "$(steps_order "${wo}")" == *"has no if:"* ]] || { echo "SELF-TEST FAIL (order check): passed a later step a red verdict would skip" >&2; fail=1; }
   printf '%s\n' "${drive}" "${oracle}" "${verdict}" '        if: success()' > "${wo}"
   [[ "$(steps_order "${wo}")" == *"must run on !cancelled()"* ]] || { echo "SELF-TEST FAIL (order check): passed a verdict on success()" >&2; fail=1; }
+  printf '%s\n' "${drive%%; HAVEN*}'" "${oracle}" "${verdict}" "${cond}" > "${wo}"
+  [[ "$(steps_order "${wo}")" == *"is missing"* ]] || { echo "SELF-TEST FAIL (order check): passed a drive that never collects" >&2; fail=1; }
 
   if (( fail )); then
     echo "app-egress-gate: SELF-TEST FAILED" >&2
@@ -980,19 +982,17 @@ COMMIT'
 # sits among the job's steps (one job; steps at six spaces, keys at eight).
 steps_order() {
   awk -v cond="if: \${{ !cancelled() && steps.checkout.outcome == 'success' }}" '
-    /^      - name: / { n++; name[n] = substr($0, 15); has_if[n] = 0; next }
-    n && /^        if: / { has_if[n] = 1; if (name[n] == "App egress verdict") vif = substr($0, 9) }
+    /^      - name: / { n++; name[n] = substr($0, 15); next }
+    n && /^        if: / { ifs[n] = substr($0, 9) }
+    /setup-network-guard\.sh install && bash tooling\/e2e\/ci\/app-egress-gate\.sh arm && .*bash tooling\/e2e\/ci\/run-single-avd-scenario\.sh [^;\047]*; HAVEN_DRIVE_RC=[$]\? bash tooling\/e2e\/ci\/app-egress-gate\.sh collect\047$/ { drive = NR }
+    /^ +bash tooling\/e2e\/ci\/check-wire-/ { oracle = NR }
+    /^ +bash tooling\/e2e\/ci\/app-egress-gate\.sh verdict$/ { verdict = NR; at = n }
     END {
-      for (i = 1; i <= n; i++) {
-        if (name[i] == "Run e2e_combined on the emulator") drive = i
-        if (name[i] == "Wire privacy oracles") oracle = i
-        if (name[i] == "App egress verdict") verdict = i
-      }
-      if (!drive || !oracle || !verdict) { print "the drive, oracle or verdict step is missing"; exit }
-      if (verdict < drive || verdict < oracle) { print "the verdict step must follow the drive and the wire oracles"; exit }
-      if (vif != cond) { print "the verdict step must run on !cancelled() after a checkout, whatever failed before it"; exit }
-      for (i = verdict + 1; i <= n; i++)
-        if (!has_if[i]) { print "step \"" name[i] "\" after the verdict has no if: and a red verdict would skip it"; exit }
+      if (!drive || !oracle || !verdict) { print "the drive that arms and collects, the wire oracles or the verdict is missing"; exit }
+      if (verdict < drive || verdict < oracle) { print "the verdict must follow the drive and the wire oracles"; exit }
+      if (ifs[at] != cond) { print "the verdict step must run on !cancelled() after a checkout, whatever failed before it"; exit }
+      for (i = at + 1; i <= n; i++)
+        if (!(i in ifs)) { print "step \"" name[i] "\" after the verdict has no if: and a red verdict would skip it"; exit }
       print "ok"
     }' "$1"
 }

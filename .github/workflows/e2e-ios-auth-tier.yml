@@ -46,7 +46,8 @@ jobs:
     runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
     # The job cap must clear the SUM of the step caps: below it, a run whose
     # every step is still inside its own cap can die here, and a job-cap death
-    # skips every `if: always()` diagnostic (e2e-android.yml states the rule).
+    # skips every `if: always()` diagnostic (check_e2e_step_timeout_ordering.sh
+    # C6).
     # So: Build the runtime log scanner 10 + Pre-build the iOS app 35 + Boot
     # iOS simulator 15 + the drive step 95 (2 x 45m retry + slack, derived
     # there) + the most the work no step cap bounds has taken (the
@@ -139,7 +140,7 @@ jobs:
 
       # Build + start the relay BEFORE booting the simulator, so the two
       # multi-GB build peaks never coincide with a resident simulator (the same
-      # build-before-boot discipline e2e-ios.yml and e2e-android.yml use).
+      # build-before-boot discipline e2e-ios.yml uses).
       - name: Build and start host-native relay
         run: bash tooling/e2e/ci/start-local-relay.sh 7777
 

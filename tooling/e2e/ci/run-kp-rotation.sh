@@ -121,7 +121,7 @@
 # Required env (set by the calling job):
 #   HAVEN_LIVE_SYNC   'true' | 'false'. Read here only to fail closed if the
 #                     job forgot it; the value is baked into the APK by
-#                     build-kp-rotation-apk.sh.
+#                     `lane.sh build`, as every env key of the row is.
 #
 # Optional env:
 #   KPR_DRIVE_TIMEOUT          per-drive bound. Default 24m.
@@ -1996,7 +1996,7 @@ readonly WIFI_OFF_TIMEOUT_SECS="${KPR_WIFI_OFF_TIMEOUT_SECS:-20}"
 # `bool.fromEnvironment('HAVEN_LIVE_SYNC', defaultValue: true)`, so an omitted
 # flag does not produce an "unset" build — it produces a LIVE build nobody
 # chose (CI_HARDENING_BACKLOG.md A7). The value is baked into the APK by
-# build-kp-rotation-apk.sh; this check is here so a job that forgot it fails
+# `lane.sh build`; this check is here so a job that forgot it fails
 # with a name rather than in an unrelated assertion 20 minutes later.
 if [[ -z "${HAVEN_LIVE_SYNC:-}" ]]; then
   echo "ERROR: HAVEN_LIVE_SYNC is not set. Set it to 'true' or 'false' in" >&2
@@ -2082,7 +2082,7 @@ restore_auto_time_pin() {
 }
 
 # The address both relays listen on from inside the guest (the host alias
-# build-kp-rotation-apk.sh bakes into the APK, and the workflow keeps).
+# in the relay URLs the row bakes into the APK).
 readonly RELAY_HOST_IP="10.0.2.2"
 
 # The guest's /proc/net/route, verbatim (for [`guest_can_route_to`]). `|| true`

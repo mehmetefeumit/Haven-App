@@ -1,6 +1,7 @@
 # Reusable workflow: iOS-simulator E2E functional gate (Tier 1).
 #
-# Runs the SAME consolidated multi-user flow as e2e-android.yml
+# Runs the SAME consolidated multi-user flow as the Android core rows
+# (`core-poll`, `core-live` in tooling/e2e/lanes.json)
 # (haven/integration_test/e2e/e2e_combined.dart) on a booted iOS simulator:
 # a real iOS-"Alice" UI drives the production Flutter app while Bob/Carol/Dave
 # participate as in-process `SyntheticUser` FFI peers. All actors coordinate
@@ -87,7 +88,7 @@ jobs:
     # This job cap sits above every step cap, and it must clear their SUM: a
     # job cap below it can SIGKILL a run whose every step is still inside its
     # own cap, and a job-cap death skips every `if: failure()` step, so the
-    # lane dies anonymous (e2e-android.yml states the rule). The mirror step
+    # lane dies anonymous (check_e2e_step_timeout_ordering.sh C6). The mirror step
     # has no `if:`, so it follows any e2e_combined that passes, however close
     # to its cap. It is therefore every step cap this job can run, plus the
     # most the work no step cap bounds has taken:
@@ -227,8 +228,7 @@ jobs:
 
       # Build + start the relay BEFORE booting the simulator so the two
       # multi-GB build peaks (relay/cargo, then the Flutter+Rust app build)
-      # never coincide with a resident simulator — the same build-before-boot
-      # discipline e2e-android.yml uses for the AVD.
+      # never coincide with a resident simulator.
       - name: Build and start host-native relay
         # BOUNDED, and counted in the envelope below. This is a release cargo
         # build, and it sat unbounded while the job envelope's arithmetic
@@ -447,8 +447,8 @@ jobs:
       # /tmp/flutter-ios-test.log at the start of every invocation, so once the
       # background-mirror scenario runs, e2e_combined's log — the sentinel ack
       # printed in it AND the running count of announced MLS group ids — is
-      # gone. e2e-android.yml reads both straight from the drive log at its
-      # oracle step because that lane runs ONE scenario into a log that is
+      # gone. The Android core rows read both straight from the drive log (lane.sh
+      # run_oracles) because each runs ONE scenario into a log that is
       # appended across attempts; this lane cannot, and anything added to the
       # oracle step that greps this path reads the mirror check's log rather
       # than the flow's — which is empty of both, on every run.
@@ -567,8 +567,7 @@ jobs:
         run: bash tooling/e2e/ci/stop-wire-proxy.sh
 
       # The recorder's own account of its declaration channel, read back
-      # BEFORE anything trusts the sidecars it wrote (e2e-android.yml states
-      # the rule): a refused or lost declaration is a needle the scanner never
+      # BEFORE anything trusts the sidecars it wrote: a refused or lost declaration is a needle the scanner never
       # searched for, a STALE sidecar is a previous run's identifiers sealed
       # into this run's manifest, and neither is visible anywhere else. This
       # lane restarts the recorder per attempt, so the log can hold several
@@ -632,10 +631,10 @@ jobs:
       # live-sync build (`_m11ScenarioTestWidgets`). Sequential circles could
       # still meet the floor on a run whose socket outlives the wipe, which
       # proves nothing and would make it an intermittent META-FLOOR; so it
-      # alone is waived, as e2e-android.yml does.
+      # alone is waived, as the Android poll row does.
       #
       # C6 reads the canary manifest from the proxy's canary sidecar under
-      # /tmp/haven-soak/needles/, as e2e-android.yml does — never the drive
+      # /tmp/haven-soak/needles/, as the Android rows do — never the drive
       # log. The background-mirror scenario declares no recorder, announces
       # nothing and rotates nothing, so e2e_combined's manifest is still there.
       - name: Assert wire privacy invariants
@@ -697,7 +696,7 @@ jobs:
           # the discovery override's one entry; 7788 (and the gated 7790, with
           # its probe 7791) the account's inbox AND key-package relay — one
           # listen, because one debug override seeds both lists, so C8 cannot
-          # tell those two roles apart (e2e-android.yml says why). Values never
+          # tell those two roles apart. Values never
           # reach this log: the binary prints role names, kinds, rule ids and
           # buckets only.
           rc=0

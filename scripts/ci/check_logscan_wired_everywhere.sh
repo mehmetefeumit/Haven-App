@@ -216,13 +216,15 @@ declare -A RULES_ONLY_SCRIPTS=(
 readonly RUST_TEST_SINK_RE='--sink[[:space:]]+rust-test='
 readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage' 'coverage.yml:rust-builder-coverage')
 
-# Measured 2026-09-18, with the soak lane landed: 21 e2e/soak jobs +
-# rust-check's five cargo jobs + coverage's flutter job = 27 capturing jobs; the
-# floor is 80 % of that. Ten tee'd transcripts since 2026-11-28 (rust-check's
+# Every capturing job, counted by hand 2026-12-27, when the last Android lane
+# workflow went: 34 before, less the 14 jobs of the lanes that are rows of
+# tooling/e2e/lanes.json now, which (k) holds instead. The 20 are the five iOS
+# lanes, the three launch gates, rust-check's six cargo jobs, coverage's three
+# and soak-core's three. Ten tee'd transcripts since 2026-11-28 (rust-check's
 # six cargo jobs, haven-core-suite among them, coverage's two `cargo llvm-cov`
 # runs and its two flutter runs) — one fewer is a scan that stopped, which is a
 # decision to record here rather than to absorb.
-readonly MIN_CAPTURING_JOBS=21
+readonly MIN_CAPTURING_JOBS=20
 readonly MIN_TEE_CAPTURES=10
 
 # The gated runners: every `run-*.sh` that sources logscan-gate.sh, paired

@@ -1,4 +1,5 @@
-/// Setup drive for the Android resume lane (`e2e-android-resume.yml`,
+/// Setup drive for the Android resume lane (the `resume` and
+/// `resume-stop` rows of `tooling/e2e/lanes.json`,
 /// `tooling/e2e/ci/run-android-resume.sh`; owner-directed 2026-11-26, OD-R2).
 ///
 /// Leaves behind exactly the state a user has when their phone dies or Haven

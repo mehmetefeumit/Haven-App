@@ -77,15 +77,15 @@
 # Each of these drives an Android-specific lever (`adb emu geo fix`,
 # `pm revoke`, `cmd location set-location-enabled`, `cmd connectivity
 # airplane-mode`, `adb shell date`, the foreground service) and each is driven
-# by exactly ONE workflow, which runs an Android emulator on ubuntu-latest, and
-# by its row of tooling/e2e/lanes.json on the same:
+# by exactly ONE row of tooling/e2e/lanes.json, on an Android emulator on
+# ubuntu-latest:
 #
-#   b1_fgs_live_foreground_test.dart      .github/workflows/e2e-fgs-publish.yml
-#   b3_real_gps_test.dart                 .github/workflows/e2e-real-gps.yml
-#   b5_permission_revocation_test.dart    .github/workflows/e2e-permission-revocation.yml
-#   b6_location_provider_toggle_test.dart .github/workflows/e2e-location-provider-toggle.yml
-#   b9_network_reconnect_test.dart        .github/workflows/e2e-network-reconnect.yml
-#   kp_rotation_wire_test.dart            .github/workflows/e2e-kp-rotation.yml
+#   b1_fgs_live_foreground_test.dart      fgs-publish
+#   b3_real_gps_test.dart                 real-gps
+#   b5_permission_revocation_test.dart    permission-revocation
+#   b6_location_provider_toggle_test.dart location-provider-toggle
+#   b9_network_reconnect_test.dart        network-reconnect
+#   kp_rotation_wire_test.dart            kp-rotation
 #
 # `Platform.isAndroid` is therefore true wherever CI runs them, and the hatch
 # exists only so a developer running the file against a desktop or an iOS device
@@ -156,9 +156,9 @@ integration_test/ios_bg_mirror_test.dart|iOS-only wiring proof; skipped on non-i
 # written for. Every lane builds debug (`flutter drive` and `flutter test`
 # default to it; run-ios-sim-scenario.sh:22 says so explicitly).
 #
-#   encryption_pipeline_test.dart          .github/workflows/e2e-integration.yml
-#   circle_service_remove_member_test.dart .github/workflows/e2e-integration.yml
-#   relay_*_test.dart                      .github/workflows/e2e-relay-management.yml
+#   encryption_pipeline_test.dart          integration (tooling/e2e/lanes.json)
+#   circle_service_remove_member_test.dart integration
+#   relay_*_test.dart                      relay-management
 #
 # Nothing is lost by these being unreachable: they are hatches, not proofs. What
 # CI does not exercise here is the PLATFORM keyring binding, which the on-device

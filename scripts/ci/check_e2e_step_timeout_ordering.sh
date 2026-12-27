@@ -50,16 +50,16 @@
 #       enforced here; the deadline, grace and boot terms are.
 #
 #   C3  Every step carrying a `timeout-minutes` has it STRICTLY below its job's.
-#       Equality is the silent case worth naming: e2e-integration.yml's APK
-#       build step sat at 45 inside a 45-minute job, so its cap could never fire
+#       Equality is the silent case worth naming: the integration lane's APK
+#       build step once sat at 45 inside a 45-minute job, so its cap could never fire
 #       first and a hung Gradle build died at the job cap with no diagnostics —
 #       an inoperative bound that reads, in review, exactly like a working one.
 #
 #   C4  A per-drive `*_DRIVE_TIMEOUT` declared in a drive step must be below
 #       that step's deadline. Otherwise the harness's own attributable message
 #       ("flutter drive for X exceeded 20m") is unreachable: the outer deadline
-#       SIGTERMs first and the lane reports an anonymous 124. e2e-android.yml's
-#       poll path had exactly this shape — a 20m HAVEN_DRIVE_TIMEOUT under a
+#       SIGTERMs first and the lane reports an anonymous 124. The core lane's
+#       poll path once had exactly this shape — a 20m HAVEN_DRIVE_TIMEOUT under a
 #       16m wrapper.
 #
 #   C5  Every emulator/simulator step carries a `timeout-minutes`, and every
@@ -959,7 +959,7 @@ self_test() {
 '        run: bash build.sh'
   _expect "C3 catches step cap == job cap" "${d}" 1 "C3"
 
-  # --- Fixture E: C4 — per-drive timeout at/above the wrapper (e2e-android poll).
+  # --- Fixture E: C4 — per-drive timeout at/above the wrapper (the core poll lane's).
   local e="${tmp}/e"; mkdir -p "${e}"
   write_fixture "${e}/c4.yml" \
 'jobs:' \
@@ -1080,7 +1080,7 @@ self_test() {
 '        uses: reactivecircus/android-emulator-runner@v2' \
 '        with:' \
 '          emulator-boot-timeout: 420' \
-'          # e2e-android.yml needs HAVEN_DRIVE_TIMEOUT=99m for its flag-on lane.' \
+'          # this lane needs HAVEN_DRIVE_TIMEOUT=99m for its flag-on lane.' \
 '          script: bash tooling/e2e/ci/run-with-deadline.sh 25m lane -- bash tooling/e2e/ci/run-x.sh'
   _expect "a comment mentioning a timeout is not a declaration" "${k}" 0
 
