@@ -3369,13 +3369,13 @@ impl CircleStorage {
         Ok(())
     }
 
-    /// Records that the engine surfaced an MLS-authenticated inbound group event
-    /// for this circle.
+    /// Records that another member's traffic arrived for this circle.
     ///
     /// # What may and may not stamp this
     ///
-    /// Only an event the ENGINE produced from a receive funnel — i.e. something
-    /// MLS authenticated. Deliberately NOT "every kind-445 that arrived":
+    /// Only what `CircleManager::note_inbound_group_events` counts: another
+    /// member's message the engine authenticated, or a commit that lost branch
+    /// selection. Deliberately NOT "every kind-445 that arrived":
     ///
     /// * A 445 Haven's pre-auth screen rejected, and a 445 the engine merely
     ///   FAILED on, are both mintable by any observer of the circle's public

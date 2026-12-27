@@ -52,10 +52,12 @@ pub const ROTATION_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 ///
 /// # What this window actually is: a cheap liveness filter
 ///
-/// It is anchored to "when did we last hear ANYTHING authenticated from this
-/// circle", not to any proposal, so it cannot be described as a delivery-skew
-/// bound on a specific message: a proposal that never reached this device is
-/// closed by nothing in this half, however long the window is. What it buys is
+/// It is anchored to "when did another member's message, or a commit that
+/// lost branch selection, last arrive for this circle"
+/// (`CircleManager::note_inbound_group_events`), not to any proposal, so it
+/// cannot be described as a delivery-skew bound on a specific message: a
+/// proposal that never reached this device is closed by nothing in this half,
+/// however long the window is. What it buys is
 /// cheaper and honest — it keeps the repair off a circle that is visibly busy
 /// right now, which is when a concurrent commit is most likely and when the
 /// user is least likely to need a repair at all.
@@ -98,7 +100,7 @@ pub const ROTATION_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 ///
 /// # The window is per-CIRCLE, but the traffic is per-PEER
 ///
-/// The stamp advances on any peer's authenticated event, and Haven publishes
+/// The stamp advances on any other member's message, and Haven publishes
 /// each circle on an INDEPENDENT jittered schedule per member (the
 /// decorrelation from `location/ttl.rs`). So the probability that a circle is
 /// quiet for `ROTATION_QUIESCENCE_SECS` falls off with the number of live peers:
@@ -169,8 +171,9 @@ pub struct RotationInputs {
     pub last_epoch_change_at: Option<u64>,
     /// Unix seconds of the last CONFIRMED repair rotation of this circle.
     pub last_rotation_at: Option<u64>,
-    /// Unix seconds of the last MLS-AUTHENTICATED inbound group event for this
-    /// circle (`CircleStorage::note_inbound_group_event`). Never a 445 the
+    /// Unix seconds of the last message of another member, or commit that lost
+    /// branch selection, the engine handed on for this circle
+    /// (`CircleStorage::note_inbound_group_event`). Never a 445 the
     /// pre-auth screen rejected or the engine failed on — both are mintable by
     /// any observer of the circle's public `#h`, and either would hand that
     /// observer a way to hold this gate shut.
