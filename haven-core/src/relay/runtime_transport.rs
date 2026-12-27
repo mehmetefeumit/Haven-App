@@ -1886,6 +1886,12 @@ mod tests {
         dial: AMPLE.dial,
         ..SHORT
     };
+    /// For a relay that holds a frame up: runs out before the SDK's own 10 s
+    /// limit on a write, which would end the connection in the send's place.
+    const HELD_UP: Budget = Budget {
+        answer: Duration::from_secs(5),
+        ..AMPLE
+    };
     const fn unpaced(budget: Budget) -> Budget {
         Budget {
             paced: false,
@@ -2331,6 +2337,28 @@ mod tests {
             &"a".repeat(24 << 20),
             rig.clock.secs(),
         )
+    }
+
+    /// What `send` answers when its budget runs out with its frame begun and
+    /// held up by `stalled`. A budget that ran out before the frame was begun
+    /// fails here: the same answer then would prove nothing.
+    async fn out_of_time_mid_frame(
+        stalled: &mut Below,
+        send: impl std::future::Future<Output = Answer>,
+    ) -> Answer {
+        futures::pin_mut!(send);
+        tokio::select! {
+            biased;
+            () = stalled.holds_unread_bytes() => {}
+            answer = &mut send => panic!("the send ended before its frame was begun: {answer:?}"),
+        }
+        // Timers still fire in their order, each once nothing else can run.
+        tokio::time::pause();
+        let answer = send.await;
+        // The relay reads in real time: a write that went on would not be cut
+        // off by the SDK's limit instead.
+        tokio::time::resume();
+        answer
     }
 
     // ── Classification ───────────────────────────────────────────────────────
@@ -2813,7 +2841,8 @@ mod tests {
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(stalled.url.clone());
 
-        let answer = rig.relay.send(&endpoint, checked, SILENT, None).await;
+        let send = rig.relay.send(&endpoint, checked, HELD_UP, None);
+        let answer = out_of_time_mid_frame(&mut stalled, send).await;
 
         // Part of the frame may be in the socket: never "not sent".
         assert_eq!(answer, Answer::Unanswered);
@@ -2832,7 +2861,8 @@ mod tests {
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(stalled.url.clone());
 
-        let answer = rig.relay.send(&endpoint, checked, SILENT, None).await;
+        let send = rig.relay.send(&endpoint, checked, HELD_UP, None);
+        let answer = out_of_time_mid_frame(&mut stalled, send).await;
 
         assert_eq!(answer, Answer::Unanswered);
         assert!(!stalled.released_read_an_event().await);

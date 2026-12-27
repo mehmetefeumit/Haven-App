@@ -473,7 +473,8 @@ pub enum SendAck {
 pub(super) enum Written {
     /// The pool never confirmed the frame written: the object was not
     /// connected, or the write did not finish within the bound. An object
-    /// the frame may be queued on is shut down, so it can never leave.
+    /// the frame may be queued on is shut down, so no later step writes it;
+    /// part or all of it may already be out.
     Unconfirmed,
     /// Written whole, and no `OK` naming the event within the bound.
     Unanswered,

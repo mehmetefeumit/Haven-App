@@ -1367,6 +1367,67 @@ pub mod tests {
         );
     }
 
+    /// A commit whose call is dropped mid-send may be on its relay: the next
+    /// hold keeps it pending and sends the same event again (Security Rule
+    /// 13.3).
+    #[tokio::test]
+    async fn a_commit_whose_send_was_dropped_stays_pending_and_is_sent_again_unchanged() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let (answer, held) = tokio::sync::watch::channel(false);
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        relay.on_publish(move |event| {
+            let _ = arrived.send(event.id);
+            Verdict::HoldThen(held.clone(), Box::new(Verdict::Keep))
+        });
+        let host = Arc::clone(&alice.host);
+        let mut dropped = Box::pin(async {
+            let mut d = host.drive().await.expect("a hold");
+            change(&mut d, &host, removal(&group, &bob)).await.is_ok()
+        });
+        let sent = tokio::select! {
+            biased;
+            _ = &mut dropped => panic!("the send ended before its relay answered"),
+            arrival = arrivals.recv() => arrival.expect("the relay was sent the commit"),
+        };
+        drop(dropped);
+        answer.send(true).expect("the relay is listening");
+
+        let (again, mut resent) = tokio::sync::mpsc::unbounded_channel();
+        relay.on_publish(move |event| {
+            let _ = again.send(event.id);
+            Verdict::Keep
+        });
+        // This hold sends only what may have been sent before: a commit read as
+        // unsent would be kept back or undone.
+        let mut rx = alice
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let pending = rx.pending_commit(&group).ok().flatten();
+        assert!(
+            pending.is_some_and(|row| row.message_id.as_slice() == sent.as_bytes()),
+            "the dropped commit is no longer pending"
+        );
+        let _ = rx.advance(&group, std::future::pending()).await;
+        assert!(
+            resent.try_recv().ok() == Some(sent),
+            "the same event was not sent again"
+        );
+        assert!(
+            rx.pending_commit(&group).ok().flatten().is_none(),
+            "its acknowledgement did not settle it"
+        );
+        let members = rx.members(&group).unwrap_or_else(|_| panic!("members"));
+        assert!(
+            members.iter().all(|member| member.id != bob.id()),
+            "the commit was undone, not confirmed"
+        );
+        drop(rx);
+    }
+
     /// A location for a circle whose own commit no relay has acknowledged is
     /// refused, never queued behind it (Security Rule 13.4).
     #[tokio::test]
