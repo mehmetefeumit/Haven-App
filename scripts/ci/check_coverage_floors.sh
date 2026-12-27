@@ -332,8 +332,8 @@ read_manifest() { # <stack>
 #
 # Every violation is collected and reported together: a run that stopped at the
 # first bad path would hide the other four behind it and turn one fix into five
-# round trips, which is the same reason repo-guards.yml runs every guard step
-# even after one fails.
+# round trips, which is the same reason the guard registry runs every row even
+# after one fails.
 # ---------------------------------------------------------------------------
 run_check() { # <stack> <lcov-file>
   local stack="$1" lcov="$2"

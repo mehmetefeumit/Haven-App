@@ -208,7 +208,8 @@
 #   run-b5-permission-revocation.sh --self-test   # hermetic, no device
 #
 # Exits 75 (`B5-LANE-INFRA`), never 1, when the emulator's location stack never
-# came up before ACT 1: there was no product to observe. Still a red.
+# came up before ACT 1, or when system_server restarted after ACT 1 began: there
+# was no product to observe. Still a red.
 #
 # Optional env:
 #   B5_DRIVE1_TIMEOUT      per-drive bound for ACT 1. Default 14m.
@@ -252,6 +253,10 @@ source "${SCRIPT_DIR}/logscan-gate.sh"
 # The fresh AVD's location switch and providers, up before the drive.
 # shellcheck source=tooling/e2e/ci/location-ready-lib.sh
 source "${SCRIPT_DIR}/location-ready-lib.sh"
+# Whether system_server restarted since ACT 1 began, which `fail()` reports as
+# infrastructure.
+# shellcheck source=tooling/e2e/ci/system-server-lib.sh
+source "${SCRIPT_DIR}/system-server-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -1055,6 +1060,47 @@ window."
   fi
 
   (( ${#B5_FINDINGS[@]} == 0 ))
+}
+
+# The one read before ACT 1 that `fail()` compares its own with. Empty until
+# taken, so a failure before it can never read as a system death.
+SYSTEM_SERVER_BEFORE=""
+
+# Defined above the --self-test dispatch so the self-test runs the real verdict.
+fail() {
+  local rc=1
+  # Infrastructure first, and only on proof, as in B1 and B3. Read here, not
+  # after each act: a new process stays new, so one read covers both acts and
+  # the steps between them.
+  if system_server_restarted "${SYSTEM_SERVER_BEFORE}" "$(system_server_identity_settled "${DEVICE}")"; then
+    rc=75
+    echo "B5-LANE-INFRA: the Android system process (system_server) restarted" \
+         "since ACT 1 began, so this run could not observe the product. Re-run" \
+         "the lane; the logcat artifact holds the system's own death record." >&2
+    local markers
+    markers="$(system_death_markers "${LOGCAT_FILE}" "${DRIVE1_LOG}" "${DRIVE2_LOG}" | paste -sd ',' -)"
+    echo "  system-death markers in the captures: ${markers:-none}" >&2
+    echo "  What would have been reported as the finding, kept as EVIDENCE only:" >&2
+    echo "    $*" >&2
+  else
+    echo "B5-LANE-FAIL: $*" >&2
+  fi
+  echo "---- [b5] markers seen ----" >&2
+  grep -ahF '[b5] ' "${LOGCAT_FILE}" "${DRIVE1_LOG}" "${DRIVE2_LOG}" \
+    2>/dev/null | tail -60 >&2 \
+    || echo "(none — the drive target reached no checkpoint at all)" >&2
+  echo "---- permission state (revoked dump) ----" >&2
+  grep -aE 'ACCESS_(FINE|COARSE)_LOCATION' "${PERM_REVOKED_DUMP}" 2>/dev/null \
+    | sed 's/^/    /' >&2 || echo "(no revoked dump captured)" >&2
+  echo "---- app-op read-backs ----" >&2
+  cat "${APPOPS_DENIED_DUMP}" "${APPOPS_RESTORED_DUMP}" 2>/dev/null \
+    | sed 's/^/    /' >&2 || echo "(no appops dumps captured)" >&2
+  # Which providers the platform has and which are mocked; never the position
+  # (Security Rule 15 — the point is synthetic, and still a needle).
+  echo "---- emulator location providers ----" >&2
+  adb -s "${DEVICE}" shell dumpsys location 2>/dev/null | location_provider_names >&2 \
+    || echo "(dumpsys location unavailable)" >&2
+  exit "${rc}"
 }
 
 # ---------------------------------------------------------------------------
@@ -2047,11 +2093,64 @@ type=LocationServiceException streamAgeMs=52000" \
   _eq_case "no bare key-material floor call" "0" "$(grep -cF "${floor}" <<<"${joined}" || true)"
   rc=0; declare -f logscan_gate | grep -q 'HAVEN_LOGSCAN' || rc=1
   _case "the HAVEN_LOGSCAN arm exists in the sourced gate" 0 "${rc}"
+  # The pre-seal is what puts this lane's floors and declarations in the
+  # manifest even when the runner is killed before a gate: a pre-seal moved
+  # below the EXIT trap, or deleted, leaves the next gate to seal its own.
+  local seal_at trap_at
+  seal_at="$(grep -n -m1 '^logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA\[@\]}" || seal_rc=$?$' \
+    "${self}" | cut -d: -f1 || true)"
+  trap_at="$(grep -n -m1 '^trap cleanup EXIT$' "${self}" | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${seal_at}" && -n "${trap_at}" ]] && (( seal_at < trap_at )) || rc=1
+  _case "the manifest is sealed once before the EXIT trap is armed" 0 "${rc}"
   _eq_case "the injected coordinates are never echoed" "0" \
     "$(grep -cE '(echo|printf) .*\$\{GEO_L(AT|ON)' <<<"${joined}" || true)"
   _eq_case "dumpsys location reaches the log only as provider names" \
     "$(grep -c 'dumpsys location' <<<"${joined}" || true)" \
     "$(grep -c 'dumpsys location .*| location_provider_names' <<<"${joined}" || true)"
+
+  # --- the system_server verdict ------------------------------------------
+  # With a restart proved since ACT 1 began the verdict is infrastructure (rc
+  # 75) and the finding survives as evidence; without one it stays a product
+  # red. adb is a stub on PATH, which answers each call with the identity:
+  # `timeout` would run past a function, and no attached device is touched.
+  mkdir -p "${tmp}/bin"
+  printf '#!/usr/bin/env bash\necho "${SS_ANSWER}"\n' > "${tmp}/bin/adb"
+  chmod +x "${tmp}/bin/adb"
+  printf '%s\n' '12-26 03:50:40.000   516   540 W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: relay#planted' \
+    > "${tmp}/system-death.log"
+  : > "${tmp}/empty.log"
+  _run_fail() {  # <before> <identity adb answers>
+    ( export PATH="${tmp}/bin:${PATH}" SS_ANSWER="$2"
+      LOGCAT_FILE="${tmp}/system-death.log" DRIVE1_LOG="${tmp}/empty.log"
+      DRIVE2_LOG="${tmp}/empty.log" PERM_REVOKED_DUMP="${tmp}/empty.log"
+      APPOPS_DENIED_DUMP="${tmp}/empty.log" APPOPS_RESTORED_DUMP="${tmp}/empty.log"
+      DEVICE="emulator-5554" SYSTEM_SERVER_BEFORE="$1"
+      fail "ACT 1 never reached the cue." ) > "${tmp}/fail.out" 2>&1
+  }
+  local fail_case want_rc before after want_line not_line label
+  for fail_case in \
+    '75;43117|1;52981|2;B5-LANE-INFRA;B5-LANE-FAIL;a proved restart is infrastructure' \
+    '1;43117|1;43117|1;B5-LANE-FAIL;B5-LANE-INFRA;the same system_server is a product red' \
+    '1;;52981|2;B5-LANE-FAIL;B5-LANE-INFRA;a failure before ACT 1 is a product red'; do
+    IFS=';' read -r want_rc before after want_line not_line label <<<"${fail_case}"
+    rc=0; _run_fail "${before}" "${after}" || rc=$?
+    if ! grep -q "^${want_line}: " "${tmp}/fail.out" || grep -q "^${not_line}: " "${tmp}/fail.out" \
+       || ! grep -qF 'ACT 1 never reached the cue.' "${tmp}/fail.out" \
+       || grep -qE 'relay#planted|43117|52981' "${tmp}/fail.out"; then
+      rc="${rc}, without the ${want_line} line, the finding, or with an identity"
+    fi
+    checks=$(( checks + 1 ))
+    if [[ "${rc}" == "${want_rc}" ]]; then echo "  PASS fail(): ${label}"
+    else echo "  FAIL fail(): ${label} (want rc=${want_rc}, got ${rc})" >&2; fails=1; fi
+  done
+  # The read is taken before either act's drive.
+  local before_at drive_at
+  before_at="$(grep -nE '^SYSTEM_SERVER_BEFORE="\$\(read_system_server_identity "\$\{DEVICE\}"\)"$' "${BASH_SOURCE[0]}" | cut -d: -f1)" || true
+  drive_at="$(grep -nE '^[[:space:]]+flutter drive \\$' "${BASH_SOURCE[0]}" | head -n 1 | cut -d: -f1)" || true
+  rc=0
+  [[ "${before_at}" =~ ^[0-9]+$ && "${drive_at}" =~ ^[0-9]+$ ]] && (( before_at < drive_at )) || rc=1
+  _case "system_server is read once, before ACT 1's drive" 0 "${rc}"
 
   if (( fails != 0 )); then
     echo "run-b5-permission-revocation.sh --self-test: FAILED" >&2
@@ -2224,9 +2323,10 @@ mkdir -p "${LOGSCAN_REPORTS}"
 
 # The seal extras this lane's gates pass, in ONE place: its own fixed
 # coordinate (a value the harness names, which the logs must never carry) and
-# its line floors. BOTH gate calls pass this same array, because whichever runs
-# first is the one that seals the manifest and every later gate reuses what is
-# at the out path.
+# its line floors. The manifest is sealed with them ONCE, before the EXIT trap
+# is armed and anything is captured, and every later gate reuses it. A runner
+# killed at its cap never reaches a gate of its own, so without that seal the
+# lane's staging scan would seal one that lacks them, and could pass.
 #
 # A floor is what turns "the scan read an empty or truncated file and found
 # nothing" into rc 4 instead of a green, so it is sized to the part of a
@@ -2376,27 +2476,16 @@ cleanup() {
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }
-trap cleanup EXIT
-
-fail() {
-  echo "B5-LANE-FAIL: $*" >&2
-  echo "---- [b5] markers seen ----" >&2
-  grep -ahF '[b5] ' "${LOGCAT_FILE}" "${DRIVE1_LOG}" "${DRIVE2_LOG}" \
-    2>/dev/null | tail -60 >&2 \
-    || echo "(none — the drive target reached no checkpoint at all)" >&2
-  echo "---- permission state (revoked dump) ----" >&2
-  grep -aE 'ACCESS_(FINE|COARSE)_LOCATION' "${PERM_REVOKED_DUMP}" 2>/dev/null \
-    | sed 's/^/    /' >&2 || echo "(no revoked dump captured)" >&2
-  echo "---- app-op read-backs ----" >&2
-  cat "${APPOPS_DENIED_DUMP}" "${APPOPS_RESTORED_DUMP}" 2>/dev/null \
-    | sed 's/^/    /' >&2 || echo "(no appops dumps captured)" >&2
-  # Which providers the platform has and which are mocked; never the position
-  # (Security Rule 15 — the point is synthetic, and still a needle).
-  echo "---- emulator location providers ----" >&2
-  adb -s "${DEVICE}" shell dumpsys location 2>/dev/null | location_provider_names >&2 \
-    || echo "(dumpsys location unavailable)" >&2
+seal_rc=0
+logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA[@]}" || seal_rc=$?
+if (( seal_rc != 0 )); then
+  echo "ERROR: could not seal this lane's needle manifest (rc ${seal_rc}) — see the" \
+       "line(s) above; every gate would fail the same way, so nothing this run" \
+       "captures can be proven clean." >&2
   exit 1
-}
+fi
+
+trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # Relay access. `strfry scan` reads the LMDB directly, which is the only way
@@ -2764,7 +2853,7 @@ done
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
-if ! location_ready "${DEVICE}"; then
+if ! location_ready_after_gms_restart "${DEVICE}"; then
   echo "B5-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
   exit 75
 fi
@@ -2827,6 +2916,9 @@ echo "Phase 4/7 — capturing logcat and driving ACT 1..."
 adb -s "${DEVICE}" logcat -c || true
 adb -s "${DEVICE}" logcat -v threadtime > "${LOGCAT_FILE}" 2>&1 &
 LOGCAT_PID=$!
+
+# Which system_server runs both acts — what `fail()` compares.
+SYSTEM_SERVER_BEFORE="$(read_system_server_identity "${DEVICE}")"
 
 : > "${DRIVE1_LOG}"
 answer_broadcast_barrier 0 &

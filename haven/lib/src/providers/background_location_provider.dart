@@ -574,7 +574,7 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
   ref.onDispose(() => WidgetsBinding.instance.removeObserver(resumeReassert));
 
   // M7: the WorkManager catch-up floor (~15 min, receive-only, runs only
-  // while the FGS is dead); this call also stores its dispatcher. KEEP makes
+  // while the FGS is dead); this call also stores its dispatcher. UPDATE makes
   // it idempotent; every task start re-arms it too
   // (BackgroundLocationTaskHandler.onStart), because a run that reads the
   // user's Stop cancels it and this body may not run again in this isolate.

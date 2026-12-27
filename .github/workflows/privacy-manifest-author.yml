@@ -223,14 +223,16 @@ jobs:
                classify as a non_arb_claim.
             3. New proof. A test added under haven-core/tests/,
                haven-core/src/**/mod tests, haven/test/lints/ or
-               haven/test/security/, or a guard newly wired as a `run: bash
-               scripts/ci/<guard>.sh` step in
+               haven/test/security/, or a guard newly added as
+               scripts/ci/check_<name>.sh, which the guard registry
+               (scripts/ci/run_guards.sh) runs from
                .github/workflows/repo-guards.yml, that proves an invariant the
                manifest already carries: add it to that invariant's tests[] or
-               guards[]. A guard whose only appearance in repo-guards.yml is
-               `--self-test` proves its own fixtures and nothing about this
-               repository — do not cite it as proof unless you name the
-               enforcing workflow with the `#workflow=` suffix.
+               guards[]. A guard that scripts/ci/guards.manifest runs only as
+               its `--self-test` here (enforce-elsewhere) proves its own
+               fixtures and nothing about this repository — do not cite it as
+               proof unless you name the enforcing workflow with the
+               `#workflow=` suffix.
             4. Status raised. An invariant marked "ratcheted" whose residual is
                now actually held, and which now cites a real enforcing test or
                guard, may be raised to "enforced".

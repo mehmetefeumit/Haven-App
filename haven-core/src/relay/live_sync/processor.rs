@@ -291,7 +291,6 @@ struct EoseCoverage {
 
 /// One REQ's coverage: who owes an `EOSE`, who has sent one, the `since`
 /// each relay was asked from, and when the REQ was first issued.
-#[derive(Debug)]
 struct Coverage {
     expected: HashSet<RelayUrl>,
     seen: HashSet<RelayUrl>,

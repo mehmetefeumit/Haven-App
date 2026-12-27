@@ -8,7 +8,9 @@
 # emulator; both share resume-lane-lib.sh.
 #
 # Legs, each over the state the one before it left:
-#   setup  as job A's, then "Allow all the time" granted.
+#   setup  as job A's, then "Allow all the time" granted and both jobs' first
+#          runs since the drive's task start over, so K's kill cannot land
+#          between a run's end and WorkManager's registration of its next job.
 #   K      the battery-optimisation exemption granted, the app process killed
 #          with SIGKILL as a low-memory kill would: the system restarts the
 #          sticky service, which passes the gate and publishes. The host's
@@ -276,7 +278,7 @@ run_self_test() {
   fi
   rl_order "${body}" "job B runs setup K S reopen N reopen W W2 reopen C, each leg's steps in order" \
     'relay_syn_arm setup' 'install_fresh "${DEVICE}" "${apk}"' 'drive_target "${apk}" "${TARGET_SETUP}"' \
-    'grant_background setup' \
+    'REOPENED_AT="$(guest_epoch)"' 'grant_background setup' 'wait_for_start_runs_over setup' \
     '=== K:' 'syn_before="$(relay_syns)"' 'become_root K' 'start_logcat "${K_LOG}"' 'expect_resumed K ' \
     '(( syn_after > syn_before ))' 'advance_clock K ' \
     'force_run_job K 1 log_has "${K_LOG}" "${MARK_CATCHUP_FGS_SKIP}" "${MARK_CI_LOOPBACK}"' \
@@ -363,7 +365,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses, gates a leg's capture beside the setup's and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, prints a failure's resume state in fixed tokens, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each neither queued nor running and held to run later, whatever its id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses, gates a leg's capture beside the setup's and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, prints a failure's resume state in fixed tokens, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, setup ending only once both jobs' first runs since the drive's start have ended, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each neither queued nor running and held to run later, whatever its id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -451,9 +453,15 @@ main() {
   grant_perms
   start_logcat "${LOG_DIR}/logcat.setup.log"
   drive_target "${apk}" "${TARGET_SETUP}" "${LOG_DIR}/drive.setup.log"
+  REOPENED_AT="$(guest_epoch)"
   grep -aqF -- "${MARK_ARMED}" "${LOG_DIR}/drive.setup.log" || fail "setup: the drive never armed the service."
   service_foreground || fail "setup: the service is not running after the drive."
   grant_background setup
+  # A SIGKILL after WorkManager cancels a finished run's job and before it
+  # registers the next leaves that work with no job, which nothing re-registers
+  # in the restarted process (runs 50846762331, 51880956028: no catch-up job
+  # for all of K's 120 s; docs/E2E_TROUBLESHOOTING.md failure mode 33, S5).
+  wait_for_start_runs_over setup
 
   echo "=== K: the process killed, battery optimisation off ==="
   adb -s "${DEVICE}" shell cmd deviceidle whitelist "+${PKG}" >/dev/null 2>&1 \

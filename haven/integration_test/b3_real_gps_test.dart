@@ -92,6 +92,18 @@
 ///     reported publishing to `n>=1` circle(s).
 ///   * [kPeerDecryptMarker] — the PEER decrypted a location from Alice whose
 ///     coordinates match the injected point. This is the lane's deliverable.
+///   * [kAwaitingStreamLossMarker], [kStreamLostMarker] and
+///     [kStreamRecoveredMarker] — the stream-loss leg below.
+///
+/// ## The stream-loss leg
+///
+/// Last, with the map still mounted, the shell takes the `fused` provider away
+/// and gives it back, which reaches the app as the same `onProviderDisabled` a
+/// death of the process serving it does (docs/E2E_TROUBLESHOOTING.md, failure
+/// mode 19). The map's stream must report the loss and then deliver a fix
+/// again, with nothing in this file helping it: [StreamLossWatch] reads
+/// `locationStreamProvider`, which no one-shot feeds, and after the cue this
+/// target only pumps the frames a visible app draws by itself.
 ///
 /// [fake]: e2e/_lib/fake_location_service.dart
 library;
@@ -137,6 +149,7 @@ import 'e2e/_lib/fake_location_service.dart'
     show aliceFakeLatitude, aliceFakeLongitude;
 import 'e2e/_lib/pump_helpers.dart' show pumpUntilFound, waitUntilAsync;
 import 'e2e/_lib/scenario_harness.dart' show ScenarioHarness;
+import 'e2e/_lib/stream_loss_watch.dart' show StreamLossWatch;
 import 'e2e/_lib/synthetic_user.dart' show DecryptedCoords, SyntheticUser;
 import 'e2e/_lib/test_relay.dart' show defaultStrfryUrl;
 import 'e2e/_lib/test_user.dart' show TestUser, aliceSeed;
@@ -154,6 +167,17 @@ const String kPublishedMarker = '[b3] PUBLISHED';
 /// Verbatim marker printed once the PEER has decrypted a location from Alice
 /// whose coordinates match the injected fix. The lane's deliverable.
 const String kPeerDecryptMarker = '[b3] PEER_DECRYPT_MATCH';
+
+/// Verbatim cue for the shell to take the `fused` provider away: the map's
+/// position stream has just delivered.
+const String kAwaitingStreamLossMarker = '[b3] AWAITING_STREAM_LOSS';
+
+/// Verbatim marker printed when that stream reports the loss.
+const String kStreamLostMarker = '[b3] STREAM_LOST';
+
+/// Verbatim marker printed once that stream has delivered a matching fix after
+/// the loss.
+const String kStreamRecoveredMarker = '[b3] STREAM_RECOVERED';
 
 /// Latitude injected into the emulator by the shell, baked in at build time.
 ///
@@ -182,6 +206,12 @@ const Duration _fixWaitTimeout = Duration(seconds: 150);
 
 /// How long the peer is given to observe and decrypt Alice's kind-445.
 const Duration _peerDecryptTimeout = Duration(seconds: 120);
+
+/// How long each step of the stream-loss leg is given: the re-subscribed
+/// stream's first fix, the shell's removal of the provider, and the recovery.
+/// The recovery is the longest: the app re-listens `kStreamErrorRearmDelay`
+/// after a fault, at most three times, and a GNSS session has to start.
+const Duration _streamLossStepTimeout = Duration(seconds: 60);
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -516,6 +546,47 @@ void main() {
       // harness-log-ok: runner-grepped marker constant
       debugPrint('$kPeerDecryptMarker withinTolerance=true');
 
+      // --- THE STREAM-LOSS LEG (see the library doc).
+      final watch = StreamLossWatch(
+        container,
+        onLost: () => debugPrint(kStreamLostMarker),
+      );
+      // A frame per poll: Riverpod rebuilds an invalidated provider in one,
+      // and this binding draws none by itself.
+      Future<void> pumpUntil(
+        bool Function() condition, {
+        required String description,
+      }) => waitUntilAsync(
+        () async {
+          await tester.pump();
+          return condition();
+        },
+        description: description,
+        timeout: _streamLossStepTimeout,
+        pollInterval: const Duration(milliseconds: 500),
+      );
+      await pumpUntil(
+        () => watch.live,
+        description: 'the re-subscribed map stream delivered a fix',
+      );
+      debugPrint(kAwaitingStreamLossMarker);
+      await pumpUntil(
+        () => watch.lost,
+        description: 'the map stream reported the loss of its provider',
+      );
+      await pumpUntil(
+        () {
+          final fix = watch.fixAfterLoss;
+          return fix != null &&
+              (fix.latitude - expectedLat).abs() <= tolerance &&
+              (fix.longitude - expectedLon).abs() <= tolerance;
+        },
+        description: 'the map stream delivered the injected point again '
+            'after the loss',
+      );
+      watch.close();
+      debugPrint('$kStreamRecoveredMarker withinTolerance=true');
+
       // Best-effort teardown. Failures here are not evidence about B3.
       try {
         await bob.dispose();
@@ -524,6 +595,6 @@ void main() {
         // Ignored deliberately.
       }
     },
-    timeout: const Timeout(Duration(minutes: 8)),
+    timeout: const Timeout(Duration(minutes: 10)),
   );
 }

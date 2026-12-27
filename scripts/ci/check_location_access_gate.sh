@@ -19,7 +19,7 @@
 # The unit tests cover the behaviour, but a reorder can be made to pass them
 # by weakening a stub, and the ordering is not something a reader of a diff
 # hunk can see. Hence a source-level gate, per CLAUDE.md's rule that privacy
-# boundaries get a grep guard as a step in repo-guards.yml.
+# boundaries get a grep guard among the repo guards.
 #
 # Checks (all over a COMMENT-STRIPPED view, so prose describing a rule can
 # never satisfy the rule):

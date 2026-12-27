@@ -389,11 +389,10 @@ exist:
   earlier push whose run went red is the baseline every later push is compared
   with.
 * **The pre-commit hook does not run this gate.** `scripts/ci/run_source_guards.sh`
-  derives its list from `repo-guards.yml` by matching argument-less
-  `bash scripts/ci/check_*.sh` steps, and this gate's invocation always carries a
-  flag (`--baseline-ref` / `--no-ratchet`), so it is excluded along with the
-  `--self-test`-only steps. That is deliberate — the ratchet needs a baseline
-  fetch, which is not a pre-commit-shaped operation — but it means the headline
+  runs the guard registry's `--fast` rows, and `scripts/ci/guards.manifest`
+  marks this gate `network`, so it is excluded along with the self-tests. That
+  is deliberate — the ratchet needs a baseline fetch, which is not a
+  pre-commit-shaped operation — but it means the headline
   gate is first evaluated in CI. Run `scripts/ci/check_privacy_invariants.sh`
   by hand after touching privacy copy or the manifest.
 * **The weekly Manifest Author's pull request gets no CI.** It is opened with

@@ -83,7 +83,7 @@
 # gate before it is echoed, and the workflow scans it again before upload.
 #
 # Usage:
-#   run-photo-ui-scenario.sh <integration_test target>   env as run-single-avd-scenario.sh
+#   run-photo-ui-scenario.sh <integration_test target>[=<apk>]   env as run-single-avd-scenario.sh
 #   run-photo-ui-scenario.sh --self-test
 
 set -euo pipefail

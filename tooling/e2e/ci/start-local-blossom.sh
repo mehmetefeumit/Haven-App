@@ -16,6 +16,8 @@
 # Usage:
 #   start-local-blossom.sh <port> [--profile primal|reference] [--cdn-port N] [--control]
 #     (defaults: port 3000, profile reference)
+#   HAVEN_E2E_PREBUILT=1 uses the binary already in target/release
+#   (`lane.sh prepare` installs it) and builds none.
 #
 # One instance per port: the PID and log files are keyed by it
 # (/tmp/haven-local-blossom-<port>.{pid,log}, read by stop-local-blossom.sh),
@@ -47,9 +49,14 @@ readonly READY_SECS=30
 
 bash "${SCRIPT_DIR}/stop-local-blossom.sh" "${PORT}" >/dev/null 2>&1 || true
 
-echo "Building host-native blossom server (release)..."
-cargo build --release --manifest-path "${CRATE_DIR}/Cargo.toml"
 readonly BIN="${CRATE_DIR}/target/release/haven-local-blossom"
+if [[ "${HAVEN_E2E_PREBUILT:-}" == 1 ]]; then
+  # The binary `lane.sh prepare` installed.
+  [[ -x "${BIN}" ]] || { echo "ERROR: HAVEN_E2E_PREBUILT=1 but ${BIN} is not there" >&2; exit 2; }
+else
+  echo "Building host-native blossom server (release)..."
+  cargo build --release --manifest-path "${CRATE_DIR}/Cargo.toml"
+fi
 
 echo "Starting blossom server on 127.0.0.1:${PORT} (${args[*]:2})..."
 nohup "${BIN}" "${args[@]}" >"${LOG_FILE}" 2>&1 &

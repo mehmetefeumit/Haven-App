@@ -75,7 +75,7 @@ pub const PROFILE_MISS_BACKOFF_SECS: &[i64] = &[30, 120, 480, 1_800];
 ///
 /// Produced only by [`CircleStorage::cached_profile_views`], whose whole reason
 /// to exist is to resolve all three under a single connection lock.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CachedProfileView {
     /// The cached kind-0 row, or an `Unknown` placeholder when none is stored.
     pub profile: CachedProfile,
