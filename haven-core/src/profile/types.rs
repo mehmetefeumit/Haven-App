@@ -21,9 +21,21 @@ use crate::directory::sanitize_display_name;
 /// round-tripping every unknown field through `Metadata.custom`
 /// (`#[serde(flatten)]`), so an edit-republish never drops metadata written by
 /// another client.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProfileMetadata {
     inner: Metadata,
+}
+
+/// Every field is its author's own words or a URL they chose, so only which of
+/// the shown ones are set renders (Rule 15).
+impl fmt::Debug for ProfileMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileMetadata")
+            .field("has_name", &self.resolve_display_name().is_some())
+            .field("has_about", &self.about().is_some())
+            .field("has_picture", &self.picture().is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProfileMetadata {
@@ -166,7 +178,7 @@ impl ProfileState {
 }
 
 /// A cached profile row, keyed by pubkey (hex) — never by circle/group.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CachedProfile {
     /// Lowercase hex of the profile owner's Nostr pubkey.
     pub pubkey_hex: String,
@@ -220,7 +232,7 @@ impl fmt::Debug for ProfilePicture {
 /// string) means "clear this field". [`crate::profile::merge::merge_edits`]
 /// applies these against the freshest fetched metadata so unknown fields (and
 /// untouched known fields) are preserved on republish.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProfileEdits {
     /// New `display_name`, or clear when `Some("")`.
     pub display_name: Option<String>,
@@ -230,10 +242,63 @@ pub struct ProfileEdits {
     pub picture: Option<String>,
 }
 
+/// Presence only: the name and the about are the user's own words, and the
+/// picture URL embeds the photo's hash and names its server (Rule 15).
+impl fmt::Debug for ProfileEdits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileEdits")
+            .field("has_display_name", &self.display_name.is_some())
+            .field("has_about", &self.about.is_some())
+            .field("has_picture", &self.picture.is_some())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nostr::JsonUtil;
+
+    #[test]
+    fn profile_metadata_debug_redacts_every_field() {
+        let md = md_from(
+            r#"{"name":"quietwanderer","display_name":"Quiet Wanderer","about":"off grid near the lake","picture":"https://blossom.example.org/a1b2c3d4e5f6.jpg","nip05":"wanderer@example.net","lud16":"wanderer@wallet.example.com","website":"https://wanderer.example.io"}"#,
+        );
+        crate::assert_debug_redacted!(
+            md,
+            "ProfileMetadata",
+            &[
+                "quietwanderer",
+                "Quiet Wanderer",
+                "off grid near the lake",
+                "blossom.example.org",
+                "wanderer@example.net",
+                "wallet.example.com",
+                "wanderer.example.io",
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_edits_debug_redacts_every_field() {
+        const PICTURE: &str =
+            "https://blossom.example.org/0f5e7a3d9c1b2e4f6a8d0c2b4e6f8a1c3d5e7f9b1d3f5a7c9e1b3d5f7a9c1e3d.jpg";
+        let edits = ProfileEdits {
+            display_name: Some("Quiet Wanderer".to_owned()),
+            about: Some("off grid near the lake".to_owned()),
+            picture: Some(PICTURE.to_owned()),
+        };
+        crate::assert_debug_redacted!(
+            edits,
+            "ProfileEdits",
+            &[
+                "Quiet Wanderer",
+                "off grid near the lake",
+                PICTURE,
+                "blossom.example.org"
+            ]
+        );
+    }
 
     fn md_from(json: &str) -> ProfileMetadata {
         ProfileMetadata::from_metadata(Metadata::from_json(json).expect("valid json"))

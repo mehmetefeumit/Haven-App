@@ -235,7 +235,7 @@ async fn rebuild_ended(client: &Client) -> Vec<RelayUrl> {
 /// mutated set would shift `build_relay_set_subscriptions`' positional sub-id
 /// indices and orphan live REQs. The sub-id is frozen here and reused for the
 /// whole session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct LiveGroupSub {
     /// The subscription id this REQ was issued under (stable for the session).
     sub_id: SubscriptionId,
@@ -249,7 +249,7 @@ struct LiveGroupSub {
 /// The retained live session model: every live group REQ plus the inbox REQ, so
 /// [`LiveSyncCore::resume_after_background`] and the delta ops re-anchor / mutate
 /// the CURRENT set (never the stale start-time set).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ActiveSession {
     /// The live group REQs (base buckets + dynamic singletons).
     group_subs: Vec<LiveGroupSub>,
@@ -826,8 +826,7 @@ impl SubscribeCtx<'_> {
             .await
             .register_group(relays, sub_id, &group_ids);
         for hex in group_ids_hex {
-            self.processor.forget_caught_up(hex);
-            self.processor.note_subscription_opened(hex, now);
+            self.processor.reopen_generation(hex, now);
         }
         // One silence window per REQ ENDPOINT, so a single-relay repair re-seeds
         // only the relay it re-subscribed and the bucket's other relays keep
@@ -911,8 +910,7 @@ impl SubscribeCtx<'_> {
             // redeems one, once what the REQ's replay still held is taken in.
             flush_stored(self.processor, Some(sub_id)).await;
             for hex in group_ids_hex {
-                self.processor.note_caught_up(hex);
-                let _ = self.processor.note_end_of_stored_events(hex);
+                let _ = self.processor.redeem_end_of_stored_events(hex);
             }
             self.processor.request_drive();
         }
@@ -4601,8 +4599,7 @@ impl RepairPlane {
         // the `since` below is derived from (see `register_and_subscribe`):
         // until this REQ's own end of stored events, the circle is not caught
         // up.
-        self.processor.forget_caught_up(&hex);
-        self.processor.note_subscription_opened(&hex, now);
+        self.processor.reopen_generation(&hex, now);
 
         let (ctx, hexes) = (self.ctx(), std::slice::from_ref(&hex));
         let since = ctx.bucket_since(hexes, SubscribePhase::Initial, now);
@@ -5245,8 +5242,7 @@ async fn release_silent_relays(
             processor.restart_eose_wait(&key.sub_id);
         } else if processor.release_from_coverage(&key) {
             for hex in &sub.group_ids_hex {
-                processor.note_caught_up(hex);
-                let _ = processor.note_end_of_stored_events(hex);
+                let _ = processor.redeem_end_of_stored_events(hex);
             }
             advanced = true;
         }
@@ -8143,9 +8139,36 @@ mod tests {
     /// A recording `QueryPolicy`: keeps every REQ filter a relay was asked to
     /// serve, in arrival order, so a test can assert what the relay ACTUALLY saw
     /// rather than what the session believes it sent.
-    #[derive(Debug, Default)]
+    #[derive(Default)]
     struct RecordingQueries {
         seen: Arc<StdMutex<Vec<Filter>>>,
+    }
+
+    /// `QueryPolicy` needs a `Debug`; a test failure is a CI log, and a filter
+    /// names authors and circles (Rule 15).
+    impl std::fmt::Debug for RecordingQueries {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RecordingQueries").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn recording_queries_debug_redacts_the_recorded_filters() {
+        let author = nostr::Keys::generate().public_key();
+        let policy = RecordingQueries::default();
+        policy
+            .handle()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Filter::new().author(author).custom_tag(
+                nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+                "c0ffee11c0ffee11c0ffee11c0ffee11",
+            ));
+        crate::assert_debug_redacted!(
+            policy,
+            "RecordingQueries",
+            &[&author.to_hex(), "c0ffee11c0ffee11c0ffee11c0ffee11"]
+        );
     }
 
     impl RecordingQueries {

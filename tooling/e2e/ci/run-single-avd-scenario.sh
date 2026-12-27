@@ -9,9 +9,10 @@
 # directly via the Rust FFI. There is no multi-AVD coordination,
 # no swap tuning, and no parallel `flutter drive` orchestration.
 #
-# Phase 1 — obtain the test APK (use the workflow's pre-built
-#                                /tmp/scenario.apk if present, else
-#                                `flutter build apk` for local runs)
+# Phase 1 — obtain the test APK (the one named after the scenario, else the
+#                                workflow's pre-built /tmp/scenario.apk if
+#                                present, else `flutter build apk` for local
+#                                runs)
 # Phase 2 — `adb install`           (install_fresh: install on the device,
 #                                   then flush its broadcasts — see
 #                                   app-install-lib.sh)
@@ -46,7 +47,7 @@
 # invocation avoids that.
 #
 # Usage:
-#   bash tooling/e2e/ci/run-single-avd-scenario.sh <scenario-file>
+#   bash tooling/e2e/ci/run-single-avd-scenario.sh <scenario-file>[=<apk>]
 #
 # Required env (set by the workflow before invoking this script):
 #   HAVEN_E2E_RELAY  WebSocket URL of the strfry relay (e.g.
@@ -182,6 +183,15 @@ is_connect_flake() {
   return 0
 }
 
+# stage_named_apk <scenario>[=<apk>] <dest> — an APK named with the scenario is
+# the one to drive. A missing one is refused, or the local build below would
+# stand in for it.
+stage_named_apk() {
+  [[ "$1" == *=* ]] || return 0
+  [[ -s "${1#*=}" ]] || { echo "ERROR: no APK at '${1#*=}' for ${1%%=*}" >&2; return 2; }
+  cp "${1#*=}" "$2"
+}
+
 # log_privacy_gate <needle-dir> <logcat> <drive-final> <drive-full> — the gate
 # every captured log passes BEFORE anything echoes or uploads it: one call into
 # logscan-gate.sh over the logcat, the final-attempt drive slice and the full
@@ -208,31 +218,13 @@ is_connect_flake() {
 # multi-target orchestrator seals first, and its manifest is the one reused.
 log_privacy_gate() {
   local needle_dir="$1" logcat="$2" drive_final="$3" drive_full="$4"
-  local profile="${HAVEN_LOGSCAN_PROFILE:-}" endpoint
+  local profile="${HAVEN_LOGSCAN_PROFILE:-}" arg
   if [[ -z "${profile}" ]]; then
     if [[ -n "${WIRE_UPSTREAM:-}" ]]; then profile=proxy; else profile=host; fi
   fi
-  local -a extra=(--floor drive=18) endpoints=()
-  if [[ "${profile}" == proxy ]]; then
-    extra+=(--expect pubkey=3 --expect coordinate=4 --expect circle_name=1
-            --expect petname=1 --expect nostr_group_id=1 --expect mls_group_id=1
-            --expect event_id=3)
-  fi
-  IFS=',' read -r -a endpoints <<<"${HAVEN_E2E_RELAY_2:-},${HAVEN_E2E_BLOSSOM_URLS:-},${HAVEN_E2E_PROFILE_RELAYS:-},${HAVEN_E2E_LOCATION_RELAY:-},${HAVEN_E2E_GATED_INBOX_RELAY:-},${HAVEN_E2E_GATED_STORE_PROBE:-},${HAVEN_E2E_DISCOVERY_RELAY:-}"
-  for endpoint in "${endpoints[@]}"; do
-    [[ -z "${endpoint}" ]] || extra+=(--exempt-endpoint "${endpoint}")
-  done
-  # The recorder's log, scanned before upload, names every route it binds as
-  # `ws://127.0.0.1:<port>` and every upstream it forwards to, and the location
-  # relay, the gated inbox relay's two routes and the discovery relay are
-  # routes of their own.
-  if [[ -n "${WIRE_UPSTREAM:-}" ]]; then
-    for endpoint in "${HAVEN_E2E_LOCATION_RELAY:-}" "${HAVEN_E2E_GATED_INBOX_RELAY:-}" \
-                    "${HAVEN_E2E_GATED_STORE_PROBE:-}" "${HAVEN_E2E_DISCOVERY_RELAY:-}"; do
-      [[ -z "${endpoint}" ]] || extra+=(--exempt-endpoint "ws://127.0.0.1:${endpoint##*:}")
-    done
-    [[ -z "${WIRE_GATED_UPSTREAM:-}" ]] || extra+=(--exempt-endpoint "${WIRE_GATED_UPSTREAM}")
-  fi
+  local -a extra=(--floor drive=18)
+  # The declaration floors and the endpoints (logscan-gate.sh).
+  while IFS= read -r arg; do extra+=("${arg}"); done < <(logscan_android_seal_args "${profile}")
   logscan_gate "${profile}" "${needle_dir}" ${extra[@]+"${extra[@]}"} -- \
     --sink "logcat=${logcat}" \
     --sink "drive=${drive_final},${drive_full}" \
@@ -1097,7 +1089,7 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
   cp "${tmp}/host-printed.full.drive.log" "${tmp}/host-printed.final.drive.log"
   printed_full="$(grep -cE "${host_printed_re}" "${tmp}/host-printed.full.drive.log" || true)"
   printed_final="$(grep -cE "${host_printed_re}" "${tmp}/host-printed.final.drive.log" || true)"
-  drive_floor="$(sed -n -E 's/^  local -a extra=\(--floor drive=([0-9]+)\) endpoints=\(\)$/\1/p' "${BASH_SOURCE[0]}")"
+  drive_floor="$(sed -n -E 's/^  local -a extra=\(--floor drive=([0-9]+)\)$/\1/p' "${BASH_SOURCE[0]}")"
   if (( printed_final != 9 || printed_full != 9 )); then
     echo "SELF-TEST FAIL (9d drive floor): the two slices carry ${printed_final} and" \
          "${printed_full} host-printed line(s), not the 9 each every complete" \
@@ -1110,6 +1102,31 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
          "two gated slices. A drive floor is calibrated to those lines alone; a" \
          "higher one is a transcript's length, which device chatter sets (CI run" \
          "41322563075). 'A test ran' is the scanner's proof_of_run, not this number." >&2
+    fail=1
+  fi
+
+  # (9e) An APK named with the scenario replaces whatever is staged; a missing or
+  #      empty one is refused and leaves it alone; no name touches nothing.
+  local staged="${tmp}/staged.apk" named="${tmp}/named.apk" spec want_rc want_apk
+  printf 'named' > "${named}"
+  : > "${tmp}/empty.apk"
+  while IFS='|' read -r spec want_rc want_apk; do
+    printf 'old' > "${staged}"
+    rc=0
+    stage_named_apk "${spec}" "${staged}" 2>/dev/null || rc=$?
+    if (( rc != want_rc )) || [[ "$(cat "${staged}")" != "${want_apk}" ]]; then
+      echo "SELF-TEST FAIL (9e): '${spec}' ended ${rc} with '$(cat "${staged}")' staged" >&2
+      fail=1
+    fi
+  done <<EOF
+integration_test/a.dart=${named}|0|named
+integration_test/a.dart=${tmp}/absent.apk|2|old
+integration_test/a.dart=${tmp}/empty.apk|2|old
+integration_test/a.dart|0|old
+EOF
+  # Without the call, the local build would stand in for the named APK in silence.
+  if ! grep -qxF 'stage_named_apk "$1" "${APK}" || exit 2' "${BASH_SOURCE[0]}"; then
+    echo "SELF-TEST FAIL (9e): the script no longer stages the APK its scenario names" >&2
     fail=1
   fi
 
@@ -1229,11 +1246,11 @@ fi
 rm -f /tmp/adb-logcat.log /tmp/flutter-drive*.log "${LOGSCAN_CONTAINED_MARK}"
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <scenario-file>  |  $0 --self-test" >&2
+  echo "Usage: $0 <scenario-file>[=<apk>]  |  $0 --self-test" >&2
   exit 2
 fi
 
-readonly SCENARIO_FILE="$1"
+readonly SCENARIO_FILE="${1%%=*}"
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://10.0.2.2:7777}"
 readonly DEVICE="emulator-5554"
 readonly APK="/tmp/scenario.apk"
@@ -1271,6 +1288,8 @@ if [[ ! -f "${SCAN_LOGS}" ]]; then
 fi
 
 cd "${HAVEN_DIR}"
+
+stage_named_apk "$1" "${APK}" || exit 2
 
 # -----------------------------------------------------------------
 # Logcat capture — runs from the moment we have a device until the

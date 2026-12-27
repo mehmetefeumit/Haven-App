@@ -48,8 +48,9 @@
 # ---------------------------------------------------------------------------
 # The guards themselves, their pinned expectation files, and the workflows that
 # wire them. `check_privacy_invariants.sh` verifies that every CITED guard is
-# still a step in repo-guards.yml — but only for guards the manifest cites, and
-# only while this workflow file is what CI runs.
+# still an enforcing row of the guard registry that repo-guards.yml runs — but
+# only for guards the manifest cites, and only while this workflow file is what
+# CI runs.
 #
 # `/scripts/` rather than `/scripts/ci/`: `scripts/build_release.sh` sits beside
 # that directory and is the only thing that forces `--obfuscate

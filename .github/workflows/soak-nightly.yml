@@ -4,7 +4,7 @@
 # Each slot is one call of soak-core.yml's nightly job with its own `slot` and
 # `seed`. The seeds come from scripts/ci/soak_seed.sh, the one definition of
 # `0x + sha256("<profile>|<date>|<slot>")[:16]`, where the date is the RUN's
-# `created_at` — so a re-run of a slot (rerun-runner-losses.yml) repeats the
+# `created_at` — so a re-run of a slot repeats the
 # same experiment rather than running the next day's. Four slots are four
 # repeats of every nightly arm over four schedules; the issue filer attributes a
 # red to its slot because the `core` job's `name:` carries it.
@@ -156,7 +156,7 @@ jobs:
   # refuses. Inline jq with no fixture of its own is how run 36375782567's
   # compose step died on a program that does not compile.
   #
-  # A runner-loss re-run of a slot (rerun-runner-losses.yml) re-runs this job
+  # A person's re-run of a slot the runner lost re-runs this job
   # too, since it depends on `core`; attempt 1 may already have filed that slot
   # as `no-verdict` (OQ-I). A slot re-run green files nothing on attempt 2, so
   # that issue stays uncommented and stale; every key still red is

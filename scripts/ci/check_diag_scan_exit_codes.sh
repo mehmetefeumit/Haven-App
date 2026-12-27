@@ -54,9 +54,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # A redirect INTO the marker, so an upload `path:` naming one is not a write.
 readonly LEAK_RE='>[[:space:]]*[^[:space:]]*_LEAK[.]txt'
 readonly UNSCANNABLE_RE='>[[:space:]]*[^[:space:]]*_UNSCANNABLE[.]txt'
-# The seven Android scenario lanes' "Capture host + emulator diagnostics" steps.
-# A floor, not an equality: a new lane with the same step is welcome.
-readonly MIN_STEPS=7
+# The six Android scenario lanes' "Capture host + emulator diagnostics" steps;
+# a manifest lane's are `lane.sh finish`'s, whose codes lane.sh --self-test
+# (5b) holds. A floor, not an equality: a new lane with the same step is welcome.
+readonly MIN_STEPS=6
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }

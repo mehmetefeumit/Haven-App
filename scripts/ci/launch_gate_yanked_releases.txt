@@ -8,5 +8,7 @@
 # (tooling/e2e/ci/launch-gate-previous-apk.sh) honours `android` and `all`,
 # the iOS gate `ios` and `all`, so a release broken on one platform stays the
 # other's upgrade source. Both gates refuse the whole list when any line is
-# not in this shape.
+# not in this shape. An iOS launch that never came up, with no crash report, is
+# no reason to list a release unless a re-run repeats it (docs/LAUNCH_GATE.md
+# "A launch that never came up").
 v0.1.14 android crashes at every process start: R8 under AGP 9 stripped WorkDatabase_Impl.<init>() (CI run 43588108447)

@@ -63,7 +63,7 @@
 # uninstall between targets, and a device clock 70 days in the past would
 # corrupt every other target's timing assumptions on the same runner.
 #
-# # Architecture mirrors e2e-clock-skew.yml / e2e-real-gps.yml
+# # Architecture mirrors e2e-real-gps.yml
 #
 # Same single-AVD, build-before-boot design (the multi-GB Rust-NDK + Gradle
 # peak must never coincide with a resident emulator;
