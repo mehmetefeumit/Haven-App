@@ -129,6 +129,10 @@ fn usable_relays(named: Vec<String>) -> Vec<String> {
 /// stored row as ancient — mass-retiring rows that are seconds old. Saturating
 /// to `0` instead makes a pre-epoch clock retire NOTHING, which is the direction
 /// a clock this broken should fail in.
+fn leave_secs(at_ms: u64) -> i64 {
+    i64::try_from(at_ms / 1_000).unwrap_or(i64::MAX)
+}
+
 fn now_secs() -> u64 {
     u64::try_from(crate::util::unix_now_secs()).unwrap_or(0)
 }
@@ -2500,8 +2504,6 @@ impl CircleManager {
             return Ok(false);
         }
         self.storage.clear_leave_intent(group_id)?;
-        // A hand-over kept for a leave not yet marked carries it on too.
-        self.storage.forget_leave_successor(group_id)?;
         Ok(true)
     }
 
@@ -2670,8 +2672,8 @@ impl CircleManager {
             }
             Err(e) => return Err(CircleError::from_session(map_mls_err(e))),
         };
-        // `being_left` read no leave above: what can be left to end is the
-        // hand-over kept for one.
+        // `being_left` read no leave above but one that may still wait for
+        // its hand-over.
         self.end_earlier_leave(rx, &group_id)?;
         self.end_accepts(&group_id, Some(&offer.welcome_id))?;
         let (circle, membership) =
@@ -2785,10 +2787,14 @@ impl CircleManager {
         Ok(offers)
     }
 
-    /// Whether a leave of the circle was asked for on this device: the row's
-    /// leave mark or MDK's own. A store that cannot say reads as leaving.
+    /// Whether a leave of the circle this device asked for is past taking
+    /// back: the row's leave mark or MDK's own request. One that still waits
+    /// for its hand-over is not, and a later accept ends it
+    /// ([`Self::end_earlier_leave`]). A store that cannot say reads as
+    /// leaving.
     fn being_left(&self, rx: &Receive<'_>, group_id: &GroupId) -> bool {
-        !matches!(self.storage.has_leave_intent(group_id), Ok(false))
+        let waits = matches!(self.storage.leave_successor(group_id), Ok(Some(_)));
+        (!waits && !matches!(self.storage.has_leave_intent(group_id), Ok(false)))
             || !matches!(rx.leave_in_progress(group_id), Ok(false))
     }
 
@@ -5318,8 +5324,7 @@ impl CircleManager {
 
     // ---------- Leave ----------
 
-    /// Leaves the circle, or carries on a leave asked earlier, in one full
-    /// hold: see [`Self::leave_in`].
+    /// The user's press of Leave, in one full hold: see [`Self::leave_in`].
     ///
     /// # Errors
     ///
@@ -5338,10 +5343,7 @@ impl CircleManager {
         let outcome = self.leave_in(&mut d, group, now_ms).await;
         // A leave that was refused, and that nothing carries on, takes no
         // consent with it.
-        if outcome.is_err()
-            && matches!(self.storage.has_leave_intent(group), Ok(false))
-            && matches!(self.storage.leave_successor(group), Ok(None))
-        {
+        if outcome.is_err() && matches!(self.storage.has_leave_intent(group), Ok(false)) {
             for (gift_wrap_id, inviter) in &ended {
                 let _ = self.storage.record_accept_intent(gift_wrap_id, inviter);
             }
@@ -5355,26 +5357,27 @@ impl CircleManager {
 
     /// One step of the circle's leave, in the hold `d`.
     ///
-    /// A row marked leaving carries on through [`Publishing::resume_leave`].
-    /// Otherwise the leave is planned from the roster: a sole admin with
-    /// other members hands the circle over first
-    /// ([`Publishing::hand_over_and_leave`]), and the successor is kept
-    /// before anything is asked of MDK, so a restart before the leave is
-    /// marked asks the same hand-over again; anyone else leaves through
-    /// [`Publishing::leave`]; and a circle the engine holds no group for
-    /// ends here. [`LeaveStatus::Pending`] is a leave to ask again, never
-    /// one that is done. When the leave ends, the group's MLS state is
-    /// forgotten in the same hold ([`Self::forget_left_groups`]).
+    /// A circle the engine holds no group for ends here. A leave MDK was
+    /// asked for carries on through
+    /// [`Publishing::resume_leave`]. Any other is planned from the roster: a
+    /// sole admin with other members hands the circle over first
+    /// ([`Publishing::hand_over_and_leave`]), and anyone else leaves through
+    /// [`Publishing::leave`]; either marks the leave before it asks MDK
+    /// anything. [`LeaveStatus::Pending`] is a leave to ask again, never one
+    /// that is done. When the leave ends, the group's MLS state is forgotten
+    /// in the same hold ([`Self::forget_left_groups`]).
     ///
-    /// A leave not yet marked that fails is not carried on: its successor
-    /// is forgotten in the same call, unless the hand-over it asked for
-    /// stands ([`Self::hand_over_stands`]), which a later drive finishes.
+    /// A press whose hand-over fails is not carried on: the caller is told it
+    /// did not happen, so the mark it made goes with its successor, unless
+    /// that hand-over stands ([`Self::hand_over_stands`]), which a later
+    /// drive finishes. Any other leave once marked, by this call or before
+    /// it, stays marked and is carried on whatever the call answers.
     ///
     /// # Errors
     ///
     /// A storage error when the rows cannot say whether a leave was asked
-    /// or the successor could not be kept (nothing is asked of MDK), a
-    /// roster that cannot be read, and as the `Publishing` call made.
+    /// (nothing is asked of MDK), a roster that cannot be read, and as the
+    /// `Publishing` call made.
     async fn leave_in(
         &self,
         d: &mut Drive<'_>,
@@ -5382,13 +5385,14 @@ impl CircleManager {
         now_ms: u64,
     ) -> Result<LeaveOutcome> {
         let publishing = self.publishing();
-        let asked = if self.storage.has_leave_intent(group)? {
+        let marked = self.storage.has_leave_intent(group)?;
+        let asked = if marked && d.leave_in_progress(group).unwrap_or(true) {
             publishing.resume_leave(d, group, now_ms).await
         } else {
             let own = self.host.identity_pubkey();
             let plan = self
                 .host
-                .read_groups(|groups| plan_leave(groups, group, &own))?;
+                .read_groups(|groups| plan_leave(groups, group, &own));
             let kept = self.kept_successor(group)?.filter(|kept| {
                 self.host
                     .read_groups(|groups| groups.still_a_member(group, &kept.to_hex()))
@@ -5397,47 +5401,32 @@ impl CircleManager {
             // Only an admin hands over: the kept successor while one is
             // kept and still a member, so a retry asks the same hand-over.
             let successor = match (&plan, kept) {
-                (LeavePlan::AdminHandoff { .. } | LeavePlan::AdminDemote, Some(kept)) => Some(kept),
-                (LeavePlan::AdminHandoff { successor }, None) => {
-                    self.storage
-                        .keep_leave_successor(group, &successor.to_hex())?;
-                    Some(*successor)
+                (Ok(LeavePlan::AdminHandoff { .. } | LeavePlan::AdminDemote), Some(kept)) => {
+                    Some(kept)
                 }
+                (Ok(LeavePlan::AdminHandoff { successor }), None) => Some(*successor),
                 _ => None,
             };
             let asked = match (plan, successor) {
-                (LeavePlan::OrphanLocalOnly, _) => self
-                    .end_leave(group)
-                    .map(|()| LeaveOutcome {
-                        status: LeaveStatus::Completed,
-                        retry_after_ms: None,
-                        clock_rejected: None,
-                    })
-                    .map_err(|RowsUnread| CircleError::Storage("leave".to_owned())),
+                (Ok(LeavePlan::OrphanLocalOnly), _) => publishing.end_here(group),
                 (_, Some(successor)) => {
                     publishing
                         .hand_over_and_leave(d, group, successor.to_bytes(), now_ms)
                         .await
                 }
-                (_, None) => publishing.leave(d, group, now_ms).await,
+                (Ok(_), None) => publishing.leave(d, group, now_ms).await,
+                (Err(_), None) if marked => publishing.resume_leave(d, group, now_ms).await,
+                (Err(unread), None) => Err(unread),
             };
-            // The caller is told it failed: nothing carries it on but a
-            // hand-over it left standing (or the row's mark).
             if asked.is_err()
-                && !successor.is_some_and(|successor| Self::hand_over_stands(d, group, &successor))
+                && !marked
+                && successor.is_some_and(|successor| !Self::hand_over_stands(d, group, &successor))
             {
-                let _ = self.storage.forget_leave_successor(group);
+                let _ = self.storage.clear_leave_intent(group);
             }
             asked
         };
         let outcome = asked?;
-        // The row says the leave is asked, or is gone: nothing reads the
-        // successor again.
-        if outcome.status == LeaveStatus::Completed
-            || matches!(self.storage.has_leave_intent(group), Ok(true))
-        {
-            let _ = self.storage.forget_leave_successor(group);
-        }
         if outcome.status == LeaveStatus::Completed {
             self.forget_left_groups(d);
         }
@@ -5445,15 +5434,12 @@ impl CircleManager {
     }
 
     /// Carries on every leave this device asked for and has not ended: each
-    /// row marked leaving, and each hand-over kept for a leave not yet
-    /// marked. The circles whose leave ended.
+    /// row marked leaving. The circles whose leave ended.
     async fn resume_leaves(&self, d: &mut Drive<'_>, now_ms: u64) -> Vec<GroupId> {
         let mut left = Vec::new();
         for circle in self.storage.get_all_circles().unwrap_or_default() {
             let group = circle.mls_group_id;
-            let asked = matches!(self.storage.has_leave_intent(&group), Ok(true))
-                || matches!(self.kept_successor(&group), Ok(Some(_)));
-            if !asked {
+            if !matches!(self.storage.has_leave_intent(&group), Ok(true)) {
                 continue;
             }
             match self.leave_in(d, &group, now_ms).await {
@@ -6510,10 +6496,15 @@ impl CircleRows for CircleManager {
         Ok(asked.map(|secs| secs.max(0).unsigned_abs().saturating_mul(1_000)))
     }
 
-    fn mark_leave(&self, group: &GroupId, at_ms: u64) -> std::result::Result<(), RowsUnread> {
-        let at_secs = i64::try_from(at_ms / 1_000).unwrap_or(i64::MAX);
+    fn mark_leave(
+        &self,
+        group: &GroupId,
+        at_ms: u64,
+        successor: Option<[u8; 32]>,
+    ) -> std::result::Result<(), RowsUnread> {
+        let successor = successor.map(hex::encode);
         self.storage
-            .mark_leave_intent(group, at_secs)
+            .mark_leave_intent(group, leave_secs(at_ms), successor.as_deref())
             .map_err(|_| RowsUnread)
     }
 
@@ -7317,8 +7308,8 @@ mod spine_tests {
         let (leaving, staying) = (GroupId::from_slice(&[1; 32]), GroupId::from_slice(&[2; 32]));
         assert!(matches!(rows.leave_asked_at(&leaving), Ok(None)));
 
-        assert!(rows.mark_leave(&leaving, 5_000).is_ok());
-        assert!(rows.mark_leave(&leaving, 9_000).is_ok());
+        assert!(rows.mark_leave(&leaving, 5_000, None).is_ok());
+        assert!(rows.mark_leave(&leaving, 9_000, None).is_ok());
 
         assert!(matches!(rows.leave_asked_at(&leaving), Ok(Some(5_000))));
         assert!(matches!(rows.leave_asked_at(&staying), Ok(None)));
@@ -7333,7 +7324,7 @@ mod spine_tests {
             unread_circle(&manager, [2; 32]),
         );
         let rows: &dyn CircleRows = &manager;
-        assert!(rows.mark_leave(&leaving, 5_000).is_ok());
+        assert!(rows.mark_leave(&leaving, 5_000, None).is_ok());
 
         assert!(rows.end_leave(&leaving).is_ok());
 
@@ -7359,12 +7350,12 @@ mod spine_tests {
         let (manager, _keys, _dir) = opened();
         let group = unread_circle(&manager, ROUTING);
         let rows: &dyn CircleRows = &manager;
-        assert!(rows.mark_leave(&group, 5_000).is_ok());
+        assert!(rows.mark_leave(&group, 5_000, None).is_ok());
         assert!(rows.routing_claims().is_ok(), "premise: a store that reads");
         poison(&manager.storage);
 
         assert!(rows.leave_asked_at(&group).is_err());
-        assert!(rows.mark_leave(&group, 6_000).is_err());
+        assert!(rows.mark_leave(&group, 6_000, None).is_err());
         assert!(rows.end_leave(&group).is_err());
         assert!(rows.routing_claims().is_err());
         // Nothing is stored, and nothing but the store is consulted.
@@ -7635,7 +7626,7 @@ mod spine_tests {
             let mut rx = hold(&manager).await;
             let _ = manager.persist(&mut rx, &[location_from(&group, &member(0x43), 2)]);
             drop(rx);
-            assert!(manager.mark_leave(&group, 1).is_err());
+            assert!(manager.mark_leave(&group, 1, None).is_err());
         }))
         .await;
         // What a refused open says of itself is held to the same rule.
@@ -7673,6 +7664,7 @@ mod spine_tests {
 mod send_tests {
     use std::sync::atomic::{AtomicI64, AtomicUsize};
 
+    use cgka_engine::ManualConvergenceClock;
     use cgka_traits::engine::SendIntent;
     use cgka_traits::storage::MaintenanceStorage as _;
     use cgka_traits::{SystemWallClock, Timestamp, TransportDeliveryPlane, WallClock};
@@ -8417,9 +8409,10 @@ mod send_tests {
     }
 
     /// A sole admin's leave hands the circle over first. While no relay has
-    /// taken the hand-over the leave is not marked, and what was asked is
-    /// kept: after a restart the next foreground drive hands the circle to
-    /// the same successor and marks the leave, with nobody asking again.
+    /// taken the hand-over the leave stands marked beside its successor, and
+    /// MDK is not asked for it: after a restart the next foreground drive
+    /// hands the circle to the same successor and asks to leave it, with
+    /// nobody asking again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sole_admins_leave_is_carried_on_after_a_restart_in_the_middle() {
         let (alice, bob) = (device(), device());
@@ -8442,16 +8435,18 @@ mod send_tests {
             .await
             .expect("asked");
         assert_eq!(asked.status, LeaveStatus::Pending);
-        assert!(
-            !alice
-                .manager
-                .storage
-                .has_leave_intent(&group)
-                .expect("read"),
-            "premise: the leave is not marked while the hand-over is unmade"
+        assert!(alice
+            .manager
+            .storage
+            .has_leave_intent(&group)
+            .expect("read"));
+        assert_eq!(
+            alice.manager.kept_successor(&group).expect("read"),
+            Some(bob.keys.public_key()),
+            "premise: the hand-over is unmade"
         );
 
-        let alice = restarted(alice);
+        let (alice, window) = restarted_a_minute_on(alice);
         alice
             .manager
             .host()
@@ -8481,12 +8476,9 @@ mod send_tests {
         assert_eq!(alice.manager.kept_successor(&group).expect("read"), None);
 
         // Nobody commits the removal: the leave ends at its bound.
-        let ended = alice
-            .manager
-            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
-            .await
-            .expect("ended");
-        assert_eq!(ended.status, LeaveStatus::Completed);
+        window.advance_ms(60_000);
+        let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+        assert_eq!(drive.left.len(), 1);
         assert_eq!(rows(&alice.manager), 0);
         assert!(live(&alice.manager).is_empty());
     }
@@ -8586,7 +8578,7 @@ mod send_tests {
         alice
             .manager
             .storage
-            .mark_leave_intent(&leaving, 1)
+            .mark_leave_intent(&leaving, 1, None)
             .expect("marked");
         // A row whose group the session no longer holds live, as a disbanded
         // circle's is.
@@ -8798,7 +8790,7 @@ mod send_tests {
         alice
             .manager
             .storage
-            .mark_leave_intent(&group, 1)
+            .mark_leave_intent(&group, 1, None)
             .expect("marked");
 
         let asked = alice
@@ -9199,7 +9191,7 @@ mod send_tests {
             alice
                 .manager
                 .storage
-                .mark_leave_intent(&created.circle.mls_group_id, 1)
+                .mark_leave_intent(&created.circle.mls_group_id, 1, None)
                 .expect("marked");
             fail_deletes_from(&alice.manager, "circles");
             let _drive = alice.manager.drive_foreground(NOW_MS).await;
@@ -9259,7 +9251,12 @@ mod send_tests {
 
     /// A manager over `dir` whose session reads `wall` for the time, opened
     /// as [`CircleManager::new_unencrypted`] opens one on the system's.
-    fn opened_on(dir: &Path, keys: &Keys, wall: Arc<dyn WallClock>) -> CircleManager {
+    fn opened_on(
+        dir: &Path,
+        keys: &Keys,
+        wall: Arc<dyn WallClock>,
+        window: Option<Arc<ManualConvergenceClock>>,
+    ) -> CircleManager {
         use crate::nostr::mls::{StorageConfig, TestOpening};
         let storage =
             Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).expect("the rows"));
@@ -9275,7 +9272,7 @@ mod send_tests {
             wall,
             uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
             entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: None,
+            convergence: window.map(|window| window as Arc<dyn cgka_engine::ConvergenceClock>),
         })
         .unwrap_or_else(|_| panic!("a session"));
         CircleManager::over(dir, keys, storage, relays, Arc::new(host))
@@ -9285,17 +9282,24 @@ mod send_tests {
     fn device_on(wall: Arc<dyn WallClock>) -> Device {
         let dir = tempfile::tempdir().expect("a directory");
         let keys = Keys::generate();
-        let manager = opened_on(dir.path(), &keys, wall);
+        let manager = opened_on(dir.path(), &keys, wall, None);
         Device { manager, keys, dir }
     }
 
     /// [`restarted`], the new process a minute on: past every relay's retry
-    /// wait.
-    fn restarted_a_minute_on(device: Device) -> Device {
+    /// wait. MDK's convergence window stands still until the clock returned
+    /// is moved.
+    fn restarted_a_minute_on(device: Device) -> (Device, Arc<ManualConvergenceClock>) {
         let Device { manager, keys, dir } = device;
         drop(manager);
-        let manager = opened_on(dir.path(), &keys, Arc::new(WallMoved(AtomicI64::new(60))));
-        Device { manager, keys, dir }
+        let window = Arc::new(ManualConvergenceClock::new(0, SystemWallClock.now_ms()));
+        let manager = opened_on(
+            dir.path(),
+            &keys,
+            Arc::new(WallMoved(AtomicI64::new(60))),
+            Some(window.clone()),
+        );
+        (Device { manager, keys, dir }, window)
     }
 
     // ---------- Groups no row names ----------
@@ -9744,7 +9748,7 @@ mod send_tests {
 
     /// A sole admin's leave of a circle a routing collision holds, the
     /// process restarted while the hand-over waits for its relay: the next
-    /// foreground drive confirms the hand-over and marks the leave, nobody
+    /// foreground drive confirms the hand-over and asks to leave, nobody
     /// asking again, by the circle's own relay only; the leave then ends at
     /// its bound.
     #[tokio::test(flavor = "multi_thread")]
@@ -9776,14 +9780,14 @@ mod send_tests {
             .await
             .expect("asked");
         assert_eq!(asked.status, LeaveStatus::Pending);
-        assert!(!leaving(&alice.manager, &group), "premise: not marked yet");
+        assert!(leaving(&alice.manager, &group));
         assert!(
             waits_for_a_relay(&alice.manager, &group).await,
             "premise: the hand-over waits for its relay"
         );
         assert_eq!(kept(&alice.manager, &group), Some(bob.keys.public_key()));
 
-        let alice = restarted_a_minute_on(alice);
+        let (alice, window) = restarted_a_minute_on(alice);
         relay.on_publish(|_| Verdict::Keep);
         let _drive = alice
             .manager
@@ -9797,12 +9801,9 @@ mod send_tests {
         );
         assert!(leaving(&alice.manager, &group));
         assert_eq!(kept(&alice.manager, &group), None);
-        let ended = alice
-            .manager
-            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
-            .await
-            .expect("ended");
-        assert_eq!(ended.status, LeaveStatus::Completed);
+        window.advance_ms(60_000);
+        let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+        assert_eq!(drive.left.len(), 1);
         assert_eq!(live(&alice.manager), [joined]);
         assert_eq!(
             hers.offers(),
@@ -9811,7 +9812,9 @@ mod send_tests {
         );
     }
 
-    fn refuse_the_leave_mark(manager: &CircleManager) {
+    /// Every write of a leave mark after the first fails: the press's own
+    /// is kept, and the one that asks to leave, its hand-over made, is not.
+    fn refuse_the_second_leave_mark(manager: &CircleManager) {
         manager
             .storage
             .conn()
@@ -9820,21 +9823,24 @@ mod send_tests {
             .execute_batch(
                 "CREATE TRIGGER refuse_leave_mark BEFORE INSERT ON user_settings \
                  WHEN NEW.key LIKE 'leave_intent_v1:%' \
+                 AND EXISTS (SELECT 1 FROM user_settings WHERE key = NEW.key) \
                  BEGIN SELECT RAISE(ABORT, 'refused'); END;",
             )
             .expect("the trigger");
     }
 
     /// A leave that fails after its hand-over was applied is carried on:
-    /// the successor is kept, an admin already, and the first foreground
-    /// drive that can mark the leave asks it without handing over again.
+    /// the mark and the successor are kept, him an admin already, and the
+    /// first foreground drive that can asks to leave without handing over
+    /// again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_leave_that_fails_after_its_hand_over_is_carried_on() {
         let (alice, bob) = (device(), device());
+        let (alice, window) = restarted_a_minute_on(alice);
         let relay = ScriptedRelay::start();
         let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
         let him = bob.keys.public_key();
-        refuse_the_leave_mark(&alice.manager);
+        refuse_the_second_leave_mark(&alice.manager);
 
         let failed = alice.manager.leave_circle_driven(&group, NOW_MS).await;
         assert!(failed.is_err());
@@ -9842,7 +9848,7 @@ mod send_tests {
             admins(&alice.manager, &group).contains(&him.to_bytes()),
             "premise: the hand-over was applied"
         );
-        assert!(!leaving(&alice.manager, &group), "premise: not marked");
+        assert!(leaving(&alice.manager, &group));
         assert_eq!(kept(&alice.manager, &group), Some(him));
 
         // The plan is a step-down now, and the kept successor an admin.
@@ -9870,12 +9876,9 @@ mod send_tests {
         assert!(leaving(&alice.manager, &group));
         assert_eq!(kept(&alice.manager, &group), None);
 
-        let ended = alice
-            .manager
-            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
-            .await
-            .expect("ended");
-        assert_eq!(ended.status, LeaveStatus::Completed);
+        window.advance_ms(60_000);
+        let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+        assert_eq!(drive.left.len(), 1);
     }
 
     /// A kept successor who is no longer a member is not handed the circle:
@@ -9895,25 +9898,17 @@ mod send_tests {
             .expect("asked");
         assert_eq!(asked.status, LeaveStatus::Pending);
         let first = kept(&alice.manager, &group).expect("premise: a successor is kept");
-        let other = [bob.keys.public_key(), carol.keys.public_key()]
-            .into_iter()
-            .find(|member| *member != first)
-            .expect("the other member");
-        relay.on_publish(|_| Verdict::Keep);
-        let removed = alice
+        let others = [bob.keys.public_key(), carol.keys.public_key()];
+        assert!(others.contains(&first), "premise: a member is chosen");
+        // The one kept is no member any more.
+        let gone = Keys::generate().public_key();
+        alice
             .manager
-            .remove_members_driven(&group, &[first.to_hex()])
-            .await
-            .expect("removed");
-        assert!(
-            matches!(removed.status, EvolutionStatus::Confirmed),
-            "premise"
-        );
-        assert_eq!(
-            kept(&alice.manager, &group),
-            Some(first),
-            "premise: still kept"
-        );
+            .storage
+            .mark_leave_intent(&group, 0, Some(&gone.to_hex()))
+            .expect("kept");
+        assert_eq!(kept(&alice.manager, &group), Some(gone), "premise");
+        relay.on_publish(|_| Verdict::Keep);
 
         let _asked = alice
             .manager
@@ -9922,8 +9917,8 @@ mod send_tests {
             .expect("asked");
 
         let now = admins(&alice.manager, &group);
-        assert!(now.contains(&other.to_bytes()));
-        assert!(!now.contains(&first.to_bytes()));
+        assert!(others.iter().any(|member| now.contains(&member.to_bytes())));
+        assert!(!now.contains(&gone.to_bytes()));
         assert!(leaving(&alice.manager, &group));
     }
 
@@ -9945,7 +9940,7 @@ mod send_tests {
         assert_eq!(commits_on(&relay), 0, "premise: nothing was staged");
         assert!(
             !leaving(&alice.manager, &group),
-            "premise: nothing was marked"
+            "the refused leave stayed marked"
         );
         assert_eq!(kept(&alice.manager, &group), None);
 
@@ -10493,7 +10488,7 @@ mod send_tests {
         alice
             .manager
             .storage
-            .mark_leave_intent(&group, 1)
+            .mark_leave_intent(&group, 1, None)
             .expect("marked");
         assert_eq!(
             held_by(&alice, &relay, &group, DriveMode::Full).await,
@@ -10646,6 +10641,98 @@ mod send_tests {
             welcomes(&alice.manager, &group).await,
             [WelcomeState::NotDeliverable]
         );
+    }
+
+    // ---------- A leave holds from its press ----------
+
+    async fn seal_of(manager: &CircleManager, group: &GroupId) -> LocationSeal {
+        manager
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .await
+            .expect("answered")
+            .seal
+    }
+
+    async fn held_as_leaving(manager: &CircleManager, group: &GroupId) -> bool {
+        matches!(
+            seal_of(manager, group).await,
+            LocationSeal::Deferred(SendHeld::Leaving)
+        )
+    }
+
+    async fn driven_at(manager: &CircleManager, now_ms: u64) -> ForegroundDrive {
+        manager.drive_foreground(now_ms).await.expect("driven")
+    }
+
+    async fn asked_to_leave(manager: &CircleManager, group: &GroupId, now_ms: u64) -> LeaveStatus {
+        manager
+            .leave_circle_driven(group, now_ms)
+            .await
+            .expect("asked")
+            .status
+    }
+
+    /// From the press of Leave nothing is sealed for the circle, whatever
+    /// its relay makes of the hand-over a sole admin's leave needs first:
+    /// not at the first answer, not in a new process, not beside a drive.
+    /// The leave then ends at its bound, counted from the press.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sole_admins_leave_holds_every_seal_from_its_press_until_it_ends() {
+        for silent in [false, true] {
+            let (alice, bob) = (device(), device());
+            let relay = ScriptedRelay::start();
+            let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+            let locations = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&locations);
+            relay.on_publish(move |event| {
+                // Only a location carries an expiration.
+                if event.tags.expiration().is_some() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                if silent {
+                    Verdict::HangUp
+                } else {
+                    Verdict::Refuse("blocked: not now".to_owned())
+                }
+            });
+
+            assert_eq!(
+                asked_to_leave(&alice.manager, &group, NOW_MS).await,
+                LeaveStatus::Pending,
+                "premise: no relay took the hand-over"
+            );
+            assert!(
+                held_as_leaving(&alice.manager, &group).await,
+                "silent {silent}: at the press"
+            );
+
+            let alice = restarted(alice);
+            assert!(
+                held_as_leaving(&alice.manager, &group).await,
+                "silent {silent}: after a restart"
+            );
+            let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS - 1_000).await;
+            assert!(drive.left.is_empty());
+            assert!(
+                held_as_leaving(&alice.manager, &group).await,
+                "silent {silent}: after a drive"
+            );
+            assert!(alice
+                .manager
+                .remove_members_driven(&group, &[bob.keys.public_key().to_hex()])
+                .await
+                .is_err());
+
+            let drive = driven_at(&alice.manager, NOW_MS + LEAVE_BOUND_MS).await;
+            assert_eq!(
+                drive.left.len(),
+                1,
+                "silent {silent}: the leave did not end"
+            );
+            assert_eq!(rows(&alice.manager), 0);
+            assert!(live(&alice.manager).is_empty());
+            assert_eq!(locations.load(Ordering::SeqCst), 0, "a location was sent");
+        }
     }
 }
 
@@ -13396,12 +13483,12 @@ mod receive_tests {
 
     /// Alice's circle left by her, its forget deferred by an invitation of
     /// Bob's she holds unanswered. With `asked_of_mdk` the leave ran its
-    /// bound out; without, the process ended once the leave was marked, and
-    /// the next drive after the bound ended it with MDK asked for nothing.
+    /// bound out; without, MDK holds no request for it, as a leave an
+    /// earlier version ended leaves it.
     async fn left_with_its_forget_deferred(
         asked_of_mdk: bool,
     ) -> (Device, Device, ScriptedRelay, GroupId) {
-        use crate::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+        use crate::relay::fanout::LEAVE_BOUND_MS;
         let (alice, bob, relay, group) = pair().await;
         let wrap = another_invitation(&bob, &alice).await;
         handed(&alice, &wrap).await;
@@ -13411,19 +13498,21 @@ mod receive_tests {
                 .leave_circle_driven(&group, NOW_MS)
                 .await
                 .expect("asked");
+            alice.window.advance_ms(60_000);
+            driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
         } else {
             alice
                 .manager
                 .storage
-                .mark_leave_intent(&group, i64::try_from(NOW_MS / 1_000).expect("a time"))
-                .expect("marked");
+                .delete_left_circle(&group, true)
+                .expect("left");
+            alice
+                .manager
+                .host()
+                .routing()
+                .set_circle(ROUTING.to_vec(), None);
         }
-        let ended = alice
-            .manager
-            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
-            .await
-            .expect("ended");
-        assert_eq!(ended.status, LeaveStatus::Completed, "premise");
+        assert!(gone(&alice.manager, &group), "premise: she left");
         assert_eq!(
             alice.manager.storage.left_groups().expect("read"),
             std::slice::from_ref(&group),
@@ -14125,7 +14214,7 @@ mod receive_tests {
                 .expect("asked");
             assert_eq!(asked.status, LeaveStatus::Pending, "premise");
             assert!(
-                bob.manager.leave_intent_at(&group).expect("read").is_none(),
+                bob.manager.kept_successor(&group).expect("read").is_some(),
                 "premise: the leave waits for its hand-over"
             );
             relay.on_publish(|_| Verdict::Keep);
@@ -14339,18 +14428,17 @@ mod receive_tests {
         assert!(gone(&bob.manager, &group));
     }
 
-    /// A leave that failed once it was marked, or once its hand-over was
-    /// made, is carried on by the next drive: the accept before it stays the
-    /// earlier choice.
+    /// A leave that failed though it stands marked, pressed again or once
+    /// its hand-over was made, is carried on by the next drive: the accept
+    /// before it stays the earlier choice.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_leave_that_is_carried_on_outlasts_the_accept_before_it() {
         use crate::relay::fanout::LEAVE_BOUND_MS;
-        for marked in [true, false] {
+        for again in [true, false] {
             let bob;
             let group;
             let _others;
-            if marked {
-                // The first leave's mark stands, and its row cannot go.
+            if again {
                 let (alice, leaving, relay, circle, wrap) = invited_while_leaving().await;
                 leaving
                     .manager
@@ -14360,33 +14448,31 @@ mod receive_tests {
                 bob = restarted(leaving);
                 group = circle;
                 _others = (alice, relay);
-                refuse(&bob.manager, "DELETE", "circles");
             } else {
                 let (alice, joined, relay, circle, _wrap) = accepted_unrecorded().await;
                 made_sole_admin(&alice, &joined, &relay, &circle).await;
                 bob = joined;
                 group = circle;
                 _others = (alice, relay);
-                exec(
-                    &bob.manager,
-                    "CREATE TRIGGER refuse_mark BEFORE INSERT ON user_settings                      WHEN NEW.key LIKE 'leave_intent%'                      BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-                );
             }
+            // The mark stands, and MDK is not asked.
+            exec(
+                &bob.manager,
+                "CREATE TRIGGER refuse_mark BEFORE INSERT ON user_settings \
+                     WHEN NEW.key LIKE 'leave_intent%' \
+                     AND EXISTS (SELECT 1 FROM user_settings WHERE key = NEW.key) \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            );
             let failed = bob
                 .manager
                 .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
                 .await;
             assert!(failed.is_err(), "premise");
-            assert_eq!(
+            assert!(
                 bob.manager.leave_intent_at(&group).expect("read").is_some(),
-                marked,
                 "premise"
             );
-            if marked {
-                allow(&bob.manager, "DELETE", "circles");
-            } else {
-                exec(&bob.manager, "DROP TRIGGER refuse_mark;");
-            }
+            exec(&bob.manager, "DROP TRIGGER refuse_mark;");
 
             driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
             bob.manager.recover_owed_outputs().await;
@@ -14443,15 +14529,19 @@ mod receive_tests {
         }
     }
 
-    /// A hand-over kept for a leave that was not marked yet is ended by a
-    /// later accept too, a rejoin the user confirmed included.
+    /// A leave that waits for its hand-over is ended by a later accept too,
+    /// a rejoin the user confirmed included.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_accept_ends_a_leave_that_waited_for_its_hand_over() {
         for confirmed in [false, true] {
             let (alice, bob, relay, group) = pair().await;
             bob.manager
                 .storage
-                .keep_leave_successor(&group, &alice.hex())
+                .mark_leave_intent(
+                    &group,
+                    i64::try_from(NOW_MS / 1_000).expect("a time"),
+                    Some(&alice.hex()),
+                )
                 .expect("kept");
             let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
             if !confirmed {

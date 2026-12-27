@@ -738,6 +738,13 @@ pub struct PollOutcome {
 /// No `Debug` bound and no field: it names nothing.
 pub struct RowsUnread;
 
+/// Whether a leave asked at `since_ms` is past its bound at `now_ms`, or was
+/// asked further than one ahead of a clock since stepped back.
+const fn past_bound(since_ms: u64, now_ms: u64) -> bool {
+    now_ms >= since_ms.saturating_add(LEAVE_BOUND_MS)
+        || since_ms > now_ms.saturating_add(LEAVE_BOUND_MS)
+}
+
 /// What [`Publishing`] reads and writes of Haven's own circle rows.
 ///
 /// Every method is synchronous, takes only its own store's locks — never the
@@ -759,12 +766,18 @@ pub trait CircleRows: Send + Sync {
     fn leave_asked_at(&self, group: &GroupId) -> Result<Option<u64>, RowsUnread>;
 
     /// Records that this device asked to leave `group` at `at_ms`, keeping
-    /// an earlier request's instant.
+    /// an earlier request's instant, and in the same write the member it
+    /// hands the circle to first: `None` drops one kept.
     ///
     /// # Errors
     ///
-    /// [`RowsUnread`]: nothing was asked of MDK.
-    fn mark_leave(&self, group: &GroupId, at_ms: u64) -> Result<(), RowsUnread>;
+    /// [`RowsUnread`]: nothing was written, and nothing was asked of MDK.
+    fn mark_leave(
+        &self,
+        group: &GroupId,
+        at_ms: u64,
+        successor: Option<[u8; 32]>,
+    ) -> Result<(), RowsUnread>;
 
     /// Ends the leave on this device: the circle's row goes, and the circle
     /// joins the durable list whose MLS state is forgotten as the session's
@@ -1588,7 +1601,8 @@ impl Publishing<'_> {
 
     /// Refuses a change the hold may not make, or that the circle may not
     /// take now. A leave's hand-over (`for_leave`) is exempt from the
-    /// collision: leaving is the one way out of it.
+    /// collision, leaving being the one way out of it, and from the leave's
+    /// own mark; not from a leave MDK was asked for already.
     fn may_change(
         &self,
         rx: &Receive<'_>,
@@ -1601,7 +1615,12 @@ impl Publishing<'_> {
         if !for_leave && self.collided_now(&**rx, group) {
             return Err(CircleError::RoutingCollision);
         }
-        if self.leaving(rx, group) {
+        let leaving = if for_leave {
+            rx.leave_in_progress(group).unwrap_or(true)
+        } else {
+            self.leaving(rx, group)
+        };
+        if leaving {
             return Err(CircleError::LeaveInProgress);
         }
         Ok(())
@@ -1820,17 +1839,20 @@ impl Publishing<'_> {
         self.make(d, group, intent, &[]).await
     }
 
-    /// The leave of the last admin of a circle others are in: `successor`
-    /// is made an admin, and once that is applied the leave is asked as
-    /// [`Self::leave`] asks it. The one change of a circle a routing
-    /// collision holds besides the leave itself, and it sends by the
-    /// circle's own route for its calls only ([`Self::leave_route`]).
+    /// The leave of the last admin of a circle others are in, asked at
+    /// `now_ms`: `successor` is made an admin, and once that is applied the
+    /// leave is asked as [`Self::leave`] asks it. The leave is marked first,
+    /// with its successor (T-SOLE-ADMIN-SUCCESSOR): from this instant nothing
+    /// is sealed for the circle, whatever becomes of the hand-over. The one
+    /// change of a circle a routing collision holds besides the leave itself,
+    /// and it sends by the circle's own route for its calls only
+    /// ([`Self::leave_route`]).
     ///
     /// [`LeaveStatus::Pending`] while the hand-over waits for its relays or
-    /// for a change MDK holds: the leave is not asked yet, and the caller
+    /// for a change MDK holds: MDK is not asked to leave yet, and the caller
     /// asks again. What MDK holds queued is made first, by the same route,
-    /// and once nothing is held the call carries on. Once the leave is
-    /// asked, a call is [`Self::resume_leave`].
+    /// and once nothing is held the call carries on. Once MDK is asked, or
+    /// the leave is past its bound, a call is [`Self::resume_leave`].
     ///
     /// # Errors
     ///
@@ -1843,20 +1865,36 @@ impl Publishing<'_> {
         successor: [u8; 32],
         now_ms: u64,
     ) -> Result<LeaveOutcome, CircleError> {
+        let unread = |RowsUnread| CircleError::Mls("rows".to_owned());
+        let asked = self.circles.leave_asked_at(group).map_err(unread)?;
+        if asked.is_some_and(|since| {
+            past_bound(since, now_ms) || d.leave_in_progress(group).unwrap_or(true)
+        }) {
+            return self.resume_leave(d, group, now_ms).await;
+        }
+        self.may_change(d, group, true)?;
+        self.circles
+            .mark_leave(group, now_ms, Some(successor))
+            .map_err(unread)?;
+        match self.hand_over(d, group, successor).await? {
+            None => self.leave(d, group, now_ms).await,
+            Some(waits) => Ok(waits),
+        }
+    }
+
+    /// The hand-over of [`Self::hand_over_and_leave`]: `None` once
+    /// `successor` is an admin, else what it waits for.
+    async fn hand_over(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        successor: [u8; 32],
+    ) -> Result<Option<LeaveOutcome>, CircleError> {
         let waits = |d: &mut Drive<'_>| LeaveOutcome {
             status: LeaveStatus::Pending,
             retry_after_ms: Self::retry_after_ms(d, group),
             clock_rejected: None,
         };
-        if self
-            .circles
-            .leave_asked_at(group)
-            .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?
-            .is_some()
-        {
-            return self.resume_leave(d, group, now_ms).await;
-        }
-        self.may_change(d, group, true)?;
         // A second hand-over behind one still unresolved would only queue.
         let held = |d: &mut Drive<'_>| {
             !matches!(d.pending_commit(group), Ok(None))
@@ -1864,24 +1902,20 @@ impl Publishing<'_> {
                     .unwrap_or(true)
         };
         if !matches!(d.pending_commit(group), Ok(None)) {
-            return Ok(waits(d));
+            return Ok(Some(waits(d)));
         }
         if held(d) {
             let mut pass = Pass::default();
             self.begin(d, &mut pass);
-            let route = self.leave_route(d, group, &mut pass).await;
-            if !route.withheld {
-                self.advance(d, group, &mut pass).await;
-            }
-            drop(route);
+            self.advance_leave(d, group, &mut pass).await;
             if pass.roster_changed {
                 self.withdraw_unwanted_welcomes(d);
             }
             if held(d) {
-                return Ok(LeaveOutcome {
+                return Ok(Some(LeaveOutcome {
                     clock_rejected: self.host.gate().take_tally().clock,
                     ..waits(d)
-                });
+                }));
             }
         }
         // MDK commits an admin list it already holds again, so a successor
@@ -1893,20 +1927,20 @@ impl Publishing<'_> {
         {
             let intent = Self::admin_change(d, group, |admins| admins.push(successor))?;
             let handed = match self.make_as(d, group, intent, &[], true).await {
-                Err(CircleError::RoutingCollision) => return Ok(waits(d)),
+                Err(CircleError::RoutingCollision) => return Ok(Some(waits(d))),
                 made => made?,
             };
             if !matches!(
                 handed.status,
                 EvolutionStatus::Confirmed | EvolutionStatus::AlreadySo
             ) {
-                return Ok(LeaveOutcome {
+                return Ok(Some(LeaveOutcome {
                     clock_rejected: handed.clock_rejected,
                     ..waits(d)
-                });
+                }));
             }
         }
-        self.leave(d, group, now_ms).await
+        Ok(None)
     }
 
     /// Founds a circle from `request`, each founding invitee's Welcome going
@@ -2085,7 +2119,7 @@ impl Publishing<'_> {
             return Err(CircleError::AdminSelfDemoteRequired);
         }
         self.circles
-            .mark_leave(group, now_ms)
+            .mark_leave(group, now_ms, None)
             .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?;
         self.resume_leave(d, group, now_ms).await
     }
@@ -2093,16 +2127,16 @@ impl Publishing<'_> {
     /// Carries a leave on from where it stands: what a restart calls, and
     /// what every later attempt is.
     ///
-    /// It ends on this device ([`CircleRows::end_leave`]) once this device's
-    /// copy is removed or halted, once it is the circle's only member, or
-    /// [`LEAVE_BOUND_MS`] after the request — or when the request lies more
-    /// than a bound ahead of the clock, which was stepped back. Otherwise MDK
-    /// is asked once for the leave — a member's `SelfRemove` proposal, or
-    /// for an admin the step-down and then the proposal — and every later
-    /// call advances the circle while MDK owes the leave another drive. A
-    /// circle a routing collision holds sends these by its own route, for
-    /// those calls only, and makes neither while that route is withheld
-    /// ([`Self::leave_route`]).
+    /// It ends on this device ([`CircleRows::end_leave`]) at once when there
+    /// is nothing to leave ([`Self::over`]) or this device is the circle's
+    /// only member, and otherwise [`LEAVE_BOUND_MS`] after the request — or
+    /// when the request lies more than a bound ahead of the clock, which was
+    /// stepped back. MDK is asked once for the leave — a member's `SelfRemove`
+    /// proposal, or for an admin the step-down and then the proposal — and
+    /// every later call advances the circle while MDK owes the leave another
+    /// drive. A circle a routing collision holds sends these by its own
+    /// route, for those calls only, and makes neither while that route is
+    /// withheld ([`Self::leave_route`]).
     ///
     /// # Errors
     ///
@@ -2130,31 +2164,59 @@ impl Publishing<'_> {
         let alone = d
             .members(group)
             .is_ok_and(|members| members.iter().all(|member| member.id == d.self_id()));
-        let halted = d
-            .group_record(group)
-            .is_ok_and(|record| record.removed || record.unrecoverable);
-        if now_ms >= since_ms.saturating_add(LEAVE_BOUND_MS)
-            || since_ms > now_ms.saturating_add(LEAVE_BOUND_MS)
-            || halted
-            || alone
-        {
-            self.circles.end_leave(group).map_err(unread)?;
-            self.state.forget_leave_taken(group);
-            return Ok(LeaveOutcome {
-                status: LeaveStatus::Completed,
-                retry_after_ms: None,
-                clock_rejected: None,
-            });
+        // T-LEAVE-FANOUT.
+        if alone || Self::over(d, group) || past_bound(since_ms, now_ms) {
+            return self.end_here(group);
         }
+        self.ask_to_leave(d, group, &mut pass).await
+    }
+
+    /// Whether there is nothing of `group` to leave on the wire: this
+    /// device's copy is removed or halted.
+    fn over(rx: &Receive<'_>, group: &GroupId) -> bool {
+        rx.group_record(group)
+            .is_ok_and(|record| record.removed || record.unrecoverable)
+    }
+
+    /// Ends the leave of `group` on this device, asking no relay.
+    ///
+    /// # Errors
+    ///
+    /// The rows' failure: the leave stands, and the next call ends it.
+    pub(crate) fn end_here(&self, group: &GroupId) -> Result<LeaveOutcome, CircleError> {
+        self.circles
+            .end_leave(group)
+            .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?;
+        self.state.forget_leave_taken(group);
+        Ok(LeaveOutcome {
+            status: LeaveStatus::Completed,
+            retry_after_ms: None,
+            clock_rejected: None,
+        })
+    }
+
+    /// Advances `group` by its leave's own route ([`Self::leave_route`]),
+    /// unless that is withheld.
+    async fn advance_leave(&self, d: &mut Drive<'_>, group: &GroupId, pass: &mut Pass) {
+        let route = self.leave_route(d, group, pass).await;
+        if !route.withheld {
+            self.advance(d, group, pass).await;
+        }
+        drop(route);
+    }
+
+    /// The step of [`Self::resume_leave`] that asks MDK and the relays.
+    async fn ask_to_leave(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        pass: &mut Pass,
+    ) -> Result<LeaveOutcome, CircleError> {
         if d.leave_in_progress(group).unwrap_or(true) {
             if d.local(Some(group), |rt| rt.leave_redrive_owed(group))
                 .unwrap_or(true)
             {
-                let route = self.leave_route(d, group, &mut pass).await;
-                if !route.withheld {
-                    self.advance(d, group, &mut pass).await;
-                }
-                drop(route);
+                self.advance_leave(d, group, pass).await;
             }
         } else {
             if self.host.gate().mode() != Some(DriveMode::Full) {
@@ -2170,12 +2232,12 @@ impl Publishing<'_> {
             } else {
                 SendIntent::Leave { group_id }
             };
-            let route = self.leave_route(d, group, &mut pass).await;
+            let route = self.leave_route(d, group, pass).await;
             if !route.withheld {
                 let sent = d.send_host_change(intent).await;
                 drop(route);
                 match sent {
-                    Ok(Ok(effects)) => self.fold(d, &effects, &mut pass),
+                    Ok(Ok(effects)) => self.fold(d, &effects, pass),
                     Ok(Err(error)) => return Err(refusal(&error)),
                     Err(_) => return Err(CircleError::EngineHeld),
                 }
@@ -3059,7 +3121,12 @@ mod tests {
             Ok(*self.leave.lock().expect("rows"))
         }
 
-        fn mark_leave(&self, _group: &GroupId, at_ms: u64) -> Result<(), RowsUnread> {
+        fn mark_leave(
+            &self,
+            _group: &GroupId,
+            at_ms: u64,
+            _successor: Option<[u8; 32]>,
+        ) -> Result<(), RowsUnread> {
             self.leave.lock().expect("rows").get_or_insert(at_ms);
             Ok(())
         }
@@ -4305,7 +4372,12 @@ mod tests {
             Ok(self.of(group))
         }
 
-        fn mark_leave(&self, group: &GroupId, at_ms: u64) -> Result<(), RowsUnread> {
+        fn mark_leave(
+            &self,
+            group: &GroupId,
+            at_ms: u64,
+            _successor: Option<[u8; 32]>,
+        ) -> Result<(), RowsUnread> {
             self.0
                 .lock()
                 .expect("rows")
@@ -6586,7 +6658,12 @@ mod tests {
             fn leave_asked_at(&self, _group: &GroupId) -> Result<Option<u64>, RowsUnread> {
                 Ok(None)
             }
-            fn mark_leave(&self, _group: &GroupId, _at_ms: u64) -> Result<(), RowsUnread> {
+            fn mark_leave(
+                &self,
+                _group: &GroupId,
+                _at_ms: u64,
+                _successor: Option<[u8; 32]>,
+            ) -> Result<(), RowsUnread> {
                 Ok(())
             }
             fn end_leave(&self, _group: &GroupId) -> Result<(), RowsUnread> {
@@ -7452,8 +7529,13 @@ mod tests {
             self.rows.leave_asked_at(group)
         }
 
-        fn mark_leave(&self, group: &GroupId, at_ms: u64) -> Result<(), RowsUnread> {
-            self.rows.mark_leave(group, at_ms)
+        fn mark_leave(
+            &self,
+            group: &GroupId,
+            at_ms: u64,
+            successor: Option<[u8; 32]>,
+        ) -> Result<(), RowsUnread> {
+            self.rows.mark_leave(group, at_ms, successor)
         }
 
         fn end_leave(&self, group: &GroupId) -> Result<(), RowsUnread> {

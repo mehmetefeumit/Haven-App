@@ -2350,30 +2350,8 @@ impl CircleStorage {
         Ok(())
     }
 
-    /// Keeps `successor` (a pubkey, hex) as the member a leave of
-    /// `mls_group_id` hands the circle to before the leave is marked
-    /// ([`Self::mark_leave_intent`]), so that a leave carried on before its
-    /// mark asks the same hand-over. Deleted by
-    /// [`Self::forget_leave_successor`], and with the circle's row
-    /// ([`Self::delete_circle`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::mark_leave_intent`].
-    pub fn keep_leave_successor(&self, mls_group_id: &GroupId, successor: &str) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
-            params![Self::leave_successor_key(mls_group_id), successor],
-        )?;
-        Ok(())
-    }
-
-    /// The successor kept for a leave of `mls_group_id`
-    /// ([`Self::keep_leave_successor`]).
+    /// The member the leave of `mls_group_id` hands the circle to before it
+    /// is asked (a pubkey, hex), kept by [`Self::mark_leave_intent`].
     ///
     /// # Errors
     ///
@@ -2392,26 +2370,13 @@ impl CircleStorage {
             .optional()?)
     }
 
-    /// Forgets the successor kept for a leave of `mls_group_id`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::mark_leave_intent`].
-    pub fn forget_leave_successor(&self, mls_group_id: &GroupId) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
-            "DELETE FROM user_settings WHERE key = ?1",
-            params![Self::leave_successor_key(mls_group_id)],
-        )?;
-        Ok(())
-    }
-
     /// Records that THIS device asked to leave `mls_group_id`, and when:
-    /// `at_secs`, unix seconds, on the caller's clock. A second press keeps
-    /// the first instant — the leave's bound is measured from it.
+    /// `at_secs`, unix seconds, on the caller's clock. One already marked
+    /// keeps its instant — the leave's bound is measured from it.
+    ///
+    /// `successor` (a pubkey, hex) is the member the leave hands the circle
+    /// to first, kept in the same transaction, so that a leave carried on by
+    /// another process asks the same hand-over; `None` drops one kept.
     ///
     /// The engine cannot answer the question this marker exists for. A peer's
     /// commit of our own `SelfRemove` and an admin evicting us produce the
@@ -2424,7 +2389,7 @@ impl CircleStorage {
     /// walked out of — the exact relationship requirement R5 exists to keep.
     ///
     /// It is also what stops every location of the circle from the instant
-    /// it is written (`CommitNotes::leaving`), so it is written before the
+    /// it is written (`SendHeld::Leaving`), so it is written before the
     /// engine is asked for anything. Durable, because the leave is two-phase:
     /// the proposal is published and the local teardown happens later, and a
     /// process death in between must not lose the intent. Cleared by
@@ -2435,20 +2400,37 @@ impl CircleStorage {
     ///
     /// Returns [`CircleError::Storage`] on lock poisoning and
     /// [`CircleError::Database`] on `SQLite` failure.
-    pub fn mark_leave_intent(&self, mls_group_id: &GroupId, at_secs: i64) -> Result<()> {
-        let conn = self
+    pub fn mark_leave_intent(
+        &self,
+        mls_group_id: &GroupId,
+        at_secs: i64,
+        successor: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO user_settings (key, value) VALUES (?1, ?2)",
             params![Self::leave_intent_key(mls_group_id), at_secs.to_string()],
         )?;
+        let key = Self::leave_successor_key(mls_group_id);
+        if let Some(successor) = successor {
+            tx.execute(
+                "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
+                params![key, successor],
+            )?;
+        } else {
+            tx.execute("DELETE FROM user_settings WHERE key = ?1", params![key])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Ends the leave intent of `mls_group_id`: the leave was refused for
-    /// good, and the circle shares again.
+    /// Ends the leave intent of `mls_group_id`, with the successor kept for
+    /// it: the leave was refused, or a later choice took its place, and the
+    /// circle shares again.
     ///
     /// # Errors
     ///
@@ -2459,10 +2441,11 @@ impl CircleStorage {
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         conn.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3)",
             params![
                 Self::leave_intent_key(mls_group_id),
-                Self::leave_recorded_key(mls_group_id)
+                Self::leave_recorded_key(mls_group_id),
+                Self::leave_successor_key(mls_group_id)
             ],
         )?;
         Ok(())
@@ -5897,7 +5880,9 @@ mod tests {
         };
         for row in [&gone, &refused, &kept] {
             storage.save_circle(row).unwrap();
-            storage.mark_leave_intent(&row.mls_group_id, 100).unwrap();
+            storage
+                .mark_leave_intent(&row.mls_group_id, 100, None)
+                .unwrap();
             storage
                 .conn()
                 .lock()
