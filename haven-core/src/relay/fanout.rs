@@ -7564,6 +7564,56 @@ mod tests {
         }
     }
 
+    /// Only the circle whose own advance was not made goes on waiting for the
+    /// foreground: the drive ends every other circle's wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_circles_unmade_advance_does_not_hold_this_circles_wait() {
+        use cgka_traits::storage::{OutboundIntentStorage as _, OwnCommitBaseline};
+        use cgka_traits::MessageId;
+
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let stuck = found_at(&alice, [1; 32], &[&relay], vec![]).await;
+        let other = found_at(&alice, [2; 32], &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        state.owe_advance(&[stuck.clone(), other.clone()]);
+        let notes = alice.host.notes();
+        for group in [&stuck, &other] {
+            assert!(notes.note(group, ChangeNote::AwaitsForeground));
+        }
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        alice
+            .host
+            .store()
+            .put_own_commit_intent(&OwnCommitIntent {
+                commit_id: MessageId::new(vec![0x91; 32]),
+                group_id: stuck.clone(),
+                source_epoch: EpochId(epoch(&d, &stuck)),
+                intent: SendIntent::RemoveMembers {
+                    group_id: stuck.clone(),
+                    members: vec![MemberId::new(vec![0x92; 32])],
+                },
+                baseline: OwnCommitBaseline::None,
+                reinvite: None,
+                reissue_attempts: 0,
+                created_at_ms: 0,
+            })
+            .expect("a removal is owed unsent");
+        let _ = publishing(&alice, &state, &rows).resume(&mut d).await;
+        drop(d);
+
+        assert_eq!(state.take_owed_advance(), vec![stuck.clone()], "premise");
+        assert_eq!(
+            notes.stands(&stuck, ChangeNote::AwaitsForeground),
+            Some(true)
+        );
+        assert_eq!(
+            notes.stands(&other, ChangeNote::AwaitsForeground),
+            Some(false)
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resume_cut_short_owes_back_what_it_took() {
         let alice = Party::open();

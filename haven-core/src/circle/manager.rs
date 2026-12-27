@@ -2114,12 +2114,9 @@ impl CircleManager {
 
     /// The directory verdict for a raw engine event batch.
     ///
-    /// Records nothing. The epoch-change and inbound-observation facts have
-    /// exactly ONE write site per path — the receive planes call
-    /// [`Self::note_inbound_group_events`], the publish-before-apply
-    /// resolution calls [`Self::note_epoch_changes`] — so that a plane doing
-    /// both cannot record the same fact twice; and whether a group is
-    /// unrecoverable is MDK's persisted flag, read where it is needed.
+    /// Records nothing: what a batch says of a circle's epoch and traffic is
+    /// [`Self::note_inbound_group_events`]'s to record, and whether a group
+    /// is unrecoverable is MDK's persisted flag, read where it is needed.
     #[allow(clippy::unused_self)]
     pub(crate) fn directory_verdict_for_events(
         &self,
@@ -2128,37 +2125,30 @@ impl CircleManager {
         DirectoryReconcile::for_group_events(events)
     }
 
-    /// Records that an MLS-AUTHENTICATED inbound group event arrived for every
-    /// circle named in `events`, and the epoch-change instant for each
-    /// `EpochChanged` among them.
+    /// Records what an engine batch says of each circle it names: that
+    /// another member's traffic arrived, and that the epoch changed.
     ///
-    /// Call this ONLY from a receive funnel. Two properties depend on it:
+    /// Called ONCE per batch: by the receive planes, which store theirs
+    /// through [`Self::persist_for_routing`], and by [`CircleRows::persist`]
+    /// for this device's own calls and the polls. Two properties decide what counts as an arrival:
     ///
-    /// * **Only authenticated events may stamp it.** An engine event batch is
-    ///   the output of MLS authentication, so nothing an observer of the
-    ///   circle's public `#h` can mint reaches here. Stamping on "a kind-445
-    ///   arrived" instead would hand that observer a way to hold the repair gate
-    ///   shut for free (`circle::rotation` gate 4).
-    /// * **Only INBOUND events may stamp it.** `publish_outcome_verdict` runs
-    ///   the same fold for our OWN confirm/rollback, which is why that path
-    ///   calls [`Self::note_epoch_changes`] and not this.
+    /// * **Only authenticated events stamp it.** An object the engine refused
+    ///   for want of room is one an observer of the circle's public `#h` can
+    ///   mint, and would hold the repair gate shut for free
+    ///   (`circle::rotation` gate 4).
+    /// * **Only another member's traffic stamps it.** This device's own
+    ///   message and its own confirmed commit do not. `EpochChanged` names
+    ///   no author, so it is left to gate 3, which reads the stamp written
+    ///   here for it first and for longer; a commit that lost branch
+    ///   selection may leave the epoch's number as it was, and counts.
     pub(crate) fn note_inbound_group_events(&self, events: &[GroupEvent]) {
-        self.note_inbound_arrivals(events);
+        let own = self.host.identity_pubkey().to_bytes();
+        self.note_arrivals(events.iter().filter(|event| match event {
+            GroupEvent::MessageReceived { sender, .. } => sender.as_slice() != own.as_slice(),
+            GroupEvent::CommitRolledBack { .. } => true,
+            _ => false,
+        }));
         self.note_epoch_changes(events);
-    }
-
-    /// The arrival half of [`Self::note_inbound_group_events`], WITHOUT the
-    /// epoch-change write.
-    ///
-    /// Split out for the publish-resolution funnel, which reaches both facts by
-    /// different routes: a DRAINED batch is ordinary inbound traffic and takes
-    /// this plus `note_epoch_changes`, while the TOP-LEVEL batch of a confirm
-    /// already records its own epoch change through
-    /// [`Self::publish_outcome_verdict`]. Keeping each fact to exactly one
-    /// write site per path is what stops a plane doing both from recording it
-    /// twice.
-    fn note_inbound_arrivals(&self, events: &[GroupEvent]) {
-        self.note_arrivals(events.iter());
     }
 
     /// One arrival stamp per distinct circle named in `events`.
@@ -2188,7 +2178,8 @@ impl CircleManager {
         }
     }
 
-    /// Records the wall-clock instant of every `EpochChanged` in `events`.
+    /// Records the wall-clock instant of the `EpochChanged` in `events`, once
+    /// per distinct circle.
     ///
     /// `EpochChanged` is the ONLY MLS-authenticated statement that a group's
     /// sender ratchets restarted, and the engine emits it from all three places
@@ -2203,11 +2194,15 @@ impl CircleManager {
     /// permissive on the next tap, which the rate limit and the quiescence gate
     /// still bound.
     fn note_epoch_changes(&self, events: &[GroupEvent]) {
-        let now_ms = crate::util::unix_now_millis();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut stamped: HashSet<&GroupId> = HashSet::new();
         for event in events {
             let GroupEvent::EpochChanged { group_id, .. } = event else {
                 continue;
             };
+            if !stamped.insert(group_id) {
+                continue;
+            }
             match self.storage.get_circle(group_id) {
                 Ok(Some(circle)) => {
                     if let Err(e) = self
@@ -3614,10 +3609,10 @@ impl CircleManager {
     /// Test-only. A harness that steps a policy clock must compute what a
     /// rotation gate will decide from the stamps the WRITE side actually
     /// recorded — which it stamps from real time
-    /// ([`Self::note_inbound_group_events`], `note_epoch_changes`,
-    /// [`Self::confirm_fanout`]) — and never from the offset it applied,
-    /// because the two are different clocks. The stamps are milliseconds and the
-    /// gates take seconds; convert at the call site.
+    /// ([`Self::note_inbound_group_events`], `charge_confirmed_repairs`) —
+    /// and never from the offset it applied, because the two are different
+    /// clocks. The stamps are milliseconds and the gates take seconds;
+    /// convert at the call site.
     ///
     /// # Errors
     ///
@@ -6425,6 +6420,7 @@ impl CircleRows for CircleManager {
         // A fix a call of this device's own replayed has no plane to stamp
         // its arrival.
         self.note_replayed_fixes(&handed);
+        self.note_inbound_group_events(events);
         handed
     }
 
@@ -8474,6 +8470,21 @@ mod send_tests {
             .last_rotation_at_ms
     }
 
+    /// Leaves the rate limit alone to decline a repair: the epoch a confirmed
+    /// one moved declines it first, for as long.
+    fn forget_epoch_change(manager: &CircleManager) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute(
+                "UPDATE circle_health SET last_epoch_change_seen_at_ms = NULL",
+                [],
+            )
+            .expect("forgotten");
+    }
+
     /// The circle's open maintenance obligations, as MDK's store holds them.
     fn obligations(manager: &CircleManager, group: &GroupId) -> Vec<MaintenancePhase> {
         manager
@@ -8529,7 +8540,7 @@ mod send_tests {
         let group = founded(&alice.manager, &relay, vec![]).await;
         let asked = alice
             .manager
-            .repair_epoch_rotation(&group, now_secs())
+            .repair_epoch_rotation(&group, now_secs() - 3_600)
             .await
             .expect("asked");
         assert_eq!(asked, RepairOutcome::Scheduled);
@@ -8555,19 +8566,36 @@ mod send_tests {
         relay.on_publish(|_| Verdict::Keep);
         due(&alice.manager, &group);
         let before = epoch(&alice.manager, &group);
+        let from_ms = chrono::Utc::now().timestamp_millis();
         let _drive = alice
             .manager
             .drive_foreground(NOW_MS)
             .await
             .expect("driven");
+        let until_ms = chrono::Utc::now().timestamp_millis();
         assert_eq!(
             commits_on(&relay),
             1,
             "premise: the self-update was confirmed"
         );
         assert!(epoch(&alice.manager, &group) > before);
-        assert!(charged(&alice.manager).is_some());
+        let charged_at = charged(&alice.manager).expect("a confirmed repair is charged");
+        assert!(
+            (from_ms..=until_ms).contains(&charged_at),
+            "charged at the confirm, not when it was asked for"
+        );
+        let state = alice
+            .manager
+            .storage
+            .circle_rotation_state(&ROUTING)
+            .expect("the rotation state");
+        assert!(state.last_epoch_change_seen_at_ms.is_some());
+        assert_eq!(
+            state.last_inbound_event_at_ms, None,
+            "this device's own commit, rolled back or confirmed, is not inbound traffic"
+        );
 
+        forget_epoch_change(&alice.manager);
         let again = alice
             .manager
             .repair_epoch_rotation(&group, now_secs() + 3_600)
@@ -9930,6 +9958,7 @@ mod send_tests {
         );
         assert!(charged(&alice.manager).is_some());
         assert_eq!(asked_repairs(&alice.manager), 0);
+        forget_epoch_change(&alice.manager);
         let again = alice
             .manager
             .repair_epoch_rotation(&group, now_secs() + 3_600)
@@ -10918,6 +10947,129 @@ mod receive_tests {
             Vec::<String>::new()
         );
         assert!(!snapshot_lists_bob());
+    }
+
+    /// How often `circle_health` has been written since the first call.
+    fn health_writes(manager: &CircleManager) -> i64 {
+        let conn = manager.storage.conn().lock().expect("the store");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS test_health_writes (n INTEGER);
+             CREATE TRIGGER IF NOT EXISTS test_count_health BEFORE INSERT ON circle_health
+             BEGIN INSERT INTO test_health_writes VALUES (1); END;",
+        )
+        .expect("the counter");
+        conn.query_row("SELECT count(*) FROM test_health_writes", [], |row| {
+            row.get(0)
+        })
+        .expect("counted")
+    }
+
+    /// The repair gates' two facts are written once per circle and batch,
+    /// whichever path took the batch in; a call of this device's own also
+    /// stamps the peer's fix, which no plane does for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_stamps_each_repair_gates_fact_once_on_every_path() {
+        for (plane, writes) in [(true, 2), (false, 3)] {
+            let (alice, bob) = (device(), device());
+            let relay = ScriptedRelay::start();
+            let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+            let bob_id = member_id(&bob.keys.public_key());
+            let moved = |from: u64| GroupEvent::EpochChanged {
+                group_id: group.clone(),
+                from: cgka_traits::types::EpochId(from),
+                to: cgka_traits::types::EpochId(from + 1),
+            };
+            let batch = [
+                location_from(&group, &bob_id, 1),
+                moved(1),
+                location_from(&group, &bob_id, 2),
+                moved(2),
+            ];
+            assert_eq!(health_writes(&alice.manager), 0, "premise");
+
+            if plane {
+                let _handed = alice.manager.persist_for_routing(&batch).await;
+                assert_eq!(health_writes(&alice.manager), 0, "stored and stamped");
+                alice.manager.note_inbound_group_events(&batch);
+            } else {
+                let mut d = alice.manager.host().drive().await.expect("a hold");
+                let _handed = alice.manager.persist(&mut d, &batch);
+                drop(d);
+            }
+
+            assert_eq!(health_writes(&alice.manager), writes, "plane: {plane}");
+            let state = alice
+                .manager
+                .circle_rotation_state(&ROUTING)
+                .expect("the rotation state");
+            assert!(state.last_inbound_event_at_ms.is_some());
+            assert!(state.last_epoch_change_seen_at_ms.is_some());
+        }
+    }
+
+    /// Only what another member sent is inbound traffic to the repair gate:
+    /// not this device's own message, nor its own commit, nor an object the
+    /// engine refused unread, which anyone can send.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_another_members_authenticated_traffic_is_inbound_to_the_repair_gate() {
+        use cgka_traits::types::EpochId;
+
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let own = member_id(&alice.keys.public_key());
+        let inbound_at = || {
+            alice
+                .manager
+                .circle_rotation_state(&ROUTING)
+                .expect("the rotation state")
+                .last_inbound_event_at_ms
+        };
+        let none_of_it = [
+            location_from(&group, &own, 1),
+            GroupEvent::EpochChanged {
+                group_id: group.clone(),
+                from: EpochId(1),
+                to: EpochId(2),
+            },
+            GroupEvent::GroupStateChanged {
+                group_id: group.clone(),
+                epoch: EpochId(2),
+                actor: Some(own),
+                change: GroupStateChange::GroupAvatarChanged,
+                origin_commit_id: None,
+            },
+            GroupEvent::TransportObjectResourceRefused {
+                group_id: group.clone(),
+                message_id: MessageId::new(vec![2; 32]),
+                resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
+            },
+        ];
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let _handed = alice.manager.persist(&mut d, &none_of_it);
+        alice.manager.note_inbound_group_events(&none_of_it);
+        assert_eq!(inbound_at(), None);
+
+        let lost = GroupEvent::CommitRolledBack {
+            group_id: group.clone(),
+            invalidated_commit_id: MessageId::new(vec![3; 32]),
+        };
+        for theirs in [
+            location_from(&group, &member_id(&bob.keys.public_key()), 4),
+            lost,
+        ] {
+            alice
+                .manager
+                .storage
+                .conn()
+                .lock()
+                .expect("the store")
+                .execute("DELETE FROM circle_health", [])
+                .expect("cleared");
+            let _handed = alice.manager.persist(&mut d, &[theirs]);
+            assert!(inbound_at().is_some());
+        }
+        drop(d);
     }
 
     /// What a receive plane in `mode` does with `event`, MDK's convergence
@@ -18197,6 +18349,23 @@ mod tests {
             }],
         })
         .await
+    }
+
+    /// A routing id a circle has used before is its own to move back to: the
+    /// move is followed, and nothing holds the circle.
+    #[tokio::test]
+    async fn a_rotation_back_to_a_circles_own_prior_routing_id_is_followed_not_held() {
+        let tp = setup_two_party_circle().await;
+        for id in [[0x77; 32], tp.nostr_group_id] {
+            let commit = alice_rotates_to(&tp, id).await;
+            tp.bob_applies(&commit).await;
+            assert_eq!(tp.bob.nostr_group_id_for(&tp.mls_group_id), Some(id));
+        }
+        let mut d = tp.bob.host().drive().await.expect("a hold");
+        assert_eq!(
+            tp.bob.publishing().send_held(&mut d, &tp.mls_group_id),
+            SendHeld::Nothing
+        );
     }
 
     /// A store that cannot say whether a rotated id is another circle's is
