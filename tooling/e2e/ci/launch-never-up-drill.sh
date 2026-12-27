@@ -126,6 +126,56 @@ for part in re.split(r"(?m)^(?=Process: )", t)[1:]:
 P
 }
 
+stamp() { python3 -I -c 'import time; print("%.2f" % time.time())'; }
+
+# Every install and uninstall of a leg, with the host clock before and after.
+xcrun() {
+  local rc=0 from
+  if [[ "${1:-} ${2:-}" == "simctl install" || "${1:-} ${2:-}" == "simctl uninstall" ]]; then
+    from="$(stamp)"
+    command xcrun "$@" || rc=$?
+    echo "${from} $2-called" >>"${WORK}/marks"; echo "$(stamp) $2-returned" >>"${WORK}/marks"
+    return "${rc}"
+  fi
+  command xcrun "$@"
+}
+
+# What the simulator's daemons logged about the app over the round, on one
+# clock with this script's installs and tests. Read after the uninstall, with
+# the network open: no build is there to use it, and a slow read holds nothing.
+timeline() { # <since>
+  echo "--- timeline, round ${i}"
+  : >"${WORK}/round.ndjson"
+  run_bounded 240 5 "${WORK}/round.ndjson" xcrun simctl spawn "${UDID}" log show --start "$1" --info --style ndjson \
+    --predicate "process IN {\"SpringBoard\",\"runningboardd\",\"testmanagerd\",\"launchd_sim\",\"installd\",\"installcoordinationd\",\"lsd\"} AND eventMessage CONTAINS \"${BUNDLE_ID}\"" || echo "log rc $?"
+  python3 -I - "${WORK}/round.ndjson" "${WORK}/marks" <<'P' | mask || true
+import datetime, json, os, re, sys
+rows = []
+for l in open(sys.argv[2]):
+    t, what = l.split(None, 1); rows.append((float(t), "SCRIPT", what.strip()))
+keep = re.compile(r"terminat|exit|launch|bootstrap|creat|install|placeholder|process (?:state|handle)|kill|pid", re.I)
+last = None
+for l in open(sys.argv[1], errors="replace"):
+    try: r = json.loads(l)
+    except ValueError: continue
+    m = str(r.get("eventMessage") or "").replace("\n", " ")
+    if not keep.search(m): continue
+    t = datetime.datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+    row = (os.path.basename(str(r.get("processImagePath") or "?")), m[:200])
+    if row == last: continue
+    last = row; rows.append((t,) + row)
+rows.sort(key=lambda r: r[0])
+marks = [r[0] for r in rows if r[1] == "SCRIPT"]
+n = 0
+for t, who, what in rows:
+    # Only the seconds around an install or a test's start and end matter.
+    if who != "SCRIPT" and not any(-3 <= t - k <= 45 for k in marks): continue
+    n += 1
+    if n > 420: print("cut"); break
+    print("%8.2f %-20s %s" % (t - rows[0][0], who, what))
+P
+}
+
 host_state() { # <since>
   echo "--- processes, by CPU"
   ps -Ao pcpu,pmem,stat,user,etime,comm -r | head -25 | mask || true
@@ -167,7 +217,9 @@ run_test() {
   monitor "${WORK}/mon" & mon=$!
   RUNS=$(( RUNS + 1 ))
   watch_hang "${leg}" "${RUNS}" & hang=$!
+  echo "$(stamp) test-${leg}-called" >>"${WORK}/marks"
   gate_run_test "$@" || rc=$?
+  echo "$(stamp) test-${leg}-returned rc=${rc}" >>"${WORK}/marks"
   kill "${mon}" 2>/dev/null || true; wait "${mon}" 2>/dev/null || true
   took=$(( SECONDS - began ))
   if [[ -e "${WORK}/live-${RUNS}" ]]; then echo "  captured while no idle was seen after 75 s"
@@ -185,7 +237,6 @@ run_test() {
     FAILS=$(( FAILS + 1 ))
     echo "::group::host state after failure ${FAILS}"
     hang_state "${RUNS}" || true
-    host_state "${since}" || true
     echo "::endgroup::"
   fi
   rm -rf "${WORK:?}/${leg:?}.xcresult"
@@ -220,7 +271,7 @@ while (( SECONDS - LOOP_FROM < LOOP_SECS && FAILS < MAX_FAILS )); do
     new_simulator
     block_egress || { echo "block failed: ${GATE_REASON}"; exit 3; }
   fi
-  : >"${SUMMARY_LOG}"
+  : >"${SUMMARY_LOG}"; : >"${WORK}/marks"; ROUND_SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
   if (( i % 2 )); then
     leg_upgrade baseline "${BASELINE_TAG}" "${BASE_APP}" "${BASE_ENV[@]}" || rc=$?
   else
@@ -228,8 +279,10 @@ while (( SECONDS - LOOP_FROM < LOOP_SECS && FAILS < MAX_FAILS )); do
   fi
   if (( rc != 0 )); then
     echo "ITERATION ${i} rc=${rc}: ${GATE_REASON}"; mask <"${SUMMARY_LOG}"
-    xcrun simctl terminate "${UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
   fi
+  uninstall_app "${UDID}" || { echo "round ${i}: ${GATE_REASON}"; exit 3; }
+  release_egress
+  timeline "${ROUND_SINCE}"
   if (( rc == 0 )) && [[ "${ARM}" != storm ]]; then
     reopen_egress_between_legs || { echo "opening failed: ${GATE_REASON}"; exit 3; }
   fi
