@@ -45,7 +45,7 @@ jobs:
       - name: Plan the drilled lanes
         id: plan
         env:
-          DRILLED: '^(?!clock-skew$)'
+          DRILLED: '^core-'
         run: |
           set -euo pipefail
           plan="$(bash tooling/e2e/ci/lane.sh plan)"
@@ -80,58 +80,3 @@ jobs:
     uses: ./.github/workflows/e2e-android.yml
     with:
       live_sync: true
-
-  e2e-integration:
-    name: E2E Integration Tests (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-integration.yml
-
-  e2e-relay-management:
-    name: E2E Relay Management (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-relay-management.yml
-
-  e2e-background-catchup:
-    name: E2E Background Catch-up (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-background-catchup.yml
-
-  e2e-android-resume:
-    name: E2E Android Resume
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-android-resume.yml
-
-  e2e-fgs-publish:
-    name: E2E FGS Publish (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-fgs-publish.yml
-
-  e2e-real-gps:
-    name: E2E Real GPS (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-real-gps.yml
-
-  e2e-kp-rotation:
-    name: E2E KeyPackage Rotation (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-kp-rotation.yml
-
-  e2e-location-provider-toggle:
-    name: E2E Location Provider Toggle (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-location-provider-toggle.yml
-
-  e2e-permission-revocation:
-    name: E2E Permission Revocation (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-permission-revocation.yml
-
-  e2e-network-reconnect:
-    name: E2E Network Reconnect (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-network-reconnect.yml
-
-  e2e-profile:
-    name: E2E Public Profile (Android + iOS)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-profile.yml

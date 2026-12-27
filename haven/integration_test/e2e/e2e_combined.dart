@@ -1766,8 +1766,11 @@ void main() {
       }
     });
 
+    // RED DRILL (never merged): on the poll path the end marker names no
+    // registered scenario.
     _scenarioTestWidgets(
-      'INV-ui — a fresh install with no circle is invited, sees the '
+      '${liveSyncEnabled ? 'INV-ui' : 'INV-drilled'} — a fresh install with no '
+      'circle is invited, sees the '
       'invitation on its Invitations page and joins through it',
       (tester, generation) async {
         // seedOffset decouples this Bob from every other scenario's on the
@@ -3386,7 +3389,7 @@ void main() {
         // connection that is not the harness's. The recorder journals the
         // frame before the relay refuses it, and the reply read here orders it
         // before the sentinel.
-        if (!liveSyncEnabled) {
+        if (liveSyncEnabled) {
           final drill = await WebSocket.connect(defaultStrfryUrl);
           drill.add(
             jsonEncode(<Object>[
