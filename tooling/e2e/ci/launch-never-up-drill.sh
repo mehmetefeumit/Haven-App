@@ -12,7 +12,7 @@ sed '/^case "\${1:-}" in$/,$d' "${HERE}/run-launch-gate-ios.sh" >"${LIB}"
 source "${LIB}"
 
 UDID="$1" XCTESTRUN="$2" ARM="$3"
-readonly LOOP_SECS=1000 MAX_FAILS=1 SLOW_SECS=75
+readonly LOOP_SECS=1500 MAX_FAILS=2 SLOW_SECS=75
 FAILS=0 RUNS=0
 
 mask() {
@@ -77,6 +77,55 @@ settle() {
   done
 }
 
+# A new simulator that has never booted, booted with the network open, so every
+# round of the storm arm starts where the gate starts.
+new_simulator() {
+  local from="${SECONDS}" kind
+  release_egress
+  kind="$(xcrun simctl list devices --json | python3 -I -c '
+import json, sys
+for rt, ds in json.load(sys.stdin)["devices"].items():
+    for d in ds:
+        if d["udid"] == sys.argv[1]: print(d["deviceTypeIdentifier"], rt)
+' "${UDID}")"
+  run_bounded 90 5 /dev/null xcrun simctl shutdown "${UDID}" || true
+  # shellcheck disable=SC2086
+  UDID="$(xcrun simctl create "drill-${i}" ${kind})"
+  run_bounded 120 5 /dev/null xcrun simctl boot "${UDID}" || true
+  run_bounded 480 5 /dev/null xcrun simctl bootstatus "${UDID}" -b || { GATE_REASON="round ${i}: the new simulator did not boot"; exit 3; }
+  echo "BOOT round ${i} took $(( SECONDS - from ))s load $(sysctl -n vm.loadavg) $(df -h / | tail -1 | awk '{print $4}') free"
+}
+
+# While a launch hangs, not after it: once, 75 s in, if XCTest has not yet seen
+# the app idle.
+watch_hang() { # <leg> <run>
+  sleep 75
+  if grep -q 'to idle' "${WORK}/$1.log" 2>/dev/null; then return 0; fi
+  {
+    echo "blocked in the kernel, by process:"
+    ps -Ao state=,ucomm= | awk '$1 ~ /^U/ {print $2}' | sort | uniq -c | sort -rn | head -20
+    echo "processes $(ps -A | wc -l) threads $(ps -AM | wc -l)"
+    iostat -d -w 1 -c 4
+  } >"${WORK}/live-$2" 2>&1
+  sudo spindump -notarget 3 10 -file "${WORK}/live-spin-$2" >/dev/null 2>&1 || true
+}
+
+hang_state() { # <run>
+  [[ -s "${WORK}/live-$1" ]] || { echo "--- no capture while it hung"; return 0; }
+  echo "--- while it hung, 75 s in"
+  mask <"${WORK}/live-$1"
+  sudo python3 -I - "${WORK}/live-spin-$1" <<'P' | mask || true
+import re, sys
+want = {"Runner","syspolicyd","trustd","amfid","taskgated","launchd_sim","SpringBoard","testmanagerd","runningboardd","debugserver","logd","diagnosticd","lsd","installd","xcodebuild","LaunchGateUITests-Runner","backboardd"}
+try: t = open(sys.argv[1], errors="replace").read()
+except OSError: sys.exit("no spindump")
+for part in re.split(r"(?m)^(?=Process: )", t)[1:]:
+    name = part.split("[")[0].replace("Process:", "").strip()
+    if name in want or "CoreSim" in name:
+        print("\n".join(part.splitlines()[:90])); print()
+P
+}
+
 host_state() { # <since>
   echo "--- processes, by CPU"
   ps -Ao pcpu,pmem,stat,user,etime,comm -r | head -25 | mask || true
@@ -112,13 +161,18 @@ P
 # The gate's run_test, watched.
 eval "$(declare -f run_test | sed '1s/run_test/gate_run_test/')"
 run_test() {
-  local leg="$1" rc=0 began="${SECONDS}" since mon took
+  local leg="$1" rc=0 began="${SECONDS}" since mon took hang
   since="$(date '+%Y-%m-%d %H:%M:%S')"
   : >"${WORK}/mon"
   monitor "${WORK}/mon" & mon=$!
+  RUNS=$(( RUNS + 1 ))
+  watch_hang "${leg}" "${RUNS}" & hang=$!
   gate_run_test "$@" || rc=$?
   kill "${mon}" 2>/dev/null || true; wait "${mon}" 2>/dev/null || true
-  took=$(( SECONDS - began )); RUNS=$(( RUNS + 1 ))
+  took=$(( SECONDS - began ))
+  if [[ -e "${WORK}/live-${RUNS}" ]]; then echo "  captured while no idle was seen after 75 s"
+  else kill "${hang}" 2>/dev/null || true; fi
+  wait "${hang}" 2>/dev/null || true
   echo "RUN ${ARM} #${RUNS} ${leg} rc=${rc} took=${took}s case=$(sed -nE 's/.*(passed|failed) \(([0-9.]+) seconds\).*/\1:\2/p' "${WORK}/${leg}.log" | head -1)"
   grep '^syn ' "${WORK}/mon" | sort | uniq -c | sort -rn | head -14 || true
   echo "  busiest: $(grep '^cpu ' "${WORK}/mon" | awk '{n=$2; $1="";$2=""; t[$0]+=n} END{for(k in t) print t[k], k}' | sort -rn | head -7 | tr -s ' ' | tr '\n' ';')"
@@ -130,6 +184,7 @@ run_test() {
   if (( rc != 0 )); then
     FAILS=$(( FAILS + 1 ))
     echo "::group::host state after failure ${FAILS}"
+    hang_state "${RUNS}" || true
     host_state "${since}" || true
     echo "::endgroup::"
   fi
@@ -161,6 +216,10 @@ i=0
 LOOP_FROM="${SECONDS}"
 while (( SECONDS - LOOP_FROM < LOOP_SECS && FAILS < MAX_FAILS )); do
   i=$(( i + 1 )); rc=0
+  if [[ "${ARM}" == storm ]] && (( i > 1 )); then
+    new_simulator
+    block_egress || { echo "block failed: ${GATE_REASON}"; exit 3; }
+  fi
   : >"${SUMMARY_LOG}"
   if (( i % 2 )); then
     leg_upgrade baseline "${BASELINE_TAG}" "${BASE_APP}" "${BASE_ENV[@]}" || rc=$?
@@ -171,7 +230,7 @@ while (( SECONDS - LOOP_FROM < LOOP_SECS && FAILS < MAX_FAILS )); do
     echo "ITERATION ${i} rc=${rc}: ${GATE_REASON}"; mask <"${SUMMARY_LOG}"
     xcrun simctl terminate "${UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
   fi
-  if (( rc == 0 )); then
+  if (( rc == 0 )) && [[ "${ARM}" != storm ]]; then
     reopen_egress_between_legs || { echo "opening failed: ${GATE_REASON}"; exit 3; }
   fi
 done
