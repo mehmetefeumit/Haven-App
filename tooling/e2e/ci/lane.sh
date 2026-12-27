@@ -640,7 +640,8 @@ cmd_drive() {
 # derived caps and command meet the same rules a hand-written lane did. A row
 # with the recorder also gets what `prepare`, `restore` and `finish` run for it
 # written into their steps (`shown_lines`), which is how
-# check_wire_oracle_lane_reachable.sh reads the wire chain.
+# check_wire_oracle_lane_reachable.sh reads the wire chain and
+# check_privacy_invariants.sh the scripts an invariant cites.
 readonly TEMPLATE_DRIVE='bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"'
 shown_lines() { # shown_lines <row> <verb>
   local name
@@ -650,7 +651,9 @@ shown_lines() { # shown_lines <row> <verb>
     restore) echo "${WIRE_STOP}" ;;
     finish)
       echo 'HAVEN_WIRE_SENTINEL="$(cat "${RUNNER_TEMP}/lane/wire.sentinel")"'
-      while IFS= read -r name; do [[ "${name}" == egress-report ]] || oracle_cmd "${name}"; done < <(jq -r '.oracles[]' <<<"$1") ;;
+      while IFS= read -r name; do [[ "${name}" == egress-report ]] || oracle_cmd "${name}"; done < <(jq -r '.oracles[]' <<<"$1")
+      # On every outcome, for a row whose diagnostics are.
+      jq -r --arg needles "${NEEDLE_DIR}" 'select(.diag_on_pass) | "bash tooling/e2e/ci/scan-logs.sh --manifest-dir \($needles) --sink \"diag=\(.logs[0])/diag.log\""' <<<"$1" ;;
   esac | sed 's/^/          /'
 }
 cmd_render() {
@@ -703,14 +706,14 @@ cmd_render() {
           awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" \
             -v drive="      - name: Drive" -v drive_env_lines="${drive_env_lines}" '
             /^    timeout-minutes: [0-9]+$/ && !capped { print "    # job-uncapped-minutes: " uncapped; capped = 1 }
-            /^        run: bash tooling\/e2e\/ci\/lane\.sh (prepare|restore|finish) / && ENVIRON["SHOWN_" $4] != "" {
+            /^        run: bash tooling\/e2e\/ci\/lane\.sh (prepare "[$][{]HAVEN_LANE[}]" "[$][{]RUNNER_TEMP[}]\/in"|(restore|finish) "[$][{]HAVEN_LANE[}]")$/ && ENVIRON["SHOWN_" $4] != "" {
               shown = ENVIRON["SHOWN_" $4]; sub(/run: /, "  "); print "        run: |\n" $0 "\n" shown; placed++; next }
             { print }
             /^    env:$/ && !envd { print env_lines; envd = 1 }
             /^      - / { in_drive = ($0 == drive) }
             /^        env:$/ && in_drive && drive_env_lines != "" { print drive_env_lines; drive_env_lines = "" }
             END { exit (drive_env_lines != "" || (ENVIRON["SHOWN_finish"] != "" && placed != 3)) }
-          ' || die "the lane workflow's drive step has no env: to carry ${id}'s drive_env, or its prepare, restore and finish steps are not each one 'run: bash tooling/e2e/ci/lane.sh …' line"
+          ' || die "the lane workflow's drive step has no env: to carry ${id}'s drive_env, or its prepare, restore and finish steps are not each exactly 'run: bash tooling/e2e/ci/lane.sh <verb> …'"
     done < <(jq -c '.[]' <<<"${lanes}")
   } > "${out}"
   # Nothing of the matrix may survive: a placeholder left would be read by a
@@ -1277,18 +1280,12 @@ cmd_teardown() {
 # --self-test — every subcommand but the device's, against fixtures: the
 # manifest rules (one mutation each), the input checks, the drive's exit code
 # and argv, the closed-world staging and the verdict. The real manifest is
-# planned too, and each row whose old workflow still runs is held to that file
-# (compare_with_old); clock-skew's is deleted (parity shown,
-# docs/CI_RESTRUCTURE_PLAN.md §8.4), so its caps, emulator options and drive
-# command are pinned here as literals.
+# planned too, and what each row does is held to tooling/e2e/lanes.pins.txt.
 self_test() {
-  local fails=0 n=0 frozen migrating
-  # The migrating rows and their old workflows, from the guard that freezes
-  # those files; COMPARED cases run for each.
-  frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
-  migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
-  local -r COMPARED=11
-  local -r SELF_TEST_CASES=$(( 291 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local fails=0 n=0
+  # held_to_pins runs PINNED cases for each row.
+  local -r PINNED=11 PINS="${REPO_ROOT}/tooling/e2e/lanes.pins.txt"
+  local -r SELF_TEST_CASES=$(( 291 + PINNED * $(jq '.lanes | length' "${MANIFEST}") ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1320,10 +1317,6 @@ self_test() {
       { step = step $0 "\n" }
       END { flush() }' <<<"$1"
   }
-  run_text() { # run_text <step text> — its run: command, dedented
-    awk '/^        run: \|$/ { f = 1; next } /^        run: / { sub(/^ *run: /, ""); print; exit }
-         f && /^ {0,8}[^ ]/ { exit } f { sub(/^          /, ""); print }' <<<"$1"
-  }
   job_env() { # job_env <job text> — its `env:` as sorted KEY=value lines
     awk '/^    env:$/ { f = 1; next } f && /^ {0,4}[^ ]/ { exit } f' <<<"$1" \
       | sed -E 's/^ +([A-Z0-9_]+): "?([^"]*)"?$/\1=\2/' | LC_ALL=C sort
@@ -1339,19 +1332,6 @@ self_test() {
           env[k] = v }
         END { for (k in env) print k "=" env[k] }' | LC_ALL=C sort
   }
-  # A step's /tmp paths, moved into the fixture: what a real run left on this
-  # machine is neither read nor removed.
-  in_fixture() { sed "s|/tmp/haven-|${tmp}/run/haven-|g"; }
-  run_steps() { # run_steps <job text> <regex> — runs each step that matches, among the stubs
-    local n s d
-    for n in {1..9}; do
-      s="$(step_text "$1" "$2" "${n}")"
-      [[ -n "${s}" ]] || return 0
-      ( cd "${tmp}/tree"
-        while IFS= read -r d; do export "${d?}"; done < <(step_env "${s}" | grep -v '_IMAGE=')
-        PATH="${tmp}/stub:${PATH}" bash -c "$(run_text "${s}" | in_fixture)" 2>&1 </dev/null )
-    done
-  }
   emulator_inputs() { # emulator_inputs <step text> — the action's `with:`, one line per key, folds joined
     awk '/^        with:$/ { f = 1; next } !f { next } /^        [^ ]/ { exit }
          /^          [a-z-]+:/ { if (l != "") print l; sub(/^ +/, ""); sub(/: >-$/, ":"); l = $0; next }
@@ -1359,23 +1339,23 @@ self_test() {
   }
   cap_of() { sed -n 's/^ *timeout-minutes: \([0-9]*\).*/\1/p' <<<"$1" | head -n 1; }
 
-  # wire_runs <old|new> — every case, by the old steps or by run_oracles; reads
-  # compare_with_old's locals.
+  # wire_runs — what run_oracles calls and ends in, over what a drive can leave
+  # it: everything; no harness connection; no announced id, or none declared; a
+  # last id with no newline; and each code an oracle has. The healthy run in
+  # full, an argument a line; every other as its `diff` from that one. Reads
+  # held_to_pins' locals.
   wire_runs() {
-    local case codes rc d
+    local case codes rc
     (( ${#judged[@]} )) || return 0
-    if [[ "$1" == new ]]; then
-      mkdir -p "${tmp}/belt-state"
-      WIRE_RUN_DIR="${tmp}/run" STATE="${tmp}/belt-state"
-      jq -n '{wire_sentinel: "the-sentinel"}' > "${tmp}/wire-info.json"
-      record_wire "${tmp}/wire-info.json"
-      export_row_env "${row}"
-      env | grep -E '^WIRE_(JOURNAL|UPSTREAM|GATED_UPSTREAM)=' | LC_ALL=C sort
-      DRIVE_LOG="${tmp}/run/flutter-drive.log"
-      cd "${tmp}/tree"
-    fi
+    mkdir -p "${tmp}/belt-state"
+    WIRE_RUN_DIR="${tmp}/run" STATE="${tmp}/belt-state"
+    jq -n '{wire_sentinel: "the-sentinel"}' > "${tmp}/wire-info.json"
+    record_wire "${tmp}/wire-info.json"
+    export_row_env "${row}"
+    env | grep -E '^WIRE_(JOURNAL|UPSTREAM|GATED_UPSTREAM)=' | LC_ALL=C sort
+    DRIVE_LOG="${tmp}/run/flutter-drive.log"
+    cd "${tmp}/tree"
     while IFS='|' read -r case codes; do
-      echo "case ${case} ${codes}"
       printf '%s\n' 'x wire-journal sentinel acked as 1 conn=c-1' 'x wire-journal sentinel acked again conn=c-2' \
         'announced MLS group id #2' 'announced MLS group id #10' > "${tmp}/run/flutter-drive.log"
       printf 'aa\n b b \n\ncc\n' > "${tmp}/run/ids"
@@ -1389,17 +1369,11 @@ self_test() {
       esac
       rc=0
       ( export PATH="${tmp}/stub:${PATH}" FAKE_ORACLES="${codes}"
-        if [[ "$1" == new ]]; then run_oracles "${row}" 0; exit; fi
-        cd "${tmp}/tree"
-        export WIRE_SENTINEL=the-sentinel HAVEN_WIRE_PROXY_RUN_DIR="${tmp}/run"
-        while IFS= read -r d; do export "${d?}"; done < "${tmp}/github-env"
-        bash -c "$(run_text "$(step_text "${old}" 'check-proxy-sidecar-summary[.]sh')")"
-        rc=0
-        bash -c "$(run_text "$(step_text "${old}" 'name: Wire privacy oracles')" | sed "s|/tmp/flutter-drive[.]log|${tmp}/run/flutter-drive.log|g")" || rc=$?
-        bash -c "$(run_text "$(step_text "${old}" 'app-egress-gate[.]sh verdict')")"
-        exit "${rc}" ) > "${tmp}/run/out" 2>/dev/null || rc=$?
-      grep '^called ' "${tmp}/run/out" || true
-      echo "ends ${rc}"
+        run_oracles "${row}" 0 ) > "${tmp}/run/out" 2>/dev/null || rc=$?
+      { grep '^called ' "${tmp}/run/out" | sed 's/ <--/\n  <--/g' || true; echo "ends ${rc}"; } > "${tmp}/run/${case}.calls"
+      echo "case ${case}${codes:+ ${codes}}"
+      if [[ "${case}" == healthy ]]; then cat "${tmp}/run/healthy.calls"
+      else diff "${tmp}/run/healthy.calls" "${tmp}/run/${case}.calls" || true; fi
     done <<'EOF'
 healthy|
 no-conn|
@@ -1413,151 +1387,80 @@ unusable|check-wire-canaries.dart=3
 other|check-wire-journal.sh=2
 EOF
   }
+  # fold_answers — a stub's answer joined onto the call it answers, a run of
+  # numbers as a..b and a whole answer as `all`.
+  fold_answers() {
+    awk '
+      function run() { if (hi != "") line = line " | " lo (lo == hi ? "" : ".." hi); lo = hi = "" }
+      /^[0-9]+$/ { if (hi != "" && $0 + 0 == hi + 1) { hi = $0 + 0; next } run(); lo = hi = $0 + 0; next }
+      { run() }
+      /^(ACCESS_[A-Z]+_LOCATION|com[.]oblivioustech[.]haven|ServiceRecord|isForeground=true)$/ { line = line " | " $0; next }
+      NR > 1 { print line } { line = $0 }
+      END { run(); print line }' \
+      | sed 's/ | ACCESS_FINE_LOCATION | ACCESS_COARSE_LOCATION | ACCESS_BACKGROUND_LOCATION | ACCESS_MOCK_LOCATION | com.oblivioustech.haven | ServiceRecord | isForeground=true | 1[.][.]40$/ | all/'
+  }
 
-  # compare_with_old <id> <old workflow> — a migrating row against the job it
-  # must equal: the rendered lane job and lane.sh's own functions on one side,
-  # the frozen file on the other. Commands are compared by running both under
-  # stubs, so a rewording that changes nothing passes and a lost line does not.
-  compare_with_old() {
-    local id="$1" file="$2" row old new old_job old_step new_step got want d moved live defines inline
+  # held_to_pins <id> — what the row does, by the rendered lane job and this
+  # script's own functions run among stubs, against its lines in ${PINS}.
+  held_to_pins() {
+    local id="$1" row job step d
     row="$(row_of "${id}")"
-    live="$(jq -r '.env.HAVEN_LIVE_SYNC' <<<"${row}")"
-    # The old job is the one that calls the row's runner: a file may hold two.
-    while IFS= read -r old_job; do
-      old="$(job_text "${REPO_ROOT}/${file}" "${old_job}")"
-      [[ "${old}" != *" $(jq -r '.drive[0].argv[0]' <<<"${row}") "* ]] || break
-    done < <(sed -n '/^jobs:$/,$s/^  \([A-Za-z0-9_-]*\):$/\1/p' "${REPO_ROOT}/${file}")
-    # A job that takes its receive path as an input, read as this row's.
-    old="$(sed -E "s/\\$\{\{ inputs[.]live_sync \}\}/${live}/g
-      s/\\$\{\{ inputs[.]live_sync && '?([^' ]*)'? \|\| '?([^' ]*)'? \}\}/\\$([[ "${live}" == true ]] && echo 1 || echo 2)/g" <<<"${old}")"
-    new="$(job_text "${tmp}/rendered.yml" "lane-${id}")"
-    # same <what> <old value> <new value>: equal, and the old one was readable.
-    same() {
-      if [[ -n "$2" && "$2" == "$3" ]]; then ok "${id}: $1: the old job's"
-      else bad "${id}: $1: not what ${file} has"; diff <(echo "$2") <(echo "$3") | sed 's/^/       | /' || true; fi
+    job="$(job_text "${tmp}/rendered.yml" "lane-${id}")"
+    step="$(step_text "${job}" 'uses: reactivecircus')"
+    pins_of() { # pins_of <kind> — this row's lines, the blank one between blocks dropped
+      awk -v id="${id}" -v kind="$1]" '
+        /^\[/ { on = 0; blank = 0; n = split(substr($1, 2), l, ","); for (i = 1; i <= n; i++) if ($2 == kind && (l[i] == id || l[i] == "*")) on = 1; next }
+        !on { next } blank { print ""; blank = 0 } /^$/ { blank = 1; next } { print }' "${PINS}"
     }
-    old_step="$(step_text "${old}" 'uses: reactivecircus')"
-    new_step="$(step_text "${new}" 'uses: reactivecircus')"
-    # The template names the relay image for every drive; a runner that starts
-    # no relay reads it nowhere, and its old step did not name it.
-    # A variable the old command set inline counts as the step's, and so does
-    # HAVEN_E2E_NO_BACKGROUND where only the old build had it: no runner reads
-    # it, and `build_row` takes a define from nowhere but the row's env.
-    defines="$(sed -nE 's/^ *--dart-define=(HAVEN_E2E_NO_BACKGROUND)=(true).*/\1: \2/p' <<<"${old}")"
-    inline="$(sed -nE 's/^ *script: .* (&& |-- )(([A-Z0-9_]+=[^ ]+ )+)bash tooling.e2e.ci.run-.*/\2/p' <<<"${old_step}")"
-    want="$({ drive_sees "${old}" "${old_step}"; tr ' ' '\n' <<<"${inline}"; sed 's/: /=/' <<<"${defines}"; } | grep . | LC_ALL=C sort -u)"
-    got="$(drive_sees "${new}" "${new_step}" | grep -vE '^HAVEN_(LANE|SCANNER_SHA256|E2E_TOOLS_SHA256)=')"
-    if [[ "${want}" != *STRFRY_IMAGE=* ]] && ! grep -v '>&2$' "${REPO_ROOT}/$(jq -r '.drive[0].argv[0]' <<<"${row}")" | grep -q '^[^#]*start-strfry'; then
-      got="$(grep -v '^STRFRY_IMAGE=' <<<"${got}")"
-    fi
-    same "the environment the drive sees" "${want}" "${got}"
-    # Told apart from the old text: the deadline's label, the directory the
-    # APKs are read from, the names two invocations' codes are kept under, the
-    # variables set inline (above), and the APK named after a target where the
-    # old job had staged it as /tmp/scenario.apk, which is where the runner puts
-    # the named one.
-    want="$(emulator_inputs "${old_step}")"
-    got="$(emulator_inputs "${new_step}")"
-    [[ "${want}" == *-apks/* ]] || got="$(sed -E 's|(integration_test/[a-z0-9_/]+[.]dart)=/tmp/integration-apks/[a-z0-9_]+[.]apk|\1|g' <<<"${got}")"
-    same "emulator options and drive command" \
-      "$(sed -E "s/(run-with-deadline[.]sh [0-9]+m )\"[^\"]*\"/\1\"${id} drive\"/
-          s/(&& )([A-Z0-9_]+=[^ ]+ )+(bash tooling.e2e.ci.run-)/\1\3/
-          s|/tmp/relay-mgmt-apks/|/tmp/integration-apks/|g
-          s/; customization=\\$\?;/; r1=\$?;/; s/; status=\\$\?;/; r2=\$?;/; s/\\$\{customization\}/\${r1}/; s/\\$\{status\}/\${r2}/" <<<"${want}")" \
-      "${got}"
-    # The job cap may fall below the old one only by what moved to other jobs,
-    # the builds and their dependency set.
-    moved=0
-    while IFS= read -r d; do moved=$(( moved + $(cap_of "$(step_text "${old}" "name: ${d}")") )); done < <(
-      sed -nE "s/^      - name: ((Build|Fetch this run's Gradle|Install this run's Gradle) .*)$/\1/p" <<<"${old}")
-    if [[ "$(cap_of "${old_step}")" == "$(cap_of "${new_step}")" ]] && (( moved > 0 && $(cap_of "${new}") >= $(cap_of "${old}") - moved )); then
-      ok "${id}: the drive cap is the old step's, the job cap no smaller but for the builds' own"
-    else
-      bad "${id}: caps $(cap_of "${new_step}")/$(cap_of "${new}") against ${file}'s $(cap_of "${old_step}")/$(cap_of "${old}"), ${moved} of it the builds'"
-    fi
-    same "uncapped minutes and their provenance" \
-      "$(sed -n "/^  ${old_job}:\$/,/^    timeout-minutes/s/^ *# job-uncapped-minutes: //p" "${REPO_ROOT}/${file}")" \
-      "$(sed -n "/^  lane-${id}:\$/,/^    timeout-minutes/s/^ *# job-uncapped-minutes: //p" "${tmp}/rendered.yml")"
-    # `finish` writes the diagnostics, and the recorder's summary, into the
-    # row's first log directory; a row that names its files has only them in it.
-    # The APK is the build job's artifact, and the final attempt's slice is one
-    # the old jobs scanned and did not upload. The old glob over the profile
-    # relays' logs stands for one file per port it started them on.
-    d="$(sed -nE 's/^ *run: .*start-profile-relays[.]sh docker ([0-9 ]+)$/\1/p' <<<"${old}")"
-    same "what is uploaded" \
-      "$(for d in 1 2 3; do step_text "${old}" 'uses: actions/upload-artifact' "${d}"; done | sed -nE 's|^ +(/tmp/[^ ]+)$|\1|p' | grep -vxE '/tmp/(diag[.]log|scenario[.]apk|wire-summary[.]log)' \
-           | awk -v ports="${d}" '/[*]/ { n = split(ports, p, " "); for (i = 1; i <= n; i++) { f = $0; sub(/[*]/, p[i], f); print f } next } { print }' | LC_ALL=C sort)" \
-      "$({ jq -r 'if any(.logs[]; endswith(".log")) then .logs[1:][] else .logs[] + "/" end' <<<"${row}" \
-             | grep -vxF /tmp/flutter-drive.final-attempt.log
-           ! has_infra "${row}" egress-guard || printf "${EGRESS_DIR}/%s\n" ${EGRESS_FILES}; } | LC_ALL=C sort)"
+    held() { # held <kind> <text> — what does nothing is pinned as `none`
+      local want got="${2:-none}"
+      want="$(pins_of "$1")"
+      # These two are sets, and a row's lines are in more blocks than one.
+      [[ "$1" != env && "$1" != emulator ]] || want="$(LC_ALL=C sort <<<"${want}")"
+      if [[ -n "${want}" && "${want}" == "${got}" ]]; then ok "${id}: $1: as pinned"
+      else bad "${id}: $1: not what lanes.pins.txt has (<)"; diff <(echo "${want}") <(echo "${got}") | sed 's/^/       | /' || true; fi
+    }
+    held caps "drive step $(cap_of "${step}") min, job $(cap_of "${job}") min"
+    held uncapped "$(sed -n "/^  lane-${id}:\$/,/^    timeout-minutes/s/^ *# job-uncapped-minutes: //p" "${tmp}/rendered.yml")"
+    # The two digests' values are the run's own.
+    held env "$(drive_sees "${job}" "${step}" | grep -vE '^HAVEN_(LANE|SCANNER_SHA256|E2E_TOOLS_SHA256)=')"
+    held emulator "$(emulator_inputs "${step}" | LC_ALL=C sort)"
+    held logs "$({ jq -r '.logs[]' <<<"${row}"; ! has_infra "${row}" egress-guard || printf "${EGRESS_DIR}/%s\n" ${EGRESS_FILES}; } | LC_ALL=C sort)"
 
-    # What reaches the one Gradle wrapper from the old build step and from
-    # `lane.sh build`, the targets in their order. A define only the old builder
-    # passed must be the Dart default it restates.
-    local bt="${tmp}/build-${id}" missing
+    # What reaches the one Gradle wrapper from `lane.sh build`: the targets in
+    # their order, then each other argument with the number of builds it is in.
+    local bt="${tmp}/build-${id}"
     local -a targets=()
-    mkdir -p "${bt}/tooling/e2e/ci" "${bt}/scripts/ci" "${bt}/haven"
+    mkdir -p "${bt}/tooling/e2e/ci" "${bt}/haven"
     touch "${bt}/haven/pubspec.yaml"
-    while IFS= read -r d; do mkdir -p "${bt}/haven/$(dirname "${d}")"; cp "${REPO_ROOT}/haven/${d}" "${bt}/haven/${d}"; done \
-      < <(jq -r '.apks[].target' <<<"${row}")
-    for d in "${LANE_DIR}"/build-*.sh; do
-      sed "s|/tmp/integration-apks|${bt}/out|; s|^readonly BUILD_WRAPPER=.*|readonly BUILD_WRAPPER=${bt}/wrapper|" "${d}" > "${bt}/tooling/e2e/ci/${d##*/}"
-    done
+    mapfile -t targets < <(jq -r '.apks[].target' <<<"${row}")
+    for d in "${targets[@]}"; do mkdir -p "${bt}/haven/$(dirname "${d}")"; cp "${REPO_ROOT}/haven/${d}" "${bt}/haven/${d}"; done
+    sed "s|/tmp/integration-apks|${bt}/out|; s|^readonly BUILD_WRAPPER=.*|readonly BUILD_WRAPPER=${bt}/wrapper|" "${LANE_DIR}/build-integration-apks.sh" > "${bt}/tooling/e2e/ci/build-integration-apks.sh"
     printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$@" >> "${WRAPPER_ARGS}"' \
       'mkdir -p build/app/outputs/flutter-apk && echo apk > build/app/outputs/flutter-apk/app-debug.apk' \
       > "${bt}/wrapper"
     chmod +x "${bt}/wrapper"
-    cp "${bt}/wrapper" "${bt}/scripts/ci/build_apk_with_retry.sh"
-    ( cd "${bt}/haven"
-      while IFS= read -r d; do export "${d?}"; done < <(job_env "${old}")
-      WIRE_SENTINEL=the-sentinel WRAPPER_ARGS="${bt}/old" bash -c "$(run_text "$(step_text "${old}" '(build-[a-z0-9-]+-apks?|build_apk_with_retry)[.]sh')" | grep -v release-apk-build-outputs | sed "s|/tmp/relay-mgmt-apks|${bt}/out|g; s|/tmp/scenario[.]apk|${bt}/scenario.apk|g")"
-    ) >"${bt}/log" 2>&1 || true
-    mapfile -t targets < <(jq -r '.apks[].target' <<<"${row}")
-    ( REPO_ROOT="${bt}" WRAPPER_ARGS="${bt}/new" HAVEN_WIRE_SENTINEL=the-sentinel; export WRAPPER_ARGS; build_row "${row}" "${targets[@]}" ) >>"${bt}/log" 2>&1 || true
-    missing="$(LC_ALL=C comm -3 <(LC_ALL=C sort "${bt}/old") <(LC_ALL=C sort "${bt}/new") 2>&1 | while IFS= read -r d; do
-      [[ "${d}" =~ ^--dart-define=([A-Z0-9_]+)=(.*)$ ]] \
-        && jq -r '.apks[].target' <<<"${row}" | sed "s|^|${REPO_ROOT}/haven/|" | xargs grep -hA1 "'${BASH_REMATCH[1]}'" \
-          | grep -F "defaultValue: '${BASH_REMATCH[2]}'" >/dev/null || echo "${d}"
-    done)"
-    if [[ -s "${bt}/old" && -z "${missing}" && "$(grep -- '^--target=' "${bt}/old")" == "$(grep -- '^--target=' "${bt}/new")" ]]; then ok "${id}: the APKs are built from the old step's targets and defines"
-    else bad "${id}: the build differs from ${file}'s (indented: only the new one): ${missing:-no old build ran, or its targets come in another order}"; sed 's/^/       | /' "${bt}/log" | tail -5; fi
+    ( REPO_ROOT="${bt}" WRAPPER_ARGS="${bt}/args" HAVEN_WIRE_SENTINEL=the-sentinel; export WRAPPER_ARGS; build_row "${row}" "${targets[@]}" ) >"${bt}/log" 2>&1 \
+      || sed 's/^/       | /' "${bt}/log" | tail -5
+    held build "$(grep -- '^--target=' "${bt}/args"; grep -v -- '^--target=' "${bt}/args" | LC_ALL=C sort | uniq -c | sed 's/^ *//')"
 
-    # The failure diagnostics, and the belt.
-    want="$(run_text "$(step_text "${old}" 'name: Capture host [+] emulator diagnostics')" | awk '/^\{$/ { f = 1; next } /^\} > / { exit } f')"
-    # Three old jobs did not reconnect first, and their heading says so.
-    [[ -z "${want}" ]] || want="$(PATH="${tmp}/stub:${PATH}" adb_state=resolved device_state=present bash -c "${want}" 2>&1 </dev/null \
-      | sed 's/^=== adb devices -l ===$/=== adb devices -l (after reconnect attempt) ===/')"
-    got="$(PATH="${tmp}/stub:${PATH}"; DIAG_DEADLINE=$(( SECONDS + 600 )); diag_text "${row}" resolved present 2>&1)"
-    same "failure diagnostics" "${want}" "${got}"
-    same "when the diagnostics are captured" \
-      "$(step_text "${old}" 'name: Capture host [+] emulator diagnostics' | sed -n 's/^        if: //p')" \
-      "$(jq -r 'if .diag_on_pass then "always()" else "failure()" end' <<<"${row}")"
+    # The failure diagnostics, and when they are captured.
+    held diag "$(PATH="${tmp}/stub:${PATH}"; DIAG_DEADLINE=$(( SECONDS + 600 )); diag_text "${row}" resolved present 2>&1 | fold_answers)"
+    held diag-when "$(jq -r 'if .diag_on_pass then "always()" else "failure()" end' <<<"${row}")"
 
     # What runs under always() right after the drive — the connectivity belt,
     # the egress guard's report and its removal, the recorder's stop — and the
-    # relays and servers, started and stopped, each side by its own commands
-    # among stubs that say how they were called.
-    want="$(run_steps "${old}" 'name: Restore |setup-network-guard[.]sh (report|teardown)|stop-wire-proxy[.]sh')"
-    got="$(PATH="${tmp}/stub:${PATH}"; LANE_DIR="${tmp}/tree/tooling/e2e/ci" STATE="${tmp}/belt-state"; cmd_restore "${id}" 2>&1)"
-    same "what is undone and judged after the drive" "after: ${want}" "after: ${got}"
-    : > "${tmp}/github-env"
-    want="$(GITHUB_ENV="${tmp}/github-env" run_steps "${old}" 'start-(strfry|profile-relays|local-blossom|blossom|wire-proxy)[.]sh' | grep '[.]sh ' || true
-      run_steps "${old}" 'stop-(strfry|profile-relays|local-blossom|blossom)[.]sh' | LC_ALL=C sort)"
+    # relays and servers, started and stopped.
+    held restore "$(PATH="${tmp}/stub:${PATH}"; LANE_DIR="${tmp}/tree/tooling/e2e/ci" STATE="${tmp}/belt-state"; cmd_restore "${id}" 2>&1 | fold_answers)"
     local -a infra=()
     mapfile -t infra < <(jq -r '.infra[]' <<<"${row}")
-    got="$(PATH="${tmp}/stub:${PATH}"; LANE_DIR="${tmp}/tree/tooling/e2e/ci"; start_infra "${infra[@]}"; cmd_teardown "${id}" | LC_ALL=C sort)"
-    same "the relays started and stopped" "${want}" "${got}"
+    held relays "$(PATH="${tmp}/stub:${PATH}"; LANE_DIR="${tmp}/tree/tooling/e2e/ci"; { start_infra "${infra[@]}"; cmd_teardown "${id}"; } | fold_answers)"
 
     # The oracles but the egress report (above), their arguments and the codes
-    # they end in, over what a drive can leave them: everything; no harness
-    # connection; no announced id, or none declared; a last id with no newline;
-    # and each code an oracle has. And what the recorder's start tells the
-    # steps after it.
+    # they end in.
     local -a judged=()
     mapfile -t judged < <(jq -r '.oracles[] | select(. != "egress-report")' <<<"${row}")
-    want="$(LC_ALL=C sort "${tmp}/github-env"; wire_runs old)"
-    got="$(wire_runs new)"
-    same "the oracles, their arguments and their codes" "oracles: ${want}" "oracles: ${got}"
+    held oracles "$(wire_runs | sed "s|${tmp}/|<fixture>/|g")"
   }
 
   # 1. The real manifest plans, and its derived values are today's.
@@ -1566,11 +1469,6 @@ EOF
     ok "the real manifest plans"
     local lanes
     lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
-    [[ "$(jq -r '.[] | select(.id == "clock-skew") | .step_cap' <<<"${lanes}")" == 41 ]] \
-      && ok "clock-skew's drive step cap is 41, the old step's" || bad "clock-skew's drive step cap is not 41"
-    local old='-no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144'
-    [[ "$(jq -r '.[] | select(.id == "clock-skew") | .emulator_options' <<<"${lanes}")" == "${old}" ]] \
-      && ok "clock-skew's emulator options equal the old workflow's" || bad "clock-skew's emulator options differ from the old workflow's (${old})"
     jq -e 'length > 0 and all(.[]; (.lanes | length) > 0)' <<<"$(sed -n 's/^build_shards=//p' <<<"${plan}")" >/dev/null \
       && ok "every build shard has a lane" || bad "a build shard is empty"
     # Two rows that share an APK (resume and resume-stop) meet in one shard,
@@ -1602,17 +1500,11 @@ e2e-nightly.yml: core-poll integration relay-management
 e2e-nightly.yml builds: core-poll integration relay-management" ]] \
     && ok "each caller of the lane workflow plans exactly its own lanes" || bad "a caller of the lane workflow plans other lanes than its own: ${got}"
   # The rendering the workflow guards read: one job per row, no matrix
-  # reference left, and clock-skew's drive command the old step's argv but
-  # for the deadline's label (phase 4's argv diff).
+  # reference left.
   if bash "${self}" render "${tmp}/rendered.yml" 2>"${tmp}/err"; then
     ok "the real manifest renders"
     [[ "$(grep -c '^  lane-[a-z0-9-]*:$' "${tmp}/rendered.yml")" == "$(jq '[.lanes[] | select(.caller == "e2e-android")] | length' "${MANIFEST}")" ]] \
       && ok "the rendering has one job per row" || bad "the rendering's jobs are not the rows"
-    local new_cmd old_cmd
-    new_cmd="$(sed -n 's/^          script: //p' <<<"$(job_text "${tmp}/rendered.yml" lane-clock-skew)")"
-    old_cmd='bash tooling/e2e/ci/run-with-deadline.sh 31m "e2e-clock-skew drive" -- bash tooling/e2e/ci/run-b8-clock-skew.sh /tmp/integration-apks/b8_clock_skew_test.apk integration_test/b8_clock_skew_test.dart'
-    [[ "${new_cmd}" == "${old_cmd/\"e2e-clock-skew drive\"/\"clock-skew drive\"}" ]] \
-      && ok "clock-skew's drive command is the old step's" || bad "clock-skew's drive command differs: '${new_cmd}' vs '${old_cmd}'"
   else
     bad "the real manifest does not render: $(tail -3 "${tmp}/err")"
   fi
@@ -1621,7 +1513,7 @@ e2e-nightly.yml builds: core-poll integration relay-management" ]] \
   # one does.
   mkdir -p "${tmp}/stub"
   local c
-  for c in adb sudo df free docker top pkill; do
+  for c in adb sudo df free docker top pkill date; do
     printf '%s\n' '#!/usr/bin/env bash' 'echo "${0##*/} $*"' 'printf "%s\n" ACCESS_{FINE,COARSE,BACKGROUND,MOCK}_LOCATION com.oblivioustech.haven ServiceRecord isForeground=true' 'seq 40' \
       > "${tmp}/stub/${c}"
   done
@@ -1643,13 +1535,15 @@ e2e-nightly.yml builds: core-poll integration relay-management" ]] \
   echo "${tmp}/run/the-journal.ndjson" > "${tmp}/run/haven-wire-proxy.journalpath"
   echo '[[ "${0##*/} ${1:-}" != "adb shell" ]] || cat >/dev/null' >> "${tmp}/stub/adb"
   chmod +x "${tmp}"/stub/*
-  # A table this cannot read would compare nothing and pass.
-  [[ -n "${frozen}" && "$(awk '{ print $1 }' <<<"${frozen}" | LC_ALL=C sort)" == "$(jq -r '.lanes[].id' "${MANIFEST}" | LC_ALL=C sort)" ]] \
-    && ok "every row is in the table that names its old workflow" || bad "check_migrating_lanes_frozen.sh's table does not name exactly the manifest's rows"
-  local mid mfile
-  while IFS=$'\t' read -r mid mfile; do
-    [[ -z "${mid}" ]] || compare_with_old "${mid}" "${mfile}"
-  done <<<"${migrating}"
+  # A line that names no row, or a kind nothing compares, would hold nothing.
+  [[ "$(sed -n 's/^\[\([^ ]*\) .*/\1/p' "${PINS}" | tr ',' '\n' | grep -vxF '*' | LC_ALL=C sort -u)" == "$(jq -r '.lanes[].id' "${MANIFEST}" | LC_ALL=C sort)" \
+      && "$(sed -n 's/^\[[^ ]* \(.*\)\]$/\1/p' "${PINS}" | LC_ALL=C sort -u | paste -sd' ')" == "build caps diag diag-when emulator env logs oracles relays restore uncapped" ]] \
+    && ok "lanes.pins.txt names exactly the manifest's rows and the kinds held to it" || bad "lanes.pins.txt names another row than the manifest's, or a kind nothing holds"
+  local lane_id
+  while IFS= read -r lane_id; do held_to_pins "${lane_id}"; done < <(jq -r '.lanes[].id' "${MANIFEST}")
+  # The tolerance no build passes: the target's own default is the lane's.
+  grep -A1 "'HAVEN_B3_GEO_TOLERANCE_DEG'" "${REPO_ROOT}/haven/integration_test/b3_real_gps_test.dart" | grep -qF "defaultValue: '1e-5'" \
+    && ok "real-gps judges a fix to 1e-5 degrees" || bad "b3_real_gps_test.dart's HAVEN_B3_GEO_TOLERANCE_DEG default is not 1e-5"
   # The belt's place: under always(), after the drive, ahead of every step that
   # needs the network or judges the lane; and the relays' teardown on every
   # outcome.
@@ -1680,6 +1574,10 @@ e2e-nightly.yml builds: core-poll integration relay-management" ]] \
     if cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}"; then bad "the drive-line mutation (${wf}) did not apply"; continue; fi
     expect_rc 2 "render refuses a drive line it would not replace (${wf})" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
   done
+  # Nor is a red the finish step would swallow shown as the oracles running.
+  sed 's|lane\.sh finish "${HAVEN_LANE}"$|& \|\| true|' "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
+  ! cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}" || bad "the finish mutation did not apply"
+  expect_rc 2 "render refuses a finish step whose code it would not show" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
   local sum
   sum="$(awk '/^    steps:/{seen=1} seen && /^ *timeout-minutes: [0-9]+ *(#.*)?$/ {s += $2} END{print s + 0}' "${LANE_WORKFLOW}")"
   [[ "${sum}" == "${TEMPLATE_FIXED_CAPS}" ]] \
@@ -2162,6 +2060,13 @@ EOF
   printf '%s\n' 'logscan_gate_dir() { echo "relay=${RELAY_URL} $*"; return "${FAKE_GATE_RC:-0}"; }' 'logscan_android_seal_args() { printf "%s\n" --for "$1"; }' > "${tmp}/gate/logscan-gate.sh"
   [[ "$( LANE_DIR="${tmp}/gate"; HAVEN_E2E_RELAY=ws://127.0.0.1:9 stage_scan proxy needles out report)" == "relay=ws://127.0.0.1:9 proxy needles out report --for proxy" ]] \
     && ok "the staged scan seals as the runner does" || bad "the staged scan does not pass the runner's floors and endpoints"
+  # What `render` shows of the diagnostics scan is what runs.
+  printf 'echo "$*"\n' > "${tmp}/gate/scan-logs.sh"
+  local shown ran
+  shown="$(shown_lines "$(jq -c '.lanes[] | select(.id == "core-live")' "${MANIFEST}")" finish | sed -n 's|^ *bash tooling/e2e/ci/scan-logs\.sh ||p' | tr -d '"')"
+  ran="$(LANE_DIR="${tmp}/gate"; diag_scan /tmp/core-live-logs/diag.log report)"
+  [[ -n "${shown}" && "${ran}" == "${shown} --report report" ]] \
+    && ok "the diagnostics scan render shows is the one finish runs" || bad "render shows '${shown}' but finish runs '${ran}'"
   # Both scans end with what the scanner answered: nothing else judges these files.
   printf 'exit "${FAKE_GATE_RC}"\n' > "${tmp}/gate/scan-logs.sh"
   local gated=0
