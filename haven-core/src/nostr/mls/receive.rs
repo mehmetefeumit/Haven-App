@@ -4953,6 +4953,146 @@ mod tests {
         nothing_of_the_replaced_copy_is_sent(&bob, &copy, &wall).await;
     }
 
+    /// Bob's circle on `relay`, which `alice` joined and administers too.
+    async fn bobs_circle_with(
+        bob: &Party,
+        alice: &Party,
+        relay: &ScriptedRelay,
+        alice_inbox: &ScriptedRelay,
+    ) -> GroupId {
+        let mut request = super::super::host::tests::circle_request(
+            &endpoints(&[relay]),
+            vec![key_package(alice, alice_inbox).await],
+        );
+        request.initial_admins = vec![bob.id(), alice.id()];
+        let (group, _) = bob
+            .host
+            .drive()
+            .await
+            .expect("a hold")
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        route(bob, &group, &[relay]);
+        let wrap = gift_wraps(alice_inbox).pop().expect("Alice's Welcome");
+        assert!(matches!(
+            accepted(alice, &a_state(), &VerifiedEvent::from_pool(wrap)).await,
+            WelcomeAcceptance::Ingested(_)
+        ));
+        route(alice, &group, &[relay]);
+        group
+    }
+
+    /// An invite whose hand-over stopped part-way holds its Welcomes in its
+    /// commit's record, and one withdrawn since is owed by nothing else. A
+    /// rejoin over that copy ends them with the record, so the circle is no
+    /// longer told that a Welcome is owed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejoin_ends_the_welcomes_only_an_invites_record_holds() {
+        use super::super::storage::{set_welcome_record_write_fault_for_test, StorageConfig};
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+
+        let (relay, alice_inbox, bob_inbox, carol_inbox) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let (alice, bob, carol) = (Party::open(), Party::open(), Party::open());
+        for (host, who, inbox) in [
+            (&bob.host, alice.id(), &alice_inbox),
+            (&bob.host, carol.id(), &carol_inbox),
+            (&alice.host, bob.id(), &bob_inbox),
+        ] {
+            host.routing().set_inbox(who, endpoints(&[inbox]));
+        }
+        let group = bobs_circle_with(&bob, &alice, &relay, &alice_inbox).await;
+
+        // Bob's invite of Carol: made, and its Welcome handed to nobody.
+        let invite = |package| SendIntent::Invite {
+            group_id: group.clone(),
+            key_packages: vec![package],
+            initial_admins: vec![],
+        };
+        let carols = key_package(&carol, &carol_inbox).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let hand_over_fails = |on: bool| {
+            set_welcome_record_write_fault_for_test(&bob.db_path(), &key, 0, on)
+                .expect("the fault is set or cleared");
+        };
+        hand_over_fails(true);
+        let mut drive = bob.host.drive().await.expect("a hold");
+        let sent = drive.send(invite(carols)).await;
+        hand_over_fails(false);
+        assert!(sent.is_ok(), "premise: the invite is asked");
+        let owed = drive
+            .local(None, |rt| rt.outstanding_welcome_deliveries())
+            .unwrap_or_else(|_| panic!("the Welcomes are listed"));
+        for (_, welcome) in &owed {
+            let withdrawn = drive.local(Some(&group), |rt| rt.withdraw_welcome(&welcome.id));
+            assert!(withdrawn.is_ok(), "premise: the Welcome is withdrawn");
+        }
+        drop(drive);
+
+        // Alice removes him and invites him back.
+        let bobs = key_package(&bob, &bob_inbox).await;
+        for change in [
+            SendIntent::RemoveMembers {
+                group_id: group.clone(),
+                members: vec![bob.id()],
+            },
+            invite(bobs),
+        ] {
+            let mut drive = alice.host.drive().await.expect("a hold");
+            let made = drive.send(change).await;
+            assert!(matches!(made, Ok(Ok(_))), "premise: Alice's change is made");
+            drop(drive);
+        }
+        let rejoin = VerifiedEvent::from_pool(gift_wraps(&bob_inbox).pop().expect("the Welcome"));
+        let state = a_state();
+        assert!(matches!(
+            accepted(&bob, &state, &rejoin).await,
+            WelcomeAcceptance::RejoinConfirmationRequired
+        ));
+
+        assert!(bob.host.notes().note(&group, ChangeNote::WelcomeOwed));
+        assert_eq!(
+            owed_welcomes(&bob, &group).await,
+            0,
+            "premise: MDK lists no Welcome as owed"
+        );
+        let held: usize = bob
+            .host
+            .store()
+            .list_outbound_fanouts_for_group(&group)
+            .expect("the records are listed")
+            .iter()
+            .map(|row| row.pending_post_confirmation_welcomes().len())
+            .sum();
+        assert_eq!(
+            held, 1,
+            "premise: the invite's record holds Carol's Welcome"
+        );
+
+        let mut rx = bob
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let (welcome, token) = the_offer(&mut rx, &group);
+        let joined = confirm_rejoin(&mut rx, &bob.host, &state, &welcome, &token).await;
+        assert!(joined.is_ok_and(|joined| joined == group));
+        drop(rx);
+
+        assert_eq!(records_of(&bob, &group), 0, "the invite's record survived");
+        assert_eq!(
+            bob.host.notes().stands(&group, ChangeNote::WelcomeOwed),
+            Some(false),
+            "a Welcome that will never be sent is still told as owed"
+        );
+        assert!(gift_wraps(&carol_inbox).is_empty());
+    }
+
     /// A consented rejoin over a copy this session had caught up with is not
     /// caught up: a self-update the user asks for waits until the new copy
     /// is, as it would for any circle not caught up.

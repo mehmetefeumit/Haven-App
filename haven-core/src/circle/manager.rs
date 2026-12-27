@@ -7919,6 +7919,65 @@ mod send_tests {
         assert_eq!(admins, [alice.keys.public_key().to_bytes()]);
     }
 
+    /// Haven founds no circle on `relay`, named beside a relay it may use:
+    /// the create is refused, typed, and leaves no group, no row and no relay
+    /// in the contamination ledger. What the refusal says, in both of its
+    /// renderings.
+    async fn refused_a_circle_on(relay: &str) -> String {
+        let alice = device();
+        let recorded = ledger(&alice.manager);
+        let refused = alice
+            .manager
+            .create_circle_driven(&[], &config(&["wss://circle.example.com", relay]))
+            .await;
+        let Err(refused) = refused else {
+            panic!("a circle was founded on a relay Haven may not name to its members");
+        };
+        assert!(
+            matches!(refused, CircleError::Mls(_)),
+            "refused for another reason"
+        );
+        assert!(live(&alice.manager).is_empty(), "a group was left");
+        assert_eq!(rows(&alice.manager), 0, "a row was left");
+        assert!(
+            ledger(&alice.manager) == recorded,
+            "a relay the circle was never routed on was recorded"
+        );
+        format!("{refused} / {refused:?}")
+    }
+
+    /// Whether `said` names `relay`, or the relay named beside it.
+    fn names_a_relay(said: &str, relay: &str) -> bool {
+        let host = relay.rsplit("//").next().expect("a host");
+        [host.trim_matches(['[', ']']), "circle.example", "://"]
+            .iter()
+            .any(|named| said.contains(named))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_is_never_created_on_a_plaintext_relay() {
+        for relay in ["ws://plain.example", "WS://plain.example"] {
+            let said = refused_a_circle_on(relay).await;
+            assert!(!names_a_relay(&said, relay), "the refusal names a relay");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_is_never_created_on_a_relay_with_a_non_public_host() {
+        for relay in [
+            "wss://127.0.0.1",
+            "wss://10.0.0.1",
+            "wss://192.168.1.1",
+            "wss://169.254.169.254",
+            "wss://[fe80::1]",
+            "wss://[::1]",
+            "wss://localhost",
+        ] {
+            let said = refused_a_circle_on(relay).await;
+            assert!(!names_a_relay(&said, relay), "the refusal names a relay");
+        }
+    }
+
     async fn declared_retention(manager: &CircleManager, group: &GroupId) -> Option<Vec<u8>> {
         manager
             .host()
@@ -8449,6 +8508,56 @@ mod send_tests {
         assert!((began..=ended).contains(&floor));
         let later = epoch(&alice.manager, &group) + 1;
         assert_eq!(oldest_kept_transport_secs(store, &group, later), None);
+    }
+
+    /// The floor is the oldest instant of every kept row or none at all: one
+    /// row that does not decode may be older than all the rest, so it leaves
+    /// the rotated id to the stream's cold start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_kept_row_that_does_not_decode_leaves_a_rotation_no_cursor_floor() {
+        use cgka_traits::message::MessageRecord;
+        use cgka_traits::{TransportEnvelope, TransportMessage, TransportSource};
+
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let store = alice.manager.host().store();
+        let keep = |id: u8, payload: Vec<u8>| {
+            store
+                .put_message(&MessageRecord {
+                    id: MessageId::new(vec![id; 32]),
+                    group_id: group.clone(),
+                    epoch: EpochId(0),
+                    state: MessageState::Processed,
+                    payload,
+                    deferred_peel: None,
+                })
+                .expect("the row is kept");
+        };
+        let sent_at = |secs: u64| {
+            StoredMessagePayload::raw_transport(TransportMessage {
+                id: MessageId::new(vec![1; 32]),
+                payload: vec![7; 64],
+                timestamp: Timestamp(secs),
+                causal_deps: vec![],
+                source: TransportSource("nostr".to_owned()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: ROUTING.to_vec(),
+                },
+            })
+            .encode()
+            .expect("encodes")
+        };
+        keep(1, sent_at(2_000));
+        keep(2, sent_at(1_000));
+        assert_eq!(oldest_kept_transport_secs(store, &group, 0), Some(1_000));
+
+        keep(3, b"not a payload".to_vec());
+        assert_eq!(
+            oldest_kept_transport_secs(store, &group, 0),
+            None,
+            "the rest gave a floor the unread row may be older than"
+        );
     }
 
     // ---------- The rows ----------
@@ -10872,6 +10981,27 @@ mod receive_tests {
             .expect("joined")
     }
 
+    /// `event` with every byte its own but the signature, once with another
+    /// event's and once with another key's over its id: only the signature
+    /// tells either from the event (Security Rule 16).
+    fn wrongly_signed(event: &Event) -> [Event; 2] {
+        use nostr::prelude::{EventBuilder, FinalizeEvent as _};
+
+        let other = Keys::generate();
+        let elsewhere = EventBuilder::new(Kind::TextNote, "another event")
+            .finalize(&other)
+            .expect("signed");
+        [elsewhere.sig, other.sign_schnorr(event.id.as_bytes())].map(|sig| {
+            let mut forged = event.clone();
+            forged.sig = sig;
+            assert!(
+                forged.verify_id() && !forged.verify_signature(),
+                "premise: only the signature is wrong"
+            );
+            forged
+        })
+    }
+
     /// Alice's circle on a relay with Bob joined through his invitation.
     async fn pair() -> (Device, Device, ScriptedRelay, GroupId) {
         let (alice, bob) = (device(), device());
@@ -10930,6 +11060,116 @@ mod receive_tests {
             Ok(ScreenedIngest::Ingested(ingested)) => ingested.effects.events,
             _ => panic!("premise: the event is handed to the runtime"),
         }
+    }
+
+    /// What a peer decrypts of a location this device sent: an unsigned inner
+    /// event of the location kind, naming this device, with no tags — the
+    /// kind alone says what it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sent_location_reads_as_the_location_kind_with_no_tags_and_its_sender() {
+        let (alice, bob, relay, group) = pair().await;
+        let before = messages(&relay).len();
+        let fix = LocationMessage::new(48.2, 16.3);
+        let sent = alice
+            .manager
+            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .await
+            .expect("answered");
+        assert!(
+            matches!(sent.seal, LocationSeal::Sealed { .. }),
+            "premise: the location is sealed"
+        );
+        let left = messages(&relay).split_off(before);
+        assert_eq!(left.len(), 1, "premise: one event left the device");
+
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let events = drained(&bob, &mut rx, &left[0]).await;
+        drop(rx);
+        let read: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                GroupEvent::MessageReceived {
+                    sender, payload, ..
+                } => Some((sender, payload)),
+                _ => None,
+            })
+            .collect();
+        let [(sender, payload)] = read[..] else {
+            panic!("premise: Bob reads one message");
+        };
+        assert!(*sender == alice.id(), "another member is named the sender");
+        let inner: serde_json::Value = serde_json::from_slice(payload).expect("an inner event");
+        assert_eq!(inner["kind"], KIND_LOCATION_UPDATE);
+        assert!(
+            inner["tags"].as_array().is_some_and(Vec::is_empty),
+            "the location carries a tag"
+        );
+        assert!(
+            inner["pubkey"] == alice.hex(),
+            "the inner event names another sender"
+        );
+        assert!(inner.get("sig").is_none(), "the inner event is signed");
+        assert!(
+            inner["content"] == fix.to_string().expect("a fix"),
+            "another location was read"
+        );
+    }
+
+    /// A gift wrap handed in with its own id and a signature that does not
+    /// verify is no invitation: the answer is the fixed one, nothing is held
+    /// or joined, and the wrap itself is still an invitation after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gift_wrap_whose_signature_does_not_verify_is_no_invitation() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+        let shown = |wrap: Event| {
+            let bob = &bob;
+            async move {
+                bob.manager
+                    .process_gift_wrapped_invitation(&bob.keys, &wrap)
+                    .await
+            }
+        };
+        for forged in wrongly_signed(&welcomes[0]) {
+            // MDK's own check would give the same answer to a preview, so
+            // Haven's is asked by itself: nothing reaches the session
+            // without what it returns.
+            assert!(
+                checked_wrap(&forged).is_err(),
+                "a forged gift wrap is taken for a verified one"
+            );
+            let Err(refused) = shown(forged).await else {
+                panic!("a forged gift wrap was shown as an invitation");
+            };
+            assert!(
+                matches!(&refused, CircleError::Mls(_))
+                    && refused.to_string() == not_an_invitation().to_string(),
+                "refused in other words"
+            );
+            assert!(
+                bob.manager.pending_welcomes.is_empty(),
+                "a forged gift wrap is held"
+            );
+        }
+        assert!(
+            shown(welcomes[0].clone()).await.is_ok(),
+            "the forgeries cost Bob his invitation"
+        );
+        let joined = bob
+            .manager
+            .accept_invitation(&welcomes[0].id)
+            .await
+            .expect("joined");
+        assert!(
+            joined.circle.mls_group_id == group,
+            "the wrap itself joined another circle"
+        );
     }
 
     // ---------- Persist ----------
@@ -15973,6 +16213,58 @@ mod receive_tests {
         let owed = bob.manager.receive_state().refused_owes(&group);
         assert!(owed.contains(&named) && owed.contains(&fix.id));
         assert!(stored_senders(&bob.manager, &ROUTING).is_empty());
+    }
+
+    /// A kept row that holds the event it names, under a signature that does
+    /// not verify, is a refetch owed by the row's id: the engine is never
+    /// handed it, so it still takes in the event itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_row_whose_signature_does_not_verify_becomes_a_refetch() {
+        let (alice, bob, _relay, group) = pair().await;
+        let fixes = [
+            fix_from(&alice, &group).await,
+            fix_from(&alice, &group).await,
+        ];
+        for (which, fix) in fixes.iter().enumerate() {
+            let forged = &wrongly_signed(fix)[which];
+            bob.manager.storage.plant_kept_input(
+                &group,
+                fix.id.as_bytes(),
+                false,
+                &forged.as_json(),
+            );
+        }
+        let bob = restarted(bob);
+        assert_eq!(kept_rows(&bob), 2, "premise: both rows are kept");
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        let owed = bob.manager.receive_state().refused_owes(&group);
+        assert!(
+            fixes.iter().all(|fix| owed.contains(&fix.id)),
+            "a forged row is not fetched again"
+        );
+        assert!(
+            stored_senders(&bob.manager, &ROUTING).is_empty(),
+            "a location was read from a forged row"
+        );
+        for fix in &fixes {
+            let mut rx = bob
+                .manager
+                .host()
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let events = drained(&bob, &mut rx, fix).await;
+            drop(rx);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, GroupEvent::MessageReceived { .. })),
+                "the engine had already taken the event in from its forged row"
+            );
+        }
     }
 
     // ---------- Logs ----------

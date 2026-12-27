@@ -7408,6 +7408,107 @@ mod tests {
         }
     }
 
+    /// Haven's rows for a store that stops answering for MDK's leave requests
+    /// between a seal's first read of them and its later ones: readable from
+    /// where the rows are asked for a leave, unread from where they are asked
+    /// for the routing ids.
+    struct LeavesUnreadLater {
+        rows: Rows,
+        db: std::path::PathBuf,
+        unread: Mutex<bool>,
+    }
+
+    impl LeavesUnreadLater {
+        fn of(party: &Party) -> Self {
+            Self {
+                rows: Rows::default(),
+                db: party.db_path(),
+                unread: Mutex::new(false),
+            }
+        }
+
+        fn set(&self, unread: bool) {
+            let mut is_unread = self.unread.lock().expect("the fault");
+            if *is_unread != unread {
+                let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+                set_table_read_fault_for_test(&self.db, &key, "cgka_leave_requests", unread)
+                    .expect("the fault is set or cleared");
+                *is_unread = unread;
+            }
+        }
+    }
+
+    impl CircleRows for LeavesUnreadLater {
+        fn persist(
+            &self,
+            rx: &mut Receive<'_>,
+            events: &[GroupEvent],
+        ) -> Vec<LocationMessageResult> {
+            self.rows.persist(rx, events)
+        }
+
+        fn leave_asked_at(&self, group: &GroupId) -> Result<Option<u64>, RowsUnread> {
+            self.set(false);
+            self.rows.leave_asked_at(group)
+        }
+
+        fn mark_leave(&self, group: &GroupId, at_ms: u64) -> Result<(), RowsUnread> {
+            self.rows.mark_leave(group, at_ms)
+        }
+
+        fn end_leave(&self, group: &GroupId) -> Result<(), RowsUnread> {
+            self.rows.end_leave(group)
+        }
+
+        fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
+            self.set(true);
+            self.rows.routing_claims()
+        }
+    }
+
+    /// A store that cannot say whether a member's departure is due holds the
+    /// circle's locations as one that says it is: nothing is sealed, nothing
+    /// is offered, and the circle is told why. Once it answers, the location
+    /// goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_departure_that_cannot_be_read_holds_the_seal() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), LeavesUnreadLater::of(&alice));
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let offers = relay.offers();
+        let mut d = alice.host.drive().await.expect("a hold");
+
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::DepartureDue);
+        assert!(
+            d.local(None, |rt| rt
+                .scheduled_self_remove_auto_commit_delay_ms(&group))
+                .is_err(),
+            "premise: the departure cannot be read"
+        );
+        rows.set(false);
+        let held = p
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(deferred(&held), Some(SendHeld::DepartureDue));
+        assert_eq!(relay.offers(), offers, "a location left the device");
+
+        rows.set(false);
+        let answered = Rows::default();
+        let sent = publishing(&alice, &state, &answered)
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(sealed(sent).2, LocationPublish::Accepted);
+        drop(d);
+    }
+
     // ── Leaving ──────────────────────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread")]

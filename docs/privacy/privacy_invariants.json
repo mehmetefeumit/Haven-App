@@ -337,8 +337,8 @@
           "name": "a_location_shaped_payload_under_a_foreign_kind_never_becomes_a_marker"
         },
         {
-          "file": "haven-core/src/nostr/mls/manager.rs",
-          "name": "the_location_rumor_carries_no_tags"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "a_sent_location_reads_as_the_location_kind_with_no_tags_and_its_sender"
         }
       ],
       "guards": [
@@ -2340,8 +2340,8 @@
           "name": "only_a_completed_pass_with_its_slot_left_is_a_reservation_and_a_failed_read_never"
         },
         {
-          "file": "haven-core/src/nostr/mls/manager.rs",
-          "name": "a_change_of_the_group_is_each_kind_the_engine_reserves_a_pass_for"
+          "file": "haven-core/src/nostr/mls/changes.rs",
+          "name": "every_kind_of_queued_change_is_dropped_and_told_in_its_own_circle_at_the_upgrade"
         },
         {
           "file": "haven-core/tests/resource_refused_e2e.rs",
@@ -9361,8 +9361,8 @@
           "name": "a_relay_list_never_advertises_a_plaintext_relay"
         },
         {
-          "file": "haven-core/src/nostr/mls/manager.rs",
-          "name": "a_routing_component_haven_writes_never_names_a_plaintext_relay"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "a_circle_is_never_created_on_a_plaintext_relay"
         },
         {
           "file": "haven/test/utils/relay_url_validator_test.dart",
@@ -9423,8 +9423,8 @@
           "name": "pick_leaves_out_a_pool_entry_on_a_non_public_host"
         },
         {
-          "file": "haven-core/src/nostr/mls/manager.rs",
-          "name": "a_routing_component_haven_writes_never_names_a_non_public_host"
+          "file": "haven-core/src/circle/manager.rs",
+          "name": "a_circle_is_never_created_on_a_relay_with_a_non_public_host"
         }
       ],
       "guards": []

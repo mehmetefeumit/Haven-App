@@ -1186,8 +1186,8 @@ pub mod tests {
 
     use super::super::commit_notes::{InMemoryCommitNotes, KeptTarget};
     use super::super::host::tests::{
-        a_circle_bob_joined, a_peer_commit, found, takes_in, Beside, Clocks, Moved, Party,
-        UnreadTargets, WallAhead, CIRCLE,
+        a_circle_bob_joined, a_peer_commit, found, found_at, takes_in, Beside, Clocks, Moved,
+        Party, UnreadTargets, WallAhead, CIRCLE,
     };
     use super::*;
     use crate::nostr::mls::storage::{
@@ -1533,6 +1533,103 @@ pub mod tests {
         assert!(told.contains(&ChangeNote::QueuedRemovalDropped));
         assert!(told.contains(&ChangeNote::QueuedChangeDropped));
         assert_eq!(notes.removal_targets(&group), Some(vec![bob.id()]));
+        drop(hold);
+    }
+
+    /// Every kind of change the user may have asked of a circle is found
+    /// queued in its circle by the upgrade's sweep, dropped and told there;
+    /// the engine's own upkeep of a circle is not one, and stays queued.
+    #[tokio::test]
+    async fn every_kind_of_queued_change_is_dropped_and_told_in_its_own_circle_at_the_upgrade() {
+        use cgka_traits::app_components::{
+            encode_nostr_routing_v1, AppComponentData, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
+        };
+        type Asks = Box<dyn Fn(GroupId) -> SendIntent>;
+
+        let (alice, bob) = (Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        let moved = NostrRoutingV1::new([0x77; 32], vec!["wss://next.example.com".to_owned()])
+            .expect("a routing");
+        let routing = AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: encode_nostr_routing_v1(&moved).expect("encodes"),
+        };
+        let gone = bob.id();
+        let kinds: [(&str, Asks, Option<ChangeNote>); 7] = [
+            (
+                "an invite",
+                Box::new(move |group_id| SendIntent::Invite {
+                    group_id,
+                    key_packages: vec![invited.clone()],
+                    initial_admins: vec![],
+                }),
+                Some(ChangeNote::QueuedChangeDropped),
+            ),
+            (
+                "a removal",
+                Box::new(move |group_id| SendIntent::RemoveMembers {
+                    group_id,
+                    members: vec![gone.clone()],
+                }),
+                Some(ChangeNote::QueuedRemovalDropped),
+            ),
+            (
+                "a relay change",
+                Box::new(move |group_id| SendIntent::UpdateAppComponents {
+                    group_id,
+                    updates: vec![routing.clone()],
+                }),
+                Some(ChangeNote::QueuedChangeDropped),
+            ),
+            (
+                "a rename",
+                Box::new(|group_id| SendIntent::UpdateGroupData {
+                    group_id,
+                    name: Some("renamed".to_owned()),
+                    description: None,
+                }),
+                Some(ChangeNote::QueuedChangeDropped),
+            ),
+            (
+                "enabling disbanding",
+                Box::new(|group_id| SendIntent::EnableDisbanding { group_id }),
+                Some(ChangeNote::QueuedChangeDropped),
+            ),
+            (
+                "a disband",
+                Box::new(|group_id| SendIntent::Disband { group_id }),
+                Some(ChangeNote::QueuedChangeDropped),
+            ),
+            (
+                "a self-update",
+                Box::new(|group_id| SendIntent::SelfUpdate { group_id }),
+                None,
+            ),
+        ];
+        let mut circles = Vec::new();
+        for n in 1..=kinds.len() {
+            let n = u8::try_from(n).expect("few circles");
+            circles.push((n, found_at(&alice, [n; 32], &[&relay], vec![]).await));
+        }
+        let hold = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        for ((id, circle), (_, asks, _)) in circles.iter().zip(&kinds) {
+            queue(&alice.host, circle, *id, asks(circle.clone()), 0);
+        }
+
+        let notes = alice.host.notes();
+        drop_queued_changes(alice.host.store(), notes).unwrap_or_else(|_| panic!("dropped"));
+        for ((_, circle), (kind, _, told)) in circles.iter().zip(&kinds) {
+            assert_eq!(
+                queued(&alice.host, circle).is_empty(),
+                told.is_some(),
+                "{kind}: whether it was dropped"
+            );
+            assert!(
+                notes.peek(circle).iter().eq(told),
+                "{kind}: what its circle was told"
+            );
+        }
         drop(hold);
     }
 
