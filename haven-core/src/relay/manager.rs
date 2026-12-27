@@ -161,17 +161,6 @@ pub const OWN_INBOX_READ_CAP: usize = 1_000;
 /// `AllRelaysFailed` surfaces.
 const MAX_PUBLISH_ATTEMPTS: u32 = 3;
 
-/// The longest [`RelayManager::publish_event`] takes with relays that never
-/// answer, in milliseconds: every attempt's connect and wait, and the pauses
-/// between them.
-pub const PUBLISH_LADDER_MS: u64 = MAX_PUBLISH_ATTEMPTS as u64 * PUBLISH_ATTEMPT_MS
-    + (MAX_PUBLISH_ATTEMPTS as u64 - 1) * PUBLISH_RETRY_BACKOFF.as_secs() * 1_000;
-
-/// The longest one attempt of [`RelayManager::publish_event`]'s ladder takes,
-/// in milliseconds: the connect and the wait for the relay's `OK`.
-pub const PUBLISH_ATTEMPT_MS: u64 =
-    (CONNECTION_TIMEOUT.as_secs() + DEFAULT_TIMEOUT.as_secs()) * 1_000;
-
 /// Backoff between [`RelayManager::publish_event`] attempts.
 ///
 /// Short enough to keep worst-case publish latency bounded, long enough to
@@ -203,7 +192,7 @@ const PROFILE_PUBLISH_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 /// per-relay cost is a number this module chose. Worst case for one attempt
 /// is therefore `CONNECTION_TIMEOUT` (5 s) + this (6 s) = 11 s, and the full
 /// ladder is `2 × 11 + PROFILE_PUBLISH_RETRY_BACKOFF` ≈ 23 s — roughly half
-/// [`PUBLISH_LADDER_MS`].
+/// what [`MAX_PUBLISH_ATTEMPTS`] costs.
 ///
 /// [`write_event`] reads the `OK` itself, so the SDK's NIP-42 re-send never
 /// runs here, and this bound covers the write and the `OK` together.
@@ -1614,62 +1603,6 @@ impl RelayManager {
             nip65_relays: nip65.read,
             nip65_write_relays: nip65.write,
         })))
-    }
-
-    /// Fetches a user's key package (kind 30443) from the given relay list,
-    /// with no target in mind.
-    ///
-    /// Uses the provided relay list directly, falling back to the read-only
-    /// discovery plane
-    /// ([`discovery_relays`][crate::relay::discovery::discovery_relays]) if the
-    /// list is empty.
-    ///
-    /// # Arguments
-    ///
-    /// * `pubkey` - The user's public key (hex or npub)
-    /// * `keypackage_relays` - The relays to query (the user's NIP-65
-    ///   write-capable set)
-    ///
-    /// # Returns
-    ///
-    /// The selected key package event
-    /// ([`Self::pick_keypackage_from_events`]), or `None` if not found.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the pubkey is invalid or fetching fails.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn fetch_keypackage_from_relays(
-        &self,
-        pubkey: &str,
-        keypackage_relays: &[String],
-    ) -> RelayResult<Option<Event>> {
-        let pk = PublicKey::parse(pubkey).map_err(|_| RelayError::InvalidPubkey)?;
-        let events = self.key_package_events_on(&pk, keypackage_relays).await?;
-        Ok(Self::pick_keypackage_from_events(&pk, events, None).map(PickedKeyPackage::into_event))
-    }
-
-    /// Every kind-30443 the given relays return for `account` — the discovery
-    /// plane's when the list is empty.
-    async fn key_package_events_on(
-        &self,
-        account: &PublicKey,
-        keypackage_relays: &[String],
-    ) -> RelayResult<Vec<Event>> {
-        let discovery: Vec<String>;
-        let relays = if keypackage_relays.is_empty() {
-            discovery = discovery_relays();
-            &discovery
-        } else {
-            keypackage_relays
-        };
-
-        // `limit(10)`: well above any reasonable account's published slots.
-        let filter = Filter::new()
-            .kind(Kind::Custom(30443))
-            .author(*account)
-            .limit(10);
-        self.fetch_events(filter, relays, None).await
     }
 
     /// Selects `account`'s key package from what the relays returned, or

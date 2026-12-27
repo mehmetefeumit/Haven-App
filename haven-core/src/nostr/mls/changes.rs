@@ -1184,7 +1184,7 @@ pub mod tests {
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::super::commit_notes::{InMemoryCommitNotes, KeptTarget, RestageWait};
+    use super::super::commit_notes::{InMemoryCommitNotes, KeptTarget};
     use super::super::host::tests::{
         a_circle_bob_joined, a_peer_commit, found, takes_in, Beside, Clocks, Moved, Party,
         UnreadTargets, WallAhead, CIRCLE,
@@ -2863,14 +2863,6 @@ pub mod tests {
 
         fn settle_removal(&self, group: &GroupId) {
             self.notes.settle_removal(group);
-        }
-
-        fn restage_wait(&self, group: &GroupId) -> Option<RestageWait> {
-            self.notes.restage_wait(group)
-        }
-
-        fn set_restage_wait(&self, group: &GroupId, wait: Option<RestageWait>) {
-            self.notes.set_restage_wait(group, wait);
         }
 
         fn leaving(&self, group: &GroupId) -> Option<bool> {

@@ -559,9 +559,9 @@ mod tests {
         );
         assert_eq!(
             INBOX_RESUBSCRIBE_LOOKBACK_SECS - max_backdate,
-            i64::try_from(crate::nostr::mls::types::WELCOME_RECORD_BOUND_SECS).unwrap() + 86_400,
-            "and past the backdate it covers the Welcome outbox's day of \
-             retries plus a day of slack (decision 231)"
+            2 * 86_400,
+            "and past the backdate it leaves two days for a Welcome sent \
+             again and for clock skew (decision 231)"
         );
     }
 

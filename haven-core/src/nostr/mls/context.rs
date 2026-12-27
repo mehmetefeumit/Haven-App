@@ -54,8 +54,7 @@ impl MlsGroupContext {
     ///
     /// `pub(crate)` to prevent downstream code (including FFI) from accessing the
     /// real MLS group ID. Use [`Self::nostr_group_id`] for external identifiers.
-    // Only the context unit test exercises it in the current lib build.
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn mls_group_id(&self) -> &GroupId {
         &self.group_id

@@ -214,8 +214,6 @@ pub struct PublishGate {
     /// Commits this hold has let go, before the attempt in progress was
     /// marked on their record.
     cleared: Mutex<HashMap<MessageId, LetGo>>,
-    /// Commits known to remove a member that their record does not say so of.
-    removals: Mutex<HashSet<MessageId>>,
     /// Queued changes, by intent, with their circle, whose drained commit a
     /// relay refused `auth-required:`. MDK undoes a commit every relay so
     /// refused and keeps its queued change, with no record of why: only this
@@ -252,7 +250,6 @@ impl PublishGate {
             uptime,
             location: Mutex::new(None),
             cleared: Mutex::new(HashMap::new()),
-            removals: Mutex::new(HashSet::new()),
             refused_drains: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
             maintenance_stopped: Mutex::new(None),
@@ -376,18 +373,6 @@ impl PublishGate {
     #[must_use]
     pub fn take_tally(&self) -> CallTally {
         std::mem::take(&mut *locked(&self.tally))
-    }
-
-    /// Records that `commit` removes a member, for a commit whose record
-    /// cannot say so (one staged before records named the change they carry).
-    pub fn mark_removal(&self, commit: MessageId) {
-        locked(&self.removals).insert(commit);
-    }
-
-    /// Forgets [`mark_removal`](Self::mark_removal) for `commit`: it has been
-    /// confirmed or undone.
-    pub fn unmark_removal(&self, commit: &MessageId) {
-        locked(&self.removals).remove(commit);
     }
 
     /// The queued changes a relay refused a drained commit of for
@@ -1215,9 +1200,6 @@ impl HavenAdapter {
     /// Whether the commit `id` removes a member, as far as the store says; a
     /// store that does not answer is read as "it does".
     fn removes_a_member(&self, id: &MessageId) -> bool {
-        if locked(&self.gate.removals).contains(id) {
-            return true;
-        }
         let Ok(Some(row)) = self.rows.fanout(id) else {
             return true;
         };
@@ -4109,13 +4091,6 @@ mod tests {
         })
         .await;
         assert_eq!(queued.kind, PossiblyExposed);
-
-        let marked = refused_commit(|rig, request| {
-            store(rig, staged(request));
-            rig.gate.mark_removal(request.message.id.clone());
-        })
-        .await;
-        assert_eq!(marked.kind, PossiblyExposed);
 
         // A store that does not answer, or holds no record of the commit, is
         // read as "it is a removal".

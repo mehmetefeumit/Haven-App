@@ -1924,7 +1924,7 @@ pub mod tests {
         change, change_notice, fold_effects, send_location, ChangeError, LocationHeld, Made,
     };
     use crate::nostr::mls::commit_notes::{
-        AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget, RestageWait,
+        AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget,
     };
     use crate::nostr::mls::open::TestOpening;
     use crate::nostr::mls::reads::{CommitStanding, EngineRecovery};
@@ -4486,14 +4486,6 @@ pub mod tests {
 
         fn settle_removal(&self, group: &GroupId) {
             self.notes.settle_removal(group);
-        }
-
-        fn restage_wait(&self, group: &GroupId) -> Option<RestageWait> {
-            self.notes.restage_wait(group)
-        }
-
-        fn set_restage_wait(&self, group: &GroupId, wait: Option<RestageWait>) {
-            self.notes.set_restage_wait(group, wait);
         }
 
         fn leaving(&self, group: &GroupId) -> Option<bool> {

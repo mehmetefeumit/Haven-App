@@ -47,23 +47,23 @@
 //! on staging failure, restore-after-failed-recreate, recovery from a stranded
 //! backup). The actual accessibility change is verified on-device.
 
-// The migration helpers below are referenced only by the iOS code path and the
-// unit tests; a plain non-iOS lib build (the default `cargo clippy` target)
-// compiles neither, so they are dead there.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-mod migration {
-    /// Suffix for the per-key "migration completed" marker entry.
-    ///
-    /// The marker is created through the same `rebuild` closure as the migrated
-    /// key, so on iOS it is *also* stored `AfterFirstUnlock` and is therefore
-    /// readable while the device is locked. A simple boolean would be unreadable
-    /// while locked and would cause the migration to re-run on every locked
-    /// launch.
-    pub(super) const MARKER_SUFFIX: &str = ".afu.v1";
+/// Suffix for the per-key "migration completed" marker entry.
+///
+/// The marker is created through the same `rebuild` closure as the migrated
+/// key, so on iOS it is *also* stored `AfterFirstUnlock` and is therefore
+/// readable while the device is locked. A simple boolean would be unreadable
+/// while locked and would cause the migration to re-run on every locked
+/// launch.
+const MARKER_SUFFIX: &str = ".afu.v1";
 
-    /// Suffix for the transient backup entry used to make the delete-then-add
-    /// window crash-safe (see the module-level "Crash safety" note).
-    pub(super) const BACKUP_SUFFIX: &str = ".afu.bak";
+/// Suffix for the transient backup entry used to make the delete-then-add
+/// window crash-safe (see the module-level "Crash safety" note).
+const BACKUP_SUFFIX: &str = ".afu.bak";
+
+/// The migration, which only the iOS entry point and the unit tests run.
+#[cfg(any(target_os = "ios", test))]
+mod migration {
+    use super::{BACKUP_SUFFIX, MARKER_SUFFIX};
 
     type RebuildResult = keyring_core::Result<keyring_core::Entry>;
 
@@ -442,8 +442,8 @@ mod migration {
 #[must_use]
 pub fn access_policy_companions(key_id: &str) -> [String; 2] {
     [
-        format!("{key_id}{}", migration::MARKER_SUFFIX),
-        format!("{key_id}{}", migration::BACKUP_SUFFIX),
+        format!("{key_id}{MARKER_SUFFIX}"),
+        format!("{key_id}{BACKUP_SUFFIX}"),
     ]
 }
 

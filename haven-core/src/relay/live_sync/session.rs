@@ -1452,9 +1452,7 @@ impl LiveSyncCore {
     /// single lock.
     ///
     /// [`SessionHost`]: crate::nostr::mls::SessionHost
-    // Dark Matter: consumed by DM-3/DM-4 engine-loop wiring; currently exercised
-    // only by the live-sync session unit tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn circle(&self) -> &Arc<CircleManager> {
         &self.circle

@@ -58,7 +58,6 @@ pub use location_pool::{
     production_location_relays, set_location_relays_for_test, PRODUCTION_LOCATION_RELAYS,
     RELAYS_PER_NEW_CIRCLE,
 };
-pub(crate) use manager::redact_storage_error;
 pub use manager::CIRCLES_DB_FILENAME;
 pub use manager::{
     CircleCreated, CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile,
@@ -68,7 +67,7 @@ pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
 pub use relay_prefs::RelayType;
 pub use rotation::{RotationDecision, RotationInputs, SkipReason};
-pub use storage::{CircleHealth, CircleRotationState, CircleStorage, PriorRouting};
+pub use storage::{CircleHealth, CircleRotationState, CircleStorage};
 pub use storage_key_packages::KEY_PACKAGE_KIND;
 pub use storage_member_directory::{
     DirectoryEntry, DirectoryTier, DIRECTORY_PURGE_NEVER, DIRECTORY_RETENTION_DAYS,

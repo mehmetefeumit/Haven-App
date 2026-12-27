@@ -43,8 +43,8 @@ use crate::location::LocationMessage;
 use crate::log_alias::{self, bucket, EventIdHex};
 use crate::nostr::mls::types::{
     map_mls_err, ConvergedRoster, ConvergenceSweep, GroupEvent, GroupId, GroupIdExt,
-    GroupStateChange, KeyPackage, LocationGroupConfig, LocationMessageResult, MemberId, MessageId,
-    RejoinOffer, WelcomeAcceptance,
+    GroupStateChange, KeyPackage, LocationMessageResult, MemberId, MessageId, RejoinOffer,
+    WelcomeAcceptance,
 };
 use crate::nostr::mls::KeptAnswer;
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
@@ -55,7 +55,7 @@ use crate::relay::fanout::DriveMode;
 use crate::relay::fanout::{
     CircleRows, PollOutcome, Publishing, RecoveryCause, RoutingClaim, RowsUnread,
 };
-use crate::relay::runtime_transport::{MaintenanceStopped, SendsLatch};
+use crate::relay::runtime_transport::SendsLatch;
 use crate::relay::{RelayManager, VerifiedEvent};
 use std::future::Future;
 use std::pin::Pin;
@@ -152,7 +152,7 @@ fn secs_from_ms(at_ms: Option<i64>) -> Option<u64> {
 /// `nostr_group_id`. Rule 8 keeps that off the FFI boundary, so a storage
 /// failure crosses it as prose that says what broke and nothing about which
 /// circle it broke on.
-pub fn redact_storage_error(err: &CircleError) -> CircleError {
+fn redact_storage_error(err: &CircleError) -> CircleError {
     CircleError::Storage(redact_hex_sequences(&err.to_string()))
 }
 
@@ -1008,6 +1008,7 @@ impl CircleManager {
     /// the tombstone when a session opens.
     pub(crate) fn reconcile_disbanded(&self, mls_group_id: &GroupId) {
         let notes = self.host.notes();
+        // Upgrade-only (`T-UPGRADE-ONLY`): only an earlier version wrote it.
         notes.clear(mls_group_id, ChangeNote::WelcomeOwed);
         notes.clear(mls_group_id, ChangeNote::ReinviteOwed);
     }
@@ -4508,6 +4509,7 @@ impl CircleManager {
 }
 
 /// The recipient of a gift-wrapped Welcome: the identity its `p` tag names.
+#[cfg(any(test, feature = "test-utils"))]
 fn welcome_recipient(event: &Event) -> Option<PublicKey> {
     event.tags.iter().find_map(|tag| {
         let v = tag.as_slice();
@@ -10612,6 +10614,7 @@ mod receive_tests {
     use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
     use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
     use crate::relay::maintenance::key_package_from_event;
+    use crate::relay::runtime_transport::MaintenanceStopped;
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
 
     const ROUTING: [u8; 32] = [0x3c; 32];

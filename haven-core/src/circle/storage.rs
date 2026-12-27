@@ -291,7 +291,8 @@ impl CircleStorage {
     /// # Errors
     ///
     /// Returns the store's error.
-    pub fn keep_prior_routing(
+    #[cfg(test)]
+    pub(crate) fn keep_prior_routing(
         &self,
         mls_group_id: &GroupId,
         prior: &PriorRouting<'_>,
@@ -468,7 +469,7 @@ impl CircleStorage {
     /// # Errors
     ///
     /// Returns the store's error; nothing has moved.
-    pub fn follow_routing(
+    pub(crate) fn follow_routing(
         &self,
         moved: &Circle,
         prior: &PriorRouting<'_>,
@@ -1204,15 +1205,10 @@ impl CircleStorage {
                 obligation_id BLOB NOT NULL
             ) WITHOUT ROWID;
 
-            -- How long a circle waits before the engine's own commit is
-            -- staged again after the fanout driver rolled one back: how many
-            -- rollbacks in a row, and the instant the wait ends. A row only
-            -- while a wait stands. Dropped with the circle.
-            CREATE TABLE IF NOT EXISTS restage_waits (
-                mls_group_id BLOB PRIMARY KEY,
-                rollbacks INTEGER NOT NULL,
-                not_before_ms INTEGER NOT NULL
-            ) WITHOUT ROWID;
+            -- Upgrade-only (`T-UPGRADE-ONLY`): how long an earlier version
+            -- waited before it staged a circle's commit again. MDK schedules
+            -- its own, so nothing reads a row.
+            DROP TABLE IF EXISTS restage_waits;
 
             -- Who a removal the user asked for named, when it was taken out
             -- of the engine's queue unmade by a call that could never have
@@ -2185,10 +2181,6 @@ impl CircleStorage {
             params![mls_group_id.as_slice()],
         )?;
         tx.execute(
-            "DELETE FROM restage_waits WHERE mls_group_id = ?1",
-            params![mls_group_id.as_slice()],
-        )?;
-        tx.execute(
             "DELETE FROM removal_targets WHERE mls_group_id = ?1",
             params![mls_group_id.as_slice()],
         )?;
@@ -2450,24 +2442,6 @@ impl CircleStorage {
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         conn.execute(
             "INSERT OR IGNORE INTO user_settings (key, value) VALUES (?1, ?2)",
-            params![Self::leave_intent_key(mls_group_id), at_secs.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// [`Self::mark_leave_intent`] at `at_secs` whatever instant stood: a
-    /// press that finds no proposal ever minted renews the request.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::mark_leave_intent`].
-    pub fn renew_leave_intent(&self, mls_group_id: &GroupId, at_secs: i64) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
             params![Self::leave_intent_key(mls_group_id), at_secs.to_string()],
         )?;
         Ok(())
@@ -4253,30 +4227,6 @@ impl CircleStorage {
         )?;
         Ok(())
     }
-
-    /// Deletes the dedup row for a gift-wrap wrapper event ID.
-    ///
-    /// Only available in tests. Used to simulate the crash-recovery scenario
-    /// where the `processed_gift_wraps` row is absent but the membership
-    /// (written in the same transaction) survived — e.g., because an external
-    /// tool or migration deleted only the dedup row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database lock cannot be acquired or the
-    /// `DELETE` statement fails.
-    #[cfg(test)]
-    pub fn delete_gift_wrap_dedup_row(&self, wrapper_event_id: &EventId) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
-            "DELETE FROM processed_gift_wraps WHERE wrapper_event_id = ?1",
-            params![wrapper_event_id.as_bytes()],
-        )?;
-        Ok(())
-    }
 }
 
 /// The `user_settings` key under which the session store's one-time upgrade
@@ -5822,21 +5772,16 @@ mod tests {
     }
 
     #[test]
-    fn delete_circle_cascades_to_commit_notes_and_the_restage_wait() {
-        use crate::nostr::mls::{ChangeNote, CommitNotes, RestageWait};
+    fn delete_circle_cascades_to_what_became_of_its_changes() {
+        use crate::nostr::mls::{ChangeNote, CommitNotes};
 
         let storage = CircleStorage::in_memory().unwrap();
         let circle = create_test_circle(1);
         let kept = create_test_circle(2);
-        let wait = RestageWait {
-            rollbacks: 1,
-            not_before_ms: 60_000,
-        };
         for row in [&circle, &kept] {
             storage.save_circle(row).unwrap();
             assert!(storage.set_removes_nobody(&row.mls_group_id, true));
             assert!(storage.note(&row.mls_group_id, ChangeNote::ChangeUndone));
-            storage.set_restage_wait(&row.mls_group_id, Some(wait));
             storage
                 .note_repair_asked(&row.mls_group_id, &[9; 32])
                 .unwrap();
@@ -5864,11 +5809,6 @@ mod tests {
             "a deleted circle left behind who its set-aside removals named, or took another's",
         );
         assert_eq!(
-            storage.restage_wait(&circle.mls_group_id),
-            None,
-            "a deleted circle left its re-staging wait behind",
-        );
-        assert_eq!(
             (
                 storage.old_welcome_routes(&circle.mls_group_id),
                 storage.old_welcome_routes(&kept.mls_group_id),
@@ -5882,10 +5822,47 @@ mod tests {
         );
         assert!(
             storage.removes_nobody(&kept.mls_group_id)
-                && storage.peek(&kept.mls_group_id) == [ChangeNote::ChangeUndone]
-                && storage.restage_wait(&kept.mls_group_id) == Some(wait),
-            "deleting one circle took another's notes or wait",
+                && storage.peek(&kept.mls_group_id) == [ChangeNote::ChangeUndone],
+            "deleting one circle took another's notes",
         );
+    }
+
+    /// Opening a store an earlier version wrote drops the waits it kept.
+    #[test]
+    fn the_waits_an_earlier_version_kept_are_dropped_at_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("circles.db");
+        let open = || CircleStorage::new(&path, Some(&test_hex_key())).unwrap();
+        let kept = |storage: &CircleStorage| {
+            storage
+                .conn()
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'restage_waits'",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+                .unwrap()
+        };
+        let storage = open();
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE restage_waits (
+                     mls_group_id BLOB PRIMARY KEY,
+                     rollbacks INTEGER NOT NULL,
+                     not_before_ms INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 INSERT INTO restage_waits VALUES (x'01', 1, 60000);",
+            )
+            .unwrap();
+        assert_eq!(kept(&storage), 1, "premise");
+        drop(storage);
+
+        assert_eq!(kept(&open()), 0);
     }
 
     /// A leave's markers end with its circle, and with an intent refused for

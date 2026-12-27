@@ -219,20 +219,6 @@ pub const STOP_DRAIN_TIMEOUT_SECS: u64 = 3;
 /// The drain must not itself outlast the settle window it interrupts.
 const _: () = assert!(STOP_DRAIN_TIMEOUT_SECS < COMMIT_SETTLE_WINDOW_SECS);
 
-/// Extra grace (seconds) after a settle window's deadline before it is pruned,
-/// so a competitor arriving slightly late is not lost to an eager prune.
-pub const SETTLE_WINDOW_TTL_SECS: i64 = 30;
-
-/// Upper bound on competitor commits retained per settle window.
-///
-/// A memory-safety guard against a relay/peer flooding forged competitors; it
-/// is **not** a correctness mechanism (convergence re-validates every retained
-/// commit through MDK). Retention is by MIP-03 order key (smallest kept), not
-/// arrival order, so two members observing the same competitor set retain the
-/// same subset and therefore agree on the winner — see
-/// [`super::settle::CommitSettleBuffer`].
-pub const MAX_SETTLE_COMMITS: usize = 16;
-
 /// Minimum supervisor reconnect backoff (seconds).
 pub const BACKOFF_MIN_SECS: u64 = 1;
 

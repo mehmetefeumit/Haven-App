@@ -1,10 +1,8 @@
 //! The durable half of [`CommitNotes`], on `circles-v2.db` (the `commit_notes`
-//! and `restage_waits` tables in [`CircleStorage::initialize_schema`]).
+//! table in [`CircleStorage::initialize_schema`]).
 //!
-//! One row per circle in each, keyed as the circle rows are: a flag and a
-//! small set of fieldless notes in the first; in the second, while a circle
-//! waits before the engine's own commit is staged again, a count and the
-//! instant the wait ends — no commit, no member, no relay. And
+//! One row per circle, keyed as the circle rows are: a flag and a small set of
+//! fieldless notes — no commit, no member, no relay. And
 //! `removal_targets`: the member ids a removal set aside unmade named, one
 //! row each, for as long as its note stands. A failure is logged by its
 //! storage code alone; what it costs is said at each method of the trait.
@@ -18,7 +16,7 @@ use super::storage::CircleStorage;
 use crate::nostr::mls::types::{GroupId, MemberId, MessageId};
 use crate::nostr::mls::{
     AskedChange, ChangeNote, ChangeNotice, CommitNotes, EpochStallEvidence, KeptTarget,
-    RestageWait, StallEvidence,
+    StallEvidence,
 };
 
 /// Counts a write of a held member for `group_id`'s notice
@@ -479,48 +477,6 @@ impl CircleStorage {
             .optional()?
             .unwrap_or(0),
         ))
-    }
-
-    fn read_restage_wait(&self, group_id: &GroupId) -> Result<Option<RestageWait>> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        Ok(conn
-            .query_row(
-                "SELECT rollbacks, not_before_ms FROM restage_waits WHERE mls_group_id = ?1",
-                params![group_id.as_slice()],
-                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
-            .map(|(rollbacks, not_before)| RestageWait {
-                rollbacks,
-                not_before_ms: u64::try_from(not_before).unwrap_or(0),
-            }))
-    }
-
-    fn write_restage_wait(&self, group_id: &GroupId, wait: Option<RestageWait>) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        match wait {
-            Some(wait) => conn.execute(
-                "INSERT INTO restage_waits (mls_group_id, rollbacks, not_before_ms)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (mls_group_id) DO UPDATE SET rollbacks = ?2, not_before_ms = ?3",
-                params![
-                    group_id.as_slice(),
-                    wait.rollbacks,
-                    i64::try_from(wait.not_before_ms).unwrap_or(i64::MAX)
-                ],
-            )?,
-            None => conn.execute(
-                "DELETE FROM restage_waits WHERE mls_group_id = ?1",
-                params![group_id.as_slice()],
-            )?,
-        };
-        Ok(())
     }
 
     fn write_asked_change(
@@ -1042,19 +998,6 @@ impl CommitNotes for CircleStorage {
             .inspect_err(|e| log::warn!("a removal's targets were not read: {}", e.code()))
             .ok()
     }
-
-    fn restage_wait(&self, group_id: &GroupId) -> Option<RestageWait> {
-        self.read_restage_wait(group_id).unwrap_or_else(|e| {
-            log::warn!("a circle's re-staging wait was not read: {}", e.code());
-            None
-        })
-    }
-
-    fn set_restage_wait(&self, group_id: &GroupId, wait: Option<RestageWait>) {
-        if let Err(e) = self.write_restage_wait(group_id, wait) {
-            log::warn!("a circle's re-staging wait was not written: {}", e.code());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1409,10 +1352,7 @@ mod tests {
             .conn()
             .lock()
             .unwrap()
-            .execute_batch(
-                "ALTER TABLE commit_notes RENAME TO elsewhere;
-                 ALTER TABLE restage_waits RENAME TO elsewhere_too;",
-            )
+            .execute_batch("ALTER TABLE commit_notes RENAME TO elsewhere;")
             .unwrap();
 
         let lines = crate::test_log::capture_log_lines(async {
@@ -1432,18 +1372,6 @@ mod tests {
                 None,
                 "a note that cannot be read was read as not standing",
             );
-            storage.set_restage_wait(
-                &circle,
-                Some(RestageWait {
-                    rollbacks: 1,
-                    not_before_ms: 1_700_000_123_456,
-                }),
-            );
-            assert_eq!(
-                storage.restage_wait(&circle),
-                None,
-                "a wait that cannot be read was made up",
-            );
         })
         .await;
 
@@ -1453,8 +1381,6 @@ mod tests {
             "a change's outcome was not recorded",
             "a change's outcome was not cleared",
             "a circle's change outcomes were not read",
-            "a circle's re-staging wait was not written",
-            "a circle's re-staging wait was not read",
         ] {
             assert!(
                 lines.iter().any(|line| line.starts_with(said)),
@@ -1463,41 +1389,9 @@ mod tests {
         }
         let all = lines.concat().to_lowercase();
         assert!(
-            !all.contains("c7c7")
-                && !all.contains("199, 199")
-                && !all.contains("elsewhere")
-                && !all.contains("1700000123456"),
-            "a storage failure's line names the circle, quotes the statement or tells an instant",
+            !all.contains("c7c7") && !all.contains("199, 199") && !all.contains("elsewhere"),
+            "a storage failure's line names the circle or quotes the statement",
         );
-    }
-
-    #[test]
-    fn a_circles_restage_wait_is_kept_until_it_is_ended_and_touches_nothing_else() {
-        let storage = CircleStorage::in_memory().unwrap();
-        let circle = GroupId::from_slice(&[1; 32]);
-        let other = GroupId::from_slice(&[2; 32]);
-        let wait = RestageWait {
-            rollbacks: 2,
-            not_before_ms: 1_700_000_120_000,
-        };
-
-        assert_eq!(storage.restage_wait(&circle), None);
-        assert!(storage.set_removes_nobody(&circle, true));
-        assert!(storage.note(&circle, ChangeNote::RemovalUndone));
-        storage.set_restage_wait(&circle, Some(wait));
-        assert_eq!(storage.restage_wait(&circle), Some(wait));
-        assert_eq!(
-            storage.restage_wait(&other),
-            None,
-            "the wait is the circle's own"
-        );
-        assert!(
-            storage.removes_nobody(&circle) && storage.peek(&circle) == [ChangeNote::RemovalUndone],
-            "recording a wait changed the circle's mark or its notes",
-        );
-        storage.set_restage_wait(&circle, None);
-        assert_eq!(storage.restage_wait(&circle), None);
-        assert_eq!(storage.peek(&circle), [ChangeNote::RemovalUndone]);
     }
 
     #[test]

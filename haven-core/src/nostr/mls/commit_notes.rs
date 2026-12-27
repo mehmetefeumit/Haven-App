@@ -27,7 +27,9 @@
 //! Nothing here is ever logged, and an implementation never logs a circle or
 //! a member.
 
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::HashMap;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Mutex, PoisonError};
 
 use super::types::{GroupId, MemberId, MessageId};
@@ -114,12 +116,13 @@ pub enum ChangeNote {
     /// lost more races than the engine retries. The winner's state stands;
     /// the user has to ask again. Kept until the user has been shown it.
     ChangeWithdrawn,
-    /// An invitee of the circle is on its roster and their Welcome is not yet
-    /// delivered: no relay of their inbox has acknowledged it. It is sent
-    /// again on its own schedule for a day from its hand-over (less, when its
-    /// invitee's inbox window would close sooner); past that it is no longer
-    /// sent, and this stands until the user has been shown it, whatever
-    /// becomes of the circle's other Welcomes.
+    /// An invitee of the circle is on its roster and their Welcome was not
+    /// yet acknowledged by a relay of their inbox when this was written.
+    ///
+    /// Upgrade-only (`T-UPGRADE-ONLY`): an earlier version wrote it, nothing
+    /// does now. It stands until the user has been shown it, the circle is
+    /// disbanded, or a join over this device's copy withdraws the Welcomes
+    /// that copy owed.
     WelcomeOwed,
     /// The circle's routing id is also another circle's on this device: a
     /// rotation, or a Welcome, named one this device already held — routed,
@@ -285,29 +288,6 @@ impl ChangeNotice {
     }
 }
 
-/// How long a circle waits before the engine's own commit is staged again.
-///
-/// As a store written by an earlier version keeps it: nothing writes one
-/// now, MDK schedules its own commits, and the first epoch the circle moves
-/// to ends it.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub struct RestageWait {
-    /// How many commits of the circle were rolled back in a row. A magnitude
-    /// kept to double the wait; never logged.
-    pub rollbacks: u32,
-    /// The instant before which none is staged again, in the fanout clock's
-    /// milliseconds. Never logged.
-    pub not_before_ms: u64,
-}
-
-/// Nothing of it: one field counts a circle's refusals and the other is an
-/// absolute instant (Security Rule 15).
-impl std::fmt::Debug for RestageWait {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RestageWait").finish_non_exhaustive()
-    }
-}
-
 /// One member a removal set aside unmade named, while no commit this device
 /// applied has taken them out.
 ///
@@ -469,14 +449,6 @@ pub trait CommitNotes: Send + Sync {
     /// it again.
     fn settle_removal(&self, group_id: &GroupId);
 
-    /// The wait the circle's last rolled-back commit earned, when it has
-    /// one. `None` whenever that is not known — a missing row, a failed
-    /// read — which lets one commit be staged that a wait would have held.
-    fn restage_wait(&self, group_id: &GroupId) -> Option<RestageWait>;
-
-    /// Records the circle's wait, or with `None` ends it.
-    fn set_restage_wait(&self, group_id: &GroupId, wait: Option<RestageWait>);
-
     /// Whether this device asked to leave the circle; `None` when that
     /// cannot be read, which a caller takes as "it did".
     fn leaving(&self, group_id: &GroupId) -> Option<bool>;
@@ -550,21 +522,23 @@ pub struct AskedChange {
 
 /// A session with no circle store behind it: the notes last as long as it
 /// does.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 pub(super) struct InMemoryCommitNotes(Mutex<HashMap<GroupId, Kept>>);
 
 /// The epoch and the commit, when named, that took a kept target out; `None`
 /// while it holds.
+#[cfg(any(test, feature = "test-utils"))]
 type TakenOut = Option<(u64, Option<MessageId>)>;
 
 /// What is kept for one circle.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct Kept {
     removes_nobody: bool,
     repair_marked: bool,
     dropped_removals: Vec<MessageId>,
     untold: u16,
-    restage: Option<RestageWait>,
     removal_targets: Vec<(KeptTarget, TakenOut)>,
     asked: Vec<AskedChange>,
     welcomes_too_large: Vec<MessageId>,
@@ -572,12 +546,14 @@ struct Kept {
     writes: u64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryCommitNotes {
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<GroupId, Kept>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl CommitNotes for InMemoryCommitNotes {
     /// A leave is asked for through a circle store, which a session with
     /// none does not have.
@@ -899,14 +875,6 @@ impl CommitNotes for InMemoryCommitNotes {
             kept.untold &= !ChangeNote::QueuedRemovalDropped.bit();
         }
     }
-
-    fn restage_wait(&self, group_id: &GroupId) -> Option<RestageWait> {
-        self.held().get(group_id).and_then(|kept| kept.restage)
-    }
-
-    fn set_restage_wait(&self, group_id: &GroupId, wait: Option<RestageWait>) {
-        self.held().entry(group_id.clone()).or_default().restage = wait;
-    }
 }
 
 /// What an acknowledgement drops, held for each store: exactly what its
@@ -1221,38 +1189,5 @@ mod tests {
             .fold(0_u16, |all, note| all | note.bit());
         assert_eq!(ChangeNote::of(all), ChangeNote::ALL);
         assert_eq!(all.count_ones() as usize, ChangeNote::ALL.len());
-    }
-
-    #[test]
-    fn restage_wait_debug_redacts_its_count_and_its_instant() {
-        let rendered = format!(
-            "{:?}",
-            RestageWait {
-                rollbacks: 7,
-                not_before_ms: 1_700_000_120_000,
-            }
-        );
-        assert!(!rendered.contains('7') && !rendered.contains("1700000120000"));
-        assert!(!rendered.contains("rollbacks") && !rendered.contains("not_before"));
-    }
-
-    #[test]
-    fn a_bare_sessions_restage_wait_is_per_circle_and_ends_when_told() {
-        let notes = InMemoryCommitNotes::default();
-        let circle = GroupId::from_slice(&[1; 32]);
-        let other = GroupId::from_slice(&[2; 32]);
-        let wait = RestageWait {
-            rollbacks: 3,
-            not_before_ms: 9_000,
-        };
-
-        assert_eq!(notes.restage_wait(&circle), None);
-        notes.set_restage_wait(&circle, Some(wait));
-        assert!(notes.note(&circle, ChangeNote::ChangeUndone));
-        assert_eq!(notes.restage_wait(&circle), Some(wait));
-        assert_eq!(notes.restage_wait(&other), None);
-        notes.set_restage_wait(&circle, None);
-        assert_eq!(notes.restage_wait(&circle), None);
-        assert_eq!(notes.peek(&circle), [ChangeNote::ChangeUndone]);
     }
 }

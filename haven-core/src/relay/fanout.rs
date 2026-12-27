@@ -38,7 +38,7 @@ use cgka_traits::storage::{
     StorageError,
 };
 use cgka_traits::transport::TransportEnvelope;
-use cgka_traits::{TransportDeliveryPlane, TransportEndpoint, TransportPublishTarget};
+use cgka_traits::{TransportDeliveryPlane, TransportEndpoint};
 use marmot_session::{AccountError, SessionError, TransportRoutingPolicy, WelcomeRouteLookup};
 use nostr::prelude::RelayUrl;
 

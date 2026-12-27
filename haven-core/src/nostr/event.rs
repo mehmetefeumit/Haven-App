@@ -13,8 +13,8 @@ use subtle::ConstantTimeEq;
 
 use crate::log_alias::bucket;
 use crate::nostr::error::{NostrError, Result};
-use crate::nostr::keys::EphemeralKeypair;
-use crate::nostr::tags::TagBuilder;
+#[cfg(test)]
+use crate::nostr::{keys::EphemeralKeypair, tags::TagBuilder};
 
 /// Shared verification context, built once.
 static SECP: LazyLock<Secp256k1<VerifyOnly>> = LazyLock::new(Secp256k1::verification_only);
@@ -121,21 +121,13 @@ impl SignedLocationEvent {
     /// * `keypair` - Ephemeral keypair for signing
     /// * `geohash` - Optional geohash for relay filtering (truncated to max 5 chars internally)
     ///
-    /// # Warning
-    ///
-    /// This creates events WITHOUT MLS encryption. Relay transmission goes
-    /// through `SessionManager::send_location`, which hands the rumor to the
-    /// engine; nothing on that path calls this.
-    ///
     /// # Errors
     ///
     /// Returns an error if signing fails.
-    // Test-only, and no longer waiting on a caller: the builder this comment
-    // once promised (`LocationEventBuilder::encrypt`) never called it and has
-    // been deleted. It stays reachable from tests alone — and the `g`/`alt`
-    // tags it stamps below are exactly what the C5.4 wire oracle exists to
-    // catch should any of it ever reach a relay.
-    #[allow(dead_code)]
+    // Test-only: it encrypts nothing, and the `g`/`alt` tags it stamps below
+    // are exactly what the C5.4 wire oracle exists to catch should any of it
+    // ever reach a relay.
+    #[cfg(test)]
     pub(crate) fn new(
         nostr_group_id: &str,
         encrypted_content: String,

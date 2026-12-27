@@ -64,9 +64,7 @@ pub use changes::{
 pub(crate) use commit_notes::{
     a_notice_drops_only_what_it_read, asked_changes_and_oversized_welcomes_are_kept_per_circle,
 };
-pub use commit_notes::{
-    AskedChange, ChangeNote, ChangeNotice, CommitNotes, KeptTarget, RestageWait,
-};
+pub use commit_notes::{AskedChange, ChangeNote, ChangeNotice, CommitNotes, KeptTarget};
 pub use context::MlsGroupContext;
 pub(crate) use epoch_stall::{EpochStallEvidence, StallEvidence};
 #[cfg(test)]
@@ -98,20 +96,19 @@ pub use reads::{CommitStanding, EngineRecovery, GroupReads, SessionHeld};
 pub use receive::ORDER_PANIC_FOR_TEST;
 pub use receive::{
     accept_welcome, acknowledge_outputs, confirm_rejoin, event_group_id,
-    event_to_transport_message, groups_of, groups_owing_advance, groups_owing_service, ingest,
+    event_to_transport_message, groups_owing_advance, groups_owing_service, ingest,
     inner_location_content, location_result_from_event, order_for_ingest, owed_joins,
     preview_welcome, receive_retick_after, reconciliation_inventory, refetch_spacing_secs,
     screen_before_auth, still_owes_advance, IngestClass, NotAnInvitation, OwedJoin, OwedRange,
     RangePass, ReceiveState, RefusedRedeliveryLedger, DEFERRED_PEEL_DRAIN_ADVANCES,
     DEFERRED_PEEL_DRAIN_BUDGET, MAX_REFUSED_IDS_PER_GROUP, MAX_REQUEUE_ATTEMPTS,
-    REFETCH_SPACING_BASE_SECS, REFETCH_SPACING_CAP_SECS, SEND_PEEL_DRAIN_ADVANCES,
+    REFETCH_SPACING_BASE_SECS, REFETCH_SPACING_CAP_SECS,
 };
 pub(crate) use receive::{ingest_kept, KeptAnswer};
 pub use retention::{bounded_retention_secs, RetentionBoundPeeler};
 pub use signer::HavenIdentityProofSigner;
 pub use storage::StorageConfig;
 pub use types::{
-    GroupIdExt, LocationGroupConfig, LocationGroupInfo, LocationMessageResult, PreAuthRejection,
-    ScreenedIngest,
+    GroupIdExt, LocationGroupConfig, LocationMessageResult, PreAuthRejection, ScreenedIngest,
 };
 pub use welcome::{PendingWelcome, PendingWelcomeStore, WelcomePreview};

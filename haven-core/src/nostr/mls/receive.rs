@@ -440,16 +440,6 @@ impl RefusedRedeliveryLedger for InMemoryRefusedLedger {
 pub const DEFERRED_PEEL_DRAIN_ADVANCES: usize =
     cgka_engine::message_processor::MAX_PEEL_DEFERRED_ROWS_PER_GROUP.div_ceil(64) + 1;
 
-/// Advances the drain ahead of the user's own send may take.
-///
-/// One per row MDK's per-group cap lets the store hold, plus the advance that
-/// finds it settled. MDK cuts an advance at `BACKGROUND_CONVERGENCE_BUDGET_MS` of its monotonic clock but
-/// always finishes one row of a slice it starts, so a slow device takes more
-/// advances, never leaves a row the send's preflight would queue the send
-/// behind.
-pub const SEND_PEEL_DRAIN_ADVANCES: usize =
-    cgka_engine::message_processor::MAX_PEEL_DEFERRED_ROWS_PER_GROUP + 1;
-
 /// Budget, on the monotonic clock, for a receive plane's deferred-peel drain
 /// after its first advance.
 ///
@@ -614,19 +604,6 @@ pub fn receive_retick_after(
     after
         .map(std::time::Duration::from_millis)
         .filter(|after| *after <= crate::relay::retick::RECEIVE_RETICK_HORIZON)
-}
-
-/// The distinct groups `events` are about, in first-seen order.
-#[must_use]
-pub fn groups_of(events: &[GroupEvent]) -> Vec<GroupId> {
-    let mut groups: Vec<GroupId> = Vec::new();
-    for event in events {
-        let group_id = event_group_id(event);
-        if !groups.contains(group_id) {
-            groups.push(group_id.clone());
-        }
-    }
-    groups
 }
 
 /// The group a runtime event is about. Exhaustive: a variant a later MDK
@@ -1973,9 +1950,6 @@ fn note_changes(rx: &Receive<'_>, host: &SessionHost, events: &[GroupEvent]) {
     for event in events {
         match event {
             GroupEvent::EpochChanged { group_id, from, .. } => {
-                if notes.restage_wait(group_id).is_some() {
-                    notes.set_restage_wait(group_id, None);
-                }
                 // From the tip before the pass: one that rewinds announces
                 // its withdrawals after this, and may bring back a target
                 // taken out at any epoch it rewound.
@@ -2532,6 +2506,7 @@ fn end_replaced_copy(
         }
     }
     if welcomes_ended {
+        // Upgrade-only (`T-UPGRADE-ONLY`): only an earlier version wrote it.
         host.notes().clear(group, ChangeNote::WelcomeOwed);
     }
 }
