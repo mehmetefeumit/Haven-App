@@ -4657,13 +4657,14 @@ mod tests {
             != Some(false)
     }
 
-    /// `bob`'s location in `group`, whose record stands: `relay` hangs up
-    /// on it.
+    /// `bob`'s location in `group`, whose record stands, listed last: `relay`
+    /// hangs up on it.
     async fn a_location_left_unacknowledged(
         bob: &Party,
         relay: &ScriptedRelay,
         group: &GroupId,
     ) -> EventId {
+        let before = records_of(bob, group);
         relay.on_publish(|_| crate::relay::scripted_relay::Verdict::HangUp);
         let payload = MarmotAppEvent::new(
             bob.hex(),
@@ -4697,8 +4698,12 @@ mod tests {
             .store()
             .list_outbound_fanouts_for_group(group)
             .expect("the records are listed");
-        assert_eq!(rows.len(), 1, "premise: the location's record stands");
-        EventId::from_slice(rows[0].message_id().as_slice()).expect("an event id")
+        assert_eq!(
+            rows.len(),
+            before + 1,
+            "premise: the location's record stands"
+        );
+        EventId::from_slice(rows[before].message_id().as_slice()).expect("an event id")
     }
 
     /// Nothing the replaced copy owed is sent by what the new copy's holds
@@ -4985,8 +4990,9 @@ mod tests {
 
     /// An invite whose hand-over stopped part-way holds its Welcomes in its
     /// commit's record, and one withdrawn since is owed by nothing else. A
-    /// rejoin over that copy ends them with the record, so the circle is no
-    /// longer told that a Welcome is owed.
+    /// rejoin over that copy ends them with the record, whatever records are
+    /// listed after it, so the circle is no longer told that a Welcome is
+    /// owed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rejoin_ends_the_welcomes_only_an_invites_record_holds() {
         use super::super::storage::{set_welcome_record_write_fault_for_test, StorageConfig};
@@ -5033,6 +5039,7 @@ mod tests {
             assert!(withdrawn.is_ok(), "premise: the Welcome is withdrawn");
         }
         drop(drive);
+        let _location = a_location_left_unacknowledged(&bob, &relay, &group).await;
 
         // Alice removes him and invites him back.
         let bobs = key_package(&bob, &bob_inbox).await;
@@ -5061,17 +5068,18 @@ mod tests {
             0,
             "premise: MDK lists no Welcome as owed"
         );
-        let held: usize = bob
+        let held: Vec<usize> = bob
             .host
             .store()
             .list_outbound_fanouts_for_group(&group)
             .expect("the records are listed")
             .iter()
             .map(|row| row.pending_post_confirmation_welcomes().len())
-            .sum();
+            .collect();
         assert_eq!(
-            held, 1,
-            "premise: the invite's record holds Carol's Welcome"
+            held,
+            [1, 0],
+            "premise: the invite's record holds Carol's Welcome, the last none"
         );
 
         let mut rx = bob

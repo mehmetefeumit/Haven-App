@@ -7919,46 +7919,57 @@ mod send_tests {
         assert_eq!(admins, [alice.keys.public_key().to_bytes()]);
     }
 
-    /// Haven founds no circle on `relay`, named beside a relay it may use:
-    /// the create is refused, typed, and leaves no group, no row and no relay
-    /// in the contamination ledger. What the refusal says, in both of its
-    /// renderings.
-    async fn refused_a_circle_on(relay: &str) -> String {
+    /// `relay` named beside one Haven may use, first and last.
+    fn beside_a_usable_one(relay: &str) -> [[&str; 2]; 2] {
+        let usable = "wss://circle.example.com";
+        [[relay, usable], [usable, relay]]
+    }
+
+    /// Haven founds no circle on `relays`: the create is refused, typed, and
+    /// leaves no group, no row and no relay in the contamination ledger. The
+    /// text the refusal carries.
+    async fn refused_a_circle_on(relays: &[&str]) -> String {
         let alice = device();
         let recorded = ledger(&alice.manager);
         let refused = alice
             .manager
-            .create_circle_driven(&[], &config(&["wss://circle.example.com", relay]))
+            .create_circle_driven(&[], &config(relays))
             .await;
         let Err(refused) = refused else {
             panic!("a circle was founded on a relay Haven may not name to its members");
         };
-        assert!(
-            matches!(refused, CircleError::Mls(_)),
-            "refused for another reason"
-        );
+        let CircleError::Mls(said) = refused else {
+            panic!("refused for another reason");
+        };
         assert!(live(&alice.manager).is_empty(), "a group was left");
         assert_eq!(rows(&alice.manager), 0, "a row was left");
         assert!(
             ledger(&alice.manager) == recorded,
             "a relay the circle was never routed on was recorded"
         );
-        format!("{refused} / {refused:?}")
+        said
     }
 
-    /// Whether `said` names `relay`, or the relay named beside it.
-    fn names_a_relay(said: &str, relay: &str) -> bool {
-        let host = relay.rsplit("//").next().expect("a host");
-        [host.trim_matches(['[', ']']), "circle.example", "://"]
-            .iter()
-            .any(|named| said.contains(named))
+    /// Whether `said` names one of `relays`.
+    fn names_a_relay(said: &str, relays: &[&str]) -> bool {
+        said.contains("://")
+            || relays.iter().any(|relay| {
+                let (_, host) = relay.split_once(':').expect("a scheme");
+                said.contains(host.trim_matches(['/', '[', ']']))
+            })
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_circle_is_never_created_on_a_plaintext_relay() {
-        for relay in ["ws://plain.example", "WS://plain.example"] {
-            let said = refused_a_circle_on(relay).await;
-            assert!(!names_a_relay(&said, relay), "the refusal names a relay");
+        for relay in [
+            "ws://plain.example",
+            "WS://plain.example",
+            "ws:plain.example",
+        ] {
+            for relays in beside_a_usable_one(relay) {
+                let said = refused_a_circle_on(&relays).await;
+                assert!(!names_a_relay(&said, &relays), "the refusal names a relay");
+            }
         }
     }
 
@@ -7973,8 +7984,10 @@ mod send_tests {
             "wss://[::1]",
             "wss://localhost",
         ] {
-            let said = refused_a_circle_on(relay).await;
-            assert!(!names_a_relay(&said, relay), "the refusal names a relay");
+            for relays in beside_a_usable_one(relay) {
+                let said = refused_a_circle_on(&relays).await;
+                assert!(!names_a_relay(&said, &relays), "the refusal names a relay");
+            }
         }
     }
 
@@ -8511,29 +8524,13 @@ mod send_tests {
     }
 
     /// The floor is the oldest instant of every kept row or none at all: one
-    /// row that does not decode may be older than all the rest, so it leaves
-    /// the rotated id to the stream's cold start.
+    /// row that does not decode, wherever it is listed, may be older than all
+    /// the rest, so it leaves the rotated id to the stream's cold start.
     #[tokio::test(flavor = "multi_thread")]
     async fn one_kept_row_that_does_not_decode_leaves_a_rotation_no_cursor_floor() {
         use cgka_traits::message::MessageRecord;
         use cgka_traits::{TransportEnvelope, TransportMessage, TransportSource};
 
-        let alice = device();
-        let relay = ScriptedRelay::start();
-        let group = founded(&alice.manager, &relay, vec![]).await;
-        let store = alice.manager.host().store();
-        let keep = |id: u8, payload: Vec<u8>| {
-            store
-                .put_message(&MessageRecord {
-                    id: MessageId::new(vec![id; 32]),
-                    group_id: group.clone(),
-                    epoch: EpochId(0),
-                    state: MessageState::Processed,
-                    payload,
-                    deferred_peel: None,
-                })
-                .expect("the row is kept");
-        };
         let sent_at = |secs: u64| {
             StoredMessagePayload::raw_transport(TransportMessage {
                 id: MessageId::new(vec![1; 32]),
@@ -8548,16 +8545,33 @@ mod send_tests {
             .encode()
             .expect("encodes")
         };
-        keep(1, sent_at(2_000));
-        keep(2, sent_at(1_000));
-        assert_eq!(oldest_kept_transport_secs(store, &group, 0), Some(1_000));
-
-        keep(3, b"not a payload".to_vec());
-        assert_eq!(
-            oldest_kept_transport_secs(store, &group, 0),
-            None,
-            "the rest gave a floor the unread row may be older than"
-        );
+        for unread_at in [None, Some(0), Some(1), Some(2)] {
+            let alice = device();
+            let relay = ScriptedRelay::start();
+            let group = founded(&alice.manager, &relay, vec![]).await;
+            let store = alice.manager.host().store();
+            let mut kept = vec![sent_at(2_000), sent_at(1_000)];
+            if let Some(at) = unread_at {
+                kept.insert(at, b"not a payload".to_vec());
+            }
+            for (id, payload) in (1..).zip(kept) {
+                store
+                    .put_message(&MessageRecord {
+                        id: MessageId::new(vec![id; 32]),
+                        group_id: group.clone(),
+                        epoch: EpochId(0),
+                        state: MessageState::Processed,
+                        payload,
+                        deferred_peel: None,
+                    })
+                    .expect("the row is kept");
+            }
+            assert_eq!(
+                oldest_kept_transport_secs(store, &group, 0),
+                unread_at.is_none().then_some(1_000),
+                "the floor with the unread row at {unread_at:?}"
+            );
+        }
     }
 
     // ---------- The rows ----------
@@ -11002,6 +11016,23 @@ mod receive_tests {
         })
     }
 
+    /// `event` with a field changed under its own id and signature, once its
+    /// content and once its tags: the signature covers the id alone, so only
+    /// the id tells either from the event (Security Rule 16).
+    fn altered(event: &Event) -> [Event; 2] {
+        let mut content = event.clone();
+        content.content.push('A');
+        let mut tag = event.clone();
+        tag.tags.push(nostr::prelude::Tag::hashtag("altered"));
+        for forged in [&content, &tag] {
+            assert!(
+                forged.verify_signature() && !forged.verify_id(),
+                "premise: only the id is wrong"
+            );
+        }
+        [content, tag]
+    }
+
     /// Alice's circle on a relay with Bob joined through his invitation.
     async fn pair() -> (Device, Device, ScriptedRelay, GroupId) {
         let (alice, bob) = (device(), device());
@@ -11120,11 +11151,12 @@ mod receive_tests {
         );
     }
 
-    /// A gift wrap handed in with its own id and a signature that does not
-    /// verify is no invitation: the answer is the fixed one, nothing is held
-    /// or joined, and the wrap itself is still an invitation after it.
+    /// A gift wrap handed in under a signature that does not verify, or with
+    /// a field its id does not cover, is no invitation: the answer is the
+    /// fixed one, nothing is held or joined, and the wrap itself is still an
+    /// invitation after it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_gift_wrap_whose_signature_does_not_verify_is_no_invitation() {
+    async fn a_gift_wrap_whose_id_or_signature_does_not_verify_is_no_invitation() {
         let (alice, bob) = (device(), device());
         let relay = ScriptedRelay::start();
         let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
@@ -11136,7 +11168,13 @@ mod receive_tests {
                     .await
             }
         };
-        for forged in wrongly_signed(&welcomes[0]) {
+        let CircleError::Mls(fixed) = not_an_invitation() else {
+            panic!("no invitation is not a session error");
+        };
+        let forgeries = wrongly_signed(&welcomes[0])
+            .into_iter()
+            .chain(altered(&welcomes[0]));
+        for forged in forgeries {
             // MDK's own check would give the same answer to a preview, so
             // Haven's is asked by itself: nothing reaches the session
             // without what it returns.
@@ -11148,8 +11186,7 @@ mod receive_tests {
                 panic!("a forged gift wrap was shown as an invitation");
             };
             assert!(
-                matches!(&refused, CircleError::Mls(_))
-                    && refused.to_string() == not_an_invitation().to_string(),
+                matches!(refused, CircleError::Mls(said) if said == fixed),
                 "refused in other words"
             );
             assert!(
@@ -19286,6 +19323,41 @@ mod tests {
             tp.bob.publishing().send_held(&mut d, &tp.mls_group_id),
             SendHeld::Nothing
         );
+    }
+
+    /// A rotated id starts at the oldest instant the engine keeps, and, when
+    /// one kept row does not decode, with no cursor at all: a start read from
+    /// the rest could pass over what that row says is still to be asked for.
+    #[tokio::test]
+    async fn a_rotation_past_a_kept_row_that_does_not_decode_starts_the_new_id_cold() {
+        let rotated = [0x77; 32];
+        let stream = crate::relay::live_sync::processor::group_cursor_stream(&hex::encode(rotated));
+        for unread in [false, true] {
+            let tp = setup_two_party_circle().await;
+            let store = tp.bob.host().store();
+            let epoch = store.get_group(&tp.mls_group_id).expect("the circle").epoch;
+            if unread {
+                store
+                    .put_message(&cgka_traits::message::MessageRecord {
+                        id: MessageId::new(vec![3; 32]),
+                        group_id: tp.mls_group_id.clone(),
+                        epoch,
+                        state: MessageState::Processed,
+                        payload: b"not a payload".to_vec(),
+                        deferred_peel: None,
+                    })
+                    .expect("the row is kept");
+            }
+
+            // The follow is asked by itself: whether the engine takes a
+            // commit in beside such a row depends on the row's state.
+            let followed =
+                tp.bob
+                    .follow_routing(&tp.mls_group_id, rotated, tp.relays.clone(), || Ok(epoch.0));
+            assert!(followed.is_ok_and(|moved| moved), "premise: followed");
+            let cursor = tp.bob.read_sync_cursor(&stream).expect("read");
+            assert_eq!(cursor.is_none(), unread, "with an unread row: {unread}");
+        }
     }
 
     /// A store that cannot say whether a rotated id is another circle's is

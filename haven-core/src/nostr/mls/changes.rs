@@ -1633,6 +1633,45 @@ pub mod tests {
         drop(hold);
     }
 
+    /// What leaves the circle as it is — the user's own leave, a location —
+    /// is no change of it: the upgrade's sweep leaves each queued, and tells
+    /// its circle nothing.
+    #[tokio::test]
+    async fn a_queued_leave_and_a_queued_location_are_no_change_to_the_upgrade() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let leaving = found_at(&alice, [1; 32], &[&relay], vec![]).await;
+        let sharing = found_at(&alice, [2; 32], &[&relay], vec![]).await;
+        let hold = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let leave = SendIntent::Leave {
+            group_id: leaving.clone(),
+        };
+        let location = SendIntent::AppMessage {
+            group_id: sharing.clone(),
+            payload: vec![7; 64],
+            expected_epoch: None,
+            only_to_members: None,
+        };
+        queue(&alice.host, &leaving, 1, leave, 0);
+        queue(&alice.host, &sharing, 2, location, 0);
+
+        let notes = alice.host.notes();
+        drop_queued_changes(alice.host.store(), notes).unwrap_or_else(|_| panic!("swept"));
+
+        for (kind, circle) in [("a leave", &leaving), ("a location", &sharing)] {
+            assert_eq!(
+                queued(&alice.host, circle).len(),
+                1,
+                "{kind}: whether it stays queued"
+            );
+            assert!(
+                notes.peek(circle).is_empty(),
+                "{kind}: its circle was told of a change"
+            );
+        }
+        drop(hold);
+    }
+
     /// A pending commit an earlier version recorded without naming its change
     /// is kept with whom it removes, so its undo is told and held.
     #[tokio::test]
