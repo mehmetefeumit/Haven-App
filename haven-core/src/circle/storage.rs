@@ -1289,9 +1289,10 @@ impl CircleStorage {
             -- Upgrade-only (`T-UPGRADE-ONLY`): what an earlier version kept
             -- of a circle's input, each the signed event exactly as a relay
             -- served it (ciphertext under the circle's epoch key), until the
-            -- engine has answered for it. Nothing writes a row; the table is
-            -- made in every store so no reader has to ask whether it is
-            -- there. Dropped with the circle.
+            -- engine has answered for it. No row is added any more; the table
+            -- is made in every store so no reader has to ask whether it is
+            -- there. `asked` = 2 marks one the engine last had no room for,
+            -- which holds no send. Dropped with the circle.
             CREATE TABLE IF NOT EXISTS kept_input (
                 event_id BLOB PRIMARY KEY,
                 mls_group_id BLOB NOT NULL,

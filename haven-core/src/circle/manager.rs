@@ -46,6 +46,7 @@ use crate::nostr::mls::types::{
     GroupStateChange, KeyPackage, LocationGroupConfig, LocationMessageResult, MemberId, MessageId,
     RejoinOffer, WelcomeAcceptance,
 };
+use crate::nostr::mls::KeptAnswer;
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
 use crate::nostr::mls::{ChangeNote, GroupReads, OpenError, ReceiveState, SessionHost, Standing};
 use crate::nostr::mls::{PendingWelcome, PendingWelcomeStore};
@@ -3319,13 +3320,15 @@ impl CircleManager {
 
     /// Hands the engine every event an earlier version kept for it, circle
     /// by circle, and ends each one the engine answered for: before a
-    /// plane's own hold, so what a relay serves meets them already read. A
-    /// device that keeps none pays one read a session.
+    /// plane's own hold, so what a relay serves meets them already read. On
+    /// a device that keeps none, only a session's first call reads the table.
     ///
     /// Upgrade-only (`T-UPGRADE-ONLY`). Made in a hold that stages nothing.
     /// An event stays, and no location is sealed for its circle, while no
-    /// hold is to be had, the circle cannot be read or the engine kept
-    /// nothing of it; it is asked again here and at the next open.
+    /// hold is to be had, the circle cannot be read or the engine erred with
+    /// no record of it. One the engine has no room for stays too, but holds
+    /// no send: anyone who knows the routing tag can fill that room. Each
+    /// that stays is asked again here and at the next open.
     async fn hand_over_kept_input(&self) {
         if !self.kept_input_owed.load(Ordering::Acquire) {
             return;
@@ -3366,7 +3369,8 @@ impl CircleManager {
     }
 
     /// [`Self::hand_over_kept_input`] for `group`'s `rows`: what the engine
-    /// handed back.
+    /// handed back. A row that no longer holds the event it names becomes a
+    /// refetch owed by that name.
     async fn hand_over_kept_for(
         &self,
         rx: &mut Receive<'_>,
@@ -3392,7 +3396,11 @@ impl CircleManager {
         }
         let mut signed = Vec::new();
         for row in rows {
-            if let Ok(event) = Event::from_json(&row.event) {
+            let whole = Event::from_json(&row.event)
+                .ok()
+                .filter(|event| event.id.as_bytes() == row.event_id.as_slice())
+                .filter(|event| event.verify().is_ok());
+            if let Some(event) = whole {
                 signed.push(event);
             } else if EventId::from_slice(&row.event_id)
                 .is_ok_and(|id| self.receive.owe_refetch(group, id))
@@ -3403,11 +3411,13 @@ impl CircleManager {
         let mut events = Vec::new();
         for (_, event) in crate::nostr::mls::order_for_ingest(rx, &self.receive, group, signed) {
             let id = event.id;
-            let answer =
+            let (answer, handed_back) =
                 crate::nostr::mls::ingest_kept(rx, &self.host, &self.receive, group, event).await;
-            events.extend(answer.events);
-            if answer.ends {
-                self.storage.end_kept_input(id.as_bytes());
+            events.extend(handed_back);
+            match answer {
+                KeptAnswer::Ends => self.storage.end_kept_input(id.as_bytes()),
+                KeptAnswer::NoRoom => self.storage.mark_kept_input(id.as_bytes(), true),
+                KeptAnswer::Erred => self.storage.mark_kept_input(id.as_bytes(), false),
             }
         }
         events
@@ -15570,8 +15580,9 @@ mod receive_tests {
         )
     }
 
-    /// A commit an earlier version kept is applied by the first plane of the
-    /// next open, with no relay asked for it, and its row is gone.
+    /// A commit an earlier version kept is taken in before the first plane of
+    /// the next open, with no relay asked for it, and its row is gone; the
+    /// next drive makes the advance that applies it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_kept_commit_is_applied_at_the_next_open() {
         let (alice, bob, relay, group) = pair().await;
@@ -15582,7 +15593,8 @@ mod receive_tests {
 
         plane_starts(&bob).await;
         assert_eq!(kept_rows(&bob), 0);
-        settles(&bob, &group).await;
+        bob.window.advance_ms(10_000);
+        driven(&bob, NOW_MS).await;
 
         assert_eq!(epoch_of(&bob, &group), before + 1);
     }
@@ -15770,14 +15782,11 @@ mod receive_tests {
         .expect("signed")
     }
 
-    /// An event the engine has no room for keeps its row, holds the circle's
-    /// sends and is owed a refetch by id (Security Rule 12); once there is
-    /// room it is taken in.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_kept_event_the_engine_has_no_room_for_stays_and_is_owed_a_refetch() {
+    /// Fills what the engine keeps of `group`'s events it could not open, as
+    /// anyone who knows the routing tag can.
+    async fn fills(bob: &Device, group: &GroupId) {
         use crate::nostr::mls::types::IngestOutcome;
         use cgka_engine::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
-        let (_alice, bob, _relay, group) = pair().await;
         for filled in 0.. {
             let mut rx = bob
                 .manager
@@ -15806,9 +15815,33 @@ mod receive_tests {
                 "the engine never ran out of room"
             );
         }
+    }
+
+    /// Bob, whose engine has no room for the event kept for him, and that
+    /// event; nothing is asked yet.
+    async fn kept_with_no_room() -> (Device, GroupId, Event) {
+        let (_alice, bob, _relay, group) = pair().await;
+        fills(&bob, &group).await;
         let kept = undecryptable();
         keeps(&bob, &group, &kept);
-        let bob = restarted(bob);
+        (restarted(bob), group, kept)
+    }
+
+    fn room_is_made(bob: &Device, group: &GroupId) {
+        let store = bob.manager.host().store();
+        for held in store.list_messages(group, EpochId(0)).expect("listed") {
+            store.delete_message(&held.id).expect("room is made");
+        }
+    }
+
+    /// An event the engine has no room for keeps its row and is owed a
+    /// refetch by id (Security Rule 12), and the circle's locations go out
+    /// all the same: nobody outside it can stop them. Once there is room it
+    /// is taken in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_event_the_engine_has_no_room_for_stays_and_is_owed_a_refetch() {
+        let (bob, group, kept) = kept_with_no_room().await;
+        assert!(!seals(&bob, &group).await, "premise: held until asked");
 
         plane_starts(&bob).await;
 
@@ -15818,17 +15851,144 @@ mod receive_tests {
             .receive_state()
             .refused_owes(&group)
             .contains(&kept.id));
-        assert!(!seals(&bob, &group).await);
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::Nothing
+        );
+        assert!(seals(&bob, &group).await);
 
-        let store = bob.manager.host().store();
-        for held in store.list_messages(&group, EpochId(0)).expect("listed") {
-            store.delete_message(&held.id).expect("room is made");
-        }
+        room_is_made(&bob, &group);
         let bob = restarted(bob);
         plane_starts(&bob).await;
 
         assert_eq!(kept_rows(&bob), 0);
         assert_eq!(stored_in(&bob, &group, MessageState::PeelDeferred), 1);
+    }
+
+    /// The sends are released by the engine's answer alone: a refetch ledger
+    /// that takes no id does not hold them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refetch_ledger_that_takes_nothing_does_not_hold_the_sends() {
+        let (bob, group, kept) = kept_with_no_room().await;
+        refuse(&bob.manager, "INSERT", "refused_redeliveries");
+
+        plane_starts(&bob).await;
+
+        assert!(
+            !bob.manager
+                .receive_state()
+                .refused_owes(&group)
+                .contains(&kept.id),
+            "premise"
+        );
+        assert_eq!(kept_rows(&bob), 1);
+        assert!(seals(&bob, &group).await);
+    }
+
+    /// The `asked = 1` a release wrote is no answer of this version's: the
+    /// row holds the sends until the engine has been asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_row_a_release_marked_asked_holds_the_sends_until_the_engine_answers() {
+        let (bob, group, _kept) = kept_with_no_room().await;
+        exec(&bob.manager, "UPDATE kept_input SET asked = 1;");
+        assert!(!seals(&bob, &group).await);
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 1);
+        assert!(seals(&bob, &group).await);
+    }
+
+    /// What the engine had no room for holds no send in the next process
+    /// either, before anything is asked again, and is still handed over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_event_with_no_room_holds_nothing_after_a_restart_and_is_handed_over() {
+        let (bob, group, _kept) = kept_with_no_room().await;
+        plane_starts(&bob).await;
+        room_is_made(&bob, &group);
+        let bob = restarted(bob);
+
+        assert_eq!(kept_rows(&bob), 1, "premise: not yet asked again");
+        assert!(!bob.manager.host().notes().keeps_input(&group));
+
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 0);
+    }
+
+    /// While the answer cannot be written the row goes on holding the sends,
+    /// and the next plane writes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_cannot_be_written_leaves_the_sends_held() {
+        let (bob, group, _kept) = kept_with_no_room().await;
+        refuse(&bob.manager, "UPDATE", "kept_input");
+
+        plane_starts(&bob).await;
+        assert!(!seals(&bob, &group).await);
+
+        allow(&bob.manager, "UPDATE", "kept_input");
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 1);
+        assert!(seals(&bob, &group).await);
+    }
+
+    /// The mark is the engine's last answer: an event it had no room for and
+    /// later errs on, with no record of it, holds the sends again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_event_the_engine_errs_on_after_it_had_no_room_holds_the_sends_again() {
+        use crate::nostr::mls::storage::set_new_stored_message_fault_naming_for_test;
+        let (bob, group, kept) = kept_with_no_room().await;
+        plane_starts(&bob).await;
+        assert!(seals(&bob, &group).await, "premise: marked");
+        room_is_made(&bob, &group);
+        let (db, key) = mls_store(&bob);
+        set_new_stored_message_fault_naming_for_test(&db, &key, kept.id.as_bytes(), true)
+            .expect("the fault");
+        let bob = restarted(bob);
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 1);
+        assert!(!seals(&bob, &group).await);
+    }
+
+    /// With no hold to be had nothing is judged: the row stays, and the next
+    /// session takes the location in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_event_stays_while_no_hold_is_to_be_had() {
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        keeps(&bob, &group, &fix);
+        let bob = restarted(bob);
+        bob.manager.host().outrun_for_test();
+
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 1);
+
+        let bob = restarted(bob);
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 0);
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), [alice.hex()]);
+    }
+
+    /// A table that cannot be read says nothing about what it holds: the
+    /// sends are held, and the same session asks again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_table_that_cannot_be_read_holds_the_sends_and_is_read_again() {
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        keeps(&bob, &group, &fix);
+        let bob = restarted(bob);
+        exec(&bob.manager, "ALTER TABLE kept_input RENAME TO unread;");
+
+        plane_starts(&bob).await;
+        assert!(!seals(&bob, &group).await);
+
+        exec(&bob.manager, "ALTER TABLE unread RENAME TO kept_input;");
+        plane_starts(&bob).await;
+        assert_eq!(kept_rows(&bob), 0);
+        assert_eq!(stored_senders(&bob.manager, &ROUTING), [alice.hex()]);
+        assert!(seals(&bob, &group).await);
     }
 
     /// A row that holds no event the engine could be handed ends only as a
@@ -15857,7 +16017,85 @@ mod receive_tests {
             .contains(&EventId::from_byte_array(id)));
     }
 
+    /// A row whose event is another than the one it names, or is that one
+    /// damaged, is a refetch owed by the row's own id: the engine is handed
+    /// neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_row_that_is_not_the_event_it_names_becomes_a_refetch() {
+        let (alice, bob, _relay, group) = pair().await;
+        let (another, fix) = (
+            fix_from(&alice, &group).await,
+            fix_from(&alice, &group).await,
+        );
+        let named = EventId::from_byte_array([0x5a; 32]);
+        let mut damaged: serde_json::Value =
+            serde_json::from_str(&fix.as_json()).expect("an object");
+        damaged["content"] = "AAAA".into();
+        let storage = &bob.manager.storage;
+        storage.plant_kept_input(&group, named.as_bytes(), false, &another.as_json());
+        storage.plant_kept_input(&group, fix.id.as_bytes(), false, &damaged.to_string());
+        let bob = restarted(bob);
+
+        plane_starts(&bob).await;
+
+        assert_eq!(kept_rows(&bob), 0);
+        let owed = bob.manager.receive_state().refused_owes(&group);
+        assert!(owed.contains(&named) && owed.contains(&fix.id));
+        assert!(stored_senders(&bob.manager, &ROUTING).is_empty());
+    }
+
     // ---------- Logs ----------
+
+    /// No line about an earlier version's kept input names the circle or an
+    /// event (Security Rule 15): a table that cannot be read, a row that
+    /// cannot be marked, and one that cannot be ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_kept_input_lines_name_no_circle_and_no_event() {
+        let (alice, bob, _relay, group) = pair().await;
+        let fix = fix_from(&alice, &group).await;
+        fills(&bob, &group).await;
+        let unread = undecryptable();
+        keeps(&bob, &group, &fix);
+        keeps(&bob, &group, &unread);
+        let bob = restarted(bob);
+
+        let lines = Box::pin(crate::test_log::capture_log_lines(async {
+            exec(&bob.manager, "ALTER TABLE kept_input RENAME TO unread;");
+            plane_starts(&bob).await;
+            assert!(!seals(&bob, &group).await);
+            exec(&bob.manager, "ALTER TABLE unread RENAME TO kept_input;");
+            refuse(&bob.manager, "UPDATE", "kept_input");
+            refuse(&bob.manager, "DELETE", "kept_input");
+            plane_starts(&bob).await;
+        }))
+        .await;
+
+        for reached in [
+            "the kept input was not read",
+            "a circle's kept input was not read",
+            "a kept event was not marked",
+            "a kept event was not ended",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(reached)),
+                "premise: the line was reached"
+            );
+        }
+        let planted = [
+            hex::encode(group.as_slice()),
+            hex::encode(ROUTING),
+            fix.id.to_hex(),
+            unread.id.to_hex(),
+        ];
+        for line in &lines {
+            for identifier in &planted {
+                assert!(
+                    !line.contains(&identifier[..8]),
+                    "a log line names an identifier"
+                );
+            }
+        }
+    }
 
     /// Nothing a join, a decline, a relay change the ledger cannot take or
     /// a removal whose delete fails logs names a circle, a member, a relay

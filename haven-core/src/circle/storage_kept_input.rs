@@ -3,8 +3,9 @@
 //!
 //! Upgrade-only (`T-UPGRADE-ONLY`): nothing writes a row any more. Each is
 //! one event exactly as a relay served it, handed to the engine by
-//! `CircleManager::hand_over_kept_input` and ended on its answer. A failure
-//! is logged by its storage code alone.
+//! `CircleManager::hand_over_kept_input` and ended on its answer. One the
+//! engine has no room for stays, marked in `asked`, and holds no send. A
+//! failure is logged by its storage code alone.
 
 #![allow(clippy::significant_drop_tightening)]
 
@@ -13,6 +14,10 @@ use rusqlite::params;
 use super::error::{CircleError, Result};
 use super::storage::CircleStorage;
 use crate::nostr::mls::types::GroupId;
+
+/// The `asked` of a row the engine last answered it had no room for. Never 1:
+/// a release wrote that for a meaning of its own.
+const NO_ROOM: i64 = 2;
 
 /// One kept event. **No `Debug`**: an id is an event id and the event is a
 /// circle's traffic (Security Rule 15).
@@ -44,17 +49,40 @@ impl CircleStorage {
         Ok(rows)
     }
 
-    /// Whether an event kept for `group` still stands.
+    /// Whether an event kept for `group` still holds its sends: every one
+    /// but those the engine last answered it had no room for.
     pub(super) fn stands_kept_input(&self, group: &GroupId) -> Result<bool> {
         let conn = self
             .conn()
             .lock()
             .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
         Ok(conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM kept_input WHERE mls_group_id = ?1)",
-            params![group.as_slice()],
+            "SELECT EXISTS (
+                 SELECT 1 FROM kept_input WHERE mls_group_id = ?1 AND asked <> ?2)",
+            params![group.as_slice(), NO_ROOM],
             |row| row.get(0),
         )?)
+    }
+
+    /// Records whether the engine's last answer for a kept event was that it
+    /// had no room for it. A write that fails leaves what the row said: one
+    /// not yet marked goes on holding its circle's sends.
+    pub(super) fn mark_kept_input(&self, event_id: &[u8], no_room: bool) {
+        let marked = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))
+            .and_then(|conn| {
+                conn.execute(
+                    "UPDATE kept_input SET asked = CASE WHEN ?2 THEN ?3 ELSE 0 END
+                     WHERE event_id = ?1 AND (asked = ?3) <> ?2",
+                    params![event_id, no_room, NO_ROOM],
+                )
+                .map_err(CircleError::from)
+            });
+        if let Err(e) = marked {
+            log::warn!("a kept event was not marked: {}", e.code());
+        }
     }
 
     /// Ends one kept event. A write that fails leaves it to be handed over

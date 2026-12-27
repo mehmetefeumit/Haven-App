@@ -262,8 +262,8 @@ pub enum SendHeld {
     /// The circle holds input it has not taken in: input MDK buffered or
     /// parked, input this device fetched and has not handed to MDK
     /// ([`ReceiveState::holds_unread_input`]), input an earlier version kept
-    /// (`T-UPGRADE-ONLY`), or a read that cannot say. The next call carries
-    /// on from there.
+    /// that the engine has not answered for (`T-UPGRADE-ONLY`), or a read
+    /// that cannot say. The next call carries on from there.
     StoredInput,
     /// Nothing: the next location is sealed.
     Nothing,

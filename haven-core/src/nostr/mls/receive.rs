@@ -879,17 +879,21 @@ fn took_in<E>(
     )
 }
 
-/// What handing the engine an event an earlier version kept came to.
-pub struct KeptAnswer {
-    /// Whether Haven's copy is no longer needed: the engine judged the
-    /// event, holds it, or has its own record of it.
-    pub ends: bool,
-    /// What the ingest handed back, folded.
-    pub events: Vec<GroupEvent>,
+/// The engine's answer for an event an earlier version kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeptAnswer {
+    /// It judged the event, holds it, or has its own record of it: Haven's
+    /// copy is no longer needed.
+    Ends,
+    /// It had no room for the event and holds nothing of it.
+    NoRoom,
+    /// It erred, with no record of the event.
+    Erred,
 }
 
 /// Hands the engine `event`, which an earlier version kept for `group`, as
-/// a plane that only finishes hands on one a relay served ([`ingest`]).
+/// a plane that only finishes hands on one a relay served ([`ingest`]), and
+/// returns its answer with what the ingest handed back, folded.
 ///
 /// One the engine had no room for is owed a refetch by id, as any refused
 /// event is, and its copy stays: a relay may no longer serve it (Security
@@ -900,7 +904,7 @@ pub async fn ingest_kept(
     state: &ReceiveState,
     group: &GroupId,
     event: Event,
-) -> KeptAnswer {
+) -> (KeptAnswer, Vec<GroupEvent>) {
     let event = VerifiedEvent::from_local(event);
     let screened = ingest(
         rx,
@@ -913,28 +917,29 @@ pub async fn ingest_kept(
     .await;
     let ingested = match screened {
         // The screen reads the bytes alone: no later asking changes it.
-        Ok(ScreenedIngest::RejectedBeforeAuth(_)) => {
-            return KeptAnswer {
-                ends: true,
-                events: Vec::new(),
-            }
-        }
+        Ok(ScreenedIngest::RejectedBeforeAuth(_)) => return (KeptAnswer::Ends, Vec::new()),
         Ok(ScreenedIngest::Ingested(ingested)) => Ok(*ingested),
         Err(error) => Err(error),
     };
     let id = MessageId::new(event.id.as_bytes().to_vec());
     let ends = took_in(host, &id, &ingested);
-    if let Ok(ingested) = &ingested {
-        fold_effects(rx, host, &ingested.effects);
-        state.owe_advance(&groups_owing_service(ingested));
-        if !ends {
-            state.owe_refetch(group, event.id);
-        }
-    }
-    KeptAnswer {
-        ends,
-        events: ingested.map_or_else(|_| Vec::new(), |ingested| ingested.effects.events),
-    }
+    let Ok(ingested) = ingested else {
+        let answer = if ends {
+            KeptAnswer::Ends
+        } else {
+            KeptAnswer::Erred
+        };
+        return (answer, Vec::new());
+    };
+    fold_effects(rx, host, &ingested.effects);
+    state.owe_advance(&groups_owing_service(&ingested));
+    let answer = if ends {
+        KeptAnswer::Ends
+    } else {
+        state.owe_refetch(group, event.id);
+        KeptAnswer::NoRoom
+    };
+    (answer, ingested.effects.events)
 }
 
 /// Records `event`, taken in for the circle routed at `route`, where the

@@ -325,8 +325,9 @@ pub struct KeptTarget {
 /// Where a circle's commit notes are kept: durable behind a
 /// `CircleManager`, in memory behind a session opened with none.
 pub trait CommitNotes: Send + Sync {
-    /// Whether input an earlier version kept for the circle still waits to
-    /// be handed to the engine; a read that fails counts as waiting.
+    /// Whether input an earlier version kept for the circle still waits for
+    /// the engine's answer; a read that fails counts as waiting. What the
+    /// engine answered it has no room for does not wait.
     /// Upgrade-only (`T-UPGRADE-ONLY`): a store no earlier version wrote
     /// has none.
     fn keeps_input(&self, _group_id: &GroupId) -> bool {

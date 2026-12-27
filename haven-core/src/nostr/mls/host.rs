@@ -197,8 +197,8 @@ pub enum SealHeld {
     /// An [`UnsentRemoval`] stands, or the store could not say.
     RemovalUnsent,
     /// The runtime holds input for the circle it has not taken in (Security
-    /// Rule 12), or Haven input an earlier version kept (`T-UPGRADE-ONLY`),
-    /// or either could not say.
+    /// Rule 12), or Haven input an earlier version kept that the engine
+    /// has not answered for (`T-UPGRADE-ONLY`), or either could not say.
     StoredInput,
 }
 

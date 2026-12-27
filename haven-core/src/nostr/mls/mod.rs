@@ -93,7 +93,6 @@ pub use open_timings::{
     SessionOpenPhase,
 };
 pub use reads::{CommitStanding, EngineRecovery, GroupReads, SessionHeld};
-pub(crate) use receive::ingest_kept;
 #[cfg(any(test, feature = "test-utils"))]
 pub use receive::ORDER_PANIC_FOR_TEST;
 pub use receive::{
@@ -106,6 +105,7 @@ pub use receive::{
     DEFERRED_PEEL_DRAIN_BUDGET, MAX_REFUSED_IDS_PER_GROUP, MAX_REQUEUE_ATTEMPTS,
     REFETCH_SPACING_BASE_SECS, REFETCH_SPACING_CAP_SECS, SEND_PEEL_DRAIN_ADVANCES,
 };
+pub(crate) use receive::{ingest_kept, KeptAnswer};
 pub use retention::{bounded_retention_secs, RetentionBoundPeeler};
 pub use signer::HavenIdentityProofSigner;
 pub use storage::StorageConfig;
