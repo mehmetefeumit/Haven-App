@@ -206,6 +206,24 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             between(&b3, "HAVEN_B3_GEO_LON: \"", "\"")
         )
     );
+    // The same lane as a manifest row, which outlives that workflow.
+    let manifest: serde_json::Value =
+        serde_json::from_str(&read("tooling/e2e/lanes.json")).expect("lanes.json parses");
+    let env = manifest["lanes"]
+        .as_array()
+        .expect("lanes")
+        .iter()
+        .find(|lane| lane["id"] == "real-gps")
+        .map(|lane| &lane["env"])
+        .expect("the real-gps row");
+    assert_eq!(
+        constants["COORD_B3"],
+        format!(
+            "{},{}",
+            env["HAVEN_B3_GEO_LAT"].as_str().expect("latitude"),
+            env["HAVEN_B3_GEO_LON"].as_str().expect("longitude")
+        )
+    );
     let b4 = read(".github/workflows/e2e-ios-real-gps.yml");
     assert_eq!(
         constants["COORD_B4"],

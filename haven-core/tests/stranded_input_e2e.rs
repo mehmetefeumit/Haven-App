@@ -107,7 +107,7 @@ async fn sealed_at(
     sender: &CircleMember,
     group: &GroupId,
     latitude: f64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
 ) -> nostr::Event {
     let mut location = haven_core::location::LocationMessage::new(latitude, 2.0);
     location.timestamp = timestamp;
@@ -1007,7 +1007,7 @@ async fn a_fix_handed_back_in_a_call_for_another_circle_is_recorded_under_its_ow
     let asked = found_circle(&admin, &[&peers[0]], &[ONE]).await;
     let other = found_circle(&admin, &[&peers[1]], &[ONE]).await;
     let source = epoch(&admin, &other).await;
-    let taken_at = chrono::Utc::now() - chrono::Duration::seconds(90);
+    let taken_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(90);
     let (_, pending) = stage_relays(admin.session(), &other, &[ONE, TWO]).await;
     let fix = sealed_at(&peers[1], &other, 48.25, taken_at).await;
     assert!(parks(admin.session(), &fix).await, "premise: parked unread");
@@ -1043,7 +1043,7 @@ async fn a_fix_handed_back_in_a_call_for_another_circle_is_recorded_under_its_ow
     let rows = |circle: &[u8; 32]| -> Vec<(String, f64, i64)> {
         admin
             .circle
-            .snapshot_last_known_for_circle(circle, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(circle, haven_core::util::unix_now_secs())
             .expect("the store is read")
             .into_iter()
             .map(|row| (row.sender_pubkey, row.latitude, row.timestamp))
@@ -1054,7 +1054,7 @@ async fn a_fix_handed_back_in_a_call_for_another_circle_is_recorded_under_its_ow
         theirs.len() == 1
             && theirs[0].0 == peers[1].pubkey_hex()
             && (theirs[0].1 - 48.25).abs() < 1e-9
-            && theirs[0].2 == taken_at.timestamp()
+            && theirs[0].2 == taken_at.as_second()
             && asked_rows.iter().all(|row| row.0 == peers[0].pubkey_hex()),
         "a fix handed back in a call for another circle was stored under the wrong circle, or \
          with a time other than its sender's",
@@ -1764,8 +1764,7 @@ async fn a_circle_the_slice_did_not_reach_is_handed_back_at_the_next_call() {
 async fn a_stranded_fix_past_its_expiration_is_handed_back_all_the_same() {
     let (admin, others, group, _, parked) = fixes_stranded_by_a_confirm(2).await;
     let admin = admin.reopen();
-    let in_ten_minutes =
-        u64::try_from(chrono::Utc::now().timestamp_millis()).expect("now") + 600_000;
+    let in_ten_minutes = u64::try_from(haven_core::util::unix_now_millis()).expect("now") + 600_000;
     admin.session().set_legacy_clock_for_test(in_ten_minutes);
     assert!(
         parked.iter().all(|fix| fix
@@ -1802,8 +1801,14 @@ async fn a_handed_back_fix_never_displaces_a_newer_one_of_the_same_member() {
     let (admin, others, group) = split(fx);
     let peer = &others[0];
     let source = epoch(&admin, &group).await;
-    let now = chrono::Utc::now();
-    let older = sealed_at(peer, &group, 48.25, now - chrono::Duration::seconds(120)).await;
+    let now = jiff::Timestamp::now();
+    let older = sealed_at(
+        peer,
+        &group,
+        48.25,
+        now - jiff::SignedDuration::from_secs(120),
+    )
+    .await;
     let (commit, pending) = stage_relays(admin.session(), &group, &[ONE, TWO]).await;
     assert!(
         parks(admin.session(), &older).await,
@@ -1822,7 +1827,7 @@ async fn a_handed_back_fix_never_displaces_a_newer_one_of_the_same_member() {
         "premise: the older fix is kept"
     );
     let mine = ngid(&admin, &group).await;
-    let newer_at = now - chrono::Duration::seconds(60);
+    let newer_at = now - jiff::SignedDuration::from_secs(60);
     peer.session()
         .process_event_settled_for_test(&commit)
         .await
@@ -1849,13 +1854,13 @@ async fn a_handed_back_fix_never_displaces_a_newer_one_of_the_same_member() {
     );
     let shown: Vec<(f64, i64)> = admin
         .circle
-        .snapshot_last_known_for_circle(&mine, chrono::Utc::now().timestamp())
+        .snapshot_last_known_for_circle(&mine, haven_core::util::unix_now_secs())
         .expect("the store is read")
         .into_iter()
         .map(|row| (row.latitude, row.timestamp))
         .collect();
     assert!(
-        shown.len() == 1 && (shown[0].0 - 49.5).abs() < 1e-9 && shown[0].1 == newer_at.timestamp(),
+        shown.len() == 1 && (shown[0].0 - 49.5).abs() < 1e-9 && shown[0].1 == newer_at.as_second(),
         "an older fix handed back displaced the member's newer one, or was given a time \
          other than its sender's",
     );

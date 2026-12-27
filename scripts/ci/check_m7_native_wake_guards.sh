@@ -1717,21 +1717,27 @@ _kt_count() { # <fixed string> <dir> [-E]: code occurrences across every .kt fil
 _line_of() { grep -nF -- "$1" <<<"$2" | head -1 | cut -d: -f1; }
 
 # 14p. The watchdog restarts sharing by the boot path's own rule, is armed at
-#      every start of the sharing task after the start records itself, and
-#      waits on no constraint. Every run enforces the stop verdict before it
-#      reads anything else (owner-directed 2026-12-11/12): decideResume answers
+#      every start of the sharing task after the start records itself with
+#      UPDATE (KEEP leaves a job a kill lost mid-schedule unregistered for
+#      good, REPLACE pushes the next run back), and waits on no constraint.
+#      Every run enforces the stop verdict before it reads anything else
+#      (owner-directed 2026-12-11/12): decideResume answers
 #      NOTHING for a Stop first and never START for "cannot tell"; the watchdog
 #      DISARMs on a latched verdict and never posts the "cannot tell" notice;
 #      BootResume hands both the verdict it read, never a constant.
 check_resume_watchdog_rule() { # <kotlin dir>
   local d="$1" rc=0 watch task decide action resume enforce first starts \
-    stop_l observe_l decide_l record_l arm_l
+    stop_l observe_l decide_l record_l arm_l policy
   watch="$(fn_slice 'override suspend fun doWork()' "$d/ResumeWatchdog.kt")"
   grep -qF 'if (!BootResume.watch(applicationContext)) {' <<<"$watch" &&
     grep -qF 'cancelUniqueWork(UNIQUE_NAME)' <<<"$watch" ||
     { fail "14p: ResumeWatchdog.doWork no longer applies BootResume.watch and cancels itself when it says so"; rc=1; }
-  code_has 'ExistingPeriodicWorkPolicy.KEEP' "$d/ResumeWatchdog.kt" ||
-    { fail "14p: ResumeWatchdog is not enqueued with KEEP — re-arming at every task start would push its next run back"; rc=1; }
+  code_has 'ExistingPeriodicWorkPolicy.UPDATE' "$d/ResumeWatchdog.kt" ||
+    { fail "14p: ResumeWatchdog is not enqueued with UPDATE — a task start would not register again a job WorkManager lost to a kill mid-schedule"; rc=1; }
+  policy="$(code_view "$d/ResumeWatchdog.kt" | grep -oE 'ExistingPeriodicWorkPolicy\.[A-Za-z_]+' |
+    grep -vxF 'ExistingPeriodicWorkPolicy.UPDATE' | head -1)" || true
+  [[ -z "$policy" ]] ||
+    { fail "14p: ResumeWatchdog names ${policy} — KEEP leaves a job WorkManager lost to a kill mid-schedule unregistered through every task start, REPLACE and CANCEL_AND_REENQUEUE push its next run back"; rc=1; }
   code_has 'setConstraints' "$d/ResumeWatchdog.kt" &&
     { fail "14p: ResumeWatchdog sets a constraint — a restart owed now would wait on it"; rc=1; }
   task="$(fn_slice 'override fun onTaskStart(' "$d/BackgroundLocation.kt")"
@@ -1944,7 +1950,7 @@ check_notice_claim() { # <kotlin dir>
   return "$rc"
 }
 
-EXPECTED_STOP_FIXTURES=54
+EXPECTED_STOP_FIXTURES=60
 
 resume_stop_self_test() {
   local tmp fails=0 checked=0
@@ -2118,7 +2124,7 @@ object ServiceEngine {
     }
 
     fun arm(context: Context) {
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
     }
 }'
   local proof='object ShutdownProof {
@@ -2228,7 +2234,20 @@ class CatchupDeclined : IllegalStateException()'
 
   c=check_resume_watchdog_rule
   _stop_case '14p: a constraint on the watchdog FAILS' 1 "$c" \
-    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.KEEP, request/ExistingPeriodicWorkPolicy.KEEP, request.setConstraints(c)}"
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.UPDATE, request/ExistingPeriodicWorkPolicy.UPDATE, request.setConstraints(c)}"
+  _stop_case '14p: the watchdog armed with KEEP FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.UPDATE/ExistingPeriodicWorkPolicy.KEEP}"
+  _stop_case '14p: the watchdog armed with REPLACE FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.UPDATE/ExistingPeriodicWorkPolicy.REPLACE}"
+  _stop_case '14p: the watchdog armed with CANCEL_AND_REENQUEUE FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.UPDATE/ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE}"
+  _stop_case '14p: the watchdog enqueued as no unique work FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)/enqueue(request)}"
+  _stop_case '14p: UPDATE only in a comment, KEEP in the code FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.UPDATE, request/ExistingPeriodicWorkPolicy.KEEP, request) \/\/ ExistingPeriodicWorkPolicy.UPDATE}"
+  _stop_case '14p: a second enqueue with KEEP beside UPDATE FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.UPDATE, request)/ExistingPeriodicWorkPolicy.UPDATE, request)
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.KEEP, request)}"
   _stop_case '14p: the arm before the record FAILS' 1 "$c" \
     "BackgroundLocation.kt=${engine/        val now = System.currentTimeMillis()/        ResumeWatchdog.arm(ctx)
         val now = System.currentTimeMillis()}"

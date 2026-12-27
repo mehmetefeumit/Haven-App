@@ -698,7 +698,7 @@ async fn a_fix_replayed_inside_a_live_plane_confirm_reaches_store_liveness_and_t
     assert!(seen[0].1.contains("48.25"));
     let stored = admin
         .circle
-        .snapshot_last_known_for_circle(&id, chrono::Utc::now().timestamp())
+        .snapshot_last_known_for_circle(&id, haven_core::util::unix_now_secs())
         .expect("the store is read");
     assert!(
         stored

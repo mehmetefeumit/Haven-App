@@ -95,7 +95,7 @@ fn usable_relays(named: Vec<String>) -> Vec<String> {
 /// to `0` instead makes a pre-epoch clock retire NOTHING, which is the direction
 /// a clock this broken should fail in.
 fn now_secs() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
+    u64::try_from(crate::util::unix_now_secs()).unwrap_or(0)
 }
 
 /// Converts a stored millisecond instant to Unix seconds, dropping a pre-epoch
@@ -358,7 +358,7 @@ impl CircleManager {
     /// per-event write sites remain fail-closed (they propagate), so this is a
     /// net for HISTORY, never the primary guarantee.
     fn backfill_contamination_ledger(storage: &CircleStorage) {
-        match storage.refresh_contamination_ledger(chrono::Utc::now().timestamp()) {
+        match storage.refresh_contamination_ledger(crate::util::unix_now_secs()) {
             Ok(0) => {}
             Ok(n) => log::info!(
                 "contamination ledger: backfilled {} relay(s) at startup",
@@ -436,7 +436,7 @@ impl CircleManager {
     /// a manager that refused to open over a retention sweep would take location
     /// sharing down with the picker's index.
     fn sweep_expired_directory_members(storage: &CircleStorage) {
-        match storage.prune_expired_directory_members(chrono::Utc::now().timestamp()) {
+        match storage.prune_expired_directory_members(crate::util::unix_now_secs()) {
             Ok(0) => {}
             Ok(n) => log::info!(
                 "member directory: purged {} expired row(s) at startup",
@@ -662,7 +662,7 @@ impl CircleManager {
         members: Vec<MemberKeyPackage>,
         config: &CircleConfig,
     ) -> Result<CircleCreationResult> {
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let now_ms = u64::try_from(crate::util::unix_now_millis()).unwrap_or(0);
         self.create_circle_at(sender_keys, members, config, now_ms)
             .await
     }
@@ -806,7 +806,7 @@ impl CircleManager {
         members: &[MemberKeyPackage],
         welcomes: Vec<TransportMessage>,
     ) -> Result<(Circle, Vec<GiftWrappedWelcome>, Vec<FoundingWelcome>)> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         // The STORED circle, not the struct assembled here: `save_circle`
         // sanitizes the display name, and this value is handed straight back to
         // the caller for rendering.
@@ -866,7 +866,7 @@ impl CircleManager {
     /// not durable either.
     fn record_contaminated(&self, relays: &[String], source: ContaminationSource) -> Result<()> {
         self.storage
-            .record_contaminated_relays(relays, source, chrono::Utc::now().timestamp())
+            .record_contaminated_relays(relays, source, crate::util::unix_now_secs())
     }
 
     /// Routes engine-produced gift-wrapped Welcomes to their recipients' relays.
@@ -1442,7 +1442,7 @@ impl CircleManager {
             relays: &current,
             until_epoch: epoch,
             oldest_kept,
-            written_at: chrono::Utc::now().timestamp(),
+            written_at: crate::util::unix_now_secs(),
         };
         // The new id is asked from the oldest instant the engine keeps of the
         // circle's recent epochs — the rotating commit's among them, however
@@ -1459,7 +1459,7 @@ impl CircleManager {
         let mut moved = circle.clone();
         moved.relays = engine_relays;
         moved.nostr_group_id = routing_id;
-        moved.updated_at = chrono::Utc::now().timestamp();
+        moved.updated_at = crate::util::unix_now_secs();
         self.storage
             .follow_routing(&moved, &prior, cursor_floor_ms)?;
         self.routing_moved.notify_one();
@@ -2087,7 +2087,7 @@ impl CircleManager {
     ) -> Result<Event> {
         let canonical = self.new_circle_relays(relays)?;
         let canonical_relays = canonical.clone();
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let now_ms = u64::try_from(crate::util::unix_now_millis()).unwrap_or(0);
         let staged = self
             .session
             .update_relays_staging(mls_group_id, canonical, now_ms)
@@ -2866,7 +2866,7 @@ impl CircleManager {
             if let Some(nostr_group_id) =
                 self.take_rotation_fanout(fanout.as_mdk_fanout().message_id())
             {
-                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_ms = crate::util::unix_now_millis();
                 if let Err(e) = self
                     .storage
                     .note_rotation_confirmed(&nostr_group_id, now_ms)
@@ -3258,7 +3258,7 @@ impl CircleManager {
     /// circle reading as one nothing arrives in. Best-effort: an unrecorded
     /// arrival only makes that reading more cautious.
     fn note_replayed_fixes(&self, folded: &[LocationMessageResult]) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::util::unix_now_millis();
         let mut stamped: Vec<&GroupId> = Vec::new();
         for result in folded {
             let LocationMessageResult::Location { group_id, .. } = result else {
@@ -3624,7 +3624,7 @@ impl CircleManager {
     /// Stamps the circle row as changed now.
     fn touch_circle(&self, mls_group_id: &GroupId) -> Result<()> {
         if let Some(mut circle) = self.storage.get_circle(mls_group_id)? {
-            circle.updated_at = chrono::Utc::now().timestamp();
+            circle.updated_at = crate::util::unix_now_secs();
             self.storage.save_circle(&circle)?;
         }
         Ok(())
@@ -3688,7 +3688,7 @@ impl CircleManager {
         display_name: Option<&str>,
         notes: Option<&str>,
     ) -> Result<Contact> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let existing = self.storage.get_contact(pubkey)?;
         let created_at = existing.as_ref().map_or(now, |c| c.created_at);
 
@@ -3965,7 +3965,7 @@ impl CircleManager {
     /// (a commit in flight is ordinary); a genuine failure is logged, because
     /// while it persists a departed co-member keeps reading as current.
     pub(crate) async fn reconcile_member_directory_best_effort(&self, mode: DirectoryReconcile) {
-        self.reconcile_member_directory_at(mode, chrono::Utc::now().timestamp())
+        self.reconcile_member_directory_at(mode, crate::util::unix_now_secs())
             .await;
     }
 
@@ -4091,7 +4091,7 @@ impl CircleManager {
 
     /// One arrival stamp per distinct circle named in `events`.
     fn note_arrivals<'a>(&self, events: impl Iterator<Item = &'a GroupEvent>) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::util::unix_now_millis();
         let mut stamped: HashSet<&GroupId> = HashSet::new();
         for event in events {
             let group_id = group_id_of(event);
@@ -4131,7 +4131,7 @@ impl CircleManager {
     /// permissive on the next tap, which the rate limit and the quiescence gate
     /// still bound.
     fn note_epoch_changes(&self, events: &[GroupEvent]) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::util::unix_now_millis();
         for event in events {
             let GroupEvent::EpochChanged { group_id, .. } = event else {
                 continue;
@@ -4243,7 +4243,7 @@ impl CircleManager {
             },
         )?;
 
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         Ok(Invitation {
             // Pre-join the real MLS group id is unavailable (it lives inside the
             // still-encrypted welcome). Key the invitation by the gift-wrap id as
@@ -4667,7 +4667,7 @@ impl CircleManager {
             .map_err(CircleError::from_session)?;
         self.resolve_invitation(gift_wrap_id);
         if self.storage.get_circle(group_id)?.is_some() {
-            self.complete_leave(group_id, chrono::Utc::now().timestamp())
+            self.complete_leave(group_id, crate::util::unix_now_secs())
                 .await?;
         }
         Ok(())
@@ -4722,7 +4722,7 @@ impl CircleManager {
             .await
             .map_err(CircleError::from_session)?;
 
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let resolved_name = if group.name.is_empty() {
             "New Circle".to_string()
         } else {
@@ -4789,7 +4789,7 @@ impl CircleManager {
     fn resolve_invitation(&self, gift_wrap_id: &EventId) {
         self.release_invitation(gift_wrap_id);
         let _ = self.storage.clear_accept_intent(gift_wrap_id);
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         // Reuse the failure-sentinel row as a "resolved, do not re-surface" mark.
         let _ = self.storage.record_gift_wrap_failure(gift_wrap_id, now);
     }
@@ -5505,10 +5505,10 @@ impl CircleManager {
             longitude: msg.longitude,
             geohash: msg.geohash,
             display_name: msg.display_name,
-            timestamp: msg.timestamp.timestamp(),
-            expires_at: msg.expires_at.timestamp(),
+            timestamp: msg.timestamp.as_second(),
+            expires_at: msg.expires_at.as_second(),
             purge_after: 0, // recomputed authoritatively by upsert
-            updated_at: chrono::Utc::now().timestamp(),
+            updated_at: crate::util::unix_now_secs(),
         };
         if let Err(e) = self.upsert_last_known_location(&row) {
             log::warn!("replayed peer location not persisted: {}", e.code());
@@ -7516,7 +7516,7 @@ mod tests {
             "precondition: one batch really carried both circles' locations"
         );
 
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let bob_hex = tp.bob_keys.public_key().to_hex();
         let carol_hex = carol_keys.public_key().to_hex();
         let first = tp
@@ -7566,7 +7566,7 @@ mod tests {
     }
 
     fn save_stored_circle(manager: &CircleManager, status: MembershipStatus) {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let gid = random_group_id();
         let circle = Circle {
             mls_group_id: gid.clone(),
@@ -7770,7 +7770,7 @@ mod tests {
         //
         // The rows are stamped at unix second 0, so their deadline is
         // 1970-01-04: past for any clock a test run can hold, which is what lets
-        // this assert against the constructor's real `Utc::now()` without a
+        // this assert against the constructor's real wall clock without a
         // timing race. The read is RAW — going through `ranked_directory_members`
         // would sweep the same row itself and prove nothing about the open.
         let dir = TempDir::new().unwrap();
@@ -11242,7 +11242,7 @@ mod tests {
             "a rolled-back repair must spend nothing"
         );
 
-        let wall_clock_before_confirm = chrono::Utc::now().timestamp_millis();
+        let wall_clock_before_confirm = crate::util::unix_now_millis();
         let (RepairOutcome::Rotated(_), Some(_)) = tp
             .alice
             .repair_rotation_for_test(&tp.mls_group_id, now)
@@ -12953,7 +12953,7 @@ mod tests {
 
         let rows = tp
             .alice
-            .snapshot_last_known_for_circle(&tp.nostr_group_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&tp.nostr_group_id, crate::util::unix_now_secs())
             .expect("snapshot");
         assert!(
             rows.iter().any(|r| r.sender_pubkey == bob_hex),
@@ -13002,7 +13002,7 @@ mod tests {
 
         let rows = tp
             .alice
-            .snapshot_last_known_for_circle(&ngid, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&ngid, crate::util::unix_now_secs())
             .expect("snapshot");
         assert!(
             rows.iter().any(|r| r.sender_pubkey == bob_hex),

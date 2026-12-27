@@ -283,18 +283,14 @@ mod location_group_config_tests {
     }
 
     #[test]
-    fn config_debug_output_and_clone() {
+    fn config_clone_keeps_every_field() {
         let config = LocationGroupConfig::new("Test Group")
             .with_description("A test")
             .with_relay("wss://relay.example.com")
             .with_admin("admin123");
-        let debug_str = format!("{config:?}");
-        assert!(debug_str.contains("Test Group"));
-        assert!(debug_str.contains("A test"));
-        assert!(debug_str.contains("relay.example.com"));
-        assert!(debug_str.contains("admin123"));
         let cloned = config.clone();
         assert_eq!(config.name, cloned.name);
+        assert_eq!(config.description, cloned.description);
         assert_eq!(config.relays, cloned.relays);
         assert_eq!(config.admins, cloned.admins);
     }

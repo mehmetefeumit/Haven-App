@@ -60,7 +60,7 @@ async fn recovery(
 /// A day and an hour past the device's real clock, in Unix seconds: past
 /// every repair gate a fresh circle stamps in real time.
 fn past_every_repair_gate() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp()).expect("clock") + 25 * 60 * 60
+    u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60
 }
 
 /// A circle MDK halted reads `Unrecoverable` on every read — the list, the
@@ -497,7 +497,7 @@ async fn take_in(member: &CircleMember, event: &Event) {
 }
 
 fn now_secs() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp()).expect("clock")
+    u64::try_from(haven_core::util::unix_now_secs()).expect("clock")
 }
 
 async fn routing(member: &CircleMember, group: &GroupId) -> [u8; 32] {
@@ -522,7 +522,7 @@ async fn settle_post_join_of(fx: &helpers::CircleFixture, joiner: usize, url: &s
     let member = &fx.members[joiner];
     let transport = ScriptedFanout::default();
     transport.answer(url, [Answer::Accepted]);
-    let ahead = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("clock") + 24 * HOUR_MS;
+    let ahead = u64::try_from(haven_core::util::unix_now_millis()).expect("clock") + 24 * HOUR_MS;
     member.session().set_legacy_clock_for_test(ahead);
     member.session().mark_caught_up_for_test(&fx.group);
     member

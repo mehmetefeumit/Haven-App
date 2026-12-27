@@ -223,7 +223,7 @@ async fn roster(circle: &CircleManager, group: &GroupId) -> Vec<String> {
 async fn commit(member: &CircleManager, group: &GroupId) -> Event {
     let (transport, outbox) = (accepting(), Outbox::default());
     let now_ms = or_fail(
-        u64::try_from(chrono::Utc::now().timestamp_millis()),
+        u64::try_from(haven_core::util::unix_now_millis()),
         "after 1970",
     );
     let later = FixedClock(now_ms + (ROTATION_MIN_EPOCH_AGE_SECS + 60) * 1000);

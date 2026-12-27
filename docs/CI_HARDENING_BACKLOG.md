@@ -4122,7 +4122,7 @@ Verified end to end against a real local run of both stacks: the Rust per-path
 table reproduces CI's numbers line for line on the paths whose sources are
 unchanged.
 
-## CI run 32672237999 — a hosted runner was taken away mid-job — MITIGATED 2026-08-23
+## CI run 32672237999 — a hosted runner was taken away mid-job — MITIGATED 2026-08-23, withdrawn 2026-12-26
 
 34 of 35 jobs green; the red one never reached a verdict. `E2E Integration
 Tests (Android) / e2e_integration` (job 97275651481) died nine seconds after
@@ -4134,7 +4134,12 @@ the suite reported nothing. Ruled out: no OOM, no disk pressure (103 GB free,
 four runs before it. Nothing in the repository caused it and nothing in the
 repository can prevent it.
 
-What landed is `scripts/ci/rerun_runner_losses.sh` plus the
+**Withdrawn 2026-12-26, owner decision D7** (docs/CI_RESTRUCTURE_PLAN.md §7):
+CI re-runs nothing by itself. A job whose runner was lost stays red until a
+person re-runs it. The script and workflow described below are deleted; the
+rest of this entry is what they did.
+
+What landed was `scripts/ci/rerun_runner_losses.sh` plus the
 `rerun-runner-losses.yml` `workflow_run` trigger: a failed job is re-run once,
 and only when its log carries that one runner-written line anchored to the start
 of a log line. Everything else — a genuine test failure, a job- or step-level

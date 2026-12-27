@@ -2,12 +2,14 @@
 #
 # Whether the Android system process (system_server) restarted across a drive.
 # SOURCED by the lanes whose verdict turns on it (run-b1-fgs-publish.sh,
-# run-b3-real-gps.sh); run directly only for --self-test.
+# run-b3-real-gps.sh, run-b5-permission-revocation.sh); run directly only for
+# --self-test.
 #
-# A lane reads the identity before its drive and again after it, and its
-# `fail()` reports infrastructure (rc 75) instead of a product finding only
-# when the two prove a restart. Fixed words only on the way out: the pid and
-# the start count are compared, never printed (Security Rule 15).
+# A lane reads the identity before its drive and again after it (B5, which
+# drives twice, in `fail()` itself), and its `fail()` reports infrastructure
+# (rc 75) instead of a product finding only when the two prove a restart. Fixed
+# words only on the way out: the pid and the start count are compared, never
+# printed (Security Rule 15).
 #
 # ## Usage
 #

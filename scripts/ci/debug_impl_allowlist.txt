@@ -1,7 +1,8 @@
 # Reviewed exemptions for scripts/ci/check_debug_impls_covered.sh.
 #
-# Every hand-written `impl Debug/Display for T` under haven-core/src and
-# haven/rust_builder/src must be covered by an `assert_debug_redacted!` /
+# Every hand-written `impl Debug/Display for T`, and every derived `Debug` over
+# an identifier field, under haven-core/src and haven/rust_builder/src must be
+# covered by an `assert_debug_redacted!` /
 # `assert_display_redacted!` invocation or a `*debug_redacts*` /
 # `*display_redacts*` test that names the type (Security Rule 15). A row here
 # is the ONLY other way an impl passes, and it is a reviewed statement that the

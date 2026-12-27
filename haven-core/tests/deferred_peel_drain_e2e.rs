@@ -619,7 +619,7 @@ async fn a_reopened_session_advances_exactly_the_circles_the_engine_names_at_its
             "the first plane did not drain the circle the engine named ({arm:?})",
         );
         assert!(
-            bob.snapshot_last_known_for_circle(&nostr_group_id, chrono::Utc::now().timestamp())
+            bob.snapshot_last_known_for_circle(&nostr_group_id, haven_core::util::unix_now_secs())
                 .expect("snapshot")
                 .iter()
                 .any(|loc| loc.sender_pubkey == alice_keys.public_key().to_hex()),

@@ -50,6 +50,11 @@ on:
           verify the binary against it: the digest travels outside the
           artifact it protects.
         value: ${{ jobs.logscan-tooling.outputs.scanner_sha256 }}
+      e2e_tools_sha256:
+        description: >-
+          The digests of the host binaries e2e-tooling built, tested and uploaded
+          as `e2e-host-harness-tools`, `<name>=<sha256>` words (group core or all).
+        value: ${{ jobs.e2e-tooling.outputs.e2e_tools_sha256 }}
 
 jobs:
   # A misspelt group would skip every job below, and a reusable workflow whose
@@ -398,8 +403,11 @@ jobs:
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 331 green runs, 2026-11-08..12-17 (run 44493910305), took 4.6 min; 20
-    # is over four times that.
+    # is over four times that, which leaves room for the lanes' release builds
+    # (its last build step), added since.
     timeout-minutes: 20
+    outputs:
+      e2e_tools_sha256: ${{ steps.publish.outputs.tools }}
     defaults:
       run:
         working-directory: tooling/e2e/local-relay
@@ -497,6 +505,33 @@ jobs:
 
       - name: No undeclared test skips (local-blossom)
         run: bash ../../../scripts/ci/check_no_undeclared_skips.sh cargo e2e_tooling_blossom "${RUNNER_TEMP}/local-blossom-cargo-test.log"
+
+      # What the manifest's lanes run beside the emulator, handed to them as the
+      # scanner is (logscan-tooling's last steps): built here because this job
+      # tests it, published only once every step above has passed. `tools` is
+      # one word per binary, `<name>=<sha256>`; `lane.sh prepare` checks the ones
+      # its row needs.
+      - name: Build the host tools for the lanes
+        id: publish
+        run: |
+          cargo build --locked --release --bin haven-fault-relay --bin haven-wire-proxy --bin haven-wire-planes
+          cargo build --locked --release --manifest-path ../local-blossom/Cargo.toml --bin haven-local-blossom
+          out="${RUNNER_TEMP}/e2e-host-harness-tools"
+          mkdir -p "${out}"
+          install -m 0755 target/release/haven-{fault-relay,wire-proxy,wire-planes} \
+            ../local-blossom/target/release/haven-local-blossom "${out}/"
+          sums="$(cd "${out}" && sha256sum haven-*)"
+          echo "tools=$(awk '{ printf "%s%s=%s", (NR > 1 ? " " : ""), $2, $1 }' <<<"${sums}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload the host tools for the lanes
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-host-harness-tools
+          path: ${{ runner.temp }}/e2e-host-harness-tools/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
   # ============================================================================
   # logscan-tooling — tooling/logscan: the runtime log-privacy scanner.

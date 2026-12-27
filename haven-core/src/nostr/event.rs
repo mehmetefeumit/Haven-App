@@ -3,7 +3,6 @@
 //! - [`KIND_LOCATION_UPDATE`]: the inner (MLS-tunnelled) location rumor's kind
 //! - [`SignedLocationEvent`]: Outer event (kind 445) ready for relay transmission
 
-use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -111,7 +110,7 @@ impl SignedLocationEvent {
     /// * `nostr_group_id` - The Nostr group identifier for the `h` tag
     /// * `encrypted_content` - The already-encrypted inner event (on the
     ///   production path, ChaCha20-Poly1305 under the MLS exporter)
-    /// * `expires_at` - When this event should expire (NIP-40)
+    /// * `expires_at` - When this event should expire (NIP-40), in Unix seconds
     /// * `keypair` - Ephemeral keypair for signing
     /// * `geohash` - Optional geohash for relay filtering (truncated to max 5 chars internally)
     ///
@@ -133,12 +132,12 @@ impl SignedLocationEvent {
     pub(crate) fn new(
         nostr_group_id: &str,
         encrypted_content: String,
-        expires_at: DateTime<Utc>,
+        expires_at: i64,
         keypair: &EphemeralKeypair,
         geohash: Option<&str>,
     ) -> Result<Self> {
         let pubkey = keypair.pubkey_hex();
-        let created_at = Utc::now().timestamp();
+        let created_at = crate::util::unix_now_secs();
 
         // Build tags
         let mut tags = vec![
@@ -234,23 +233,24 @@ impl SignedLocationEvent {
             .and_then(|tag| tag.get(1).map(std::string::String::as_str))
     }
 
-    /// Extracts the expiration timestamp from the `expiration` tag.
+    /// Extracts the expiration timestamp, in Unix seconds, from the `expiration` tag.
     ///
     /// Returns `None` if no expiration tag is present or if parsing fails.
     #[must_use]
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(&self) -> Option<i64> {
         self.tags
             .iter()
             .find(|tag| tag.first().map(std::string::String::as_str) == Some("expiration"))
             .and_then(|tag| tag.get(1))
             .and_then(|ts| ts.parse::<i64>().ok())
-            .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
     }
 
     /// Checks if this event has expired according to NIP-40.
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.expires_at().is_some_and(|exp| Utc::now() > exp)
+        // The tag is whole seconds: every instant inside its second is past it.
+        self.expires_at()
+            .is_some_and(|exp| crate::util::unix_now_secs() >= exp)
     }
 
     /// Extracts the geohash from the `g` tag if present.
@@ -381,10 +381,8 @@ mod tests {
 
     #[test]
     fn signed_event_creation() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "test-group-id",
@@ -404,10 +402,8 @@ mod tests {
 
     #[test]
     fn signed_event_contains_h_tag() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "my-group-id",
@@ -423,26 +419,20 @@ mod tests {
 
     #[test]
     fn signed_event_contains_expiration_tag() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
                 .unwrap();
 
-        let event_expires = event.expires_at().unwrap();
-        // Allow 1 second tolerance for test timing
-        assert!((event_expires.timestamp() - expires.timestamp()).abs() < 2);
+        assert_eq!(event.expires_at(), Some(expires));
     }
 
     #[test]
     fn signed_event_with_geohash() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "group",
@@ -458,10 +448,8 @@ mod tests {
 
     #[test]
     fn signed_event_without_geohash() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "group",
@@ -477,10 +465,8 @@ mod tests {
 
     #[test]
     fn signed_event_signature_verification() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -491,10 +477,8 @@ mod tests {
 
     #[test]
     fn signed_event_json_roundtrip() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let original =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -512,10 +496,8 @@ mod tests {
 
     #[test]
     fn tampered_event_fails_verification() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -529,10 +511,8 @@ mod tests {
 
     #[test]
     fn event_not_expired_when_fresh() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -543,10 +523,8 @@ mod tests {
 
     #[test]
     fn verify_signature_rejects_short_pubkey() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -561,10 +539,8 @@ mod tests {
 
     #[test]
     fn verify_signature_rejects_invalid_hex_pubkey() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -579,10 +555,8 @@ mod tests {
 
     #[test]
     fn verify_signature_rejects_short_signature() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -597,10 +571,8 @@ mod tests {
 
     #[test]
     fn nostr_group_id_returns_none_when_missing() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -616,10 +588,8 @@ mod tests {
 
     #[test]
     fn expires_at_returns_none_for_invalid_timestamp() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -643,10 +613,8 @@ mod tests {
 
     #[test]
     fn verify_signature_detects_id_tampering() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -669,10 +637,8 @@ mod tests {
 
     #[test]
     fn verify_signature_rejects_pubkey_not_on_curve() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -697,10 +663,8 @@ mod tests {
     /// the relay-facing event.
     #[test]
     fn d2_outer_event_does_not_contain_plaintext_location() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         // Known coordinates
         let lat_str = "37.7749";
@@ -744,11 +708,9 @@ mod tests {
     /// the existing `event_not_expired_when_fresh` test.
     #[test]
     fn d6_event_is_expired_when_expiration_in_past() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
         // Set expiration to 1 hour ago
-        let expires = Utc::now() - Duration::hours(1);
+        let expires = crate::util::unix_now_secs() - 60 * 60;
 
         let event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -765,10 +727,8 @@ mod tests {
     /// errors in the comparison.
     #[test]
     fn d6_event_expired_by_one_second() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() - Duration::seconds(2);
+        let expires = crate::util::unix_now_secs() - 2;
 
         let event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
@@ -788,10 +748,8 @@ mod tests {
     /// be truncated to exactly 5 characters in the `g` tag.
     #[test]
     fn d7_geohash_8_chars_truncated_to_5() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "group",
@@ -815,10 +773,8 @@ mod tests {
     /// remain exactly 5 characters (no further truncation).
     #[test]
     fn d7_geohash_5_chars_stays_5() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "group",
@@ -843,10 +799,8 @@ mod tests {
     /// pad shorter values.
     #[test]
     fn d7_geohash_3_chars_stays_3() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event = SignedLocationEvent::new(
             "group",
@@ -871,10 +825,8 @@ mod tests {
     /// "location", or "family" (case-insensitive).
     #[test]
     fn d7_alt_tag_does_not_reveal_app_identity() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
 
         let event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)

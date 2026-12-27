@@ -208,7 +208,8 @@
 #   run-b5-permission-revocation.sh --self-test   # hermetic, no device
 #
 # Exits 75 (`B5-LANE-INFRA`), never 1, when the emulator's location stack never
-# came up before ACT 1: there was no product to observe. Still a red.
+# came up before ACT 1, or when system_server restarted after ACT 1 began: there
+# was no product to observe. Still a red.
 #
 # Optional env:
 #   B5_DRIVE1_TIMEOUT      per-drive bound for ACT 1. Default 14m.
@@ -252,6 +253,10 @@ source "${SCRIPT_DIR}/logscan-gate.sh"
 # The fresh AVD's location switch and providers, up before the drive.
 # shellcheck source=tooling/e2e/ci/location-ready-lib.sh
 source "${SCRIPT_DIR}/location-ready-lib.sh"
+# Whether system_server restarted since ACT 1 began, which `fail()` reports as
+# infrastructure.
+# shellcheck source=tooling/e2e/ci/system-server-lib.sh
+source "${SCRIPT_DIR}/system-server-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -297,6 +302,14 @@ readonly MARK_ACT2_DONE='[b5] ACT2_DONE'
 # ACT2_CYCLE: see the gate on `wedged=` in b5_assert_act2.
 readonly MARK_ACT2_WEDGED='[b5] ACT2_WEDGED'
 readonly MARK_COMPLETE='[b5] SEQUENCE_COMPLETE'
+# The drive prints this in both acts, then waits for BARRIER_FILE, before it
+# mounts anything that can hold a platform location registration (see
+# answer_broadcast_barrier). MUST match `kBroadcastBarrierAwaitMarker` and
+# `kBroadcastBarrierFileName` in the drive target VERBATIM. Relative to the
+# directory `run-as` starts in — the app's data dir — so it is the drive's
+# `getApplicationSupportDirectory()` (Context.getFilesDir) by construction.
+readonly MARK_BARRIER_AWAIT='[b5] AWAITING_BROADCAST_BARRIER'
+readonly BARRIER_FILE='files/b5_broadcast_barrier'
 
 # The app-ops this lane denies and restores. `android:fine_location` is the
 # one AOSP notes for an app holding ACCESS_FINE_LOCATION
@@ -455,6 +468,22 @@ b5_marker_number() {
   { grep -aF -- "${marker}" "${logfile}" 2>/dev/null \
       | grep -aoE "${key}=[0-9]+" \
       | grep -aoE '[0-9]+' | LC_ALL=C sort -n | tail -1; } || true
+}
+
+# b5_barrier_cued <logfile> <from-line> — 0 (true) when the drive target's
+# broadcast-barrier cue appears AFTER line <from-line> of <logfile>.
+#
+# One capture spans both acts, so ACT 2's barrier must answer only a cue ACT
+# 2's process printed; an ACT 1 cue still in the file (twice, if failure mode
+# 11 relaunched ACT 1's activity) would otherwise let ACT 2 mount unflushed.
+# awk, not `tail | grep -q`: under pipefail grep's early exit SIGPIPEs tail and
+# a found cue reads as absent.
+b5_barrier_cued() {
+  local logfile="${1:-}" from="${2:-0}"
+  [[ -f "${logfile}" ]] || return 1
+  awk -v from="${from}" -v cue="${MARK_BARRIER_AWAIT}" \
+    'NR > from && index($0, cue) { found = 1; exit } END { exit !found }' \
+    "${logfile}"
 }
 
 # b5_phase_pid <logfile> <act> — echoes the pid recorded by the `[b5] PHASE
@@ -1033,6 +1062,47 @@ window."
   (( ${#B5_FINDINGS[@]} == 0 ))
 }
 
+# The one read before ACT 1 that `fail()` compares its own with. Empty until
+# taken, so a failure before it can never read as a system death.
+SYSTEM_SERVER_BEFORE=""
+
+# Defined above the --self-test dispatch so the self-test runs the real verdict.
+fail() {
+  local rc=1
+  # Infrastructure first, and only on proof, as in B1 and B3. Read here, not
+  # after each act: a new process stays new, so one read covers both acts and
+  # the steps between them.
+  if system_server_restarted "${SYSTEM_SERVER_BEFORE}" "$(system_server_identity_settled "${DEVICE}")"; then
+    rc=75
+    echo "B5-LANE-INFRA: the Android system process (system_server) restarted" \
+         "since ACT 1 began, so this run could not observe the product. Re-run" \
+         "the lane; the logcat artifact holds the system's own death record." >&2
+    local markers
+    markers="$(system_death_markers "${LOGCAT_FILE}" "${DRIVE1_LOG}" "${DRIVE2_LOG}" | paste -sd ',' -)"
+    echo "  system-death markers in the captures: ${markers:-none}" >&2
+    echo "  What would have been reported as the finding, kept as EVIDENCE only:" >&2
+    echo "    $*" >&2
+  else
+    echo "B5-LANE-FAIL: $*" >&2
+  fi
+  echo "---- [b5] markers seen ----" >&2
+  grep -ahF '[b5] ' "${LOGCAT_FILE}" "${DRIVE1_LOG}" "${DRIVE2_LOG}" \
+    2>/dev/null | tail -60 >&2 \
+    || echo "(none — the drive target reached no checkpoint at all)" >&2
+  echo "---- permission state (revoked dump) ----" >&2
+  grep -aE 'ACCESS_(FINE|COARSE)_LOCATION' "${PERM_REVOKED_DUMP}" 2>/dev/null \
+    | sed 's/^/    /' >&2 || echo "(no revoked dump captured)" >&2
+  echo "---- app-op read-backs ----" >&2
+  cat "${APPOPS_DENIED_DUMP}" "${APPOPS_RESTORED_DUMP}" 2>/dev/null \
+    | sed 's/^/    /' >&2 || echo "(no appops dumps captured)" >&2
+  # Which providers the platform has and which are mocked; never the position
+  # (Security Rule 15 — the point is synthetic, and still a needle).
+  echo "---- emulator location providers ----" >&2
+  adb -s "${DEVICE}" shell dumpsys location 2>/dev/null | location_provider_names >&2 \
+    || echo "(dumpsys location unavailable)" >&2
+  exit "${rc}"
+}
+
 # ---------------------------------------------------------------------------
 # Self-test — hermetic fixtures, no device, no relay, no docker.
 #
@@ -1139,6 +1209,23 @@ type=LocationServiceException streamAgeMs=52000" \
   _case "absent marker reports false" 1 "${rc}"
   rc=0; b5_has_marker "${tmp}/nope.log" "${MARK_AWAIT_REVOKE}" || rc=1
   _case "missing file reports false" 1 "${rc}"
+
+  # --- b5_barrier_cued ----------------------------------------------------
+  # One capture spans both acts: ACT 2's barrier is answered only by a cue
+  # printed after the line the capture had reached when its drive started.
+  printf '%s\n' "I/flutter ( 40): ${MARK_BARRIER_AWAIT}" \
+    "I/flutter ( 40): ${MARK_PHASE} act=1 perm=whileInUse pid=40" \
+    "I/flutter ( 40): ${MARK_BARRIER_AWAIT}" > "${tmp}/cue.log"
+  rc=0; b5_barrier_cued "${tmp}/cue.log" 0 || rc=1
+  _case "ACT 1's cue, behind a logcat prefix, answers ACT 1's barrier" 0 "${rc}"
+  rc=0; b5_barrier_cued "${tmp}/cue.log" 3 || rc=1
+  _case "ACT 1's cues, a relaunch's included, never answer ACT 2's barrier" \
+    1 "${rc}"
+  printf '%s\n' "I/flutter ( 91): ${MARK_BARRIER_AWAIT}" >> "${tmp}/cue.log"
+  rc=0; b5_barrier_cued "${tmp}/cue.log" 3 || rc=1
+  _case "ACT 2's own cue answers ACT 2's barrier" 0 "${rc}"
+  rc=0; b5_barrier_cued "${tmp}/nope.log" 0 || rc=1
+  _case "no capture is no cue" 1 "${rc}"
 
   # --- b5_marker_number ---------------------------------------------------
   # (4) THE CRITICAL FIXTURE — `n=0` contains the marker substring. A
@@ -2006,11 +2093,64 @@ type=LocationServiceException streamAgeMs=52000" \
   _eq_case "no bare key-material floor call" "0" "$(grep -cF "${floor}" <<<"${joined}" || true)"
   rc=0; declare -f logscan_gate | grep -q 'HAVEN_LOGSCAN' || rc=1
   _case "the HAVEN_LOGSCAN arm exists in the sourced gate" 0 "${rc}"
+  # The pre-seal is what puts this lane's floors and declarations in the
+  # manifest even when the runner is killed before a gate: a pre-seal moved
+  # below the EXIT trap, or deleted, leaves the next gate to seal its own.
+  local seal_at trap_at
+  seal_at="$(grep -n -m1 '^logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA\[@\]}" || seal_rc=$?$' \
+    "${self}" | cut -d: -f1 || true)"
+  trap_at="$(grep -n -m1 '^trap cleanup EXIT$' "${self}" | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${seal_at}" && -n "${trap_at}" ]] && (( seal_at < trap_at )) || rc=1
+  _case "the manifest is sealed once before the EXIT trap is armed" 0 "${rc}"
   _eq_case "the injected coordinates are never echoed" "0" \
     "$(grep -cE '(echo|printf) .*\$\{GEO_L(AT|ON)' <<<"${joined}" || true)"
   _eq_case "dumpsys location reaches the log only as provider names" \
     "$(grep -c 'dumpsys location' <<<"${joined}" || true)" \
     "$(grep -c 'dumpsys location .*| location_provider_names' <<<"${joined}" || true)"
+
+  # --- the system_server verdict ------------------------------------------
+  # With a restart proved since ACT 1 began the verdict is infrastructure (rc
+  # 75) and the finding survives as evidence; without one it stays a product
+  # red. adb is a stub on PATH, which answers each call with the identity:
+  # `timeout` would run past a function, and no attached device is touched.
+  mkdir -p "${tmp}/bin"
+  printf '#!/usr/bin/env bash\necho "${SS_ANSWER}"\n' > "${tmp}/bin/adb"
+  chmod +x "${tmp}/bin/adb"
+  printf '%s\n' '12-26 03:50:40.000   516   540 W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: relay#planted' \
+    > "${tmp}/system-death.log"
+  : > "${tmp}/empty.log"
+  _run_fail() {  # <before> <identity adb answers>
+    ( export PATH="${tmp}/bin:${PATH}" SS_ANSWER="$2"
+      LOGCAT_FILE="${tmp}/system-death.log" DRIVE1_LOG="${tmp}/empty.log"
+      DRIVE2_LOG="${tmp}/empty.log" PERM_REVOKED_DUMP="${tmp}/empty.log"
+      APPOPS_DENIED_DUMP="${tmp}/empty.log" APPOPS_RESTORED_DUMP="${tmp}/empty.log"
+      DEVICE="emulator-5554" SYSTEM_SERVER_BEFORE="$1"
+      fail "ACT 1 never reached the cue." ) > "${tmp}/fail.out" 2>&1
+  }
+  local fail_case want_rc before after want_line not_line label
+  for fail_case in \
+    '75;43117|1;52981|2;B5-LANE-INFRA;B5-LANE-FAIL;a proved restart is infrastructure' \
+    '1;43117|1;43117|1;B5-LANE-FAIL;B5-LANE-INFRA;the same system_server is a product red' \
+    '1;;52981|2;B5-LANE-FAIL;B5-LANE-INFRA;a failure before ACT 1 is a product red'; do
+    IFS=';' read -r want_rc before after want_line not_line label <<<"${fail_case}"
+    rc=0; _run_fail "${before}" "${after}" || rc=$?
+    if ! grep -q "^${want_line}: " "${tmp}/fail.out" || grep -q "^${not_line}: " "${tmp}/fail.out" \
+       || ! grep -qF 'ACT 1 never reached the cue.' "${tmp}/fail.out" \
+       || grep -qE 'relay#planted|43117|52981' "${tmp}/fail.out"; then
+      rc="${rc}, without the ${want_line} line, the finding, or with an identity"
+    fi
+    checks=$(( checks + 1 ))
+    if [[ "${rc}" == "${want_rc}" ]]; then echo "  PASS fail(): ${label}"
+    else echo "  FAIL fail(): ${label} (want rc=${want_rc}, got ${rc})" >&2; fails=1; fi
+  done
+  # The read is taken before either act's drive.
+  local before_at drive_at
+  before_at="$(grep -nE '^SYSTEM_SERVER_BEFORE="\$\(read_system_server_identity "\$\{DEVICE\}"\)"$' "${BASH_SOURCE[0]}" | cut -d: -f1)" || true
+  drive_at="$(grep -nE '^[[:space:]]+flutter drive \\$' "${BASH_SOURCE[0]}" | head -n 1 | cut -d: -f1)" || true
+  rc=0
+  [[ "${before_at}" =~ ^[0-9]+$ && "${drive_at}" =~ ^[0-9]+$ ]] && (( before_at < drive_at )) || rc=1
+  _case "system_server is read once, before ACT 1's drive" 0 "${rc}"
 
   if (( fails != 0 )); then
     echo "run-b5-permission-revocation.sh --self-test: FAILED" >&2
@@ -2048,6 +2188,11 @@ readonly DRIVE2_TIMEOUT="${B5_DRIVE2_TIMEOUT:-14m}"
 # How long SIGKILL follows either drive's SIGTERM at its timeout: a term in
 # this lane's worst case, which its workflow derives at the drive step.
 readonly DRIVE_KILL_AFTER_SECS=30
+# The bound on answer_broadcast_barrier's flush: ~3.5x the 34 s the install
+# broadcasts took to reach LocationManagerService in B1's run 34488512808. The
+# drive's own wait (`_broadcastBarrierWait`, 150 s) outlasts it, so a barrier
+# that never drains is reported HERE, by name.
+readonly BARRIER_TIMEOUT_SECS=120
 
 # ACT 1 has to boot RustLib + SQLCipher, mount the app, create a circle and
 # land a publish before it prints its cue. Generous: a late marker is still
@@ -2151,6 +2296,7 @@ readonly STOP_STRFRY="${SCRIPT_DIR}/stop-strfry.sh"
 LOGCAT_PID=""
 GEO_PID=""
 DRIVE_PID=""
+BARRIER_PID=""
 STRFRY_BIN=""
 
 mkdir -p "${LOG_DIR}"
@@ -2177,9 +2323,10 @@ mkdir -p "${LOGSCAN_REPORTS}"
 
 # The seal extras this lane's gates pass, in ONE place: its own fixed
 # coordinate (a value the harness names, which the logs must never carry) and
-# its line floors. BOTH gate calls pass this same array, because whichever runs
-# first is the one that seals the manifest and every later gate reuses what is
-# at the out path.
+# its line floors. The manifest is sealed with them ONCE, before the EXIT trap
+# is armed and anything is captured, and every later gate reuses it. A runner
+# killed at its cap never reaches a gate of its own, so without that seal the
+# lane's staging scan would seal one that lacks them, and could pass.
 #
 # A floor is what turns "the scan read an empty or truncated file and found
 # nothing" into rc 4 instead of a green, so it is sized to the part of a
@@ -2244,6 +2391,7 @@ cleanup() {
   if [[ -n "${GEO_PID}" ]] && kill -0 "${GEO_PID}" 2>/dev/null; then
     kill "${GEO_PID}" 2>/dev/null || true
   fi
+  stop_broadcast_barrier
   # Restore BEFORE logcat is stopped so the restore itself is captured.
   #
   # BOTH SCOPES, because Phase 4 denies both. The uid one is the load-bearing
@@ -2328,27 +2476,16 @@ cleanup() {
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }
-trap cleanup EXIT
-
-fail() {
-  echo "B5-LANE-FAIL: $*" >&2
-  echo "---- [b5] markers seen ----" >&2
-  grep -ahF '[b5] ' "${LOGCAT_FILE}" "${DRIVE1_LOG}" "${DRIVE2_LOG}" \
-    2>/dev/null | tail -60 >&2 \
-    || echo "(none — the drive target reached no checkpoint at all)" >&2
-  echo "---- permission state (revoked dump) ----" >&2
-  grep -aE 'ACCESS_(FINE|COARSE)_LOCATION' "${PERM_REVOKED_DUMP}" 2>/dev/null \
-    | sed 's/^/    /' >&2 || echo "(no revoked dump captured)" >&2
-  echo "---- app-op read-backs ----" >&2
-  cat "${APPOPS_DENIED_DUMP}" "${APPOPS_RESTORED_DUMP}" 2>/dev/null \
-    | sed 's/^/    /' >&2 || echo "(no appops dumps captured)" >&2
-  # Which providers the platform has and which are mocked; never the position
-  # (Security Rule 15 — the point is synthetic, and still a needle).
-  echo "---- emulator location providers ----" >&2
-  adb -s "${DEVICE}" shell dumpsys location 2>/dev/null | location_provider_names >&2 \
-    || echo "(dumpsys location unavailable)" >&2
+seal_rc=0
+logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA[@]}" || seal_rc=$?
+if (( seal_rc != 0 )); then
+  echo "ERROR: could not seal this lane's needle manifest (rc ${seal_rc}) — see the" \
+       "line(s) above; every gate would fail the same way, so nothing this run" \
+       "captures can be proven clean." >&2
   exit 1
-}
+fi
+
+trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # Relay access. `strfry scan` reads the LMDB directly, which is the only way
@@ -2496,6 +2633,62 @@ wait_for_marker() {
   done
   echo "  timed out after ${timeout_s}s waiting for '${marker}'" >&2
   return 1
+}
+
+# answer_broadcast_barrier <from-line> — run in the background beside a drive.
+#
+# `flutter drive` force-stops and reinstalls the app immediately before it
+# launches it, and LocationManagerService answers both broadcasts
+# (PACKAGE_RESTARTED, and PACKAGE_REMOVED for the replaced install) by deleting
+# every location registration the package holds — with no callback, no stream
+# error and, on a user build, no log line (SystemPackageResetHelper ->
+# LocationProviderManager.onPackageReset, android14-release). A freshly booted
+# emulator's queue is backed up: in CI runs 51838002719 and 51818299850 they
+# reached their receivers 11 s and 17 s after the launch, after MapShell's
+# stream had registered, and that stream delivered nothing for the rest of ACT
+# 1 while one-shots still answered, so the app-op phase never armed
+# (docs/E2E_TROUBLESHOOTING.md, failure mode 34).
+#
+# So once this drive's target has printed MARK_BARRIER_AWAIT (after line
+# <from-line> of the capture), the package manager's handler is drained and
+# every broadcast enqueued by then is delivered (the chain app-install-lib.sh
+# runs after a fresh install), and only then is BARRIER_FILE created, which is
+# what lets the target mount the app. The reset itself then crosses in-process
+# hops (FgThread) that nothing outside system_server can wait on: a margin of
+# one app bootstrap, not a barrier. Losing it can only redden the lane — the
+# registration vanishes — never pass it. The target fails on its own bounded
+# wait when this is not "flushed"; the line printed here is what names why.
+answer_broadcast_barrier() {
+  local from="$1" rc=0 out state
+  until b5_barrier_cued "${LOGCAT_FILE}" "${from}"; do
+    sleep 1
+  done
+  out="$(timeout "${BARRIER_TIMEOUT_SECS}" adb -s "${DEVICE}" shell \
+    "cmd package wait-for-handler --timeout $(( BARRIER_TIMEOUT_SECS * 1000 ))" \
+    '; h=$?; am wait-for-broadcast-barrier --flush-broadcast-loopers; b=$?;' \
+    'echo; echo "haven-barrier-rc $h $b"' 2>&1)" || rc=$?
+  out="${out//$'\r'/}"
+  if (( rc == 124 )); then
+    state="NOT flushed within ${BARRIER_TIMEOUT_SECS} s"
+  elif (( rc != 0 )) || ! grep -qx 'haven-barrier-rc 0 0' <<<"${out}"; then
+    state="not flushed (adb rc ${rc}, guest $(grep -a '^haven-barrier-rc ' \
+      <<<"${out}" || echo 'reported no exit codes'))"
+  elif ! adb -s "${DEVICE}" shell run-as "${PKG}" touch "${BARRIER_FILE}" \
+       >/dev/null 2>&1; then
+    state="flushed, but run-as could not create ${BARRIER_FILE}"
+  else
+    state="flushed"
+  fi
+  echo "  broadcast barrier: ${state}"
+}
+
+# stop_broadcast_barrier — end a responder whose drive is over, whether or not
+# its cue ever came.
+stop_broadcast_barrier() {
+  if [[ -n "${BARRIER_PID}" ]] && kill -0 "${BARRIER_PID}" 2>/dev/null; then
+    kill "${BARRIER_PID}" 2>/dev/null || true
+  fi
+  BARRIER_PID=""
 }
 
 # wait_for_marker_polling_relay <marker> <timeout-secs> <new-ids-file> —
@@ -2660,7 +2853,7 @@ done
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
-if ! location_ready "${DEVICE}"; then
+if ! location_ready_after_gms_restart "${DEVICE}"; then
   echo "B5-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
   exit 75
 fi
@@ -2724,7 +2917,12 @@ adb -s "${DEVICE}" logcat -c || true
 adb -s "${DEVICE}" logcat -v threadtime > "${LOGCAT_FILE}" 2>&1 &
 LOGCAT_PID=$!
 
+# Which system_server runs both acts — what `fail()` compares.
+SYSTEM_SERVER_BEFORE="$(read_system_server_identity "${DEVICE}")"
+
 : > "${DRIVE1_LOG}"
+answer_broadcast_barrier 0 &
+BARRIER_PID=$!
 (
   cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE1_TIMEOUT}" \
     flutter drive \
@@ -2918,6 +3116,7 @@ echo "Phase 4/7 — draining the ACT 1 drive..."
 drc=0
 wait "${DRIVE_PID}" || drc=$?
 DRIVE_PID=""
+stop_broadcast_barrier
 report_drive "ACT 1" "${DRIVE1_LOG}" "${drc}"
 
 # ACT 1's drive is EXPECTED to die once the revoke lands: the OS kills the
@@ -3089,6 +3288,8 @@ echo "  both location permissions verified revoked for ACT 2."
 
 echo "Phase 6/7 — driving ACT 2 (permission revoked) and watching the relay..."
 : > "${DRIVE2_LOG}"
+answer_broadcast_barrier "$(wc -l < "${LOGCAT_FILE}")" &
+BARRIER_PID=$!
 (
   cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE2_TIMEOUT}" \
     flutter drive \
@@ -3111,6 +3312,7 @@ done
 drc=0
 wait "${DRIVE_PID}" || drc=$?
 DRIVE_PID=""
+stop_broadcast_barrier
 # One final read, after the drive is gone, so the tail of the window is
 # covered too.
 poll_relay_for_new "${NEW_IDS}"

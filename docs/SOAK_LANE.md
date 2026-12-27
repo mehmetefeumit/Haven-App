@@ -1829,7 +1829,7 @@ exactly that (`lane-red`, below). The artifact is
 | 2 | **The rig is broken**, not the subject | A rig bug. Fix the rig; a night with an rc 2 slot proves nothing about the product |
 | 3 | **The night proves nothing**: a scheduled fault never fired, an expectation floor was unmet, or a recorded expectation (S03, S14 and S22; S08's, S16's and S20's recorded arms; S05's and S09's recorded canaries) went stale | Read the banner and the schedule, not the app. A stale recorded expectation is replaced by a graded one in the same commit (see "The first recorded expectation") |
 | 4 | **Proves too little**: an intact run with an ungraded verdict — typically reaped before its first world was built | Treat as infrastructure until shown otherwise |
-| — | **No verdict**: the slot uploaded nothing (the build failed, so the drive never started) or its artifact is empty | Read the job log; a runner loss is re-run once by `rerun-runner-losses.yml` |
+| — | **No verdict**: the slot uploaded nothing (the build failed, so the drive never started) or its artifact is empty | Read the job log; after a runner loss, re-run the slot by hand |
 | — | **Lane red** (`lane-red`): the rig said rc 0 but the slot's job is red — the lane's own scan (a leak is rc 1, an unusable or ungraded capture 3 or 4) or a step after the drive reddened it | Read that slot's scan step and job log; the verdict has nothing to say about it |
 
 **The issue that is filed.** After the four slots finish, `file-issue`
@@ -1846,7 +1846,7 @@ tick, the bound and the observed seconds, the rig's own handles, its finding
 class, the repro command and the artifact name) — no log line, no path, no
 host, no name; a synthetic key carries only the profile, slot, run URL,
 attempt and artifact. Only a SCHEDULED run files; a `workflow_dispatch` repro
-runs the same script with nothing sent. A runner-loss re-run re-runs
+runs the same script with nothing sent. Re-running a lost slot re-runs
 `file-issue` too: a slot re-run GREEN is no longer red, so attempt 2 files
 nothing for it and the `no-verdict` issue attempt 1 filed stays uncommented
 and stale until a person closes it; attempt 2 re-comments on every key still
@@ -1855,9 +1855,7 @@ red.
 **A week goes red the same way.** `Soak Weekly`'s one slot uploads
 `soak-core-weekly-<slot>-<run id>`, and its own `file-issue` job runs the same
 script with `--profile weekly`, titling each issue `soak(weekly): <key>`; a
-scheduled run files, a dispatch composes and files nothing. Runner-loss
-re-runs (`rerun-runner-losses.yml`) do not watch it: that scope is owner
-decision OD-C1, which names CI and `Soak Nightly` alone.
+scheduled run files, a dispatch composes and files nothing.
 
 **The filing path has been proven live once** (OQ-G, the recipe in
 `docs/E2E_TROUBLESHOOTING.md`). From a scratch branch carrying two changes —

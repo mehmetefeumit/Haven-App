@@ -10,10 +10,12 @@ unhealthy emulator/simulator routinely masquerades as a functional failure.**
 These are the lanes this guide has failure modes for — the core-flow pair, the
 two that share their harness, and the integration lane. They are **not** the
 full E2E fleet: the scenario lanes (`e2e-ios-background-publish`,
-`e2e-fgs-publish`, `e2e-profile`, `e2e-relay-management`, `e2e-clock-skew`,
-`e2e-kp-rotation`, `e2e-network-reconnect`, the real-GPS and auth-tier lanes)
-are inventoried in CLAUDE.md's "CI Pipeline" section and each carries its own
-header (failure mode 28 is the relay-management lane's status target). A
+`e2e-fgs-publish`, `e2e-profile`, `e2e-relay-management`, `e2e-kp-rotation`,
+`e2e-network-reconnect`, the real-GPS and auth-tier lanes, and the `clock-skew`
+row of `tooling/e2e/lanes.json`, which also runs twelve old workflows'
+Android lanes a second time until those go) are inventoried in CLAUDE.md's "CI Pipeline"
+section and each carries its own header, a manifest row's in its runner
+(failure mode 28 is the relay-management lane's status target). A
 symptom below is worth reading against any of them; a lane-specific
 oracle is not. One thing is uniform across the whole fleet, these lanes and
 the scenario lanes alike: every captured log goes through `scan-logs.sh` — the
@@ -368,7 +370,7 @@ RED and a human re-runs it; nothing is skipped into a pass
    top build, in a build it includes, and in one it includes through
    `pluginManagement`, as Flutter's `flutter_tools` is.
 5. Packs `~/.gradle/caches/modules-2` and the unpacked wrapper distribution
-   (~2.3 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
+   (~2.4 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
 
 **Read the red step.**
 
@@ -770,6 +772,10 @@ died.
    at 07:00:54 — 44 minutes later. That overshoot is the signature.
 3. No artifact was uploaded, including the `if: always()` diagnostics.
 
+A machine GitHub takes away in good order leaves another shape: a `failure` job
+whose log holds a runner-written shutdown-signal line, then `The operation was
+canceled.`, with every later step `cancelled` or `skipped` (run 32672237999).
+
 **Do not read it as a lane defect, and do not tune the lane for it.** In run
 32622119290 the lane that died builds ONE APK; `e2e_integration`, which builds
 SEVEN through the same `build-integration-apks.sh` on the same runner image,
@@ -778,10 +784,9 @@ the lane. If it recurs on the same lane across runs, the resource peak is the
 first thing to measure (see failure mode 2's `free -h` / `df -h` diagnostics and
 the build-before-boot discipline every Android lane already follows).
 
-**In `Soak Nightly`** the re-run is automatic and happens AFTER the night's
-`file-issue` job: `rerun-runner-losses.yml` fires on the run completing, so the
-lost slot has already been filed as `no-verdict`, and its re-run re-runs
-`file-issue` too (it depends on the slots). A slot re-run GREEN is no longer
+**In `Soak Nightly`** a re-run comes AFTER the night's `file-issue` job, so the
+lost slot has already been filed as `no-verdict`, and re-running the slot
+re-runs `file-issue` too (it depends on the slots). A slot re-run GREEN is no longer
 red, so attempt 2 files nothing for it and leaves that `no-verdict` issue
 uncommented — stale, for a person to close (failure mode 21); attempt 2 does
 re-comment on every key still red that night.
@@ -1534,6 +1539,22 @@ On a green run the same step prints `location stack ready after N s; the
 location switch was already on` (or `read off and was turned on`), which is the
 evidence to read when a location lane misbehaves later in the run.
 
+**B1, B3 and B5 first wait for Play services to restart.** It makes one
+restart in the first two minutes of a fresh AVD's life, and one that lands in
+an open GPS session can kill `system_server` (failure mode 15e). So before the
+read above, `location_ready_after_gms_restart` polls `dumpsys activity
+exit-info com.google.android.gms` for an exit of
+`com.google.android.gms.persistent`, for at most 120 s, and prints one line:
+
+| Line | Meaning |
+|---|---|
+| `HAVEN-GMS-RESTART: SEEN — Play services had restarted after N s` | the restart is behind the lane |
+| `HAVEN-GMS-RESTART: NOT SEEN — …` | the records were read and hold no such exit: it did not restart in time, and may yet |
+| `HAVEN-GMS-RESTART: NOT READABLE — … (<no-answer, no-header or bad-record>) …` | the dump did not come, or is not in the form `lr_gms_verdict` reads: fix the parser, since every run then pays 120 s |
+
+None of them is a verdict; the lane goes on. The record's form is taken from
+AOSP 14's source (`AppExitInfoTracker`, `ApplicationExitInfo.dump`).
+
 **Why it exists.** It is a precondition, not the fix for a known failure: a
 location stack that is not up yet should fail fast as named infrastructure
 rather than surface as a drive's product findings. Before this gate only B6
@@ -1550,18 +1571,19 @@ foreground map recovers too"). B3 (job 141158115196)
 shows a `system_server` death, not a readiness failure, which that lane now
 reports as infrastructure (failure mode 15e).
 
-**What it does not cover.** A provider can still go away after the gate: Play
-services restarts its own processes in the first minutes of uptime, taking the
-`fused` provider with it (failure mode 19; B1 prints those deaths as context),
-and on the api-34 image the GNSS HAL can deadlock in `native_stop()` and the
-platform Watchdog then kills `system_server` (B6's `b6_android_system_died`;
-B1's and B3's `system_server_restarted`, failure mode 15e). Neither is a
-readiness question, and no fix waits on either.
+**What it does not cover.** A provider can still go away after the gate: a
+Play services process can die again, taking the `fused` provider with it
+(failure mode 19; B1 prints those deaths as context), and on the api-34 image
+the GNSS HAL can still deadlock and the platform Watchdog then kills
+`system_server` (B6's `b6_android_system_died`; `system_server_restarted` in
+B1, B3 and B5, failure mode 15e). Neither is a readiness question.
 
 **If it recurs.** A provider that never comes up in 120 s on a booted emulator
 is the image or the runner, not Haven: re-run once. `scripts/ci/
 check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
-`adb emu geo fix` stops sourcing the library or calling `location_ready`.
+`adb emu geo fix` stops sourcing the library or calling
+`location_ready_after_gms_restart`; the lanes that call `location_ready`
+instead are listed there, each with its reason.
 
 ## Failure mode 15d — provider toggle (B6): `the probe relay refused all 3 dials`, or `B6-LANE-INFRA` about the guest network (infrastructure; no app assertion ran)
 
@@ -1638,10 +1660,10 @@ cellular, or `validated=0`, is the settle's subject. A drive that still fails
 its first dial with `errno=101` behind a settle and a completed connect would
 mean the network changed between the barrier and the drive.
 
-## Failure mode 15e — `B1-LANE-INFRA` / `B3-LANE-INFRA: the Android system process (system_server) restarted across the drive` (infrastructure)
+## Failure mode 15e — `B1-LANE-INFRA` / `B3-LANE-INFRA` / `B5-LANE-INFRA: the Android system process (system_server) restarted …` (infrastructure)
 
-**Symptom.** The FGS publish (B1) or real-GPS (B3) lane ends rc 75 after its
-drive with
+**Symptom.** The FGS publish (B1), real-GPS (B3) or permission-revocation (B5)
+lane ends rc 75 after its drive with
 
 ```
 B3-LANE-INFRA: the Android system process (system_server) restarted across the drive, so this run could not observe the product. Re-run the lane; the logcat artifact holds the system's own death record.
@@ -1656,7 +1678,9 @@ B3-LANE-INFRA: the Android system process (system_server) restarted across the d
 `SYSTEM_SERVER_SETTLE_SECS`, 20 s, while no `system_server` is running yet),
 and the two reads prove a new process: a changed pid or a higher start count.
 The OS died under the app, so the oracle's finding, still printed as evidence,
-is a consequence and not a product defect. The markers line names which of
+is a consequence and not a product defect. B5 drives twice, so it
+reads the identity once before ACT 1 and again only when it fails: a new
+process stays new. The markers line names which of
 `WATCHDOG KILLING SYSTEM PROCESS`, `FATAL EXCEPTION IN SYSTEM PROCESS` and
 `DeadSystemException` the captures hold, by name only; neither the pid nor the
 count is ever printed (Security Rule 15).
@@ -1664,11 +1688,29 @@ count is ever printed (Security Rule 15).
 A `DeadSystemException` with no restart proved is NOT this verdict: the
 framework also throws it when binder-buffer exhaustion in the app fails a
 transaction, so such a run stays a product red (`B1-LANE-FAIL` /
-`B3-LANE-FAIL`). So does a failure before the first read, and a read that
+`B3-LANE-FAIL` / `B5-LANE-FAIL`). So does a failure before the first read, and a read that
 brought nothing back.
 
 **Why it exists.** In B1 (run 44532048143) and B3 (job 141158115196) the
 system process died during the drive and the oracle blamed the app for it.
+
+**Cause.** On the api-34 image the emulator's GNSS HAL reports back to
+LocationManagerService while holding its own lock, and LocationManagerService
+calls the HAL while holding the lock that report needs. A change to a running
+GPS session at the wrong instant deadlocks the two, and about 100 s later the
+Watchdog kills `system_server`. One job shows Play services' one restart after
+a fresh boot making that change (job 152703712305: `binder thread pool (2
+threads) starved` right after it, then a Watchdog stack in `native_stop`); for
+the other B3 and B5 deaths it is inferred, from sessions that never delivered a
+fix. The restart met an open session in 11 of 114 captures read, and only that
+one deadlocked. The three lanes therefore wait for it before their first session
+(failure mode 15c). B1's deaths fit the same two locks, but no capture shows
+what triggered them, so there the wait may not be enough.
+
+**A deadlock inside B3's stream-loss leg reads as a product red.** Each wait of
+that leg is 60 s and the Watchdog takes about 100 s, so the lane ends
+`B3-LANE-FAIL`, rc 1, before `system_server` has restarted: look for `binder
+thread pool (2 threads) starved` in the logcat before suspecting the app.
 
 **If it recurs.** The lane is still red, and rc 75 is special-cased nowhere: it
 is never retried and never read as a pass. Re-run it, and read the logcat
@@ -1958,6 +2000,19 @@ foreground service's registration (its watchdog owns it) or on iOS. Until that o
 the dot stays frozen: up to 168 s plus one publish interval and the one-shot's own time
 (30 s at most), or until the next resume;
 with no circle to publish to, only the recenter button makes one.
+
+**Where a lane meets this now.** B1, B3 and B5 wait for Play services'
+start-up restart before their first GPS session (failure mode 15c), so the
+reap should no longer land in one. The background stream's loss is still made
+in every B1 run, whose step (8) replaces the `fused` provider, and the map's in
+every B3 run: its stream-loss leg replaces `fused` for a moment and gives it
+back, and requires the map's own stream to report the loss and to deliver the
+injected point again. In B3's logs that reads `[b3] AWAITING_STREAM_LOSS`,
+`[b3] STREAM_LOST`, `[LocationAccess] position stream re-armed (N left)`,
+`[b3] STREAM_RECOVERED`. A red after `STREAM_LOST` with no `re-armed` line is
+the app not re-subscribing; with one, the platform did not deliver to the new
+subscription. No lane kills the process itself: that is what can deadlock the
+image (failure mode 15e).
 
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
 closed`; all three are in the CONTEXT block):
@@ -2399,7 +2454,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
-| cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | read the `Re-run Runner Losses` run: it re-runs the job once when the evidence holds |
+| cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | nothing re-runs it by itself; follow failure mode 31 |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
 
 Reading a product line: a wait that timed out or met a wrong screen ends
@@ -2562,8 +2617,9 @@ launch/attach stall `ios-flake-lib.sh` admits is still retried.
 
 **Symptom.** The step that holds the runner host offline is `cancelled`, not
 failed. The steps affected are the iOS gate's `Launch the candidate offline`,
-the Android gates' `Run the launch gate on the emulator`, and the other
-emulator steps that run `setup-network-guard.sh install`. The job shows the
+the Android gates' `Run the launch gate on the emulator`, the other emulator
+steps that run `setup-network-guard.sh install`, and the `Drive` step of each
+`tooling/e2e/lanes.json` row with `egress-guard`. The job shows the
 runner's `##[error]The operation was canceled.` and no rc. Nothing else in the
 run was cancelled, and the run may conclude `cancelled` or `failure`.
 
@@ -2574,19 +2630,12 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 
 **What to do.**
 
-* Read the `Re-run Runner Losses` run for that CI run. It re-runs such a job
-  once, on attempt 1, and names every job it left red, with the reason.
+* Nothing re-runs such a job by itself: it stays red until a person re-runs it
+  (owner decision D7, docs/CI_RESTRUCTURE_PLAN.md §7).
+* First tell it from a cancelled run and from a job that ran out its cap:
+  docs/LAUNCH_GATE.md, "Telling such a loss apart".
 * If a newer run for the same ref exists, read that run instead. Re-running
   this one would join the newer run's concurrency group and cancel it.
-* If the job was left red because another job of the same attempt was also
-  cancelled, because the gate was cancelled again on its own re-run (attempt 2
-  is never considered), or because no other job outlived it, a person
-  decides.
-* `the run names no single open pull request` means the pull request was
-  merged or closed before the run completed, or comes from a fork. The
-  Re-run Runner Losses job is red for it on purpose; a person decides.
-* Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
-  Its fixture fails if you do.
 
 ## Failure mode 32 — B1 step 2b: the first background cycle was left to the watchdog
 
@@ -2632,7 +2681,7 @@ publish adds a note when the hold ran less than one `kLocationPublishMaxInterval
 that publish; the drive anchors the hold on `[b1] FIRST_BACKGROUND_CYCLE t+Ns`, so read
 that line first.
 
-## Failure mode 33 — resume lane W and K: `the … job is not registered.`
+## Failure mode 33 — resume lane W and K: `the … job is not registered.`, or K: `no catch-up run reached its Dart …`
 
 ### Leg W
 
@@ -2801,11 +2850,21 @@ JobScheduler from AOSP `android14-release`.
   S1's gap.
 
 **From the product code and WorkManager's API documentation.** *S3, the
-arming leaves no gap.* Both jobs are armed at every task start with `KEEP`
-(`ResumeWatchdog.arm`; `_registerCatchupTask`, which the workmanager plugin
-maps to `ExistingPeriodicWorkPolicy.KEEP`), established from this repository.
-That `KEEP` leaves pending work as it is is the API's documented behaviour;
-`EnqueueRunnable` was not read.
+arming left no gap.* When these runs were read, both jobs were armed at every
+task start with `KEEP` (`ResumeWatchdog.arm`; `_registerCatchupTask`, which
+the workmanager plugin maps to `ExistingPeriodicWorkPolicy.KEEP`), which leaves
+pending work as it is. Since 2026-12-24 both arm with `UPDATE` (read in
+2.11.2's `WorkerUpdater.kt`): work running in the app's process is left to
+finish, the update applying from its next run; otherwise the arm cancels the
+work's job and schedules it again under the next generation, so under a new
+`SystemIdInfo` and job id, from the same next run. `KEEP` left for good a job
+that a kill between WorkManager's two scheduling transactions had lost (CI run
+51654857302: the work enqueued and marked scheduled, with no `SystemIdInfo` and
+no job, which neither `reconcileJobs` nor `ForceStopRunnable` repairs); the
+arm now registers it again (`ResumeWatchdogArmTest.kt`). The arm itself opens
+a gap of one serial-executor task between that cancel and that schedule; a
+kill inside it leaves the same orphan, which the next task start's arm
+registers again.
 
 **Inferred, not proven.** That S4 is what happened in run 49509346722: a
 catch-up run (setup's, or one in the restarted process) ended after the move,
@@ -2863,6 +2922,149 @@ wait adds 132 s to the job's worst case (8655 s to 8787 s), within its
 missing, queued or running, its state unreadable, or not held to run later.
 `Ready:`'s fields are read from AOSP `android14-release` source only; an image
 that prints the line otherwise reads as unreadable, never as held.
+
+### Leg K: no catch-up job for the whole control (S5)
+
+**Symptom.** Main's K, runs 50846762331 (job 156942876384) and 51880956028
+(job 160417619638, PR #208):
+
+```
+[K] guest clock moved 1860s ahead for the catch-up's run.
+[K] force-run round 1: job <rescheduling>
+… 30 rounds, every one <rescheduling> …
+RESUME-LANE-FAIL: K: no catch-up run reached its Dart through the CI dispatcher within 120s; W's and C's "no catch-up Dart" could not fail.
+```
+
+`<rescheduling>` is `job_id 1` finding no constrained job of Haven's in
+`dumpsys jobscheduler`. In both runs it found none in any of the 30 dumps,
+each read in well under a second (rounds 4.07 s apart against
+`FORCE_RUN_ROUND_SECS=4`), so this is not S1's gap of tens of milliseconds:
+the catch-up had no job at all. Since K's current verdict (6c1e19fb,
+2026-12-15) the job completed 86 times: 83 passed, one failed on
+infrastructure (the strfry pull, run 49890861026) and these two on this.
+
+**Established from the captures** (run 51880956028's artifact; four passing
+runs' artifacts, 51818299850, 51817294543, 51764249926 and 51764246546, for
+comparison). Setup's drive ends just after its task start, which arms both
+works; WorkManager starts both first runs at once, and the catch-up's
+(`Starting work for dev.fluttercommunity.workmanager.BackgroundWorker`) came
+2.3–2.9 s before K's SIGKILL in all five runs, about as long as such a run
+takes (K's forced runs: 0.6–2.9 s from `Starting work` to `Worker result`).
+In the passing runs the catch-up's job was there at K's first round, in two
+(51818299850, 51817294543) under an id other than setup's, so there its first
+run had ended and its job had come back before the kill. In the failing run
+the restarted process's WorkManager logged `Performing cleanup operations.`
+and then nothing of its own:
+neither `Found unfinished work, scheduling it.` (a run killed while RUNNING)
+nor `Reconciling jobs` (a work whose `SystemIdInfo` has no JobScheduler job),
+and after it only `UnfinishedWorkListener`'s `Skipping component enablement
+for …RescheduleReceiver`: no `WM-` line through the clock move and all 30
+forced rounds. Run 50846762331's job log shows the same in the capture's
+context lines, which select those tags (`LEG_CONTEXT_RE`); its artifact could
+not be fetched.
+
+**From source** (androidx `work-runtime` 2.11.2's own sources jar, the version
+`haven/android/app/gradle.lockfile` resolves). *S5, a kill in S1's gap can
+orphan the work.* A finished run's end, `Schedulers.registerRescheduling`,
+first cancels the work in every scheduler — `SystemJobScheduler.cancel` drops
+its JobScheduler job and, when it found one, its `SystemIdInfo` — then calls
+`Schedulers.schedule`, which commits `schedule_requested_at` in one
+transaction and only then has `SystemJobScheduler.schedule` insert a new
+`SystemIdInfo` and register the job, in another. A SIGKILL between the
+cancel and that second commit leaves the work ENQUEUED with no job and no
+`SystemIdInfo`. In the restarted process `ForceStopRunnable.cleanUp()` cannot
+see it: `reconcileJobs` checks only works that have a `SystemIdInfo`, and
+`getRunningWork` only RUNNING ones; the task start's `KEEP` re-arm
+(`EnqueueRunnable.addToDatabase` returns false for ENQUEUED work) schedules
+nothing. The work gets a job again only at a later `Schedulers.schedule`
+pass in a live process (any other run's end: `GreedyScheduler` then tracks it
+in that process, and `SystemJobScheduler` registers it only if
+`schedule_requested_at` was not yet committed) or at a full reschedule
+(`ForceStopRunnable`'s `rescheduleEligibleWork`: a `REASON_USER_REQUESTED`
+exit record newer than the last it saw, as a force stop or Task Manager's
+Stop leaves, or a database migration that asks for one).
+
+**Inferred, not proven.** That both failing runs' kills landed in S5's
+window of the catch-up's first run in setup: the captures show the
+precondition (the run due to end just then) and the consequence (no job, no
+reconcile line), not the instant itself, which fell between setup's capture and
+K's. No dump of the failing runs shows the job list; from this fix on, a
+forced run that never has its effect fails with Haven's job lines from one
+last dump.
+
+**Product residual, for the owner.** S5 is not the lane's: a low-memory kill
+in that window, after any catch-up or watchdog run, leaves that work with no
+JobScheduler job until one of the passes above. For the watchdog that means no
+`ResumeWatchdog` run for a sharing service killed later with no sticky
+restart. The window is tens to hundreds of milliseconds after a run's end
+(K's forced runs: 12 ms from cancel to the new job; setup's busy process:
+about 190 ms), so a kill chosen by the system lands in it only by rare chance;
+the lane hit it because K's kill follows setup's task start by a fixed few
+seconds, as long as the first run takes. The two works start within about
+20 ms of each other, so one kill can orphan both, and then neither one's
+run end heals the other. On main a task start's KEEP arm schedules nothing
+for an ENQUEUED work, so Haven does nothing about it; re-registering a work
+whose job is missing would be a product change and needs an owner decision.
+PR #201's UPDATE arm would re-register an orphan at the next task start, but
+a kill that also ends the sharing service with no sticky restart has no task
+start until the user opens Haven.
+
+**What the lane does now.** Setup ends with `wait_for_start_runs_over setup`
+(`REOPENED_AT` read just after the drive, whose task start arms both works):
+K's kill comes only once both jobs are registered again and held past that
+start plus `REARM_MIN_SECS`, so their first runs have ended and WorkManager
+has registered their next jobs. What K proves is unchanged: the sticky
+restart after a SIGKILL, its publish, and a catch-up run reaching its Dart,
+which now can only be one in K's own capture, since setup's first run has
+ended before it starts. `force_run_job` fails, when its effect never shows,
+with `--- Haven's WorkManager jobs at the deadline ---` and the job lines of
+one last dump. The wait and that dump add 242 s to the job's worst case
+(8787 s to 9029 s); the deadline is 151 minutes.
+
+**If it recurs**, read the job lines at the deadline: no constrained job of
+Haven's is S5 again, from a kill this wait did not cover; a job listed and
+never dispatched by the forced rounds is something else.
+
+## Failure mode 34 — B5 ACT 1: `APPOPS_ARMED streamAgeMs=-1`
+
+**Symptom.** Lane `E2E Permission Revocation (Android)` waits its whole arming
+window and prints `[b5] APPOPS_ARMED streamAgeMs=-1 eligible=1 readMs=-1`; the
+app-op phase after it reports `APPOPS_GPS_REFUSED … streamAgeMs=-1`. `-1` means
+the position stream never delivered a fix in ACT 1, not that one went stale.
+The capture shows one `Geolocator position updates started`, no stream error,
+no `[LocationAccess]` line, and `[LocationPublish] GPS fix acquired` lines
+still answering: one-shots were served, the stream was not.
+
+**Cause** (runs 51838002719 and 51818299850, against ten green captures).
+`flutter drive` force-stops and reinstalls the app just before it launches it,
+and Android 14's LocationManagerService answers that install's
+`PACKAGE_RESTARTED` / `PACKAGE_REMOVED` by deleting every location registration
+the package holds, silently (`SystemPackageResetHelper` →
+`LocationProviderManager.onPackageReset`, `android14-release`). On a freshly
+booted emulator whose broadcast queue is backed up (both red captures carry
+two to five times the usual `PACKAGE_CHANGED` traffic, from Play services'
+post-boot configuration) the broadcasts reached their receivers 11 s and 17 s
+after the launch — after MapShell's stream had registered — so the stream was
+deleted and nothing re-subscribed it, since nothing told the app. A one-shot
+registered after the reset was served. In every green capture the same
+broadcasts landed before `ActivityTaskManager: START`. Read it in logcat as
+`CarrierSvcBindHelper: onHandleForceStop: [com.oblivioustech.haven]` and
+`onPackageUpdateFinished` AFTER `Geolocator position updates started`.
+
+**What the lane does now.** As in B1, the drive target prints
+`[b5] AWAITING_BROADCAST_BARRIER` in each act before it mounts anything that can
+register location, and waits up to 150 s for `files/b5_broadcast_barrier`. The
+runner (`answer_broadcast_barrier`) answers only a cue printed after that act's
+drive started, drains the package manager's handler, runs `am
+wait-for-broadcast-barrier --flush-broadcast-loopers` and only then creates the
+file, printing `broadcast barrier: flushed` (or why not). The last in-process
+hop of the reset (FgThread) cannot be waited on from outside, so the app's
+bootstrap is a margin, not a barrier; losing it can only redden the lane.
+
+**If it recurs**: a barrier line other than `flushed` names the cause. With
+`flushed` and the same symptom, check whether the force-stop lines still follow
+the stream's registration; if they do not, the stream was lost some other way —
+start at `dumpsys location`.
 
 ## Known coverage gaps
 
@@ -2928,7 +3130,7 @@ that background execution survives.
   the engine ON), so a silent re-inert to `false` turns it red. An intentional
   live-sync rollback (M11 plan §8) reverts 14b together with the default it
   pins — it correctly fails first.
-- `rerun-runner-losses.yml` watches `Soak Nightly` as well as `CI`: a slot the
-  runner lost is re-run once, together with `file-issue`; a lost `prepare`
-  re-runs the whole night with the same seeds (they come from the run's
-  `created_at`); a slot the rig itself failed is never re-run.
+- No job is re-run automatically (owner decision D7,
+  docs/CI_RESTRUCTURE_PLAN.md §7). Re-running a `Soak Nightly` slot the runner
+  lost re-runs `file-issue` with it; re-running a lost `prepare` re-runs the
+  whole night with the same seeds (they come from the run's `created_at`).

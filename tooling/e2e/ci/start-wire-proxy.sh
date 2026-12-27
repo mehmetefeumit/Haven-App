@@ -87,6 +87,8 @@
 #   HAVEN_WIRE_MLS_GROUP_ID_FILE   Sidecar path (default per instance, below).
 #   HAVEN_WIRE_PROXY_ALLOW_REMOTE  '1' to permit a non-loopback upstream.
 #   HAVEN_WIRE_PROXY_SKIP_SELFTEST '1' to skip the preflight (NOT for CI).
+#   HAVEN_E2E_PREBUILT             '1': use the binaries already in target/release
+#                                  (`lane.sh prepare` installs them), build none.
 #   HAVEN_WIRE_PROXY_RUN_DIR       Where pid/log/claim files live (default /tmp).
 #
 # Files, mirroring start-local-relay.sh's instance convention:
@@ -452,9 +454,17 @@ if [[ -n "${CONFLICT}" ]]; then
   exit 2
 fi
 
-echo "Building recording wire proxy (release)..."
-cargo build --release --manifest-path "${CRATE_DIR}/Cargo.toml" --bin haven-wire-proxy --bin haven-wire-planes
 readonly BIN="${CRATE_DIR}/target/release/haven-wire-proxy"
+if [[ "${HAVEN_E2E_PREBUILT:-}" == 1 ]]; then
+  # The two binaries `lane.sh prepare` installed; C8's is refused here too, or
+  # its absence would only show after the drive.
+  for _bin in "${BIN}" "${CRATE_DIR}/target/release/haven-wire-planes"; do
+    [[ -x "${_bin}" ]] || { echo "ERROR: HAVEN_E2E_PREBUILT=1 but ${_bin} is not there" >&2; exit 2; }
+  done
+else
+  echo "Building recording wire proxy (release)..."
+  cargo build --release --manifest-path "${CRATE_DIR}/Cargo.toml" --bin haven-wire-proxy --bin haven-wire-planes
+fi
 
 if [[ "${HAVEN_WIRE_PROXY_SKIP_SELFTEST:-0}" == "1" ]]; then
   echo "WARNING: skipping the proxy self-test (HAVEN_WIRE_PROXY_SKIP_SELFTEST=1)." >&2

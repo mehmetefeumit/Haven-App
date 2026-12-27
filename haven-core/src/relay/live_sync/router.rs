@@ -17,7 +17,7 @@ use nostr::SubscriptionId;
 use super::planes::PlaneKind;
 
 /// What a single live subscription is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SubCtx {
     /// The plane this REQ serves.
     pub plane: PlaneKind,
@@ -27,7 +27,7 @@ pub struct SubCtx {
 }
 
 /// Maps `(relay_url, subscription_id)` to its [`SubCtx`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Router {
     subs: HashMap<(String, SubscriptionId), SubCtx>,
     /// How many REQ registrations this router has recorded, ever.

@@ -182,7 +182,7 @@ async fn served_until(
 
 /// Sets `member`'s clock `days` days past the real one.
 fn a_day_later(member: &CircleMember, days: usize) {
-    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("after 1970");
+    let now = u64::try_from(haven_core::util::unix_now_millis()).expect("after 1970");
     member
         .session()
         .set_legacy_clock_for_test(now + u64::try_from(days).expect("small") * 24 * 3_600 * 1_000);
@@ -638,7 +638,7 @@ async fn a_range_pass_the_hand_back_held_ends_nothing() {
 
 /// Sets `member`'s clock `secs` seconds past the real one.
 fn ahead_by(member: &CircleMember, secs: u64) {
-    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("after 1970");
+    let now = u64::try_from(haven_core::util::unix_now_millis()).expect("after 1970");
     member
         .session()
         .set_legacy_clock_for_test(now + secs * 1_000);

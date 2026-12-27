@@ -27,6 +27,7 @@
 #   R3  exactly one step anywhere uploads `relay-image`;
 #   R4  every `strfry@sha256:<digest>` under .github/workflows and tooling/e2e
 #       is one digest, so the copy a run carries is the one every start names.
+#       The Blossom image, which no run carries, is held to one digest too.
 #
 # Usage:
 #   check_relay_image_once.sh [<root>]
@@ -146,6 +147,11 @@ check() {
     echo "FAIL R4: the strfry image is pinned to $(grep -c . <<<"${digests}") digests; every reference must name one"
     rc=1
   fi
+  digests="$(grep -rhoE 'blossom-server@sha256:[0-9a-f]{64}' "${root}/.github/workflows" "${root}/tooling/e2e" 2>/dev/null | sort -u || true)"
+  if [[ "$(grep -c . <<<"${digests}")" -gt 1 ]]; then
+    echo "FAIL R4: the Blossom image is pinned to more than one digest; every reference must name one"
+    rc=1
+  fi
 
   (( rc == 0 )) && echo "check_relay_image_once: OK — ${lanes} job(s) start a relay, each from this run's one copy"
   return "${rc}"
@@ -243,10 +249,12 @@ self_test() {
   _tree; echo "IMAGE=dockurr/${d2}" > "${tmp}/tooling/e2e/ci/start-strfry.sh"; _case 'two digests fail' 1 R4
   _tree; sed -i "s/@sha256:[0-9a-f]*/:latest/" "${wfd}/lane.yml" "${wfd}/relay-image.yml" "${tmp}/tooling/e2e/ci/start-strfry.sh"
   _case 'no digest at all fails' 1 R4
+  _tree; echo "IMAGE=x/blossom-server@${d1#*@}" > "${tmp}/tooling/e2e/ci/start-blossom.sh"; _case 'one Blossom digest passes' 0
+  echo "# x/blossom-server@${d2#*@}" >> "${wfd}/lane.yml"; _case 'two Blossom digests fail' 1 'R4: the Blossom'
   _tree; rm "${wfd}/lane.yml"; _case 'a tree where no job starts a relay is vacuous' 2
 
-  if (( failed > 0 || ran != 39 )); then
-    echo "check_relay_image_once --self-test: FAILED (${failed} failed, ${ran} of 39 cases ran)" >&2
+  if (( failed > 0 || ran != 41 )); then
+    echo "check_relay_image_once --self-test: FAILED (${failed} failed, ${ran} of 41 cases ran)" >&2
     return 2
   fi
   echo "check_relay_image_once --self-test: all ${ran} cases passed"

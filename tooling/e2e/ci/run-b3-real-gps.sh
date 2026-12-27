@@ -25,16 +25,28 @@
 # The numeric assertions live in the drive target (`expect`), because that is
 # the only place the decrypted value exists. But `flutter drive` CAN EXIT 0 ON
 # A FAILED SUITE (drive-log-lib.sh, run 30753193231), and it also exits 0 when
-# NOTHING ran. So the shell independently requires the three completion
-# markers the target prints as it clears each half of the chain:
+# NOTHING ran. So the shell independently requires the completion markers the
+# target prints as it clears each part of the chain:
 #
 #   [b3] REAL_FIX_OBSERVED   the OS delivered the injected fix
 #   [b3] PUBLISHED n=<N>     the production publisher published to N circles
 #   [b3] PEER_DECRYPT_MATCH  the peer decrypted coordinates that matched
+#   [b3] STREAM_RECOVERED    the map's stream outlived a provider loss (below)
 #
 # A missing marker is a lane that did not reach its own conclusion, whatever
 # the exit code claims. The markers carry DELTAS, never coordinates (the drive
 # target's privacy note explains why).
+#
+# # The stream-loss leg
+#
+# Play services restarts itself on a user's phone too, and takes the `fused`
+# provider, and every registration on it, with it. After the chain above, the
+# target prints `[b3] AWAITING_STREAM_LOSS` and this runner replaces `fused`
+# with a test provider and removes it again: the platform tells the app the
+# provider is gone (`onProviderDisabled`), as it does when the process serving
+# it dies, and the real one is back at once. The target then requires the map's
+# own stream to report the loss and to deliver the injected point again, which
+# only the app's re-subscribe can bring about.
 #
 # # Traps this lane is built around
 #
@@ -68,9 +80,10 @@
 #   run-b3-real-gps.sh --self-test      # hermetic; no device, no relay
 #
 # Exits 75 (`B3-LANE-INFRA`), never 1, when the emulator's location stack never
-# came up before the drive, or when a run that fails saw the Android system
-# process restart across its drive (`system_server_restarted`,
-# system-server-lib.sh): there was no product to observe. Still a red.
+# came up before the drive, when a run that fails saw the Android system process
+# restart across its drive (`system_server_restarted`, system-server-lib.sh), or
+# when this runner could not show it had taken `fused` away and the app saw no
+# loss: there was no product to observe. Still a red.
 #
 # Required env (set by the calling job; MUST match what the APK was built
 # with — build-b3-real-gps-apk.sh bakes the same pair as --dart-defines):
@@ -78,7 +91,7 @@
 #   HAVEN_B3_GEO_LON   longitude injected with `adb emu geo fix`
 #
 # Optional env:
-#   B3_DRIVE_TIMEOUT       per-drive bound. Default 12m.
+#   B3_DRIVE_TIMEOUT       per-drive bound. Default 14m.
 #   B3_GEO_REISSUE_SECS    `geo fix` re-issue period. Default 5.
 
 set -euo pipefail
@@ -160,6 +173,42 @@ location_provider_names() {
     | sed 's/^[[:space:]]*//' | sort -u
 }
 
+# The stream-loss leg's cue and answers, verbatim from the drive target.
+readonly MARK_AWAITING_LOSS='[b3] AWAITING_STREAM_LOSS'
+readonly MARK_STREAM_LOST='[b3] STREAM_LOST'
+readonly MARK_STREAM_RECOVERED='[b3] STREAM_RECOVERED'
+
+# b3_fused_state — `lr_provider_state` of the `fused` provider: one word.
+b3_fused_state() {
+  timeout "${LR_ADB_SECS}" adb -s "${DEVICE}" shell dumpsys location 2>/dev/null </dev/null \
+    | lr_provider_state fused || true
+}
+
+# b3_drop_fused — takes the `fused` provider away from everything registered on
+# it and gives it back. Echoes `<state before>-<state while away>`: the loss was
+# made when the second half is `mock`, whatever the read before it brought back.
+#
+# The app-op is what the shell needs to install a test provider; the emulator
+# is thrown away after this drive, so it stays.
+b3_drop_fused() {
+  local before
+  before="$(b3_fused_state)"
+  timeout "${LR_ADB_SECS}" adb -s "${DEVICE}" shell \
+    'appops set "$(id -u)" android:mock_location allow; cmd location providers add-test-provider fused' \
+    </dev/null >/dev/null 2>&1 || true
+  echo "${before}-$(b3_fused_state)"
+  timeout "${LR_ADB_SECS}" adb -s "${DEVICE}" shell \
+    cmd location providers remove-test-provider fused </dev/null >/dev/null 2>&1 || true
+}
+
+# b3_loss_not_made — 0 (true) when the target asked for the loss, never saw it,
+# and `fused` cannot be shown to have gone.
+b3_loss_not_made() {
+  grep -aqF -- "${MARK_AWAITING_LOSS}" "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null \
+    && ! grep -aqF -- "${MARK_STREAM_LOST}" "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null \
+    && [[ "$(cat "${STREAM_LOSS_FILE}" 2>/dev/null)" != *-mock ]]
+}
+
 # The reads around the drive that `system_server_restarted` compares. Empty
 # until taken, so a failure before the drive can never read as a system death.
 SYSTEM_SERVER_BEFORE=""
@@ -181,11 +230,20 @@ fail() {
     echo "  system-death markers in the captures: ${markers:-none}" >&2
     echo "  What would have been reported as the finding, kept as EVIDENCE only:" >&2
     echo "    $*" >&2
+  elif b3_loss_not_made; then
+    rc=75
+    echo "B3-LANE-INFRA: the runner could not take the fused provider away" \
+         "(before-while: $(cat "${STREAM_LOSS_FILE}" 2>/dev/null || echo "not tried"))," \
+         "so the stream-loss leg had nothing to observe. Re-run the lane." >&2
+    echo "  What would have been reported as the finding, kept as EVIDENCE only:" >&2
+    echo "    $*" >&2
   else
     echo "B3-LANE-FAIL: $*" >&2
   fi
-  echo "---- [b3] markers seen ----" >&2
-  grep -aF '[b3] ' "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null | tail -30 >&2 \
+  # With the app's own stream verdicts: after a loss, `position stream re-armed`
+  # says whether Haven re-subscribed.
+  echo "---- [b3] markers and [LocationAccess] lines seen ----" >&2
+  grep -aE '\[(b3|LocationAccess)\] ' "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null | tail -30 >&2 \
     || echo "(none — the drive target reached no checkpoint at all)" >&2
   # Which providers the platform has and which are mocked; never the position
   # (Security Rule 15 — the point is synthetic, and still a needle).
@@ -203,7 +261,7 @@ fail() {
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp fails=0 checked=0
-  local -r SELF_TEST_FIXTURES=37
+  local -r SELF_TEST_FIXTURES=49
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -446,13 +504,23 @@ run_self_test() {
   _eq_case "no bare key-material floor call" "0" "$(grep -cF "${floor}" <<<"${joined}" || true)"
   rc=0; declare -f logscan_gate | grep -q 'HAVEN_LOGSCAN' || rc=1
   _case "the HAVEN_LOGSCAN arm exists in the sourced gate" 0 "${rc}"
+  # The pre-seal is what puts this lane's floors and declarations in the
+  # manifest even when the runner is killed before a gate: a pre-seal moved
+  # below the EXIT trap, or deleted, leaves the next gate to seal its own.
+  local seal_at trap_at
+  seal_at="$(grep -n -m1 '^logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA\[@\]}" || seal_rc=$?$' \
+    "${self}" | cut -d: -f1 || true)"
+  trap_at="$(grep -n -m1 '^trap cleanup EXIT$' "${self}" | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${seal_at}" && -n "${trap_at}" ]] && (( seal_at < trap_at )) || rc=1
+  _case "the manifest is sealed once before the EXIT trap is armed" 0 "${rc}"
   # (23) No coordinate reaches the step log: the injected point is never
   #      echoed and `dumpsys location` is read only through the name filter.
   _eq_case "the injected coordinates are never echoed" "0" \
     "$(grep -cE '(echo|printf) .*\$\{GEO_L(AT|ON)\}' <<<"${joined}" || true)"
-  _eq_case "dumpsys location reaches the log only as provider names" \
-    "$(grep -c 'dumpsys location' <<<"${joined}" || true)" \
-    "$(grep -c 'dumpsys location .*| location_provider_names' <<<"${joined}" || true)"
+  _eq_case "the location dump is read only as provider names or one state word" \
+    "$(grep -c '[d]umpsys location' <<<"${joined}" || true)" \
+    "$(grep -cE '[d]umpsys location .*\| (location_provider_names|lr_provider_state fused)' <<<"${joined}" || true)"
 
   # --- the system_server verdict -------------------------------------------
   # (24) fail() end to end. With a restart proved across the drive the verdict
@@ -467,6 +535,7 @@ run_self_test() {
     ( adb() { return 1; }
       LOGCAT_FILE="${tmp}/healthy.log" DRIVE_LOG="${tmp}/deadsystem.log"
       DEVICE="emulator-5554" SYSTEM_SERVER_BEFORE="$1" SYSTEM_SERVER_AFTER="$2"
+      STREAM_LOSS_FILE="${tmp}/loss" LOGCAT_FILE="${3:-${LOGCAT_FILE}}"
       fail "the peer never decrypted a location matching the injected fix." ) \
       > "${tmp}/fail.out" 2>&1
   }
@@ -518,6 +587,47 @@ run_self_test() {
   done
   _case "the system_server proof is in scope from system-server-lib.sh" 0 "${rc}"
 
+  # --- the stream-loss leg ---------------------------------------------------
+  # (26) The markers are the drive target's, verbatim.
+  local dart="${SCRIPT_DIR}/../../../haven/integration_test/b3_real_gps_test.dart" mark
+  for mark in "${MARK_AWAITING_LOSS}" "${MARK_STREAM_LOST}" "${MARK_STREAM_RECOVERED}"; do
+    _eq_case "the drive target declares ${mark}" "1" "$(grep -cF "Marker = '${mark}';" "${dart}")"
+  done
+  # (27) b3_drop_fused over a stub platform: the loss is read back while it
+  #      holds and undone after; a platform that refuses the test provider is
+  #      reported as it stands.
+  mkdir "${tmp}/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'd="${0%/*}"' \
+    'case "$*" in' \
+    '  *add-test-provider*) if [[ ! -e "$d/refuse" ]]; then touch "$d/mocked"; fi ;;' \
+    '  *remove-test-provider*) rm -f "$d/mocked" ;;' \
+    '  *dumpsys*)' \
+    '    if [[ -e "$d/mocked" ]]; then printf "  fused provider [mock]:\n    enabled=false\n"' \
+    '    else printf "  fused provider:\n    enabled=true\n"; fi ;;' \
+    'esac' > "${tmp}/bin/adb"
+  chmod +x "${tmp}/bin/adb"
+  _drop() { ( PATH="${tmp}/bin:${PATH}" DEVICE="emulator-5554"; b3_drop_fused ); }
+  _eq_case "b3_drop_fused takes the provider away" "enabled-mock" "$(_drop)"
+  rc=0; [[ ! -e "${tmp}/bin/mocked" ]] || rc=1
+  _case "…and gives it back" 0 "${rc}"
+  touch "${tmp}/bin/refuse"
+  _eq_case "b3_drop_fused reports a refused test provider" "enabled-enabled" "$(_drop)"
+  # (28) fail() on this leg: infrastructure only when the target asked, saw no
+  #      loss, and none can be shown.
+  local lines loss
+  for fail_case in \
+    "75;${MARK_AWAITING_LOSS};enabled-enabled;a loss that was never made is infrastructure" \
+    "1;${MARK_AWAITING_LOSS};enabled-mock;a loss the stream never reported is a product red" \
+    "1;${MARK_AWAITING_LOSS};absent-mock;…even when the read before the loss brought nothing back" \
+    "1;${MARK_AWAITING_LOSS}|${MARK_STREAM_LOST};enabled-enabled;a loss the stream reported and never outlived is a product red" \
+    '1;[b3] PUBLISHED n=1;enabled-enabled;a failure before the leg is a product red'; do
+    IFS=';' read -r want_rc lines loss label <<<"${fail_case}"
+    tr '|' '\n' <<<"${lines}" > "${tmp}/leg.log"
+    echo "${loss}" > "${tmp}/loss"
+    rc=0; _run_fail '43117|1' '43117|1' "${tmp}/leg.log" || rc=$?
+    _eq_case "fail(): ${label}" "${want_rc}" "${rc}"
+  done
+
   if (( checked != SELF_TEST_FIXTURES )); then
     echo "SELF-TEST FAIL: ran ${checked} fixture(s), expected ${SELF_TEST_FIXTURES}" >&2
     fails=1
@@ -552,10 +662,11 @@ readonly TARGET="${2:-integration_test/b3_real_gps_test.dart}"
 #
 # Sizing: the target's own budget is arming (~60s under emulator mlock
 # pressure) + up to 150s waiting for the OS fix + circle creation and Welcome
-# round-trip (~60s) + up to 120s for the peer decrypt = ~7 min worst case,
-# against an 8-minute in-test `Timeout`. 12m leaves headroom for a slow cold
-# start without letting a wedge run to the outer deadline anonymously.
-readonly DRIVE_TIMEOUT="${B3_DRIVE_TIMEOUT:-12m}"
+# round-trip (~60s) + up to 120s for the peer decrypt + up to 60s for each of
+# the stream-loss leg's three waits = ~10 min worst case, which is the in-test
+# `Timeout`. 14m leaves headroom for a slow cold start without letting a wedge
+# run to the outer deadline anonymously.
+readonly DRIVE_TIMEOUT="${B3_DRIVE_TIMEOUT:-14m}"
 
 # How long SIGKILL follows the drive's SIGTERM at DRIVE_TIMEOUT: a term in
 # this lane's worst case, which its workflow derives at the drive step.
@@ -594,6 +705,7 @@ readonly STOP_STRFRY="${SCRIPT_DIR}/stop-strfry.sh"
 
 LOGCAT_PID=""
 GEO_PID=""
+STREAM_LOSS_PID=""
 # The post-drive gate's verdict, folded into the EXIT trap's: a leak the gate
 # contained has deleted its sinks, so the trap's rescan alone would read clean.
 LOGSCAN_GATE_RC=0
@@ -602,6 +714,9 @@ mkdir -p "${LOG_DIR}"
 readonly LOGCAT_FILE="${LOG_DIR}/logcat.b3.log"
 readonly DRIVE_LOG="${LOG_DIR}/flutter-drive.log"
 readonly PERM_DUMP="${LOG_DIR}/permissions.b3.log"
+# What b3_drop_fused read, for `fail()`: two states, beside the uploads.
+readonly STREAM_LOSS_FILE="/tmp/b3-stream-loss"
+rm -f "${STREAM_LOSS_FILE}"
 # The scanner's findings reports (sink:line, class, rule — never a value) live
 # BESIDE the uploaded directory, not in it: the workflow uploads LOG_DIR whole.
 readonly LOGSCAN_REPORTS="/tmp/b3-logscan"
@@ -609,9 +724,10 @@ mkdir -p "${LOGSCAN_REPORTS}"
 
 # The seal extras this lane's gates pass, in ONE place: its own fixed
 # coordinate (a value the harness names, which the logs must never carry) and
-# its line floors. BOTH gate calls pass this same array, because whichever runs
-# first is the one that seals the manifest and every later gate reuses what is
-# at the out path.
+# its line floors. The manifest is sealed with them ONCE, before the EXIT trap
+# is armed and anything is captured, and every later gate reuses it. A runner
+# killed at its cap never reaches a gate of its own, so without that seal the
+# lane's staging scan would seal one that lacks them, and could pass.
 #
 # A floor is what turns "the scan read an empty or truncated file and found
 # nothing" into rc 4 instead of a green, so it is sized to the part of a
@@ -668,6 +784,9 @@ cleanup() {
   if [[ -n "${GEO_PID}" ]] && kill -0 "${GEO_PID}" 2>/dev/null; then
     kill "${GEO_PID}" 2>/dev/null || true
   fi
+  if [[ -n "${STREAM_LOSS_PID}" ]] && kill -0 "${STREAM_LOSS_PID}" 2>/dev/null; then
+    kill "${STREAM_LOSS_PID}" 2>/dev/null || true
+  fi
   if [[ -n "${LOGCAT_PID}" ]] && kill -0 "${LOGCAT_PID}" 2>/dev/null; then
     kill "${LOGCAT_PID}" 2>/dev/null || true
   fi
@@ -692,6 +811,15 @@ cleanup() {
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }
+seal_rc=0
+logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA[@]}" || seal_rc=$?
+if (( seal_rc != 0 )); then
+  echo "ERROR: could not seal this lane's needle manifest (rc ${seal_rc}) — see the" \
+       "line(s) above; every gate would fail the same way, so nothing this run" \
+       "captures can be proven clean." >&2
+  exit 1
+fi
+
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
@@ -765,7 +893,7 @@ done
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
 echo "Phase 3/5 — enabling location provider and seeding GPS..."
-if ! location_ready "${DEVICE}"; then
+if ! location_ready_after_gms_restart "${DEVICE}"; then
   echo "B3-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
   exit 75
 fi
@@ -796,6 +924,13 @@ echo "Phase 4/5 — capturing logcat and driving ${TARGET}..."
 adb -s "${DEVICE}" logcat -c || true
 adb -s "${DEVICE}" logcat -v threadtime > "${LOGCAT_FILE}" 2>&1 &
 LOGCAT_PID=$!
+
+# Answers the target's cue by taking `fused` away once.
+(
+  until grep -aqF -- "${MARK_AWAITING_LOSS}" "${LOGCAT_FILE}" 2>/dev/null; do sleep 1; done
+  b3_drop_fused > "${STREAM_LOSS_FILE}"
+) &
+STREAM_LOSS_PID=$!
 
 # Which system_server runs the drive — what `fail()` compares after it.
 SYSTEM_SERVER_BEFORE="$(read_system_server_identity "${DEVICE}")"
@@ -886,7 +1021,17 @@ if ! b3_has_marker "${DRIVE_LOG}" '[b3] PEER_DECRYPT_MATCH' &&
 fi
 echo "  OK: a PEER decrypted the coordinates that were injected into the GPS."
 
+# Step 5: the stream-loss leg. The target prints this only after the map's
+# stream reported the loss and then delivered the injected point again.
+if ! b3_has_marker "${DRIVE_LOG}" "${MARK_STREAM_RECOVERED}" &&
+   ! b3_has_marker "${LOGCAT_FILE}" "${MARK_STREAM_RECOVERED}"; then
+  fail "the map's position stream never delivered a fix again after its" \
+       "provider went away. Suspect LocationAccessNotifier's re-arm."
+fi
+echo "  OK: the map's position stream reported losing its provider and then delivered the injected point again."
+
 echo
 echo "B3 real-GPS lane PASSED — \`adb emu geo fix\` -> Android LocationManager"
 echo "-> geolocator -> production publisher -> MLS kind-445 -> peer decrypt,"
-echo "with the decrypted VALUE asserted against what was injected."
+echo "with the decrypted VALUE asserted against what was injected, and the map's"
+echo "stream re-subscribed by the app after a provider loss."

@@ -69,6 +69,27 @@ View coverage reports:
 2. Click on the workflow run
 3. Download artifacts: `rust-coverage-report` or `flutter-coverage-report`
 
+## Repo guards
+
+`scripts/ci/run_guards.sh` is the guard registry: every `scripts/ci/check_*.sh`
+is a guard, and every script directly in `scripts/ci/` or `tooling/e2e/ci/`
+that mentions `--self-test` is a self-test. `.github/workflows/repo-guards.yml`
+runs it once per group, so no guard is a step of its own there; each job that
+runs it begins with `id: checkout` and every later step carries the standard
+`if:` (privacy rule 6, `check_privacy_invariants.sh`, which the harness job
+also runs, in the one step with no `if:`). A new guard is
+its script with a `--self-test`, and no other file; `scripts/ci/guards.manifest`
+holds only the exceptions (arguments, another workflow, a cap, a guard that
+was retired), and the registry is red when a guard is missing from it,
+disappears without a `retired` line, or is made to run only its `--self-test`.
+
+```bash
+bash scripts/ci/run_guards.sh --list                         # every row
+LC_ALL=C.UTF-8 bash scripts/ci/run_guards.sh --group static --baseline origin/main
+bash scripts/ci/run_guards.sh --group harness                # one at a time, ≈ 19 min
+scripts/ci/run_source_guards.sh                              # the pre-commit half: --fast
+```
+
 ## Release & Map Secrets
 
 ### `build_release.sh`

@@ -57,10 +57,10 @@ set -euo pipefail
 REPO_ROOT="${REPO_ROOT_OVERRIDE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 readonly CI_YML_REL='.github/workflows/ci.yml'
 readonly GATE_WORKFLOWS=(rust-check.yml cross-check.yml coverage.yml repo-guards.yml e2e-profile.yml launch-gate-ios.yml)
-# <workflow>:<job key> that no good run executes. rust-check's `group` job
-# fails a call whose group input is unknown, so it is skipped on every good
-# run; the "nothing failed" rule still holds it.
-readonly EXEMPT_JOBS=('rust-check.yml:group')
+# <workflow>:<job key> that no good run executes. rust-check's and
+# repo-guards' `group` jobs fail a call whose group input is unknown, so each
+# is skipped on every good run; the "nothing failed" rule still holds them.
+readonly EXEMPT_JOBS=('rust-check.yml:group' 'repo-guards.yml:group')
 readonly REQUIRED_JOBS=(
   'Coverage / Flutter Coverage'
   'Coverage / Rust Coverage'
@@ -73,9 +73,7 @@ readonly REQUIRED_JOBS=(
   'E2E Public Profile (Android + iOS) / e2e_profile_ios'
   'Launch Gate (iOS) / Simulator launch, relaunch and upgrade'
   'Repo Guards / E2E harness self-tests'
-  'Repo Guards / E2E harness self-tests (registry)'
   'Repo Guards / Static checks'
-  'Repo Guards / Static checks (registry)'
   'Rust Checks / e2e tooling (hermetic relay + wire proxy)'
   'Rust Checks / haven-core'
   'Rust Checks / haven-core suite (stable)'
@@ -252,14 +250,17 @@ self_test() {
   local sha; sha="$(printf 'a%.0s' {1..40})"
 
   # A run's jobs as the API lists them for run 42083193168 (v0.1.13's commit):
-  # each rust-check job three times, two of them another group's skipped copy.
+  # each rust-check job three times, two of them another group's skipped copy;
+  # each repo-guards job twice, one of them the other group's.
   _green() {
     local j
     for j in "${REQUIRED_JOBS[@]}"; do
       printf '%s\tcompleted\tsuccess\n' "${j}"
       [[ "${j}" == 'Rust Checks / '* ]] && printf '%s\tcompleted\tskipped\n%s\tcompleted\tskipped\n' "${j}" "${j}"
+      [[ "${j}" == 'Repo Guards / '* ]] && printf '%s\tcompleted\tskipped\n' "${j}"
     done
     printf 'Rust Checks / group input is known\tcompleted\tskipped\n%.0s' 1 2 3
+    printf 'Repo Guards / group input is known\tcompleted\tskipped\n%.0s' 1 2
     printf 'Flutter Checks / flutter analyze\tcompleted\tsuccess\n'
     printf 'E2E Core Flow (iOS) / e2e_ios\tcompleted\tfailure\n'
   }
