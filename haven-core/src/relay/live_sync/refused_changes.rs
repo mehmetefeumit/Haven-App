@@ -590,6 +590,12 @@ impl Device {
         assert!(left.is_ok(), "the leave is asked");
     }
 
+    /// Whether a change of the circle has been sent and no relay has taken it.
+    async fn waits_for_a_relay(&self) -> bool {
+        let drive = self.me.host.drive().await.expect("a hold");
+        !matches!(drive.pending_commit(&self.group), Ok(None))
+    }
+
     /// Whether the member who left is still listed.
     async fn still_lists_the_leaver(&self) -> bool {
         let rx = self
@@ -953,20 +959,83 @@ async fn an_unanswered_change_is_driven_when_its_relay_is_due_and_not_between() 
     }
 }
 
-/// A relay that asks for a slower pace leaves the change waiting to be tried
-/// at the schedule's shortest spacing, never back to back.
+/// What a relay says to have a device send more slowly.
+const SLOWER: Answer = Answer::Refuses("rate-limited: slow down");
+
+/// A change its relays ask to be sent more slowly is driven when the first of
+/// their waits ends, not in between: an hour holds no more drives than sends.
+/// Taken at last, it is applied at the end of a wait with no other wake.
 #[tokio::test]
-async fn a_change_a_relay_asks_to_slow_down_is_driven_no_faster_than_the_floor() {
+async fn a_change_a_relay_asks_to_slow_down_is_driven_as_each_wait_ends() {
     let device = Device::new(true).await;
-    device.relays_answer(Answer::Refuses("rate-limited: slow down"));
+    device.relays_answer(SLOWER);
     device.processor.set_background_burst(false);
     assert!(
         device.removes_a_member().await == EvolutionStatus::Unresolved,
         "premise"
     );
     device.processor.request_drive();
-    device.drives_within(Duration::from_mins(10), 121).await;
-    assert!(device.relays[0].changes().len() > 1, "it is asked again");
+    let drives = device.drives_within(Duration::from_hours(1), 14).await;
+    let sent: usize = device.changes().iter().map(Vec::len).sum();
+    assert!(device.changes().iter().all(|c| c.len() >= 5), "still tried");
+    assert!(drives <= sent, "a drive with no relay due");
+
+    device.relays_answer(Answer::Takes);
+    device.drives_within(Duration::from_hours(1), 4).await;
+    assert!(!device.waits_for_a_relay().await, "it was forgotten");
+}
+
+/// A relay that asks for a slower pace delays no other: a change its circle's
+/// other relay left unanswered, or another circle's, is sent again when that
+/// relay is due.
+#[tokio::test]
+async fn a_relay_that_asks_to_slow_down_delays_no_other_relay_or_circle() {
+    let device = Device::new(true).await;
+    let other = Watched::new();
+    let second = found_at(&device.me, [0x5e; 32], &[&other.relay], vec![]).await;
+    device.relays[0].answers(SLOWER);
+    device.relays[1].answers(Answer::Silent);
+    device.processor.set_background_burst(false);
+    device.updates_itself(&device.group).await;
+    device.processor.request_drive();
+    device.drives_within(Duration::from_secs(35), 4).await;
+    assert!(device.relays[0].changes().len() == 1, "premise: it waits");
+    assert!(
+        device.relays[1].changes().len() == 2,
+        "the other relay waits"
+    );
+
+    device.time.pass(Duration::from_hours(2));
+    device.relays_answer(SLOWER);
+    device.processor.drive_due().await;
+    other.answers(Answer::Silent);
+    device.updates_itself(&second).await;
+    let before = device.changes();
+    device.processor.request_drive();
+    device.drives_within(Duration::from_secs(35), 4).await;
+    assert!(device.changes() == before, "premise: it waits");
+    assert!(other.changes().len() == 2, "the other circle waits");
+}
+
+/// A relay that takes another circle's change is sent the one it had asked to
+/// have more slowly at once, not when its circle's other relay is due.
+#[tokio::test]
+async fn a_relay_that_takes_a_change_again_is_sent_the_one_that_waited() {
+    let device = Device::new(true).await;
+    let relays = [&device.relays[1].relay];
+    let second = found_at(&device.me, [0x5e; 32], &relays, vec![]).await;
+    device.relays_answer(SLOWER);
+    device.processor.set_background_burst(false);
+    assert!(
+        device.removes_a_member().await == EvolutionStatus::Unresolved,
+        "premise"
+    );
+    device.relays[1].answers(Answer::Takes);
+    device.updates_itself(&second).await;
+    assert!(device.waits_for_a_relay().await, "premise");
+    device.processor.request_drive();
+    device.drives_within(Duration::from_secs(10), 4).await;
+    assert!(!device.waits_for_a_relay().await, "it still waits");
 }
 
 /// A commit the device makes while it takes an event in is driven again at

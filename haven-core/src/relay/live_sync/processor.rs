@@ -63,7 +63,7 @@ use nostr::prelude::{Event, RelayUrl, SubscriptionId};
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
-use cgka_traits::{StorageProvider as _, TransportDeliveryPlane};
+use cgka_traits::{FanoutMlsState, StorageProvider as _, TransportDeliveryPlane};
 
 use crate::circle::{CircleManager, DirectoryReconcile};
 use crate::log_alias::bucket;
@@ -2837,9 +2837,23 @@ fn drive_ended(
     let retry = advanced
         .iter()
         .filter_map(|group| {
-            rx.local(Some(group), |rt| rt.outbound_fanout_retry_delay_ms(group))
-                .ok()
-                .flatten()
+            let read = rx.local(Some(group), |rt| {
+                let due = rt.outbound_fanout_retry_delay_ms(group)?;
+                Ok::<_, marmot_session::AccountError>((due, rt.outbound_fanouts_for_group(group)?))
+            });
+            let (due, rows) = read.ok()?;
+            // MDK has a commit it still holds due every few seconds, and does
+            // not know how long each relay is left alone: a drive before the
+            // first of those waits ends sends nothing (T-REFUSED-REMAKE).
+            let wait = rows
+                .iter()
+                .find(|row| {
+                    row.outcome().outstanding_targets > 0
+                        || !row.pending_post_confirmation_welcomes().is_empty()
+                })
+                .filter(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)))
+                .and_then(|row| host.routing().resend_wait_ms(row));
+            due.map(|due| due.max(wait.unwrap_or(0)))
         })
         .min();
     (retry, host.gate().take_tally().clock)

@@ -875,17 +875,25 @@ impl OneRelay {
 
     /// Whether `url` must be left alone for now.
     fn too_soon(&self, url: &RelayUrl, id: EventId, budget: Budget) -> Option<Unsent> {
-        let now = self.uptime.elapsed();
-        let (early, dial_failed) = locked(&self.relays).get(url).map(|state| {
-            let waiting = state.not_before.is_some_and(|until| now < until);
-            (waiting && state.tried.contains(&id), state.dial_failed)
-        })?;
         if budget.paced {
-            return early.then_some(Unsent::Early);
+            return self.waits_until(url, id).map(|_| Unsent::Early);
         }
+        let now = self.uptime.elapsed();
+        let dial_failed = locked(&self.relays).get(url)?.dial_failed;
         dial_failed
             .is_some_and(|failed| now < failed.saturating_add(redial_delay(0, 0)))
             .then_some(Unsent::Unreachable)
+    }
+
+    /// The uptime until which `url` is not sent the event `id`, tried there
+    /// already, again; `None` when it may be now.
+    fn waits_until(&self, url: &RelayUrl, id: EventId) -> Option<Duration> {
+        let now = self.uptime.elapsed();
+        locked(&self.relays)
+            .get(url)
+            .filter(|state| state.tried.contains(&id))
+            .and_then(|state| state.not_before)
+            .filter(|until| now < *until)
     }
 
     /// Keeps what `answer` says about when `url` may next be asked.
@@ -1871,6 +1879,24 @@ impl HavenRouting {
         let mut routes = self.write();
         routes.own_inbox = inbox;
         routes.own_key_package = key_package;
+    }
+
+    /// How long until the first relay still owed what `row` records may be sent
+    /// it again; `None` when one may be now.
+    pub(crate) fn resend_wait_ms(&self, row: &OutboundFanout) -> Option<u64> {
+        let id = EventId::from_slice(row.message_id().as_slice()).ok()?;
+        let endpoints = row.request().target.endpoints();
+        let waits: Option<Vec<Duration>> = row
+            .outstanding_target_indexes()
+            .into_iter()
+            .map(|index| {
+                let url = RelayUrl::parse(endpoints.get(index)?.as_str()).ok()?;
+                self.relay.waits_until(&url, id)
+            })
+            .collect();
+        let wait = waits?.into_iter().min()?;
+        let wait = wait.saturating_sub(self.relay.uptime.elapsed());
+        u64::try_from(wait.as_millis()).ok()
     }
 
     /// Whether every relay the circle whose transport group id is `id` is
