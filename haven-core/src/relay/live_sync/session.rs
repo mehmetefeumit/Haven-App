@@ -3020,12 +3020,13 @@ impl LiveSyncCore {
     /// the last send under way on it ends, and behind every later send until
     /// the next open ([`Self::reopen_drive_pool`]).
     ///
-    /// Called only where the session cuts its own radio, after the count of
-    /// this session's own relay calls has drained, and after the lifecycle
-    /// has ended. A change the user asked for is not in that count, and is
-    /// not waited for: its relay's answer is still read, up to 15 s after
-    /// (`relay::send_pool`). The pool drops its relays, so the next drive
-    /// registers and dials fresh ones.
+    /// Called where the session cuts its own radio, after its lifecycle has
+    /// ended. A pause calls it once the count of this session's own relay
+    /// calls has drained; a change the user asked for is not in that count,
+    /// and is not waited for: its relay's answer is still read, up to 15 s
+    /// after (`relay::send_pool`). A stop has ended every send before it
+    /// ([`Self::stop_within`]), and a start that failed ends none. The pool
+    /// drops its relays, so the next drive registers and dials fresh ones.
     async fn close_drive_pool(&self) {
         if self.drive_pool.is_some() {
             self.circle
@@ -3036,8 +3037,9 @@ impl LiveSyncCore {
         }
     }
 
-    /// Withdraws a close owed on the pool the session's sends ride, before
-    /// an open uses it: one left over would cut the open's NIP-77 pass.
+    /// Withdraws the close a pause or a stop left standing on the pool the
+    /// session's sends ride, before an open uses it: it would cut the open's
+    /// NIP-77 pass.
     async fn reopen_drive_pool(&self) {
         self.circle.host().send_pool().reopen().await;
     }

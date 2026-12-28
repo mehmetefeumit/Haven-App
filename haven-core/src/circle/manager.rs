@@ -6013,8 +6013,10 @@ impl CircleManager {
 
     /// The drive a background wake makes: [`Self::drive_foreground`]'s first
     /// hold, in what `sends` lets it send, over a session it opens anew when
-    /// that was outrun. It carries no leave on, routes no Welcome and makes
-    /// no re-invite: each waits for the app in front.
+    /// that was outrun. A drive allowed to send makes what that hold's resume
+    /// makes: it delivers an owed Welcome whose route is known, and advances
+    /// a circle whose leave MDK holds. It begins no leave step, looks up no
+    /// route and makes no re-invite: each waits for the app in front.
     ///
     /// The window of `sends` runs from this call: what the steps before the
     /// hold and the wait for it take is gone from it

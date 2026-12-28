@@ -7,6 +7,10 @@
 //! and goes on, and the last attempt out closes it: no relay's silence is
 //! waited for, and none keeps the pool open past the bound below.
 //!
+//! A stop of the live session is the exception: it first ends the attempts
+//! under way (`PublishGate::stop_sends`), each not sent or possibly exposed,
+//! because whoever takes the session over next waits for the stop.
+//!
 //! **The bound:** every socket is closed 15 s after the last overlapping
 //! attempt began: one attempt's dial and answer (`CHANGE_BUDGET`). A commit
 //! or a location is one wave of attempts; Welcomes refill theirs as each

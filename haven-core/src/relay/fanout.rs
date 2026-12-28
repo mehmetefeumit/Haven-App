@@ -561,9 +561,12 @@ pub enum LocationSeal {
     /// Not encrypted, and not kept: the fix is dropped, and the next one is
     /// sealed when it is asked for and nothing holds the circle.
     Deferred(SendHeld),
-    /// Sharing was ended while the call waited, and no relay was sent it.
-    /// Nothing holds the circle: a send asked for with a token read since is
-    /// made.
+    /// Sends were ended ([`SendsLatch::end`]) after the caller read its token,
+    /// and no relay was sent it. That stands though sharing was resumed
+    /// before the call returned: this fix is skipped, nothing holds the
+    /// circle, and a send asked for with a token read since is made.
+    ///
+    /// [`SendsLatch::end`]: super::runtime_transport::SendsLatch::end
     Stopped,
 }
 
