@@ -248,14 +248,17 @@ export_lane_env() { # <row> <lane's state dir>
 
 # drive_cmd <row> <udid> — an attempt's command.
 drive_cmd() {
-  local servers="" drive
+  local servers="" drive runner=""
+  # What a lane's own runner calls; naming it is also what tells
+  # check_e2e_step_timeout_ordering.sh that the step drives a simulator.
+  [[ "$(field "$1" runner)" == null ]] || runner="test -f tooling/e2e/ci/run-ios-sim-scenario.sh && "
   [[ "$(field "$1" servers)" == none ]] || servers="bash tooling/e2e/ci/start-local-relay.sh 7777 && "
   case "$(field "$1" servers)" in
     recorder) servers="${servers}bash tooling/e2e/ci/start-local-relay.sh 7778 gated && " ;;
     profile) servers="${servers}bash tooling/e2e/ci/start-profile-relays.sh native ${PROFILE_PORTS} && bash tooling/e2e/ci/start-local-blossom.sh 3000 --profile primal --cdn-port 3001 --control && bash tooling/e2e/ci/start-local-blossom.sh 3002 --profile reference --control && " ;;
   esac
   drive="$(jq -r '.runner // "run-ios-sim-scenario.sh \(.scenario)"' <<<"$1")"
-  echo "${servers}bash tooling/e2e/ci/rotate-needle-dir.sh && $(! has_recorder "$1" || echo "${WIRE_START} && ")bash tooling/e2e/ci/${drive} $2"
+  echo "${runner}${servers}bash tooling/e2e/ci/rotate-needle-dir.sh && $(! has_recorder "$1" || echo "${WIRE_START} && ")bash tooling/e2e/ci/${drive} $2"
 }
 
 stop_cmds() {
@@ -951,7 +954,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=246
+  readonly SELF_TEST_CASES=295
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1106,6 +1109,7 @@ SH
 #!/usr/bin/env bash
 echo "log $*" >> "${FAKE_CALLS}"
 [[ "${FAKE_LOG:-}" != empty ]] || exit 0
+[[ "$*" != *oblivioustech* || "${FAKE_DAEMONS:-}" != silent ]] || exit 0
 echo 'Timestamp                       (process)[PID]'
 [[ "${FAKE_LOG:-}" != early ]] || echo '2001-01-01 00:00:00.000001+0000  localhost Runner[1]: another lane'
 echo "$(date '+%Y-%m-%d %H:%M:%S').000001+0000  localhost Runner[1]: a line"
@@ -1189,6 +1193,7 @@ a row turning the scan off|not a define of the app|.ios_batches[0].lanes[0].env.
 an env value that is more than one word|plain one-line|.ios_batches[0].lanes[0].env.HAVEN_E2E_X = "a $(id)"
 an unknown field|unknown field|.ios_batches[0].lanes[0].retries = 3
 a lane the pinned list lacks|PINNED_IOS_LANE_IDS|.ios_batches[0].lanes[0].id = "ios-other"
+a word for a log|lifecycle_log must be|.ios_batches[0].lanes[0].lifecycle_log = "yes"
 a word for an architecture|two_archs must be|.ios_batches[0].two_archs = "x86_64"
 a batch no workflow calls|no workflow runs it|.ios_batches[0].id = "ios-other"
 ROWS
@@ -1250,6 +1255,9 @@ ROWS
   fresh
   says "ios-profile-sharing passes" 0 "lane ios-profile-sharing: pass" slot ios-profile-sharing
   is "and starts with nothing of the lane before" "" "$(cat "${tmp}/leftovers")"
+  fresh
+  says "ios-bg-publish-when-in-use-poll passes, though the system said nothing of the app" 0 "pass" slot ios-bg-publish-when-in-use-poll FAKE_DAEMONS=silent
+  is "which its log then says" "sim-lifecycle: no daemon line named the app here" "$(cat "${tmp}/rt/lanes/ios-bg-publish-when-in-use-poll/sim-lifecycle.log")"
   fresh
   quiet slot ios-bg-mirror
   is "the app is ended and removed before its log is read, so it writes nothing after" "run terminate terminate uninstall spawn" \
@@ -1407,11 +1415,16 @@ ROWS
 
   # --- 8. what finish may wait for -------------------------------------------------------
   # The app's three commands, every oracle and the journal's summary, the log's
-  # reads and a re-boot; a minute is left for the scan (25 s at most in the old
-  # job). A finish killed at its cap would leave a lane with no result.
-  local waits=$(( 3 * RESET_SECS + ($(wc -w <<<"${WIRE_ORACLES}") + 1) * ORACLE_SECS + LOG_SECS + SIM_CKPT_PRICE_SECS + 60 ))
-  is "finish's own bounds, ${waits} s, fit its step's cap" 1 \
-    "$(( waits <= 60 * $(grep -B1 'ios-batch.sh finish' "${tmp}/workflow.yml" | sed -nE 's/^ *timeout-minutes: ([0-9]+)$/\1/p' | sort -n | head -n 1) ))"
+  # reads and a re-boot; a minute is left for the scan (36 s at most in the old
+  # jobs). A finish killed at its cap would leave a lane with no result.
+  local waits
+  while IFS= read -r lane; do
+    waits=$(( 3 * RESET_SECS + $(if has_recorder "$(lane_of "${lane}")"; then wc -w <<<"${WIRE_ORACLES} summary"; else echo 0; fi) * ORACLE_SECS + $(log_budget "$(lane_of "${lane}")") + SIM_CKPT_PRICE_SECS + 60 ))
+    is "${lane}: finish's own bounds, ${waits} s, fit its step's cap" 1 \
+      "$(( waits <= 60 * $(grep -B1 'ios-batch.sh finish' "${tmp}/workflow.yml" | sed -nE 's/^ *timeout-minutes: ([0-9]+)$/\1/p' | sort -n | head -n 1) ))"
+  done < <(jq -r '.ios_batches[].lanes[].id' "${MANIFEST}")
+  # The old poll leg took 448 s for the same reads once in 25 jobs.
+  is "the lanes that read the log four times have the time for it" 1 "$(( $(log_budget "$(lane_of ios-bg-publish-when-in-use-poll)") > 448 ))"
 
   # --- 9. what is printed, and what a Mac can run ---------------------------------------
   is "no line says which simulator it is" "" "$(grep -F "${UDID}" "${tmp}/all-output" || true)"
@@ -1436,12 +1449,18 @@ ROWS
 compare_with_old_jobs() {
   local batch file lanes lane live n old new d old_cmd new_actions
   local -a old_env new_env
-  # old_job <file>[:<job>] <live>: an old workflow's jobs, or the one named, its
-  # live-sync input resolved.
+  # old_job <file>[:<job>] <live or leg>: an old workflow's jobs, or the one
+  # named, its live-sync input or its matrix resolved.
   old_job() {
+    local tier="" live="$2" IFS=$'\t'
+    if [[ "$2" == *-* ]]; then read -r _ tier live < <(legs_of "$1" | grep "^$2	"); fi
     awk -v j="  ${1#*:}:" '/^jobs:$/ { on = 1; print; next } /^  [a-z0-9_-]+:$/ { on = j ~ /[.]yml:$/ || $0 == j } on' "${REPO_ROOT}/.github/workflows/${1%:*}" | grep -v '^ *#' \
-      | sed -E "s/\\$\{\{ inputs[.]live_sync \}\}/$2/g
-          s/\\$\{\{ inputs[.]live_sync && ([0-9]+) \|\| ([0-9]+) \}\}/\\$([[ "$2" == true ]] && echo 1 || echo 2)/g"
+      | sed -E "s/\\$\{\{ (inputs|matrix)[.]live_sync \}\}/${live}/g; s/\\$\{\{ matrix[.]tier \}\}/${tier}/g; s/\\$\{\{ matrix[.]leg \}\}/$2/g
+          s/\\$\{\{ (inputs[.]live_sync|matrix[.]live_sync == 'true') && ([0-9]+) \|\| ([0-9]+) \}\}/\\$([[ "${live}" == true ]] && echo 2 || echo 3)/g"
+  }
+  # legs_of <file>: the rows of its matrix, as leg, tier and live_sync.
+  legs_of() {
+    sed -nE 's/^ +(- leg|tier|live_sync): "?([a-z-]+)"?$/\2/p' "${REPO_ROOT}/.github/workflows/$1" | paste - - -
   }
   scripts_of() { grep -oE '(tooling|scripts)/[a-z0-9/_-]+[.](sh|dart)' | LC_ALL=C sort -u; }
   # step <regex> [job]: the first step that matches, of the old job on this path.
@@ -1556,12 +1575,17 @@ ios-core|e2e-ios.yml|ios-bg-mirror|false|name: Run iOS background-mirror
 ios-location|e2e-ios-auth-tier.yml|ios-auth-tier|false|name: Run the iOS auth-tier lane
 ios-location|e2e-ios-real-gps.yml|ios-real-gps|false|name: Run the iOS real-GPS lane
 ios-profile|e2e-profile.yml:e2e_profile_ios|ios-profile-sharing|false|name: Run e2e_profile_sharing on
+ios-bgp-when-in-use-live-sync|e2e-ios-background-publish.yml|ios-bg-publish-when-in-use-live-sync|when-in-use-live-sync|name: Run the iOS background-publish
+ios-bgp-always-live-sync|e2e-ios-background-publish.yml|ios-bg-publish-always-live-sync|always-live-sync|name: Run the iOS background-publish
+ios-bgp-when-in-use-poll|e2e-ios-background-publish.yml|ios-bg-publish-when-in-use-poll|when-in-use-poll|name: Run the iOS background-publish
 ROWS
+  is "every leg of the old background-publish job has its lane" "$(legs_of e2e-ios-background-publish.yml | cut -f1 | LC_ALL=C sort)" \
+    "$(jq -r '.ios_batches[].lanes[].id' "${MANIFEST}" | sed -n 's/^ios-bg-publish-//p' | LC_ALL=C sort)"
 
   # What is around the drives of each old job, against the lanes that share it.
   ib render "${tmp}/rendered.yml" >/dev/null
-  while IFS='|' read -r batch file lanes; do
-    old="$(old_job "${file}" false)"
+  while IFS='|' read -r batch file live lanes; do
+    old="$(old_job "${file}" "${live}")"
     fresh
     for lane in ${lanes}; do quiet slot "${lane}"; done
     want="$(for lane in ${lanes}; do ls "${tmp}/rt/lanes/${lane}"; done | LC_ALL=C sort -u)"
@@ -1606,10 +1630,13 @@ ROWS
     is "${file}: the cold build is its own, in two halves, and checked alike" \
       "$(sed 's/ / --config-only /p; s/ --config-only / --build-only /' <<<"${want}"; calls '^lipo ')" "${new}"
   done <<'ROWS'
-ios-core|e2e-ios.yml|ios-core-poll ios-bg-mirror
-ios-location|e2e-ios-auth-tier.yml|ios-auth-tier
-ios-location|e2e-ios-real-gps.yml|ios-real-gps
-ios-profile|e2e-profile.yml:e2e_profile_ios|ios-profile-sharing
+ios-core|e2e-ios.yml|false|ios-core-poll ios-bg-mirror
+ios-location|e2e-ios-auth-tier.yml|false|ios-auth-tier
+ios-location|e2e-ios-real-gps.yml|false|ios-real-gps
+ios-profile|e2e-profile.yml:e2e_profile_ios|false|ios-profile-sharing
+ios-bgp-when-in-use-live-sync|e2e-ios-background-publish.yml|when-in-use-live-sync|ios-bg-publish-when-in-use-live-sync
+ios-bgp-always-live-sync|e2e-ios-background-publish.yml|always-live-sync|ios-bg-publish-always-live-sync
+ios-bgp-when-in-use-poll|e2e-ios-background-publish.yml|when-in-use-poll|ios-bg-publish-when-in-use-poll
 ROWS
 
   # The script itself: each half is what it says, and together they are the whole.

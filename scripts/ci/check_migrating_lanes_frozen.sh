@@ -43,6 +43,9 @@ core-poll .github/workflows/e2e-android.yml 26e82923994b81f2e9391e91c0547287bfdb
 fgs-publish .github/workflows/e2e-fgs-publish.yml 16d69aaf1ba3806922dd24dcada4bb3be3262c7cc0d484c4f8ddf172fb934aee
 ios-auth-tier .github/workflows/e2e-ios-auth-tier.yml 5eac00e7990ad430791f1e55f34fc165f01d5108741fbd86b2887392c1479a39
 ios-bg-mirror .github/workflows/e2e-ios.yml 25072853b892124fba4a2f60794889d89f00f80d97540940f4c01fe154cab287
+ios-bg-publish-always-live-sync .github/workflows/e2e-ios-background-publish.yml 1961f40cd332d56e86b192d9e571c1cefe2468ba8e5a276a5aee1a6be62a223a
+ios-bg-publish-when-in-use-live-sync .github/workflows/e2e-ios-background-publish.yml 1961f40cd332d56e86b192d9e571c1cefe2468ba8e5a276a5aee1a6be62a223a
+ios-bg-publish-when-in-use-poll .github/workflows/e2e-ios-background-publish.yml 1961f40cd332d56e86b192d9e571c1cefe2468ba8e5a276a5aee1a6be62a223a
 ios-core-live .github/workflows/e2e-ios.yml 25072853b892124fba4a2f60794889d89f00f80d97540940f4c01fe154cab287
 ios-core-poll .github/workflows/e2e-ios.yml 25072853b892124fba4a2f60794889d89f00f80d97540940f4c01fe154cab287
 ios-profile-sharing .github/workflows/e2e-profile.yml ca4c31812aa661d1161fef4510624cab533c367b43c5fe15c9332de9ddf63615

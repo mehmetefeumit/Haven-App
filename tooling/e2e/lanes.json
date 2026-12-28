@@ -630,6 +630,69 @@
           "attempt_min": 30
         }
       ]
+    },
+    {
+      "id": "ios-bgp-when-in-use-live-sync",
+      "why": "Background publishing, one leg to a batch: a leg holds the simulator for up to two attempts of 70 minutes, and three of them are over the 360 minutes GitHub allows a job. While .github/workflows/e2e-ios-background-publish.yml still runs beside them, each lane equals its leg there (ios-batch.sh --self-test compares them).",
+      "lanes": [
+        {
+          "id": "ios-bg-publish-when-in-use-live-sync",
+          "why": "A real background transition, and publishing that goes on in it, under the grant most users give, on the shipped receive path.",
+          "scenario": "integration_test/ios_bg_publish_test.dart",
+          "runner": "run-ios-bg-publish.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "true",
+            "HAVEN_BGP_AUTH_TIER": "when-in-use"
+          },
+          "servers": "relay",
+          "logs": ["bg-publish-ios.log"],
+          "lifecycle_log": true,
+          "attempt_min": 70
+        }
+      ]
+    },
+    {
+      "id": "ios-bgp-always-live-sync",
+      "why": "Background publishing again, as the batch above says: the Always leg.",
+      "lanes": [
+        {
+          "id": "ios-bg-publish-always-live-sync",
+          "why": "As above, under the same with the Always grant, where the native session shows no indicator.",
+          "scenario": "integration_test/ios_bg_publish_test.dart",
+          "runner": "run-ios-bg-publish.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "true",
+            "HAVEN_BGP_AUTH_TIER": "always"
+          },
+          "servers": "relay",
+          "logs": ["bg-publish-ios.log"],
+          "lifecycle_log": true,
+          "attempt_min": 70
+        }
+      ]
+    },
+    {
+      "id": "ios-bgp-when-in-use-poll",
+      "why": "Background publishing again, as the batch above says: the poll leg.",
+      "lanes": [
+        {
+          "id": "ios-bg-publish-when-in-use-poll",
+          "why": "As above, under the rollback path, whose P2d reads the 90 s receive timer. Under While Using only: an Always grant would add a third writer of the store that phase reads (check_ios_background_publish.sh, checks 18 and 20).",
+          "scenario": "integration_test/ios_bg_publish_test.dart",
+          "runner": "run-ios-bg-publish.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "false",
+            "HAVEN_BGP_AUTH_TIER": "when-in-use"
+          },
+          "servers": "relay",
+          "logs": ["bg-publish-ios.log"],
+          "lifecycle_log": true,
+          "attempt_min": 67
+        }
+      ]
     }
   ]
 }

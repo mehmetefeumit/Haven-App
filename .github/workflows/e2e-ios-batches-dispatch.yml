@@ -10,7 +10,7 @@ on:
       batch:
         description: The batch to run
         type: choice
-        options: [all, ios-profile]
+        options: [all, ios-profile, ios-bgp-when-in-use-live-sync, ios-bgp-always-live-sync, ios-bgp-when-in-use-poll]
         default: all
         required: true
 
@@ -25,3 +25,27 @@ jobs:
     with:
       batch: ios-profile
       job_cap: 217
+
+  e2e-ios-bgp-when-in-use-live-sync:
+    name: E2E iOS (background publish batch, while-using, live-sync)
+    if: ${{ inputs.batch == 'all' || inputs.batch == 'ios-bgp-when-in-use-live-sync' }}
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-live-sync
+      job_cap: 297
+
+  e2e-ios-bgp-always-live-sync:
+    name: E2E iOS (background publish batch, always, live-sync)
+    if: ${{ inputs.batch == 'all' || inputs.batch == 'ios-bgp-always-live-sync' }}
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-always-live-sync
+      job_cap: 297
+
+  e2e-ios-bgp-when-in-use-poll:
+    name: E2E iOS (background publish batch, while-using, poll)
+    if: ${{ inputs.batch == 'all' || inputs.batch == 'ios-bgp-when-in-use-poll' }}
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-poll
+      job_cap: 291
