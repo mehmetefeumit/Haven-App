@@ -5359,14 +5359,52 @@ impl CircleManager {
     /// ([`Publishing::leave_unsent`]) is given its whole bound anew. Never
     /// the way to carry a leave on ([`Self::resume_leave_driven`]).
     ///
+    /// Whatever fails, a press that leaves the circle marked is answered
+    /// [`LeaveStatus::Pending`]: sharing is held and a later drive carries
+    /// the leave on, so it is never told as one that did not happen.
+    ///
     /// # Errors
     ///
-    /// As [`Self::leave_in`], [`CircleError::EngineHeld`] when no hold can
-    /// be taken, and a storage error when an accept made before the leave
-    /// could not be ended (nothing is asked of MDK).
+    /// Only when no leave of the circle stands: as [`Self::leave_in`],
+    /// [`CircleError::EngineHeld`] when no hold can be taken, and a storage
+    /// error when an accept made before the leave could not be ended
+    /// (nothing is asked of MDK).
     pub async fn leave_circle_driven(&self, group: &GroupId, now_ms: u64) -> Result<LeaveOutcome> {
-        let mut d = self.full_hold().await?;
-        if self.publishing().leave_unsent(&mut d, group) {
+        let mut d = match self.full_hold().await {
+            Ok(d) => d,
+            Err(held) => return self.pressed(group, Err(held)),
+        };
+        let asked = self.press_leave(&mut d, group, now_ms).await;
+        let outcome = self.pressed(group, asked);
+        drop(d);
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        outcome
+    }
+
+    /// `asked`, or a pending leave where it failed and the leave of `group`
+    /// stands marked. A mark that cannot be read counts as standing.
+    fn pressed(&self, group: &GroupId, asked: Result<LeaveOutcome>) -> Result<LeaveOutcome> {
+        match asked {
+            Err(_) if !matches!(self.storage.has_leave_intent(group), Ok(false)) => {
+                Ok(LeaveOutcome {
+                    status: LeaveStatus::Pending,
+                    retry_after_ms: None,
+                    clock_rejected: None,
+                })
+            }
+            asked => asked,
+        }
+    }
+
+    /// The press of [`Self::leave_circle_driven`], in its hold.
+    async fn press_leave(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        now_ms: u64,
+    ) -> Result<LeaveOutcome> {
+        if self.publishing().leave_unsent(d, group) {
             self.storage.renew_leave_intent(group, leave_secs(now_ms))?;
         }
         // Asked now, the leave is a later choice than any accept made. Ended
@@ -5376,7 +5414,7 @@ impl CircleManager {
         // This hold may be the first handed their joins: one settled while
         // its consent is out would leave a consent put back nothing to record.
         self.set_consents_out(ended.iter().map(|(wrap, _)| *wrap).collect());
-        let outcome = self.leave_in(&mut d, group, now_ms).await;
+        let outcome = self.leave_in(d, group, now_ms).await;
         // A leave that was refused, and that nothing carries on, takes no
         // consent with it.
         if outcome.is_err() && matches!(self.storage.has_leave_intent(group), Ok(false)) {
@@ -5385,9 +5423,6 @@ impl CircleManager {
             }
         }
         self.set_consents_out(Vec::new());
-        drop(d);
-        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
-            .await;
         outcome
     }
 
@@ -5450,7 +5485,8 @@ impl CircleManager {
     /// did not happen, so the mark it made goes with its successor, unless
     /// that hand-over stands ([`Self::hand_over_stands`]), which a later
     /// drive finishes. Any other leave once marked, by this call or before
-    /// it, stays marked and is carried on whatever the call answers.
+    /// it, stays marked and is carried on whatever the call answers; a press
+    /// then answers it as pending ([`Self::leave_circle_driven`]).
     ///
     /// # Errors
     ///
@@ -9936,12 +9972,13 @@ mod send_tests {
             .expect("the trigger");
     }
 
-    /// A leave that fails after its hand-over was applied is carried on:
+    /// A leave that fails after its hand-over was applied is answered as
+    /// pending, never as refused, and is carried on:
     /// the mark and the successor are kept, him an admin already, and the
     /// first foreground drive that can asks to leave without handing over
     /// again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_leave_that_fails_after_its_hand_over_is_carried_on() {
+    async fn a_leave_that_fails_after_its_hand_over_is_pending_and_carried_on() {
         let (alice, bob) = (device(), device());
         let (alice, window) = restarted_a_minute_on(alice);
         let relay = ScriptedRelay::start();
@@ -9949,8 +9986,10 @@ mod send_tests {
         let him = bob.keys.public_key();
         refuse_the_second_leave_mark(&alice.manager);
 
-        let failed = alice.manager.leave_circle_driven(&group, NOW_MS).await;
-        assert!(failed.is_err());
+        assert_eq!(
+            asked_to_leave(&alice.manager, &group, NOW_MS).await,
+            LeaveStatus::Pending
+        );
         assert!(
             admins(&alice.manager, &group).contains(&him.to_bytes()),
             "premise: the hand-over was applied"
@@ -14841,21 +14880,23 @@ mod receive_tests {
         (alice, bob, relay, group, wrap)
     }
 
+    /// Every read and write of MDK's table `table` on `device` fails (`on`),
+    /// or succeeds again.
+    fn mdk_table_fails(device: &Device, table: &str, on: bool) {
+        use crate::nostr::mls::storage::set_table_read_fault_for_test;
+        use crate::nostr::mls::StorageConfig;
+        let db = StorageConfig::new(device.dir.path()).database_path();
+        let key = StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key"));
+        set_table_read_fault_for_test(&db, &key, table, on).expect("the fault");
+    }
+
     /// Bob leaves the circle in a call that asks MDK for nothing: it cannot
     /// read whether MDK holds the request.
     async fn leaves_unasked(bob: &Device, group: &GroupId, now_ms: u64) -> LeaveStatus {
-        use crate::nostr::mls::storage::set_table_read_fault_for_test;
-        use crate::nostr::mls::StorageConfig;
         use cgka_traits::LeaveRequestStorage as _;
-        let db = StorageConfig::new(bob.dir.path()).database_path();
-        let key = StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key"));
-        let unread = |on: bool| {
-            set_table_read_fault_for_test(&db, &key, "cgka_leave_requests", on).expect("the fault");
-        };
-
-        unread(true);
+        mdk_table_fails(bob, "cgka_leave_requests", true);
         let asked = bob.manager.leave_circle_driven(group, now_ms).await;
-        unread(false);
+        mdk_table_fails(bob, "cgka_leave_requests", false);
 
         assert!(
             bob.manager
@@ -15463,8 +15504,9 @@ mod receive_tests {
             let failed = bob
                 .manager
                 .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
-                .await;
-            assert!(failed.is_err(), "premise");
+                .await
+                .expect("answered as the leave that stands");
+            assert_eq!(failed.status, LeaveStatus::Pending);
             assert!(
                 bob.manager.leave_intent_at(&group).expect("read").is_some(),
                 "premise"
@@ -15481,6 +15523,104 @@ mod receive_tests {
             bob.manager.recover_owed_outputs().await;
             assert!(gone(&bob.manager, &group));
         }
+    }
+
+    /// A press that fails with its leave marked is answered as the pending
+    /// leave it is, and the next drive carries it on, MDK having no request
+    /// of it: a member whom MDK refused the request, an admin whose refused
+    /// hand-over could not be unmarked, and one pressing again whose bound
+    /// could not be renewed or with no hold to be had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_that_fails_with_its_leave_marked_is_pending_and_is_carried_on() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        use cgka_traits::LeaveRequestStorage as _;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Fails {
+            Request,
+            Unmark,
+            Renewal,
+            Hold,
+        }
+        for at in [Fails::Request, Fails::Unmark, Fails::Renewal, Fails::Hold] {
+            let (alice, bob, relay, group) = pair().await;
+            let device = if at == Fails::Request { bob } else { alice };
+            let press = || device.manager.leave_circle_driven(&group, NOW_MS);
+            if matches!(at, Fails::Renewal | Fails::Hold) {
+                relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+                let first = press().await.expect("asked");
+                assert_eq!(first.status, LeaveStatus::Pending, "premise: {at:?}");
+                relay.on_publish(|_| Verdict::Keep);
+            }
+            match at {
+                Fails::Request => mdk_table_fails(&device, "cgka_messages", true),
+                Fails::Unmark => {
+                    refuse(&device.manager, "INSERT", "asked_changes");
+                    refuse(&device.manager, "DELETE", "user_settings");
+                }
+                Fails::Renewal => refuse(&device.manager, "UPDATE", "user_settings"),
+                Fails::Hold => device.manager.host().outrun_for_test(),
+            }
+            let offered = relay.offers();
+
+            let pressed = press().await;
+
+            assert!(
+                pressed.is_ok_and(|left| left.status == LeaveStatus::Pending),
+                "{at:?}: told it did not happen"
+            );
+            assert_eq!(relay.offers(), offered, "premise: {at:?}");
+            match at {
+                Fails::Request => mdk_table_fails(&device, "cgka_messages", false),
+                Fails::Unmark => {
+                    allow(&device.manager, "INSERT", "asked_changes");
+                    allow(&device.manager, "DELETE", "user_settings");
+                }
+                Fails::Renewal => allow(&device.manager, "UPDATE", "user_settings"),
+                Fails::Hold => {}
+            }
+            let device = if at == Fails::Hold {
+                restarted(device)
+            } else {
+                device
+            };
+            let asked = |device: &Device| {
+                device
+                    .manager
+                    .host()
+                    .store()
+                    .leave_request(&group)
+                    .expect("read")
+                    .is_some()
+            };
+            assert!(!asked(&device), "premise: {at:?}: MDK was not asked");
+            assert!(!shares(&device, &group).await, "{at:?}");
+
+            device.window.advance_ms(60_000);
+            driven(&device, NOW_MS + 60_000).await;
+            assert!(asked(&device), "{at:?}: not carried on");
+            assert!(relay.offers() > offered, "{at:?}: nothing was sent");
+            assert!(!shares(&device, &group).await, "{at:?}");
+            driven(&device, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(gone(&device.manager, &group), "{at:?}");
+        }
+    }
+
+    /// A press that cannot read whether its leave stands is answered as one
+    /// that does, never as one that did not happen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_whose_mark_cannot_be_read_is_pending() {
+        let (_alice, bob, _relay, group) = pair().await;
+        exec(
+            &bob.manager,
+            "ALTER TABLE user_settings RENAME TO user_settings_away;",
+        );
+
+        let pressed = bob.manager.leave_circle_driven(&group, NOW_MS).await;
+
+        assert_eq!(
+            pressed.expect("answered as a leave").status,
+            LeaveStatus::Pending
+        );
     }
 
     /// The process of a newer accept ended before it could end the consent
