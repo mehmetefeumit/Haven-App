@@ -1,0 +1,504 @@
+//! What reaches a circle's relays while they refuse its changes, driven
+//! through the live plane's own calls. The session's and the engine's clocks
+//! move only when a test moves them.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use cgka_engine::ManualConvergenceClock;
+use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
+use cgka_traits::engine::SendIntent;
+use cgka_traits::{SystemWallClock, Timestamp, TransportEndpoint, WallClock};
+use marmot_session::MonotonicClock;
+use nostr::prelude::{EventId, Kind};
+
+use super::{EngineProcessor, EventBus, LiveDriver};
+use crate::circle::CircleManager;
+use crate::nostr::mls::host_tests::{found, Beside, Clocks, Party, CIRCLE};
+use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
+use crate::nostr::mls::{accept_welcome, ready_to_publish};
+use crate::relay::fanout::{
+    EvolutionStatus, FanoutClock, LeaveStatus, LocationSeal, Publishing, SendHeld,
+};
+use crate::relay::runtime_transport::{CircleRoute, DriveMode};
+use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+use crate::relay::verified::VerifiedEvent;
+
+const LOCATION_TICK: Duration = Duration::from_mins(2);
+const HEALTH_TICKS_EVERY: u32 = 7;
+const TICKS_AN_HOUR: u32 = 30;
+
+/// Every clock of a circle's devices, moved together.
+struct Time {
+    began_ms: u64,
+    passed_ms: AtomicU64,
+    convergence: Arc<ManualConvergenceClock>,
+}
+
+impl Time {
+    fn new() -> Arc<Self> {
+        let began_ms = SystemWallClock.now_ms();
+        Arc::new(Self {
+            began_ms,
+            passed_ms: AtomicU64::new(0),
+            convergence: Arc::new(ManualConvergenceClock::new(0, began_ms)),
+        })
+    }
+
+    fn pass(&self, by: Duration) {
+        let by = u64::try_from(by.as_millis()).expect("a short wait");
+        self.passed_ms.fetch_add(by, Ordering::SeqCst);
+        self.convergence.advance_ms(by);
+    }
+
+    fn party(self: &Arc<Self>) -> Party {
+        let clocks = Clocks {
+            wall: self.clone(),
+            uptime: self.clone(),
+            convergence: Some(self.convergence.clone()),
+        };
+        Party::open_beside(clocks, Beside::default())
+    }
+}
+
+impl WallClock for Time {
+    fn now(&self) -> Timestamp {
+        Timestamp(WallClock::now_ms(self) / 1_000)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.began_ms + self.passed_ms.load(Ordering::SeqCst)
+    }
+}
+
+impl MonotonicClock for Time {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.passed_ms.load(Ordering::SeqCst))
+    }
+}
+
+impl FanoutClock for Time {
+    fn now_ms(&self) -> u64 {
+        WallClock::now_ms(self)
+    }
+}
+
+/// A relay of the circle's, and what it was offered of it.
+struct Watched {
+    relay: ScriptedRelay,
+    changes: Arc<Mutex<Vec<EventId>>>,
+    locations: Arc<Mutex<usize>>,
+}
+
+impl Watched {
+    fn new() -> Self {
+        Self {
+            relay: ScriptedRelay::start(),
+            changes: Arc::default(),
+            locations: Arc::default(),
+        }
+    }
+
+    /// Answers each change of the circle with `answer`, and takes the rest.
+    fn answers(&self, answer: Answer) {
+        let (changes, locations) = (Arc::clone(&self.changes), Arc::clone(&self.locations));
+        self.relay.on_publish(move |event| {
+            if event.kind != Kind::MlsGroupMessage {
+                return Verdict::Keep;
+            }
+            // Only a location expires.
+            if event.tags.expiration().is_some() {
+                *locations.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+                return Verdict::Keep;
+            }
+            changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(event.id);
+            match answer {
+                Answer::Takes => Verdict::Keep,
+                Answer::Refuses(text) => Verdict::Refuse(text.to_owned()),
+            }
+        });
+    }
+
+    fn changes(&self) -> Vec<EventId> {
+        self.changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn locations(&self) -> usize {
+        *self
+            .locations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a relay says to a change.
+#[derive(Clone, Copy)]
+enum Answer {
+    Takes,
+    Refuses(&'static str),
+}
+
+const REFUSALS: [Answer; 2] = [
+    Answer::Refuses("blocked: not here"),
+    Answer::Refuses("auth-required: members only"),
+];
+
+fn endpoints(relays: &[&ScriptedRelay]) -> Vec<TransportEndpoint> {
+    relays
+        .iter()
+        .map(|relay| TransportEndpoint(relay.url().to_owned()))
+        .collect()
+}
+
+fn route(party: &Party, group: &GroupId, relays: &[&ScriptedRelay]) {
+    party.host.routing().set_circle(
+        CIRCLE.to_vec(),
+        Some(CircleRoute {
+            group: group.clone(),
+            relays: endpoints(relays),
+            retained_since: None,
+        }),
+    );
+}
+
+async fn key_package(party: &Party, inbox: &ScriptedRelay) -> KeyPackage {
+    let published_to = ScriptedRelay::start();
+    party
+        .host
+        .routing()
+        .set_own(endpoints(&[inbox]), endpoints(&[&published_to]));
+    let mut drive = party.host.drive().await.expect("a hold");
+    let _pass = ready_to_publish(&drive);
+    let minted = drive
+        .publish_fresh_key_package()
+        .await
+        .unwrap_or_else(|_| panic!("a KeyPackage is minted"));
+    let published_in = drive
+        .key_package_maintenance_status()
+        .ok()
+        .flatten()
+        .and_then(|status| status.authored_event_id)
+        .expect("the event the KeyPackage was published in");
+    drop(drive);
+    KeyPackage::with_source_event_id(minted.bytes, published_in)
+        .with_protocol_profile(ProtocolProfile::Current)
+}
+
+/// A circle of three on two relays, seen from one device of it.
+struct Device {
+    time: Arc<Time>,
+    me: Party,
+    leaver: Party,
+    /// Kept: the circle's third member.
+    _peer: Party,
+    manager: Arc<CircleManager>,
+    processor: EngineProcessor,
+    relays: [Watched; 2],
+    group: GroupId,
+}
+
+impl Device {
+    /// The device that founded the circle, or one invited to it.
+    async fn new(founder: bool) -> Self {
+        let time = Time::new();
+        let (me, peer, leaver) = (time.party(), time.party(), time.party());
+        let relays = [Watched::new(), Watched::new()];
+        let circles = [&relays[0].relay, &relays[1].relay];
+        let inbox = ScriptedRelay::start();
+        let (head, invitees) = if founder {
+            (&me, [&peer, &leaver])
+        } else {
+            (&peer, [&me, &leaver])
+        };
+        let mut invited = Vec::new();
+        for member in invitees {
+            invited.push(key_package(member, &inbox).await);
+            head.host
+                .routing()
+                .set_inbox(member.id(), endpoints(&[&inbox]));
+        }
+        let group = found(head, &circles, invited).await;
+        let manager = Arc::new(CircleManager::over_host_for_test(
+            Arc::clone(&me.host),
+            &me.keys,
+        ));
+        for member in invitees {
+            let mut rx = member
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            for wrap in inbox.published() {
+                // Each opens only its own.
+                let wrap = VerifiedEvent::from_pool(wrap);
+                let _ = accept_welcome(&mut rx, &member.host, manager.receive_state(), &wrap).await;
+            }
+            assert!(rx.members(&group).is_ok(), "premise: a member never joined");
+            drop(rx);
+            route(member, &group, &circles);
+        }
+        let driver = LiveDriver {
+            clock: time.clone(),
+        };
+        let processor = EngineProcessor::with_driver(Arc::clone(&manager), EventBus::new(), driver);
+        Self {
+            time,
+            me,
+            leaver,
+            _peer: peer,
+            manager,
+            processor,
+            relays,
+            group,
+        }
+    }
+
+    fn relays_answer(&self, answer: Answer) {
+        for relay in &self.relays {
+            relay.answers(answer);
+        }
+    }
+
+    fn changes(&self) -> [Vec<EventId>; 2] {
+        [self.relays[0].changes(), self.relays[1].changes()]
+    }
+
+    fn publishing(&self) -> Publishing<'_> {
+        Publishing {
+            host: &self.me.host,
+            state: self.manager.receive_state(),
+            circles: &*self.manager,
+        }
+    }
+
+    /// Takes in the leave of the circle's third member, whose removal this
+    /// device then owes, and passes the engine's wait before it is made.
+    async fn owes_an_eviction(&self) {
+        // To a relay of its own: the circle's are offered this device's
+        // changes alone, whenever a second relay's copy would land.
+        let leavers = ScriptedRelay::start();
+        route(&self.leaver, &self.group, &[&leavers]);
+        let mut drive = self.leaver.host.drive().await.expect("a hold");
+        let left = drive
+            .send(SendIntent::Leave {
+                group_id: self.group.clone(),
+            })
+            .await;
+        assert!(matches!(left, Ok(Ok(_))), "the member leaves");
+        drop(drive);
+        let leave = leavers.published().remove(0);
+        let _ = self.processor.process_group_event(&leave, &CIRCLE).await;
+        self.time.pass(Duration::from_secs(3));
+    }
+
+    /// One location tick in a hold of `mode`: what held it, if anything did.
+    async fn locate(&self, mode: DriveMode) -> SendHeld {
+        let fix = MarmotAppEvent::new(
+            self.me.hex(),
+            self.time.now().0,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            "a fix".to_owned(),
+        )
+        .encode()
+        .expect("a payload");
+        let mut rx = self.me.host.receive(mode).await.expect("a hold");
+        let outcome = self
+            .publishing()
+            .seal_location(&mut rx, &self.group, fix, 0)
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        drop(rx);
+        match outcome.seal {
+            LocationSeal::Deferred(held) => held,
+            LocationSeal::Sealed { .. } => SendHeld::Nothing,
+            LocationSeal::Stopped => panic!("nothing ended the sends"),
+        }
+    }
+
+    /// The drives asked for, as the session's drive task makes them, to a
+    /// bound no refused change comes near.
+    async fn drives(&self) {
+        for _ in 0..16 {
+            if !self.processor.for_test().drive_was_requested() {
+                return;
+            }
+            self.processor.drive_due().await;
+        }
+    }
+
+    /// Whether the member who left is still listed.
+    async fn still_lists_the_leaver(&self) -> bool {
+        let rx = self
+            .me
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let listed = rx
+            .members(&self.group)
+            .is_ok_and(|members| members.iter().any(|member| member.id == self.leaver.id()));
+        drop(rx);
+        listed
+    }
+
+    /// One background burst: its opening drive when it may send, the drives
+    /// asked for, its location and its maintenance.
+    async fn burst(&self, permitted: bool) {
+        let epoch = self.me.latch.epoch();
+        let ends = self.processor.burst_end(Some(30_000));
+        if permitted {
+            self.processor.drive_burst_open(true, epoch, ends).await;
+        }
+        self.processor.set_background_burst(true);
+        self.processor.set_burst_end(ends);
+        self.processor.request_drive();
+        self.drives().await;
+        self.locate(DriveMode::FinishOnly).await;
+        if permitted {
+            self.processor.burst_maintenance(true, epoch).await;
+        }
+        self.processor.leave_foreground();
+    }
+}
+
+/// An hour of background bursts that may not send makes no change to a
+/// circle, asks no relay of it anything and shares no location with it while
+/// the removal of a member who left is owed; the first burst that may send
+/// makes that removal.
+#[tokio::test]
+async fn an_hour_of_bursts_that_may_not_send_leaves_a_circles_relays_alone() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(Answer::Takes);
+    let before = device.relays.each_ref().map(|r| r.relay.offers());
+    for _ in 0..TICKS_AN_HOUR {
+        device.burst(false).await;
+        device.time.pass(LOCATION_TICK);
+    }
+    assert!(
+        device.relays.each_ref().map(|r| r.relay.offers()) == before,
+        "a burst that may not send sent something"
+    );
+    assert!(device.still_lists_the_leaver().await);
+
+    device.burst(true).await;
+    assert!(
+        device.relays.iter().any(|r| !r.changes().is_empty()),
+        "control: a burst that may send makes the removal"
+    );
+    assert!(!device.still_lists_the_leaver().await);
+}
+
+/// While every relay refuses the removal of a member who left, that member
+/// can still open what is sealed for the circle: an hour in front of the user
+/// seals no location for it.
+#[tokio::test]
+async fn no_location_is_sealed_in_the_hour_a_leavers_removal_is_refused() {
+    for answer in REFUSALS {
+        let device = Device::new(true).await;
+        device.owes_an_eviction().await;
+        device.relays_answer(answer);
+        device.processor.set_background_burst(false);
+        for tick in 1..=TICKS_AN_HOUR {
+            device.time.pass(LOCATION_TICK);
+            assert_eq!(device.locate(DriveMode::Full).await, SendHeld::DepartureDue);
+            if tick % HEALTH_TICKS_EVERY == 0 {
+                device.processor.request_drive();
+            }
+            device.drives().await;
+        }
+        assert!(
+            device.changes().iter().all(|sent| !sent.is_empty()),
+            "premise: each relay was offered the removal"
+        );
+        assert!(device.still_lists_the_leaver().await, "premise");
+        assert!(
+            device.relays.iter().all(|r| r.locations() == 0),
+            "a location left for a circle its leaver can still read"
+        );
+
+        // Taken at last, the removal ends the hold.
+        device.relays_answer(Answer::Takes);
+        device.time.pass(Duration::from_hours(2));
+        device.locate(DriveMode::Full).await;
+        assert!(!device.still_lists_the_leaver().await);
+    }
+}
+
+/// Each relay was offered exactly one more change than `before`, a new one.
+fn each_was_offered_one_more(device: &Device, before: &[Vec<EventId>; 2]) {
+    for (now, before) in device.changes().iter().zip(before) {
+        assert!(now.len() == before.len() + 1, "a relay was not asked once");
+        assert!(now.last().is_some_and(|last| !before.contains(last)));
+    }
+}
+
+/// An invite the user asks for is offered to every relay at once, in the wait
+/// that follows a refused removal the engine made by itself.
+#[tokio::test]
+async fn an_invite_waits_for_no_relay_that_refused_the_engines_own_change() {
+    for answer in REFUSALS {
+        let device = Device::new(true).await;
+        device.owes_an_eviction().await;
+        device.relays_answer(answer);
+        device.locate(DriveMode::Full).await;
+        let before = device.changes();
+        assert!(before.iter().all(|b| b.len() == 1), "premise: refused");
+
+        let (invitee, inbox) = (device.time.party(), ScriptedRelay::start());
+        let package = key_package(&invitee, &inbox).await;
+        let named = vec![(invitee.id(), package, endpoints(&[&inbox]))];
+        let mut drive = device.me.host.drive().await.expect("a hold");
+        let made = device
+            .publishing()
+            .add_members(&mut drive, &device.group, named)
+            .await
+            .unwrap_or_else(|_| panic!("the invite is asked"));
+        drop(drive);
+        each_was_offered_one_more(&device, &before);
+        assert_eq!(made.status, EvolutionStatus::RolledBack);
+        assert!(
+            inbox.published().is_empty(),
+            "a Welcome of an undone invite"
+        );
+    }
+}
+
+/// A leave the user asks for is offered to every relay at once, in the wait
+/// that follows a refused self-update of a device that has just joined.
+#[tokio::test]
+async fn a_leave_waits_for_no_relay_that_refused_a_joiners_self_update() {
+    for answer in REFUSALS {
+        let device = Device::new(false).await;
+        device.relays_answer(answer);
+        device.me.host.mark_caught_up(&device.group);
+        device.processor.set_background_burst(false);
+        for _ in 0..TICKS_AN_HOUR {
+            if !device.relays[0].changes().is_empty() {
+                break;
+            }
+            device.time.pass(LOCATION_TICK);
+            device.processor.drive_due().await;
+        }
+        let before = device.changes();
+        assert!(before.iter().all(|b| b.len() == 1), "premise: refused");
+
+        let mut drive = device.me.host.drive().await.expect("a hold");
+        let left = device
+            .publishing()
+            .leave(&mut drive, &device.group, WallClock::now_ms(&*device.time))
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        drop(drive);
+        each_was_offered_one_more(&device, &before);
+        assert_eq!(left.status, LeaveStatus::Pending);
+    }
+}

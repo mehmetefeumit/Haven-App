@@ -37,6 +37,8 @@ pub mod gate;
 pub mod health;
 pub mod planes;
 pub mod processor;
+#[cfg(test)]
+mod refused_changes;
 pub mod repair;
 pub mod router;
 pub mod session;
