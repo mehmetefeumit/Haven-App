@@ -34,8 +34,9 @@
 #      IOS_SDK_FLOOR: the gate and the lanes test what TestFlight receives, and
 #      the label cannot fall below the floor the archive is held to.
 #   G11 launch-gate-ios.yml runs the app's XCTest bundle (RunnerTests) on the
-#      booted simulator in three steps, after the legs and before any upload,
-#      each under its pinned `if:`, never continue-on-error, under `set -euo
+#      booted simulator in three steps before any upload, the build before the
+#      legs (which run whatever it did) and the rest after them, each under
+#      its pinned `if:`, never continue-on-error, under `set -euo
 #      pipefail`: a build-for-testing of arm64 alone and a
 #      test-without-building of what it built, each writing its transcript to
 #      a file, failing its step when xcodebuild fails and printing no file,
@@ -115,7 +116,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=118
+readonly SELF_TEST_MUTATIONS=120
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -293,7 +294,8 @@ check() { # <root>
 
   # shellcheck disable=SC2016 # workflow text, expanded by the workflow's shell
   local scan='bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles --sink diag="${summary}" --report /tmp/ios-logscan/runner-tests.ndjson'
-  local pinned="        if: \${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}"
+  local after_boot="        if: \${{ !cancelled() && steps.sim.outcome == 'success' }}"
+  local pinned="${after_boot% \}\}} && steps.drive.outcome != 'skipped' }}"
   local build_ere='xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner'
   local run_ere='-only-testing:RunnerTests'
   local report_ere='--report /tmp/ios-logscan/runner-tests\.ndjson'
@@ -327,10 +329,11 @@ check() { # <root>
     $0 ~ ENVIRON["A"] && !a { a = NR }
     $0 ~ ENVIRON["B"] && !b { b = NR }
     $0 ~ ENVIRON["C"] && !c { c = NR }
-    END { exit !(d && a > d && b > a && c > b && (!up || c < up)) }' "${lg}" \
-    || err "G11: the RunnerTests build, run and report steps must come in that order, after the drive and before every upload"
+    END { exit !(a && d > a && b > d && c > b && (!up || c < up)) }' "${lg}" \
+    || err "G11: the RunnerTests build must come before the drive, so the simulator settles meanwhile, and its run and report after it, in that order and before every upload"
+  one_step "${drive}" 'launch the candidate' && { grep -Fxq -- "${after_boot}" <<<"${step}" || err "G11: the drive must run under its pinned if:, whatever the RunnerTests build did (${after_boot})"; }
   if [[ -n "${bstep}" ]]; then
-    hard_step "${bstep}" "${pinned}" build
+    hard_step "${bstep}" "${after_boot}" build
     grep -Fxq '        id: runner-tests-build' <<<"${bstep}" || err "G11: the RunnerTests build step must have id runner-tests-build"
     run_body <<<"${bstep}" | grep -Eq '^\(cd haven/ios && xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner .*-derivedDataPath "\$\{RUNNER_TEMP\}/runner-tests-dd" .*ARCHS=arm64 .*\) >"\$\{RUNNER_TEMP\}/runner-tests-out/build\.out" 2>&1$' \
       || err "G11: the RunnerTests build must build arm64 alone into runner-tests-dd, its transcript to runner-tests-out/build.out, failing its step when it fails"
@@ -547,6 +550,8 @@ self_test() {
   expect "the XCTest run is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        if: .*steps\.runner-tests-build\.outcome == .success. \}\})$/\1\n        continue-on-error: true/'
   expect "the XCTest build prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1\n          cat "${RUNNER_TEMP}\/runner-tests-out\/build.out"/'
   expect "the XCTest run prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1\n          tail -n 50 "${RUNNER_TEMP}\/runner-tests-out\/test.out"/'
+  expect "the XCTest build comes after the drive" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Build the app.s XCTest bundle$/,/build\.out" 2>&1$/{H;d}; /^          command: bash tooling\/e2e\/ci\/run-launch-gate-ios\.sh /G'
+  expect "a failed XCTest build skips the drive" 1 "${LAUNCH_GATE_IOS_REL}" '/^        id: drive$/{n;d}'
   expect "the XCTest run tests a build of its own" 1 "${LAUNCH_GATE_IOS_REL}" 's/xcodebuild test-without-building -workspace/xcodebuild test -workspace/'
   expect "a run with no passed case is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/if \(\( passed == 0 \)\); then/if false; then/'
   expect "xcodebuild's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/(>"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1 || true/'
@@ -617,7 +622,7 @@ self_test() {
   expect "the gate's native-pin check names a shell" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: python3 -I scripts\/ci\/check_ios_native_pinned\.py .*)$/        shell: true {0}\n\1/'
   expect "a second candidate build clones nowhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            SYMROOT="\$\{PWD\}\/\.\.\/build\/ios" build\))$/\1\n          (cd ios \&\& xcodebuild -workspace Runner.xcworkspace -scheme Runner build)/'
   expect "a candidate build spelled otherwise clones nowhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            SYMROOT="\$\{PWD\}\/\.\.\/build\/ios" build\))$/\1\n          xcodebuild -workspace ios\/Runner.xcworkspace -scheme Runner build/'
-  expect "the candidate is named by a step that built nothing" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          app="\$\{PWD\}\/build\/ios\/Release-iphonesimulator\/Runner\.app")$/      - name: Name the candidate\n        working-directory: haven\n        run: |\n\1/'
+  expect "the candidate is named by a step that built nothing" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          app="\$\{RUNNER_TEMP\}\/candidate\/Runner\.app")$/      - name: Name the candidate\n        working-directory: haven\n        run: |\n\1/'
   expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.
