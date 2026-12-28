@@ -122,6 +122,11 @@ jobs:
         timeout-minutes: 35
         run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"
 
+      # Owner-only, and once: a lane's reset empties it of the lane before, and a
+      # lane behind the recorder rotates it again with every attempt.
+      - name: Rotate the needle directory
+        run: bash tooling/e2e/ci/rotate-needle-dir.sh
+
       # The slots. The retry step re-runs a lane only on the one launch stall
       # its runner admits (ios-flake-lib.sh), as in every iOS lane.
       - name: Lane 1 — ${{ steps.plan.outputs.lane1 }}

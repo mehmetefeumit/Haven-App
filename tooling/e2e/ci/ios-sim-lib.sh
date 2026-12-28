@@ -39,7 +39,9 @@
 # In a batch, where one job drives several lanes on one simulator
 # (ios-batch.sh), "the job" above is the lane: `ios_sim_lane_boundary`, at each
 # lane's end, charges a loss to the lane if it ran an app, and then boots the
-# simulator again and gives the next lane a first checkpoint of its own.
+# simulator again and gives the next lane a first checkpoint of its own. A lane
+# whose wrapper asks after a build of its own gets another once its reset is
+# done (`ios_sim_fresh_checkpoint`): no app of it has run by then.
 #
 # ## The first build after a boot
 #
@@ -290,6 +292,14 @@ ios_sim_checkpoint() {
   return 0
 }
 
+# ios_sim_fresh_checkpoint — the next checkpoint is a first one again. Only for a
+# caller that knows that no app has run since the last one.
+ios_sim_fresh_checkpoint() { rm -f "$(ios_sim_state_dir)/first-checkpoint"; }
+
+# ios_sim_handed_over — a checkpoint has passed the simulator to the lane, so an
+# app may have run on it.
+ios_sim_handed_over() { [[ "$(cat "$(ios_sim_state_dir)/first-checkpoint" 2>/dev/null)" == handed ]]; }
+
 # ios_sim_lane_boundary <udid> <driven|idle> — a batch's lane has ended. If it
 # drove an app on the simulator, one that is not Booted now is that lane's loss,
 # whatever its drive said; an idle lane's is nobody's. No app of the next lane
@@ -304,7 +314,7 @@ ios_sim_lane_boundary() {
   local udid="$1" driven="$2" state seen
   state="$(ios_sim_state "${udid}")"
   case "${state}" in
-    Booted) rm -f "$(ios_sim_state_dir)/first-checkpoint"; return 0 ;;
+    Booted) ios_sim_fresh_checkpoint; return 0 ;;
     unknown)
       echo "::warning::IOS-SIM-UNREAD: the simulator's state could not be read at" \
            "the end of this lane; the next lane's reset decides whether it is there."
