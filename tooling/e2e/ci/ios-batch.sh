@@ -10,6 +10,7 @@
 # (wire-oracles-lib.sh), its scan is scan-logs.sh.
 #
 #   plan <batch>             the slots' lane ids and caps, for GITHUB_OUTPUT
+#   configure <batch>        the project made ready for Xcode, before the boot
 #   prebuild <batch>         the one cold build, before the first lane
 #   attempt <lane> <udid>    one attempt of a lane. The lane's first one resets
 #                            the simulator and the host first, and drives
@@ -226,8 +227,12 @@ stop_cmds() {
   echo "bash tooling/e2e/ci/stop-local-relay.sh gated"
 }
 
-prebuild_cmd() { # <row>
-  echo "HAVEN_LIVE_SYNC=$(jq -r '.env.HAVEN_LIVE_SYNC' <<<"$1") bash tooling/e2e/ci/prebuild-ios-app.sh $(field "$1" scenario)"
+# build_cmd <batch> <--config-only|--build-only> — half of the batch's cold
+# build, which is its first lane's.
+build_cmd() {
+  local row
+  row="$(lane_of "$(lanes_of "$1" | head -n 1)")"
+  echo "HAVEN_LIVE_SYNC=$(jq -r '.env.HAVEN_LIVE_SYNC' <<<"${row}") bash tooling/e2e/ci/prebuild-ios-app.sh $2 $(field "${row}" scenario)"
 }
 
 # scan_cmd <row> — the scan of what a lane staged, each file under its class.
@@ -261,10 +266,10 @@ cmd_plan() { # <batch>
   done
 }
 
-cmd_prebuild() { # <batch>
+cmd_build() { # <batch> <--config-only|--build-only>
   require_valid
   cd "${REPO_ROOT}"
-  bash -c "$(prebuild_cmd "$(lane_of "$(lanes_of "$1" | head -n 1)")")"
+  bash -c "$(build_cmd "$1" "$2")"
 }
 
 cmd_stop() {
@@ -675,6 +680,8 @@ tail_text() {
         run: bash tooling/e2e/ci/ios-batch.sh verdict "${HAVEN_BATCH}"
 YAML
 }
+readonly CONFIGURE_LINE='        run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"'
+readonly BOOT_LINE='        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"'
 readonly PREBUILD_LINE='        run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"'
 
 indent() { sed "s/^/$1/"; }
@@ -705,8 +712,8 @@ render_batch() {
         # says `host` in its own step.
         ! jq -e --arg b "${batch}" 'any(.ios_batches[] | select(.id == $b) | .lanes[]; .recorder)' "${MANIFEST}" >/dev/null \
           || echo '      HAVEN_LOGSCAN_PROFILE: proxy' ;;
-      "${PREBUILD_LINE}")
-        echo "        run: $(prebuild_cmd "$(lane_of "$(lanes_of "${batch}" | head -n 1)")")" ;;
+      "${CONFIGURE_LINE}") echo "        run: $(build_cmd "${batch}" --config-only)" ;;
+      "${PREBUILD_LINE}") echo "        run: $(build_cmd "${batch}" --build-only)" ;;
       # The quotes come from a variable: bash 5.2 expands nothing between literal ones here.
       *"steps.plan.outputs.lane${n} != ''"*) quoted="'${id}'"; echo "${line/steps.plan.outputs.lane${n}/${quoted}}" ;;
       '        timeout-minutes: ${{ fromJSON('*) echo "        timeout-minutes: $(step_cap_of "${row}")" ;;
@@ -744,9 +751,12 @@ cmd_render() { # <file>
   # Before the slots: one job, its cap from the caller, the build literal.
   code="$(head -n "$(( first - 1 ))" <<<"${code}")"
   [[ "$(grep -cE '^  [A-Za-z0-9_-]+:$' <<<"$(sed '1,/^jobs:$/d' <<<"${code}")")" == 1 ]] || die "${WORKFLOW_REL} must hold one job"
-  for n in '  batch:' '    timeout-minutes: ${{ inputs.job_cap }}' '      HAVEN_BATCH: ${{ inputs.batch }}' "${PREBUILD_LINE}"; do
+  for n in '  batch:' '    timeout-minutes: ${{ inputs.job_cap }}' '      HAVEN_BATCH: ${{ inputs.batch }}' "${CONFIGURE_LINE}" "${BOOT_LINE}" "${PREBUILD_LINE}"; do
     [[ "$(grep -cxF -- "${n}" <<<"${code}")" == 1 ]] || die "${WORKFLOW_REL} must hold this line once: ${n}"
   done
+  # The boot ends by asking Xcode about the configured project.
+  [[ "$(grep -xF -e "${CONFIGURE_LINE}" -e "${BOOT_LINE}" -e "${PREBUILD_LINE}" <<<"${code}")" == "$(printf '%s\n' "${CONFIGURE_LINE}" "${BOOT_LINE}" "${PREBUILD_LINE}")" ]] \
+    || die "${WORKFLOW_REL} must configure the app, then boot, then build"
   ! grep -q 'continue-on-error' <<<"${code}" || die "${WORKFLOW_REL}: a step before the lanes is continue-on-error"
   {
     sed -n '1,/^jobs:$/p' "${workflow}"
@@ -754,7 +764,7 @@ cmd_render() { # <file>
       render_batch "${workflow}" "${batch}" "${cap}"
     done < <(callers | cut -d' ' -f2- | sort -u)
   } > "${out}"
-  if grep -nE '^[^#]*(steps\.plan\.outputs\.|ios-batch\.sh (attempt|prebuild|stop))' "${out}" >&2 \
+  if grep -nE '^[^#]*(steps\.plan\.outputs\.|ios-batch\.sh (attempt|configure|prebuild|stop))' "${out}" >&2 \
      || sed '1,/^jobs:$/d' "${out}" | grep -nE 'inputs\.' >&2; then
     die "render left the lines above unfilled in ${out}"
   fi
@@ -768,7 +778,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=166
+  readonly SELF_TEST_CASES=170
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1135,6 +1145,8 @@ another upload path|not the text render knows|{ sub(/runner.temp }}.lanes/, "run
 a needle discard that discards nothing|not the text render knows|{ if (/run: rm -f/) $0 = "        run: true"; print }
 a step after the verdict|not the text render knows|{ print } END { print "      - run: true" }
 a job cap of its own|must hold this line once|{ if (/^    timeout-minutes:/) $0 = "    timeout-minutes: 360"; print }
+an app configured after the boot|must configure the app, then boot|/ios-batch.sh configure/ { c = $0; next } { print } /boot-ios-sim.sh/ { print c }
+a boot that does not wait for Xcode|must hold this line once|{ sub(/"iPhone 17"/, "& no-flutter-build"); print }
 a second job|must hold one job|{ if (/^  batch:$/) print "  other:"; print }
 a workflow with no slot|holds no lane slot|/name: Lane 1/ { exit } { print }
 ROWS
@@ -1299,8 +1311,19 @@ ROWS
     "$(ls "${tmp}/rt/lanes/ios-core-poll" "${tmp}/rt/lanes/ios-bg-mirror" | grep '[.]log$' | LC_ALL=C sort -u)"
   is "a lane's stop is the old job's stops" "$(run_of "$(step 'name: Stop the recording')"; run_of "$(step 'name: Tear down')")" "$(stop_cmds)"
   : > "${tmp}/calls"
+  quiet ib configure ios-core
   quiet ib prebuild ios-core
-  is "the cold build is the old job's" "$(run_of "$(step 'prebuild-ios-app[.]sh')" | sed -E 's/^bash .*ci.//')" "$(calls '^prebuild-')"
+  want="$(run_of "$(step 'prebuild-ios-app[.]sh')" | sed -E 's/^bash .*ci.//')"
+  is "the cold build is the old job's, in its two halves" "$(sed 's/ / --config-only /p; s/ --config-only / --build-only /' <<<"${want}")" "$(calls '^prebuild-')"
+  # The script itself: each half is what it says, and together they are the whole.
+  for d in "" --config-only --build-only; do
+    : > "${tmp}/calls"
+    HAVEN_LIVE_SYNC=false FAKE_CALLS="${tmp}/calls" PATH="${tmp}/bin:${PATH}" \
+      bash "${REPO_ROOT}/tooling/e2e/ci/prebuild-ios-app.sh" ${d} integration_test/x_test.dart > /dev/null 2>&1 || echo failed >> "${tmp}/calls"
+    calls . > "${tmp}/half${d}"
+  done
+  is "the build's two halves make the whole, configured first" "$(cat "${tmp}/half")" "$(cat "${tmp}/half--config-only" "${tmp}/half--build-only")"
+  is "and only the first is the config pass" "1 0" "$(grep -c -- --config-only "${tmp}/half--config-only") $(grep -c -- --config-only "${tmp}/half--build-only")"
 }
 
 main() {
@@ -1308,14 +1331,15 @@ main() {
   [[ $# -eq 0 ]] || shift
   case "${verb}:$#" in
     plan:1) cmd_plan "$@" ;;
-    prebuild:1) cmd_prebuild "$@" ;;
+    configure:1) cmd_build "$1" --config-only ;;
+    prebuild:1) cmd_build "$1" --build-only ;;
     attempt:2) cmd_attempt "$@" ;;
     stop:0) cmd_stop ;;
     finish:2) cmd_finish "$@" ;;
     verdict:1) cmd_verdict "$@" ;;
     render:1) cmd_render "$@" ;;
     --self-test:0) self_test ;;
-    *) die "usage: plan <batch> | prebuild <batch> | attempt <lane> <udid> | stop | finish <lane> <outcome> | verdict <batch> | render <file> | --self-test" ;;
+    *) die "usage: plan <batch> | configure <batch> | prebuild <batch> | attempt <lane> <udid> | stop | finish <lane> <outcome> | verdict <batch> | render <file> | --self-test" ;;
   esac
 }
 main "$@"

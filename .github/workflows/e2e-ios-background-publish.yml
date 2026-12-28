@@ -481,8 +481,9 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         # macOS runners have no GNU `timeout`, so GitHub's step cap is the
-        # only available bound on a boot that never reaches Booted. Measured
-        # boots are 136-215 s; 15 min is ~4x the observed max.
+        # only available bound on a boot that never reaches Booted. 157 boots
+        # of 2026-12 took 480 s at worst; the script then waits up to 415 s for
+        # Xcode to answer (ios-sim-lib.sh, ios_wait_build_settings).
         timeout-minutes: 15
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 

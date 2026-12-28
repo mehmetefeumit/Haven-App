@@ -3109,6 +3109,45 @@ first suspect.
 simulator's log did not start at the lane's start. It would be judged by one
 lane's needles while holding another's lines, so it is not kept.
 
+## Failure mode 36 — an iOS job ends in `IOS-HOST-INFRA`, or in `No Xcode build settings have been found`
+
+Every `flutter build ios` and `flutter test -d <simulator>` starts by asking
+`xcodebuild -showBuildSettings`. Flutter allows the answer 60 s, asks once more,
+and gives up with that message; both numbers are fixed in the tool. On a Mac
+that has just booted a simulator the answer can take longer. B7 lost both tries
+this way (job 161464269967: the boot ended 04:31:42, the two tries ran out at
+04:37:05, and no test had started).
+
+Seconds a build spends outside Xcode's own build step, mostly this query, in
+the simulator jobs of 2026-12-20 to 28:
+
+| Build | Builds | Median | Over 60 s | Longest |
+|---|---|---|---|---|
+| before the boot | 259 | 6 | 0 | 22 |
+| first after the boot | 258 | 38 | 59 | 198 |
+| second after the boot | 220 | 17 | 0 | 48 |
+
+Waiting is not what helps: a first build that started 82 to 300 s after the boot
+took 36 to 40 s at the median in every minute of that span. A build before it
+does: of those that started 300 to 420 s after the boot, 14 first ones took 18
+to 44 s and 12 second ones 5 to 12 s. A whole build lies between the two, so
+these figures cannot say whether the earlier query alone is enough.
+
+So `boot-ios-sim.sh` ends by asking the same question itself
+(`ios_wait_build_settings`), in a step no test runs in. It lets a slow answer
+finish, and asks again until one takes at most 45 s. Each line
+`Xcode build settings: exit 0 after N s (host load …)` is one question.
+
+| Line | Means | Do |
+|---|---|---|
+| `::error::IOS-HOST-INFRA: 415 s after the simulator booted …`, the boot step red | not one answer in that time | infrastructure: re-run the job |
+| `::warning::Xcode answers the build settings query, but not yet within 45 s …` | answers, all of them slow; the job goes on | nothing, unless Flutter then loses its two tries |
+| `::warning::Xcode refused the build settings query (exit N) …` | the query itself is wrong, so the wait shows nothing | on every run after a Flutter or Xcode change: compare the arguments with `getBuildSettings` in flutter_tools' `xcodeproj.dart` |
+| `No Xcode build settings have been found` | Flutter lost both tries although the wait had passed | re-run the job, and record both steps' figures here: the earlier query was not enough |
+
+The launch gate does not wait (`no-flutter-build`): what it builds after the
+boot it builds with its own `xcodebuild`, which has no such limit.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in

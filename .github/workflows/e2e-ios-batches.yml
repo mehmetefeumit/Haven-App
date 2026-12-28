@@ -73,7 +73,7 @@ jobs:
       # Every lane's attempt starts its own relays and recorder; built here, so
       # that the first one does not pay for them out of its own time.
       - name: Build the relay and the recorder
-        timeout-minutes: 20
+        timeout-minutes: 10
         run: cargo build --release --manifest-path tooling/e2e/local-relay/Cargo.toml
 
       - name: Pin Flutter
@@ -92,6 +92,16 @@ jobs:
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
+
+      # Before the boot, which ends by asking Xcode for the configured project's
+      # build settings: Flutter allows that query 60 s, too little on a host
+      # that has just booted a simulator (ios-sim-lib.sh,
+      # ios_wait_build_settings). It downloads pods and packages, so a lost
+      # network may run it again: three runs of the slowest measured, 93 s, and
+      # their waits take under 7 minutes.
+      - name: Configure the iOS app
+        timeout-minutes: 10
+        run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"
 
       - name: Boot iOS simulator
         id: sim

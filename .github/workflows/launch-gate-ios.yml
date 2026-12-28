@@ -203,7 +203,7 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build
 
       # One attempt is five xcodebuild runs (fresh, and two for each of the
       # upgrade and baseline legs) of at most 900 s each, their kill grace and

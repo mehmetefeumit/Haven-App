@@ -2,7 +2,11 @@
 # prebuild-ios-app.sh — the cold iOS app build, once per job, before the
 # simulator boots and outside the drive step's `nick-fields/retry` attempt.
 #
-# Usage: HAVEN_LIVE_SYNC=<true|false> prebuild-ios-app.sh <scenario path relative to haven/>
+# Usage: HAVEN_LIVE_SYNC=<true|false> prebuild-ios-app.sh [--config-only | --build-only] <scenario path relative to haven/>
+#
+# A job that builds after the boot (e2e-ios-batches.yml) runs the two halves
+# apart, one on each side of it: boot-ios-sim.sh asks Xcode about the
+# configured project.
 #
 # The pod builds the Rust staticlib with thin LTO in debug too
 # (haven/rust_builder/ios/rust_lib_haven.podspec: -force_load needs it). Since
@@ -27,8 +31,12 @@
 
 set -euo pipefail
 
+half=both
+case "${1:-}" in
+  --config-only | --build-only) half="$1"; shift ;;
+esac
 if [[ $# -ne 1 ]]; then
-  echo "usage: HAVEN_LIVE_SYNC=<true|false> $0 <scenario path relative to haven/>" >&2
+  echo "usage: HAVEN_LIVE_SYNC=<true|false> $0 [--config-only | --build-only] <scenario path relative to haven/>" >&2
   exit 2
 fi
 if [[ ! "${HAVEN_LIVE_SYNC:-}" =~ ^(true|false)$ ]]; then
@@ -42,7 +50,9 @@ cd "$(dirname "$0")/../../../haven"
 # 43740289712), as it did v0.1.15's launch gate. A network-level failure of
 # that pass, and only that, runs it again; the build after it fetches nothing
 # CocoaPods would, and cargo retries its own fetches.
-bash ../scripts/ci/retry_on_network_failure.sh -- flutter build ios --simulator --debug --config-only --target "$1" \
-  --dart-define=HAVEN_LIVE_SYNC="${HAVEN_LIVE_SYNC}"
-flutter build ios --simulator --debug --target "$1" \
-  --dart-define=HAVEN_LIVE_SYNC="${HAVEN_LIVE_SYNC}"
+[[ "${half}" == --build-only ]] \
+  || bash ../scripts/ci/retry_on_network_failure.sh -- flutter build ios --simulator --debug --config-only --target "$1" \
+    --dart-define=HAVEN_LIVE_SYNC="${HAVEN_LIVE_SYNC}"
+[[ "${half}" == --config-only ]] \
+  || flutter build ios --simulator --debug --target "$1" \
+    --dart-define=HAVEN_LIVE_SYNC="${HAVEN_LIVE_SYNC}"
