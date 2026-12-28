@@ -561,6 +561,10 @@ pub enum LocationSeal {
     /// Not encrypted, and not kept: the fix is dropped, and the next one is
     /// sealed when it is asked for and nothing holds the circle.
     Deferred(SendHeld),
+    /// Sharing was ended while the call waited, and no relay was sent it.
+    /// Nothing holds the circle: a send asked for with a token read since is
+    /// made.
+    Stopped,
 }
 
 /// The variant and the answer only: the event is a relay-visible id and
@@ -573,6 +577,7 @@ impl std::fmt::Debug for LocationSeal {
                 .field("publish", publish)
                 .finish_non_exhaustive(),
             Self::Deferred(held_by) => f.debug_tuple("Deferred").field(held_by).finish(),
+            Self::Stopped => f.write_str("Stopped"),
         }
     }
 }
@@ -3009,6 +3014,12 @@ impl Publishing<'_> {
     /// when the circle cannot take it now; its record is deleted when the
     /// send returns, so nothing sends it again.
     ///
+    /// Sends ended since `sends_epoch` was read
+    /// ([`SendsLatch::end`](super::runtime_transport::SendsLatch::end)) stop
+    /// it twice: before it is encrypted, and before each relay is written to.
+    /// It is [`LocationSeal::Stopped`] only when no relay was: what a relay
+    /// may hold is told as the send it was.
+    ///
     /// # Errors
     ///
     /// [`CircleError::NotFound`] for a circle with no routing component, and
@@ -3019,6 +3030,7 @@ impl Publishing<'_> {
         rx: &mut Receive<'_>,
         group: &GroupId,
         payload: Vec<u8>,
+        sends_epoch: u64,
     ) -> Result<SealOutcome, CircleError> {
         let mut pass = Pass::default();
         self.begin(rx, &mut pass);
@@ -3064,8 +3076,11 @@ impl Publishing<'_> {
                 before.clock,
             ));
         }
-        let (effects, event) = match send_location_read(rx, self.host, circle, group, payload).await
-        {
+        if self.host.gate().ended_since(sends_epoch) {
+            return Ok(outcome(LocationSeal::Stopped, pass, rx, before.clock));
+        }
+        let sent = send_location_read(rx, self.host, circle, group, payload, sends_epoch).await;
+        let (effects, event) = match sent {
             Ok((Ok(effects), event)) => (effects, event),
             Ok((Err(error), _)) if epoch_unsettled(&error) => {
                 let seal = LocationSeal::Deferred(SendHeld::StoredInput);
@@ -3089,6 +3104,10 @@ impl Publishing<'_> {
         pass.location_accepted = false;
         self.fold(rx, &effects, &mut pass);
         let tally = self.host.gate().take_tally();
+        let written = tally.accepted || tally.refused || tally.unanswered;
+        if !written && self.host.gate().ended_since(sends_epoch) {
+            return Ok(outcome(LocationSeal::Stopped, pass, rx, before.clock));
+        }
         let publish = if pass.location_accepted {
             LocationPublish::Accepted
         } else if let Some(complaint) = tally.clock {
@@ -3413,13 +3432,14 @@ mod tests {
                 publish,
             } => (event, nostr_group_id, publish),
             LocationSeal::Deferred(held) => panic!("held by {held:?}"),
+            LocationSeal::Stopped => panic!("nobody ended the sends"),
         }
     }
 
     fn deferred(outcome: &SealOutcome) -> Option<SendHeld> {
         match outcome.seal {
             LocationSeal::Deferred(held) => Some(held),
-            LocationSeal::Sealed { .. } => None,
+            LocationSeal::Sealed { .. } | LocationSeal::Stopped => None,
         }
     }
 
@@ -3805,7 +3825,7 @@ mod tests {
         ));
         assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitingRelays);
         let held = p
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(deferred(&held), Some(SendHeld::AwaitingRelays));
@@ -3858,7 +3878,7 @@ mod tests {
         );
         assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
         let refused = p
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(sealed(refused).2, LocationPublish::Refused);
@@ -3917,7 +3937,7 @@ mod tests {
         assert!(listed(&d, &group, &bob.id()));
         assert_eq!(p.send_held(&mut d, &group), SendHeld::RemovalUnmade);
         let held = p
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(deferred(&held), Some(SendHeld::RemovalUnmade));
@@ -4000,7 +4020,7 @@ mod tests {
             assert_eq!(p.send_held(&mut d, &group), SendHeld::RemovalUnmade);
             let sent = relay.published().len();
             let fix = p
-                .seal_location(&mut d, &group, a_fix(&alice))
+                .seal_location(&mut d, &group, a_fix(&alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked"));
             assert_eq!(deferred(&fix), Some(SendHeld::RemovalUnmade));
@@ -4257,7 +4277,7 @@ mod tests {
         let mut d = two.alice.host.drive().await.expect("a hold");
         let held = pending(&mut d).expect("premise: the other circle's commit is pending");
         let fix = p
-            .seal_location(&mut d, &two.mine, a_fix(&two.alice))
+            .seal_location(&mut d, &two.mine, a_fix(&two.alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert!(
@@ -4307,7 +4327,7 @@ mod tests {
             "the other circle's commit was resolved"
         );
         let fix = p
-            .seal_location(&mut d, &two.mine, a_fix(&two.alice))
+            .seal_location(&mut d, &two.mine, a_fix(&two.alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert!(
@@ -5210,7 +5230,7 @@ mod tests {
         uptime.advance(std::time::Duration::from_mins(1));
         let proposed = leave_proposed_at(&alice, &group);
         let sealed = p
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is answered"));
         assert!(matches!(
@@ -5296,7 +5316,7 @@ mod tests {
         match next {
             Next::Seal => {
                 let sealed = p
-                    .seal_location(&mut d, &group, a_fix(&alice))
+                    .seal_location(&mut d, &group, a_fix(&alice), 0)
                     .await
                     .unwrap_or_else(|_| panic!("the seal is answered"));
                 assert!(matches!(
@@ -5841,7 +5861,7 @@ mod tests {
             );
             // Routed: a location reaches the circle's relay.
             let fix = p
-                .seal_location(&mut d, &created.group_id, a_fix(&alice))
+                .seal_location(&mut d, &created.group_id, a_fix(&alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked"));
             let (event, routing, publish) = sealed(fix);
@@ -6884,7 +6904,7 @@ mod tests {
         );
         let on_dropped = relay.published().len();
         let (event, _, publish) = sealed(
-            p.seal_location(&mut d, &group, a_fix(&alice))
+            p.seal_location(&mut d, &group, a_fix(&alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked")),
         );
@@ -6956,7 +6976,7 @@ mod tests {
         );
         let on_dropped = relay.published().len();
         let (event, _, _) = sealed(
-            p.seal_location(&mut d, &group, a_fix(&bob))
+            p.seal_location(&mut d, &group, a_fix(&bob), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked")),
         );
@@ -7024,7 +7044,7 @@ mod tests {
                 Some(RecoveryCause::AwaitsForeground)
             );
             let held = p
-                .seal_location(&mut d, &group, a_fix(&party))
+                .seal_location(&mut d, &group, a_fix(&party), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked"));
             assert_eq!(deferred(&held), Some(SendHeld::AwaitsForeground));
@@ -7038,7 +7058,7 @@ mod tests {
             let mut d = finish_only(&party).await;
             assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
             let (event, _, _) = sealed(
-                p.seal_location(&mut d, &group, a_fix(&party))
+                p.seal_location(&mut d, &group, a_fix(&party), 0)
                     .await
                     .unwrap_or_else(|_| panic!("the seal is asked")),
             );
@@ -7140,7 +7160,7 @@ mod tests {
         let on_dropped = relay.published().len();
         let mut d = alice.host.drive().await.expect("a hold");
         let (event, _, _) = sealed(
-            p.seal_location(&mut d, &group, a_fix(&alice))
+            p.seal_location(&mut d, &group, a_fix(&alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked")),
         );
@@ -7181,7 +7201,7 @@ mod tests {
         let mut d = finish_only(&alice).await;
         assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
         let (event, _, publish) = sealed(
-            p.seal_location(&mut d, &group, a_fix(&alice))
+            p.seal_location(&mut d, &group, a_fix(&alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked")),
         );
@@ -7356,7 +7376,7 @@ mod tests {
                 Some(RecoveryCause::RoutingCollision)
             );
             let held = p
-                .seal_location(&mut d, group, a_fix(&two.alice))
+                .seal_location(&mut d, group, a_fix(&two.alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked"));
             assert_eq!(deferred(&held), Some(SendHeld::RoutingCollision));
@@ -7608,7 +7628,7 @@ mod tests {
                 .await
                 .expect("a hold");
             let fix = p
-                .seal_location(&mut rx, &group, a_fix(&alice))
+                .seal_location(&mut rx, &group, a_fix(&alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked"));
             assert_eq!(sealed(fix).2, told);
@@ -7715,7 +7735,7 @@ mod tests {
         );
         rows.set(false);
         let held = p
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(deferred(&held), Some(SendHeld::DepartureDue));
@@ -7724,7 +7744,7 @@ mod tests {
         rows.set(false);
         let answered = Rows::default();
         let sent = publishing(&alice, &state, &answered)
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(sealed(sent).2, LocationPublish::Accepted);
@@ -7749,7 +7769,7 @@ mod tests {
         assert_eq!(left.status, LeaveStatus::Proposed);
         assert_eq!(*rows.leave.lock().expect("rows"), Some(at));
         let held = p
-            .seal_location(&mut d, &group, a_fix(&bob))
+            .seal_location(&mut d, &group, a_fix(&bob), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(deferred(&held), Some(SendHeld::Leaving));
@@ -8170,7 +8190,7 @@ mod tests {
         let mut d = finish_only(&alice).await;
         let read = p.send_held(&mut d, &group);
         let outcome = p
-            .seal_location(&mut d, &group, a_fix(&alice))
+            .seal_location(&mut d, &group, a_fix(&alice), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         assert_eq!(deferred(&outcome), Some(SendHeld::StoredInput));
@@ -8706,7 +8726,7 @@ mod tests {
         let (state, rows) = (a_state(), Rows::default());
         let mut d = party.host.drive().await.expect("a hold");
         let shared = publishing(party, &state, &rows)
-            .seal_location(&mut d, group, a_fix_reading(party, content))
+            .seal_location(&mut d, group, a_fix_reading(party, content), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         drop(d);
@@ -9037,7 +9057,7 @@ mod tests {
             let (state, rows) = (a_state(), Rows::default());
             let mut d = self.alice.host.drive().await.expect("a hold");
             let outcome = publishing(&self.alice, &state, &rows)
-                .seal_location(&mut d, &self.group, a_fix(&self.alice))
+                .seal_location(&mut d, &self.group, a_fix(&self.alice), 0)
                 .await
                 .unwrap_or_else(|_| panic!("the seal is asked"));
             drop(d);
@@ -9232,7 +9252,7 @@ mod tests {
                     epoch: alice.latch.epoch(),
                 };
                 let ask = async |rx: &mut Receive<'_>| {
-                    send_location_read(rx, &alice.host, CIRCLE, &circle.group, a_fix(alice))
+                    send_location_read(rx, &alice.host, CIRCLE, &circle.group, a_fix(alice), 0)
                         .await
                         .err()
                 };
@@ -9278,7 +9298,7 @@ mod tests {
                 let alice = &circle.alice;
                 let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
                 let asked =
-                    send_location_read(&mut rx, &alice.host, CIRCLE, &group, a_fix(alice)).await;
+                    send_location_read(&mut rx, &alice.host, CIRCLE, &group, a_fix(alice), 0).await;
                 assert_eq!(
                     asked.err(),
                     Some(LocationHeld::Sealing(SealHeld::StoredInput)),

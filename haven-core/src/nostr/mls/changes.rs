@@ -222,7 +222,8 @@ pub async fn send_location(
     group: &GroupId,
     payload: Vec<u8>,
 ) -> Result<AccountResult<AccountDeviceEffects>, LocationHeld> {
-    send_location_read(rx, host, circle, group, payload)
+    let sends_epoch = host.gate().sends_epoch();
+    send_location_read(rx, host, circle, group, payload, sends_epoch)
         .await
         .map(|(sent, _event)| sent)
 }
@@ -230,6 +231,11 @@ pub async fn send_location(
 /// [`send_location`], also handing back the event it sent, read from its
 /// record before the record is deleted: `None` when nothing was recorded, or
 /// the record could not be read.
+///
+/// No relay is written to once sends have been ended since `sends_epoch` was
+/// read ([`PublishGate::ended_since`]).
+///
+/// [`PublishGate::ended_since`]: crate::relay::runtime_transport::PublishGate::ended_since
 ///
 /// # Errors
 ///
@@ -240,6 +246,7 @@ pub async fn send_location_read(
     circle: [u8; 32],
     group: &GroupId,
     payload: Vec<u8>,
+    sends_epoch: u64,
 ) -> Result<
     (
         AccountResult<AccountDeviceEffects>,
@@ -258,7 +265,7 @@ pub async fn send_location_read(
     };
     let sent = match rt.epoch_pin(group) {
         Ok(pin) => {
-            let _permit = host.gate().location_send(circle.to_vec());
+            let _permit = host.gate().location_send(circle.to_vec(), sends_epoch);
             Box::pin(rt.send(SendIntent::AppMessage {
                 group_id: group.clone(),
                 payload,

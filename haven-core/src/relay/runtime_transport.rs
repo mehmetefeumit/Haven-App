@@ -177,6 +177,8 @@ pub struct CallTally {
 pub(crate) struct LocationSend {
     /// The circle's transport group id.
     circle: Vec<u8>,
+    /// See [`PublishGate::location_send`].
+    sends_epoch: u64,
     /// A relay acknowledged it: the half that says so, and the half each
     /// waiter reads through.
     accepted: (watch::Sender<bool>, watch::Receiver<bool>),
@@ -340,6 +342,19 @@ impl PublishGate {
             && locked(&self.background).is_none_or(|window| window.epoch != self.latch.epoch())
     }
 
+    /// The process's token ([`SendsLatch::epoch`]).
+    #[must_use]
+    pub fn sends_epoch(&self) -> u64 {
+        self.latch.epoch()
+    }
+
+    /// Whether the user, or the operating system, has ended sends since
+    /// `sends_epoch` was read ([`SendsLatch::end`]; tracker `T-SEAL-STOP`).
+    #[must_use]
+    pub fn ended_since(&self, sends_epoch: u64) -> bool {
+        self.latch.epoch() != sends_epoch
+    }
+
     /// Lets a maintenance pass publish `KeyPackage`s until the permit is
     /// dropped. `None` unless the hold is [`DriveMode::Full`].
     #[must_use]
@@ -361,10 +376,15 @@ impl PublishGate {
     /// transport group id is `circle`, until the permit is dropped: every
     /// relay of the circle is then asked for its own answer, and its relays
     /// share what the send's quorum needs.
+    ///
+    /// `sends_epoch` is the token the caller read before its permission: once
+    /// the latch has moved past it ([`Self::ended_since`]) no relay is
+    /// written to.
     #[must_use]
-    pub fn location_send(self: &Arc<Self>, circle: Vec<u8>) -> LocationPermit {
+    pub fn location_send(self: &Arc<Self>, circle: Vec<u8>, sends_epoch: u64) -> LocationPermit {
         *locked(&self.location) = Some(Arc::new(LocationSend {
             circle,
+            sends_epoch,
             accepted: watch::channel(false),
         }));
         LocationPermit(Arc::clone(self))
@@ -856,6 +876,10 @@ impl OneRelay {
             Ok(relay) => relay,
             Err(unsent) => return Answer::NotSent(unsent),
         };
+        // The wait for the relay may have outlived the user's choice to share.
+        if quorum.is_some_and(|send| self.gate.ended_since(send.sends_epoch)) {
+            return Answer::NotSent(Unsent::Declined);
+        }
         // From here a frame may be on its way, so nothing answers `NotSent`:
         // `write_event` ends the object on every way out before the write is
         // confirmed, the attempt's future dropped included. An object that
@@ -2672,7 +2696,7 @@ mod tests {
         let relay = ScriptedRelay::start();
         relay.on_publish(|_| Verdict::Refuse("invalid: event too old".to_owned()));
         let rig = rig();
-        let _permit = rig.gate.location_send(CIRCLE.to_vec());
+        let _permit = rig.gate.location_send(CIRCLE.to_vec(), 0);
 
         let fresh = location_event(&rig, rig.clock.secs() + 228);
         let refused = failure(rig.adapter.publish(to_circle(&fresh, &[relay.url()])).await);
@@ -4255,7 +4279,7 @@ mod tests {
         // One acknowledgement, except while a location is being sent for the
         // circle: then every relay answers for itself.
         assert_eq!(routing.required_acks(&target), 1);
-        let permit = gate.location_send(CIRCLE.to_vec());
+        let permit = gate.location_send(CIRCLE.to_vec(), 0);
         assert_eq!(routing.required_acks(&target), 2);
         let elsewhere = TransportPublishTarget::Group {
             group_id: group,
@@ -4326,7 +4350,7 @@ mod tests {
                 transport_group_id: CIRCLE.to_vec(),
             },
         );
-        let _permit = rig.gate.location_send(CIRCLE.to_vec());
+        let _permit = rig.gate.location_send(CIRCLE.to_vec(), 0);
         let target = rig.routing.publish_target(&message).expect("a route");
         let required_acks = rig.routing.required_acks(&target);
 
@@ -4565,7 +4589,7 @@ mod tests {
         let unanswering = Below::start(Stall::BeforeUpgrade);
         let rig = rig();
         let event = location_event(&rig, rig.clock.secs() + 228);
-        let _permit = rig.gate.location_send(CIRCLE.to_vec());
+        let _permit = rig.gate.location_send(CIRCLE.to_vec(), 0);
 
         // One request per relay, together, as the runtime sends them. The
         // budgets are a minute: only the quorum's grace ends the other two.
@@ -4594,7 +4618,7 @@ mod tests {
         // No grace cut: the refusing relay's own answer is what is read.
         rig.adapter.location.grace = AMPLE.answer;
         let event = location_event(&rig, rig.clock.secs() + 228);
-        let permit = rig.gate.location_send(CIRCLE.to_vec());
+        let permit = rig.gate.location_send(CIRCLE.to_vec(), 0);
 
         let (taken, refused) = tokio::join!(
             rig.adapter.publish(to_circle(&event, &[taking.url()])),

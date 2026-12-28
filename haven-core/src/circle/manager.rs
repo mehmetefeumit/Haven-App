@@ -5778,6 +5778,11 @@ impl CircleManager {
     /// Whatever holds the circle's sends is told as
     /// [`LocationSeal::Deferred`], with nothing sealed and nothing kept.
     ///
+    /// `sends_epoch` is the token of the process's [`SendsLatch`], read
+    /// before the caller read whether it may share: a stop that lands while
+    /// the call waits, for the session or for a relay, sends nothing and is
+    /// told as [`LocationSeal::Stopped`].
+    ///
     /// # Errors
     ///
     /// [`CircleError::NotFound`] for a circle with no row,
@@ -5785,11 +5790,13 @@ impl CircleManager {
     /// [`Publishing::seal_location`].
     ///
     /// [`LocationSeal::Deferred`]: crate::relay::fanout::LocationSeal::Deferred
+    /// [`LocationSeal::Stopped`]: crate::relay::fanout::LocationSeal::Stopped
     pub async fn seal_location_driven(
         &self,
         group: &GroupId,
         location: &LocationMessage,
         mode: DriveMode,
+        sends_epoch: u64,
     ) -> Result<SealOutcome> {
         if self.storage.get_circle(group)?.is_none() {
             return Err(CircleError::NotFound(
@@ -5820,7 +5827,7 @@ impl CircleManager {
         self.follow_routing_in(&*rx, group)?;
         let sealed = self
             .publishing()
-            .seal_location(&mut rx, group, payload)
+            .seal_location(&mut rx, group, payload, sends_epoch)
             .await;
         drop(rx);
         sealed
@@ -6306,7 +6313,12 @@ impl CircleManager {
             .map(|circle| circle.relays)
             .unwrap_or_default();
         let outcome = self
-            .seal_location_driven(group, location, DriveMode::Full)
+            .seal_location_driven(
+                group,
+                location,
+                DriveMode::Full,
+                self.host.gate().sends_epoch(),
+            )
             .await?;
         match outcome.seal {
             LocationSeal::Sealed {
@@ -7826,7 +7838,8 @@ mod send_tests {
     use crate::nostr::mls::types::{IngestOutcome, WelcomeAcceptance};
     use crate::nostr::mls::{accept_welcome, build_kp_maintenance_events, ingest, ScreenedIngest};
     use crate::relay::fanout::{
-        welcome_states, EvolutionStatus, LocationSeal, WelcomeState, LEAVE_BOUND_MS,
+        welcome_states, EvolutionStatus, LocationPublish, LocationSeal, WelcomeState,
+        LEAVE_BOUND_MS,
     };
     use crate::relay::maintenance::{key_package_from_event, KpMaintenanceAction};
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
@@ -9909,7 +9922,7 @@ mod send_tests {
         let fix = LocationMessage::new(48.2, 16.3);
         let held = alice
             .manager
-            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .seal_location_driven(&group, &fix, DriveMode::Full, 0)
             .await
             .expect("answered");
         assert!(
@@ -10490,7 +10503,7 @@ mod send_tests {
         for _ in 0..EPOCH_STALL_BACKFILL_THRESHOLD {
             let sent = alice
                 .manager
-                .seal_location_driven(&group, &fix, DriveMode::Full)
+                .seal_location_driven(&group, &fix, DriveMode::Full, 0)
                 .await
                 .expect("sealed");
             assert!(matches!(sent.seal, LocationSeal::Sealed { .. }), "premise");
@@ -10591,7 +10604,7 @@ mod send_tests {
         let before = relay.published().len();
         let answered = device
             .manager
-            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), mode)
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), mode, 0)
             .await
             .expect("answered");
         match answered.seal {
@@ -10607,6 +10620,7 @@ mod send_tests {
                 );
                 SendHeld::Nothing
             }
+            LocationSeal::Stopped => panic!("nobody ended the sends"),
         }
     }
 
@@ -10683,7 +10697,12 @@ mod send_tests {
         let (orphaned, unnamed) = killed_inside_a_create(&relay, false).await;
         let refused = orphaned
             .manager
-            .seal_location_driven(&unnamed, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .seal_location_driven(
+                &unnamed,
+                &LocationMessage::new(48.2, 16.3),
+                DriveMode::Full,
+                0,
+            )
             .await;
         assert!(
             matches!(refused, Err(CircleError::NotFound(_))),
@@ -10800,7 +10819,7 @@ mod send_tests {
 
     async fn seal_of(manager: &CircleManager, group: &GroupId) -> LocationSeal {
         manager
-            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full, 0)
             .await
             .expect("answered")
             .seal
@@ -11290,7 +11309,7 @@ mod send_tests {
         for sent in 1..=2 {
             let answered = manager
                 .publishing()
-                .seal_location(&mut hold, &group, payload.clone())
+                .seal_location(&mut hold, &group, payload.clone(), 0)
                 .await
                 .expect("answered");
 
@@ -11332,6 +11351,149 @@ mod send_tests {
         manager.host().send_pool().close_ended().await;
         assert_eq!(connected(&manager).await, 1, "the foreground's socket");
         assert!(relay.connections() <= dialled + 1, "the pool was closed");
+    }
+
+    // ---------- A location stopped ----------
+
+    /// A device whose sends `latch` ends.
+    fn device_ended_by(latch: &Arc<SendsLatch>) -> Device {
+        let dir = tempfile::tempdir().expect("a directory");
+        let keys = Keys::generate();
+        let relays = Arc::new(RelayManager::new());
+        let manager =
+            CircleManager::new_with_relays_for_test(dir.path(), &keys, relays, Arc::clone(latch))
+                .expect("a manager");
+        Device { manager, keys, dir }
+    }
+
+    /// A stop that lands while a location waits for the session sends
+    /// nothing, and dials nobody: it is not even sealed. Without one the same
+    /// wait ends in one frame, and so does the next send asked for since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_a_location_waits_for_the_session_seals_nothing() {
+        let fix = LocationMessage::new(48.2, 16.3);
+        for stopped in [false, true] {
+            let latch = Arc::new(SendsLatch::default());
+            let alice = device_ended_by(&latch);
+            let relay = ScriptedRelay::start();
+            let group = founded(&alice.manager, &relay, vec![]).await;
+            alice
+                .manager
+                .host()
+                .send_pool()
+                .close_when_idle(crate::relay::send_pool::CloseUntil::Closed)
+                .await;
+            let (offered, dialled) = (relay.offers(), relay.connections());
+            let other = alice.manager.host().drive().await.expect("a hold");
+            let send = alice.manager.seal_location_driven(
+                &group,
+                &fix,
+                DriveMode::FinishOnly,
+                latch.epoch(),
+            );
+            futures::pin_mut!(send);
+            assert!(futures::poll!(&mut send).is_pending(), "it waits");
+
+            if stopped {
+                latch.end();
+            }
+            drop(other);
+            let answered = send.await.expect("answered");
+
+            let frames = usize::from(!stopped);
+            assert_eq!(relay.offers() - offered, frames);
+            assert_eq!(relay.connections() - dialled, frames);
+            assert_eq!(matches!(answered.seal, LocationSeal::Stopped), stopped);
+
+            let resumed = alice
+                .manager
+                .seal_location_driven(&group, &fix, DriveMode::FinishOnly, latch.epoch())
+                .await
+                .expect("answered");
+            assert!(matches!(
+                resumed.seal,
+                LocationSeal::Sealed {
+                    publish: LocationPublish::Accepted,
+                    ..
+                }
+            ));
+            assert_eq!(relay.offers() - offered, frames + 1);
+        }
+    }
+
+    /// A stop that lands while the relay's handshake is under way sends
+    /// nothing once it completes. A stop once another relay has the location
+    /// leaves that send told as it is, and the slow relay is sent nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_a_relay_is_dialled_writes_nothing_to_it() {
+        let fix = LocationMessage::new(48.2, 16.3);
+        for (stopped, taken) in [(false, false), (true, false), (true, true)] {
+            let latch = Arc::new(SendsLatch::default());
+            let alice = device_ended_by(&latch);
+            let (quick, slow) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let mut endpoints = vec![endpoint(&slow)];
+            if taken {
+                endpoints.push(endpoint(&quick));
+            }
+            let mut d = alice.manager.host().drive().await.expect("a hold");
+            let (group, _unread) = d
+                .create_group(circle_request_at(ROUTING, &endpoints, vec![]))
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"));
+            row(&alice.manager, &group, ROUTING);
+            crate::relay::fanout::reroute(&**d, alice.manager.host(), &[], &group);
+            drop(d);
+            alice
+                .manager
+                .host()
+                .send_pool()
+                .close_when_idle(crate::relay::send_pool::CloseUntil::Closed)
+                .await;
+            let (connects, held) = tokio::sync::watch::channel(false);
+            slow.hold_dials(held);
+            let (answer, reached) = answers_when_told(&quick, || Verdict::Keep);
+            let offered = slow.offers();
+
+            let (answered, ()) = tokio::join!(
+                alice.manager.seal_location_driven(
+                    &group,
+                    &fix,
+                    DriveMode::FinishOnly,
+                    latch.epoch()
+                ),
+                async {
+                    // The slow relay is being dialled, and the quick one has
+                    // the frame.
+                    while alice.manager.drive_pool().get_relay_status().await.len()
+                        < endpoints.len()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    if taken {
+                        written(reached).await;
+                    }
+                    if stopped {
+                        latch.end();
+                    }
+                    connects.send_replace(true);
+                    answer.send_replace(true);
+                }
+            );
+
+            let answered = answered.expect("answered");
+            assert_eq!(slow.offers() - offered, usize::from(!stopped));
+            if stopped && !taken {
+                assert!(matches!(answered.seal, LocationSeal::Stopped));
+            } else {
+                assert!(matches!(
+                    answered.seal,
+                    LocationSeal::Sealed {
+                        publish: LocationPublish::Accepted,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     // ---------- A leave carried on ----------
@@ -12125,7 +12287,7 @@ mod receive_tests {
         let fix = LocationMessage::new(48.2, 16.3);
         let sent = alice
             .manager
-            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .seal_location_driven(&group, &fix, DriveMode::Full, 0)
             .await
             .expect("answered");
         assert!(
@@ -12848,7 +13010,7 @@ mod receive_tests {
         let fix = LocationMessage::new(48.2, 16.3);
         let sealed = bob
             .manager
-            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .seal_location_driven(&group, &fix, DriveMode::Full, 0)
             .await;
         assert!(sealed.is_err(), "nothing is sealed for relays not recorded");
 
@@ -12859,7 +13021,7 @@ mod receive_tests {
         assert!(ledger(&bob.manager).contains(&MOVED.to_owned()));
         let sealed = bob
             .manager
-            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .seal_location_driven(&group, &fix, DriveMode::Full, 0)
             .await
             .expect("answered");
         assert!(matches!(sealed.seal, LocationSeal::Sealed { .. }));
@@ -12904,7 +13066,7 @@ mod receive_tests {
         let fix = LocationMessage::new(48.2, 16.3);
         let seal = || {
             bob.manager
-                .seal_location_driven(&group, &fix, DriveMode::Full)
+                .seal_location_driven(&group, &fix, DriveMode::Full, 0)
         };
 
         let sealed = seal().await.expect("answered");
@@ -12949,6 +13111,7 @@ mod receive_tests {
                 &group,
                 &LocationMessage::new(48.2, 16.3),
                 DriveMode::FinishOnly,
+                0,
             )
             .await
             .expect("answered");
@@ -14896,7 +15059,12 @@ mod receive_tests {
 
         let sealed = alice
             .manager
-            .seal_location_driven(&group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .seal_location_driven(
+                &group,
+                &LocationMessage::new(48.2, 16.3),
+                DriveMode::Full,
+                0,
+            )
             .await;
 
         assert_eq!(messages(&relay).len(), before);
@@ -15097,7 +15265,7 @@ mod receive_tests {
     async fn shares(device: &Device, group: &GroupId) -> bool {
         device
             .manager
-            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full, 0)
             .await
             .is_ok_and(|sent| matches!(sent.seal, LocationSeal::Sealed { .. }))
     }
@@ -15939,7 +16107,12 @@ mod receive_tests {
             fails(true);
             let sent = alice
                 .manager
-                .seal_location_driven(&group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+                .seal_location_driven(
+                    &group,
+                    &LocationMessage::new(48.2, 16.3),
+                    DriveMode::Full,
+                    0,
+                )
                 .await;
             fails(false);
 
@@ -17151,7 +17324,12 @@ mod receive_tests {
         relay.on_publish(|_| Verdict::HangUp);
         let sealed = bob
             .manager
-            .seal_location_driven(&group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .seal_location_driven(
+                &group,
+                &LocationMessage::new(48.2, 16.3),
+                DriveMode::Full,
+                0,
+            )
             .await
             .expect("answered");
         assert!(
@@ -17329,13 +17507,13 @@ mod receive_tests {
     async fn seals(device: &Device, group: &GroupId) -> bool {
         let sealed = device
             .manager
-            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), DriveMode::Full, 0)
             .await
             .expect("answered");
         match sealed.seal {
             LocationSeal::Sealed { .. } => true,
             LocationSeal::Deferred(SendHeld::StoredInput) => false,
-            LocationSeal::Deferred(_) => panic!("held by something else"),
+            LocationSeal::Deferred(_) | LocationSeal::Stopped => panic!("held by something else"),
         }
     }
 
@@ -22085,6 +22263,7 @@ mod tests {
                 &tp.mls_group_id,
                 &LocationMessage::new(48.85, 2.35),
                 DriveMode::Full,
+                0,
             )
             .await
             .expect("answered");
@@ -22283,7 +22462,7 @@ mod tests {
 
             let _answered = tp
                 .alice
-                .seal_location_driven(&tp.mls_group_id, &LocationMessage::new(1.0, 2.0), mode)
+                .seal_location_driven(&tp.mls_group_id, &LocationMessage::new(1.0, 2.0), mode, 0)
                 .await
                 .expect("answered");
 
