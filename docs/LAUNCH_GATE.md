@@ -680,13 +680,14 @@ as final.
 ### The app's XCTest bundle (RunnerTests)
 
 The legs drive the app from outside and read its semantics, which need no
-frame and no scene wiring. After them, on the same booted `iPhone 17`
-simulator, the workflow builds `haven/ios/RunnerTests`
-(`xcodebuild build-for-testing`, the scheme's Debug test configuration, derived
-data of its own so it cannot touch the Release-native candidate) and runs it
+frame and no scene wiring. On the same booted `iPhone 17` simulator the
+workflow builds `haven/ios/RunnerTests` before the legs ("The host settles
+first" below; `xcodebuild build-for-testing`, the scheme's Debug test
+configuration, derived data of its own, while the legs launch a copy of the
+candidate no build writes to), and runs it after them
 (`xcodebuild test-without-building -only-testing:RunnerTests`) with the legs'
 install and the simulator keychain removed first, so the test host starts as a
-fresh install. It proves what UIKit wires and only a run shows:
+fresh install. The legs run even when that build fails. The bundle proves what UIKit wires and only a run shows:
 
 | Test | Proves |
 |---|---|
@@ -905,7 +906,9 @@ within the settle window; and the termination records the simulator's unified
 log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
 code, explanation and watchdog event), as fixed phrases with no pid, identity
-or UUID. The `sample` and the log read are each bounded at 25 s, plus a 2 s
+or UUID; records that name only XCTest's own runner bundle, which every test
+installs and ends, are left out. Every leg also notes the host's load averages
+just before its test. The `sample` and the log read are each bounded at 25 s, plus a 2 s
 kill grace; one cut off there is recorded as still running after 25 s, one that
 exits non-zero by its exit status, and a `sample` that exits 0 having written
 nothing as such, so a read that never finished reads apart from a refusal;
@@ -939,6 +942,20 @@ app`. In 350 gate jobs with a verdict, 11 launches ended so (7 of about 1,042
 of the candidate, 3 of 247 of v0.1.19, 1 of 46 of v0.1.20), none with a crash
 report. No build stands out, so the simulator or its host is likely at fault;
 that is not proven.
+
+**The host settles first.** A simulator that has just booted keeps the 3-core
+runner busy for a long time: its 1-minute load reached 300 to 700 and took 670,
+813 and about 1180 s to fall below 12 in the three jobs that waited for it.
+Test runs of the two released builds were timed in throwaway jobs (27 and 28
+December 2026): of the 42 with a peak load above 400, 8 took 150 s or more
+(up to 439 s) and one of those ended in this failure; of the 90 at 400 or
+below none took longer than 105 s and none failed. So the job builds the
+RunnerTests bundle, work it does anyway, between the boot and the legs, which
+used to start at once. That gives the host the build's length, usually about 17
+minutes and 7.6 at the shortest of 177 builds; nothing waits for the load
+itself, which every leg notes. That the failure is the slowness's far end is
+likely, not proven: job 161348729179 ended so again on 27 December 2026, before
+this order.
 
 When such a leg has no crash report and the app's process is still there, the
 runner asks the simulator once, for at most 25 s and a 2 s kill grace, to launch

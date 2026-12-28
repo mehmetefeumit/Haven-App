@@ -2478,8 +2478,11 @@ up"). The leg's notes say what happened to each read: `sample was still
 running after 25 s`, `sample exited <status>` or `sample wrote nothing`, and
 `the simulator's log was still being read after 25 s` or `the simulator's log
 read exited <status>`. Both reads still running at their bound point at the
-simulator host rather than the app, which is a hint and changes no class. No
-root cause is established.
+simulator host rather than the app, which is a hint and changes no class. The
+likely cause is a host still busy with the simulator's boot, so the legs start
+only after the RunnerTests build has given it time (docs/LAUNCH_GATE.md "A
+launch that never came up"); `leg <leg>: host load before <test>: …` says how
+busy it was. A failure at a load below about 100 speaks against that cause.
 
 ## Failure mode 28 — `e2e-relay-management`'s status target is red
 
