@@ -962,6 +962,7 @@ async fn a_sole_admins_leave_ends_at_once_when_every_other_member_has_left() {
     device.time.pass(Duration::from_secs(5));
     assert!(device.still_lists_the_leaver().await, "premise");
     assert_eq!(device.leaves().await, LeaveStatus::Completed);
+    assert!(!device.me.host.gate().marks_leave(&device.group));
 }
 
 /// The member a leave was to hand the circle to leaves while it waits: what

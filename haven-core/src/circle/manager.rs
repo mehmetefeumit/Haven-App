@@ -2507,6 +2507,7 @@ impl CircleManager {
             return Ok(false);
         }
         self.storage.clear_leave_intent(group_id)?;
+        self.host.gate().forget_leave(group_id);
         Ok(true)
     }
 
@@ -5562,6 +5563,7 @@ impl CircleManager {
                 && successor.is_some_and(|successor| !Self::hand_over_stands(d, group, &successor))
             {
                 let _ = self.storage.clear_leave_intent(group);
+                self.host.gate().forget_leave(group);
             }
             asked
         };
@@ -6759,6 +6761,7 @@ impl CircleRows for CircleManager {
         self.storage
             .delete_left_circle(group, true)
             .map_err(|_| RowsUnread)?;
+        self.host.gate().forget_leave(group);
         // Every routing id the circle held is now no one's: the session's
         // follow stops listening for each.
         self.wake_routing_follow();
@@ -10296,6 +10299,7 @@ mod send_tests {
             !leaving(&alice.manager, &group),
             "the refused leave stayed marked"
         );
+        assert!(!alice.manager.host.gate().marks_leave(&group));
         assert_eq!(kept(&alice.manager, &group), None);
 
         allow_writes_to(&alice.manager, "asked_changes");

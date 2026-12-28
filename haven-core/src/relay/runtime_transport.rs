@@ -496,6 +496,17 @@ impl PublishGate {
         locked(&self.leave_commits).insert(group.clone(), None);
     }
 
+    /// Drops what [`Self::press_leave`] marked: the leave of `group` ended.
+    pub fn forget_leave(&self, group: &GroupId) {
+        locked(&self.leave_commits).remove(group);
+    }
+
+    /// Whether a leave of `group` is marked, whatever it has let through.
+    #[cfg(test)]
+    pub(crate) fn marks_leave(&self, group: &GroupId) -> bool {
+        locked(&self.leave_commits).contains_key(group)
+    }
+
     /// Whether the commit `id` of `group` is the one [`Self::press_leave`]
     /// let through: the first asked about in a hold that may send. One made
     /// again after it is paced.
