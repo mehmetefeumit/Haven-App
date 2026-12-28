@@ -1,0 +1,16 @@
+# EXPERIMENT, never merge: the ios-location batch alone, on one Mac.
+name: Drill ios-location
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-ios-loc-drill*']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  e2e-ios-location:
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-location
+      job_cap: 322
