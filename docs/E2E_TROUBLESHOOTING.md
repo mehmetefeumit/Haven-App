@@ -29,6 +29,8 @@ what keeps that true).
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
 | `e2e-ios-batches.yml` (`ios-core`) | the lanes of `e2e-ios.yml` again, in one job on one simulator: `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path, with a proven reset between them (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` | as `e2e-ios.yml`, started and stopped per lane; none for the mirror |
 | `e2e-ios-batches.yml` (`ios-location`) | the lanes of `e2e-ios-auth-tier.yml` and `e2e-ios-real-gps.yml` again, in one job on one simulator, in that order (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives them with `run-b7-ios-auth-tier.sh` and `run-b4-ios-real-gps.sh` | the host-native relay, started and stopped per lane |
+| `e2e-ios-batches.yml` (`ios-profile`) | the iOS lane of `e2e-profile.yml` again, in a job of its own (failure mode 35), built for both simulator architectures | `ios-batch.sh`, which drives it with `run-ios-sim-scenario.sh` | host-native: the circle relay, the three profile relays (`:7778`–`:7780`) and both `local-blossom` servers, started and stopped by the lane |
+| `e2e-ios-batches.yml` (`ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync`, `ios-bgp-when-in-use-poll`) | the legs of `e2e-ios-background-publish.yml` again, one job each (failure modes 17 and 35); the system's own lines about the app are kept and scanned as well (`sim-lifecycle.log`) | `ios-batch.sh`, which drives them with `run-ios-bg-publish.sh` | the host-native relay, started and stopped by the lane |
 | `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
@@ -2605,9 +2607,10 @@ its install:
 | `::error::IOS-SIM-LOST: the simulator is '<state>', not Booted …`, rc 1 | a later checkpoint (B7's second tier, or attempt 2) found it dead after an app may have run on it | treat it as a product failure first: an app that kills its own simulator is never re-booted into a green. Read the previous drive's transcript |
 
 In a batch (failure mode 35) a lane has its own first checkpoint, before its
-reset, and B7 and B4 have another after it, for their own build. So the re-boot
-line can appear twice in one lane. `IOS-SIM-LOST` still means that a checkpoint
-had handed the simulator to the lane, so an app of it may have run.
+reset, and B7, B4 and the background-publish legs have another after it, for
+their own build. So the re-boot line can appear twice in one lane.
+`IOS-SIM-LOST` still means that a checkpoint had handed the simulator to the
+lane, so an app of it may have run.
 
 A drive that fails also prints `iOS E2E — the simulator after the failed drive:
 <state>` (`run-ios-sim-scenario.sh`). It is evidence only and decides nothing.
@@ -3079,7 +3082,7 @@ bootstrap is a margin, not a barrier; losing it can only redden the lane.
 the stream's registration; if they do not, the stream was lost some other way —
 start at `dumpsys location`.
 
-## Failure mode 35 — an iOS batch (`E2E iOS (core batch)`, `E2E iOS (location batch)`) is red
+## Failure mode 35 — an iOS batch (`E2E iOS (core batch)`, `(location batch)`, `(profile batch)`, `(background publish batch, …)`) is red
 
 One job runs several lanes, one after another, and a red lane does not stop the
 next. The step `Batch verdict` says which lanes are red, as annotations and as a
@@ -3088,7 +3091,7 @@ the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its nam
 
 | Result | Means | Do |
 |---|---|---|
-| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in its old workflow (`e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
+| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in its old workflow (`e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`, `e2e-profile.yml`, `e2e-ios-background-publish.yml`); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
 | `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict, or the simulator was gone before any app of the lane ran and did not boot again | re-run the job |
 | `harness` | the runner refused its arguments, its environment or a step of its own preparation, such as a grant (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
 | `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |
@@ -3100,6 +3103,13 @@ before its runner sealed the needles, or stopped in its own build, so the logs
 could not be searched for identifiers and are withheld. The build and the drive
 print to the lane's step as they run, so read that; only the simulator's log and
 the servers' are missing.
+
+**A background-publish leg.** Its four P3 verdicts (`holds`, `leak`,
+`relaunched`, `unproven`) are its runner's and are in its first step's log. The
+table says `product` for all but `holds`, for `unproven` too: `P3 has NO verdict`
+in the log means that nothing was shown about the app. In `sim-lifecycle.log`,
+what comes after the runner's verdict is `ios-batch.sh` ending and removing the
+app.
 
 **A `reset:` line.** Each step of the reset before a lane prints exactly one:
 `done`, `refused (exit N)`, or `could not tell (…)`. For `Haven ended`,

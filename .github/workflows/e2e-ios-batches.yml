@@ -1,7 +1,7 @@
 name: E2E iOS batches
 
 # One macOS job per batch of iOS lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix B,
-# §8.12): one setup, one cold build of the app, one simulator, and the batch's
+# §8.12 to §8.14): one setup, one cold build of the app, one simulator, and the batch's
 # lanes one after another on it. What the lanes are is in the `ios_batches` of
 # tooling/e2e/lanes.json, and what each step does in tooling/e2e/ci/ios-batch.sh;
 # this file holds no lane. Every lane rebuilds the app for its own target and

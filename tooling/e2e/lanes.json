@@ -633,7 +633,7 @@
     },
     {
       "id": "ios-bgp-when-in-use-live-sync",
-      "why": "Background publishing, one leg to a batch: a leg holds the simulator for up to two attempts of 70 minutes, and three of them are over the 360 minutes GitHub allows a job. While .github/workflows/e2e-ios-background-publish.yml still runs beside them, each lane equals its leg there (ios-batch.sh --self-test compares them).",
+      "why": "Background publishing, one leg to a batch: a leg holds the simulator for up to two attempts of 70 minutes, and two of them are over the 360 minutes GitHub allows a job. While .github/workflows/e2e-ios-background-publish.yml still runs beside them, each lane equals its leg there (ios-batch.sh --self-test compares them).",
       "lanes": [
         {
           "id": "ios-bg-publish-when-in-use-live-sync",
@@ -658,7 +658,7 @@
       "lanes": [
         {
           "id": "ios-bg-publish-always-live-sync",
-          "why": "As above, under the same with the Always grant, where the native session shows no indicator.",
+          "why": "As above, under the Always grant, where the native session shows no indicator.",
           "scenario": "integration_test/ios_bg_publish_test.dart",
           "runner": "run-ios-bg-publish.sh",
           "env": {

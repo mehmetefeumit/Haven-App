@@ -537,7 +537,7 @@ Appendix C.6.
 | 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
 | 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
-| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner and its first two batches, `ios-core` and `ios-location`, built beside the old jobs, §8.12 and §8.13) | L |
+| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner and all its batches built beside the old jobs, §8.12 to §8.14) | L |
 | 6 Scheduled / manual | nightly calls the reusables with a filter (its Android half built, §8.10); delete `e2e-live-sync.yml` | S |
 | Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
 
@@ -901,7 +901,7 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 **Only CI can still show** that `log show --start` cuts the window to the second (the unfiltered export is cut at its cap, so its first line is hours of output later than the start, and the filtered one has no line of an app that was not running yet); that a planned step cap really ends a step (none was reached); how a batch reads when a lane is red or a simulator is lost; and whether the times above are typical, since one run is one sample.
 
-**Not in this step:** `ios-location` (§8.13), `ios-profile`, the background-publish legs, `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+**Not in this step:** `ios-location` (§8.13), `ios-profile` and the background-publish legs (§8.14), `ios-build`, E1 and E2, the ledger file, and parity's red drill.
 
 ### 8.13 Phase 5, step 2 as built: `ios-location` (2026-12-28)
 
@@ -927,7 +927,44 @@ The second batch, on the runner of §8.12: `ios-auth-tier` (B7), then `ios-real-
 
 **Only CI can show**, since no Mac was at hand: that `simctl` grants location to Maps on Xcode 27, that the location daemon writes that grant and its reset to the store within the 10 s allowed, that the store file survives `privacy … reset all` (a missing one reads as could not tell, which is red), and that nothing in the store of a fresh simulator already counts as an answer of Maps'. If any of these fails, every lane of both batches is red and undriven, and names it; that is the instrument's fault and no lane's. What is known: the store's path and form, and that a grant to Haven is in it at once, from the auth-tier job of the run above, whose runner prints it. Also open: whether B4's lane passes after B7's on one simulator, and the minutes.
 
-**Not in this step:** `ios-profile`, the background-publish legs, `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+**Not in this step:** `ios-profile` and the background-publish legs (§8.14), `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+
+### 8.14 Phase 5, step 3 as built: `ios-profile` and the background-publish legs (2026-12-28)
+
+The last simulator lanes, on the runner of §8.12, one lane to a batch: `ios-profile` (the public profile and its photo) and `ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync` and `ios-bgp-when-in-use-poll`. `e2e_profile_ios` and `e2e-ios-background-publish` are unchanged and run beside them until parity. None of the four gates a release: a release still requires `E2E Public Profile (Android + iOS) / e2e_profile_ios` (`check_ci_verdict.sh`), and that name moves to the batch in the change that deletes the old lane, not before.
+
+They stay four jobs. The profile lane is alone because a release will require it, so no other lane may hold it up. A background-publish leg may take two attempts of 70 minutes, and two such legs in one job are over GitHub's 360 (B.1(vi)). So these batches share no build and no boot: what they bring is one mechanism to maintain instead of three, not minutes.
+
+| Item | Built | Differs from Appendix B or §8.12, and why |
+|---|---|---|
+| The profile lane's servers | `servers: profile`: the relay, the three relays of the profile pool and both Blossom servers, with the old command's arguments, control ports included. The reset proves all their ports closed and their logs gone; `finish` stages, scans and uploads each log by name | The old scan listed whichever profile relays had left a log. One that is missing here is a file the scan cannot read, so the lane is not a pass |
+| Two architectures | `two_archs: true` on the batch. `plan` leaves `FLUTTER_XCODE_ARCHS=arm64` in the job's environment for every batch but that one, before anything is built; `prebuild` ends with the old job's `lipo` check, word for word. `check_ios_simulator_arch.sh` holds both the old job and the batch to B.7's rules, and every other batch to arm64 | The variable stood in the workflow's own `env:`, which cannot leave it out for one batch; an empty value would reach Xcode as `ARCHS=` |
+| Order | `configure`, boot, `prebuild`, as in every batch. So the first build after the boot is `flutter build`, never `flutter test -d`, whose query the wait at the end of the boot is not shown to cover (§8.12); `render` refuses another order | Both old jobs build before the boot, and the first build after it is their drive's own |
+| Built servers | A verb, `servers`, builds the relay and the recorder, and Blossom for the batch that has it, outside the attempt, as the old jobs do | — |
+| The system's lines about the app | `lifecycle_log: true`: the old jobs' third query (every other process that names the app), cut to its last 16 MiB, scanned under `ios` and kept. It may be empty, and then says so in the old job's words; a line from before the lane makes the lane `unproven`, as in the other two | — |
+| Time to read the log | A lane with no recorder has the time its oracles would have had as well: 720 s in all. `finish`'s bounds still add up to 19.5 minutes under its cap of 20 | The old legs took a median of 3.1 to 3.7 minutes to read the log and up to 7.5 (25 runs each), more than the 360 s of a lane with oracles |
+| The simulator's re-boot | `run-ios-bg-publish.sh` builds and then asks for the simulator before it installs, so its lanes get the fresh checkpoint of §8.13 | A leg can boot twice, 10 minutes at worst, where check 15 of `check_ios_background_publish.sh` prices one in an attempt's 27 minutes around its drive. Those still hold 15 for a cold build, which the attempt no longer makes |
+| Caps | Setup 80 as in §8.12. Profile: 65 for the drive, 66 for stop and finish, 5.4 without a cap: 217. Background publish: 145 or, on the poll path, 139, the same 66 and 5.4: 297 and 291. Attempts keep the old 30, 70 and 67 minutes | B.2 has 135 and 230/230/224, the old jobs' own, which had no cap on their diagnostics or on the servers' build |
+| Old and new compared | §8.12's comparison, for one job of `e2e-profile.yml` and for each leg of the old matrix, plus: the legs are exactly the lanes; the old jobs' own collection and scan steps are now run under the stubs, not read, so a sink list built in a loop is compared as well; the sizes the log is cut to; and the architecture check | — |
+| Who runs them | `e2e-ios-batches-dispatch.yml`, by hand, one batch or all four, once it is on main; `ci.yml` does not call them yet | — |
+
+**The background-publish verdicts** (`holds`, `leak`, `relaunched`, `unproven`) are reached inside the attempt, by `run-ios-bg-publish.sh`: it owns the wire probe that outlives the app, and waits for it, before it returns. The runner's `stop` and `finish` come after, so the relay is up for as long as the probe reads it, and nothing of the runner's touches the simulator before the verdict stands. The self-test compares the command and the environment that runner is given with the old leg's. What changes is around it:
+
+- The simulator is reset inside the first attempt, before the runner starts, which took 12 to 15 s before each lane of `ios-core`'s first run.
+- `finish` ends and removes the app before it reads the log. So the system's lines may end with that; a line about the app that is later than the runner's verdict is the runner's doing.
+- A leg whose P3 is `unproven` is red as `product`, not as `unproven`: its script records every failure of its own as final (`genuine`), and the runner reads that. The leg's log says `P3 has NO verdict` and why; the word in the table only says where to look.
+
+**What else the lanes do differently.** There is no cargo cache (§8.12), and logs that no needles were sealed for are withheld (§8.13).
+
+**Guards.** Checks 15 and 18 of `check_ios_background_publish.sh` (every leg's attempt outlasts its drive's own timeout by what surrounds it; a poll leg exists and runs under While Using) read the old matrix; check 20 holds the lanes of the manifest to both.
+
+**Minutes.** The old profile job took a median of 38.9 minutes (at most 48.1) and the legs 53.9, 54.0 and 55.5 (at most 65.9), 25 green jobs each. The batches do the same work, but for the cold build beside a booted simulator, which in `ios-core`'s first run took about 10 minutes more than before a boot. The profile batch, the only one that still builds two architectures, should take about 50 minutes, the legs 55 to 60 each: 215 to 230 macOS-minutes, estimated, added to every run that has them beside the old jobs, and none saved when those go.
+
+**Goes with the old workflows:** their rows in `compare_with_old_jobs` and in the freeze; their lines in `KNOWN_UNWIRED_LANES` and `e2e_lane_budget.manifest`; the first line of `BOTH_ARCHS` in `check_ios_simulator_arch.sh`; checks 15 and 18's own reading of the old matrix; and the release's required name, which becomes the batch's.
+
+**Only a Mac can show:** that the profile lane's servers and its media port behave under the batch as in the old job; how long the cold build for two architectures takes beside a booted simulator now (it has taken 1597 and 1649 s; the cap is 2100); that the background-publish drive, first launched on a busy host, still reaches its background transition within its own bounds; what the system says of the app in the log of a leg here, `finish`'s own removal included; that four reads of the log fit 720 s; and the minutes.
+
+**Not in this step:** `ios-build`, E2, the ledger file, two background-publish legs in one job (B.1(vi)), and parity's red drill.
 
 ## 9. Measures of success
 
@@ -1762,9 +1799,9 @@ E1 and E2 both remove cold Rust compile time, so their savings overlap and must 
 
 The rule was fixed before the run: adopt if cargo's x86_64 pass takes at least 150 s (it took 344) and the cold build falls by at least 180 s once the two runners' speeds are evened out by their arm64 passes (it fell by 347). The feared full rebuild (the Risk column) did not happen. The last row is one pair, and says nothing either way: a lane's first rebuild varied from 152 to 568 s before E1, over 64 lane jobs.
 
-- *What changed.* `FLUTTER_XCODE_ARCHS: arm64` in the environment of `e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`, `e2e-ios-background-publish.yml` and `e2e-ios-batches.yml`. Flutter hands it to each xcodebuild it runs, so all builds of a job see the same setting. Tests, defines, scans and step caps are as they were. Estimate: about 34 macOS-minutes a run (range 21–45), 293 s for each of the seven old lane jobs, the mean gap inside one run between a lane's cold build and build-check's one-architecture one; less once batches share a cold build.
+- *What changed.* `FLUTTER_XCODE_ARCHS: arm64` in the environment of `e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`, `e2e-ios-background-publish.yml` and `e2e-ios-batches.yml` (there from `plan`, §8.14). Flutter hands it to each xcodebuild it runs, so all builds of a job see the same setting. Tests, defines, scans and step caps are as they were. Estimate: about 34 macOS-minutes a run (range 21–45), 293 s for each of the seven old lane jobs, the mean gap inside one run between a lane's cold build and build-check's one-architecture one; less once batches share a cold build.
 - *What keeps x86_64.* `e2e_profile_ios` still builds both, and a step after its pre-build fails unless the Rust static library, the framework linked from it and the app's `Runner` and `Runner.debug.dylib` each hold both (`lipo -verify_arch`). It is the only place left that compiles or links `x86_64-apple-ios`: `cross-check.yml` checks `aarch64-apple-darwin` and `aarch64-apple-ios`, and build-check, the launch gate and TestFlight are arm64. The manual `e2e-live-sync.yml` runs `e2e-ios.yml` without the profile lane, so it no longer compiles x86_64, while every `ci.yml` run does; it goes with that workflow in phase 6. It is the profile lane because a release requires that one and no other simulator E2E lane (B.4). The slice is compiled, never run, as before.
-- *What holds it.* `check_ios_simulator_arch.sh`: exactly one simulator lane builds both, it is the profile one, it runs that step, and the variable is `arm64` and nothing else everywhere else, a batch judged as it runs. When the profile lane moves into a batch, its step and the guard's constant move with it.
+- *What holds it.* `check_ios_simulator_arch.sh`: exactly one simulator lane builds both, it is the profile one, it runs that step, and the variable is `arm64` and nothing else everywhere else, a batch judged as it runs. The profile batch (§8.14) is held to the same until it replaces the old job.
 
 **E2 has not been tried.** In the arm64-only job the crates that are not Haven's were done after 216 s and compress to 468 MB, within the bounds set for trying it (at least 180 s, at most 700 MB); whether one main run's saves would then fit the 10 GB store is not measured.
 
