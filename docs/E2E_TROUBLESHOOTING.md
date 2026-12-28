@@ -2606,8 +2606,11 @@ its install:
 
 In a batch (failure mode 35) a lane has its own first checkpoint, before its
 reset, and B7 and B4 have another after it, for their own build. So the re-boot
-line can appear twice in one lane. `IOS-SIM-LOST` still means that a checkpoint
-had handed the simulator to the lane, so an app of it may have run.
+line can appear twice in one lane. `IOS-SIM-LOST` still means that an app may
+have run since a checkpoint handed the simulator over, but not always this
+lane's: if the state could not be read at the end of the lane before
+(`IOS-SIM-UNREAD`), a loss shows at this lane's first checkpoint, before its
+reset. This lane is then `infra`, and the lane before is the one to look at.
 
 A drive that fails also prints `iOS E2E — the simulator after the failed drive:
 <state>` (`run-ios-sim-scenario.sh`). It is evidence only and decides nothing.
@@ -3095,9 +3098,11 @@ the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its nam
 | `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, an oracle or the scan could not see, or the simulator's log was not read whole (below): its code is in the line | the drive's transcript, or the oracle's own message |
 | `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`); "it left no result" is a third step that was killed, at its 20-minute cap or with the job | what stopped it; then re-run the job |
 
-**`NOT_SCANNED.txt` alone in a lane's directory**: every attempt was killed
-before its runner sealed the needles, or stopped in its own build, so the logs
-could not be searched for identifiers and are withheld. The build and the drive
+**`NOT_SCANNED.txt` alone in a lane's directory**: the logs could not be
+searched for identifiers and are withheld, because the scanner did not work (its
+exit 2 is in the lane's third step) or its needles could not be sealed. That no
+attempt sealed any is not enough: `finish` then seals what the test declared, or
+the constants, and keeps the logs if they are clean. The build and the drive
 print to the lane's step as they run, so read that; only the simulator's log and
 the servers' are missing.
 
