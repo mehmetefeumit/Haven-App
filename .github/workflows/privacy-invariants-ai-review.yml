@@ -502,12 +502,13 @@ jobs:
           post() {
             local existing
             # `--paginate` applies `--jq` per page, so this can emit one id per
-            # page; take the first. `.body != null` because a comment body can
+            # page; take the first (`sed`, not `head`, whose early exit would
+            # fail `gh`). `.body != null` because a comment body can
             # legitimately be null and `startswith` would abort on it.
             existing="$(gh api --paginate \
               "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
               --jq "[.[] | select(.body != null and (.body | startswith(\"${marker}\"))) | .id] | first // empty" \
-              | head -n1)"
+              | sed -n 1p)"
             local payload
             payload="$(jq -n --rawfile body "${REPORT}" '{body: $body}')"
             if [ -n "${existing}" ]; then

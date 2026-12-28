@@ -1270,8 +1270,8 @@ a plain line no threadtime header covers'
   # cannot be run here, so the guard is static: no bash-4-only construct
   # anywhere in this file (its own definition line excepted).
   ran=$(( ran + 1 ))
-  if grep -vF 'LOGSCAN_GATE_BASH4_ONLY_RE=' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#' \
-       | grep -qE "${LOGSCAN_GATE_BASH4_ONLY_RE}"; then
+  if grep -qE "${LOGSCAN_GATE_BASH4_ONLY_RE}" \
+       <<<"$(grep -vF 'LOGSCAN_GATE_BASH4_ONLY_RE=' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#')"; then
     echo "SELF-TEST FAIL (bash 3.2): a bash-4-only construct is in this file (the constructs are listed at the regex definition); macOS's /bin/bash cannot run it" >&2
     fail=1
   fi

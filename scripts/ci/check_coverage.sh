@@ -359,7 +359,7 @@ stack_flutter() {
   # on a number it knows it cannot measure is a gate that teaches --no-verify,
   # and a `--repin` taken from one would write floors CI cannot satisfy.
   local have advisory=0
-  have="$(flutter --version 2>/dev/null | awk '/^Flutter /{print $2; exit}')"
+  have="$(flutter --version 2>/dev/null | awk '/^Flutter / && !n++ {print $2}')"
   if [ -z "$have" ]; then
     advisory=1
     warn "could not determine the local Flutter version — treating coverage percentages as advisory."

@@ -1213,7 +1213,7 @@ check_relaunch_region() { # <HavenSLCHandler.swift>
     grep -qF 'triggerDartCatchup()' <<<"$visit_body" ||
       lfail "didVisit no longer routes through triggerDartCatchup() — the visit wake must reuse the receive-only runCatchup channel, never a new path"
   fi
-  if code_view "$slc" | grep -qE 'didVisit +([A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+) *:|\.(arrivalDate|departureDate)\b'; then
+  if grep -qE 'didVisit +([A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+) *:|\.(arrivalDate|departureDate)\b' <<<"$(code_view "$slc")"; then
     lfail "HavenSLCHandler names the visit or reads its arrival or departure — a visit is where and when the user stopped, and nothing here needs more than the fact that one arrived"
   fi
 
@@ -2354,7 +2354,7 @@ check_appdelegate_relaunch() { # <Runner dir>
 
   # No second derivation.
   if grep -qE '\.location\]' <<<"$view" ||
-    sed -E 's/didFinishLaunchingWithOptions:? launchOptions//g' <<<"$view" | grep -qF 'launchOptions'; then
+    grep -qF 'launchOptions' <<<"$(sed -E 's/didFinishLaunchingWithOptions:? launchOptions//g' <<<"$view")"; then
     lfail "AppDelegate reads launchOptions — a location launch is noteLocationLaunch()'s rule alone, and a second derivation beside it decides the same fact twice"
   fi
 
