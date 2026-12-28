@@ -1,0 +1,194 @@
+name: E2E iOS batches
+
+# One macOS job per batch of iOS lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix B,
+# §8.12): one setup, one cold build of the app, one simulator, and the batch's
+# lanes one after another on it. What the lanes are is in the `ios_batches` of
+# tooling/e2e/lanes.json, and what each step does in tooling/e2e/ci/ios-batch.sh;
+# this file holds no lane. Every lane rebuilds the app for its own target and
+# defines, as `flutter test` does, so what a batch shares is the warm build.
+#
+# The lanes run in up to three fixed slots, because a step cannot be generated.
+# A red lane never stops the next one; the last step says which lanes are red.
+#
+# The guards that read lane workflows as text read `ios-batch.sh render`'s copy
+# of this file, one job per batch with every slot's caps and commands written
+# in (scripts/ci/lib/lane_render.sh). render refuses the file unless the slots
+# and everything after them are exactly the text it knows, so a change here is
+# a change there.
+#
+# The name is temporary: e2e-ios.yml runs beside it until the parity runs are
+# in, and then this file takes its name.
+
+on:
+  workflow_call:
+    inputs:
+      batch:
+        description: The batch's id in tooling/e2e/lanes.json
+        type: string
+        required: true
+      job_cap:
+        description: >-
+          The job's cap in minutes. check_e2e_step_timeout_ordering.sh holds it
+          to the sum of the batch's step caps.
+        type: number
+        required: true
+
+jobs:
+  batch:
+    name: batch
+    runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
+    # The capless steps are e2e-ios.yml's own, so its measurement stands for them.
+    # job-uncapped-minutes: 5.4 (210 runs of e2e-ios.yml, worst 29548776682)
+    timeout-minutes: ${{ inputs.job_cap }}
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      HAVEN_BATCH: ${{ inputs.batch }}
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Plan the batch
+        id: plan
+        run: bash tooling/e2e/ci/ios-batch.sh plan "${HAVEN_BATCH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios-sim
+
+      # No cargo cache: e2e-ios.yml's is keyed by its job and cannot be read
+      # here, a hit saves 90 s, and the store is already over its size.
+      - name: Build the runtime log scanner
+        timeout-minutes: 10
+        run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
+
+      # Every lane's attempt starts its own relays and recorder; built here, so
+      # that the first one does not pay for them out of its own time.
+      - name: Build the relay and the recorder
+        timeout-minutes: 20
+        run: cargo build --release --manifest-path tooling/e2e/local-relay/Cargo.toml
+
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
+      - name: Get Flutter dependencies
+        working-directory: haven
+        run: flutter pub get
+
+      - name: Boot iOS simulator
+        id: sim
+        timeout-minutes: 15
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+
+      # Outside the attempts, for the reason prebuild-ios-app.sh gives, but after
+      # the boot: the host is overloaded for 11 to 20 minutes from then, and an
+      # app launched into that can take minutes to come up. The cap clears the
+      # worst cold build measured beside a simulator, 1649 s.
+      - name: Pre-build the iOS app
+        id: prebuild
+        timeout-minutes: 35
+        run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"
+
+      # The slots. The retry step re-runs a lane only on the one launch stall
+      # its runner admits (ios-flake-lib.sh), as in every iOS lane.
+      - name: Lane 1 — ${{ steps.plan.outputs.lane1 }}
+        id: lane1
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && steps.plan.outputs.lane1 != '' }}
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.lane1_step_cap) }}
+        env:
+          HAVEN_LANE: ${{ steps.plan.outputs.lane1 }}
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: ${{ steps.plan.outputs.lane1_attempt }}
+          max_attempts: 2
+          command: bash tooling/e2e/ci/ios-batch.sh attempt "${HAVEN_LANE}" "${{ steps.sim.outputs.udid }}"
+
+      - name: Lane 1 — stop its servers
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/ios-batch.sh stop
+
+      - name: Lane 1 — oracles, diagnostics, scan, stage
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane1 }}" "${{ steps.lane1.outcome }}"
+
+      - name: Lane 2 — ${{ steps.plan.outputs.lane2 }}
+        id: lane2
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && steps.plan.outputs.lane2 != '' }}
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.lane2_step_cap) }}
+        env:
+          HAVEN_LANE: ${{ steps.plan.outputs.lane2 }}
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: ${{ steps.plan.outputs.lane2_attempt }}
+          max_attempts: 2
+          command: bash tooling/e2e/ci/ios-batch.sh attempt "${HAVEN_LANE}" "${{ steps.sim.outputs.udid }}"
+
+      - name: Lane 2 — stop its servers
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/ios-batch.sh stop
+
+      - name: Lane 2 — oracles, diagnostics, scan, stage
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane2 }}" "${{ steps.lane2.outcome }}"
+
+      - name: Lane 3 — ${{ steps.plan.outputs.lane3 }}
+        id: lane3
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && steps.plan.outputs.lane3 != '' }}
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.lane3_step_cap) }}
+        env:
+          HAVEN_LANE: ${{ steps.plan.outputs.lane3 }}
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: ${{ steps.plan.outputs.lane3_attempt }}
+          max_attempts: 2
+          command: bash tooling/e2e/ci/ios-batch.sh attempt "${HAVEN_LANE}" "${{ steps.sim.outputs.udid }}"
+
+      - name: Lane 3 — stop its servers
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/ios-batch.sh stop
+
+      - name: Lane 3 — oracles, diagnostics, scan, stage
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane3 }}" "${{ steps.lane3.outcome }}"
+
+      # What each finish staged after its own scan, and nothing else.
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ inputs.batch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lanes/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Discard needle manifests
+        if: always()
+        run: rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
+
+      - name: Batch verdict
+        if: always()
+        run: bash tooling/e2e/ci/ios-batch.sh verdict "${HAVEN_BATCH}"

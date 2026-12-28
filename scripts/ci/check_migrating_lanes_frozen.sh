@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # CI guard: while a lane runs both in its old workflow and as a row of
-# tooling/e2e/lanes.json (phase 4's parity, docs/CI_RESTRUCTURE_PLAN.md C.6),
-# the old workflow file does not change.
+# tooling/e2e/lanes.json (the parity of phases 4 and 5,
+# docs/CI_RESTRUCTURE_PLAN.md C.6), the old workflow file does not change. A
+# row is one of `.lanes` (Android) or of a batch in `.ios_batches`.
 #
 # The old file is deleted once parity is shown. A capture, sink, oracle or
 # step added to it in the meantime and not to the row would be lost with it,
@@ -40,6 +41,9 @@ clock-skew .github/workflows/e2e-clock-skew.yml retired
 core-live .github/workflows/e2e-android.yml 26e82923994b81f2e9391e91c0547287bfdbf05407dafce598f61452621178b0
 core-poll .github/workflows/e2e-android.yml 26e82923994b81f2e9391e91c0547287bfdbf05407dafce598f61452621178b0
 fgs-publish .github/workflows/e2e-fgs-publish.yml 16d69aaf1ba3806922dd24dcada4bb3be3262c7cc0d484c4f8ddf172fb934aee
+ios-bg-mirror .github/workflows/e2e-ios.yml f5a0df42e7d580829da47ad6581bad8c3f3391fd79a28b233744c8afb578cc26
+ios-core-live .github/workflows/e2e-ios.yml f5a0df42e7d580829da47ad6581bad8c3f3391fd79a28b233744c8afb578cc26
+ios-core-poll .github/workflows/e2e-ios.yml f5a0df42e7d580829da47ad6581bad8c3f3391fd79a28b233744c8afb578cc26
 integration .github/workflows/e2e-integration.yml e85aadc1739b537be1e4fdc090108100a88861042175750def370a4787a4a204
 kp-rotation .github/workflows/e2e-kp-rotation.yml 1b6d371b4b0a391105ce21eff99da4cb6712a128b5555b6e0d98206b3534852b
 location-provider-toggle .github/workflows/e2e-location-provider-toggle.yml d31f72593104d68d9d89d9a8e162787d99bebc8f3ca534f0681736cc2d117046
@@ -56,7 +60,7 @@ resume-stop .github/workflows/e2e-android-resume.yml fdf8183b27a319a168d28af1357
 # check <root> <frozen table>
 check() {
   local root="$1" table="$2" fail=0 ids id path pin got names name used
-  if ! ids="$(jq -r 'if (.lanes | type) == "array" then .lanes[].id else error("no lanes") end' "${root}/tooling/e2e/lanes.json" 2>/dev/null)"; then
+  if ! ids="$(jq -r 'if (.lanes | type) == "array" then .lanes[].id, .ios_batches[]?.lanes[].id else error("no lanes") end' "${root}/tooling/e2e/lanes.json" 2>/dev/null)"; then
     echo "FAIL the lane manifest is missing or unreadable: ${root}/tooling/e2e/lanes.json" >&2
     return 1
   fi
@@ -83,7 +87,7 @@ check() {
     else
       got="$(sha256sum "${root}/${path}" | cut -d' ' -f1)"
       if [[ "${got}" != "${pin}" ]]; then
-        echo "FAIL F1 ${path} changed while lane ${id} migrates: mirror the change in its lanes.json row and lane.sh, then pin ${got}" >&2
+        echo "FAIL F1 ${path} changed while lane ${id} migrates: mirror the change in its lanes.json row and lane.sh (an iOS lane: ios-batch.sh), then pin ${got}" >&2
         fail=1
       fi
     fi
@@ -144,6 +148,10 @@ self_test() {
   fixture unpinned old new
   _case "a row with no frozen old workflow fails" 1 "F3" "${tmp}/unpinned" "${table}"
 
+  fixture unpinnedios old
+  jq '.ios_batches = [{id: "b", lanes: [{id: "ios-new"}]}]' "${tmp}/unpinned/tooling/e2e/lanes.json" > "${tmp}/unpinnedios/tooling/e2e/lanes.json"
+  _case "an iOS batch's lane with no frozen old workflow fails" 1 "F3 lane ios-new" "${tmp}/unpinnedios" "${table}"
+
   fixture new old new
   printf '      # run-new.sh is described here only\n' > "${tmp}/new/.github/workflows/e2e-other.yml"
   _case "a lane that never had an old workflow passes" 0 - "${tmp}/new" "${table}"$'\nnew - new'
@@ -165,11 +173,11 @@ self_test() {
   rm "${tmp}/nomanifest/tooling/e2e/lanes.json"
   _case "no readable manifest fails" 1 "unreadable" "${tmp}/nomanifest" "${table}"
 
-  if ((failures > 0 || cases != 11)); then
-    echo "check_migrating_lanes_frozen.sh: self-test FAILED (${failures} failed, ${cases} of 11 cases ran)" >&2
+  if ((failures > 0 || cases != 12)); then
+    echo "check_migrating_lanes_frozen.sh: self-test FAILED (${failures} failed, ${cases} of 12 cases ran)" >&2
     return 1
   fi
-  echo "check_migrating_lanes_frozen.sh: self-test passed (${cases}/${cases}: an unchanged pinned file, a deleted one marked retired and a lane marked new that no workflow names pass; an edited one, one deleted unmarked or marked but present, a pinned lane with no row, a row with no pin, a lane marked new that a workflow still runs and an unreadable manifest each fail)."
+  echo "check_migrating_lanes_frozen.sh: self-test passed (${cases}/${cases}: an unchanged pinned file, a deleted one marked retired and a lane marked new that no workflow names pass; an edited one, one deleted unmarked or marked but present, a pinned lane with no row, a row of either kind with no pin, a lane marked new that a workflow still runs and an unreadable manifest each fail)."
 }
 
 command -v jq >/dev/null || { echo "check_migrating_lanes_frozen.sh: jq is required" >&2; exit 2; }

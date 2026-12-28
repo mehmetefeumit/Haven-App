@@ -3,7 +3,7 @@
 # The recording proxy of a core lane, and the oracles that judge its journal:
 # one text for the Android lanes (lane.sh) and the iOS batches (ios-batch.sh),
 # so the two platforms cannot come to judge the wire differently. Sourced,
-# never run; both callers' --self-test covers it. Written for bash 3.2 (the
+# never run; the self-tests of both callers cover it. Written for bash 3.2 (the
 # Macs' /bin/bash).
 #
 # A caller provides `oracle_bounded <command...>`, which runs an oracle with

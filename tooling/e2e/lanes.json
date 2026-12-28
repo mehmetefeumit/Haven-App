@@ -520,5 +520,58 @@
       "release_gate": true,
       "nightly": false
     }
+  ],
+  "ios_batches": [
+    {
+      "id": "ios-core",
+      "why": "The iOS lanes that grant the app nothing: one macOS job builds the app once and drives them in this order on one simulator, tooling/e2e/ci/ios-batch.sh (docs/CI_RESTRUCTURE_PLAN.md Appendix B). While .github/workflows/e2e-ios.yml still runs beside them, each lane equals its step there (ios-batch.sh --self-test compares them).",
+      "lanes": [
+        {
+          "id": "ios-core-poll",
+          "why": "e2e-ios.yml's e2e_combined on the poll receive path. First, because the cold build is made for its defines.",
+          "scenario": "integration_test/e2e/e2e_combined.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7788",
+            "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
+            "HAVEN_E2E_GATED_INBOX_RELAY": "ws://localhost:7790",
+            "HAVEN_E2E_GATED_STORE_PROBE": "ws://localhost:7791",
+            "HAVEN_E2E_DISCOVERY_RELAY": "ws://localhost:7792",
+            "HAVEN_E2E_NO_BACKGROUND": "true",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "recorder": true,
+          "attempt_min": 30
+        },
+        {
+          "id": "ios-bg-mirror",
+          "why": "The background-refresh mirror and the Swift teardown channels, which e2e-ios.yml drove once per receive path although this target compiles the engine out of both. It starts no relay: its two relay defines are the old step's, and nothing dials them. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
+          "scenario": "integration_test/ios_bg_mirror_test.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7788",
+            "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "recorder": false,
+          "drive_floor": 4,
+          "attempt_min": 20
+        },
+        {
+          "id": "ios-core-live",
+          "why": "e2e-ios.yml's e2e_combined with the live-sync engine compiled in, and the live-sync scenarios on top.",
+          "scenario": "integration_test/e2e/e2e_combined.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7788",
+            "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
+            "HAVEN_E2E_GATED_INBOX_RELAY": "ws://localhost:7790",
+            "HAVEN_E2E_GATED_STORE_PROBE": "ws://localhost:7791",
+            "HAVEN_E2E_DISCOVERY_RELAY": "ws://localhost:7792",
+            "HAVEN_E2E_NO_BACKGROUND": "true",
+            "HAVEN_LIVE_SYNC": "true"
+          },
+          "recorder": true,
+          "attempt_min": 45
+        }
+      ]
+    }
   ]
 }

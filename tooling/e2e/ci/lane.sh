@@ -1202,8 +1202,8 @@ cmd_teardown() {
 self_test() {
   local fails=0 n=0 frozen migrating
   # The migrating rows and their old workflows, from the guard that freezes
-  # those files; COMPARED cases run for each.
-  frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
+  # those files; COMPARED cases run for each. Its iOS rows are ios-batch.sh's.
+  frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f && !/^ios-/' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=11
   local -r SELF_TEST_CASES=$(( 291 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
