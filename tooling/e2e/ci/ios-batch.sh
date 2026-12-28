@@ -768,7 +768,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=165
+  readonly SELF_TEST_CASES=166
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1055,6 +1055,7 @@ ROWS
 
   fresh
   says "a log that was cut off is said to be" 1 "was cut off:" slot ios-core-poll FAKE_LOG=hang
+  is "a read that used the budget up leaves none for the next" 1 "$(calls '^log show' | grep -c .)"
   is "and what there is of it is scanned and staged" 1 "$(ls "${tmp}/rt/lanes/ios-core-poll" | grep -c '^sim-')"
   fresh
   quiet ib FAKE_DRIVE=1 FAKE_WORD=retryable attempt ios-core-poll "${UDID}"
