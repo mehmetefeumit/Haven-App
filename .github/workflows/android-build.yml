@@ -10,7 +10,7 @@
 # build-info.json the lane checks before it installs anything: this commit,
 # the row's env, each APK's digest, the Flutter that built them.
 #
-# The shards come from `lane.sh plan` (ci.yml's lane-plan job), never typed.
+# The shards come from `lane.sh plan` (the caller's lane-plan job), never typed.
 # Each shard uploads one artifact, android-apks-shard-<n>, holding one
 # android-apks-<id>/ directory per lane it built; a lane downloads its own
 # shard's only. `overwrite: true`, because a re-run of a failed shard uploads
@@ -99,7 +99,8 @@ jobs:
 
       # `lane.sh plan` refuses a shard that could outgrow this cap, by the
       # arithmetic beside its BUILD_STEP_CAP_SECS, which its self-test holds
-      # equal to this one. The largest shard's worst case is 27.9 min.
+      # equal to this one. The largest shard's worst case is 27.9 min in ci.yml
+      # and 29.7 in e2e-nightly.yml, whose selection fills its shards otherwise.
       - name: Build the shard's APKs
         timeout-minutes: 30
         env:
@@ -111,7 +112,7 @@ jobs:
           bash tooling/e2e/ci/lane.sh build "${RUNNER_TEMP}/apks" ${SHARD_LANES}
 
       - name: Upload the shard's APKs
-        timeout-minutes: 10  # up to ~2.3 GB, as the Gradle set (android-gradle-deps.yml)
+        timeout-minutes: 10  # up to ~2.5 GB, about the Gradle set (android-gradle-deps.yml)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apks-shard-${{ matrix.shard }}

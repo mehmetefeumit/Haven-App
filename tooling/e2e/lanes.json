@@ -334,7 +334,7 @@
       "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
-      "nightly": false
+      "nightly": true
     },
     {
       "id": "relay-management",
@@ -373,7 +373,7 @@
       "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
-      "nightly": false
+      "nightly": true
     },
     {
       "id": "core-poll",
@@ -410,7 +410,7 @@
       "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
-      "nightly": false
+      "nightly": true
     },
     {
       "id": "core-live",
@@ -482,7 +482,7 @@
       "diag_on_pass": true,
       "restore": [],
       "caller": "e2e-android",
-      "release_gate": false,
+      "release_gate": true,
       "nightly": false
     },
     {
@@ -517,7 +517,7 @@
       "diag_on_pass": true,
       "restore": [],
       "caller": "e2e-android",
-      "release_gate": false,
+      "release_gate": true,
       "nightly": false
     }
   ]

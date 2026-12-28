@@ -300,7 +300,8 @@ jobs:
   # here BESIDE its old workflow, and the old one is deleted only after five
   # green main runs side by side and a red drill (clock-skew's is gone,
   # docs/CI_RESTRUCTURE_PLAN.md §8.4). `lane-plan` validates the manifest and
-  # derives every cap.
+  # derives every cap. The rows marked `release_gate` are release gate jobs by
+  # their own legs' names (scripts/ci/check_ci_verdict.sh).
   lane-plan:
     name: Plan the Android lanes
     runs-on: ubuntu-latest

@@ -56,7 +56,7 @@ rollback path, proven for as long as it stays in the tree.
 
 ```bash
 gh run view <run_id>                                   # find the failed job
-gh run download <run_id> -n e2e-android-<run_id> -D /tmp/x   # or e2e-ios-… / e2e-background-catchup-…
+gh run download <run_id> -n e2e-android-<run_id> -D /tmp/x   # or e2e-ios-… / lane-<lane id>-<attempt>
 ```
 
 Then read the **device/driver** logs before the app logs:
@@ -2313,7 +2313,10 @@ that is not `<vMAJOR.MINOR.PATCH> <android|ios|all> <reason>`).
 
 The three jobs of `e2e-profile.yml` — the API-level scenario on Android and
 iOS, and the Android photo UI trip — are release gate jobs
-(`scripts/ci/check_ci_verdict.sh`), with one re-run policy: re-run a job only
+(`scripts/ci/check_ci_verdict.sh`), and so are the two Android ones' copies
+among the manifest-driven lanes, `E2E Android Lanes / lane (profile-android)`
+and `lane (profile-android-ui)`, which run the same runners in their `Drive`
+step. One re-run policy holds for all five: re-run a job only
 when its logs attribute the failure to infrastructure — the photo UI job's verdict rc 3;
 for the two API-level jobs, which print no verdict class, a red step outside
 the drive (an image pull, a host server that never started, Gradle

@@ -214,7 +214,7 @@ unit tier      haven-core suite (stable)   coverage ×3   soak tooling → soak 
                cross-compile Windows/Android   dependency audit ×3
 build tier     android-build ×2 shards  (29 debug APKs)
                debug builds arm64, arm   launch-gate candidate (release APKs)
-device tier    e2e-android: 14 lanes (one matrix)  +  2 profile lanes (own callers)
+device tier    e2e-android: 16 lanes (one matrix; the 2 profile lanes gate a release by name)
                launch gate Android ×2
                e2e-ios batches: ios-core, ios-location, ios-profile, bg-publish ×3
                launch gate iOS      ios-build (device build + Apple cross-check)
@@ -534,7 +534,8 @@ Appendix C.6.
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
 | 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
 | 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first | L |
-| 6 Scheduled / manual | nightly calls the reusables with a filter; delete `e2e-live-sync.yml` | S |
+| 6 Scheduled / manual | nightly calls the reusables with a filter (its Android half built, §8.10); delete `e2e-live-sync.yml` | S |
+| Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
 
 Canaries before the phase that depends on them: whether a re-run of failed
 jobs can read attempt 1's artifacts (phase 4); whether a loaded relay image
@@ -672,7 +673,7 @@ One lane moves first, clock-skew, chosen because it has no oracle, no proxy and 
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
-| Manifest | `tooling/e2e/lanes.json`, schema 1, one row. `lane.sh` validates every rule: a known id that equals the pinned list (below), `env` of `HAVEN_*` strings that declares `HAVEN_LIVE_SYNC` (A.5 row 7's schema rule) and sets none of `lane.sh`'s own (`HAVEN_LOGSCAN*`, `HAVEN_LANE*`: a row may not choose the scanner, turn the scan off or move the lane's paths), APK targets that exist, a runner that exists and is a `run-*.sh`, `{apk:…}` placeholders that name one of the row's APKs, known `infra` and `diag` names, an integer deadline, and no unknown field | Two fields added: `uncapped_measured` (C6's provenance of `uncapped_min`, "33 runs, worst 31507917222", copied from the old workflow's line) and `logs` (the directories `finish` stages). Restricted until their homes exist: `oracles` empty (until §8.7), `logscan_profile` `host` (until §8.9), `release_gate` and `nightly` false, no `defines_extra`, and `drive` exactly one invocation of `argv` alone, because the step cap allows one deadline; relay-management's two invocations bring per-invocation deadlines when it moves. No `drive_env`: a row's `env` is rendered into its job's `env:`, where the lane budget reads a per-lane timeout such as `HAVEN_DRIVE_TIMEOUT`, and a per-drive mapping the rendering did not carry was invisible to it; a lane whose runner reads a variable outside `HAVEN_*` brings it back, rendered into the drive step's `env:`. An argv word holds only `[A-Za-z0-9_./{}:=+,-]`, so the rendered command reads as it runs |
+| Manifest | `tooling/e2e/lanes.json`, schema 1, one row. `lane.sh` validates every rule: a known id that equals the pinned list (below), `env` of `HAVEN_*` strings that declares `HAVEN_LIVE_SYNC` (A.5 row 7's schema rule) and sets none of `lane.sh`'s own (`HAVEN_LOGSCAN*`, `HAVEN_LANE*`: a row may not choose the scanner, turn the scan off or move the lane's paths), APK targets that exist, a runner that exists and is a `run-*.sh`, `{apk:…}` placeholders that name one of the row's APKs, known `infra` and `diag` names, an integer deadline, and no unknown field | Two fields added: `uncapped_measured` (C6's provenance of `uncapped_min`, "33 runs, worst 31507917222", copied from the old workflow's line) and `logs` (the directories `finish` stages). Restricted until their homes exist: `oracles` empty (until §8.7), `logscan_profile` `host` (until §8.9), `release_gate` and `nightly` false (until §8.10), no `defines_extra`, and `drive` exactly one invocation of `argv` alone, because the step cap allows one deadline; relay-management's two invocations bring per-invocation deadlines when it moves. No `drive_env`: a row's `env` is rendered into its job's `env:`, where the lane budget reads a per-lane timeout such as `HAVEN_DRIVE_TIMEOUT`, and a per-drive mapping the rendering did not carry was invisible to it; a lane whose runner reads a variable outside `HAVEN_*` brings it back, rendered into the drive step's `env:`. An argv word holds only `[A-Za-z0-9_./{}:=+,-]`, so the rendered command reads as it runs |
 | `lane.sh` | `plan`, `build`, `flutter-version`, `prepare`, `drive`, `render`, `finish`, `judge`, `discard-needles`, `teardown`, and `--self-test` (110 cases, the count pinned, a registry row in the harness group with its old `repo-guards.yml` step). Caps are derived: step = deadline + 10, job = the template's fixed caps (65, re-added from the workflow text by the self-test) + step + uncapped, rounded up. Clock-skew's come out at 41 and 110, the old workflow's | `--list-oracles` and the dispatch table wait for the first lane with an oracle (§8.9) |
 | Build once | `android-build.yml`: ≤ 2 shards, longest deadline first (superseded by §8.6: by receive path and env); each builds its lanes through `lane.sh build` (G1–G3 hold it: the Gradle guard counts `lane.sh build` as a build site) and uploads `android-apks-shard-<n>` with a `build-info.json` per lane: commit, the row's `env` and its digest, the Flutter version, and every APK's sha256. `prepare` refuses inputs from another commit, env, APK list or digest, and a Flutter other than the build's. A shard whose lanes' `env` differ is refused (superseded by §8.6) | One artifact per shard, not per lane: an upload step cannot loop over a matrix leg's lanes. `build-info.json` records the env the build was handed, not the defines read back from the APK |
 | Scanner | Built, tested and mutation-checked once in rust-check's `logscan-tooling` job, uploaded as `e2e-host-tools`, its sha256 published as a job output (`needs.rust.outputs.scanner_sha256`, outside the artifact it vouches for). `prepare` checks the file against it and installs it at the gate's default path; no lane builds the scanner any more | — |
@@ -803,7 +804,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 | Caps | The largest shard artifact is about 2.3 GB (its APKs were 154-201 MB each in run 51921336231), the size of the Gradle set, so a lane's APK fetch has that set's 7 minutes and the shard's upload its 10. Every derived job cap rises by two minutes: 219, 234, 108 and 118 for the four. The last two are below the old jobs' 109 and 144, which held their builds | — |
 | Comparison with the old files | The old job is found by the runner it calls, since one file holds two. The APKs' order is compared too | — |
 
-**Not expressible yet:** `nightly`. `e2e-nightly.yml` still calls the old integration and relay-management workflows, and must call the lane workflow before those two files go.
+**Not expressible yet:** `nightly` (built since, §8.10).
 
 **What goes, or is counted again, when the three old workflows are deleted**, beside the lists of §8.6 and §8.7: `build-integration-apks.sh`'s `DEFAULT_TARGETS`, with `integration_lane_targets_test.dart`, which holds them to the old drive command; the halves of `run-relay-management.sh`'s and `resume-lane-lib.sh`'s self-tests that read the old files, which move to the rows; their two `reaper` lines and `KNOWN_UNWIRED_LANES` entries.
 
@@ -829,18 +830,34 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 | Guards | `check_wire_oracle_lane_reachable.sh` reads the rendering: the two core rows meet its six links, and `KNOWN_UNWIRED_LANES` names each other row in place of the template's one job | A.5 row 4 |
 | Comparison with the old files | Eleven a lane: the oracles, by running the old steps and `run_oracles` under stubs over ten cases (a missing connection id, count, id file or last newline; each code) and comparing every argument and the code; the servers' and the recorder's start and stop with the relays' | — |
 
-**Not expressible yet:** `nightly` (§8.8) and `release_gate`. `profile` is a release gate through `check_ci_verdict.sh`, which reads the reusable workflow a job came from, not a row.
+**Not expressible yet:** `nightly` (§8.8) and `release_gate` (both built since, §8.10).
 
 **What goes, or is counted again, when the old jobs are deleted**, beside the lists of §8.6 to §8.8:
 
-- `release-build.yml` reads `e2e-profile.yml` as a gate through `check_ci_verdict.sh`'s `GATE_WORKFLOWS`, whose self-test also names its two Android jobs. Its Android half needs a new home there first: the lane workflow holds every lane, so gating on it whole would add every other lane to the release gate, and gating on one row needs a rule keyed on the job's name.
-- `e2e-nightly.yml` calls `e2e-android.yml` (poll) and `e2e-live-sync.yml` calls it (live); both must call the lane workflow first.
+- `check_ci_verdict.sh`'s two `REQUIRED_JOBS` entries for `e2e-profile.yml`'s Android jobs, and its self-test's fixture that reddens one of them; the two lanes stay (§8.10).
 - `e2e-profile.yml` keeps its iOS job, so it is edited, not deleted: `check_migrating_lanes_frozen.sh` knows a pinned file or a file that is gone, and needs the new hash or a third state.
 - What reads `e2e-android.yml` as text: `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, `app-egress-gate.sh`'s wiring self-test, `host_needles_tie.rs`'s set of `proxy` workflows, and the privacy manifest's `#workflow=e2e-android.yml` citations (A.5 rows 12, 15 and 16).
 - `KNOWN_UNWIRED_LANES`' two Android profile entries, `check_logscan_wired_everywhere.sh`'s and `check_diag_scan_exit_codes.sh`'s floors, and the build halves of `start-wire-proxy.sh` and `start-local-blossom.sh` as far as no iOS lane or local run uses them.
 - In `lane.sh --self-test`, `compare_with_old`'s oracle comparison, replaced by literal pins of each oracle's arguments: nothing else holds the floors, the planes and the pools of the core rows to a value.
 
 **Only CI can show** that the four rows pass on an emulator, that the proxy, plane checker and Blossom server built in one job run in another, that the sentinel reaches the journal from an APK built in another job, that the profile rows' files stage and scan clean, and what the four shards really take.
+
+### 8.10 Phase 4, the callers as built: the nightly, the manual live-sync run and the release gate (2026-12-27)
+
+What had to change before an old Android workflow can go. Nothing `ci.yml` runs changes: the double run goes on until parity is shown.
+
+| Item | Built | Differs from Appendix A and C |
+|---|---|---|
+| Selection | `lane.sh plan` takes one optional argument: `nightly`, the rows marked so, or a lane id. No argument is every row, which only `ci.yml` asks for. A selection no row answers to, an empty one included, is refused, never an empty matrix. The shards are packed over the selected rows only, so nothing else is built. `lane.sh --self-test` runs each caller's own plan line and compares its lanes and its shards' lanes with a literal, so a lane leaves a run by two edits, as a job did | — |
+| Nightly | `e2e-nightly.yml` runs `core-poll`, `integration` and `relay-management`, the three lanes it ran, through `android-build.yml` and the lane workflow. Two shards: 14.4 minutes at worst for `core-poll`, 29.7 for the other two, under the 30-minute cap; the second holds 14 APKs, about 2.5 GB by the 176-185 MB each took in run 52070708418 | The dispatch `filter` input is phase 6's, with the deletion of `e2e-live-sync.yml` |
+| Manual live-sync run | `e2e-live-sync.yml` runs the `core-live` row; its iOS job is unchanged. It is not deleted here: its replacement, the nightly's `filter`, runs an iOS lane as a one-lane batch, which phase 5 builds, so until then nothing else runs the iOS live-sync lane by hand | — |
+| Host tools | Both call `rust-check.yml` with a new group, `lane-tools`: the two jobs that build, test and publish the scanner and the host binaries. With `core` a formatting or lint error in a shipped crate would keep their lanes from running, which it does not do today | A.2 names the core group, which `ci.yml` keeps |
+| Release gate | `check_ci_verdict.sh` requires a lane by its leg's own name, `E2E Android Lanes / lane (profile-android)` and `… (profile-android-ui)`: listed exactly once in the push run on main, and passed. No other leg of that job is read. A leg missing, renamed, skipped, cancelled, red or listed twice blocks the release, as does the whole job skipped. The old copies stay required beside them. The two names are in the literal `REQUIRED_JOBS`; the static mode derives them from the manifest's `release_gate` rows, the one `ci.yml` job that calls the lane workflow and the template's job name, and refuses any other shape | A.2 and C.4 give each gate lane a `ci.yml` caller of its own. A leg's name keeps the other lanes out as well, with no job added to `ci.yml` |
+| Manifest | `nightly` and `release_gate` are booleans the plan and the gate read, no longer refused | — |
+
+**What the gate inherits.** The lanes need `android-build`, so an APK of any lane that does not build skips them all, and the release waits for a re-run or a fix, as it did for the run's Gradle set.
+
+**Only CI can show** that the two callers' runs pass end to end, and what the nightly's second shard really takes to build and to fetch. Both have `workflow_dispatch`. `check_ci_verdict.sh` was run here over the real job lists of runs 52070708418 (both copies green: passes) and 51973000531 (before the two rows existed: refused). The first is a re-run, whose jobs GitHub mostly answers with a 502 when asked for 100 at a time, so the script now asks for 30.
 
 ## 9. Measures of success
 
@@ -1160,7 +1177,7 @@ skipped step or a missing record is red.
 | Artifacts across jobs | What `gradle-deps` does today |
 | **Artifacts of attempt 1 read by a re-run of failed jobs** | Not confirmed from documentation (job *outputs* of jobs not re-run are documented as kept). The "cheap re-run" claim rests on it — **canary before phase 4**. Fallback: the lane builds in-job through the same `lane.sh` |
 | Re-uploading an artifact name in a re-run | v4+ artifacts are immutable per name. Lane outputs carry `run_attempt`; build-shard and tool artifacts are uploaded with `overwrite: true` |
-| Release-gate names | `check_ci_verdict.sh` keeps its literal `REQUIRED_JOBS` list and its refusal of computed names. The one exception it learns: for a caller of `e2e-android.yml`, the required name is `<caller name> / lane (<id>)`, where `<id>` is the single manifest row whose `caller` is that `ci.yml` job. Each gate lane has its own caller, so the gate's "nothing failed under this prefix" rule (`check_ci_verdict.sh:179-187`) covers that lane and no other |
+| Release-gate names (superseded by §8.10: no caller of its own, the leg's name in `ci.yml`'s one lane job) | `check_ci_verdict.sh` keeps its literal `REQUIRED_JOBS` list and its refusal of computed names. The one exception it learns: for a caller of `e2e-android.yml`, the required name is `<caller name> / lane (<id>)`, where `<id>` is the single manifest row whose `caller` is that `ci.yml` job. Each gate lane has its own caller, so the gate's "nothing failed under this prefix" rule (`check_ci_verdict.sh:179-187`) covers that lane and no other |
 
 ## A.3 Build once
 
@@ -1979,7 +1996,7 @@ about the pull request, and makes the release strictly better checked than it is
 26 of today's 44 files remain; with the two new ones the tree holds 28.
 
 Couplings to update in the same PR as each change:
-- **`check_ci_verdict.sh`**: `GATE_WORKFLOWS` loses `e2e-profile.yml`; the three profile jobs
+- **`check_ci_verdict.sh`** (its Android half superseded by §8.10): `GATE_WORKFLOWS` loses `e2e-profile.yml`; the three profile jobs
   become three static `ci.yml` callers, each with its own display-name prefix, and
   `REQUIRED_JOBS` stays a literal list with their new names (A.2, B.4). This matters because
   `judge()` (:179-187) fails a release on **any** failed job under a required job's caller

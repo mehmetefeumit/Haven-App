@@ -8,9 +8,11 @@
 # week goes by with no PRs touching the E2E paths, the nightly still
 # proves the flow is green against the current `main`.
 #
-# This re-uses the SAME reusable workflows the PR path calls
-# (e2e-android.yml and e2e-integration.yml), so there is exactly one
-# definition of each lane — the nightly can't drift from what PRs run.
+# The lanes are rows of tooling/e2e/lanes.json, run through the workflows the
+# PR path calls (android-build.yml and e2e-android-lanes.yml), so there is
+# exactly one definition of each lane — the nightly can't drift from what PRs
+# run. Which rows: those marked `nightly`, held to a literal list by
+# `lane.sh --self-test`.
 #
 # NOTE — fast-PR-subset split (CI-6, part b) is documented, not coded
 # here: trimming the PR check to a fast subset requires a Dart-side
@@ -47,26 +49,51 @@ jobs:
     name: Relay Image
     uses: ./.github/workflows/relay-image.yml
 
-  # Full consolidated core flow — identical lane to the PR gate,
-  # run on a schedule.
-  e2e-android:
-    name: E2E Core Flow (Android, nightly)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-android.yml
+  # The scanner and the host binaries the lanes run, built and tested by this
+  # group's two jobs, whose outputs are their digests.
+  rust:
+    name: Rust Checks
+    uses: ./.github/workflows/rust-check.yml
+    with:
+      group: lane-tools
 
-  # The component-level integration tests — identical lane to the PR gate.
-  e2e-integration:
-    name: E2E Integration Tests (Android, nightly)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-integration.yml
+  lane-plan:
+    name: Plan the Android lanes
+    runs-on: ubuntu-latest
+    # One jq pass over a small file; the cap bounds a runner that stalls.
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      android: ${{ steps.plan.outputs.android }}
+      build_shards: ${{ steps.plan.outputs.build_shards }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-  # The relay-management lane — identical lane to the PR gate (boots two
-  # distinct hermetic strfry relays to prove relay customization is honored,
-  # plus the fault relays the relay-status target reads every state from).
-  e2e-relay-management:
-    name: E2E Relay Management (Android, nightly)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-relay-management.yml
+      - name: Plan the lanes
+        id: plan
+        run: bash tooling/e2e/ci/lane.sh plan nightly >> "${GITHUB_OUTPUT}"
+
+  android-build:
+    name: Android Build
+    needs: [lane-plan, gradle-deps]
+    uses: ./.github/workflows/android-build.yml
+    with:
+      shards: ${{ needs.lane-plan.outputs.build_shards }}
+
+  # The rows of tooling/e2e/lanes.json marked `nightly`: the core flow on the
+  # poll path, the component integration tests, and relay management (two
+  # distinct relays, plus the fault relays the relay-status target reads every
+  # state from).
+  e2e-android-lanes:
+    name: E2E Android Lanes (nightly)
+    needs: [lane-plan, android-build, rust, relay-image]
+    uses: ./.github/workflows/e2e-android-lanes.yml
+    with:
+      lanes: ${{ needs.lane-plan.outputs.android }}
+      scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}
+      e2e_tools_sha256: ${{ needs.rust.outputs.e2e_tools_sha256 }}
 
   # Red unless every job above succeeded: a lane skipped because the Gradle
   # dependency job failed is not a passed lane (scripts/ci/check_all_jobs_passed.sh).
@@ -76,9 +103,10 @@ jobs:
     needs:
       - gradle-deps
       - relay-image
-      - e2e-android
-      - e2e-integration
-      - e2e-relay-management
+      - rust
+      - lane-plan
+      - android-build
+      - e2e-android-lanes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

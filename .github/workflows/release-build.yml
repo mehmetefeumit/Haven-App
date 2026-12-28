@@ -86,8 +86,9 @@ jobs:
   gate:
     name: CI passed on this commit
     runs-on: ubuntu-latest
-    # The script's own deadline is 180 minutes (e2e-profile.yml's iOS job,
-    # capped at 135, is the slowest gate job behind the rust stage).
+    # The script's own deadline is 180 minutes (the slowest gate jobs are the
+    # photo UI lane, capped at 143 behind its APK's build, and e2e-profile.yml's
+    # iOS job, capped at 135 behind the rust stage).
     timeout-minutes: 190
     permissions:
       actions: read
