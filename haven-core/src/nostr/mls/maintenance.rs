@@ -320,10 +320,7 @@ impl SessionHost {
     ///
     /// When the record cannot be read.
     pub async fn key_package_state(&self) -> Result<KeyPackageState, NostrError> {
-        let status = self.reading().await?.key_package_maintenance_status();
-        status
-            .map(|record| KeyPackageState::of(record.as_ref()))
-            .map_err(|_| NostrError::MdkError(UNRECORDED))
+        key_package_state_of(&*self.reading().await?)
     }
 
     /// How long until a pass has work, from the runtime's own schedule; `None`
@@ -776,6 +773,12 @@ impl Drive<'_> {
     }
 }
 
+fn key_package_state_of(rt: &dyn RuntimeReads) -> Result<KeyPackageState, NostrError> {
+    rt.key_package_maintenance_status()
+        .map(|record| KeyPackageState::of(record.as_ref()))
+        .map_err(|_| NostrError::MdkError(UNRECORDED))
+}
+
 /// Whether `record` holds private material MDK's sweep deletes at `now`.
 fn has_expired(record: &KeyPackageLifecycleState, now: Timestamp) -> bool {
     let current = record.current_key_package.is_some()
@@ -807,6 +810,15 @@ fn current_package(rx: &Receive<'_>) -> Option<(Vec<u8>, Replacement)> {
 }
 
 impl Receive<'_> {
+    /// [`SessionHost::key_package_state`], as this hold finds it.
+    ///
+    /// # Errors
+    ///
+    /// When the record cannot be read.
+    pub fn key_package_state(&self) -> Result<KeyPackageState, NostrError> {
+        key_package_state_of(&**self)
+    }
+
     /// This hold, once it has deleted the `KeyPackage` private material MDK
     /// judges expired, sending nothing, when a read of the record finds any:
     /// every hold makes this call first, whatever it may send. What fails is

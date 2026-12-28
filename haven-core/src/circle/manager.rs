@@ -88,7 +88,10 @@ use crate::relay::fanout::{
     CreateOutcome, EvolutionOutcome, InboxLookup, LeaveOutcome, LeaveStatus, MemberFound, Reinvite,
     ReinviteLookup, ResumeOutcome, SealOutcome, SendHeld,
 };
-use crate::relay::maintenance::{classify_own_slot, KpMaintenanceOutcome, KIND_MARMOT_KEY_PACKAGE};
+use crate::relay::maintenance::{
+    classify_own_slot, probe_verdict, serves_tracked_package, KpMaintenanceAction,
+    KpMaintenanceOutcome, OwnHold, OwnKind, Probed, KIND_MARMOT_KEY_PACKAGE,
+};
 
 /// How long a prior routing keeps a standing REQ after its row was written
 /// (decision 237): a day.
@@ -293,6 +296,9 @@ pub struct CircleManager {
     /// What each own relay serves of the user's own events, as the
     /// maintenance passes last found it — see [`Self::own_relay_board`].
     own_relay_board: crate::relay::maintenance::OwnRelayBoard,
+    /// Serializes [`Self::maintain_key_package`]: a tick reads its relays
+    /// before it takes the session's hold, and acts in it on what it read.
+    key_package_tick: tokio::sync::Mutex<()>,
     /// Whether the groups no circle row names were put on the left-groups
     /// list in this session.
     orphans_marked: AtomicBool,
@@ -463,6 +469,7 @@ impl CircleManager {
             held_polled_back: std::sync::atomic::AtomicBool::new(held_at_open == 0),
             nip42_signer: Arc::new(crate::relay::nip42::Nip42Signer::new(keys)),
             own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
+            key_package_tick: tokio::sync::Mutex::new(()),
             orphans_marked: AtomicBool::new(false),
             own_endpoints_unread: AtomicBool::new(false),
             recovery_owed: AtomicBool::new(false),
@@ -6087,7 +6094,16 @@ impl CircleManager {
     /// invitee's inbox is routed.
     ///
     /// A session that was told no own endpoints, because the stored lists
-    /// could not be read, is told them again first.
+    /// could not be read, is told them again first. While the storage-reset
+    /// notice is unanswered the tick stops there: a `KeyPackage` is found
+    /// only through the relay list that waits for the answer. An own list
+    /// never seeded is seeded; one the user emptied is left empty.
+    ///
+    /// Ticks take turns. The own-relay board says one is running from the
+    /// call to the return, and holds, once it ends, what each relay was
+    /// found serving or acknowledged, or why nothing was published; a tick
+    /// that failed before it could judge, or whose list was edited under
+    /// it, leaves no verdict of its own.
     ///
     /// # Errors
     ///
@@ -6095,13 +6111,37 @@ impl CircleManager {
     /// [`CircleError::EngineHeld`] when no hold can be taken, and the pass's
     /// error by its kind.
     pub async fn maintain_key_package(&self) -> Result<KpMaintenanceOutcome> {
+        let board = &self.own_relay_board;
+        let _running = board.running();
+        let _turn = self.key_package_tick.lock().await;
         if self.own_endpoints_unread.load(Ordering::Acquire) {
             let _ = self.refresh_own_endpoints();
         }
-        let (_, own_relays) = stored_own_endpoints(&self.storage)?;
+        // Before the list is read: an edit after that supersedes this tick.
+        let seen = board.generation(OwnKind::KeyPackage);
+        if !self.storage_reset_acknowledged() {
+            board.hold(
+                OwnKind::KeyPackage,
+                seen,
+                OwnHold::AwaitingResetAcknowledgement,
+            );
+            return Ok(KpMaintenanceOutcome {
+                action: KpMaintenanceAction::AwaitingResetAcknowledgement,
+                ..KpMaintenanceOutcome::no_op(0, 0)
+            });
+        }
+        let (_, mut own_relays) = stored_own_endpoints(&self.storage)?;
+        if own_relays.is_empty() && self.seed_relay_defaults_if_unseeded()? {
+            (_, own_relays) = stored_own_endpoints(&self.storage)?;
+        }
+        #[cfg(test)]
+        send_tests::after_the_own_list_is_read(self);
         if own_relays.is_empty() {
+            board.hold(OwnKind::KeyPackage, seen, OwnHold::NoRelaysConfigured);
             return Ok(KpMaintenanceOutcome::no_op(0, 0));
         }
+        // Dropped unjudged, it takes its cells with it.
+        let mut pass = board.begin(OwnKind::KeyPackage, seen, &urls(&own_relays));
         let own = self.host.identity_pubkey();
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_MARMOT_KEY_PACKAGE))
@@ -6113,7 +6153,7 @@ impl CircleManager {
             .fetch_events_per_relay(filter, &urls(&own_relays))
             .await
             .unwrap_or_default();
-        let before = self
+        let mut before = self
             .host
             .key_package_state()
             .await
@@ -6129,6 +6169,12 @@ impl CircleManager {
             .note_own_slot_read(&read)
             .await
             .map_err(CircleError::from_session)?;
+        // A relay the read found without the package owes a new `OK`: one it
+        // gives from here is this tick's.
+        let noted = d.key_package_state().map_err(CircleError::from_session)?;
+        before
+            .accepted
+            .retain(|relay| noted.accepted.contains(relay));
         let ran = if may_maintain {
             // The pass folded what it did; its events are the rows' to keep.
             let ran = d.run_maintenance(&self.receive).await;
@@ -6136,16 +6182,25 @@ impl CircleManager {
         } else {
             None
         };
+        let after = d.key_package_state();
         drop(d);
         self.after_maintenance();
+        let after = after.map_err(CircleError::from_session)?;
+        let took: Vec<_> = KpMaintenanceOutcome::took(&before, &after).collect();
+        pass.judge(&answers, |answer| {
+            if took.iter().any(|relay| relay.0 == answer.relay_url) {
+                return Probed::Current;
+            }
+            probe_verdict(
+                answer,
+                &own,
+                Kind::Custom(KIND_MARMOT_KEY_PACKAGE),
+                &|mine| serves_tracked_package(mine, &own, &after),
+            )
+        });
         if let Some(ran) = ran {
             ran.map_err(CircleError::from_session)?;
         }
-        let after = self
-            .host
-            .key_package_state()
-            .await
-            .map_err(CircleError::from_session)?;
         Ok(KpMaintenanceOutcome::of_tick(&answers, &before, &after))
     }
 }
@@ -7931,8 +7986,10 @@ mod send_tests {
         welcome_states, EvolutionStatus, LocationPublish, LocationSeal, WelcomeState,
         LEAVE_BOUND_MS,
     };
-    use crate::relay::maintenance::{key_package_from_event, KpMaintenanceAction};
-    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::maintenance::{
+        key_package_from_event, KpMaintenanceAction, OwnCell, OwnHold,
+    };
+    use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
     use crate::relay::VerifiedEvent;
 
     const ROUTING: [u8; 32] = [0x6d; 32];
@@ -9419,6 +9476,246 @@ mod send_tests {
 
         assert!(told(&alice.manager).contains(&endpoint(&relay)));
         assert!(!alice.manager.own_endpoints_unread.load(Ordering::Acquire));
+    }
+
+    /// What the board says of the account's `KeyPackage`.
+    fn key_package_board(manager: &CircleManager) -> crate::relay::maintenance::OwnKindSnapshot {
+        manager.own_relay_board().snapshot().key_package
+    }
+
+    /// Each relay the board has a cell for, with what the cell says.
+    fn cells(manager: &CircleManager) -> Vec<(String, OwnCell)> {
+        key_package_board(manager)
+            .cells
+            .into_iter()
+            .map(|cell| (cell.relay_url, cell.status))
+            .collect()
+    }
+
+    fn own_relay(device: &Device) -> ScriptedRelay {
+        let own = ScriptedRelay::start();
+        own.serve_kept();
+        device
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        own
+    }
+
+    /// While the storage-reset notice is unanswered a tick dials no relay
+    /// and publishes nothing; the first one after the answer reads and
+    /// publishes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_waits_for_the_storage_reset_notice_to_be_answered() {
+        let alice = device();
+        let own = own_relay(&alice);
+        std::fs::write(
+            alice
+                .dir
+                .path()
+                .join(crate::storage_reset::STORAGE_RESET_NOTICE_MARKER),
+            b"",
+        )
+        .expect("the notice is owed");
+
+        let waited = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(
+            waited.action,
+            KpMaintenanceAction::AwaitingResetAcknowledgement
+        );
+        assert_eq!((own.connections(), own.offers()), (0, 0));
+        let board = key_package_board(&alice.manager);
+        assert_eq!(board.hold, Some(OwnHold::AwaitingResetAcknowledgement));
+        assert_eq!(board.cells.len(), 0);
+
+        crate::storage_reset::acknowledge_storage_reset(alice.dir.path()).expect("answered");
+        let ticked = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(ticked.action, KpMaintenanceAction::RepublishedStableD);
+        assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+        assert_eq!(key_package_board(&alice.manager).hold, None);
+    }
+
+    /// Every default relay the seed writes is `relay` instead: a test dials
+    /// no public relay.
+    fn defaults_are(manager: &CircleManager, relay: &ScriptedRelay) {
+        exec_on(
+            manager,
+            &format!(
+                "CREATE TRIGGER local_defaults AFTER INSERT ON user_relays \
+                 WHEN NEW.url <> '{url}' BEGIN \
+                 DELETE FROM user_relays WHERE id = NEW.id; \
+                 INSERT OR IGNORE INTO user_relays (url, relay_type, created_at) \
+                 VALUES ('{url}', NEW.relay_type, NEW.created_at); END;",
+                url = relay.url()
+            ),
+        );
+    }
+
+    fn exec_on(manager: &CircleManager, sql: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(sql)
+            .expect("executed");
+    }
+
+    /// A list never seeded is seeded by the tick, which publishes to the
+    /// seeded relays at once. A list the user emptied stays empty: nothing
+    /// is sent, and the board says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_seeds_a_list_never_seeded_and_never_one_the_user_emptied() {
+        let alice = device();
+        let own = ScriptedRelay::start();
+        defaults_are(&alice.manager, &own);
+
+        let seeded = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(seeded.relays_targeted, 1);
+        assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+
+        exec_on(
+            &alice.manager,
+            &format!(
+                "DELETE FROM user_relays WHERE relay_type = '{}';",
+                RelayType::KeyPackage.as_str()
+            ),
+        );
+        let (dialled, offered) = (own.connections(), own.offers());
+        let emptied = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(emptied, KpMaintenanceOutcome::no_op(0, 0));
+        assert_eq!(
+            alice
+                .manager
+                .list_user_relays(RelayType::KeyPackage)
+                .expect("the list"),
+            Vec::<String>::new()
+        );
+        assert_eq!((own.connections(), own.offers()), (dialled, offered));
+        let board = key_package_board(&alice.manager);
+        assert_eq!(board.hold, Some(OwnHold::NoRelaysConfigured));
+        assert_eq!(board.cells.len(), 0);
+    }
+
+    /// A relay reads current by its `OK` or by serving the package, missing
+    /// when it answered without it and took nothing, whatever it took
+    /// before, and unanswered when it said nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_writes_what_each_own_relay_serves_to_the_board() {
+        let alice = device();
+        let (serving, refusing) = (own_relay(&alice), own_relay(&alice));
+        refusing.refuse(|_| true);
+        // A port nothing listens on.
+        let gone = own_relay(&alice).url().to_owned();
+        let expected = [
+            (serving.url().to_owned(), OwnCell::Current),
+            (refusing.url().to_owned(), OwnCell::Missing),
+            (gone, OwnCell::NoAnswer),
+        ];
+
+        for by in ["its OK", "serving it"] {
+            let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+            assert_eq!(cells(&alice.manager), expected, "current by {by}");
+            assert_eq!(key_package_board(&alice.manager).checked_secs_ago, Some(0));
+        }
+        assert_eq!(of_kind(&serving, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+
+        serving.answer(|_| true, vec![Frame::Eose]);
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(cells(&alice.manager)[0].1, OwnCell::Missing, "lost since");
+    }
+
+    type Edit = Box<dyn FnOnce(&CircleManager)>;
+
+    thread_local! {
+        static LIST_READ: std::cell::Cell<Option<Edit>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs what a test left for the moment the tick has read its list.
+    pub(super) fn after_the_own_list_is_read(manager: &CircleManager) {
+        if let Some(edit) = LIST_READ.take() {
+            edit(manager);
+        }
+    }
+
+    /// An edit that lands once the tick has read the list leaves the board
+    /// as the edit left it: the tick judges relays the list may not name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_of_the_list_during_the_tick_supersedes_its_board_writes() {
+        let alice = device();
+        let own = own_relay(&alice);
+        defaults_are(&alice.manager, &own);
+        LIST_READ.set(Some(Box::new(|manager| {
+            manager
+                .wipe_and_reset_relay_defaults_for(RelayType::KeyPackage)
+                .expect("edited");
+        })));
+
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+        assert_eq!(cells(&alice.manager), []);
+
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(
+            cells(&alice.manager),
+            [(own.url().to_owned(), OwnCell::Current)]
+        );
+    }
+
+    /// A tick that gets no hold leaves no verdict on the board, an earlier
+    /// tick's included, and nothing running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_with_no_hold_to_be_had_leaves_no_verdict_and_nothing_running() {
+        let alice = device();
+        let own = own_relay(&alice);
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(
+            cells(&alice.manager),
+            [(own.url().to_owned(), OwnCell::Current)],
+            "premise"
+        );
+        alice.manager.host().outrun_for_test();
+
+        let refused = alice.manager.maintain_key_package().await;
+
+        assert!(refused.is_err());
+        assert_eq!(cells(&alice.manager), []);
+        assert!(!alice.manager.own_relay_board().snapshot().running);
+    }
+
+    /// The board says a tick is running for as long as one is, and two
+    /// asked for together take turns: the second reads what the first
+    /// published, and sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ticks_asked_for_together_take_turns() {
+        let alice = Arc::new(device());
+        let own = own_relay(&alice);
+        let ran = Arc::new(AtomicBool::new(false));
+        own.on_publish({
+            let (alice, ran) = (alice.clone(), ran.clone());
+            move |_| {
+                let running = alice.manager.own_relay_board().snapshot().running;
+                ran.store(running, Ordering::Release);
+                Verdict::Keep
+            }
+        });
+
+        let (first, second) = tokio::join!(
+            alice.manager.maintain_key_package(),
+            alice.manager.maintain_key_package()
+        );
+
+        assert_eq!(first.expect("ticked").relays_healed, 1);
+        let second = second.expect("ticked");
+        assert_eq!((second.canonical_on_relays, second.relays_healed), (1, 0));
+        assert_eq!(own.offers(), 1);
+        assert!(ran.load(Ordering::Acquire));
+        assert!(!alice.manager.own_relay_board().snapshot().running);
     }
 
     // ---------- Fixtures ----------
@@ -12247,9 +12544,9 @@ mod receive_tests {
     use crate::nostr::mls::host_tests::{circle_request_at, HandUptime};
     use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
     use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
-    use crate::relay::maintenance::key_package_from_event;
+    use crate::relay::maintenance::{key_package_from_event, OwnCell};
     use crate::relay::runtime_transport::MaintenanceStopped;
-    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 
     const ROUTING: [u8; 32] = [0x3c; 32];
 
@@ -15347,6 +15644,26 @@ mod receive_tests {
         let (_, replaced) = schedule(bob).await;
         assert_eq!(replaced.len(), 1, "premise: the replaced one is kept");
         replaced[0]
+    }
+
+    /// A relay found serving the package the current one replaced is sent
+    /// the current one again, and reads current by its new `OK`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_takes_the_current_key_package_again_reads_current() {
+        let (bob, own, first) = publishing_a_key_package().await;
+        let replaced = replaced_at_its_refresh(&bob, &own).await;
+        own.answer(|_| true, vec![Frame::Event(first), Frame::Eose]);
+        bob.to(replaced + HOUR);
+
+        let outcome = bob.manager.maintain_key_package().await.expect("ticked");
+
+        let sent = key_packages_on(&own);
+        assert_eq!(sent.len(), 3, "premise: sent again");
+        assert_eq!(sent[1].id, sent[2].id, "premise: the current one");
+        assert_eq!(outcome.relays_healed, 1);
+        let cells = bob.manager.own_relay_board().snapshot().key_package.cells;
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].status, OwnCell::Current);
     }
 
     /// An invitation held unanswered opens for 24 hours after the

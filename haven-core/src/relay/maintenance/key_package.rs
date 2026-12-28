@@ -448,8 +448,7 @@ pub struct KpMaintenanceOutcome {
     /// Responding own relays probed this tick (non-responders excluded).
     pub responders_probed: usize,
     /// Relays that acknowledged a publication of the current package this
-    /// tick: every relay that took it when it became current, else those
-    /// that took it for the first time.
+    /// tick ([`Self::took`]).
     pub relays_healed: usize,
     /// Reads a reachable relay did not finish.
     pub relay_errors: usize,
@@ -487,6 +486,24 @@ impl KpMaintenanceOutcome {
         }
     }
 
+    fn replaced(before: &KeyPackageState, after: &KeyPackageState) -> bool {
+        after.current.is_some() && after.current != before.current
+    }
+
+    /// The relays that acknowledged the current package between `before` and
+    /// `after`: every one that took it when it became current, else those
+    /// `before` does not name.
+    pub(crate) fn took<'a>(
+        before: &'a KeyPackageState,
+        after: &'a KeyPackageState,
+    ) -> impl Iterator<Item = &'a TransportEndpoint> {
+        let replaced = Self::replaced(before, after);
+        after
+            .accepted
+            .iter()
+            .filter(move |relay| replaced || !before.accepted.contains(relay))
+    }
+
     /// The outcome of a tick that read `answers` (one per own relay) with
     /// the device at `before`, and left it at `after`. Pure.
     #[must_use]
@@ -495,12 +512,8 @@ impl KpMaintenanceOutcome {
         before: &KeyPackageState,
         after: &KeyPackageState,
     ) -> Self {
-        let replaced = after.current.is_some() && after.current != before.current;
-        let relays_healed = after
-            .accepted
-            .iter()
-            .filter(|relay| replaced || !before.accepted.contains(relay))
-            .count();
+        let replaced = Self::replaced(before, after);
+        let relays_healed = Self::took(before, after).count();
         let action = if replaced && before.current.is_some() {
             KpMaintenanceAction::RotatedExpiringMaterial
         } else if relays_healed > 0 {
