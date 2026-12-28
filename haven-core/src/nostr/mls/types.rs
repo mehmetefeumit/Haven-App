@@ -228,7 +228,7 @@ impl ScreenedIngest {
 }
 
 /// Whether a fetched `KeyPackage` event can be invited
-/// (the session's `key_package_admission`).
+/// ([`CircleManager::key_package_admission`](crate::circle::CircleManager::key_package_admission)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyPackageAdmission {
     /// It passes MDK's admission check for the target (a new circle, or the

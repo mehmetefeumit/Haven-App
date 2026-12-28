@@ -551,7 +551,7 @@ impl KpMaintenanceOutcome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nostr::event::FinalizeEvent;
     use nostr::prelude::{EventBuilder, Keys, Tag};
 
@@ -581,7 +581,7 @@ mod tests {
     /// A kind 30443 of `keys` in `slot` carrying a package whose leaf binds
     /// the account with the pre-migration proof extension (0xF2F1), built the
     /// way a v0.9.x engine did.
-    fn pre_migration_kp(keys: &Keys, slot: &str, at: u64) -> Event {
+    pub fn pre_migration_kp(keys: &Keys, slot: &str, at: u64) -> Event {
         use openmls::prelude::tls_codec::Serialize as _;
         use openmls::prelude::{
             BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey,

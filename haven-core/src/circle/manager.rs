@@ -48,14 +48,16 @@ use crate::nostr::mls::types::{
 };
 use crate::nostr::mls::KeptAnswer;
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
-use crate::nostr::mls::{ChangeNote, GroupReads, OpenError, ReceiveState, SessionHost, Standing};
+use crate::nostr::mls::{
+    ChangeNote, ChangeNotice, GroupReads, OpenError, ReceiveState, SessionHost, Standing,
+};
 use crate::nostr::mls::{PendingWelcome, PendingWelcomeStore};
 use crate::nostr::mls::{Receive, RuntimeReads};
 use crate::relay::fanout::DriveMode;
 use crate::relay::fanout::{
     CircleRows, PollOutcome, Publishing, RecoveryCause, RoutingClaim, RowsUnread,
 };
-use crate::relay::runtime_transport::{BackgroundSends, SendsLatch};
+use crate::relay::runtime_transport::{BackgroundSends, MaintenanceStopped, SendsLatch};
 use crate::relay::{RelayManager, VerifiedEvent};
 use std::future::Future;
 use std::pin::Pin;
@@ -81,7 +83,7 @@ use rand::RngCore as _;
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::location::LOCATION_MESSAGE_RETENTION_SECS;
-use crate::nostr::mls::types::{EpochId, KeyPackageAdmissionRule};
+use crate::nostr::mls::types::{EpochId, KeyPackageAdmission, KeyPackageAdmissionRule};
 use crate::nostr::mls::{max_rewind_commits, owed_joins, Drive, OwedJoin};
 use crate::nostr::KIND_LOCATION_UPDATE;
 use crate::relay::fanout::{
@@ -89,8 +91,9 @@ use crate::relay::fanout::{
     ReinviteLookup, ResumeOutcome, SealOutcome, SendHeld,
 };
 use crate::relay::maintenance::{
-    classify_own_slot, probe_verdict, serves_tracked_package, KpMaintenanceAction,
-    KpMaintenanceOutcome, OwnHold, OwnKind, Probed, KIND_MARMOT_KEY_PACKAGE,
+    classify_own_slot, key_package_from_event, kp_event_is_pre_migration, probe_verdict,
+    serves_tracked_package, KpMaintenanceAction, KpMaintenanceOutcome, OwnHold, OwnKind, Probed,
+    KIND_MARMOT_KEY_PACKAGE,
 };
 
 /// How long a prior routing keeps a standing REQ after its row was written
@@ -660,6 +663,51 @@ impl CircleManager {
     #[must_use]
     pub fn storage_reset_acknowledged(&self) -> bool {
         crate::storage_reset::storage_reset_acknowledged(&self.data_dir)
+    }
+
+    /// What stopped the maintenance passes when one was last asked for;
+    /// `None` when nothing did. For the diagnostic report only.
+    #[must_use]
+    pub fn maintenance_stopped(&self) -> Option<MaintenanceStopped> {
+        self.host.gate().maintenance_stopped()
+    }
+
+    /// What the circle has not been told
+    /// ([`crate::nostr::mls::change_notice`]). `None`, without waiting, while
+    /// no hold is to be had at once: asked again, it is still there.
+    #[must_use]
+    pub fn change_notice(&self, group: &GroupId) -> Option<ChangeNotice> {
+        let rx = self.host.try_receive(DriveMode::FinishOnly).ok()?;
+        Some(crate::nostr::mls::change_notice(&rx, &self.host, group))
+    }
+
+    /// Acknowledges what `notice` read of the circle, once it was shown
+    /// ([`crate::nostr::mls::acknowledge_change_notice`]). `false`, with
+    /// nothing acknowledged, for a notice a later write superseded.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no hold was to be had, and a storage
+    /// error by its kind; nothing is then acknowledged.
+    pub async fn acknowledge_change_notice(
+        &self,
+        group: &GroupId,
+        notice: &ChangeNotice,
+    ) -> Result<bool> {
+        let mut rx = self.finishing_hold().await?;
+        crate::nostr::mls::acknowledge_change_notice(&mut rx, group, notice)
+            .await
+            .map_err(|e| CircleError::from_session(map_mls_err(e)))
+    }
+
+    /// Whom "remove again" asks for
+    /// ([`crate::nostr::mls::unmade_removal_members`]). `None` when that
+    /// cannot be read, or, without waiting, while no hold is to be had at
+    /// once.
+    #[must_use]
+    pub fn unmade_removal_members(&self, group: &GroupId) -> Option<Vec<MemberId>> {
+        let rx = self.host.try_receive(DriveMode::FinishOnly).ok()?;
+        crate::nostr::mls::unmade_removal_members(&rx, &self.host, group)
     }
 
     /// Retries hydrating a quarantined circle (MDK
@@ -4567,6 +4615,31 @@ fn parse_key_packages(events: &[Event]) -> Result<Vec<KeyPackage>> {
         .collect()
 }
 
+/// The kind a pre-migration client publishes its `KeyPackage` under. Read,
+/// never built.
+const KIND_PRE_MIGRATION_KEY_PACKAGE: u16 = 443;
+
+/// A new circle, as MDK's admission check reads one: only the component ids
+/// reach its requirements, so no routing or retention is carried.
+fn new_circle_shape() -> CreateGroupRequest {
+    CreateGroupRequest {
+        name: String::new(),
+        description: String::new(),
+        members: Vec::new(),
+        required_features: Vec::new(),
+        app_components: [
+            NOSTR_ROUTING_COMPONENT_ID,
+            GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+        ]
+        .map(|component_id| AppComponentData {
+            component_id,
+            data: Vec::new(),
+        })
+        .into(),
+        initial_admins: Vec::new(),
+    }
+}
+
 /// The routing id a REQ's `#h` hex names; `None` when it names none.
 fn routing_id_of_hex(group_id_hex: &str) -> Option<[u8; 32]> {
     hex::decode(group_id_hex)
@@ -6079,6 +6152,60 @@ impl CircleManager {
     }
 
     // ---------- KeyPackage ----------
+
+    /// What a `KeyPackage` must be to be invited into the circle `group`, or
+    /// into a new one: MDK's own requirements.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] while the session has no runtime, and the
+    /// engine's error by its kind for a circle it does not hold.
+    pub async fn key_package_admission_rule(
+        &self,
+        group: Option<&GroupId>,
+    ) -> Result<KeyPackageAdmissionRule> {
+        let session = self
+            .host
+            .reading()
+            .await
+            .map_err(|_| CircleError::EngineHeld)?;
+        group
+            .map_or_else(
+                || session.create_key_package_requirements(&new_circle_shape()),
+                |group| session.invite_key_package_requirements(group),
+            )
+            .map(KeyPackageAdmissionRule)
+            .map_err(|e| CircleError::from_session(map_mls_err(e)))
+    }
+
+    /// Whether the fetched `KeyPackage` `event` can be invited into the
+    /// circle `group`, or into a new one
+    /// ([`Self::key_package_admission_rule`]). A package of a peer still on
+    /// a pre-migration build is told apart from one that cannot be invited;
+    /// where the rule cannot be read, no package can.
+    pub async fn key_package_admission(
+        &self,
+        event: &VerifiedEvent,
+        group: Option<&GroupId>,
+    ) -> KeyPackageAdmission {
+        if event.kind == Kind::Custom(KIND_PRE_MIGRATION_KEY_PACKAGE) {
+            return KeyPackageAdmission::NeedsUpdate;
+        }
+        if event.kind != Kind::Custom(KIND_MARMOT_KEY_PACKAGE) {
+            return KeyPackageAdmission::Unusable;
+        }
+        let Ok(package) = key_package_from_event(event) else {
+            return KeyPackageAdmission::Unusable;
+        };
+        let rule = self.key_package_admission_rule(group).await;
+        if rule.is_ok_and(|rule| rule.admits(&package)) {
+            KeyPackageAdmission::Admissible
+        } else if kp_event_is_pre_migration(event) {
+            KeyPackageAdmission::NeedsUpdate
+        } else {
+            KeyPackageAdmission::Unusable
+        }
+    }
 
     /// One tick of the account's `KeyPackage` upkeep: the own relays are
     /// read for the slot, with no hold taken; MDK is told what they serve;
@@ -17682,7 +17809,7 @@ mod receive_tests {
     }
 
     fn stopped(manager: &CircleManager) -> Option<MaintenanceStopped> {
-        manager.host().gate().maintenance_stopped()
+        manager.maintenance_stopped()
     }
 
     /// The live plane, and a wake with no live session, make the open's
@@ -24931,6 +25058,118 @@ mod tests {
         assert!(
             unmade_removal_members(&rx, host, group) == Some(vec![bob]),
             "not exactly the listed member a dropped removal named was offered",
+        );
+    }
+
+    /// A circle's notice is read without waiting behind another hold, and
+    /// dropped only by the acknowledgement of a read no later write
+    /// superseded, MDK's own record of an undone change with it.
+    #[tokio::test]
+    async fn a_circles_notice_is_read_at_once_and_goes_when_acknowledged() {
+        use cgka_traits::storage::{ChangeNotDelivered, ChangeOrigin};
+        let fx = setup_two_party_circle().await;
+        let (alice, group) = (&fx.alice, &fx.mls_group_id);
+        let bob = MemberId::new(fx.bob_keys.public_key().to_bytes().to_vec());
+        let notes = alice.host().notes();
+        assert!(notes.keep_removal_targets(group, std::slice::from_ref(&bob), 3, 0));
+        assert!(notes.note(group, ChangeNote::QueuedRemovalDropped));
+        alice
+            .host()
+            .store()
+            .put_change_not_delivered(&ChangeNotDelivered {
+                group_id: group.clone(),
+                commit_id: MessageId::new(vec![0x5a; 32]),
+                origin: ChangeOrigin::Direct,
+                intent_kind: "update_group_data".to_owned(),
+                reason: "refused".to_owned(),
+                at_ms: 1,
+            })
+            .unwrap_or_else(|_| panic!("recorded"));
+
+        let hold = alice.host().drive().await.expect("a hold");
+        assert!(alice.change_notice(group).is_none());
+        assert!(alice.unmade_removal_members(group).is_none());
+        drop(hold);
+
+        let shown = alice.change_notice(group).expect("read");
+        assert_eq!(
+            shown.notes,
+            [ChangeNote::ChangeUndone, ChangeNote::QueuedRemovalDropped]
+        );
+        assert!(
+            alice.unmade_removal_members(group) == Some(vec![bob]),
+            "not the member the removal named"
+        );
+
+        assert!(notes.note(group, ChangeNote::QueuedChangeDropped));
+        assert_eq!(
+            alice.acknowledge_change_notice(group, &shown).await.ok(),
+            Some(false)
+        );
+        let shown = alice.change_notice(group).expect("read");
+        assert_eq!(shown.notes.len(), 3);
+        assert_eq!(
+            alice.acknowledge_change_notice(group, &shown).await.ok(),
+            Some(true)
+        );
+        assert_eq!(alice.change_notice(group).expect("read").notes, []);
+    }
+
+    /// A fetched package is admissible to a circle and to a new one by
+    /// MDK's own requirements; one of a peer yet to update is told apart
+    /// from one that cannot be invited.
+    #[tokio::test]
+    async fn a_key_package_is_admissible_needs_an_update_or_is_unusable() {
+        use crate::relay::maintenance::key_package::tests::pre_migration_kp;
+        let fx = setup_two_party_circle().await;
+        let peer = Keys::generate();
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = CircleManager::new_unencrypted(dir.path(), &peer).expect("a manager");
+        let current = crate::nostr::mls::build_kp_maintenance_events(
+            device.host(),
+            &peer,
+            &["wss://packages.example.com".to_owned()],
+            None,
+            None,
+        )
+        .await
+        .expect("a key package")
+        .event;
+        let of_kind = |kind: u16, content: &str| {
+            nostr::prelude::EventBuilder::new(Kind::Custom(kind), content)
+                .finalize(&peer)
+                .expect("signed")
+        };
+        let judged = |event: &Event, group| {
+            let event = VerifiedEvent::verify(event.clone()).expect("genuine");
+            let alice = &fx.alice;
+            async move { alice.key_package_admission(&event, group).await }
+        };
+
+        for group in [None, Some(&fx.mls_group_id)] {
+            for (event, verdict) in [
+                (current.clone(), KeyPackageAdmission::Admissible),
+                (
+                    pre_migration_kp(&peer, &"11".repeat(32), 1),
+                    KeyPackageAdmission::NeedsUpdate,
+                ),
+                (of_kind(443, ""), KeyPackageAdmission::NeedsUpdate),
+                (of_kind(1, &current.content), KeyPackageAdmission::Unusable),
+                (of_kind(30443, "?"), KeyPackageAdmission::Unusable),
+                (of_kind(30443, "AAAA"), KeyPackageAdmission::Unusable),
+            ] {
+                assert_eq!(judged(&event, group).await, verdict);
+            }
+        }
+        let unknown = GroupId::from_slice(&[0x21; 32]);
+        assert!(fx
+            .alice
+            .key_package_admission_rule(Some(&unknown))
+            .await
+            .is_err());
+        assert_eq!(
+            judged(&current, Some(&unknown)).await,
+            KeyPackageAdmission::Unusable
         );
     }
 

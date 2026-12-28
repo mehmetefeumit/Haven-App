@@ -142,7 +142,7 @@ pub fn identity_client(
 /// A relay event Haven may act on: one a client built here handed on, so it
 /// passed [`VerifiedEvents`], or one this device holds from itself.
 ///
-/// The field is private and nothing converts an [`Event`] into it, so the two
+/// The field is private and nothing converts an [`Event`] into it, so its
 /// constructors are the only ways in. Its `Debug` prints no field: an event's
 /// own prints its id, its author and its tags (Security Rule 15).
 #[derive(Clone)]
@@ -160,6 +160,14 @@ impl VerifiedEvent {
     /// sent it.
     pub(crate) const fn from_local(event: Event) -> Self {
         Self(event)
+    }
+
+    /// `event`, whoever held it since, if its id and its author's signature
+    /// are its own. Never for a kind-444 Welcome rumor: it is unsigned by
+    /// rule (Security Rule 3), so it could only fail.
+    #[must_use]
+    pub fn verify(event: Event) -> Option<Self> {
+        event.verify().is_ok().then_some(Self(event))
     }
 
     /// The event itself.
@@ -246,6 +254,19 @@ mod tests {
             ("created_at", created_at),
             ("tag", tag),
         ]
+    }
+
+    /// An event handed over from outside is taken as verified only with the
+    /// id its bytes hash to and its author's signature over it, another
+    /// event's id among those refused.
+    #[test]
+    fn an_event_is_verified_by_its_id_and_its_signature() {
+        let genuine = note(&Keys::generate(), "genuine");
+        let taken = VerifiedEvent::verify(genuine.clone()).expect("genuine");
+        assert_eq!(taken.into_inner(), genuine);
+        for (name, forged) in forgeries_of(&genuine) {
+            assert!(VerifiedEvent::verify(forged).is_none(), "{name}");
+        }
     }
 
     async fn admitted(policy: &VerifiedEvents, event: &Event) -> AdmitStatus {
