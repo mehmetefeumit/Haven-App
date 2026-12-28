@@ -41,9 +41,11 @@ clock-skew .github/workflows/e2e-clock-skew.yml retired
 core-live .github/workflows/e2e-android.yml 26e82923994b81f2e9391e91c0547287bfdbf05407dafce598f61452621178b0
 core-poll .github/workflows/e2e-android.yml 26e82923994b81f2e9391e91c0547287bfdbf05407dafce598f61452621178b0
 fgs-publish .github/workflows/e2e-fgs-publish.yml 16d69aaf1ba3806922dd24dcada4bb3be3262c7cc0d484c4f8ddf172fb934aee
+ios-auth-tier .github/workflows/e2e-ios-auth-tier.yml 5ff2feafb085276c43d20ac284d94ebba2b7daca0f76233f825eaf1f5c61b371
 ios-bg-mirror .github/workflows/e2e-ios.yml f5a0df42e7d580829da47ad6581bad8c3f3391fd79a28b233744c8afb578cc26
 ios-core-live .github/workflows/e2e-ios.yml f5a0df42e7d580829da47ad6581bad8c3f3391fd79a28b233744c8afb578cc26
 ios-core-poll .github/workflows/e2e-ios.yml f5a0df42e7d580829da47ad6581bad8c3f3391fd79a28b233744c8afb578cc26
+ios-real-gps .github/workflows/e2e-ios-real-gps.yml 06ffd7208a79dbc9cf4d781114be25d1390b71a0296b65a5e0d0c18dafa18222
 integration .github/workflows/e2e-integration.yml e85aadc1739b537be1e4fdc090108100a88861042175750def370a4787a4a204
 kp-rotation .github/workflows/e2e-kp-rotation.yml 1b6d371b4b0a391105ce21eff99da4cb6712a128b5555b6e0d98206b3534852b
 location-provider-toggle .github/workflows/e2e-location-provider-toggle.yml d31f72593104d68d9d89d9a8e162787d99bebc8f3ca534f0681736cc2d117046

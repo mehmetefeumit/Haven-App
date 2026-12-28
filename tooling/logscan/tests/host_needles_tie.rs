@@ -233,6 +233,22 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             between(&b4, "HAVEN_B4_GEO_LON: \"", "\"")
         )
     );
+    let env = manifest["ios_batches"]
+        .as_array()
+        .expect("ios_batches")
+        .iter()
+        .flat_map(|batch| batch["lanes"].as_array().expect("lanes"))
+        .find(|lane| lane["id"] == "ios-real-gps")
+        .map(|lane| &lane["env"])
+        .expect("the ios-real-gps row");
+    assert_eq!(
+        constants["COORD_B4"],
+        format!(
+            "{},{}",
+            env["HAVEN_B4_GEO_LAT"].as_str().expect("latitude"),
+            env["HAVEN_B4_GEO_LON"].as_str().expect("longitude")
+        )
+    );
     // …and the RUNNER's own fallback, which is a second source of truth: the
     // workflow's value wins in CI, but the script's default is what a local
     // run and the runner's own --self-test use, and it is what the delegate

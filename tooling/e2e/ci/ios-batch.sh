@@ -6,7 +6,8 @@
 #
 # A batch and its lanes are the `ios_batches` of tooling/e2e/lanes.json. This
 # script only sequences existing scripts: a lane's drive is the runner every
-# iOS lane uses (run-ios-sim-scenario.sh), its oracles are the Android lanes'
+# iOS lane uses (run-ios-sim-scenario.sh) or the lane's own, which prepares the
+# simulator and calls that one; its oracles are the Android lanes'
 # (wire-oracles-lib.sh), its scan is scan-logs.sh.
 #
 #   plan <batch>             the slots' lane ids and caps, for GITHUB_OUTPUT
@@ -55,6 +56,9 @@ OUT="${RUNNER_TEMP:-/tmp}/lanes"
 # Where the runners and servers leave their fixed-name files.
 HOST_TMP=/tmp
 readonly BUNDLE_ID=com.oblivioustech.haven
+# The app of the simulator's own that a reset grants location before it resets
+# every app's permissions (location_permission).
+readonly CANARY_ID=com.apple.Maps
 readonly SLOTS=3
 # GitHub's own limit on a job.
 readonly MAX_JOB_CAP=360
@@ -64,6 +68,8 @@ readonly STEP_CAP_OVER_ATTEMPTS=5
 # The relays (7777, 7778 gated) and the recorder's listens.
 readonly LANE_PORTS="7777 7778 7788 7789 7790 7791 7792"
 readonly SIM_LOG_FULL_CAP_BYTES=67108864
+# A script's own line that sets a simulated location.
+readonly SETS_LOCATION_RE='^[^#]*simctl location[ ].*[ ]set[ ]'
 # Wall-clock bounds, in seconds. A simulator that stopped answering must cost a
 # lane its verdict, not the job. The self-test's copy of this file has its own
 # HOST_TMP and shorter waits.
@@ -100,7 +106,7 @@ lane_of() {
 }
 lanes_of() { jq -r --arg b "$1" '.ios_batches[] | select(.id == $b) | .lanes[].id' "${MANIFEST}"; }
 field() { jq -r ".$2" <<<"$1"; }
-has_recorder() { [[ "$(field "$1" recorder)" == true ]]; }
+has_recorder() { [[ "$(field "$1" servers)" == recorder ]]; }
 step_cap_of() { echo $(( 2 * $(field "$1" attempt_min) + STEP_CAP_OVER_ATTEMPTS )); }
 # The name run-ios-sim-scenario.sh keeps a scenario's transcript under.
 transcript_of() {
@@ -108,6 +114,8 @@ transcript_of() {
   slug="$(field "$1" scenario)"; slug="${slug##*/}"
   echo "flutter-ios-test.${slug%.dart}.log"
 }
+# The transcripts a lane's own runner keeps beside that one, by name.
+logs_of() { jq -r '.logs[]?' <<<"$1"; }
 
 # callers — every `<workflow> <batch> <job_cap>` that calls the batch workflow;
 # `?` for an input that is not written beside the call.
@@ -127,7 +135,7 @@ callers() {
 
 # validate — every rule a batch must meet, one line per violation.
 validate() {
-  local id scenario got want wf batch cap
+  local id scenario runner last got want wf batch cap
   jq -r --argjson slots "${SLOTS}" '
     def err(id; msg): "\(id): \(msg)";
     # The prefix tells these ids from the Android rows in the lists both share.
@@ -144,22 +152,35 @@ validate() {
           (if ($id | test(idre) | not) then err($id; "bad id") else empty end),
           (if (.why // "") == "" then err($id; "no why") else empty end),
           (if (.scenario // "" | test("^integration_test/[A-Za-z0-9_/]+\\.dart$") | not) then err($id; "scenario must be integration_test/….dart") else empty end),
-          (if (.recorder | type) != "boolean" then err($id; "recorder must be true or false") else empty end),
+          (if (.servers // "" | tostring | test("^(none|relay|recorder)$") | not) then err($id; "servers must be none, relay or recorder") else empty end),
+          (if (.runner // "run-x.sh" | tostring | test("^run-[a-z0-9-]+\\.sh$") | not) then err($id; "runner must be a run-….sh of tooling/e2e/ci") else empty end),
+          (if (.logs // [] | tostring | test("^\\[(\"[a-z0-9-]+\\.log\",?)*\\]$") | not) then err($id; "logs must be a list of plain .log names") else empty end),
           (if (.attempt_min | type) != "number" or .attempt_min < 1 or (.attempt_min | floor) != .attempt_min then err($id; "attempt_min must be a positive integer") else empty end),
           (if (.env | type) != "object" then err($id; "env must be an object")
            else
              (if (.env.HAVEN_LIVE_SYNC // "" | tostring | test("^(true|false)$") | not) then err($id; "env must declare HAVEN_LIVE_SYNC as true or false") else empty end),
              (.env | to_entries[] |
-               (if (.key | test("^HAVEN_(E2E_[A-Z0-9_]+|LIVE_SYNC)$") | not) then err($id; "env key \(.key) is not a define of the app: the scan, the recorder and the paths are this script\u0027s own") else empty end),
+               (if (.key | test("^HAVEN_(E2E_[A-Z0-9_]+|B4_GEO_[A-Z_]+|LIVE_SYNC)$") | not) then err($id; "env key \(.key) is not a define of the app: the scan, the recorder and the paths are this script\u0027s own") else empty end),
                (if (.value | type) != "string" or (.value | test("^[A-Za-z0-9:/.,_-]+$") | not) then err($id; "env \(.key) must be a plain one-line string")
                 elif (.value | contains("://")) and (.value | split(",") | all(test("^(ws|http)://(localhost|127\\.0\\.0\\.1):[0-9]{2,5}$")) | not) then err($id; "env \(.key) names an address that is not loopback: no lane may reach a public host")
                 else empty end))
            end),
-          (if (keys - ["id", "why", "scenario", "env", "recorder", "drive_floor", "attempt_min"] | length) > 0 then err($id; "unknown field") else empty end)))
+          (if (keys - ["id", "why", "scenario", "runner", "env", "servers", "logs", "drive_floor", "attempt_min"] | length) > 0 then err($id; "unknown field") else empty end)))
     end' "${MANIFEST}" 2>/dev/null || echo "manifest: ios_batches does not parse"
-  while IFS=$'\t' read -r id scenario; do
+  while IFS=$'\t' read -r id last scenario runner; do
     [[ -f "${REPO_ROOT}/haven/${scenario}" ]] || echo "${id}: haven/${scenario} does not exist"
-  done < <(jq -r '.ios_batches[]?.lanes[]? | "\(.id)\t\(.scenario)"' "${MANIFEST}" 2>/dev/null)
+    [[ -n "${runner}" ]] || continue
+    runner="${REPO_ROOT}/tooling/e2e/ci/${runner}"
+    # The row's scenario is what is built and whose verdict is read, and the
+    # shared runner is what scans a transcript before it is echoed.
+    { grep -qxF "readonly SCENARIO_FILE=\"${scenario}\"" "${runner}" \
+      && grep -qxF 'readonly SIM_RUNNER="${SCRIPT_DIR}/run-ios-sim-scenario.sh"' "${runner}"; } 2>/dev/null \
+      || echo "${id}: ${runner##*/} does not drive ${scenario} through run-ios-sim-scenario.sh"
+    # `simctl location` can set a location and clear it, but not say whether one
+    # is set, so that the reset cleared it could never be proven.
+    [[ "${last}" == true ]] || ! grep -qE "${SETS_LOCATION_RE}" "${runner}" 2>/dev/null \
+      || echo "${id}: ${runner##*/} sets a simulated location, which no reset can prove gone: the lane must be the last of its batch"
+  done < <(jq -r '.ios_batches[]?.lanes | length as $n | to_entries[]? | [.value.id, .key == $n - 1, .value.scenario, .value.runner // ""] | @tsv' "${MANIFEST}" 2>/dev/null)
 
   got="$(jq -r '.ios_batches[]?.lanes[]?.id' "${MANIFEST}" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')"
   want="$(sed -n 's/^readonly PINNED_IOS_LANE_IDS="\([^"]*\)"$/\1/p' "${PINNED_IDS_FILE}" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')"
@@ -215,10 +236,11 @@ export_lane_env() { # <row> <lane's state dir>
 
 # drive_cmd <row> <udid> — an attempt's command.
 drive_cmd() {
-  local servers=""
-  ! has_recorder "$1" \
-    || servers="bash tooling/e2e/ci/start-local-relay.sh 7777 && bash tooling/e2e/ci/start-local-relay.sh 7778 gated && "
-  echo "${servers}bash tooling/e2e/ci/rotate-needle-dir.sh && $(! has_recorder "$1" || echo "${WIRE_START} && ")bash tooling/e2e/ci/run-ios-sim-scenario.sh $(field "$1" scenario) $2"
+  local servers="" drive
+  [[ "$(field "$1" servers)" == none ]] || servers="bash tooling/e2e/ci/start-local-relay.sh 7777 && "
+  ! has_recorder "$1" || servers="${servers}bash tooling/e2e/ci/start-local-relay.sh 7778 gated && "
+  drive="$(jq -r '.runner // "run-ios-sim-scenario.sh \(.scenario)"' <<<"$1")"
+  echo "${servers}bash tooling/e2e/ci/rotate-needle-dir.sh && $(! has_recorder "$1" || echo "${WIRE_START} && ")bash tooling/e2e/ci/${drive} $2"
 }
 
 stop_cmds() {
@@ -238,10 +260,16 @@ build_cmd() {
 # scan_cmd <row> — the scan of what a lane staged, each file under its class.
 # The recorder's summary is named only when there is one.
 scan_cmd() {
-  local s='${STAGE}'
+  local s='${STAGE}' f drive servers=""
+  drive="${s}/$(transcript_of "$1")"
+  for f in $(logs_of "$1"); do drive="${drive},${s}/${f}"; done
+  case "$(field "$1" servers)" in
+    relay) servers="--sink relay=${s}/relay.log " ;;
+    recorder) servers="--sink relay=${s}/relay.log,${s}/relay-gated.log --sink proxy=${s}/wire-proxy.log " ;;
+  esac
   echo "bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles" \
-    "--sink ios=${s}/sim-unified.log,${s}/sim-unified-full.log --sink drive=${s}/$(transcript_of "$1")" \
-    "$(! has_recorder "$1" || echo "--sink relay=${s}/relay.log,${s}/relay-gated.log --sink proxy=${s}/wire-proxy.log ")--report \"\${LANE_STATE}/logscan.ndjson\""
+    "--sink ios=${s}/sim-unified.log,${s}/sim-unified-full.log --sink drive=${drive}" \
+    "${servers}--report \"\${LANE_STATE}/logscan.ndjson\""
 }
 
 # ---------------------------------------------------------------------------
@@ -367,15 +395,58 @@ ports_closed() {
 # host_files_gone — the transcripts, the relays' and the recorder's logs, the
 # journal and the needles of the lane before.
 host_files_gone() {
-  local left
+  local left f own
+  own="$(jq -r '.ios_batches[].lanes[].logs[]?' "${MANIFEST}")"
+  for f in ${own}; do rm -f "${HOST_TMP:?}/${f}" || true; done
   rm -rf "${HOST_TMP:?}"/flutter-ios-test.* "${HOST_TMP:?}"/haven-local-relay* \
     "${HOST_TMP:?}"/haven-wire-* "${HOST_TMP:?}"/ios-logscan \
     "${HOST_TMP:?}"/haven-soak/needles/* 2>/dev/null || true
   left="$(find "${HOST_TMP}/" -maxdepth 1 \( -name 'flutter-ios-test.*' -o -name 'haven-local-relay*' \
       -o -name 'haven-wire-*' -o -name ios-logscan \) 2>/dev/null | wc -l)$(
-    find "${HOST_TMP}/haven-soak/needles" -type f 2>/dev/null | wc -l)"
+    find "${HOST_TMP}/haven-soak/needles" -type f 2>/dev/null | wc -l)$(
+    for f in ${own}; do [[ ! -e "${HOST_TMP}/${f}" ]] || echo "${f}"; done)"
   if [[ "${left//[[:space:]]/}" == 00 ]]; then said "the last lane's logs, journal and needles gone" 0; return; fi
   echo "reset: the last lane's logs, journal and needles gone: refused (some are still there)"
+  return 1
+}
+
+# location_grants <udid> — the line and the number of every app that has an
+# answer to the location question in the store of the simulator's location
+# daemon: 2 is While Using, 4 Always. One that was never asked has 0, no number
+# or no entry. run-b7-ios-auth-tier.sh prints the same store.
+location_grants() {
+  plutil -p "${HOME}/Library/Developer/CoreSimulator/Devices/$1/data/Library/Caches/locationd/clients.plist" 2>/dev/null \
+    | awk '/^  "/ { client = $0 } /^    "Authorization" => / && $3 != 0 { print client, $3 }'
+}
+
+# location_permission <udid> <granted|undetermined> — the canary has been
+# granted location, or neither it nor Haven has an answer. simctl can grant and
+# reset a permission but not tell one, so the store is read. The canary is what
+# makes its silence mean something: a store that has moved, or changed its form,
+# would show no grant of Haven's either, and a reset that did nothing would exit
+# 0 as well. Asked until GONE_SECS, since the daemon writes it in its own time.
+location_permission() {
+  local what grants deadline=$(( SECONDS + GONE_SECS )) told=0 fault
+  if [[ "$2" == granted ]]; then
+    what="the canary's location permission seen"; fault="refused (the store shows no such grant)"
+  else
+    what="location permission not determined"; fault="refused (the store still holds the canary's or Haven's)"
+  fi
+  while :; do
+    told=0
+    if grants="$(location_grants "$1")"; then
+      told=1
+      if [[ "$2" == granted ]]; then
+        ! grep -qF "${CANARY_ID}" <<<"${grants}" || { said "${what}" 0; return; }
+      else
+        grep -qF -e "${CANARY_ID}" -e "${BUNDLE_ID}" <<<"${grants}" || { said "${what}" 0; return; }
+      fi
+    fi
+    (( SECONDS < deadline )) || break
+    sleep 1
+  done
+  (( told )) || fault="could not tell (the location daemon's store was not read)"
+  echo "reset: ${what}: ${fault}"
   return 1
 }
 
@@ -394,7 +465,10 @@ lane_reset() {
   remove_app "$1"
   app_gone "$1" || ok=1
   sim_step "the keychain emptied" keychain "$1" reset || ok=1
+  sim_step "the canary granted location" privacy "$1" grant location "${CANARY_ID}" || ok=1
+  location_permission "$1" granted || ok=1
   sim_step "every app's permissions reset" privacy "$1" reset all || ok=1
+  location_permission "$1" undetermined || ok=1
   sim_step "the simulated location cleared" location "$1" clear || ok=1
   case "$(ios_sim_state "$1")" in
     Booted) said "the simulator is Booted" 0 ;;
@@ -528,8 +602,10 @@ collect() {
   transcript="${HOST_TMP}/${f}"
   [[ ! "${DRIVE_LOG}" -nt "${transcript}" ]] || transcript="${DRIVE_LOG}"
   cp "${transcript}" "$3/${f}" 2>/dev/null || true
+  for f in $(logs_of "$1"); do cp "${HOST_TMP}/${f}" "$3/${f}" 2>/dev/null || true; done
+  [[ "$(field "$1" servers)" == none ]] \
+    || cp "${HOST_TMP}/haven-local-relay.log" "$3/relay.log" 2>/dev/null || true
   if has_recorder "$1"; then
-    cp "${HOST_TMP}/haven-local-relay.log" "$3/relay.log" 2>/dev/null || true
     cp "${HOST_TMP}/haven-local-relay-gated.log" "$3/relay-gated.log" 2>/dev/null || true
     cp "${HOST_TMP}/haven-wire-proxy.log" "$3/wire-proxy.log" 2>/dev/null || true
     oracle_bounded bash tooling/e2e/ci/summarize-wire-journal.sh "${WIRE_JOURNAL}" "$3/wire-summary.log" || true
@@ -545,7 +621,8 @@ drive_class() {
   if [[ "$3" == success && "${rc}" == 0 ]]; then echo pass; return; fi
   case "$(ios_retry_verdict_field "$(HAVEN_IOS_RETRY_STATE_DIR="$2/retry" ios_retry_verdict_file "$(field "$1" scenario)")" 1)" in
     infrastructure) echo infra ;;
-    genuine) echo product ;;
+    # A lane's own runner records every failure, its refusals (exit 2) too.
+    genuine) if [[ "${rc}" == 2 ]]; then echo harness; else echo product; fi ;;
     absent) if [[ "${rc}" == 2 ]]; then echo harness; else echo unproven; fi ;;
     *) echo unproven ;;
   esac
@@ -710,7 +787,7 @@ render_batch() {
         printf '      HAVEN_BATCH: %s\n      HAVEN_LOGSCAN: "true"\n' "${batch}"
         # What a runner infers from a recorder's exports; the lane without one
         # says `host` in its own step.
-        ! jq -e --arg b "${batch}" 'any(.ios_batches[] | select(.id == $b) | .lanes[]; .recorder)' "${MANIFEST}" >/dev/null \
+        ! jq -e --arg b "${batch}" 'any(.ios_batches[] | select(.id == $b) | .lanes[]; .servers == "recorder")' "${MANIFEST}" >/dev/null \
           || echo '      HAVEN_LOGSCAN_PROFILE: proxy' ;;
       "${CONFIGURE_LINE}") echo "        run: $(build_cmd "${batch}" --config-only)" ;;
       "${PREBUILD_LINE}") echo "        run: $(build_cmd "${batch}" --build-only)" ;;
@@ -778,7 +855,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=170
+  readonly SELF_TEST_CASES=222
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -814,9 +891,20 @@ self_test() {
   cp "${MANIFEST}" "${T}/tooling/e2e/lanes.json"
   cp "${REPO_ROOT}/${WORKFLOW_REL}" "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
   cp "${PINNED_IDS_FILE}" "${T}/scripts/ci/"
-  local f
+  local f want
   while IFS= read -r f; do mkdir -p "${T}/haven/$(dirname "${f}")"; : > "${T}/haven/${f}"; done \
     < <(jq -r '.ios_batches[].lanes[].scenario' "${MANIFEST}")
+  # A lane's own runner: the lines of the real one that `validate` reads, its
+  # transcripts, the shared runner, and the location the real one sets, set last
+  # so that the drive finds only what the lane before left.
+  while IFS=$'\t' read -r f want; do
+    { printf '%s\n' '#!/usr/bin/env bash' 'SCRIPT_DIR="$(dirname "$0")"; SIM_UDID="$1"' 'echo "${0##*/} $*" >> "${FAKE_CALLS}"'
+      grep -E '^readonly (SCENARIO_FILE|SIM_RUNNER)=' "${BATCH_DIR}/${f}" || true
+      printf '%s\n' "touch ${want}" 'rc=0; bash "${SIM_RUNNER}" "${SCENARIO_FILE}" "$1" || rc=$?'
+      grep -oE 'xcrun simctl location .* set "[^"]*"' "${BATCH_DIR}/${f}" | sed 's|$| >/dev/null 2>\&1|' || true
+      echo 'exit "${rc}"'
+    } > "${T}/tooling/e2e/ci/${f}"
+  done < <(jq -r --arg host "${tmp}/host/" '.ios_batches[].lanes[] | select(.runner) | [.runner, (.logs | map($host + .) | join(" "))] | @tsv' "${MANIFEST}")
   cp "${T}/tooling/e2e/lanes.json" "${tmp}/lanes.json"
   cp "${T}/${WORKFLOW_REL}" "${tmp}/workflow.yml"
 
@@ -851,7 +939,7 @@ SH
 echo "run-ios-sim-scenario.sh $*" >> "${FAKE_CALLS}"
 env > "${FAKE}/drive-env"
 ls "${FAKE}/host" "${FAKE}/host/haven-soak/needles" 2>/dev/null | grep -E '^(flutter-ios|haven-wire|haven-local-relay|ios-logscan|last-)' > "${FAKE}/leftovers"
-for f in haven keychain privacy; do [[ ! -e "${FAKE}/sim/$f" ]] || echo "$f" >> "${FAKE}/leftovers"; done
+for f in haven keychain privacy location; do [[ ! -e "${FAKE}/sim/$f" ]] || echo "$f" >> "${FAKE}/leftovers"; done
 s="${1##*/}"
 printf '%s\n' 'wire-journal sentinel acked as 1 conn=c-1' 'announced MLS group id #2' > "${FAKE}/host/flutter-ios-test.log"
 [[ -n "${FAKE_KILLED:-}" ]] || cp "${FAKE}/host/flutter-ios-test.log" "${FAKE}/host/flutter-ios-test.${s%.dart}.log"
@@ -861,14 +949,18 @@ mkdir -p "${FAKE}/host/haven-soak/needles"
 for f in haven-local-relay.log haven-local-relay-gated.log haven-wire-proxy.log haven-wire-journal.ndjson haven-soak/needles/last-run.needles.json; do
   echo x > "${FAKE}/host/$f"
 done
-touch "${FAKE}/sim/haven" "${FAKE}/sim/keychain" "${FAKE}/sim/privacy"
+touch "${FAKE}/sim/haven" "${FAKE}/sim/keychain"
+echo com.oblivioustech.haven > "${FAKE}/sim/privacy"
 if [[ -n "${FAKE_LOSE:-}" ]]; then echo Shutdown > "${FAKE}/sim/state"; fi
 if [[ -n "${FAKE_WORD:-}" ]]; then
   printf '%s\t1\tr\n' "${FAKE_WORD}" > "${HAVEN_IOS_RETRY_STATE_DIR}/haven-ios-retry-verdict-${1//\//-}"
 fi
 exit "${FAKE_DRIVE:-0}"
 SH
-  # The simulator. FAKE_SIM is `<verb>=<code>`, `<verb>=hang` or `listapps=empty`.
+  # The simulator. FAKE_SIM is `<verb>=<code>`, `<verb>=hang` or `listapps=empty`;
+  # sim/privacy holds the apps it has granted location. FAKE_GRANTS is a command
+  # that lies about them: `none` grants nothing, `kept` resets nothing and
+  # `haven` resets every app but Haven, all with exit 0.
   # Every command names the device, as the real one's messages do.
   cat > "${tmp}/bin/xcrun" <<'SH'
 #!/usr/bin/env bash
@@ -887,12 +979,32 @@ case "$1" in
     [[ " ${FAKE_SIM:-} " == *" listapps=empty "* ]] || echo '"com.apple.Preferences" = {'
     [[ ! -e "${FAKE}/sim/haven" ]] || echo '"com.oblivioustech.haven" = {' ;;
   uninstall) (( rc )) || rm -f "${FAKE:?}/sim/haven" ;;
-  keychain | privacy) (( rc )) || rm -f "${FAKE:?}/sim/$1" ;;
-  location) [[ -z "${FAKE_DIES:-}" ]] || echo Shutdown > "${FAKE}/sim/state" ;;
+  keychain) (( rc )) || rm -f "${FAKE:?}/sim/keychain" ;;
+  privacy)
+    case "${rc}:$3:${FAKE_GRANTS:-}" in
+      0:grant:none | 0:reset:kept) ;;
+      0:grant:*) echo "$5" >> "${FAKE}/sim/privacy" ;;
+      0:reset:haven) echo com.oblivioustech.haven > "${FAKE}/sim/privacy" ;;
+      0:reset:*) rm -f "${FAKE:?}/sim/privacy" ;;
+    esac ;;
+  location)
+    if [[ "$3" == set ]]; then : > "${FAKE}/sim/location"; elif (( ! rc )); then rm -f "${FAKE:?}/sim/location"; fi
+    [[ -z "${FAKE_DIES:-}" ]] || echo Shutdown > "${FAKE}/sim/state" ;;
   boot) (( rc )) || echo Booted > "${FAKE}/sim/state" ;;
   spawn) [[ "$*" != *'log collect'* ]] || echo archive > "${*: -1}" ;;
 esac
 exit "${rc}"
+SH
+  # The location daemon's store, in the form run-b7-ios-auth-tier.sh prints from
+  # an Xcode 27 simulator; another app of the system has an answer of its own.
+  cat > "${tmp}/bin/plutil" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" == "-p ${HOME}/Library/Developer/CoreSimulator/Devices/${FAKE_UDID}/data/Library/Caches/locationd/clients.plist" && "${FAKE_STORE:-}" != unread ]] || exit 1
+echo '{'
+{ echo com.apple.other 4; echo com.apple.never 0; sed 's/$/ 2/' "${FAKE}/sim/privacy" 2>/dev/null; } | while read -r id n; do
+  printf '  "i%s:" => {\n    "Authorization" => %s\n    "BundleId" => "%s"\n  }\n' "${id}" "${n}" "${id}"
+done
+echo '}'
 SH
   cat > "${tmp}/bin/log" <<'SH'
 #!/usr/bin/env bash
@@ -919,7 +1031,8 @@ SH
     rm -rf "${tmp:?}"/{host,sim,rt,sim-state,calls,summary}
     mkdir -p "${tmp}/host/haven-soak/needles" "${tmp}/sim" "${tmp}/rt" "${tmp}/sim-state"
     echo Booted > "${tmp}/sim/state"
-    touch "${tmp}/calls" "${tmp}"/sim/{haven,keychain,privacy} "${tmp}"/host/{flutter-ios-test.log,haven-wire-journal.ndjson,haven-local-relay.log} \
+    echo com.oblivioustech.haven > "${tmp}/sim/privacy"
+    touch "${tmp}/calls" "${tmp}"/sim/{haven,keychain,location} "${tmp}"/host/{b7-ios-always.log,flutter-ios-test.log,haven-wire-journal.ndjson,haven-local-relay.log} \
       "${tmp}/host/haven-soak/needles/last-run.canaries.json"
     cp "${tmp}/lanes.json" "${T}/tooling/e2e/lanes.json"
     cp "${tmp}/workflow.yml" "${T}/${WORKFLOW_REL}"
@@ -936,7 +1049,8 @@ SH
   slot() {
     local lane="$1" out=success
     shift
-    ib "$@" attempt "${lane}" "${UDID}" >>"${tmp}/all-output" 2>&1 || out=failure
+    ib "$@" attempt "${lane}" "${UDID}" >"${tmp}/last-attempt" 2>&1 || out=failure
+    cat "${tmp}/last-attempt" >> "${tmp}/all-output"
     ib "$@" stop >>"${tmp}/all-output" 2>&1
     ib "$@" finish "${lane}" "${out}"
   }
@@ -949,7 +1063,7 @@ SH
   says "the committed manifest validates" 0 "lane1=ios-core-poll" ib plan ios-core
   is "the plan's caps, two attempts and what surrounds them" "$(printf 'lane%s\n' 1_attempt=30 1_step_cap=65 2_attempt=20 2_step_cap=45 3_attempt=45 3_step_cap=95)" \
     "$(grep _ "${tmp}/out")"
-  local label mutation want
+  local label mutation
   while IFS='|' read -r label want mutation; do
     fresh
     jq "${mutation}" "${tmp}/lanes.json" > "${T}/tooling/e2e/lanes.json"
@@ -965,7 +1079,13 @@ an id that does not say iOS|bad id|.ios_batches[0].lanes[0].id = "other-core"
 no reason for a lane|no why|del(.ios_batches[0].lanes[0].why)
 a scenario outside integration_test|scenario must be|.ios_batches[0].lanes[0].scenario = "test/x_test.dart"
 a scenario that does not exist|does not exist|.ios_batches[0].lanes[0].scenario = "integration_test/gone_test.dart"
-no word on the recorder|recorder must be|del(.ios_batches[0].lanes[0].recorder)
+no word on the servers|servers must be|del(.ios_batches[0].lanes[0].servers)
+servers it does not know|servers must be|.ios_batches[0].lanes[0].servers = true
+a runner that is a command|runner must be|.ios_batches[1].lanes[0].runner = "run-b7-ios-auth-tier.sh x; true"
+a runner that does not exist|does not drive|.ios_batches[1].lanes[0].runner = "run-gone.sh"
+a runner of another scenario|does not drive|.ios_batches[1].lanes[0].runner = "run-b4-ios-real-gps.sh"
+a transcript that is a path|logs must be|.ios_batches[1].lanes[0].logs = ["../x.log"]
+a lane after one that sets a location|the lane must be the last of its batch|.ios_batches[1].lanes |= reverse
 a fractional attempt|attempt_min must be|.ios_batches[0].lanes[0].attempt_min = 1.5
 no HAVEN_LIVE_SYNC|must declare HAVEN_LIVE_SYNC|del(.ios_batches[0].lanes[0].env.HAVEN_LIVE_SYNC)
 a public relay|not loopback|.ios_batches[0].lanes[0].env.HAVEN_E2E_RELAY = "wss://relay.example.com"
@@ -977,7 +1097,7 @@ a batch no workflow calls|no workflow runs it|.ios_batches[0].id = "ios-other"
 ROWS
   fresh
   jq '.ios_batches[0].lanes |= .[:1]' "${tmp}/lanes.json" > "${T}/tooling/e2e/lanes.json"
-  sed 's/^readonly PINNED_IOS_LANE_IDS=.*/readonly PINNED_IOS_LANE_IDS="ios-core-poll"/' "${PINNED_IDS_FILE}" > "${T}/scripts/ci/check_all_jobs_passed.sh"
+  sed 's/^readonly PINNED_IOS_LANE_IDS=.*/readonly PINNED_IOS_LANE_IDS="ios-auth-tier ios-core-poll ios-real-gps"/' "${PINNED_IDS_FILE}" > "${T}/scripts/ci/check_all_jobs_passed.sh"
   says "a batch of one lane plans" 0 "lane1=ios-core-poll" ib plan ios-core
   is "an unused slot is empty, its caps numbers" "$(printf 'lane3=\nlane3_attempt=1\nlane3_step_cap=1')" "$(grep '^lane3' "${tmp}/out")"
   says "a batch of one lane renders" 0 - ib render "${tmp}/one.yml"
@@ -992,6 +1112,10 @@ ROWS
   sed 's/batch: ios-core/batch: ios-typo/' "${REPO_ROOT}/.github/workflows/ci.yml" > "${T}/.github/workflows/ci.yml"
   says "refused: a caller of a batch the manifest lacks" 2 "the manifest does not hold" ib plan ios-core
   cp "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
+
+  # A sourced helper that set one would be read by no lane's rule.
+  is "these scripts alone set a simulated location" "$(printf '%s\n' run-b4-ios-real-gps.sh run-ios-bg-publish.sh)" \
+    "$(cd "${BATCH_DIR}"; grep -lE "${SETS_LOCATION_RE}" -- *.sh | grep -vx ios-batch.sh)"
 
   # --- 2. each lane against the workflow whose lanes these are -------------------
   compare_with_old_jobs
@@ -1015,6 +1139,16 @@ ROWS
   is "a lane's window of the log starts where the lane did" 2 \
     "$(calls '^log show' | tail -n 2 | grep -cF -- "--start $(cat "${tmp}/rt/ios-batch/ios-core-live/start")")"
   is "and so does what is collected for it" 1 "$(calls 'log collect' | tail -n 1 | grep -cF -- "--start $(cat "${tmp}/rt/ios-batch/ios-core-live/start")")"
+  fresh
+  for lane in ios-auth-tier ios-real-gps; do
+    says "${lane} passes" 0 "lane ${lane}: pass" slot "${lane}"
+    is "${lane} starts with nothing of the lane before" "" "$(cat "${tmp}/leftovers")"
+    is "${lane} was granted nothing before it ran" "location permission not determined: done" \
+      "$(sed 's/^reset: //' "${tmp}/last-attempt" | grep '^location permission')"
+  done
+  says "a green location batch is green" 0 "| ios-real-gps | pass |" ib verdict ios-location
+  is "a lane with a runner of its own stages that one's transcripts beside the shared one's" \
+    "$(printf '%s\n' b7-ios-always.log b7-ios-wheninuse.log flutter-ios-test.b7_ios_auth_tier_test.log relay.log sim-unified-full.log sim-unified.log)" "$(ls "${tmp}/rt/lanes/ios-auth-tier")"
   fresh
   quiet slot ios-bg-mirror
   is "the app is ended and removed before its log is read, so it writes nothing after" "run terminate terminate uninstall spawn" \
@@ -1040,6 +1174,7 @@ the runner's infrastructure verdict|infra|FAKE_DRIVE=1 FAKE_WORD=infrastructure
 a launch stall twice|unproven|FAKE_DRIVE=1 FAKE_WORD=retryable
 an attempt that was killed|unproven|FAKE_DRIVE=1 FAKE_WORD=unproven
 a runner that refused its arguments|harness|FAKE_DRIVE=2
+a lane's own runner that refused|harness|FAKE_DRIVE=2 FAKE_WORD=genuine
 a failure with no verdict recorded|unproven|FAKE_DRIVE=1
 a wire violation|product|FAKE_RC=check-wire-planes.sh=1
 a canary on the wire|product|FAKE_RC=check-wire-canaries.dart=1
@@ -1089,6 +1224,10 @@ a list that never comes|Haven and its container gone: could not tell|FAKE_SIM=li
 a keychain that is not emptied|the keychain emptied: refused|FAKE_SIM=keychain=1
 a keychain command that hangs|the keychain emptied: could not tell|FAKE_SIM=keychain=hang
 permissions that stay|every app's permissions reset: refused|FAKE_SIM=privacy=1
+a reset that says it did|location permission not determined: refused|FAKE_GRANTS=kept
+a reset that leaves Haven's|location permission not determined: refused|FAKE_GRANTS=haven
+a store that is not there|location permission not determined: could not tell|FAKE_STORE=unread
+a store that shows no grant|the canary's location permission seen: refused|FAKE_GRANTS=none
 a location that stays|the simulated location cleared: refused|FAKE_SIM=location=1
 a server that still answers|the last lane's servers gone: refused|FAKE_PORTS=7790
 a build of a killed attempt|the last lane's flutter and xcodebuild gone: refused|FAKE_PGREP=0
@@ -1107,6 +1246,14 @@ ROWS
   fresh
   quiet slot ios-core-poll FAKE_SIM=keychain=1
   says "the lane after an unproven one passes" 0 "ios-bg-mirror: pass" slot ios-bg-mirror
+
+  # Between the two lanes the proof is there for.
+  fresh
+  quiet slot ios-auth-tier
+  : > "${tmp}/calls"
+  says "the grant of the lane before, kept: the lane after it is refused by name" 3 "reset: location permission not determined: refused" \
+    ib FAKE_GRANTS=kept attempt ios-real-gps "${UDID}"
+  is "and drives nothing" "" "$(calls '^run-')"
 
   # --- 6. a lane that did not run, a simulator that is lost ---------------------------
   fresh
@@ -1179,12 +1326,20 @@ ROWS
   echo "ios-batch.sh: self-test passed (${cases}/${cases})."
 }
 
-# compare_with_old_jobs — each lane against its step of e2e-ios.yml, by running
-# both under the stubs: a rewording that changes nothing passes, a lost line
-# does not. Reads self_test's locals. Gone with that file.
+# compare_with_old_jobs — each lane against its step of the workflow it runs
+# beside, by running both under the stubs: a rewording that changes nothing
+# passes, a lost line does not. Reads self_test's locals. A row goes with its
+# file, the function with the last.
 compare_with_old_jobs() {
-  local old_file="${REPO_ROOT}/.github/workflows/e2e-ios.yml" lane live n old new d old_cmd new_actions
+  local batch file lanes lane live n old new d old_cmd new_actions
   local -a old_env new_env
+  # old_job <file> <live>: an old workflow's jobs, its live-sync input resolved.
+  old_job() {
+    awk '/^jobs:$/ { on = 1 } on' "${REPO_ROOT}/.github/workflows/$1" | grep -v '^ *#' \
+      | sed -E "s/\\$\{\{ inputs[.]live_sync \}\}/$2/g
+          s/\\$\{\{ inputs[.]live_sync && ([0-9]+) \|\| ([0-9]+) \}\}/\\$([[ "$2" == true ]] && echo 1 || echo 2)/g"
+  }
+  scripts_of() { grep -oE '(tooling|scripts)/[a-z0-9/_-]+[.](sh|dart)' | LC_ALL=C sort -u; }
   # step <regex> [job]: the first step that matches, of the old job on this path.
   step() {
     awk -v re="$1" '
@@ -1216,7 +1371,7 @@ compare_with_old_jobs() {
         GITHUB_WORKSPACE="${T}" GITHUB_OUTPUT=/dev/null GITHUB_ENV="${tmp}/github-env" bash -c "${r//\/tmp\/haven-soak/${tmp}/host/haven-soak}" >/dev/null 2>&1 ) \
         || bad "a step before the drive fails under the stubs: $(head -n 1 "${f}")"
     done
-    { env_of "$1" "    "; cat "${tmp}/github-env"; env_of "$(step "$2" "$1")" "        " | grep -vF '${{ env.'; } \
+    { env_of "$1" "    "; cat "${tmp}/github-env"; env_of "$(step "$2" "$1")" "        " | sed '/\${{ env[.]/d'; } \
       | awk '{ k = $0; sub(/=.*/, "", k); v[k] = $0 } END { for (k in v) print v[k] }'
   }
   # actions: the actions among the steps drive_env has just run, with their
@@ -1234,28 +1389,27 @@ compare_with_old_jobs() {
       | awk -F= '{ n = split($2, p, ","); for (i = 1; i <= n; i++) { sub(/.*\//, "", p[i]); print $1 "=" p[i] } }' | LC_ALL=C sort -u
   }
 
-  while IFS='|' read -r lane live n; do
-    old="$(awk '/^jobs:$/ { on = 1 } on' "${old_file}" | grep -v '^ *#' \
-      | sed -E "s/\\$\{\{ inputs[.]live_sync \}\}/${live}/g
-          s/\\$\{\{ inputs[.]live_sync && ([0-9]+) \|\| ([0-9]+) \}\}/\\$([[ "${live}" == true ]] && echo 1 || echo 2)/g")"
+  while IFS='|' read -r batch file lane live n; do
+    old="$(old_job "${file}" "${live}")"
     d="$(step "${n}")"
     fresh
-    new="$(sed -E "s/\\$\{\{ inputs[.]batch \}\}/ios-core/g; s/\\$\{\{ steps[.]plan[.]outputs[.]lane1 \}\}/${lane}/g" "${tmp}/workflow.yml" | awk '/^jobs:$/ { on = 1 } on' | grep -v '^ *#')"
+    new="$(sed -E "s/\\$\{\{ inputs[.]batch \}\}/${batch}/g; s/\\$\{\{ steps[.]plan[.]outputs[.]lane1 \}\}/${lane}/g" "${tmp}/workflow.yml" | awk '/^jobs:$/ { on = 1 } on' | grep -v '^ *#')"
     old_env=(); new_env=()
     drive_env "${new}" 'id: lane1' > "${tmp}/new-env"
     new_actions="$(actions)"
     drive_env "${old}" "${n}" > "${tmp}/old-env"
-    [[ "${lane}" != ios-core-poll ]] \
-      || is "the actions before a lane are the old job's, but for the cargo cache" "$(actions)" "${new_actions}"
+    [[ "${lane}" == ios-core-live || "${lane}" == ios-bg-mirror ]] \
+      || is "${lane}: the actions before a lane are the old job's, but for the cargo cache" "$(actions)" "${new_actions}"
     while IFS= read -r d; do new_env+=("${d}"); done < "${tmp}/new-env"
     while IFS= read -r d; do old_env+=("${d}"); done < "${tmp}/old-env"
     d="$(step "${n}")"
     fresh
     says "${lane}: one attempt, green" 0 - ib "${new_env[@]}" attempt "${lane}" "${UDID}"
     whole_env | grep -vE '^HAVEN_(BATCH|LANE|IOS_RETRY_STATE_DIR)=' > "${tmp}/new-env"
-    want="$(calls '^(start|rotate|run)-')"
-    # The mirror rotates needles, since no core lane leaves it any.
-    [[ "${lane}" != ios-bg-mirror ]] || want="$(grep -v '^rotate-' <<<"${want}")"
+    want="$(calls '^(start|rotate|run)-|^simctl location [^ ]+ set ')"
+    # Only a recorder's old job rotates the needles with every attempt; every
+    # other lane's are the constants of host-needles.sh, sealed again by each.
+    has_recorder "$(lane_of "${lane}")" || want="$(grep -v '^rotate-' <<<"${want}")"
     : > "${tmp}/calls"
     old_cmd="$(folded "${d}" command)"
     ( cd "${T}"; env -u HAVEN_LANE_REPO_ROOT "${old_env[@]}" PATH="${tmp}/bin:${PATH}" RUNNER_TEMP="${tmp}/rt" HAVEN_IOS_SIM_STATE_DIR="${tmp}/sim-state" \
@@ -1271,10 +1425,10 @@ compare_with_old_jobs() {
          else cat; fi | LC_ALL=C sort)" "$(cat "${tmp}/new-env")"
     is "${lane}: the servers and the drive" "$(calls .)" "${want}"
     is "${lane}: attempt, step cap and attempts" "$(number "${d}" timeout_minutes) $(number "${d}" timeout-minutes) $(number "${d}" max_attempts)" \
-      "$(ib plan ios-core | awk -F= -v l="${lane}" '$2 == l { k = $1; next } k && $1 == k "_attempt" { a = $2 } k && $1 == k "_step_cap" { print a, $2, 2; exit }')"
+      "$(ib plan "${batch}" | awk -F= -v l="${lane}" '$2 == l { k = $1; next } k && $1 == k "_attempt" { a = $2 } k && $1 == k "_step_cap" { print a, $2, 2; exit }')"
 
     # The oracles of a passed drive, and the arguments the run itself supplies.
-    if [[ "${lane}" != ios-bg-mirror ]]; then
+    if [[ "${lane}" == ios-core-* ]]; then
       quiet ib finish "${lane}" success
       want="$(calls '^check-' | sed "s|${tmp}/host|/tmp|g")"
       fresh
@@ -1290,31 +1444,48 @@ compare_with_old_jobs() {
       is "${lane}: the oracles and their arguments" "$(calls . | sed -E 's/SENTINEL:[0-9a-f]+/minted/')" "$(sed -E 's/SENTINEL:[0-9a-f]+/minted/' <<<"${want}")"
     fi
   done <<'ROWS'
-ios-core-poll|false|name: Run e2e_combined on
-ios-core-live|true|name: Run e2e_combined on
-ios-bg-mirror|false|name: Run iOS background-mirror
+ios-core|e2e-ios.yml|ios-core-poll|false|name: Run e2e_combined on
+ios-core|e2e-ios.yml|ios-core-live|true|name: Run e2e_combined on
+ios-core|e2e-ios.yml|ios-bg-mirror|false|name: Run iOS background-mirror
+ios-location|e2e-ios-auth-tier.yml|ios-auth-tier|false|name: Run the iOS auth-tier lane
+ios-location|e2e-ios-real-gps.yml|ios-real-gps|false|name: Run the iOS real-GPS lane
 ROWS
 
-  # The two exports, the typed sinks and the uploads of the old job, by the two
-  # lanes that share them.
-  fresh
-  quiet slot ios-core-poll
-  quiet slot ios-bg-mirror
-  is "the simulator's log is exported by the same two queries" \
-    "$(run_of "$(step 'name: Collect simulator')" | sed -e ':a' -e '/\\$/N; s/\\\n *//; ta' | sed 's/ 2>.*//' | sed -nE "s/^ *log show --archive [^ ]+ ([^|>]*[^ |>]).*/\1/p" | tr -d "'" | LC_ALL=C sort)" \
-    "$(calls '^log show' | sed -E 's/^log show --archive [^ ]+ --start [^ ]+ [^ ]+ //' | LC_ALL=C sort -u)"
-  # The fixed-name transcript is a copy of the last drive's own.
-  is "every sink the old scan names is scanned, under its class" \
-    "$(step 'name: Scan captured' | sinks | grep -vx 'drive=flutter-ios-test.log')" "$(calls '^scan-logs' | sinks)"
-  is "every file the old job uploads is staged" \
-    "$(step 'uses: actions/upload-artifact' | sed -nE 's|^ +/tmp/([^ ]+)$|\1|p' | grep -vx flutter-ios-test.log | LC_ALL=C sort)" \
-    "$(ls "${tmp}/rt/lanes/ios-core-poll" "${tmp}/rt/lanes/ios-bg-mirror" | grep '[.]log$' | LC_ALL=C sort -u)"
-  is "a lane's stop is the old job's stops" "$(run_of "$(step 'name: Stop the recording')"; run_of "$(step 'name: Tear down')")" "$(stop_cmds)"
-  : > "${tmp}/calls"
-  quiet ib configure ios-core
-  quiet ib prebuild ios-core
-  want="$(run_of "$(step 'prebuild-ios-app[.]sh')" | sed -E 's/^bash .*ci.//')"
-  is "the cold build is the old job's, in its two halves" "$(sed 's/ / --config-only /p; s/ --config-only / --build-only /' <<<"${want}")" "$(calls '^prebuild-')"
+  # What is around the drives of each old job, against the lanes that share it.
+  ib render "${tmp}/rendered.yml" >/dev/null
+  while IFS='|' read -r batch file lanes; do
+    old="$(old_job "${file}" false)"
+    fresh
+    for lane in ${lanes}; do quiet slot "${lane}"; done
+    is "${file}: the simulator's log is exported by the same two queries" \
+      "$(run_of "$(step 'name: Collect simulator')" | sed -e ':a' -e '/\\$/N; s/\\\n *//; ta' | sed 's/ 2>.*//' | sed -nE "s/^ *log show --archive [^ ]+ ([^|>]*[^ |>]).*/\1/p" | tr -d "'" | LC_ALL=C sort)" \
+      "$(calls '^log show' | sed -E 's/^log show --archive [^ ]+ --start [^ ]+ [^ ]+ //' | LC_ALL=C sort -u)"
+    # The fixed-name transcript is a copy of the last drive's own.
+    d="$(calls '^run-ios-sim' | tail -n 1 | sed -E 's|.*/([a-z0-9_]+)[.]dart .*|flutter-ios-test.\1.log|')"
+    is "${file}: every sink its scan names is scanned, under its class" \
+      "$(step 'name: Scan captured' | sinks | sed "s/flutter-ios-test[.]log\$/${d}/" | LC_ALL=C sort -u)" "$(calls '^scan-logs' | sinks)"
+    is "${file}: every file it uploads is staged" \
+      "$(step 'uses: actions/upload-artifact' | sed -nE 's|^ +/tmp/([^ ]+)$|\1|p' | sed "s/^flutter-ios-test[.]log\$/${d}/" | LC_ALL=C sort -u)" \
+      "$(for lane in ${lanes}; do ls "${tmp}/rt/lanes/${lane}"; done | LC_ALL=C sort -u)"
+    is "${file}: what it stops, its lanes stop" "" \
+      "$({ run_of "$(step 'name: Stop the recording')"; run_of "$(step 'name: Tear down')"; } | grep -vxF "$(stop_cmds)" || true)"
+    # Its uploads, sinks and drives are above; this is for a step beside them.
+    is "${file}: no script it runs is missing from the batch's job" "" \
+      "$(LC_ALL=C comm -23 <(scripts_of <<<"${old}") <({ awk -v j="  batch-${batch}:" '/^  [a-z]/ { on = $0 == j } on' "${tmp}/rendered.yml"; declare -f collect; } | scripts_of))"
+    # The cold build is made for the batch's first lane; the others' targets are
+    # built warm by their own drives, which built after it in the old job too.
+    [[ "$(lanes_of "${batch}" | head -n 1)" == "${lanes%% *}" ]] || continue
+    : > "${tmp}/calls"
+    quiet ib configure "${batch}"
+    quiet ib prebuild "${batch}"
+    want="$(run_of "$(step 'prebuild-ios-app[.]sh')" | sed -E 's/^bash .*ci.//')"
+    is "${file}: the cold build is its own, in two halves" "$(sed 's/ / --config-only /p; s/ --config-only / --build-only /' <<<"${want}")" "$(calls '^prebuild-')"
+  done <<'ROWS'
+ios-core|e2e-ios.yml|ios-core-poll ios-bg-mirror
+ios-location|e2e-ios-auth-tier.yml|ios-auth-tier
+ios-location|e2e-ios-real-gps.yml|ios-real-gps
+ROWS
+
   # The script itself: each half is what it says, and together they are the whole.
   for d in "" --config-only --build-only; do
     : > "${tmp}/calls"

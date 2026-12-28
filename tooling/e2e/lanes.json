@@ -539,7 +539,7 @@
             "HAVEN_E2E_NO_BACKGROUND": "true",
             "HAVEN_LIVE_SYNC": "false"
           },
-          "recorder": true,
+          "servers": "recorder",
           "attempt_min": 30
         },
         {
@@ -551,7 +551,7 @@
             "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
             "HAVEN_LIVE_SYNC": "false"
           },
-          "recorder": false,
+          "servers": "none",
           "drive_floor": 4,
           "attempt_min": 20
         },
@@ -568,8 +568,43 @@
             "HAVEN_E2E_NO_BACKGROUND": "true",
             "HAVEN_LIVE_SYNC": "true"
           },
-          "recorder": true,
+          "servers": "recorder",
           "attempt_min": 45
+        }
+      ]
+    },
+    {
+      "id": "ios-location",
+      "why": "The iOS lanes that need a real CoreLocation authorization, on one simulator and one warm build like the batch above. The reset between them is what the second one's grant rests on, so ios-batch.sh proves that location permission is not determined before each. While .github/workflows/e2e-ios-auth-tier.yml and e2e-ios-real-gps.yml still run beside them, each lane equals its job there (ios-batch.sh --self-test compares them).",
+      "lanes": [
+        {
+          "id": "ios-auth-tier",
+          "why": "Backlog B7: one target driven under Always and then under While Using, whose runs must have observed different tiers. First, because the cold build is made for its target, and because it sets no simulated location.",
+          "scenario": "integration_test/b7_ios_auth_tier_test.dart",
+          "runner": "run-b7-ios-auth-tier.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "servers": "relay",
+          "logs": ["b7-ios-always.log", "b7-ios-wheninuse.log"],
+          "attempt_min": 45
+        },
+        {
+          "id": "ios-real-gps",
+          "why": "Backlog B4: a CoreLocation fix set with simctl must reach a peer unchanged. Last, because it sets a simulated location, which no reset can prove gone. The coordinates are HN_COORD_B4 of tooling/e2e/ci/host-needles.sh, whose tie test reads this row too.",
+          "scenario": "integration_test/b4_ios_real_gps_test.dart",
+          "runner": "run-b4-ios-real-gps.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "false",
+            "HAVEN_B4_GEO_LAT": "-63.076429",
+            "HAVEN_B4_GEO_LON": "-141.927821",
+            "HAVEN_B4_GEO_TOLERANCE_DEG": "1e-5"
+          },
+          "servers": "relay",
+          "logs": ["b4-ios-real-gps.log"],
+          "attempt_min": 35
         }
       ]
     }

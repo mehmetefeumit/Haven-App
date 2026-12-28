@@ -103,7 +103,8 @@ integration_test/kp_rotation_wire_test.dart|kp_rotation_wire_test drives the And
 # ---------------------------------------------------------------------------
 # iOS-only lane targets — guard `if (!Platform.isIOS)`
 #
-#   b7_ios_auth_tier_test.dart  .github/workflows/e2e-ios-auth-tier.yml
+#   b7_ios_auth_tier_test.dart  .github/workflows/e2e-ios-auth-tier.yml,
+#                               e2e-ios-batches.yml (lane ios-auth-tier)
 #   ios_bg_mirror_test.dart     .github/workflows/e2e-ios.yml (second step),
 #                               e2e-ios-batches.yml (lane ios-bg-mirror)
 #

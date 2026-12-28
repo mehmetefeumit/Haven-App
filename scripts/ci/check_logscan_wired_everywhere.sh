@@ -747,7 +747,7 @@ check_ios_batches() { # check_ios_batches <workflow-dir>
   done < <(emit_records "$1/${IOS_BATCHES}" | awk -F'\t' '
     !($2 in owed) { owed[$2] = drives[$2] = bad[$2] = 0 }
     $5 != "cmd" { next }
-    $6 ~ /run-ios-sim-scenario[.]sh/ { bad[$2] += owed[$2]; owed[$2] = 1; drives[$2]++ }
+    $6 ~ /tooling[/]e2e[/]ci[/]run-[a-z0-9-]+[.]sh/ { bad[$2] += owed[$2]; owed[$2] = 1; drives[$2]++ }
     $6 ~ /scan-logs[.]sh .*--sink ios=.*--sink drive=/ { owed[$2] = 0 }
     END { for (j in owed) if (bad[j] + owed[j] || !drives[j]) print j, bad[j] + owed[j] }')
 }
@@ -1256,7 +1256,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=84
+  local -r SELF_TEST_CASES=85
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1539,7 +1539,9 @@ self_test() {
   _expect "(l) a lane whose scan is gone fails, though the next one scans" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
   d="${tmp}/l2"; mut "${l0}" "${d}" "${ib}" 's|--sink ios=[^ ]+ (.*two[.]log)|\1|'
   _expect "(l) a scan that leaves out the simulator's log fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
-  d="${tmp}/l3"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh|run-ios-other.sh|'
+  d="${tmp}/l4"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh one|run-b7-ios-auth-tier.sh|; /scan-logs.sh .*one[.]log/s|bash.*|true|'
+  _expect "(l) a lane of a runner of its own fails as well without its scan" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l3"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh|drive-ios.sh|'
   _expect "(l) a batch with no drive this guard can see fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 0 of"
 
   # What main judges is a copy: a workflow the copy loses is one nobody read.

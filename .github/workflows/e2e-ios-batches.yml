@@ -16,8 +16,9 @@ name: E2E iOS batches
 # and everything after them are exactly the text it knows, so a change here is
 # a change there.
 #
-# The name is temporary: e2e-ios.yml runs beside it until the parity runs are
-# in, and then this file takes its name.
+# The name is temporary: e2e-ios.yml, e2e-ios-auth-tier.yml and
+# e2e-ios-real-gps.yml run beside it until the parity runs are in, and then this
+# file takes the first one's name.
 
 on:
   workflow_call:
