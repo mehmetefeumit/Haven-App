@@ -3104,12 +3104,15 @@ could not be searched for identifiers and are withheld. The build and the drive
 print to the lane's step as they run, so read that; only the simulator's log and
 the servers' are missing.
 
-**A background-publish leg.** Its four P3 verdicts (`holds`, `leak`,
-`relaunched`, `unproven`) are its runner's and are in its first step's log. The
-table says `product` for all but `holds`, for `unproven` too: `P3 has NO verdict`
-in the log means that nothing was shown about the app. In `sim-lifecycle.log`,
-what comes after the runner's verdict is `ios-batch.sh` ending and removing the
-app.
+**A background-publish leg.** Its runner gives one of the four P3 verdicts
+(`holds`, `leak`, `relaunched`, `unproven`) only when iOS reclaimed the app
+inside P3's settle window; an ordinary pass prints none, and an event that
+reached the relay inside the window is red either way. They are in the leg's
+first step's log. The table says `product` for every red leg of these, also where
+nothing was shown about the app: `P3 has NO verdict` after a reclaim, and `could
+not read the relay` where the app survived and the probe failed. In
+`sim-lifecycle.log`, what comes after the runner's last line is `ios-batch.sh`
+ending and removing the app.
 
 **A `reset:` line.** Each step of the reset before a lane prints exactly one:
 `done`, `refused (exit N)`, or `could not tell (…)`. For `Haven ended`,
