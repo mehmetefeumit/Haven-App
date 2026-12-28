@@ -5978,10 +5978,7 @@ impl CircleManager {
         self.recover_open_outputs().await;
         let publishing = self.publishing();
         let mut d = self.full_hold().await?;
-        self.mark_orphaned_groups(&mut d);
-        self.forget_left_groups(&mut d);
-        self.receive.seed_stall_from_retained(&mut d);
-        let resumed = publishing.resume(&mut d).await;
+        let resumed = self.resume_in(&mut d).await;
         let left = self.resume_leaves(&mut d, now_ms).await;
         drop(d);
         self.after_maintenance();
@@ -6003,6 +6000,51 @@ impl CircleManager {
             left,
             reinvited,
         })
+    }
+
+    /// What every drive does first in its hold: what Rule 5 says must go is
+    /// forgotten, then everything MDK owes is resumed.
+    async fn resume_in(&self, d: &mut Drive<'_>) -> ResumeOutcome {
+        self.mark_orphaned_groups(d);
+        self.forget_left_groups(d);
+        self.receive.seed_stall_from_retained(d);
+        self.publishing().resume(d).await
+    }
+
+    /// The drive a background wake makes: [`Self::drive_foreground`]'s first
+    /// hold, in what `sends` lets it send, over a session it opens anew when
+    /// that was outrun. It carries no leave on, routes no Welcome and makes
+    /// no re-invite: each waits for the app in front.
+    ///
+    /// The window of `sends` runs from this call: what the steps before the
+    /// hold and the wait for it take is gone from it
+    /// (tracker `T-BACKGROUND-DRIVE`).
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no hold can be taken: nothing was
+    /// sent.
+    pub async fn drive_background(&self, sends: BackgroundSends) -> Result<ResumeOutcome> {
+        let asked = self.host.uptime();
+        self.ensure_session().await;
+        self.recover_open_outputs().await;
+        let spent = self.host.uptime().saturating_sub(asked);
+        let sends = BackgroundSends {
+            window: sends.window.map(|window| window.saturating_sub(spent)),
+            ..sends
+        };
+        let mut d = self
+            .host
+            .drive_background(sends)
+            .await
+            .map_err(|_| CircleError::EngineHeld)?;
+        let resumed = self.resume_in(&mut d).await;
+        drop(d);
+        self.after_maintenance();
+        self.resync_updated_circles(&resumed.replayed);
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        Ok(resumed)
     }
 
     // ---------- KeyPackage ----------
@@ -13668,6 +13710,78 @@ mod receive_tests {
             assert!(bob.manager.leave_intent_at(&group).expect("read").is_none());
             bob.manager.recover_owed_outputs().await;
             assert!(shares(&bob, &group).await, "the accept was undone");
+        }
+    }
+
+    // ---------- A background drive ----------
+
+    /// What a background wake that may send for `window` is given.
+    const fn for_window(window: Duration) -> BackgroundSends {
+        BackgroundSends {
+            permitted: true,
+            window: Some(window),
+            epoch: 0,
+        }
+    }
+
+    /// Bob's promotion, queued on `alice`'s device as MDK queues a change it
+    /// cannot make yet: the next hold that may make changes sends it.
+    async fn promotion_queued(alice: &Device, bob: &Device, group: &GroupId) {
+        let payload = crate::nostr::mls::admin_policy_payload_for_test(&[
+            alice.keys.public_key().to_bytes(),
+            bob.keys.public_key().to_bytes(),
+        ])
+        .expect("a payload");
+        crate::nostr::mls::queue_admin_policy_intent_for_test(alice.manager.host(), group, payload)
+            .await
+            .expect("queued");
+    }
+
+    /// A wake that finds its session outrun opens it anew and sends what the
+    /// circle owes, with nobody bringing the app to the front.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_drive_opens_an_outrun_session_anew() {
+        let (alice, bob, relay, group) = pair().await;
+        promotion_queued(&alice, &bob, &group).await;
+        alice.manager.host().outrun_for_test();
+        assert!(
+            alice.manager.host().drive().await.is_err(),
+            "premise: no hold is to be had"
+        );
+        let before = messages(&relay).len();
+
+        let resumed = alice
+            .manager
+            .drive_background(for_window(Duration::from_mins(1)))
+            .await
+            .expect("driven");
+
+        assert!(!resumed.errored);
+        assert_eq!(messages(&relay).len() - before, 1);
+        assert!(alice.manager.host().drive().await.is_ok());
+    }
+
+    /// The window runs from the call: a wait for the session that outlasts
+    /// it leaves nothing to send in, and what the circle owes stays owed to
+    /// the next wake. One that does not is spent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_drive_that_waited_past_its_window_sends_nothing() {
+        let window = Duration::from_mins(1);
+        let (alice, bob, relay, group) = pair().await;
+        promotion_queued(&alice, &bob, &group).await;
+        let before = messages(&relay).len();
+
+        for (waited, sent) in [(window, 0), (Duration::from_secs(1), 1)] {
+            let other = alice.manager.host().drive().await.expect("a hold");
+            let driven = alice.manager.drive_background(for_window(window));
+            futures::pin_mut!(driven);
+            assert!(futures::poll!(&mut driven).is_pending(), "it waits");
+            alice.uptime.advance(waited);
+            drop(other);
+
+            let _resumed = driven.await.expect("driven");
+
+            assert_eq!(messages(&relay).len() - before, sent, "{waited:?} waited");
         }
     }
 
