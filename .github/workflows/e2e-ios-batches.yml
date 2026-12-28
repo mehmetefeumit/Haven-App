@@ -196,6 +196,11 @@ jobs:
         run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane3 }}" "${{ steps.lane3.outcome }}"
 
       # What each finish staged after its own scan, and nothing else.
+      - name: EXPERIMENT, what an app is told after each reset
+        if: always()
+        timeout-minutes: 15
+        run: bash tooling/e2e/ci/app-truth.sh "${{ steps.sim.outputs.udid }}"
+
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
