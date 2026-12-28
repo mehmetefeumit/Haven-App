@@ -152,7 +152,8 @@ next_marker() {
 }
 
 since_has() { # <offset> <fixed string>
-  tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aqF -- "$2"
+  # Not -q: it would end tail early, and pipefail would read that as a miss.
+  tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aF -- "$2" >/dev/null
 }
 
 grace_seen() { # <offset> — the cause the grace marker names after <offset>, or nothing

@@ -623,8 +623,9 @@ readonly LOGSCAN_RUNNER_RE='run-(single-avd-scenario|ios-sim-scenario|ios-bg-pub
 check_logscan_is_on() { # <records> <file> <job>
   local records="$1" file="$2" job="$3"
   local decl value
-  job_records "${records}" "${file}" "${job}" | text_of \
-    | grep -qE -- "${LOGSCAN_RUNNER_RE}" || return
+  # Not piped: a SIGPIPEd writer would read as "no runner here", a pass.
+  grep -qE -- "${LOGSCAN_RUNNER_RE}" \
+    <<<"$(job_records "${records}" "${file}" "${job}" | text_of)" || return
   decl="$(step_records "${records}" "${file}" "${job}" 0 | text_of \
             | grep -E '^[[:space:]]*HAVEN_LOGSCAN[[:space:]]*:' | head -n 1 || true)"
   if [[ -z "${decl}" ]]; then
