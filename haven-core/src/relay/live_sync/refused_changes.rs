@@ -106,6 +106,7 @@ impl Watched {
     /// Answers each change of the circle with `answer`, and takes the rest.
     fn answers(&self, answer: Answer) {
         let (changes, locations) = (Arc::clone(&self.changes), Arc::clone(&self.locations));
+        let before = self.changes().len();
         self.relay.on_publish(move |event| {
             if event.kind != Kind::MlsGroupMessage {
                 return Verdict::Keep;
@@ -115,14 +116,15 @@ impl Watched {
                 *locations.lock().unwrap_or_else(PoisonError::into_inner) += 1;
                 return Verdict::Keep;
             }
-            changes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(event.id);
+            let mut changes = changes.lock().unwrap_or_else(PoisonError::into_inner);
+            changes.push(event.id);
+            let first = changes.len() == before + 1;
+            drop(changes);
             match answer {
+                Answer::TakesOne if first => Verdict::Keep,
                 Answer::Takes => Verdict::Keep,
                 Answer::Refuses(text) => Verdict::Refuse(text.to_owned()),
-                Answer::Silent => Verdict::HangUp,
+                Answer::Silent | Answer::TakesOne => Verdict::HangUp,
             }
         });
     }
@@ -149,6 +151,8 @@ enum Answer {
     Refuses(&'static str),
     /// Takes the frame and never answers for it.
     Silent,
+    /// Takes one change, and never answers for those after it.
+    TakesOne,
 }
 
 /// What a device takes in while its circle's changes are refused.
@@ -219,13 +223,16 @@ async fn key_package(party: &Party, inbox: &ScriptedRelay) -> KeyPackage {
         .with_protocol_profile(ProtocolProfile::Current)
 }
 
-/// A circle of three on two relays, seen from one device of it.
+/// A circle on two relays, of three unless a test asks for more, seen from
+/// one device of it.
 struct Device {
     time: Arc<Time>,
     me: Party,
     leaver: Party,
     /// The circle's third member.
     peer: Party,
+    /// Every member past the third; each leaves when a test says so.
+    more: Vec<Party>,
     manager: Arc<CircleManager>,
     processor: EngineProcessor,
     relays: [Watched; 2],
@@ -235,22 +242,33 @@ struct Device {
 impl Device {
     /// The device that founded the circle, or one invited to it.
     async fn new(founder: bool) -> Self {
+        Self::found(founder, 2, false).await
+    }
+
+    /// The founder's device of a circle with `others` more members, the one
+    /// who stays the last a sole admin's leave would choose.
+    async fn whose_leavers_come_first(others: usize) -> Self {
+        Self::found(true, others, true).await
+    }
+
+    /// A sole admin's leave hands the circle to the smallest key: the peer's,
+    /// or with `leavers_first` everyone's before the peer's.
+    async fn found(founder: bool, others: usize, leavers_first: bool) -> Self {
         let time = Time::new();
-        let (me, mut peer, mut leaver) = (time.party(), time.party(), time.party());
-        // A sole admin's leave hands the circle to the smallest key.
-        if leaver.keys.public_key() < peer.keys.public_key() {
-            std::mem::swap(&mut peer, &mut leaver);
-        }
+        let me = time.party();
+        let mut others: Vec<Party> = (0..others).map(|_| time.party()).collect();
+        others.sort_by_key(|party| party.keys.public_key());
+        let peer = others.remove(if leavers_first { others.len() - 1 } else { 0 });
+        let leaver = others.remove(0);
+        let more = others;
         let relays = [Watched::new(), Watched::new()];
         let circles = [&relays[0].relay, &relays[1].relay];
         let inbox = ScriptedRelay::start();
-        let (head, invitees) = if founder {
-            (&me, [&peer, &leaver])
-        } else {
-            (&peer, [&me, &leaver])
-        };
+        let (head, second) = if founder { (&me, &peer) } else { (&peer, &me) };
+        let mut invitees = vec![second, &leaver];
+        invitees.extend(&more);
         let mut invited = Vec::new();
-        for member in invitees {
+        for member in &invitees {
             invited.push(key_package(member, &inbox).await);
             head.host
                 .routing()
@@ -285,6 +303,7 @@ impl Device {
             me,
             leaver,
             peer,
+            more,
             manager,
             processor,
             relays,
@@ -337,11 +356,16 @@ impl Device {
     /// Takes in the leave of the circle's third member, whose removal this
     /// device then owes, and passes the engine's wait before it is made.
     async fn owes_an_eviction(&self) {
+        self.takes_in_the_leave_of(&self.leaver).await;
+        self.time.pass(Duration::from_secs(3));
+    }
+
+    async fn takes_in_the_leave_of(&self, member: &Party) {
         // To a relay of its own: the circle's are offered this device's
         // changes alone, whenever a second relay's copy would land.
         let leavers = ScriptedRelay::start();
-        route(&self.leaver, &self.group, &[&leavers]);
-        let mut drive = self.leaver.host.drive().await.expect("a hold");
+        route(member, &self.group, &[&leavers]);
+        let mut drive = member.host.drive().await.expect("a hold");
         let left = drive
             .send(SendIntent::Leave {
                 group_id: self.group.clone(),
@@ -351,7 +375,6 @@ impl Device {
         drop(drive);
         let leave = leavers.published().remove(0);
         let _ = self.processor.process_group_event(&leave, &CIRCLE).await;
-        self.time.pass(Duration::from_secs(3));
     }
 
     /// Takes in an event of the circle's that this device cannot open.
@@ -505,11 +528,26 @@ impl Device {
     }
 
     /// The user presses Leave.
-    async fn leaves(&self) {
+    async fn leaves(&self) -> LeaveStatus {
         let now = WallClock::now_ms(&*self.time);
         self.manager.keep_circle_for_test(&self.group, CIRCLE);
-        let left = self.manager.leave_circle_driven(&self.group, now).await;
-        assert!(left.is_ok(), "the leave is asked");
+        self.manager
+            .leave_circle_driven(&self.group, now)
+            .await
+            .unwrap_or_else(|_| panic!("the press was answered as an error"))
+            .status
+    }
+
+    /// The app's own drive, which carries on every leave.
+    async fn drives_in_front(&self) {
+        let now = WallClock::now_ms(&*self.time);
+        let drive = self.manager.drive_foreground(now).await;
+        assert!(drive.is_ok(), "driven");
+    }
+
+    async fn admins(&self) -> Vec<[u8; 32]> {
+        let drive = self.me.host.drive().await.expect("a hold");
+        drive.admin_pubkeys(&self.group).expect("the admins")
     }
 
     /// The leave the user asked for, carried on in a hold that may send.
@@ -856,6 +894,100 @@ async fn a_sole_admins_leave_reaches_a_relay_that_refused_its_hand_over() {
         let [asked, walled] = device.changes();
         let step_down = asked.get(taken).expect("the step-down was made");
         assert!(walled.contains(step_down), "a relay was not asked");
+    }
+}
+
+/// The circle's only admin leaves while members who left before are still to
+/// be removed, which relays refused and now take: the press removes them, is
+/// never answered as an error, and hands the circle to the member who stays.
+#[tokio::test]
+async fn a_sole_admins_leave_hands_the_circle_to_a_member_who_stays() {
+    for (refusal, leavers) in [(REFUSALS[0], 1), (REFUSALS[1], 1), (REFUSALS[0], 2)] {
+        for hand_over_taken in [true, false] {
+            let device = Device::whose_leavers_come_first(1 + leavers).await;
+            for member in &device.more {
+                device.takes_in_the_leave_of(member).await;
+            }
+            device.owes_an_eviction().await;
+            device.relays_answer(refusal);
+            let _ = device.offered_by_hour(Driven::Idle, 60).await;
+            if hand_over_taken {
+                device.relays_answer(Answer::Takes);
+            } else {
+                device.relays[0].answers(Answer::TakesOne);
+                device.relays[1].answers(Answer::Silent);
+            }
+            device.time.pass(Duration::from_secs(5));
+            assert!(device.still_lists_the_leaver().await, "premise");
+
+            let pressed = device.leaves().await;
+            assert!(!device.still_lists_the_leaver().await, "premise: removed");
+            let stays = device.peer.keys.public_key();
+            if hand_over_taken {
+                // MDK may have the request to leave out by now, or not yet.
+                assert_ne!(pressed, LeaveStatus::Completed);
+                assert!(device.admins().await.contains(&stays.to_bytes()));
+            } else {
+                assert_eq!(pressed, LeaveStatus::Pending);
+                let kept = device.manager.kept_successor_for_test(&device.group);
+                assert!(kept == Some(stays), "the leave names another successor");
+            }
+
+            device.relays_answer(Answer::Takes);
+            for _ in 0..12 {
+                device.time.pass(Duration::from_secs(10));
+                device.drives_in_front().await;
+            }
+            assert_eq!(device.carries_its_leave_on().await, LeaveStatus::Proposed);
+            assert!(
+                device.admins().await == [stays.to_bytes()],
+                "not handed over"
+            );
+            device.time.pass(Duration::from_hours(24));
+            assert_eq!(device.carries_its_leave_on().await, LeaveStatus::Completed);
+        }
+    }
+}
+
+/// With no other member left to hand the circle to, once those removals are
+/// made, the same press ends the leave.
+#[tokio::test]
+async fn a_sole_admins_leave_ends_at_once_when_every_other_member_has_left() {
+    let device = Device::new(true).await;
+    device.takes_in_the_leave_of(&device.peer).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(REFUSALS[0]);
+    let _ = device.offered_by_hour(Driven::Idle, 60).await;
+    device.relays_answer(Answer::Takes);
+    device.time.pass(Duration::from_secs(5));
+    assert!(device.still_lists_the_leaver().await, "premise");
+    assert_eq!(device.leaves().await, LeaveStatus::Completed);
+}
+
+/// The member a leave was to hand the circle to leaves while it waits: what
+/// carries it on, the app's own call or a drive, makes that removal and hands
+/// the circle to a member who stays.
+#[tokio::test]
+async fn a_leave_carried_on_hands_the_circle_to_a_member_who_stays() {
+    for by_a_drive in [false, true] {
+        let device = Device::whose_leavers_come_first(2).await;
+        device.relays_answer(REFUSALS[0]);
+        assert_eq!(device.leaves().await, LeaveStatus::Pending);
+        let kept = device.manager.kept_successor_for_test(&device.group);
+        assert!(kept == Some(device.leaver.keys.public_key()), "premise");
+        device.owes_an_eviction().await;
+        assert!(device.still_lists_the_leaver().await, "premise");
+        device.relays_answer(Answer::Takes);
+        device.time.pass(Duration::from_mins(2));
+
+        if by_a_drive {
+            device.drives_in_front().await;
+        } else {
+            let _ = device.carries_its_leave_on().await;
+        }
+        assert!(!device.still_lists_the_leaver().await, "premise: removed");
+        let stays = device.peer.keys.public_key().to_bytes();
+        assert!(device.admins().await.contains(&stays), "not handed over");
     }
 }
 

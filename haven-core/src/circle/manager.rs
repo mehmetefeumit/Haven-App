@@ -5515,33 +5515,47 @@ impl CircleManager {
             publishing.resume_leave(d, group, now_ms).await
         } else {
             let own = self.host.identity_pubkey();
-            let plan = self
-                .host
-                .read_groups(|groups| plan_leave(groups, group, &own));
-            let kept = self.kept_successor(group)?.filter(|kept| {
+            let listed = |member: &PublicKey| {
                 self.host
-                    .read_groups(|groups| groups.still_a_member(group, &kept.to_hex()))
-                    .unwrap_or(false)
-            });
-            // Only an admin hands over: the kept successor while one is
-            // kept and still a member, so a retry asks the same hand-over.
-            let successor = match (&plan, kept) {
-                (Ok(LeavePlan::AdminHandoff { .. } | LeavePlan::AdminDemote), Some(kept)) => {
-                    Some(kept)
-                }
-                (Ok(LeavePlan::AdminHandoff { successor }), None) => Some(*successor),
-                _ => None,
+                    .read_groups(|groups| groups.still_a_member(group, &member.to_hex()))
             };
-            let asked = match (plan, successor) {
-                (Ok(LeavePlan::OrphanLocalOnly), _) => publishing.end_here(group),
-                (_, Some(successor)) => {
-                    publishing
-                        .hand_over_and_leave(d, group, successor.to_bytes(), now_ms)
-                        .await
+            let (asked, successor) = loop {
+                let plan = self
+                    .host
+                    .read_groups(|groups| plan_leave(groups, group, &own));
+                let kept = self
+                    .kept_successor(group)?
+                    .filter(|kept| listed(kept).unwrap_or(false));
+                // Only an admin hands over: the kept successor while one is
+                // kept and still a member, so a retry asks the same hand-over.
+                let successor = match (&plan, kept) {
+                    (Ok(LeavePlan::AdminHandoff { .. } | LeavePlan::AdminDemote), Some(kept)) => {
+                        Some(kept)
+                    }
+                    (Ok(LeavePlan::AdminHandoff { successor }), None) => Some(*successor),
+                    _ => None,
+                };
+                let asked = match (plan, successor) {
+                    (Ok(LeavePlan::OrphanLocalOnly), _) => publishing.end_here(group),
+                    (_, Some(successor)) => {
+                        publishing
+                            .hand_over_and_leave(d, group, successor.to_bytes(), now_ms)
+                            .await
+                    }
+                    (Ok(_), None) => publishing.leave(d, group, now_ms).await,
+                    (Err(_), None) if marked => publishing.resume_leave(d, group, now_ms).await,
+                    (Err(unread), None) => Err(unread),
+                };
+                // MDK makes a removal it owes before the hand-over, and the
+                // successor may be who it removed: planned again from the
+                // roster without them, so never twice from one roster.
+                if asked.is_ok() {
+                    break (asked, successor);
                 }
-                (Ok(_), None) => publishing.leave(d, group, now_ms).await,
-                (Err(_), None) if marked => publishing.resume_leave(d, group, now_ms).await,
-                (Err(unread), None) => Err(unread),
+                d.refresh_reads();
+                if !successor.is_some_and(|to| matches!(listed(&to), Ok(false))) {
+                    break (asked, successor);
+                }
             };
             if asked.is_err()
                 && !marked
@@ -6412,6 +6426,13 @@ impl CircleManager {
                 updated_at: 1,
             })
             .expect("the row is kept");
+    }
+
+    /// The successor kept for a leave of `group`, for a test outside this
+    /// module.
+    #[cfg(test)]
+    pub(crate) fn kept_successor_for_test(&self, group: &GroupId) -> Option<PublicKey> {
+        self.kept_successor(group).expect("the rows are read")
     }
 }
 

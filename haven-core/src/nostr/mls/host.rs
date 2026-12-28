@@ -1580,16 +1580,10 @@ impl Receive<'_> {
     pub(super) const fn settled(&mut self) {
         self.in_flight = false;
     }
-}
 
-impl Drop for Receive<'_> {
-    fn drop(&mut self) {
-        if self.in_flight {
-            // A runtime future of this hold was dropped: every circle is
-            // read again, and the next hold drains first.
-            self.touched.all = true;
-            self.host.redrain_owed.store(true, Ordering::Release);
-        }
+    /// Brings the snapshot up to what this hold has changed so far, as its end
+    /// does: for a caller that reads it again before the hold ends.
+    pub(crate) fn refresh_reads(&mut self) {
         if self.touched.all || !self.touched.groups.is_empty() {
             // Read with the snapshot open to readers, and swapped in under
             // the write lock alone. Every writer holds the session lock, so
@@ -1613,6 +1607,18 @@ impl Drop for Receive<'_> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .apply(fresh);
         }
+    }
+}
+
+impl Drop for Receive<'_> {
+    fn drop(&mut self) {
+        if self.in_flight {
+            // A runtime future of this hold was dropped: every circle is
+            // read again, and the next hold drains first.
+            self.touched.all = true;
+            self.host.redrain_owed.store(true, Ordering::Release);
+        }
+        self.refresh_reads();
         // Still under the lock: the next hold sets its own mode.
         self.host.gate.close();
     }
