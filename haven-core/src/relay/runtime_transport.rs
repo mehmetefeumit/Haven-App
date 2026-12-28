@@ -49,7 +49,7 @@ use marmot_session::{
 };
 use nostr::message::MachineReadablePrefix;
 use nostr::prelude::{Event, EventId, Kind, RelayUrl};
-use nostr_sdk::prelude::{Client, Relay};
+use nostr_sdk::prelude::{Client, Relay, RelayStatus};
 use storage_sqlite::SqliteAccountStorage;
 use tokio::sync::watch;
 use transport_nostr_peeler::NostrTransportEvent;
@@ -837,29 +837,39 @@ impl OneRelay {
     /// never dialled again, because what an earlier attempt left queued on it
     /// would leave on the new socket. Nothing of this attempt is on the
     /// object yet, so a dial that fails or is given up leaves it to the pool.
+    ///
+    /// A dial another call began and may have stopped waiting for is joined,
+    /// and it ends at that call's deadline: when it fails, this one dials for
+    /// itself in what is left of `dial` (tracker `T-DIAL-JOINED`).
     async fn connected(
         &self,
         url: &RelayUrl,
         dial: Duration,
         mut met: &mut (impl FusedFuture<Output = ()> + Unpin),
     ) -> Result<Relay, Unsent> {
-        let relay = fresh_publish_target(&self.client, url)
-            .await
-            .ok_or(Unsent::Unreachable)?;
-        if relay.status().is_connected() {
-            return Ok(relay);
-        }
-        let dialled = {
-            let mut dial = relay.try_connect().timeout(dial).into_future().fuse();
-            futures::select_biased! {
-                dialled = dial => dialled.is_ok(),
-                () = met => return Err(Unsent::Abandoned),
+        let ends = tokio::time::Instant::now() + dial;
+        loop {
+            let relay = fresh_publish_target(&self.client, url)
+                .await
+                .ok_or(Unsent::Unreachable)?;
+            let found = relay.status();
+            if found.is_connected() {
+                return Ok(relay);
             }
-        };
-        if dialled && relay.status().is_connected() {
-            Ok(relay)
-        } else {
-            Err(Unsent::Unreachable)
+            let left = ends.saturating_duration_since(tokio::time::Instant::now());
+            let dialled = {
+                let mut dial = relay.try_connect().timeout(left).into_future().fuse();
+                futures::select_biased! {
+                    dialled = dial => dialled.is_ok(),
+                    () = met => return Err(Unsent::Abandoned),
+                }
+            };
+            if dialled && relay.status().is_connected() {
+                return Ok(relay);
+            }
+            if found != RelayStatus::Connecting || tokio::time::Instant::now() >= ends {
+                return Err(Unsent::Unreachable);
+            }
         }
     }
 
@@ -1867,7 +1877,6 @@ mod tests {
     use cgka_traits::{StorageError, TransportSource};
     use futures::{SinkExt, StreamExt};
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
-    use nostr_sdk::prelude::RelayStatus;
     use tokio::sync::mpsc;
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
     use tokio_tungstenite::tungstenite::Message;
@@ -4435,6 +4444,58 @@ mod tests {
             assert!(failure.rejection_category.is_none());
         }
         assert!(rig.relay.client.relays().await.is_empty());
+    }
+
+    /// MDK drops a send still dialling once another relay has the event. The
+    /// next send to that relay joins the dial left behind, which ends at the
+    /// dropped send's deadline: it then dials for itself.
+    #[tokio::test]
+    async fn a_send_that_joined_a_dropped_sends_dial_dials_again_when_it_fails() {
+        let mut stalled = Below::start(Stall::BeforeUpgrade);
+        let rig = rig();
+        let endpoint = TransportEndpoint(stalled.url.clone());
+        let (first, second) = (change_event(&rig), change_event(&rig));
+        let send = |event, budget| {
+            let checked = Checked::of(event).expect("a signed event");
+            rig.relay.send(&endpoint, checked, budget, None)
+        };
+        let dials = |count| {
+            let dials = Arc::clone(&stalled.dials);
+            async move {
+                while dials.load(Ordering::SeqCst) < count {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        {
+            let dropped = send(&first, CHANGE_BUDGET);
+            futures::pin_mut!(dropped);
+            tokio::select! {
+                answer = &mut dropped => panic!("ended before it was dropped: {answer:?}"),
+                () = dials(1) => {}
+            }
+        }
+
+        // It has the relay's whole AMPLE budget, and joins.
+        let joining = send(&second, AMPLE);
+        futures::pin_mut!(joining);
+        assert!(futures::poll!(&mut joining).is_pending());
+        tokio::time::pause();
+        tokio::time::advance(CHANGE_BUDGET.dial).await;
+        tokio::time::resume();
+        tokio::select! {
+            answer = &mut joining => panic!("ended with no dial of its own: {answer:?}"),
+            () = dials(2) => {}
+        }
+
+        stalled.release.send_replace(true);
+        tokio::select! {
+            answer = &mut joining => panic!("ended before its frame was read: {answer:?}"),
+            read = async {
+                // The connection given up reports its end, and no event.
+                while stalled.read.recv().await.expect("the relay runs").is_none() {}
+            } => read,
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
