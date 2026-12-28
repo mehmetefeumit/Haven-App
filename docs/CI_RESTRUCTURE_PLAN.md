@@ -382,9 +382,9 @@ programs were linked.
      being fixed (§3.4), and most red attempts are not the change's fault
      (§3.2). Every failure class removed takes its repair run out of the queue
      too. This is the largest lever, and its size cannot be estimated ahead.
-  2. **Fewer macOS minutes per run** — batching (in the plan), then
-     experiments E1 (arm64-only builds) and E2 (cached Rust target), which
-     overlap and are measured before they are counted.
+  2. **Fewer macOS minutes per run** — batching (in the plan) and arm64-only
+     simulator builds (experiment E1, adopted 2026-12-28, B.7). E2 (cached Rust
+     target) overlaps with E1 and is measured before it is counted.
   3. **Not starting macOS work that cannot pass** — the fast-tier gate.
   4. **More macOS capacity** — decision D5.
 - Re-runs themselves are only 3.6 % of macOS minutes; their cost is that each
@@ -967,8 +967,8 @@ removed (Appendix C.9):
 - Self-hosted runner rules for user-owned public repositories (the GitHub
   docs site was not reachable; the limits and merge-queue facts were read
   from the docs' source repository).
-- Every estimate. In particular the iOS incremental rebuild (3–9 min) rests
-  on three observations.
+- Every estimate. The iOS incremental rebuild (3–9 min) rested on three
+  observations; it has been measured since, over 64 lane jobs (B.0).
 
 ## 11. Validation record
 
@@ -1602,7 +1602,7 @@ Scope: the 11 macOS jobs of one `ci.yml` run (8 simulator E2E jobs, the iOS laun
 
 **(i) The second bg-mirror run is a duplicate.** The mirror step pins `HAVEN_LIVE_SYNC: "false"` and `HAVEN_WIRE_SENTINEL: ""` in both callers of `e2e-ios.yml` ("poll-path in BOTH lane variants", `e2e-ios.yml:509-532`). The target (`haven/integration_test/ios_bg_mirror_test.dart`, 124 lines) imports only `backgroundCatchupEnabled` and `writeCatchupEnabledMirror` (lines 36-39) and asserts the NSUserDefaults read-back and two teardown channels. Same compiled defines, same assertions, same simulator image → the live-sync job's run (6.8 min measured) proves nothing the poll job's does not. **Run it once**, in the batch that holds core-poll. (Not a product promise lost: "mirror passes after a live-sync drive on the same simulator" is not a stated guarantee.)
 
-**(ii) E2E builds are two-arch; the launch gate is not.** `launch-gate-ios.yml:253-261` states it: Flutter's podhelper turns `ONLY_ACTIVE_ARCH` off for pods in Debug, so cargokit (`build_pod.sh:19-20`, `CARGOKIT_DARWIN_ARCHS=$ARCHS`) compiles Rust for x86_64 as well; the gate passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`:270-273`) and its Rust phase is 536–703 s vs "e2e-ios.yml's cold two-arch debug build" worst 1649 s. `prebuild-ios-app.sh:44-48` passes no arch setting (generic simulator destination). Answered since from Flutter's source: the later `flutter test -d <udid>` build inside the attempt is two-arch too. Flutter passes `ONLY_ACTIVE_ARCH=YES ARCHS=…` for a physical device only (`ios/devices.dart:549`, `mac.dart:445`); for a simulator it passes neither (`simulators.dart:566`), and only the Runner target narrows itself. The runners are Apple silicon (`runs-on: xcode-27 # Apple Silicon; arm64 simulator`, `e2e-ios.yml:86`), so an x86_64 slice is never executed. → experiment E1, not assumed.
+**(ii) E2E builds were two-arch, the launch gate's was not** (since 2026-12-28 only the profile lane's is, B.7). `launch-gate-ios.yml:253-261` states it: Flutter's podhelper turns `ONLY_ACTIVE_ARCH` off for pods in Debug, so cargokit (`build_pod.sh:19-20`, `CARGOKIT_DARWIN_ARCHS=$ARCHS`) compiles Rust for x86_64 as well; the gate passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`:270-273`) and its Rust phase is 536–703 s vs "e2e-ios.yml's cold two-arch debug build" worst 1649 s. `prebuild-ios-app.sh:44-48` passes no arch setting (generic simulator destination). Answered since from Flutter's source: the later `flutter test -d <udid>` build inside the attempt is two-arch too. Flutter passes `ONLY_ACTIVE_ARCH=YES ARCHS=…` for a physical device only (`ios/devices.dart:549`, `mac.dart:445`); for a simulator it passes neither (`simulators.dart:566`), and only the Runner target narrows itself. The runners are Apple silicon (`runs-on: xcode-27 # Apple Silicon; arm64 simulator`, `e2e-ios.yml:86`), so an x86_64 slice is never executed. → experiment E1, adopted.
 
 **(iii) State left on the simulator, and the between-lane reset.**
 
@@ -1742,13 +1742,30 @@ build-check `ios` proves: shipped-default device build compiles (`flutter build 
 
 | # | Change | Est. saving | Risk | Measure |
 |---|---|---|---|---|
-| E1 | `ARCHS=arm64` in prebuild/wrapper builds (via `FLUTTER_XCODE_*` or xcodebuild settings) | 4–8 min per cold build × 6–7 | changes build settings the later `flutter test` build compares → may force a full rebuild (the reason `prebuild-ios-app.sh:23` avoids `--no-codesign`) | one dispatch run: cold build seconds and the attempt's "Xcode build done" seconds, before/after |
+| E1 (**adopted 2026-12-28**, below) | `ARCHS=arm64` in every simulator build of a lane (`FLUTTER_XCODE_ARCHS=arm64` in the job's environment) | 4–8 min per cold build × 6–7 | changes build settings the later `flutter test` build compares → may force a full rebuild (the reason `prebuild-ios-app.sh:23` avoids `--no-codesign`) | one dispatch run: cold build seconds and the attempt's "Xcode build done" seconds, before/after |
 | E2 | (before it: main run 51817294543 saved 18.5 GiB of caches into the 10 GB store, and 53 of 64 iOS lane jobs restored nothing; a hit saves 90 s of tool builds) cache cargokit's Rust target dir (deps only), one shared key for all simulator jobs, saved on main | 5–8 min per cold build | 10 GB cache budget; fingerprint misses make it a no-op; must keep the cargokit flags so the SQLCipher probes still describe what ran | cache size + hit rate over 10 runs; probe still green |
 | E3 | build host tools (logscan, local-relay, wire proxy, local-blossom) once in `ios-build`, share as artifact | 2–4 min per sim job | artifact download adds a network touch | step seconds |
 | E4 | pin Flutter on iOS lanes to the Android pin | none (removes a float) | none | — (done 2026-12-20: every job installs `flutter_pin.env`'s SDK, §8.5) |
 | E5 | `log show --start` windows also shrink the 5–6 min bg-publish diagnostics | 2–3 min per leg | export must still cover the app's whole life in the lane | export sizes; scanner floors still met |
 
-E1 and E2 both remove cold Rust compile time, so their savings overlap and must not be added. Either one is probably worth more than phase-2 batching; measure both first.
+E1 and E2 both remove cold Rust compile time, so their savings overlap and must not be added.
+
+**E1: result and decision (2026-12-28).** Run 52260784974 built and drove the background-mirror scenario in two jobs that differed in the variable alone (jobs 161613824825 and 161613825185, both green):
+
+| | both architectures | arm64 alone |
+|---|---|---|
+| Cold build, Xcode's own time | 925.5 s | 469.0 s |
+| of it cargo, arm64 / x86_64 | 444 s / 344 s | 360 s / — |
+| The same build again | 54.2 s | 44.4 s |
+| `flutter test -d <udid>`'s build | 178.1 s | 323.2 s, recompiling no Rust crate, pod or package |
+
+The rule was fixed before the run: adopt if cargo's x86_64 pass takes at least 150 s (it took 344) and the cold build falls by at least 180 s once the two runners' speeds are evened out by their arm64 passes (it fell by 347). The feared full rebuild (the Risk column) did not happen. The last row is one pair, and says nothing either way: a lane's first rebuild varied from 152 to 568 s before E1.
+
+- *What changed.* `FLUTTER_XCODE_ARCHS: arm64` in the environment of `e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`, `e2e-ios-background-publish.yml` and `e2e-ios-batches.yml`. Flutter hands it to each xcodebuild it runs, so all builds of a job see the same setting. Tests, defines, scans and step caps are as they were. Estimate: about 34 macOS-minutes a run (range 21–45), 293 s for each of the seven old lane jobs, the mean gap inside one run between a lane's cold build and build-check's one-architecture one; less once batches share a cold build.
+- *What keeps x86_64.* `e2e_profile_ios` still builds both, and a step after its pre-build fails unless the Rust static library, the framework linked from it and the app's `Runner` and `Runner.debug.dylib` each hold both (`lipo -verify_arch`). It is the only place left that compiles or links `x86_64-apple-ios`: `cross-check.yml` checks `aarch64-apple-darwin` and `aarch64-apple-ios`, and build-check, the launch gate and TestFlight are arm64. It is the profile lane because a release requires that one and no other simulator E2E lane (B.4). The slice is compiled, never run, as before.
+- *What holds it.* `check_ios_simulator_arch.sh`: exactly one simulator lane builds both, it is the profile one, it runs that step, and the variable is `arm64` and nothing else everywhere else, a batch judged as it runs. When the profile lane moves into a batch, its step and the guard's constant move with it.
+
+**E2 has not been tried.** In the arm64-only job the crates that are not Haven's were done after 216 s and compress to 468 MB, within the bounds set for trying it (at least 180 s, at most 700 MB); whether one main run's saves would then fit the 10 GB store is not measured.
 
 ## B.8 Reliability: each observed signature
 
@@ -1771,7 +1788,7 @@ The plan itself adds no retry. The two D3 candidates above both require evidence
 | macOS jobs per run | 11 | 8 | 7 | 7 |
 | Cold native builds | 11 | 9 | 8 | 8 (cheaper) |
 | Simulator boots | 9 | 7 | 6 | 6 |
-| macOS-min per run (est.; 486 is 2026-12-16, on 2026-12-24/25 it was 447) | 486 | ≈ 436–450 | ≈ 412–431 | lower; not estimated until E1/E2 are measured |
+| macOS-min per run (est.; 486 is 2026-12-16, on 2026-12-24/25 it was 447) | 486 | ≈ 436–450 | ≈ 412–431 | E1: about 24 lower than phase 1, 20 than phase 2 (293 s for each lane job but the profile one, B.7); E2 not measured |
 | Runs/day at 7200 min | 14.8 | 16.0–16.5 | 16.7–17.5 | — |
 | Idle-pool wall-clock (est.) | 100–125 | 95–111 | 95–105 | 85–95 |
 
@@ -1781,7 +1798,7 @@ The plan itself adds no retry. The two D3 candidates above both require evidence
 
 - `xcrun simctl privacy … reset all` and `location clear` behaving as documented on Xcode 27 — to be proven by the reset's own verification step and a self-test with the stubbed `xcrun`.
 - Whether a leftover TCC grant survives uninstall (assumed yes → explicit reset + clean-first ordering).
-- `flutter test`'s arch selection (E1) and cargokit cache-ability (E2).
+- cargokit cache-ability (E2).
 - G10's job-detection predicate was not read line by line against the new files.
 - The fixed part and the incremental rebuild come from one green run, two failure logs and `prebuild-ios-app.sh:10-17`; the totals are ranges for that reason.
 - `simctl keychain reset` on Xcode 27, and whether `always()` steps run after a job-level timeout.

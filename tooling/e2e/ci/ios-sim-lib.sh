@@ -100,7 +100,7 @@ SETTINGS_WAIT_SECS=415
 SETTINGS_ASK_SECS=120
 SETTINGS_QUICK_SECS=45
 
-readonly SIM_CKPT_SELF_TEST_FIXTURES=31
+readonly SIM_CKPT_SELF_TEST_FIXTURES=32
 
 # Overridable ONLY so the self-test runs hermetically, as ios_retry_state_dir.
 ios_sim_state_dir() {
@@ -345,7 +345,8 @@ _ios_host_load() { uptime | sed 's/.*load averages*: *//'; }
 # to help `flutter build`, and not shown to cover `flutter test -d`, which names
 # the simulator as the destination (docs/E2E_TROUBLESHOOTING.md failure mode 36).
 # The project must have been configured already (prebuild-ios-app.sh), as it is
-# when Flutter asks.
+# when Flutter asks. A lane's FLUTTER_XCODE_ARCHS is in the question because
+# Flutter puts it there.
 #
 # No answer is a warning too: Flutter's own tries come after this and may still
 # succeed, and if they do not, it fails under its own message.
@@ -361,7 +362,8 @@ ios_wait_build_settings() {
       -skipPackagePluginValidation -skipPackageSignatureValidation \
       -project "${haven}/ios/Runner.xcodeproj" -scheme Runner -configuration Debug \
       -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-      -showBuildSettings "BUILD_DIR=${haven}/build/ios" >/dev/null 2>&1 || rc=$?
+      -showBuildSettings "BUILD_DIR=${haven}/build/ios" \
+      ${FLUTTER_XCODE_ARCHS:+"ARCHS=${FLUTTER_XCODE_ARCHS}"} >/dev/null 2>&1 || rc=$?
     took=$(( SECONDS - start ))
     if (( rc == 124 )); then
       echo "Xcode build settings: no answer in ${took} s (host load $(_ios_host_load))"
@@ -698,6 +700,10 @@ STUB
   check "a host that answers is asked once, as Flutter will ask" 0 \
     "xcodebuild -clonedSourcePackagesDirPath ${haven}/build/ios/SourcePackages -skipPackagePluginValidation -skipPackageSignatureValidation -project ${haven}/ios/Runner.xcodeproj -scheme Runner -configuration Debug -sdk iphonesimulator -destination generic/platform=iOS Simulator -showBuildSettings BUILD_DIR=${haven}/build/ios;" \
     '^Xcode build settings: exit 0 after [0-9]+ s \(host load [0-9]' TEST_CALL=ios_wait_build_settings
+  : > "${tmp}/sim/events"
+  check "and with the architecture the lane builds, when it names one" 0 \
+    "xcodebuild -clonedSourcePackagesDirPath ${haven}/build/ios/SourcePackages -skipPackagePluginValidation -skipPackageSignatureValidation -project ${haven}/ios/Runner.xcodeproj -scheme Runner -configuration Debug -sdk iphonesimulator -destination generic/platform=iOS Simulator -showBuildSettings BUILD_DIR=${haven}/build/ios ARCHS=arm64;" \
+    '^Xcode build settings: exit 0' TEST_CALL=ios_wait_build_settings FLUTTER_XCODE_ARCHS=arm64
   : > "${tmp}/sim/events"
   check "a slow answer is not cut at Flutter's 60 s, and another is asked for" 0 "ask 12x;ask 12x;" \
     '^Xcode build settings: exit 0 after 1[0-2] s' TEST_CALL=ios_wait_build_settings TEST_ANSWERS="100 10 "

@@ -61,6 +61,10 @@ jobs:
     env:
       HAVEN_E2E_RELAY: ws://localhost:7777
       FLUTTER_SUPPRESS_ANALYTICS: "true"
+      # Flutter hands this to every xcodebuild as ARCHS: the simulator is arm64,
+      # and the x86_64 slice nothing runs is built by one lane, e2e-profile.yml's
+      # (scripts/ci/check_ios_simulator_arch.sh).
+      FLUTTER_XCODE_ARCHS: arm64
       # Poll path, stated per JOB rather than inherited (S1 /
       # CI_HARDENING_BACKLOG.md A7). This lane's subject is the PUBLISH side
       # under two authorization tiers; the live-sync receive engine is an
