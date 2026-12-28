@@ -3142,9 +3142,21 @@ So `boot-ios-sim.sh` ends by asking the simulator question itself
 (`ios_wait_build_settings`), in a step no test runs in and which it never fails.
 Each question may take 120 s, and it asks again until an answer takes at most
 45 s or 415 s have passed. Each line `Xcode build settings: exit 0 after N s
-(host load …)`, or `… no answer in N s …`, is one question. The words are those
-of `flutter build ios --simulator`; `flutter test -d <udid>` names the simulator
-as the destination, so for it the wait is a close stand-in, not the same query.
+(host load …)`, or `… no answer in N s …`, is one question.
+
+The words are those of `flutter build ios --simulator`, and for that command the
+wait is shown to help. It is not shown to cover `flutter test -d <udid>`, which
+names the simulator as the destination. In the first Mac run with it
+(52233607283), the first build after the wait spent these seconds outside
+Xcode's own step, counted from Flutter's notice about Swift Package Manager:
+
+| First build after the wait | Seconds |
+|---|---|
+| `flutter build ios --simulator`, six jobs | 14, 15, 16, 22, 22, 31 |
+| `flutter test -d <udid>`, three jobs | 19 (core live), 86 (core poll), 145 (profile) |
+
+The two slow ones came right after answers of 10 and 15 s. The logs do not say
+what that time went to.
 
 | Line | Means | Do |
 |---|---|---|

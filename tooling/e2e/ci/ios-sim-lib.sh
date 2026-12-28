@@ -341,10 +341,11 @@ _ios_host_load() { uptime | sed 's/.*load averages*: *//'; }
 # have been found". Right after a boot the host can need longer (job
 # 161464269967 lost both tries). So the same question, in the words of
 # flutter_tools' getBuildSettings for `flutter build ios --simulator`, is asked
-# here first, with more time, and again until an answer is quick. For `flutter
-# test -d` it is a close stand-in: that one names the simulator as the
-# destination. The project must have been configured already
-# (prebuild-ios-app.sh), as it is when Flutter asks.
+# here first, with more time, and again until an answer is quick. That is shown
+# to help `flutter build`, and not shown to cover `flutter test -d`, which names
+# the simulator as the destination (docs/E2E_TROUBLESHOOTING.md failure mode 36).
+# The project must have been configured already (prebuild-ios-app.sh), as it is
+# when Flutter asks.
 #
 # No answer is a warning too: Flutter's own tries come after this and may still
 # succeed, and if they do not, it fails under its own message.
