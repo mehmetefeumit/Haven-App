@@ -50,6 +50,7 @@ pub mod retick;
 pub mod runtime_transport;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod scripted_relay;
+pub(crate) mod send_pool;
 mod types;
 pub mod url_norm;
 mod verified;
@@ -81,6 +82,7 @@ pub use publishers::{
     build_relay_list_event, build_unpublish_event, dedup_relay_targets, superseding_created_at,
     PublisherError, PublisherResult,
 };
+pub use send_pool::{close_session_pools, drop_relay_from_session_pools, session_pool_statuses};
 pub use types::{InboxRead, PublishResult, RelayConnectionStatus, RelayFetchOutcome, RelayStatus};
 pub use url_norm::{canonicalize, normalize_relay_url};
 pub use verified::{VerifiedEvent, VerifiedOptions};

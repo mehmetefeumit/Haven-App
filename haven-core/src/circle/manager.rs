@@ -410,6 +410,7 @@ impl CircleManager {
             &|_| {},
         )
         .map_err(open_refused)?;
+        crate::relay::send_pool::list_open(host.send_pool());
         Ok(Self::over(data_dir, keys, storage, relays, Arc::new(host)))
     }
 
@@ -694,8 +695,9 @@ impl CircleManager {
         &self.receive
     }
 
-    /// The relay pools the session sends on: a caller that connects or drops
-    /// a pool for the session's sends uses this one.
+    /// The relay pools the session sends on: a caller that connects a pool
+    /// for the session's sends uses this one. One that closes it asks
+    /// [`SessionHost::send_pool`], which cuts no send under way.
     #[must_use]
     pub fn drive_pool(&self) -> Arc<RelayManager> {
         Arc::clone(&self.relays)
@@ -11114,6 +11116,222 @@ mod send_tests {
 
         assert_eq!(drive.left.len(), 1);
         assert_eq!(of_kind(&relay, Kind::MlsGroupMessage) - before, 3);
+    }
+
+    // ---------- The session's pool, closed between its sends ----------
+
+    /// How many relays of the pool `manager`'s session sends on are connected.
+    async fn connected(manager: &CircleManager) -> usize {
+        manager
+            .drive_pool()
+            .get_relay_status()
+            .await
+            .iter()
+            .filter(|relay| relay.status == crate::relay::RelayStatus::Connected)
+            .count()
+    }
+
+    /// `relay` answers each event with `verdict` once the switch is thrown;
+    /// the receiver reads `true` once an event has reached it.
+    fn answers_when_told(
+        relay: &ScriptedRelay,
+        verdict: fn() -> Verdict,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (answer, told) = tokio::sync::watch::channel(false);
+        let (reached, written) = tokio::sync::watch::channel(false);
+        relay.on_publish(move |_| {
+            reached.send_replace(true);
+            Verdict::HoldThen(told.clone(), Box::new(verdict()))
+        });
+        (answer, written)
+    }
+
+    async fn written(mut to: tokio::sync::watch::Receiver<bool>) {
+        to.wait_for(|written| *written)
+            .await
+            .expect("the relay runs");
+    }
+
+    /// With no live session, whoever asks for the pool to be closed after a
+    /// location went out leaves none of its relays connected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_after_a_send_with_no_live_session_leaves_no_relay_connected() {
+        let relay = ScriptedRelay::start();
+        let alice = device();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::FinishOnly).await,
+            SendHeld::Nothing
+        );
+        assert_eq!(
+            connected(&alice.manager).await,
+            1,
+            "premise: a socket is up"
+        );
+
+        let pool = alice.manager.host().send_pool();
+        pool.close_when_idle(crate::relay::send_pool::CloseUntil::Closed)
+            .await;
+
+        assert_eq!(connected(&alice.manager).await, 0);
+    }
+
+    /// A pause, and a stop, while a relay holds the `OK` of a commit the user
+    /// asked for: each returns with the answer still out, the answer then
+    /// confirms the commit on the socket it was written to, and the pool ends
+    /// empty.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_or_a_stop_neither_cuts_nor_waits_for_a_commits_answer() {
+        for stops in [false, true] {
+            let relay = ScriptedRelay::start();
+            let (alice, bob) = (device(), device());
+            let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+            let manager = Arc::new(alice.manager);
+            let core = crate::relay::live_sync::LiveSyncCore::new_local(Arc::clone(&manager));
+            let offered = relay.offers();
+            let (answer, reached) = answers_when_told(&relay, || Verdict::Keep);
+            let successor = bob.keys.public_key();
+
+            let (handed, ()) =
+                tokio::join!(manager.admin_handoff_driven(&group, &successor), async {
+                    written(reached).await;
+                    if stops {
+                        let _ = core.stop().await;
+                    } else {
+                        core.pause_subscriptions().await.expect("paused");
+                    }
+                    assert_eq!(connected(&manager).await, 1, "stops {stops}: cut");
+                    // Only here does the relay answer: the call above did not
+                    // wait for it.
+                    answer.send_replace(true);
+                });
+
+            assert!(
+                matches!(handed.expect("handed").status, EvolutionStatus::Confirmed),
+                "stops {stops}"
+            );
+            assert_eq!(relay.offers() - offered, 1, "stops {stops}: sent again");
+            manager.host().send_pool().close_ended().await;
+            assert_eq!(connected(&manager).await, 0, "stops {stops}: left up");
+        }
+    }
+
+    /// MDK stops waiting at the first acknowledgement and drops the send a
+    /// silent relay still holds: after a pause during it, that socket is
+    /// closed with the rest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_relay_keeps_no_socket_after_a_pause_and_the_first_acknowledgement() {
+        let (answering, silent) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (alice, bob) = (device(), device());
+        let request = circle_request_at(
+            ROUTING,
+            &[endpoint(&answering), endpoint(&silent)],
+            vec![package_of(&bob).await],
+        );
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let (group, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        row(&alice.manager, &group, ROUTING);
+        crate::relay::fanout::reroute(&**d, alice.manager.host(), &[], &group);
+        drop(d);
+        let manager = Arc::new(alice.manager);
+        let core = crate::relay::live_sync::LiveSyncCore::new_local(Arc::clone(&manager));
+        let (answer, reached) = answers_when_told(&answering, || Verdict::Keep);
+        let (_never, reached_silent) = answers_when_told(&silent, || Verdict::Keep);
+        let successor = bob.keys.public_key();
+
+        let (handed, ()) = tokio::join!(manager.admin_handoff_driven(&group, &successor), async {
+            written(reached).await;
+            written(reached_silent).await;
+            core.pause_subscriptions().await.expect("paused");
+            assert_eq!(connected(&manager).await, 2, "a send was cut");
+            answer.send_replace(true);
+        });
+
+        assert!(matches!(
+            handed.expect("handed").status,
+            EvolutionStatus::Confirmed
+        ));
+        manager.host().send_pool().close_ended().await;
+        assert_eq!(connected(&manager).await, 0);
+    }
+
+    /// A pause stands until the next open: each attempt made after it closes
+    /// the pool behind itself, several of one hold included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_after_a_pause_leaves_no_socket() {
+        let relay = ScriptedRelay::start();
+        let alice = device();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let manager = Arc::new(alice.manager);
+        let core = crate::relay::live_sync::LiveSyncCore::new_local(Arc::clone(&manager));
+        core.pause_subscriptions().await.expect("paused");
+        let offered = relay.offers();
+        let payload = MarmotAppEvent::new(
+            manager.host().identity_pubkey().to_hex(),
+            now_secs(),
+            u64::from(KIND_LOCATION_UPDATE),
+            vec![],
+            LocationMessage::new(48.2, 16.3).to_string().expect("a fix"),
+        )
+        .encode()
+        .expect("a payload");
+
+        let mut hold = manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        for sent in 1..=2 {
+            let answered = manager
+                .publishing()
+                .seal_location(&mut hold, &group, payload.clone())
+                .await
+                .expect("answered");
+
+            assert!(matches!(answered.seal, LocationSeal::Sealed { .. }));
+            assert_eq!(relay.offers() - offered, sent);
+            manager.host().send_pool().close_ended().await;
+            assert_eq!(connected(&manager).await, 0, "attempt {sent}");
+        }
+        drop(hold);
+    }
+
+    /// The app returns while a commit's answer still holds the pause's close
+    /// back: the close is withdrawn, so neither the commit nor anything the
+    /// foreground sends after it is cut.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_return_to_the_foreground_withdraws_the_close_a_send_held_back() {
+        let relay = ScriptedRelay::start();
+        let (alice, bob) = (device(), device());
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let manager = Arc::new(alice.manager);
+        let core = crate::relay::live_sync::LiveSyncCore::new_local(Arc::clone(&manager));
+        let dialled = relay.connections();
+        let (answer, reached) = answers_when_told(&relay, || Verdict::Keep);
+        let successor = bob.keys.public_key();
+
+        let (handed, ()) = tokio::join!(manager.admin_handoff_driven(&group, &successor), async {
+            written(reached).await;
+            core.pause_subscriptions().await.expect("paused");
+            core.resume_after_background(crate::relay::live_sync::Claim::Foreground)
+                .await
+                .expect("resumed");
+            answer.send_replace(true);
+        });
+
+        assert!(matches!(
+            handed.expect("handed").status,
+            EvolutionStatus::Confirmed
+        ));
+        manager.host().send_pool().close_ended().await;
+        assert_eq!(connected(&manager).await, 1, "the foreground's socket");
+        assert!(relay.connections() <= dialled + 1, "the pool was closed");
     }
 
     // ---------- A leave carried on ----------

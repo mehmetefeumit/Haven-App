@@ -40,6 +40,7 @@ use crate::relay::fanout::RESUME_BUDGET_MS;
 use crate::relay::negentropy;
 use crate::relay::nip42::Nip42Signer;
 use crate::relay::runtime_transport::FIRST_SEND_ROOM;
+use crate::relay::send_pool::CloseUntil;
 use crate::relay::verified::{identity_client, verified_client, VerifiedOptions};
 use crate::relay::RelayManager;
 
@@ -339,10 +340,10 @@ pub struct LiveSyncCore {
     /// ([`build_inbox_client`]). Every lifecycle step the engine pool takes,
     /// this one takes too.
     inbox: Client,
-    /// The publish pool this session's fanout drives ride, and nothing else
-    /// does: handed in at construction, used only while the session is in the
-    /// foreground, and closed wherever the session cuts its own radio
-    /// ([`Self::close_drive_pool`]). `None` when a test supplies the driver.
+    /// The pool every send of `circle`'s session rides, this session's
+    /// drives and NIP-77 passes included: closed wherever the session cuts
+    /// its own radio ([`Self::close_drive_pool`]). `None` when a test
+    /// supplies the driver.
     drive_pool: Option<Arc<RelayManager>>,
     circle: Arc<CircleManager>,
     processor: Arc<EngineProcessor>,
@@ -1299,10 +1300,9 @@ impl LiveSyncCore {
     ///
     /// The session's NIP-77 passes and its by-id fetches run on the pool
     /// `circle` sends on ([`CircleManager::drive_pool`]): one pool, so the
-    /// pause's close reaches the sockets the session transport's sends ride.
-    /// It is this session's ALONE: the session closes it whenever it cuts
-    /// its own radio, which would cut any other publish riding it between
-    /// its send and its relay's answer.
+    /// pause's close reaches the sockets the session transport's sends ride,
+    /// between two of those sends and never during one
+    /// (`relay::send_pool`).
     #[must_use]
     pub fn new_local(circle: Arc<CircleManager>) -> Self {
         let drive_pool = circle.drive_pool();
@@ -1661,12 +1661,10 @@ impl LiveSyncCore {
         // `#h` circle hexes, the `#p` recipient pubkey, and exact timing to any
         // passive on-path observer. Fail closed (before spawning the supervisor,
         // so no teardown is needed) — release builds reject every `ws://`.
-        for relay in &all_relays {
-            if !engine_relay_allowed(relay) {
-                return Err(LiveSyncError::relay(
-                    "a relay is not one the live-sync engine may dial",
-                ));
-            }
+        if !all_relays.iter().all(|relay| engine_relay_allowed(relay)) {
+            return Err(LiveSyncError::relay(
+                "a relay is not one the live-sync engine may dial",
+            ));
         }
         for g in &group_subs {
             for relay in &g.relays {
@@ -1697,6 +1695,7 @@ impl LiveSyncCore {
             return Err(LiveSyncError::NoSession);
         }
 
+        self.reopen_drive_pool().await;
         // Before the worker exists, so the open-time advance never interleaves
         // with an inbound event's ingest and drain.
         self.processor.drain_open_advance().await;
@@ -2790,6 +2789,7 @@ impl LiveSyncCore {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(LiveSyncError::NoSession);
         }
+        self.reopen_drive_pool().await;
         // Leave the paused state BEFORE anything touches a socket: every gate
         // reads this flag, and a burst that connected while still flagged paused
         // would have its own repairs and health tick refuse to act. Whether it
@@ -3006,23 +3006,30 @@ impl LiveSyncCore {
         self.processor.clear_eose_coverage();
     }
 
-    /// Closes every socket of the publish pool this session's drives ride.
+    /// Closes every socket of the pool the session's sends ride, now or as
+    /// the last send under way on it ends, and behind every later send until
+    /// the next open ([`Self::reopen_drive_pool`]).
     ///
     /// Called only where the session cuts its own radio, after the count of
-    /// relay calls under way has drained, and after the lifecycle has ended:
-    /// no call rides the pool, and a pass still doing its local work begins
-    /// none, since its leash, its mark and its NIP-77 stretch all refuse. The
-    /// pool drops its relays, so the next drive registers
-    /// and dials fresh ones: a relay object a `disconnect` found without a
-    /// connection task would end its next dial (`RelayManager::shutdown`).
-    ///
-    /// One `disconnect` is enough here, where the engine's own radio proves
-    /// its termination (`terminate_all_relays`), because nothing reads this
-    /// pool's relays after it: the shutdown drops them.
+    /// this session's own relay calls has drained, and after the lifecycle
+    /// has ended. A change the user asked for is not in that count, and is
+    /// not waited for: its relay's answer is still read, up to 15 s after
+    /// (`relay::send_pool`). The pool drops its relays, so the next drive
+    /// registers and dials fresh ones.
     async fn close_drive_pool(&self) {
-        if let Some(pool) = &self.drive_pool {
-            pool.shutdown().await;
+        if self.drive_pool.is_some() {
+            self.circle
+                .host()
+                .send_pool()
+                .close_when_idle(CloseUntil::Reopened)
+                .await;
         }
+    }
+
+    /// Withdraws a close owed on the pool the session's sends ride, before
+    /// an open uses it: one left over would cut the open's NIP-77 pass.
+    async fn reopen_drive_pool(&self) {
+        self.circle.host().send_pool().reopen().await;
     }
 
     /// Rebuilds every relay object of both pools whose connection ended
@@ -3552,8 +3559,8 @@ impl LiveSyncCore {
         //     still bring its socket up over the pause's `Idle` (see
         //     [`Self::terminate_all_relays`]).
         self.terminate_all_relays().await;
-        // And the pool the fanout drives rode: (c) saw the last of their
-        // calls answered.
+        // And the pool the drives rode: (c) saw the last of their calls
+        // answered, and a send it did not count closes the pool as it ends.
         self.close_drive_pool().await;
         // Only NOW may the radio-off watch cut a socket: every step above —
         // and the Rule-13 publish drain in particular — needed the sockets it

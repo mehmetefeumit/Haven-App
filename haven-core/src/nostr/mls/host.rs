@@ -64,6 +64,7 @@ use super::types::{
 };
 use crate::relay::fanout::DriveMode;
 use crate::relay::runtime_transport::{BackgroundSends, HavenAdapter, HavenRouting, PublishGate};
+use crate::relay::send_pool::SendPool;
 
 /// MDK's runtime over Haven's transport.
 pub type Runtime = AccountDeviceRuntime<HavenAdapter, HavenRouting, HavenKeyPackagePublisher>;
@@ -871,6 +872,12 @@ impl SessionHost {
     /// The gate the adapter reads, for a location's permit.
     pub(crate) const fn gate(&self) -> &Arc<PublishGate> {
         &self.gate
+    }
+
+    /// The pool the session sends on, closed only between its sends.
+    #[must_use]
+    pub(crate) fn send_pool(&self) -> &Arc<SendPool> {
+        self.parts.send_pool()
     }
 
     /// The session's uptime: the clock a background hold's window is

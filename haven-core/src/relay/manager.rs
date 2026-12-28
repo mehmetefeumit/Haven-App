@@ -229,10 +229,10 @@ const _: () = assert!(
 
 /// How long a publish socket may sit idle before the pool closes it.
 ///
-/// Only has to be short enough that the FIRST idle poll after a burst already
-/// sees the socket idle: the SDK polls once a minute from inside the
-/// connection task (`SLEEP_INTERVAL`), so the real socket lifetime after the
-/// last send is (60 s, 70 s] whatever value below a minute is chosen here.
+/// The SDK polls once a minute from inside the connection task
+/// (`SLEEP_INTERVAL`, counted from the connect) and closes a socket it finds
+/// idle this long, so an idle socket lasts at least this value after its last
+/// send and at most a minute more: 10 to 70 s.
 const PUBLISH_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The options every relay in the publish pool is registered with.
@@ -345,6 +345,34 @@ pub(super) async fn fresh_publish_target(client: &Client, url: &RelayUrl) -> Opt
         log_alias::relay(AliasRelayUrl(url.as_str()))
     );
     client.relay(url).await.ok().flatten()
+}
+
+/// Disconnects from every relay of a publish pool and drops them: every send
+/// path registers what it needs again.
+///
+/// Never kept: a relay object whose connection ended is not dialled again
+/// ([`has_ended`]). The `disconnect` first ends every in-flight wait, so the
+/// removal's write lock is not queued behind a full `OK` timeout.
+pub(super) async fn close_pool(client: &Client) {
+    client.disconnect().await;
+    let _ = client.remove_all_relays().force().await;
+}
+
+/// Every relay of `client`'s pool, and whether it is connected.
+pub(super) async fn statuses(client: &Client) -> Vec<RelayConnectionStatus> {
+    let relays = client.relays().await;
+    relays
+        .into_iter()
+        .map(|(url, relay)| RelayConnectionStatus {
+            url: url.to_string(),
+            status: if relay.status().is_connected() {
+                RelayStatus::Connected
+            } else {
+                RelayStatus::Disconnected
+            },
+            last_seen: None,
+        })
+        .collect()
 }
 
 /// Runs an idempotent publish `attempt` up to `max_attempts` times,
@@ -1198,24 +1226,7 @@ impl RelayManager {
 
     /// Gets the relay connection status for all connected relays.
     pub async fn get_relay_status(&self) -> Vec<RelayConnectionStatus> {
-        let relays = self.client.relays().await;
-        let mut statuses = Vec::new();
-
-        for (url, relay) in relays {
-            let status = if relay.status().is_connected() {
-                RelayStatus::Connected
-            } else {
-                RelayStatus::Disconnected
-            };
-
-            statuses.push(RelayConnectionStatus {
-                url: url.to_string(),
-                status,
-                last_seen: None,
-            });
-        }
-
-        statuses
+        statuses(&self.client).await
     }
 
     /// Fetches events matching the given filter from relays.
@@ -2245,7 +2256,7 @@ impl RelayManager {
     ///
     /// Returns [`RelayError::InvalidUrl`] for a plaintext `ws://` URL (outside
     /// the debug loopback opt-in) or an unparseable URL.
-    fn validate_single_relay_url(relay: &str) -> RelayResult<RelayUrl> {
+    pub(super) fn validate_single_relay_url(relay: &str) -> RelayResult<RelayUrl> {
         // The rejected URL is deliberately not carried: this error crosses the
         // FFI and reaches a log line (Security Rule 15).
         let url = RelayUrl::parse(relay)
@@ -2300,16 +2311,13 @@ impl RelayManager {
         false
     }
 
-    /// Disconnects from all relays and drops them: every send path registers
-    /// what it needs again.
+    /// Disconnects from all relays and drops them, whatever is under way on
+    /// them ([`close_pool`]).
     ///
-    /// Never kept: a relay object whose connection ended is not dialled
-    /// again ([`has_ended`]). The `disconnect` first ends every in-flight
-    /// wait, so the removal's write lock is not queued behind a full `OK`
-    /// timeout.
+    /// Never the pool a session sends on: that one is closed between its
+    /// sends (`relay::send_pool`).
     pub async fn shutdown(&self) {
-        self.client.disconnect().await;
-        let _ = self.client.remove_all_relays().force().await;
+        close_pool(&self.client).await;
     }
 
     /// Removes a relay from the connection pool and tears down its WebSocket.

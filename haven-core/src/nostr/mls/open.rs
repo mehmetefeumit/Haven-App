@@ -57,6 +57,7 @@ use crate::nostr::error::NostrError;
 use crate::relay::runtime_transport::{
     runtime_transport, HavenAdapter, HavenRouting, OneRelay, PublishGate, SendsLatch,
 };
+use crate::relay::send_pool::SendPool;
 
 /// Group-message exporter label used by MDK's peeler
 /// (`MLS-Exporter("marmot", "group-event", 32)`), for the Rule-5
@@ -1049,6 +1050,13 @@ pub(super) struct RuntimeParts {
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
     entropy: Arc<dyn EntropySource>,
+}
+
+impl RuntimeParts {
+    /// The pool every runtime over the store sends on.
+    pub(super) fn send_pool(&self) -> &Arc<SendPool> {
+        &self.relay.pool
+    }
 }
 
 /// What a runtime of this session is configured with, over `storage`.

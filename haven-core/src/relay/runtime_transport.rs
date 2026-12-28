@@ -60,6 +60,7 @@ use super::manager::{
     foreign_relay_dialable, fresh_publish_target, write_event, Written, CONNECTION_TIMEOUT,
     LOCATION_ACK_WINDOW,
 };
+use super::send_pool::SendPool;
 use super::url_norm::may_dial;
 
 // ── What a hold may send ─────────────────────────────────────────────────────
@@ -647,6 +648,8 @@ struct RelayState {
 /// **No `Debug`**: the client's own names every relay.
 pub struct OneRelay {
     client: Client,
+    /// The same client's pool, closed only between attempts.
+    pub(crate) pool: Arc<SendPool>,
     gate: Arc<PublishGate>,
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
@@ -673,6 +676,7 @@ impl OneRelay {
         uptime: Arc<dyn MonotonicClock>,
     ) -> Self {
         Self {
+            pool: SendPool::over(client.clone()),
             client,
             gate,
             wall,
@@ -697,6 +701,9 @@ impl OneRelay {
         };
         let turn = Arc::clone(&locked(&self.relays).entry(url.clone()).or_default().turn);
         let _turn = turn.lock().await;
+        // Before every check below: the wait for a close under way may take
+        // what the event had left, as the wait for the turn may.
+        let _attempt = self.pool.attempt().await;
         if self.gate.mode().is_none() {
             return Answer::NotSent(Unsent::Held);
         }
@@ -3984,6 +3991,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_location_that_waited_for_a_close_past_its_edge_is_not_written() {
+        let relay = ScriptedRelay::start();
+        let mut rig = rig();
+        rig.adapter.location = Budget {
+            dial: Duration::from_secs(5),
+            answer: Duration::from_secs(5),
+            ..unpaced(AMPLE)
+        };
+        let event = location_event(&rig, rig.clock.secs() + 12);
+        let closing = rig.relay.pool.begin_close(|_| true).expect("idle");
+        let send = rig.adapter.publish(to_circle(&event, &[relay.url()]));
+        futures::pin_mut!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "it waits");
+
+        // It was begun with two seconds to spare.
+        rig.clock.advance(Duration::from_secs(3));
+        drop(closing);
+
+        assert_eq!(
+            failure(send.await).kind,
+            TransportEndpointFailureKind::NotExposed
+        );
+        assert_eq!((relay.offers(), relay.connections()), (0, 0));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_location_that_waited_for_its_relay_past_its_edge_is_not_written() {
         let relay = ScriptedRelay::start();
@@ -4441,6 +4474,32 @@ mod tests {
         assert_eq!(accepted(&taken), 1);
         assert_eq!(held.status(), RelayStatus::Connected);
         assert_eq!(relay.connections(), 1);
+    }
+
+    /// A relay that never answers keeps its socket for the attempt's own
+    /// budget and no longer, once the pool is asked to be closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_relays_socket_is_closed_when_its_attempt_runs_out() {
+        let relay = ScriptedRelay::start();
+        let (offered, mut reached) = watch::channel(false);
+        relay.on_publish(move |_| {
+            offered.send_replace(true);
+            Verdict::KeepSilently
+        });
+        let rig = rig();
+        let event = change_event(&rig);
+        let checked = Checked::of(&event).expect("a signed event");
+        let endpoint = TransportEndpoint(relay.url().to_owned());
+
+        let (answer, ()) = tokio::join!(rig.relay.send(&endpoint, checked, SILENT, None), async {
+            reached.wait_for(|offered| *offered).await.expect("it runs");
+            let asked = crate::relay::send_pool::CloseUntil::Closed;
+            rig.relay.pool.close_when_idle(asked).await;
+        });
+
+        assert_eq!(answer, Answer::Unanswered);
+        rig.relay.pool.close_ended().await;
+        assert!(rig.relay.client.relays().await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
