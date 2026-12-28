@@ -129,12 +129,13 @@ fn usable_relays(named: Vec<String>) -> Vec<String> {
 /// stored row as ancient — mass-retiring rows that are seconds old. Saturating
 /// to `0` instead makes a pre-epoch clock retire NOTHING, which is the direction
 /// a clock this broken should fail in.
-fn leave_secs(at_ms: u64) -> i64 {
-    i64::try_from(at_ms / 1_000).unwrap_or(i64::MAX)
-}
-
 fn now_secs() -> u64 {
     u64::try_from(crate::util::unix_now_secs()).unwrap_or(0)
+}
+
+/// The instant a leave is marked with, in the seconds its row holds.
+fn leave_secs(at_ms: u64) -> i64 {
+    i64::try_from(at_ms / 1_000).unwrap_or(i64::MAX)
 }
 
 /// Converts a stored millisecond instant to Unix seconds, dropping a pre-epoch
@@ -10976,8 +10977,9 @@ mod send_tests {
     }
 
     /// A leave past its bound is ended by a hold only once that hold has
-    /// itself offered the request to every relay of the circle: a request
-    /// made before the app closed, and one its process never got to make.
+    /// itself offered the request to every relay still owed it: a request
+    /// made before the app closed that no relay answered, and one its
+    /// process never got to make.
     /// It ends whether or not a relay takes it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_leave_past_its_bound_ends_only_after_a_last_try_at_every_relay() {

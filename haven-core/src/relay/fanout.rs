@@ -2149,14 +2149,14 @@ impl Publishing<'_> {
     /// is nothing to leave ([`Self::over`]) or this device is the circle's
     /// only member, and otherwise [`LEAVE_BOUND_MS`] after the request — or
     /// when the request lies more than a bound ahead of the clock, which was
-    /// stepped back. Past that bound a hold that may send ends it once it
-    /// has asked every relay itself, whatever they answer; no other hold
-    /// does. MDK is asked once for the leave — a member's `SelfRemove`
-    /// proposal, or for an admin the step-down and then the proposal — and
-    /// every later call advances the circle while MDK owes the leave another
-    /// drive. A circle a routing collision holds sends these by its own
-    /// route, for those calls only, and makes neither while that route is
-    /// withheld ([`Self::leave_route`]).
+    /// stepped back. Past that bound a hold that may send ends it once it has
+    /// itself asked every relay the leave still owes a send, whatever they
+    /// answer; no other hold does. MDK is asked once for the leave — a
+    /// member's `SelfRemove` proposal, or for an admin the step-down and then
+    /// the proposal — and every later call advances the circle while MDK owes
+    /// the leave another drive. A circle a routing collision holds sends these
+    /// by its own route, for those calls only, and makes neither while that
+    /// route is withheld ([`Self::leave_route`]).
     ///
     /// # Errors
     ///
@@ -2310,8 +2310,8 @@ impl Publishing<'_> {
     }
 
     /// The step of [`Self::resume_leave`] that asks MDK and the relays.
-    /// `last` asks every relay the leave still owes; `tried` is set once
-    /// this call has asked.
+    /// `last` asks every relay the leave still owes a send; `tried` is set
+    /// once this call has asked.
     async fn ask_to_leave(
         &self,
         d: &mut Drive<'_>,
