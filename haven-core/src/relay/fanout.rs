@@ -1888,9 +1888,10 @@ impl Publishing<'_> {
     }
 
     /// The hand-over of [`Self::hand_over_and_leave`]: `None` once
-    /// `successor` is an admin, else what it waits for. `last` asks every
-    /// relay again first for what MDK holds of the circle, and `tried` is
-    /// set once this call has asked the relays.
+    /// `successor` is an admin, else what it waits for. `last` first asks
+    /// again every relay still owed what MDK holds of the circle, and
+    /// `tried` is set once this call has asked the relays: never by a
+    /// hand-over MDK only queued behind a circle still settling.
     async fn hand_over(
         &self,
         d: &mut Drive<'_>,
@@ -1916,7 +1917,10 @@ impl Publishing<'_> {
         if held(d) {
             let mut pass = Pass::default();
             self.begin(d, &mut pass);
-            *tried = self.advance_leave(d, group, last, &mut pass).await;
+            // MDK makes what is queued only once the circle has settled: with
+            // no commit of it staged, no relay was asked.
+            *tried = self.advance_leave(d, group, last, &mut pass).await
+                && matches!(d.pending_commit(group), Ok(Some(_)));
             if pass.roster_changed {
                 self.withdraw_unwanted_welcomes(d);
             }
@@ -1936,7 +1940,10 @@ impl Publishing<'_> {
         {
             let intent = Self::admin_change(d, group, |admins| admins.push(successor))?;
             let made = self.make_as(d, group, intent, &[], true).await;
-            *tried |= matches!(made, Ok(_) | Err(CircleError::CircleFull));
+            *tried |= match &made {
+                Ok(made) => made.status != EvolutionStatus::Queued,
+                Err(refused) => matches!(refused, CircleError::CircleFull),
+            };
             let handed = match made {
                 Err(CircleError::RoutingCollision) => return Ok(Some(waits(d))),
                 made => made?,

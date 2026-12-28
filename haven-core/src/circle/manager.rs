@@ -13101,6 +13101,97 @@ mod receive_tests {
         assert!(gone(&bob.manager, &group));
     }
 
+    /// Bob's own commit of the circle, handed to Alice, whose copy of the
+    /// circle settles until her convergence window has passed.
+    async fn settles_a_commit_of(
+        alice: &Device,
+        bob: &Device,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+    ) {
+        let before = messages(relay).len();
+        let mut d = bob.manager.host().drive().await.expect("a hold");
+        let asked = d
+            .send_host_change(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+        let made = bob
+            .manager
+            .receive_state()
+            .advance(&mut d, bob.manager.host(), group, Duration::from_secs(5))
+            .await;
+        assert!(matches!(made, Ok(Ok(_))), "premise: advanced");
+        drop(d);
+        let sent = messages(relay).split_off(before);
+        assert_eq!(sent.len(), 1, "premise: one commit");
+        let mut rx = alice
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let _unsettled = drained(alice, &mut rx, &sent[0]).await;
+        drop(rx);
+    }
+
+    /// An admin's leave past its bound waits for the circle to settle as a
+    /// member's does: MDK makes neither the hand-over nor the step-down
+    /// before, so ending there would ask no relay. Once settled, every step
+    /// still owed is sent, and then the leave ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_admins_leave_past_its_bound_waits_for_a_circle_still_settling() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        // The steps a leave takes: a sole admin's hand-over, step-down and
+        // request, or a co-admin's last two.
+        for (co_admin, refused_first, steps) in
+            [(false, true, 3), (false, false, 3), (true, false, 2)]
+        {
+            let arm = format!("co-admin {co_admin}, refused first {refused_first}");
+            let (alice, bob, relay, group) = pair().await;
+            if co_admin {
+                let made = alice
+                    .manager
+                    .admin_handoff_driven(&group, &bob.keys.public_key())
+                    .await
+                    .expect("handed");
+                assert!(matches!(made.status, EvolutionStatus::Confirmed), "premise");
+                let commit = messages(&relay).pop().expect("the commit");
+                let _handed = takes_in(&bob, &group, &commit).await;
+                bob.window.advance_ms(60_000);
+            }
+            let press = || alice.manager.leave_circle_driven(&group, NOW_MS);
+            if refused_first {
+                relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+                let left = press().await.expect("asked");
+                assert_eq!(left.status, LeaveStatus::Pending, "{arm}");
+                relay.on_publish(|_| Verdict::Keep);
+            }
+            settles_a_commit_of(&alice, &bob, &relay, &group).await;
+            let (offered, sent) = (relay.offers(), messages(&relay).len());
+            if !refused_first {
+                let left = press().await.expect("asked");
+                assert_eq!(left.status, LeaveStatus::Pending, "{arm}");
+            }
+
+            for drive in 0..2 {
+                driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
+                assert_eq!(relay.offers(), offered, "premise: {arm}, {drive}");
+                assert!(
+                    !gone(&alice.manager, &group),
+                    "{arm}, {drive}: ended with no relay asked"
+                );
+            }
+            assert!(!shares(&alice, &group).await, "{arm}");
+
+            alice.window.advance_ms(60_000);
+            driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
+            assert_eq!(messages(&relay).len() - sent, steps, "{arm}");
+            assert!(gone(&alice.manager, &group), "{arm}");
+        }
+    }
+
     /// An accept made after the leave is the later choice whoever carries the
     /// leave on, and in whichever hold: the leave ends and the circle stands.
     #[tokio::test(flavor = "multi_thread")]
