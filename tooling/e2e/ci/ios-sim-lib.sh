@@ -38,7 +38,7 @@
 #
 # In a batch, where one job drives several lanes on one simulator
 # (ios-batch.sh), "the job" above is the lane: `ios_sim_lane_boundary`, at each
-# lane's end, charges a loss to the lane that just ran, and only then boots the
+# lane's end, charges a loss to the lane if it ran an app, and then boots the
 # simulator again and gives the next lane a first checkpoint of its own.
 #
 # Nothing here prints the device's UDID (Security Rule 15); the self-test
@@ -82,7 +82,7 @@ SIM_CKPT_PROBE_SECS=5
 # one poll tick of overrun for each of the six bounded calls, inside it.
 SIM_CKPT_PRICE_SECS=300
 
-readonly SIM_CKPT_SELF_TEST_FIXTURES=22
+readonly SIM_CKPT_SELF_TEST_FIXTURES=24
 
 # Overridable ONLY so the self-test runs hermetically, as ios_retry_state_dir.
 ios_sim_state_dir() {
@@ -272,17 +272,18 @@ ios_sim_checkpoint() {
   return 0
 }
 
-# ios_sim_lane_boundary <udid> — a batch's lane has ended. Its apps ran on the
-# simulator, so one that is not Booted now is that lane's loss, whatever its
-# drive said. No app of the next lane has run yet, so booting again re-rolls
-# nothing.
+# ios_sim_lane_boundary <udid> <driven|idle> — a batch's lane has ended. If it
+# drove an app on the simulator, one that is not Booted now is that lane's loss,
+# whatever its drive said; an idle lane's is nobody's. No app of the next lane
+# has run yet, so booting again re-rolls nothing.
 #
 #   0  Booted, or not read (the marker stays, so a loss found later is still
-#      IOS-SIM-LOST and never re-booted away)
+#      IOS-SIM-LOST and never re-booted away); or gone in an idle lane, and
+#      booted again for the next one
 #   1  IOS-SIM-LOST: the lane lost it; booted again for the next one
-#   3  IOS-SIM-LOST, and it cannot be booted again: no lane can follow
+#   3  gone, and it cannot be booted again: no lane can follow
 ios_sim_lane_boundary() {
-  local udid="$1" state
+  local udid="$1" driven="$2" state seen
   state="$(ios_sim_state "${udid}")"
   case "${state}" in
     Booted) rm -f "$(ios_sim_state_dir)/first-checkpoint"; return 0 ;;
@@ -292,10 +293,14 @@ ios_sim_lane_boundary() {
       return 0
       ;;
   esac
-  echo "::error::IOS-SIM-LOST: the simulator is '${state}', not Booted, at the end" \
-       "of a lane that ran an app on it, so its loss is this lane's (service" \
-       "restarted since boot: $(ios_sim_service_restarted); host memory free:" \
-       "$(ios_sim_memory_free))." >&2
+  seen="(service restarted since boot: $(ios_sim_service_restarted); host memory free: $(ios_sim_memory_free))"
+  if [[ "${driven}" == driven ]]; then
+    echo "::error::IOS-SIM-LOST: the simulator is '${state}', not Booted, at the end" \
+         "of a lane that ran an app on it, so its loss is this lane's ${seen}." >&2
+  else
+    echo "::warning::IOS-SIM-INFRA: the simulator is '${state}', not Booted, and" \
+         "this lane ran no app on it, so its loss is not this lane's ${seen}."
+  fi
   if [[ "${state}" == absent ]] || ! _ios_sim_reboot "${udid}"; then
     echo "::error::IOS-SIM-INFRA: the simulator could not be booted again; no" \
          "further lane of this job can run. Re-run the job." >&2
@@ -303,7 +308,7 @@ ios_sim_lane_boundary() {
   fi
   ios_sim_state_reset
   echo "The simulator was booted again for the next lane."
-  return 1
+  [[ "${driven}" != driven ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -384,7 +389,7 @@ STUB
              bash -c 'source "$1"
                [[ -z "${TEST_BOOTSTATUS_SECS:-}" ]] || SIM_CKPT_BOOTSTATUS_SECS="${TEST_BOOTSTATUS_SECS}"
                [[ -z "${TEST_READ_SECS:-}" ]] || SIM_CKPT_READ_SECS="${TEST_READ_SECS}"
-               "${TEST_CALL:-ios_sim_checkpoint}" "$2"' _ "${BASH_SOURCE[0]}" "${target}" 2>&1)" \
+               "${TEST_CALL:-ios_sim_checkpoint}" "$2" ${TEST_ARG:-}' _ "${BASH_SOURCE[0]}" "${target}" 2>&1)" \
       || rc=$?
     printf '%s\n' "${out}" >> "${out_all}"
     events="$(tr '\n' ';' < "${tmp}/sim/events")"
@@ -552,7 +557,7 @@ STUB
   fixture "\"rt.27-2\":[$(dev "${target}" Booted)]"
   echo handed > "${tmp}/state/first-checkpoint"
   check "a lane that leaves the simulator Booted hands the next one a first checkpoint" 0 "" - \
-    TEST_CALL=ios_sim_lane_boundary
+    TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven
   sed -i.bak 's/"Booted"/"Shutdown"/' "${tmp}/sim/devices.json"
   check "…so a loss before the next lane's app is re-booted, not LOST" 0 "${reboot}" \
     '^::warning::IOS-SIM-INFRA'
@@ -560,17 +565,25 @@ STUB
   fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
   echo handed > "${tmp}/state/first-checkpoint"
   check "a simulator lost by a lane reds that lane and is booted for the next" 1 "${reboot}" \
-    "^::error::IOS-SIM-LOST: .*'Shutdown'.*this lane's" TEST_CALL=ios_sim_lane_boundary
+    "^::error::IOS-SIM-LOST: .*'Shutdown'.*this lane's" TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven
   fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
   check "one that cannot be booted again ends the batch" 3 "boot;bootstatus;" \
-    '^::error::IOS-SIM-INFRA: .*no further lane' TEST_CALL=ios_sim_lane_boundary \
+    '^::error::IOS-SIM-INFRA: .*no further lane' TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven \
+    FAKE_BOOTSTATUS_RC=1
+  # A lane that ran no app on it is not charged with it.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "a loss in a lane that ran no app is not that lane's, and is booted for the next" 0 "${reboot}" \
+    '^::warning::IOS-SIM-INFRA: .*not this lane' TEST_CALL=ios_sim_lane_boundary TEST_ARG=idle
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "…and one that cannot be booted again still ends the batch" 3 "boot;bootstatus;" \
+    '^::error::IOS-SIM-INFRA: .*no further lane' TEST_CALL=ios_sim_lane_boundary TEST_ARG=idle \
     FAKE_BOOTSTATUS_RC=1
   # Not read: the marker stays, or a later re-boot would hide this lane's loss.
   fixture "\"rt.27-2\":[$(dev "${target}" Booted)]"
   echo handed > "${tmp}/state/first-checkpoint"
   printf '{"devices":' > "${tmp}/sim/devices.json"
   check "an unread boundary keeps the checkpoint spent" 0 "" '^::warning::IOS-SIM-UNREAD' \
-    TEST_CALL=ios_sim_lane_boundary
+    TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven
   if [[ "$(cat "${tmp}/state/first-checkpoint" 2>/dev/null)" != handed ]]; then
     echo "SELF-TEST FAIL: an unread boundary gave the next lane a re-boot" >&2; fail=1
   fi
