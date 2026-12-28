@@ -2162,9 +2162,11 @@ impl Publishing<'_> {
     /// answer; no other hold does. MDK is asked once for the leave — a
     /// member's `SelfRemove` proposal, or for an admin the step-down and then
     /// the proposal — and every later call advances the circle while MDK owes
-    /// the leave another drive. A circle a routing collision holds sends these
-    /// by its own route, for those calls only, and makes neither while that
-    /// route is withheld ([`Self::leave_route`]).
+    /// the leave another drive. The step-down is offered to every relay for
+    /// the request and again past the bound; one MDK makes in between, after
+    /// a refusal, is paced (T-REFUSED-REMAKE). A circle a routing collision
+    /// holds sends these by its own route, for those calls only, and makes
+    /// neither while that route is withheld ([`Self::leave_route`]).
     ///
     /// # Errors
     ///
@@ -2196,6 +2198,9 @@ impl Publishing<'_> {
             return self.end_here(group);
         }
         let last = past_bound(since_ms, now_ms);
+        if last {
+            self.host.gate().press_leave(group);
+        }
         let mut tried = false;
         let asked = self
             .ask_to_leave(d, group, last, &mut tried, &mut pass)
@@ -2363,6 +2368,8 @@ impl Publishing<'_> {
             };
             let route = self.leave_route(d, group, pass).await;
             if !route.withheld {
+                // Again: a removal MDK owed may have taken the press's mark.
+                self.host.gate().press_leave(group);
                 let sent = d.send_host_change(intent).await;
                 drop(route);
                 match sent {

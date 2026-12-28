@@ -16,7 +16,7 @@ use marmot_session::MonotonicClock;
 use nostr::prelude::{EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag};
 
 use super::{EngineProcessor, EventBus, LiveDriver};
-use crate::circle::{CircleManager, RepairOutcome};
+use crate::circle::{CircleManager, DriveHold, RepairOutcome};
 use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
 use crate::nostr::mls::{accept_welcome, ready_to_publish, send_location};
@@ -236,7 +236,11 @@ impl Device {
     /// The device that founded the circle, or one invited to it.
     async fn new(founder: bool) -> Self {
         let time = Time::new();
-        let (me, peer, leaver) = (time.party(), time.party(), time.party());
+        let (me, mut peer, mut leaver) = (time.party(), time.party(), time.party());
+        // A sole admin's leave hands the circle to the smallest key.
+        if leaver.keys.public_key() < peer.keys.public_key() {
+            std::mem::swap(&mut peer, &mut leaver);
+        }
         let relays = [Watched::new(), Watched::new()];
         let circles = [&relays[0].relay, &relays[1].relay];
         let inbox = ScriptedRelay::start();
@@ -286,6 +290,30 @@ impl Device {
             relays,
             group,
         }
+    }
+
+    /// The founder's device, once the circle's third member is an admin too.
+    async fn with_a_co_admin() -> Self {
+        let device = Self::new(true).await;
+        device.relays_answer(Answer::Takes);
+        let successor = device.peer.keys.public_key().to_bytes();
+        let mut drive = device.me.host.drive().await.expect("a hold");
+        let made = device
+            .publishing()
+            .admin_handoff(&mut drive, &device.group, successor)
+            .await
+            .unwrap_or_else(|_| panic!("the hand-over is asked"));
+        drop(drive);
+        assert!(made.status == EvolutionStatus::Confirmed, "premise");
+        // The second relay's copy may still be owed.
+        device.time.pass(Duration::from_mins(5));
+        device.processor.set_background_burst(false);
+        device.processor.drive_due().await;
+        assert!(
+            device.changes().iter().all(|taken| !taken.is_empty()),
+            "premise"
+        );
+        device
     }
 
     fn relays_answer(&self, answer: Answer) {
@@ -476,6 +504,53 @@ impl Device {
             .status
     }
 
+    /// The user presses Leave.
+    async fn leaves(&self) {
+        let now = WallClock::now_ms(&*self.time);
+        self.manager.keep_circle_for_test(&self.group, CIRCLE);
+        let left = self.manager.leave_circle_driven(&self.group, now).await;
+        assert!(left.is_ok(), "the leave is asked");
+    }
+
+    /// The leave the user asked for, carried on in a hold that may send.
+    async fn carries_its_leave_on(&self) -> LeaveStatus {
+        let now = WallClock::now_ms(&*self.time);
+        self.manager
+            .resume_leave_driven(&self.group, now, DriveHold::Foreground)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is carried on"))
+            .status
+    }
+
+    /// Whether the third member still lists this device, once it has taken in
+    /// what the circle's relays keep and made the removal it then owes.
+    async fn the_peer_still_lists_me(&self) -> bool {
+        let peer = &self.peer;
+        let manager = Arc::new(CircleManager::over_host_for_test(
+            Arc::clone(&peer.host),
+            &peer.keys,
+        ));
+        let driver = LiveDriver {
+            clock: self.time.clone(),
+        };
+        let processor = EngineProcessor::with_driver(manager, EventBus::new(), driver);
+        processor.set_background_burst(false);
+        for event in self.relays[0].relay.published() {
+            let _ = processor.process_group_event(&event, &CIRCLE).await;
+        }
+        for _ in 0..3 {
+            self.time.pass(Duration::from_secs(5));
+            processor.drive_due().await;
+        }
+        let rx = peer
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        rx.members(&self.group)
+            .is_ok_and(|members| members.iter().any(|member| member.id == self.me.id()))
+    }
+
     /// Whether the member who left is still listed.
     async fn still_lists_the_leaver(&self) -> bool {
         let rx = self
@@ -642,6 +717,120 @@ async fn a_leave_waits_for_no_relay_that_refused_a_joiners_self_update() {
         drop(drive);
         each_was_offered_one_more(&device, &before);
         assert_eq!(left.status, LeaveStatus::Pending);
+    }
+}
+
+/// An admin's leave is offered to every relay at once: the step-down it
+/// begins with waits neither for the wait after a refusal nor for a relay
+/// that asked for authentication, though the engine makes it by itself.
+#[tokio::test]
+async fn an_admins_leave_waits_for_no_relay_that_refused_the_engines_own_change() {
+    for answer in REFUSALS {
+        let device = Device::with_a_co_admin().await;
+        device.relays_answer(answer);
+        let before = device.changes();
+        device.updates_itself(&device.group).await;
+        each_was_offered_one_more(&device, &before);
+        device.time.pass(Duration::from_secs(5));
+        let before = device.changes();
+
+        let waits = || device.me.host.gate().commit_wait(&device.group).is_some();
+        assert!(waits(), "premise: the refusal began a wait");
+        device.leaves().await;
+        assert!(!waits(), "the press did not end the wait");
+        // MDK steps down once the circle has settled, in a later hold: one
+        // that may not send undoes it, unoffered.
+        device.time.pass(Duration::from_secs(5));
+        device.burst(false).await;
+        assert!(device.changes() == before, "premise: nothing was offered");
+        device.time.pass(Duration::from_secs(5));
+        assert_eq!(device.carries_its_leave_on().await, LeaveStatus::Pending);
+        each_was_offered_one_more(&device, &before);
+
+        // Made again, it waits, until the user presses again.
+        let before = device.changes();
+        device.time.pass(Duration::from_secs(5));
+        device.carries_its_leave_on().await;
+        assert!(device.changes() == before, "it was not paced");
+        device.leaves().await;
+        device.time.pass(Duration::from_secs(5));
+        device.carries_its_leave_on().await;
+        each_was_offered_one_more(&device, &before);
+    }
+}
+
+/// So is the leave of a circle's only admin, once the hand-over it needs is
+/// taken, whether or not the engine owed a removal before it: a relay that
+/// asked for authentication meanwhile is offered the step-down too.
+#[tokio::test]
+async fn a_sole_admins_leave_reaches_a_relay_that_refused_its_hand_over() {
+    for owes_a_removal in [false, true] {
+        let device = Device::new(true).await;
+        // Both refuse, since MDK stops asking one once the other has taken it.
+        device.relays[0].answers(REFUSALS[0]);
+        device.relays[1].answers(REFUSALS[1]);
+        device.updates_itself(&device.group).await;
+        let before = device.changes();
+        assert!(!before[1].is_empty(), "premise: refused");
+        if owes_a_removal {
+            device.owes_an_eviction().await;
+        }
+
+        device.relays[0].answers(Answer::Takes);
+        device.leaves().await;
+        let taken = device.relays[0].changes().len();
+        let made = 1 + usize::from(owes_a_removal);
+        assert!(taken == before[0].len() + made, "premise: handed over");
+
+        device.relays[0].answers(REFUSALS[0]);
+        device.time.pass(Duration::from_secs(5));
+        device.carries_its_leave_on().await;
+        let [asked, walled] = device.changes();
+        let step_down = asked.get(taken).expect("the step-down was made");
+        assert!(walled.contains(step_down), "a relay was not asked");
+    }
+}
+
+/// While every relay refuses an admin's leave, each is offered it at most
+/// seven times in the first hour and twice in each later one. At its bound the
+/// leave asks every relay once more before it ends here, and one that takes it
+/// then has the others see the member gone.
+#[tokio::test]
+async fn an_admins_refused_leave_is_paced_and_asks_every_relay_at_its_bound() {
+    for refusal in REFUSALS {
+        for at_the_bound in [Answer::Takes, refusal] {
+            let device = Device::with_a_co_admin().await;
+            device.relays_answer(refusal);
+            let mut before = device.changes();
+            device.leaves().await;
+            for hour in 0..24 {
+                // The last quarter of an hour is the bound's.
+                let (tries, apart) = match hour {
+                    0 => (30, 2),
+                    23 => (3, 15),
+                    _ => (4, 15),
+                };
+                for _ in 0..tries {
+                    device.time.pass(Duration::from_mins(apart));
+                    let status = device.carries_its_leave_on().await;
+                    assert_eq!(status, LeaveStatus::Pending);
+                }
+                for (now, before) in device.changes().iter().zip(&before) {
+                    let offered = now.len() - before.len();
+                    assert!((1..=if hour == 0 { 7 } else { 2 }).contains(&offered));
+                }
+                before = device.changes();
+            }
+
+            device.relays_answer(at_the_bound);
+            device.time.pass(Duration::from_mins(15));
+            assert_eq!(device.carries_its_leave_on().await, LeaveStatus::Completed);
+            if matches!(at_the_bound, Answer::Takes) {
+                assert!(!device.the_peer_still_lists_me().await);
+            } else {
+                each_was_offered_one_more(&device, &before);
+            }
+        }
     }
 }
 

@@ -242,6 +242,9 @@ pub struct PublishGate {
     /// acknowledgement of one of theirs. Kept across holds; memory only, as
     /// the auth wall is: the first after a restart learns it again.
     refused_commits: Mutex<HashMap<GroupId, RefusedCommit>>,
+    /// The circles whose user pressed Leave, with the first commit the engine
+    /// has since had a sending hold offer; `None` until it has.
+    leave_commits: Mutex<HashMap<GroupId, Option<MessageId>>>,
     /// The circle whose repair, the user's, the pass in progress makes.
     users_pass: Mutex<Option<GroupId>>,
     tally: Mutex<CallTally>,
@@ -276,6 +279,7 @@ impl PublishGate {
             cleared: Mutex::new(HashMap::new()),
             refused_drains: Mutex::new(HashMap::new()),
             refused_commits: Mutex::new(HashMap::new()),
+            leave_commits: Mutex::new(HashMap::new()),
             users_pass: Mutex::new(None),
             tally: Mutex::new(CallTally::default()),
             maintenance_stopped: Mutex::new(None),
@@ -467,7 +471,8 @@ impl PublishGate {
     /// commit of `group` began; `None` when none runs (T-REFUSED-REMAKE).
     ///
     /// Until then no other commit the engine makes for the circle by itself
-    /// is sent. One the user asked for never waits.
+    /// is sent. What the user presses waits for none: a change is not the
+    /// engine's, and a leave ends the wait ([`Self::press_leave`]).
     #[must_use]
     pub fn commit_wait(&self, group: &GroupId) -> Option<Duration> {
         locked(&self.refused_commits)
@@ -485,6 +490,24 @@ impl PublishGate {
             && locked(&self.refused_commits)
                 .get(group)
                 .is_some_and(|refused| refused.id.as_ref() != Some(id))
+    }
+
+    /// Ends the wait of `group` for the user's leave, and has the next commit
+    /// the engine makes for it offered to every relay: MDK records an admin's
+    /// step-down as its own, and may make it in a later hold (T-REFUSED-REMAKE).
+    pub fn press_leave(&self, group: &GroupId) {
+        self.end_commit_wait(group);
+        locked(&self.leave_commits).insert(group.clone(), None);
+    }
+
+    /// Whether the commit `id` of `group` is the one [`Self::press_leave`]
+    /// let through: the first asked about in a hold that may send. One made
+    /// again after it is paced.
+    fn is_leave_commit(&self, group: &GroupId, id: &MessageId) -> bool {
+        self.mode() == Some(DriveMode::Full)
+            && locked(&self.leave_commits)
+                .get_mut(group)
+                .is_some_and(|offered| offered.get_or_insert_with(|| id.clone()) == id)
     }
 
     /// Marks the pass about to run as making the repair the user asked for in
@@ -1554,6 +1577,7 @@ impl HavenAdapter {
         // re-tests the wall, and waits for no earlier refusal (T-REFUSED-REMAKE).
         if matches!(self.rows.fanout(id), Ok(Some(row)) if !commit_was_sent(&row)
             && !asked_for(&row)
+            && !row.group_id().is_some_and(|group| self.gate.is_leave_commit(group, id))
             && (self.relay.wall(endpoint) == Wall::Walled
                 || row.group_id().is_some_and(|group| self.gate.waits_to_commit(group, id))))
         {

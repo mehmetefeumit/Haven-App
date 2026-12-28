@@ -5412,6 +5412,9 @@ impl CircleManager {
         if self.publishing().leave_unsent(d, group) {
             self.storage.renew_leave_intent(group, leave_secs(now_ms))?;
         }
+        // Not where a leave is carried on: what that makes again is paced
+        // (T-REFUSED-REMAKE).
+        self.host.gate().press_leave(group);
         // Asked now, the leave is a later choice than any accept made. Ended
         // here and not where a leave is carried on, which a drive does too:
         // a consent that stands beside a leave is then always the later one.
