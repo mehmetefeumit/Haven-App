@@ -6,16 +6,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use cgka_engine::ManualConvergenceClock;
 use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
 use cgka_traits::engine::SendIntent;
 use cgka_traits::{SystemWallClock, Timestamp, TransportEndpoint, WallClock};
 use marmot_session::MonotonicClock;
-use nostr::prelude::{EventId, Kind};
+use nostr::prelude::{EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag};
 
 use super::{EngineProcessor, EventBus, LiveDriver};
 use crate::circle::CircleManager;
-use crate::nostr::mls::host_tests::{found, Beside, Clocks, Party, CIRCLE};
+use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
 use crate::nostr::mls::{accept_welcome, ready_to_publish};
 use crate::relay::fanout::{
@@ -119,6 +121,7 @@ impl Watched {
             match answer {
                 Answer::Takes => Verdict::Keep,
                 Answer::Refuses(text) => Verdict::Refuse(text.to_owned()),
+                Answer::Silent => Verdict::HangUp,
             }
         });
     }
@@ -143,6 +146,8 @@ impl Watched {
 enum Answer {
     Takes,
     Refuses(&'static str),
+    /// Takes the frame and never answers for it.
+    Silent,
 }
 
 const REFUSALS: [Answer; 2] = [
@@ -298,6 +303,16 @@ impl Device {
         self.time.pass(Duration::from_secs(3));
     }
 
+    /// Takes in an event of the circle's that this device cannot open.
+    async fn takes_in_an_unread_event(&self) {
+        let event = EventBuilder::new(Kind::MlsGroupMessage, STANDARD.encode([7; 600]))
+            .tags(vec![Tag::custom("h", [hex::encode(CIRCLE)])])
+            .custom_created_at(nostr::prelude::Timestamp::from(self.time.now().0))
+            .finalize(&Keys::generate())
+            .expect("signs");
+        let _ = self.processor.process_group_event(&event, &CIRCLE).await;
+    }
+
     /// One location tick in a hold of `mode`: what held it, if anything did.
     async fn locate(&self, mode: DriveMode) -> SendHeld {
         let fix = MarmotAppEvent::new(
@@ -332,6 +347,40 @@ impl Device {
             }
             self.processor.drive_due().await;
         }
+    }
+
+    /// The drive task's wakes until `within` has passed: a drive for each
+    /// request at once, and one when the last drive's own timer fires.
+    /// Panics past `most` drives.
+    async fn drives_within(&self, within: Duration, most: usize) -> usize {
+        let parts = self.processor.for_test();
+        let ends = self.time.elapsed() + within;
+        let mut drives = 0;
+        loop {
+            if !parts.drive_was_requested() {
+                let Some(wait) = parts.drive_due_in() else {
+                    break;
+                };
+                if self.time.elapsed() + wait > ends {
+                    break;
+                }
+                self.time.pass(wait);
+            }
+            self.processor.drive_due().await;
+            drives += 1;
+            assert!(drives <= most, "more drives than the schedule has due");
+        }
+        drives
+    }
+
+    /// Removes the third member as the user asks for it.
+    async fn removes_a_member(&self) -> EvolutionStatus {
+        let mut drive = self.me.host.drive().await.expect("a hold");
+        self.publishing()
+            .remove_members(&mut drive, &self.group, vec![self.leaver.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"))
+            .status
     }
 
     /// Whether the member who left is still listed.
@@ -501,4 +550,126 @@ async fn a_leave_waits_for_no_relay_that_refused_a_joiners_self_update() {
         each_was_offered_one_more(&device, &before);
         assert_eq!(left.status, LeaveStatus::Pending);
     }
+}
+
+/// While a relay leaves a change unanswered, the live plane drives when the
+/// record's schedule has that relay due, not again as each drive ends: an
+/// hour holds as many drives as sends, whether or not another relay took it.
+#[tokio::test]
+async fn an_unanswered_change_is_driven_when_its_relay_is_due_and_not_between() {
+    for (second, made) in [
+        (Answer::Silent, EvolutionStatus::Unresolved),
+        (Answer::Takes, EvolutionStatus::Confirmed),
+    ] {
+        let device = Device::new(true).await;
+        device.relays[0].answers(Answer::Silent);
+        device.relays[1].answers(second);
+        device.processor.set_background_burst(false);
+        assert!(device.removes_a_member().await == made, "premise");
+
+        device.processor.request_drive();
+        let drives = device.drives_within(Duration::from_hours(1), 8).await;
+        let sent = device.relays[0].changes().len();
+        assert!(sent >= 6, "the unanswered relay is still asked");
+        assert!(drives <= sent + 1, "a drive with no relay due");
+    }
+}
+
+/// A relay that asks for a slower pace leaves the change waiting to be tried
+/// at the schedule's shortest spacing, never back to back.
+#[tokio::test]
+async fn a_change_a_relay_asks_to_slow_down_is_driven_no_faster_than_the_floor() {
+    let device = Device::new(true).await;
+    device.relays_answer(Answer::Refuses("rate-limited: slow down"));
+    device.processor.set_background_burst(false);
+    assert!(
+        device.removes_a_member().await == EvolutionStatus::Unresolved,
+        "premise"
+    );
+    device.processor.request_drive();
+    device.drives_within(Duration::from_mins(10), 121).await;
+    assert!(device.relays[0].changes().len() > 1, "it is asked again");
+}
+
+/// A commit the device makes while it takes an event in is driven again at
+/// once, and one a relay then acknowledges is followed by the Welcome it
+/// owes with no wake but the schedule's.
+#[tokio::test]
+async fn a_send_owed_after_a_receive_or_an_acknowledgement_is_still_made() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(Answer::Silent);
+    device.processor.set_background_burst(false);
+    let _ = device.processor.for_test().drive_was_requested();
+    device.takes_in_an_unread_event().await;
+    assert!(
+        device.relays.iter().all(|r| r.changes().len() == 1),
+        "premise: the removal was made and sent as the event was taken in"
+    );
+    assert!(
+        device.processor.for_test().drive_was_requested(),
+        "nothing drives what the receive left owed"
+    );
+
+    let device = Device::new(true).await;
+    device.relays_answer(Answer::Silent);
+    device.processor.set_background_burst(false);
+    let (invitee, inbox) = (device.time.party(), ScriptedRelay::start());
+    let package = key_package(&invitee, &inbox).await;
+    let named = vec![(invitee.id(), package, endpoints(&[&inbox]))];
+    let mut drive = device.me.host.drive().await.expect("a hold");
+    let made = device
+        .publishing()
+        .add_members(&mut drive, &device.group, named)
+        .await
+        .unwrap_or_else(|_| panic!("the invite is asked"));
+    drop(drive);
+    assert!(made.status == EvolutionStatus::Unresolved, "premise");
+    assert!(inbox.published().is_empty(), "premise");
+    device.relays_answer(Answer::Takes);
+    device.processor.request_drive();
+    device.drives_within(Duration::from_mins(2), 8).await;
+    assert!(inbox.published().len() == 1, "the Welcome never left");
+}
+
+/// A drive one circle's relays used the whole time of goes on to the others
+/// at once: a circle waits for no other's schedule.
+#[tokio::test]
+async fn a_drive_that_ran_out_of_time_goes_on_to_the_circles_it_did_not_reach() {
+    let device = Device::new(true).await;
+    let other = Watched::new();
+    let second = found_at(&device.me, [0x5e; 32], &[&other.relay], vec![]).await;
+    device.relays_answer(Answer::Silent);
+    other.answers(Answer::Silent);
+    let mut drive = device.me.host.drive().await.expect("a hold");
+    for group_id in [device.group.clone(), second] {
+        let sent = drive.send(SendIntent::SelfUpdate { group_id }).await;
+        assert!(matches!(sent, Ok(Ok(_))), "premise: a change is made");
+    }
+    drop(drive);
+    device.time.pass(Duration::from_mins(5));
+
+    // Each send takes all the time a drive has.
+    for relay in [&device.relays[0], &other] {
+        let (time, changes) = (Arc::clone(&device.time), Arc::clone(&relay.changes));
+        relay.relay.on_publish(move |event| {
+            time.pass(Duration::from_mins(2));
+            changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(event.id);
+            Verdict::HangUp
+        });
+    }
+    device.processor.set_background_burst(false);
+    let _ = device.processor.for_test().drive_was_requested();
+    device.processor.drive_due().await;
+    let sent = || device.relays[0].changes().len() + other.changes().len();
+    assert!(sent() == 3, "premise: one circle's change was sent again");
+    assert!(
+        device.processor.for_test().drive_was_requested(),
+        "the other circle waits for this one's schedule"
+    );
+    device.processor.drive_due().await;
+    assert!(sent() == 4, "the other circle's change was not sent");
 }

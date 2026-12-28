@@ -1574,18 +1574,30 @@ impl EngineProcessor {
     /// The rotation gate (`circle::rotation`) is fed the AUTHENTICATED batch,
     /// never the raw kind-445: an event the engine rejected is mintable by any
     /// observer of the circle's public `#h`.
+    ///
+    /// What the hold left owed a send asks for a drive, which reads MDK's
+    /// schedule for it. A drive takes its own batch in by
+    /// [`Self::take_in_events`]: asking here for the next, it would run back
+    /// to back while a relay stays due.
     async fn take_in(
         &self,
         effects: &AccountDeviceEffects,
         event_created_at_secs: i64,
     ) -> Option<DirectoryReconcile> {
-        // What the runtime keeps owed a send is the drive's to come back for,
-        // when MDK's schedule says it is due ([`Self::drive_due_again`]).
         if self.driver.is_some()
             && !(effects.fanout.is_empty() && effects.unresolved_publishes.is_empty())
         {
             self.request_drive();
         }
+        self.take_in_events(effects, event_created_at_secs).await
+    }
+
+    /// [`Self::take_in`], asking for no drive.
+    async fn take_in_events(
+        &self,
+        effects: &AccountDeviceEffects,
+        event_created_at_secs: i64,
+    ) -> Option<DirectoryReconcile> {
         if effects.events.is_empty() {
             return None;
         }
@@ -2005,7 +2017,7 @@ impl EngineProcessor {
         // ends the pass before its hold begins, and the wait is no call that
         // may send.
         let mut sending = None;
-        let (owed, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
+        let (owed, cut, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
             self.circle.recover_open_outputs().await;
             let Ok(mut drive) = host
                 .drive_with(|| {
@@ -2019,7 +2031,7 @@ impl EngineProcessor {
             let mut owed = begin_hold(&mut drive, host, state).await;
             drop(sending);
             state.seed_stall_from_retained(&mut drive);
-            let advanced = self
+            let (advanced, cut) = self
                 .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
                 .await;
             let sending = self.in_flight.count();
@@ -2034,7 +2046,7 @@ impl EngineProcessor {
             }
             drop(sending);
             let (retry, complaint) = drive_ended(&mut drive, host, &advanced);
-            (owed, retry, complaint)
+            (owed, cut, retry, complaint)
         } else {
             let Ok(mut rx) = host
                 .receive_with(|| {
@@ -2047,11 +2059,11 @@ impl EngineProcessor {
             };
             let mut owed = begin_hold(&mut rx, host, state).await;
             drop(sending);
-            let advanced = self
+            let (advanced, cut) = self
                 .drive_circles(&mut rx, &leash, clock, deadline_ms, &mut owed)
                 .await;
             let (retry, complaint) = drive_ended(&mut rx, host, &advanced);
-            (owed, retry, complaint)
+            (owed, cut, retry, complaint)
         };
         // The live plane has no caller to answer: its evidence goes on the
         // bus, where the clock check reads it.
@@ -2062,23 +2074,35 @@ impl EngineProcessor {
         self.note_commits(&owed);
         // A drive has no source event: the local clock, as for the session's
         // open-time advance.
-        let directory = self.take_in(&owed, now_secs()).await;
+        let directory = self.take_in_events(&owed, now_secs()).await;
         self.reconcile(directory).await;
         *self
             .drive_retry_after_ms
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = retry_after_ms;
-        // A hint of zero says a fanout fell due as the pass ended: the
-        // plane's next wake takes it up, and a timer armed on it would spin.
+        // A send this pass left owed is come back for no sooner than the
+        // floor, due already or with no instant of its own. A hint of zero
+        // for one it did not touch waits for the plane's next wake: nothing
+        // says a drive could send it.
+        let still_owed = !owed.unresolved_publishes.is_empty()
+            || owed.fanout.iter().any(|sent| sent.outstanding_targets > 0);
+        let wait_ms = retry_after_ms
+            .filter(|wait| *wait > 0)
+            .or_else(|| still_owed.then_some(0));
         *self
             .drive_due_at_ms
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            retry_after_ms.filter(|wait| *wait > 0).map(|wait| {
-                clock
-                    .now_ms()
-                    .saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))
-            });
+            .unwrap_or_else(PoisonError::into_inner) = wait_ms.map(|wait| {
+            clock
+                .now_ms()
+                .saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))
+        });
+        // The circles the deadline kept this pass from have no hint here, and
+        // the sends that took its time are not due again: the next pass
+        // reaches further.
+        if cut && still_owed {
+            self.request_drive();
+        }
     }
 
     /// The drive a background burst's open runs first (K1.4): every circle
@@ -2121,7 +2145,7 @@ impl EngineProcessor {
         if host.gate().mode() == Some(DriveMode::Full) {
             state.seed_stall_from_retained(&mut drive);
         }
-        let advanced = self
+        let (advanced, _) = self
             .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
             .await;
         let (_, complaint) = drive_ended(&mut drive, host, &advanced);
@@ -2230,7 +2254,8 @@ impl EngineProcessor {
     /// Advances each circle `rx` holds, one at a time, while the lifecycle
     /// the pass began in stands, the hold is not cut short and `deadline_ms`
     /// has not come, folding what
-    /// each advance hands back into `owed`; returns the circles advanced.
+    /// each advance hands back into `owed`; returns the circles advanced, and
+    /// whether the deadline came before the rest.
     async fn drive_circles(
         &self,
         rx: &mut Receive<'_>,
@@ -2238,13 +2263,15 @@ impl EngineProcessor {
         clock: &dyn FanoutClock,
         deadline_ms: u64,
         owed: &mut AccountDeviceEffects,
-    ) -> Vec<GroupId> {
+    ) -> (Vec<GroupId>, bool) {
         let host = self.host();
         let state = self.receive_state();
         let groups = rx.live_group_ids().unwrap_or_default();
         let mut advanced = Vec::with_capacity(groups.len());
+        let mut cut = false;
         for group in groups {
             if clock.now_ms() >= deadline_ms {
+                cut = true;
                 break;
             }
             let sending = self.in_flight.count();
@@ -2263,7 +2290,7 @@ impl EngineProcessor {
             drop(sending);
             advanced.push(group);
         }
-        advanced
+        (advanced, cut)
     }
 
     /// Completes when the last drive's own hint falls due on the driver's
@@ -2916,6 +2943,19 @@ impl SessionsPart<'_> {
         futures::FutureExt::now_or_never(self.0.drive_requested()).is_some()
     }
 
+    /// How long until the last drive's own timer fires
+    /// ([`EngineProcessor::drive_due_again`]); `None` when it armed none.
+    #[must_use]
+    pub fn drive_due_in(&self) -> Option<Duration> {
+        let at_ms = (*self
+            .0
+            .drive_due_at_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))?;
+        let now_ms = self.0.driver.as_ref()?.clock.now_ms();
+        Some(Duration::from_millis(at_ms.saturating_sub(now_ms)))
+    }
+
     /// As the session's drive task, asked.
     pub fn owe_come_back(&self) {
         self.0.owe_come_back();
@@ -3511,7 +3551,7 @@ mod tests {
         let (_sending, mut rx, mut owed) =
             processor.hold(DriveMode::FinishOnly).await.expect("a hold");
         let standing = StandsFor(AtomicUsize::new(usize::MAX));
-        let mut advanced = processor
+        let (mut advanced, _) = processor
             .drive_circles(&mut rx, &standing, &clock, u64::MAX, &mut owed)
             .await;
         advanced.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
@@ -3527,6 +3567,7 @@ mod tests {
             processor
                 .drive_circles(&mut rx, &ends_after_one, &clock, u64::MAX, &mut owed)
                 .await
+                .0
                 .len(),
             1,
             "a circle was begun after the lifecycle the pass began in had ended"
@@ -3536,6 +3577,7 @@ mod tests {
             processor
                 .drive_circles(&mut rx, &standing, &clock, 0, &mut owed)
                 .await
+                .0
                 .is_empty(),
             "a circle was begun past the pass's deadline"
         );
