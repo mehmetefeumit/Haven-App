@@ -46,7 +46,9 @@ readonly STEP='      - name: Check that both simulator architectures were built
           for f in haven/build/ios/Debug-iphonesimulator/rust_lib_haven/librust_lib_haven.a \
                    "${app}/Frameworks/rust_lib_haven.framework/rust_lib_haven" \
                    "${app}/Runner" "${app}/Runner.debug.dylib"; do
-            lipo "${f}" -verify_arch arm64 x86_64 \
+            archs=" $(lipo -archs "${f}" || true) "
+            echo "${f}:${archs}"
+            [[ "${archs}" == *" arm64 "* && "${archs}" == *" x86_64 "* ]] \
               || { echo "::error::${f##*/} is missing, or was not built for both arm64 and x86_64"; exit 1; }
           done'
 
@@ -164,7 +166,7 @@ a step that sets it for the rest of the profile job|A3|e2e-profile.yml|{ print; 
 the variable in a job that builds for no simulator|A3|audit.yml|{ print; if (/^    runs-on:/ && !n++) print "    env:\n      FLUTTER_XCODE_ARCHS: arm64" }
 no architecture check|A4|e2e-profile.yml|/name: Check that both simulator/ { off = 1; next } off && /^      - / { off = 0 } !off
 a check that is allowed to fail|A4|e2e-profile.yml|{ print; if (/name: Check that both simulator/) print "        continue-on-error: true" }
-a check for arm64 alone|A4|e2e-profile.yml|{ sub(/-verify_arch arm64 x86_64/, "-verify_arch arm64"); print }
+a check for arm64 alone|A4|e2e-profile.yml|{ sub(/ && "[$][{]archs[}]" == [*]" x86_64 "[*]/, ""); print }
 a check with no build before it|A4|e2e-profile.yml|{ sub(/prebuild-ios-app[.]sh/, "boot-ios-sim.sh"); print }
 a check after the drive|A4|e2e-profile.yml|{ print; if (/^  e2e_profile_ios:/) on = 1; if (on && /prebuild-ios-app[.]sh/) print "      - run: bash tooling/e2e/ci/run-ios-sim-scenario.sh x" }
 no architecture check in the batch|A4|e2e-ios-batches.yml|/name: Check that both simulator/ { off = 1; next } off && /^      - / { off = 0 } !off
@@ -177,16 +179,18 @@ ROWS
   local -a files=(haven/build/ios/Debug-iphonesimulator/rust_lib_haven/librust_lib_haven.a
     "${app}/Frameworks/rust_lib_haven.framework/rust_lib_haven" "${app}/Runner" "${app}/Runner.debug.dylib")
   mkdir -p "${tmp}/bin" "${tmp}/${files[0]%/*}" "${tmp}/${files[1]%/*}"
-  printf '%s\n' '#!/usr/bin/env bash' '[[ "$2" == -verify_arch ]] || exit 9' 'have=" $(cat "$1") " || exit 1' \
-    'shift 2' 'for a in "$@"; do [[ "${have}" == *" ${a} "* ]] || exit 1; done' > "${tmp}/bin/lipo"
+  printf '%s\n' '#!/usr/bin/env bash' '[[ $# == 2 && "$1" == -archs ]] || exit 9' 'cat "$2"' > "${tmp}/bin/lipo"
   chmod +x "${tmp}/bin/lipo"
   run_step() { (cd "${tmp}" && PATH="${tmp}/bin:${PATH}" bash -e -c "$(sed -n '3,$p' <<<"${STEP}")" >/dev/null 2>&1); }
   whole() { local f; for f in "${files[@]}"; do echo "arm64 x86_64" > "${tmp}/${f}"; done; }
   whole; got=0; run_step || got=$?
   result "the step passes on four files of both architectures" "${got}"
   got=0
-  for file in "${files[@]}"; do whole; echo arm64 > "${tmp}/${file}"; ! run_step || got=1; done
-  result "the step fails when any one file holds arm64 alone" "${got}"
+  for file in "${files[@]}"; do
+    whole; echo arm64 > "${tmp}/${file}"; ! run_step || got=1
+    whole; echo x86_64 > "${tmp}/${file}"; ! run_step || got=1
+  done
+  result "the step fails when any one file holds one architecture alone" "${got}"
   got=0
   for file in "${files[@]}"; do whole; rm "${tmp:?}/${file}"; ! run_step || got=1; done
   result "the step fails when any one file is missing" "${got}"
