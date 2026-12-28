@@ -5896,6 +5896,8 @@ impl CircleManager {
         else {
             return Ok(RepairOutcome::Refused);
         };
+        // The user asked: no wait from an earlier refusal stands before it.
+        self.host.gate().end_commit_wait(group);
         // In the hold: no pass completes the obligation before its id is
         // kept.
         self.storage
@@ -6390,6 +6392,22 @@ impl CircleManager {
             Arc::new(RelayManager::new()),
             host,
         )
+    }
+
+    /// Keeps a row for `group`, a circle the host already holds.
+    #[cfg(test)]
+    pub(crate) fn keep_circle_for_test(&self, group: &GroupId, routing_id: [u8; 32]) {
+        self.storage
+            .save_circle(&Circle {
+                mls_group_id: group.clone(),
+                nostr_group_id: routing_id,
+                display_name: "Test".to_owned(),
+                circle_type: CircleType::LocationSharing,
+                relays: Vec::new(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .expect("the row is kept");
     }
 }
 

@@ -236,16 +236,19 @@ fn startable(obligation: &MaintenanceObligation, now: Timestamp) -> bool {
     }
 }
 
-/// The order MDK's pass reaches the obligations in.
-fn pass_order(obligation: &MaintenanceObligation) -> (u32, u8, Timestamp, Timestamp) {
-    let priority = match obligation.trigger {
+const fn trigger_rank(trigger: MaintenanceTrigger) -> u8 {
+    match trigger {
         MaintenanceTrigger::Manual => 0,
         MaintenanceTrigger::PostJoin => 1,
         MaintenanceTrigger::Periodic => 2,
-    };
+    }
+}
+
+/// The order MDK's pass reaches the obligations in.
+fn pass_order(obligation: &MaintenanceObligation) -> (u32, u8, Timestamp, Timestamp) {
     (
         obligation.attempt_count,
-        priority,
+        trigger_rank(obligation.trigger),
         obligation.not_before.unwrap_or(obligation.created_at),
         obligation.created_at,
     )
@@ -651,6 +654,11 @@ impl Drive<'_> {
         let slot = spaced.slot.as_ref().map(|slot| &slot.group);
         let before = slot.map(|slot| self.self_update_mark(slot));
         let held = [spaced.held, spaced.removal_unsent].concat();
+        let _users = spaced
+            .slot
+            .as_ref()
+            .filter(|slot| slot.rank == trigger_rank(MaintenanceTrigger::Manual))
+            .map(|slot| self.host().gate().users_pass(slot.group.clone()));
         let ran = self.run_due_maintenance_holding(&held).await;
         if let (Some(slot), Some(before)) = (&spaced.slot, before) {
             let moved = self.self_update_mark(&slot.group) != before;

@@ -16,13 +16,14 @@ use marmot_session::MonotonicClock;
 use nostr::prelude::{EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag};
 
 use super::{EngineProcessor, EventBus, LiveDriver};
-use crate::circle::CircleManager;
+use crate::circle::{CircleManager, RepairOutcome};
 use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
-use crate::nostr::mls::{accept_welcome, ready_to_publish};
+use crate::nostr::mls::{accept_welcome, ready_to_publish, send_location};
 use crate::relay::fanout::{
     EvolutionStatus, FanoutClock, LeaveStatus, LocationSeal, Publishing, SendHeld,
 };
+use crate::relay::retick::next_receive_retick;
 use crate::relay::runtime_transport::{CircleRoute, DriveMode};
 use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
 use crate::relay::verified::VerifiedEvent;
@@ -150,6 +151,28 @@ enum Answer {
     Silent,
 }
 
+/// What a device takes in while its circle's changes are refused.
+#[derive(Clone, Copy)]
+enum Driven {
+    /// Nothing, in front of the user.
+    Idle,
+    /// A peer's location every so many seconds.
+    Peers(usize),
+    /// An event it cannot open every so many seconds.
+    Unread(usize),
+    /// Nothing, in background bursts that may send.
+    Bursts,
+}
+
+/// Seven changes a relay in the first hour and two in each later one: what a
+/// wait of a minute, doubling to an hour, allows.
+fn paced(offered: &[[usize; 2]]) -> bool {
+    offered
+        .iter()
+        .enumerate()
+        .all(|(hour, relays)| relays.iter().all(|n| *n <= if hour == 0 { 7 } else { 2 }))
+}
+
 const REFUSALS: [Answer; 2] = [
     Answer::Refuses("blocked: not here"),
     Answer::Refuses("auth-required: members only"),
@@ -201,8 +224,8 @@ struct Device {
     time: Arc<Time>,
     me: Party,
     leaver: Party,
-    /// Kept: the circle's third member.
-    _peer: Party,
+    /// The circle's third member.
+    peer: Party,
     manager: Arc<CircleManager>,
     processor: EngineProcessor,
     relays: [Watched; 2],
@@ -257,7 +280,7 @@ impl Device {
             time,
             me,
             leaver,
-            _peer: peer,
+            peer,
             manager,
             processor,
             relays,
@@ -313,21 +336,25 @@ impl Device {
         let _ = self.processor.process_group_event(&event, &CIRCLE).await;
     }
 
-    /// One location tick in a hold of `mode`: what held it, if anything did.
-    async fn locate(&self, mode: DriveMode) -> SendHeld {
-        let fix = MarmotAppEvent::new(
-            self.me.hex(),
+    /// A location of `author`'s.
+    fn fix(&self, author: &Party) -> Vec<u8> {
+        MarmotAppEvent::new(
+            author.hex(),
             self.time.now().0,
             MARMOT_APP_EVENT_KIND_CHAT,
             vec![],
             "a fix".to_owned(),
         )
         .encode()
-        .expect("a payload");
+        .expect("a payload")
+    }
+
+    /// One location tick in a hold of `mode`: what held it, if anything did.
+    async fn locate(&self, mode: DriveMode) -> SendHeld {
         let mut rx = self.me.host.receive(mode).await.expect("a hold");
         let outcome = self
             .publishing()
-            .seal_location(&mut rx, &self.group, fix, 0)
+            .seal_location(&mut rx, &self.group, self.fix(&self.me), 0)
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         drop(rx);
@@ -371,6 +398,72 @@ impl Device {
             assert!(drives <= most, "more drives than the schedule has due");
         }
         drives
+    }
+
+    /// Time on by `minutes`, driven as `how` says, a location every two minutes
+    /// and the app's resume every fifteen: the changes each relay was offered
+    /// in each hour.
+    async fn offered_by_hour(&self, how: Driven, minutes: usize) -> Vec<[usize; 2]> {
+        const STEP: Duration = Duration::from_secs(10);
+        self.processor.set_background_burst(false);
+        let mut offered = vec![[0; 2]; minutes.div_ceil(60)];
+        for step in 0..minutes * 6 {
+            let before = self.changes().map(|changes| changes.len());
+            let every = |secs: usize| step % (secs / 10) == 0;
+            match how {
+                Driven::Unread(secs) if every(secs) => self.takes_in_an_unread_event().await,
+                Driven::Peers(secs) if every(secs) => self.takes_in_a_peers_location().await,
+                _ => {}
+            }
+            if every(120) {
+                if matches!(how, Driven::Bursts) {
+                    self.burst(true).await;
+                } else {
+                    self.locate(DriveMode::Full).await;
+                }
+            }
+            if every(900) && !matches!(how, Driven::Bursts) {
+                self.processor.request_drive();
+                let mut drive = self.me.host.drive().await.expect("a hold");
+                let _ = self.publishing().resume(&mut drive).await;
+            }
+            self.drives().await;
+            for (relay, changes) in self.changes().iter().enumerate() {
+                offered[step / 360][relay] += changes.len() - before[relay];
+            }
+            self.time.pass(STEP);
+        }
+        offered
+    }
+
+    /// Takes in a location a peer sealed.
+    async fn takes_in_a_peers_location(&self) {
+        let relay = ScriptedRelay::start();
+        route(&self.peer, &self.group, &[&relay]);
+        let mut rx = self
+            .peer
+            .host
+            .receive(DriveMode::Full)
+            .await
+            .expect("a hold");
+        let fix = self.fix(&self.peer);
+        let sent = send_location(&mut rx, &self.peer.host, CIRCLE, &self.group, fix).await;
+        assert!(matches!(sent, Ok(Ok(_))), "the peer's location is sealed");
+        drop(rx);
+        let event = relay.published().remove(0);
+        let _ = self.processor.process_group_event(&event, &CIRCLE).await;
+    }
+
+    /// A self-update no user asked for, of `group`.
+    async fn updates_itself(&self, group: &GroupId) {
+        let mut drive = self.me.host.drive().await.expect("a hold");
+        let asked = drive
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        drop(drive);
+        assert!(matches!(asked, Ok(Ok(_))), "the self-update is asked");
     }
 
     /// Removes the third member as the user asks for it.
@@ -672,4 +765,153 @@ async fn a_drive_that_ran_out_of_time_goes_on_to_the_circles_it_did_not_reach() 
     );
     device.processor.drive_due().await;
     assert!(sent() == 4, "the other circle's change was not sent");
+}
+
+/// While every relay refuses the removal of a member who left, each is
+/// offered it at most seven times in the first hour and twice in each later
+/// one, whatever the device takes in meanwhile, in front and in bursts.
+async fn a_refused_removal_is_paced(how: Driven, minutes: usize) {
+    for answer in REFUSALS {
+        let device = Device::new(true).await;
+        device.owes_an_eviction().await;
+        device.relays_answer(answer);
+        let offered = device.offered_by_hour(how, minutes).await;
+        assert!(paced(&offered), "a refused removal was offered too often");
+        assert!(
+            offered[0].iter().all(|n| *n >= 5),
+            "the removal is still tried"
+        );
+        assert!(device.still_lists_the_leaver().await, "premise");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_removal_is_paced_while_nothing_arrives() {
+    a_refused_removal_is_paced(Driven::Idle, 180).await;
+}
+
+#[tokio::test]
+async fn a_refused_removal_is_paced_while_peers_share() {
+    a_refused_removal_is_paced(Driven::Peers(60), 180).await;
+}
+
+#[tokio::test]
+async fn a_refused_removal_is_paced_while_unread_events_arrive() {
+    a_refused_removal_is_paced(Driven::Unread(60), 120).await;
+}
+
+#[tokio::test]
+async fn a_refused_removal_is_paced_while_unread_events_arrive_often() {
+    a_refused_removal_is_paced(Driven::Unread(10), 20).await;
+}
+
+#[tokio::test]
+async fn a_refused_removal_is_paced_in_background_bursts() {
+    a_refused_removal_is_paced(Driven::Bursts, 180).await;
+}
+
+/// No receive waits for a removal the wait would not let out: reading on, it
+/// keeps pace with what arrives. Once the wait has ended, one does.
+#[tokio::test]
+async fn a_receive_waits_for_no_removal_the_wait_holds_back() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(REFUSALS[0]);
+    device.locate(DriveMode::Full).await;
+    assert!(
+        device.changes().iter().all(|offered| offered.len() == 1),
+        "premise: refused"
+    );
+    for (wait, comes_back) in [(3, false), (60, true)] {
+        device.time.pass(Duration::from_secs(wait));
+        let host = &device.me.host;
+        let mut rx = host.receive(DriveMode::Full).await.expect("a hold");
+        let advanced = [device.group.clone()];
+        let (owing, _) = next_receive_retick(&mut rx, host, &advanced, vec![]);
+        drop(rx);
+        assert!(owing.is_empty() != comes_back, "after {wait} s more");
+    }
+}
+
+/// The wait is one circle's: a change of another circle on the same relays is
+/// offered while the first one's removal waits.
+#[tokio::test]
+async fn a_circles_wait_after_a_refusal_holds_no_other_circle() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    let relays = [&device.relays[0].relay, &device.relays[1].relay];
+    let other = found_at(&device.me, [0x5e; 32], &relays, vec![]).await;
+    device.relays_answer(REFUSALS[0]);
+    device.locate(DriveMode::Full).await;
+    let before = device.changes();
+    assert!(before.iter().all(|b| b.len() == 1), "premise: refused");
+
+    device.updates_itself(&other).await;
+    each_was_offered_one_more(&device, &before);
+    let before = device.changes();
+    device.time.pass(Duration::from_secs(30));
+    device.locate(DriveMode::Full).await;
+    assert!(
+        device.changes() == before,
+        "control: the first circle waits"
+    );
+}
+
+/// An acknowledgement ends the wait whatever length it had: the next refusal
+/// begins again at one minute.
+#[tokio::test]
+async fn an_acknowledged_change_begins_the_wait_after_a_refusal_anew() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(REFUSALS[0]);
+    let _ = device.offered_by_hour(Driven::Idle, 60).await;
+    device.relays_answer(Answer::Takes);
+    device.time.pass(Duration::from_hours(1));
+    device.locate(DriveMode::Full).await;
+    assert!(!device.still_lists_the_leaver().await, "premise: taken");
+
+    device.relays_answer(REFUSALS[0]);
+    let group = device.group.clone();
+    for (wait, offered) in [(0, true), (59, false), (2, true), (61, false), (60, true)] {
+        device.time.pass(Duration::from_secs(wait));
+        let before = device.changes();
+        device.updates_itself(&group).await;
+        if offered {
+            each_was_offered_one_more(&device, &before);
+        } else {
+            assert!(device.changes() == before, "offered inside the wait");
+        }
+    }
+}
+
+/// A repair the user asks for ends the wait an earlier refusal began: the
+/// circle's self-update is offered at the next pass, not at the wait's end.
+#[tokio::test]
+async fn a_repair_the_user_asks_for_does_not_wait_for_an_earlier_refusal() {
+    let device = Device::new(false).await;
+    device.manager.keep_circle_for_test(&device.group, CIRCLE);
+    device.relays_answer(REFUSALS[0]);
+    device.me.host.mark_caught_up(&device.group);
+    let _ = device.offered_by_hour(Driven::Idle, 60).await;
+    for _ in 0..60 {
+        if device.me.host.gate().commit_wait(&device.group).is_some() {
+            break;
+        }
+        device.time.pass(Duration::from_mins(1));
+        device.processor.drive_due().await;
+    }
+    let before = device.changes();
+    assert!(before.iter().all(|b| !b.is_empty()), "premise: refused");
+    device.time.pass(Duration::from_secs(20));
+    device.processor.drive_due().await;
+    assert!(device.changes() == before, "premise: it waits");
+
+    let asked = device
+        .manager
+        .repair_epoch_rotation(&device.group, device.time.now().0 + 86_400)
+        .await;
+    assert!(matches!(asked, Ok(RepairOutcome::Scheduled)), "premise");
+    device.time.pass(Duration::from_secs(20));
+    device.processor.drive_due().await;
+    each_was_offered_one_more(&device, &before);
 }

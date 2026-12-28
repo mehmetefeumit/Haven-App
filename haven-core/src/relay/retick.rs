@@ -52,8 +52,9 @@ pub const RECEIVE_RETICK_HORIZON: Duration =
 ///
 /// A `SelfRemove` eviction's deadline counts only where the hold `rx` may
 /// stage it: a [`DriveMode::Full`] hold, of a circle whose routing no other
-/// client's collides with. Any other hold would wake for a commit it will not
-/// make.
+/// client's collides with and whose last one no relay has just refused
+/// (T-REFUSED-REMAKE). Any other hold would wake for a commit that is not
+/// sent.
 ///
 /// A hold that may not send re-ticks only a circle that still owes inbound
 /// work: MDK has no advance that leaves its queue of changes alone, and names
@@ -71,7 +72,8 @@ pub fn next_receive_retick(
     }
     let mut deadlines = Vec::with_capacity(advanced.len());
     for gid in advanced {
-        let commits = full && !routing_collided(host, gid);
+        let commits =
+            full && !routing_collided(host, gid) && host.gate().commit_wait(gid).is_none();
         if let Some(after) = receive_retick_after(rx, gid, commits) {
             deadlines.push(after);
             if !owing.contains(gid) {

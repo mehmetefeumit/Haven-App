@@ -32,8 +32,8 @@ use async_trait::async_trait;
 use cgka_traits::engine::SendIntent;
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{
-    EventSizeClass, EventSizeLimits, FanoutTargetStatus, GroupId, MemberId, MessageId,
-    MonotonicClock, OutboundFanout, OutboundFanoutStorage, OutboundIntentStorage,
+    EventSizeClass, EventSizeLimits, FanoutMlsState, FanoutTargetStatus, GroupId, MemberId,
+    MessageId, MonotonicClock, OutboundFanout, OutboundFanoutStorage, OutboundIntentStorage,
     QueuedOutboundIntent, StorageResult, SystemWallClock, Timestamp, TransportAccountActivation,
     TransportAdapter, TransportAdapterError, TransportDelivery, TransportEndpoint,
     TransportEndpointAckKind, TransportEndpointFailure, TransportEndpointFailureKind,
@@ -136,6 +136,20 @@ struct Window {
     ends_at: Option<Duration>,
 }
 
+/// What one circle's relays last said of its commits.
+struct RefusedCommit {
+    /// The commit they said it of.
+    id: Option<MessageId>,
+    /// The commits refused since one was acknowledged; none, once `id` was.
+    in_a_row: u32,
+    /// The uptime before which the engine's next one is not sent.
+    until: Duration,
+}
+
+/// How long the engine's next commit for a circle waits after the first
+/// refusal, doubling to [`RETRY_MAX`].
+const REFUSED_COMMIT_BASE: Duration = Duration::from_mins(1);
+
 /// How a commit was let go during the hold in progress.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LetGo {
@@ -224,6 +238,12 @@ pub struct PublishGate {
     /// says it will be refused again. Kept across holds until the fold that
     /// settles each forgets it; at most one per queued change.
     refused_drains: Mutex<HashMap<MessageId, GroupId>>,
+    /// The circles whose engine-made commit a relay refused since the last
+    /// acknowledgement of one of theirs. Kept across holds; memory only, as
+    /// the auth wall is: the first after a restart learns it again.
+    refused_commits: Mutex<HashMap<GroupId, RefusedCommit>>,
+    /// The circle whose repair, the user's, the pass in progress makes.
+    users_pass: Mutex<Option<GroupId>>,
     tally: Mutex<CallTally>,
     /// Kept across holds: the last answer stands until the next.
     maintenance_stopped: Mutex<Option<MaintenanceStopped>>,
@@ -255,6 +275,8 @@ impl PublishGate {
             location: Mutex::new(None),
             cleared: Mutex::new(HashMap::new()),
             refused_drains: Mutex::new(HashMap::new()),
+            refused_commits: Mutex::new(HashMap::new()),
+            users_pass: Mutex::new(None),
             tally: Mutex::new(CallTally::default()),
             maintenance_stopped: Mutex::new(None),
         })
@@ -441,6 +463,76 @@ impl PublishGate {
         locked(&self.refused_drains).remove(intent);
     }
 
+    /// The uptime at which the wait ends that a refusal of an engine-made
+    /// commit of `group` began; `None` when none runs (T-REFUSED-REMAKE).
+    ///
+    /// Until then no other commit the engine makes for the circle by itself
+    /// is sent. One the user asked for never waits.
+    #[must_use]
+    pub fn commit_wait(&self, group: &GroupId) -> Option<Duration> {
+        locked(&self.refused_commits)
+            .get(group)
+            .map(|refused| refused.until)
+            .filter(|until| self.uptime.elapsed() < *until)
+    }
+
+    /// Whether the commit `id` of `group` waits for [`Self::commit_wait`] to
+    /// end: never the one whose refusal began it, which the relays not asked
+    /// yet may still take.
+    fn waits_to_commit(&self, group: &GroupId, id: &MessageId) -> bool {
+        self.commit_wait(group).is_some()
+            && !self.is_users_pass(group)
+            && locked(&self.refused_commits)
+                .get(group)
+                .is_some_and(|refused| refused.id.as_ref() != Some(id))
+    }
+
+    /// Marks the pass about to run as making the repair the user asked for in
+    /// `group`, until the permit is dropped: its commit is recorded as the
+    /// engine's own, but neither waits for a refusal nor begins a wait.
+    #[must_use]
+    pub fn users_pass(self: &Arc<Self>, group: GroupId) -> UsersPassPermit {
+        *locked(&self.users_pass) = Some(group);
+        UsersPassPermit(Arc::clone(self))
+    }
+
+    fn is_users_pass(&self, group: &GroupId) -> bool {
+        locked(&self.users_pass).as_ref() == Some(group)
+    }
+
+    /// Ends the wait of `group`, if one runs: the user has asked for a
+    /// repair, which MDK merges into a self-update the circle already owes. A
+    /// refusal after it waits twice as long still.
+    pub fn end_commit_wait(&self, group: &GroupId) {
+        if let Some(refused) = locked(&self.refused_commits).get_mut(group) {
+            refused.until = Duration::ZERO;
+        }
+    }
+
+    /// Records what the relays said of the commit `id` of `group`: an
+    /// acknowledgement ends the wait, and a refusal of one the engine made
+    /// begins it from now, twice as long for each commit refused in a row.
+    // One update, under the lock from first read to last write.
+    #[allow(clippy::significant_drop_tightening)]
+    fn note_commit(&self, group: &GroupId, id: &MessageId, accepted: bool) {
+        let now = self.uptime.elapsed();
+        let mut refused = locked(&self.refused_commits);
+        let kept = refused.entry(group.clone()).or_insert(RefusedCommit {
+            id: None,
+            in_a_row: 0,
+            until: Duration::ZERO,
+        });
+        let told = kept.id.as_ref() == Some(id);
+        kept.id = Some(id.clone());
+        if accepted {
+            (kept.in_a_row, kept.until) = (0, Duration::ZERO);
+        } else if !told || kept.in_a_row > 0 {
+            // Each relay is asked, and answers, on its own.
+            kept.in_a_row = kept.in_a_row.saturating_add(u32::from(!told));
+            kept.until = now.saturating_add(doubling(REFUSED_COMMIT_BASE, kept.in_a_row - 1));
+        }
+    }
+
     fn location_for(&self, circle: &[u8]) -> Option<Arc<LocationSend>> {
         locked(&self.location)
             .as_ref()
@@ -474,6 +566,16 @@ pub struct PassPermit(Arc<PublishGate>);
 impl Drop for PassPermit {
     fn drop(&mut self) {
         self.0.maintenance.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The mark of a pass that makes the user's repair
+/// ([`PublishGate::users_pass`]); dropping it ends the mark.
+pub struct UsersPassPermit(Arc<PublishGate>);
+
+impl Drop for UsersPassPermit {
+    fn drop(&mut self) {
+        *locked(&self.0.users_pass) = None;
     }
 }
 
@@ -1309,6 +1411,33 @@ impl HavenAdapter {
         }
     }
 
+    /// Keeps what a relay said of the commit `id` for the wait of the
+    /// engine's next ([`PublishGate::note_commit`]).
+    fn note_commit_answer(
+        &self,
+        id: &MessageId,
+        accepted: bool,
+        failed: &[TransportEndpointFailure],
+    ) {
+        let refused = failed.iter().any(|failure| {
+            failure.kind == TransportEndpointFailureKind::TerminalRejected
+                && failure.rejection_category.is_some()
+        });
+        if !(accepted || refused) {
+            return;
+        }
+        if let Ok(Some(row)) = self.rows.fanout(id) {
+            // A refusal by a relay still owed a commit another acknowledged
+            // undoes nothing.
+            let undoes = matches!(row.mls_state(), FanoutMlsState::Pending(_));
+            if let Some(group) = row.group_id() {
+                if accepted || (undoes && !asked_for(&row) && !self.gate.is_users_pass(group)) {
+                    self.gate.note_commit(group, id, accepted);
+                }
+            }
+        }
+    }
+
     /// One answer per endpoint of `request`, in its order.
     async fn answers(&self, request: &TransportPublishRequest, commit: bool) -> Vec<Answer> {
         let endpoints = request.target.endpoints();
@@ -1422,9 +1551,11 @@ impl HavenAdapter {
         }
         let declined = || kept_back(Unsent::Declined);
         // Only a commit the engine staged by itself: a user's change is what
-        // re-tests the wall.
-        if self.relay.wall(endpoint) == Wall::Walled
-            && matches!(self.rows.fanout(id), Ok(Some(row)) if !commit_was_sent(&row) && !asked_for(&row))
+        // re-tests the wall, and waits for no earlier refusal (T-REFUSED-REMAKE).
+        if matches!(self.rows.fanout(id), Ok(Some(row)) if !commit_was_sent(&row)
+            && !asked_for(&row)
+            && (self.relay.wall(endpoint) == Wall::Walled
+                || row.group_id().is_some_and(|group| self.gate.waits_to_commit(group, id))))
         {
             return declined();
         }
@@ -1505,6 +1636,9 @@ impl HavenAdapter {
                     failure.kind = TransportEndpointFailureKind::PossiblyExposed;
                 }
             }
+        }
+        if commit {
+            self.note_commit_answer(&request.message.id, !accepted.is_empty(), &failed);
         }
         if commit
             && failed.iter().any(|failure| {
@@ -3354,6 +3488,86 @@ mod tests {
             RelayAnswer::NotSent
         );
         assert_eq!(relay.connections(), 0, "no relay was so much as dialled");
+    }
+
+    /// Each relay answers for a commit on its own: its refusals count once,
+    /// the wait running from the last, and once one relay has acknowledged it
+    /// no other's refusal of it begins a wait.
+    #[test]
+    fn one_commits_refusals_count_once_and_its_acknowledgement_outlasts_them() {
+        const MINUTE: Duration = Duration::from_mins(1);
+        let clock = manual();
+        let gate = PublishGate::closed(
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            Arc::new(SendsLatch::default()),
+        );
+        let (group, other) = (GroupId::new(vec![7; 32]), GroupId::new(vec![8; 32]));
+        let id = |n: u8| MessageId::new(vec![n; 32]);
+        let left = || {
+            gate.commit_wait(&group)
+                .map(|until| until.saturating_sub(clock.elapsed()))
+        };
+
+        gate.note_commit(&group, &id(1), false);
+        assert_eq!(left(), Some(MINUTE));
+        assert_eq!(gate.commit_wait(&other), None, "another circle waits");
+        clock.advance(Duration::from_secs(10));
+        gate.note_commit(&group, &id(1), false);
+        assert_eq!(left(), Some(MINUTE), "from the last answer, not twice it");
+        clock.advance(MINUTE);
+        assert_eq!(left(), None, "the wait has ended");
+
+        for (n, minutes) in (2..=9).zip([2, 4, 8, 16, 32, 60, 60, 60]) {
+            gate.note_commit(&group, &id(n), false);
+            assert_eq!(left(), Some(minutes * MINUTE));
+        }
+
+        gate.note_commit(&group, &id(10), true);
+        assert_eq!(left(), None, "an acknowledgement ends it");
+        gate.note_commit(&group, &id(10), false);
+        assert_eq!(left(), None, "another relay's refusal of what one took");
+        gate.note_commit(&group, &id(11), false);
+        assert_eq!(left(), Some(MINUTE), "it begins anew");
+    }
+
+    /// A refusal holds back the engine's next commit, not the refused one: a
+    /// relay not asked for it yet may still take it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_one_relay_refused_is_still_offered_to_the_next() {
+        let rig = rig();
+        let (refusing, taking) = (ScriptedRelay::start(), ScriptedRelay::start());
+        refusing.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
+        let engines = |event: &Event| {
+            store(
+                &rig,
+                staged(&to_circle(event, &[refusing.url(), taking.url()])),
+            );
+        };
+        let (first, next) = (change_event(&rig), change_event(&rig));
+        engines(&first);
+        engines(&next);
+
+        let refused = to_circle(&first, &[refusing.url()]);
+        assert_eq!(
+            failure(rig.adapter.publish_commit(refused).await).kind,
+            TransportEndpointFailureKind::TerminalRejected
+        );
+        let kept_back = |event: &Event| {
+            let asked = to_circle(event, &[taking.url()]);
+            rig.adapter
+                .refusal_at(&asked.message, &asked.target.endpoints()[0])
+                .map(|refusal| refusal.kind)
+        };
+        assert_eq!(
+            kept_back(&next),
+            Some(TransportEndpointFailureKind::NotExposed),
+            "the next commit is offered"
+        );
+        assert_eq!(kept_back(&first), None, "the refused one is kept back");
+
+        let asked = to_circle(&first, &[taking.url()]);
+        assert_eq!(accepted(&rig.adapter.publish_commit(asked).await), 1);
+        assert_eq!(kept_back(&next), None, "an acknowledgement ends the wait");
     }
 
     #[test]
@@ -5223,8 +5437,23 @@ mod tests {
     async fn the_wall_is_retested_at_most_once_per_wait() {
         let relay = demanding_auth();
         let rig = rig();
+        let circles = AtomicUsize::new(0);
+        // Each for another circle: the wall is the relay's, whichever
+        // circle's commit re-tests it.
         let ask = || async {
-            let request = engine_commit(&rig, &[&relay]);
+            let circle = u8::try_from(circles.fetch_add(1, Ordering::SeqCst)).expect("a few");
+            let mut request = to_circle(&change_event(&rig), &[relay.url()]);
+            let group = GroupId::new(vec![circle; 32]);
+            if let TransportPublishTarget::Group { group_id, .. } = &mut request.target {
+                *group_id = group.clone();
+            }
+            let row = OutboundFanout::stage(
+                request.clone(),
+                Some(PendingStateRef::new(1)),
+                Some(group),
+                1,
+            );
+            store(&rig, row.expect("a fanout stages"));
             let refusals = rig
                 .adapter
                 .commit_size_refusals(&request.message, &request.target)
