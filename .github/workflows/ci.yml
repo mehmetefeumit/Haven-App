@@ -251,7 +251,7 @@ jobs:
     uses: ./.github/workflows/e2e-ios-batches.yml
     with:
       batch: ios-profile
-      job_cap: 217
+      job_cap: 237
 
   # The three legs of the iOS background-publish job below again, on the same
   # terms, each its own job as there.

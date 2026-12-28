@@ -114,12 +114,12 @@ jobs:
 
       # Outside the attempts, for the reason prebuild-ios-app.sh gives, but after
       # the boot: the host is overloaded for 11 to 20 minutes from then, and an
-      # app launched into that can take minutes to come up. The cap clears the
-      # worst cold build measured beside a simulator, 1649 s, which was for both
-      # architectures (run 41492770461).
+      # app launched into that can take minutes to come up. The cap is the
+      # plan's, higher for the one batch built for both architectures
+      # (prebuild_cap_of in ios-batch.sh).
       - name: Pre-build the iOS app
         id: prebuild
-        timeout-minutes: 35
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.prebuild_cap) }}
         run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"
 
       # Owner-only, and once: a lane's reset empties it of the lane before, and a

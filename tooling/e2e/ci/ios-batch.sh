@@ -117,6 +117,9 @@ field() { jq -r ".$2" <<<"$1"; }
 has_recorder() { [[ "$(field "$1" servers)" == recorder ]]; }
 has_lifecycle_log() { [[ "$(field "$1" lifecycle_log)" == true ]]; }
 two_archs() { jq -e --arg b "$1" 'any(.ios_batches[]; .id == $b and .two_archs == true)' "${MANIFEST}" >/dev/null; }
+# The cap of the batch's cold build, in minutes. Beside the simulator it took 17
+# to 23 for one architecture (four batches) and 34.7 for two (run 52298948447).
+prebuild_cap_of() { if two_archs "$1"; then echo 55; else echo 35; fi; }
 step_cap_of() { echo $(( 2 * $(field "$1" attempt_min) + STEP_CAP_OVER_ATTEMPTS )); }
 # The name run-ios-sim-scenario.sh keeps a scenario's transcript under.
 transcript_of() {
@@ -338,6 +341,7 @@ cmd_plan() { # <batch>
   local n=0 id row
   require_valid
   [[ -n "$(lanes_of "$1")" ]] || die "no batch '$1' in the manifest"
+  echo "prebuild_cap=$(prebuild_cap_of "$1")"
   while IFS= read -r id; do
     n=$(( n + 1 ))
     row="$(lane_of "${id}")"
@@ -902,6 +906,7 @@ readonly PLAN_LINE='        run: bash tooling/e2e/ci/ios-batch.sh plan "${HAVEN_
 readonly SERVERS_LINE='        run: bash tooling/e2e/ci/ios-batch.sh servers "${HAVEN_BATCH}"'
 readonly CONFIGURE_LINE='        run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"'
 readonly BOOT_LINE='        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"'
+readonly PREBUILD_CAP_LINE='        timeout-minutes: ${{ fromJSON(steps.plan.outputs.prebuild_cap) }}'
 readonly PREBUILD_LINE='        run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"'
 
 indent() { sed "s/^/$1/"; }
@@ -936,6 +941,7 @@ render_batch() {
           || echo '      HAVEN_LOGSCAN_PROFILE: proxy' ;;
       "${SERVERS_LINE}") echo "        run: $(servers_cmd "${batch}")" ;;
       "${CONFIGURE_LINE}") echo "        run: $(build_cmd "${batch}" --config-only)" ;;
+      "${PREBUILD_CAP_LINE}") echo "        timeout-minutes: $(prebuild_cap_of "${batch}")" ;;
       "${PREBUILD_LINE}")
         echo "        run: $(build_cmd "${batch}" --build-only)"
         if two_archs "${batch}"; then
@@ -979,7 +985,7 @@ cmd_render() { # <file>
   # Before the slots: one job, its cap from the caller, the build literal.
   code="$(head -n "$(( first - 1 ))" <<<"${code}")"
   [[ "$(grep -cE '^  [A-Za-z0-9_-]+:$' <<<"$(sed '1,/^jobs:$/d' <<<"${code}")")" == 1 ]] || die "${WORKFLOW_REL} must hold one job"
-  for n in '  batch:' '    timeout-minutes: ${{ inputs.job_cap }}' '      HAVEN_BATCH: ${{ inputs.batch }}' "${PLAN_LINE}" "${SERVERS_LINE}" "${CONFIGURE_LINE}" "${BOOT_LINE}" "${PREBUILD_LINE}"; do
+  for n in '  batch:' '    timeout-minutes: ${{ inputs.job_cap }}' '      HAVEN_BATCH: ${{ inputs.batch }}' "${PLAN_LINE}" "${SERVERS_LINE}" "${CONFIGURE_LINE}" "${BOOT_LINE}" "${PREBUILD_CAP_LINE}" "${PREBUILD_LINE}"; do
     [[ "$(grep -cxF -- "${n}" <<<"${code}")" == 1 ]] || die "${WORKFLOW_REL} must hold this line once: ${n}"
   done
   # The plan says which architectures the rest builds, and the boot ends by
@@ -1007,7 +1013,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=321
+  readonly SELF_TEST_CASES=329
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1263,7 +1269,7 @@ SH
   # --- 1. the manifest ---------------------------------------------------------
   fresh
   says "the committed manifest validates" 0 "lane1=ios-core-poll" ib plan ios-core
-  is "the plan's caps, two attempts and what surrounds them" "$(printf 'lane%s\n' 1_attempt=30 1_step_cap=65 2_attempt=20 2_step_cap=45 3_attempt=45 3_step_cap=95)" \
+  is "the plan's caps, two attempts and what surrounds them" "$(printf '%s\n' prebuild_cap=35 lane1_{attempt=30,step_cap=65} lane2_{attempt=20,step_cap=45} lane3_{attempt=45,step_cap=95})" \
     "$(grep _ "${tmp}/out")"
   local label mutation
   while IFS='|' read -r label want mutation; do
@@ -1587,6 +1593,7 @@ a needle discard that discards nothing|not the text render knows|{ if (/run: rm 
 a step after the verdict|not the text render knows|{ print } END { print "      - run: true" }
 a job cap of its own|must hold this line once|{ if (/^    timeout-minutes:/) $0 = "    timeout-minutes: 360"; print }
 an app configured after the boot|must plan, then configure the app|/ios-batch.sh configure/ { c = $0; next } { print } /boot-ios-sim.sh/ { print c }
+a cold build with a cap of its own|must hold this line once|{ sub(/[$][{][{] fromJSON.steps.plan.outputs.prebuild_cap. }}/, "35"); print }
 a plan that is not made before the build|must plan, then configure the app|/ios-batch.sh plan/ { c = $0; next } { print } /ios-batch.sh prebuild/ { print c }
 a boot that does not wait for Xcode|must hold this line once|{ sub(/"iPhone 17"/, "& no-flutter-build"); print }
 a second job|must hold one job|{ if (/^  batch:$/) print "  other:"; print }
@@ -1607,6 +1614,17 @@ ROWS
     is "${lane}: finish's own bounds, ${waits} s, fit its step's cap" 1 \
       "$(( waits <= 60 * $(grep -B1 'ios-batch.sh finish' "${tmp}/workflow.yml" | sed -nE 's/^ *timeout-minutes: ([0-9]+)$/\1/p' | sort -n | head -n 1) ))"
   done < <(jq -r '.ios_batches[].lanes[].id' "${MANIFEST}")
+  # Half as long again as the slowest of each, in seconds.
+  is "the cold build's cap has room, for one architecture and for two" "1 1" \
+    "$(( 60 * $(prebuild_cap_of ios-core) >= 1342 * 3 / 2 )) $(( 60 * $(prebuild_cap_of ios-profile) >= 2082 * 3 / 2 ))"
+  # The workflow's own caps, the unused slots' too, and the 5.4 minutes it
+  # declares without one, rounded up.
+  local batch cap
+  while read -r _ batch cap; do
+    waits=$(( $(sed -nE 's/^        timeout-minutes: ([0-9]+)$/\1/p' "${tmp}/workflow.yml" | paste -sd+ -) + 6 + $(prebuild_cap_of "${batch}") ))
+    while IFS= read -r lane; do waits=$(( waits + $(step_cap_of "$(lane_of "${lane}")") )); done < <(lanes_of "${batch}")
+    is "${batch}: its job's cap is the sum of its steps'" "${waits}" "${cap}"
+  done < <(callers)
   # The old poll leg took 448 s for the same reads once in 25 jobs.
   is "the lanes that read the log four times have the time for it" 1 "$(( $(log_budget "$(lane_of ios-bg-publish-when-in-use-poll)") > 448 ))"
 
