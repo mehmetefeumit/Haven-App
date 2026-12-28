@@ -73,15 +73,12 @@ APK_DIR="${HAVEN_LANE_APK_DIR:-/tmp/integration-apks}"
 SCANNER_PATH="${REPO_ROOT}/tooling/logscan/target/release/haven-logscan"
 
 readonly KNOWN_INFRA="strfry strfry-r2 strfry-r2-nip77 strfry-gated profile-relays local-blossom blossom-fallback fault-relays wire-proxy egress-guard app-egress-gate"
-# The oracles over the recorder's journal, which only a passed drive filled, and
-# the recorder's own account of itself, which every outcome owes.
-readonly WIRE_ORACLES="proxy-sidecar wire-journal wire-planes wire-correlation wire-canaries"
+# The recording proxy's start and stop, its oracles and what each reads.
+# shellcheck source=tooling/e2e/ci/wire-oracles-lib.sh
+source "${LANE_DIR}/wire-oracles-lib.sh"
 readonly KNOWN_ORACLES="egress-report ${WIRE_ORACLES} app-egress-verdict"
-# The recording proxy: its routes (the app's ports, and the two relays behind
-# them), and where it leaves what `finish` reads. Not readonly where the
+# Where the recording proxy leaves what `finish` reads. Not readonly: the
 # self-test points them at fixtures.
-readonly WIRE_START="HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777' bash tooling/e2e/ci/start-wire-proxy.sh"
-readonly WIRE_STOP="bash tooling/e2e/ci/stop-wire-proxy.sh"
 WIRE_RUN_DIR=/tmp
 DRIVE_LOG=/tmp/flutter-drive.log
 # start-local-blossom.sh's log for the port the profile lanes' primary serves.
@@ -765,16 +762,6 @@ cmd_restore() {
   return "${rc}"
 }
 
-# worse_rc <a> <b> — the graver of two oracle codes: a violation, then a journal
-# that proved too little, then an instrument that could not see, then any other.
-worse_rc() {
-  local rc
-  for rc in 1 4 3; do
-    if [[ "$1" == "${rc}" || "$2" == "${rc}" ]]; then echo "${rc}"; return; fi
-  done
-  if [[ "$1" != 0 ]]; then echo "$1"; else echo "$2"; fi
-}
-
 # oracle_state <row> — 0 when every oracle the row lists recorded 0, else the
 # gravest record, `none` standing for one that is missing.
 oracle_state() {
@@ -785,104 +772,35 @@ oracle_state() {
   echo "${state}"
 }
 
-# oracle_cmd <name> — each oracle's command, the one text `finish` runs (with
-# what only the run knows added, run_oracles) and `render` shows. One line each,
-# since check_wire_oracle_lane_reachable.sh reads an invocation as a line.
-#   wire-journal      C2-C4: the closed-world allow-list, the tags, the routing
-#                     id. Two publishers and two connections are the floor of a
-#                     run in which the app itself sent.
-#   wire-planes       C8: every frame on a relay plane its route's roles allow.
-#   wire-correlation  C5: what a pool operator can join. A kind's pool is the
-#                     relays it may reach: a kind 445 never reaches the gated
-#                     inbox store.
-#   wire-canaries     C6: every value the run declared, in every encoding.
+# oracle_cmd <name> — each oracle's command, the one text `finish` runs and
+# `render` shows.
 oracle_cmd() {
-  local read='--journal "${WIRE_JOURNAL}" --sentinel "${HAVEN_WIRE_SENTINEL}"' kind
   case "$1" in
-    proxy-sidecar) echo 'bash tooling/e2e/ci/check-proxy-sidecar-summary.sh /tmp/haven-wire-proxy.log' ;;
-    wire-journal) echo "bash tooling/e2e/ci/check-wire-journal.sh ${read} --min-distinct-publishers 2 --min-distinct-conns 2" ;;
-    wire-planes)
-      echo "bash tooling/e2e/ci/check-wire-planes.sh ${read}" \
-        "--plane inbox=127.0.0.1:7788 --plane keypackage=127.0.0.1:7788 --plane inbox=127.0.0.1:7790 --plane keypackage=127.0.0.1:7790" \
-        "--plane inbox=127.0.0.1:7791 --plane keypackage=127.0.0.1:7791 --plane location=127.0.0.1:7789 --plane discovery=127.0.0.1:7792" ;;
-    wire-correlation)
-      echo "bash tooling/e2e/ci/check-wire-correlation.sh ${read}$(
-        for kind in 0 5 445 1059 10002 10050 30443; do
-          printf ' --pool "%s=${WIRE_UPSTREAM}%s"' "${kind}" "$([[ "${kind}" == 445 ]] || echo ',${WIRE_GATED_UPSTREAM}')"
-        done)" ;;
-    wire-canaries) echo 'dart tooling/e2e/ci/check-wire-canaries.dart --journal "${WIRE_JOURNAL}" --manifest /tmp/haven-soak/needles/*.canaries.json --sentinel "${HAVEN_WIRE_SENTINEL}"' ;;
     app-egress-verdict) echo 'bash tooling/e2e/ci/app-egress-gate.sh verdict' ;;
-    *) die "unknown oracle '$1'" ;;
+    *) wire_oracle_cmd "$1" || die "unknown oracle '$1'" ;;
   esac
 }
 
-# oracle_verdict <label> <rc> — what an oracle's code means, as an annotation.
-oracle_verdict() {
-  case "$2" in
-    0) echo "::notice::oracle $1: clean" ;;
-    1) echo "::error::oracle $1: VIOLATION (rc=1) — a privacy finding." ;;
-    2) echo "::error::oracle $1: USAGE (rc=2) — this lane invoked the oracle wrong; the wiring is broken, not the app." ;;
-    3) echo "::error::oracle $1: UNUSABLE (rc=3) — the instrument or its inputs broke. This run proves NOTHING either way; do not read it as a pass." ;;
-    4) echo "::error::oracle $1: META-FLOOR (rc=4) — the journal parsed but the scenario proved too little. Not a pass." ;;
-    *) echo "::error::oracle $1: undocumented exit code $2 — the contract is a closed set {0,1,2,3,4}; treat the oracle itself as broken." ;;
-  esac
-}
+oracle_bounded() { timeout -k 5 "${ORACLE_SECS}" "$@"; }
 
 # run_oracles <row> <drive rc> — the row's oracles but the egress report, which
 # `restore` took. Each leaves its code as a record; the gravest is returned. The
 # four over the journal judge a passed drive alone; a drive that did not pass
-# leaves them no record, and is red by itself. What a channel that broke would
-# have told an oracle (which connection is the harness's own, which MLS group ids
-# must never show) makes that oracle's own verdict 3 at the least: the argument
-# is never dropped quietly.
+# leaves them no record, and is red by itself.
 run_oracles() {
-  local row="$1" name rc worst=0 conn announced sidecar id conn_rc=0 mls_rc=0
-  local -a excl=() mls=() ids=() expect=() waiver=() more=()
-  if has_infra "${row}" wire-proxy && [[ "$2" == 0 ]]; then
-    # The connection the harness itself opened, whose probes are not Haven's
-    # traffic: counted, they alone could meet the floors of a run in which the
-    # app sent nothing.
-    conn="$(LC_ALL=C grep -aoE 'wire-journal sentinel acked.*conn=[A-Za-z0-9_-]+' "${DRIVE_LOG}" 2>/dev/null | tail -n 1 | sed -E 's/.*conn=//' || true)"
-    if [[ -n "${conn}" ]]; then excl=(--exclude-conn "${conn}")
-    else
-      conn_rc=3
-      echo "::error::the harness's connection id is not in the drive log, so its own probes cannot be told from the app's traffic."
-    fi
-    # The MLS group ids the drive announced to the recorder, for the check that
-    # none of them ever left the device (Security Rule 4), and how many it
-    # announced, or a sidecar that lost some would still read clean.
-    sidecar="$(head -n 1 "${WIRE_RUN_DIR}/haven-wire-proxy.mlsgroupidpath" 2>/dev/null || true)"
-    mapfile -t ids < <(tr -d ' \t\r\v\f' 2>/dev/null < "${sidecar:-/nonexistent}" | grep -v '^$' || true)
-    for id in ${ids[@]+"${ids[@]}"}; do mls+=(--mls-group-id "${id}"); done
-    if (( ${#ids[@]} == 0 )); then
-      mls_rc=3
-      echo "::error::the recorder holds no announced MLS group id, so Security Rule 4 would be judged against an empty set."
-    else
-      echo "::notice::${#ids[@]} MLS group id(s) declared from the recorder's sidecar (values withheld)."
-    fi
-    announced="$(LC_ALL=C grep -aoE 'announced MLS group id #[0-9]+' "${DRIVE_LOG}" 2>/dev/null | sed -E 's/.*#//' | sort -n | tail -n 1 || true)"
-    if [[ -n "${announced}" ]]; then expect=(--expect-mls-group-ids "${announced}")
-    else
-      mls_rc=3
-      echo "::error::the drive log does not say how many MLS group ids were announced, so the recorder's set cannot be checked for completeness."
-    fi
-    [[ "${HAVEN_LIVE_SYNC}" == true ]] \
-      || waiver=(--c51-precondition-not-asserted "on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only")
-  fi
+  local row="$1" name rc worst=0
+  if has_infra "${row}" wire-proxy && [[ "$2" == 0 ]]; then wire_evidence; fi
   while IFS= read -r name; do
     [[ "${name}" != egress-report ]] || continue
     rm -f "${STATE}/oracle.${name}"
     [[ "${name}" != wire-* || "$2" == 0 ]] || continue
     rc=0
-    more=()
-    case "${name}" in
-      wire-journal | wire-planes) more=(${excl[@]+"${excl[@]}"}) ;;
-      wire-correlation) more=(${excl[@]+"${excl[@]}"} ${mls[@]+"${mls[@]}"} ${expect[@]+"${expect[@]}"} ${waiver[@]+"${waiver[@]}"}) ;;
-    esac
-    timeout -k 5 "${ORACLE_SECS}" bash -c "$(oracle_cmd "${name}")"' "$@"' _ ${more[@]+"${more[@]}"} </dev/null || rc=$?
-    [[ "${name}" != wire-journal && "${name}" != wire-planes && "${name}" != wire-correlation ]] || rc="$(worse_rc "${rc}" "${conn_rc}")"
-    [[ "${name}" != wire-correlation ]] || rc="$(worse_rc "${rc}" "${mls_rc}")"
-    oracle_verdict "${name}" "${rc}"
+    if [[ "${name}" == app-egress-verdict ]]; then
+      oracle_bounded bash -c "$(oracle_cmd "${name}")" </dev/null || rc=$?
+      oracle_verdict "${name}" "${rc}"
+    else
+      run_wire_oracle "${name}" || rc=$?
+    fi
     echo "${rc}" > "${STATE}/oracle.${name}"
     worst="$(worse_rc "${worst}" "${rc}")"
   done < <(jq -r '.oracles[]' <<<"${row}")
@@ -1284,8 +1202,8 @@ cmd_teardown() {
 self_test() {
   local fails=0 n=0 frozen migrating
   # The migrating rows and their old workflows, from the guard that freezes
-  # those files; COMPARED cases run for each.
-  frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
+  # those files; COMPARED cases run for each. Its iOS rows are ios-batch.sh's.
+  frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f && !/^ios-/' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=11
   local -r SELF_TEST_CASES=$(( 291 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
@@ -2009,7 +1927,7 @@ live=false integration_test/a_test.dart" ]] \
   local ck="${tmp}/checkout" prepared
   mkdir -p "${ck}/haven" "${ck}/scripts/ci"
   cp -r "${tmp}/tree/tooling" "${ck}/"
-  cp "${LANE_DIR}/lane.sh" "${ck}/tooling/e2e/ci/"
+  cp "${LANE_DIR}/lane.sh" "${LANE_DIR}/wire-oracles-lib.sh" "${ck}/tooling/e2e/ci/"
   cp "${REPO_ROOT}/scripts/ci/retry_on_network_failure.sh" "${ck}/scripts/ci/"
   printf '#!/usr/bin/env bash\necho rotated\n' > "${ck}/tooling/e2e/ci/rotate-needle-dir.sh"
   printf '%s\n' 'readonly PINNED_LANE_IDS="fx"' > "${ck}/pins.sh"

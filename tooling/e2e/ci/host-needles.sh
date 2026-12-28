@@ -118,8 +118,10 @@ readonly HN_PETNAME_STEM='Qzvx PETNAME '
 # (Dam Square, Amsterdam). B3: HAVEN_B3_GEO_* in e2e-real-gps.yml and in the
 # real-gps row of tooling/e2e/lanes.json (Rothera Research Station, Adelaide
 # Island — a public landmark in the southern AND western hemispheres, which is
-# what makes an NMEA hemisphere letter wrong loudly). B4: e2e-ios-real-gps.yml's HAVEN_B4_GEO_* (open Southern Ocean, both
-# axes negative, the opposite quadrant from every other sentinel here). Each is
+# what makes an NMEA hemisphere letter wrong loudly). B4: HAVEN_B4_GEO_* in
+# e2e-ios-real-gps.yml and in the ios-real-gps row of the same manifest (open
+# Southern Ocean, both axes negative, the opposite quadrant from every other
+# sentinel here). Each is
 # passed by ITS runner as `--host-decl coordinate=…`.
 readonly HN_COORD_B1='52.370216,4.895168'
 readonly HN_COORD_B3='-67.573047,-68.069783'

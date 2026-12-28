@@ -57,6 +57,9 @@ readonly DEPS_USES='uses: ./.github/workflows/android-gradle-deps.yml'
 # `lane.sh plan`, which refuses a different set: removing a lane takes this
 # edit as well as the manifest's, as removing a ci.yml job takes two.
 readonly PINNED_LANE_IDS="background-catchup clock-skew core-live core-poll fgs-publish integration kp-rotation location-provider-toggle network-reconnect permission-revocation profile-android profile-android-ui real-gps relay-management resume resume-stop"
+# The same for the iOS lanes, each a slot of its batch's one job: a job that
+# stops running one still reads as that job, green (ios-batch.sh reads this).
+readonly PINNED_IOS_LANE_IDS="ios-auth-tier ios-bg-mirror ios-core-live ios-core-poll ios-real-gps"
 
 log() { printf '[%s] %s\n' "${SCRIPT_NAME}" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "${SCRIPT_NAME}" "$*" >&2; violations=$(( violations + 1 )); }
@@ -145,6 +148,11 @@ check_lanes() { # <manifest>
   if [[ -z "${got}" || "${got}" != "${want}" ]]; then
     fail "V6 the lanes of ${m} (${got:-none readable}) differ from PINNED_LANE_IDS (${want}): a lane is a matrix leg verdict.needs cannot name, so this list is the second edit that adding or removing one takes."
   fi
+  want="$(tr ' ' '\n' <<<"${PINNED_IOS_LANE_IDS}" | grep -v '^$' | LC_ALL=C sort | paste -sd' ' -)"
+  got="$(jq -r '.ios_batches[].lanes[].id' "${m}" 2>/dev/null | LC_ALL=C sort | paste -sd' ' -)" || got=""
+  if [[ -z "${got}" || "${got}" != "${want}" ]]; then
+    fail "V6 the iOS lanes of ${m} (${got:-none readable}) differ from PINNED_IOS_LANE_IDS (${want}): a lane is a slot of its batch's job, which verdict.needs cannot name, so this list is the second edit that adding or removing one takes."
+  fi
 }
 
 check_repo() { # <workflow dir>
@@ -172,7 +180,7 @@ check_repo() { # <workflow dir>
 # Self-test: the judgement over planted needs contexts, and the static check
 # over planted workflows, each negative one property away from the positive.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=22
+readonly SELF_TEST_FIXTURES=24
 
 run_self_test() {
   local tmp ran=0 failures=0 rc
@@ -212,7 +220,10 @@ run_self_test() {
   }
   local lanes="${tmp}/lanes.json"
   export LANES_MANIFEST="${lanes}"
-  _lanes() { jq -n --arg ids "$1" '{lanes: ($ids | split(" ") | map(select(. != "")) | map({id: .}))}' > "${lanes}"; }
+  _lanes() { # <Android ids> [<iOS ids>]
+    jq -n --arg ids "$1" --arg ios "${2-${PINNED_IOS_LANE_IDS}}" 'def rows: split(" ") | map(select(. != "")) | map({id: .});
+      {lanes: ($ids | rows), ios_batches: [{id: "b", lanes: ($ios | rows)}]}' > "${lanes}"
+  }
   _reset() { rm -rf "${wf}"; mkdir -p "${wf}"; _write "${wf}/ci.yml" gradle-deps lane; _write "${wf}/e2e-nightly.yml" gradle-deps lane
              _lanes "${PINNED_LANE_IDS}"
              printf 'name: Y\non:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n' > "${wf}/other.yml"; }
@@ -243,6 +254,8 @@ run_self_test() {
   # V6: the manifest and the pinned list, each one edit away from the other.
   _reset; _lanes "${PINNED_LANE_IDS} extra-lane"; _expect_check "a lane the pinned list lacks" 1 "V6"
   _reset; _lanes ""; _expect_check "a pinned lane the manifest lacks" 1 "V6"
+  _reset; _lanes "${PINNED_LANE_IDS}" "${PINNED_IOS_LANE_IDS} extra-lane"; _expect_check "an iOS lane the pinned list lacks" 1 "PINNED_IOS_LANE_IDS"
+  _reset; _lanes "${PINNED_LANE_IDS}" "${PINNED_IOS_LANE_IDS% *}"; _expect_check "a pinned iOS lane no batch holds" 1 "PINNED_IOS_LANE_IDS"
   _reset; rm -f "${lanes}"; _expect_check "no readable manifest" 1 "V6"
 
   if (( failures )); then

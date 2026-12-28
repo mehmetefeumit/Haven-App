@@ -221,6 +221,28 @@ jobs:
     with:
       live_sync: true
 
+  # Both jobs above again, as one: their lanes one after another on one
+  # simulator and one warm build (docs/CI_RESTRUCTURE_PLAN.md §8.12). Until the
+  # parity runs are in it runs beside them, one Mac job more in every run, and
+  # it gates no release.
+  e2e-ios-core:
+    name: E2E iOS (core batch)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-core
+      job_cap: 357
+
+  # The iOS auth tier and iOS real GPS jobs below again, as one, on the same
+  # terms (docs/CI_RESTRUCTURE_PLAN.md §8.13).
+  e2e-ios-location:
+    name: E2E iOS (location batch)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-location
+      job_cap: 322
+
   # The component-level integration tests (app boot, keyring, encryption
   # pipeline, member removal, admin-leave) that the consolidated core flow
   # does not cover — driven one target at a time on a single AVD with a fresh
@@ -526,6 +548,8 @@ jobs:
       - e2e-ios
       - e2e-android-live-sync
       - e2e-ios-live-sync
+      - e2e-ios-core
+      - e2e-ios-location
       - e2e-integration
       - e2e-relay-management
       - e2e-background-catchup

@@ -206,7 +206,7 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build
 
       # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
       # engine and the privacy blur as UIKit wires them, which only a run on a
