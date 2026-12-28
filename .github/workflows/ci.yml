@@ -243,6 +243,42 @@ jobs:
       batch: ios-location
       job_cap: 322
 
+  # The iOS job of the public-profile workflow again, on the same terms
+  # (docs/CI_RESTRUCTURE_PLAN.md §8.14). A release still requires the old one.
+  e2e-ios-profile:
+    name: E2E iOS (profile batch)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-profile
+      job_cap: 217
+
+  # The three legs of the iOS background-publish job below again, on the same
+  # terms, each its own job as there.
+  e2e-ios-bgp-when-in-use-live-sync:
+    name: E2E iOS (background publish batch, while-using, live-sync)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-live-sync
+      job_cap: 297
+
+  e2e-ios-bgp-always-live-sync:
+    name: E2E iOS (background publish batch, always, live-sync)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-always-live-sync
+      job_cap: 297
+
+  e2e-ios-bgp-when-in-use-poll:
+    name: E2E iOS (background publish batch, while-using, poll)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-poll
+      job_cap: 291
+
   # The component-level integration tests (app boot, keyring, encryption
   # pipeline, member removal, admin-leave) that the consolidated core flow
   # does not cover — driven one target at a time on a single AVD with a fresh
@@ -550,6 +586,10 @@ jobs:
       - e2e-ios-live-sync
       - e2e-ios-core
       - e2e-ios-location
+      - e2e-ios-profile
+      - e2e-ios-bgp-when-in-use-live-sync
+      - e2e-ios-bgp-always-live-sync
+      - e2e-ios-bgp-when-in-use-poll
       - e2e-integration
       - e2e-relay-management
       - e2e-background-catchup

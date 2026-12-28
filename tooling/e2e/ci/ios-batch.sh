@@ -1014,7 +1014,7 @@ self_test() {
     "${BATCH_DIR}/ios-batch.sh" > "${T}/tooling/e2e/ci/ios-batch.sh"
   cp "${BATCH_DIR}"/{ios-sim-lib,ios-flake-lib,drive-log-lib,wire-oracles-lib}.sh "${T}/tooling/e2e/ci/"
   cp "${MANIFEST}" "${T}/tooling/e2e/lanes.json"
-  cp "${REPO_ROOT}/${WORKFLOW_REL}" "${REPO_ROOT}"/.github/workflows/{ci,e2e-ios-batches-dispatch}.yml "${T}/.github/workflows/"
+  cp "${REPO_ROOT}/${WORKFLOW_REL}" "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
   cp "${PINNED_IDS_FILE}" "${T}/scripts/ci/"
   local f want
   while IFS= read -r f; do mkdir -p "${T}/haven/$(dirname "${f}")"; : > "${T}/haven/${f}"; done \
