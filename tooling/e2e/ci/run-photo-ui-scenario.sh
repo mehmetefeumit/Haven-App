@@ -152,6 +152,7 @@ next_marker() {
 }
 
 since_has() { # <offset> <fixed string>
+  # Not -q: it would end tail early, and pipefail would read that as a miss.
   tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aF -- "$2" >/dev/null
 }
 

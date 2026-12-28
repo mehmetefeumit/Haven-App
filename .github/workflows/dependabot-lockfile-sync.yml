@@ -151,7 +151,7 @@ jobs:
           gh api "repos/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}" --jq '(.files | length), .files[]?.filename' >"${RUNNER_TEMP}/files.txt"
           # The compare API lists at most 300 files: past that, assume it does.
           if (( $(head -n 1 "${RUNNER_TEMP}/files.txt") >= 300 )) \
-             || tail -n +2 "${RUNNER_TEMP}/files.txt" | grep -qE '^haven/pubspec\.lock$|^haven/android/(.*/)?[^/]*\.gradle[^/]*$|^haven/android/gradle\.properties$|^haven/android/gradle/'; then
+             || grep -qE '^haven/pubspec\.lock$|^haven/android/(.*/)?[^/]*\.gradle[^/]*$|^haven/android/gradle\.properties$|^haven/android/gradle/' "${RUNNER_TEMP}/files.txt"; then
             echo "touched=true" >>"${GITHUB_OUTPUT}"
           else
             echo "Nothing of the Android build changed; the Gradle lockfile is not re-locked."
