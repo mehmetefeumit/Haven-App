@@ -207,7 +207,8 @@ struct Spaced {
     /// The one circle whose self-update the pass may start.
     slot: Option<Turn>,
     /// The uptime at which a circle whose self-update could be started stops
-    /// waiting for the gap, or for a queued one ([`QUEUED_HOLD`]).
+    /// waiting: for the gap, for a queued one ([`QUEUED_HOLD`]), or after a
+    /// refusal ([`SessionHost::refused_until`]).
     gap: Option<Duration>,
     /// A circle that could start waits for a pass: another has the slot, or
     /// the store cannot say what was made. Owed work, tried at the spacing.
@@ -366,6 +367,16 @@ impl SessionHost {
         });
     }
 
+    /// The uptime at which the wait ends that a relay's refusal of a circle's
+    /// last engine-made commit began, for the self-update `owed`: never one
+    /// for the user's repair (T-REFUSED-REMAKE).
+    fn refused_until(&self, owed: &MaintenanceObligation) -> Option<Duration> {
+        if owed.trigger == MaintenanceTrigger::Manual {
+            return None;
+        }
+        self.gate().commit_wait(&owed.group_id)
+    }
+
     /// Of `groups`, those a pass authors no self-update for: not caught up in
     /// this session, or held behind a stall.
     fn held(&self, state: &ReceiveState, groups: &[GroupId]) -> Vec<GroupId> {
@@ -430,7 +441,9 @@ impl SessionHost {
         let ready: Vec<Turn> = owed
             .iter()
             .filter(|obligation| {
-                startable(obligation, now) && !queued.contains(&obligation.group_id)
+                startable(obligation, now)
+                    && !queued.contains(&obligation.group_id)
+                    && self.refused_until(obligation).is_none()
             })
             .map(|obligation| Turn {
                 group: obligation.group_id.clone(),
@@ -438,6 +451,11 @@ impl SessionHost {
                 rank: pass_order(obligation).1,
             })
             .collect();
+        let refused_until = owed
+            .iter()
+            .filter(|obligation| startable(obligation, now))
+            .filter_map(|obligation| self.refused_until(obligation))
+            .min();
         let made = self.self_updates_made();
         let (slot, gap, owed_pass) =
             locked(&self.marks().spacing).turn(self.uptime(), &ready, queued_self_update, made);
@@ -455,7 +473,7 @@ impl SessionHost {
                 .map(|obligation| obligation.group_id)
                 .collect(),
             slot,
-            gap,
+            gap: [gap, refused_until].into_iter().flatten().min(),
             owed: owed_pass,
         }
     }

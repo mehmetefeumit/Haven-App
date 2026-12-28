@@ -915,3 +915,63 @@ async fn a_repair_the_user_asks_for_does_not_wait_for_an_earlier_refusal() {
     device.processor.drive_due().await;
     each_was_offered_one_more(&device, &before);
 }
+
+/// While every relay refuses the self-update a device owes for joining, each
+/// is offered it at most seven times in the hour that follows the first and
+/// twice in each later one, however often a pass runs, in front and in
+/// bursts; and the runtime's own schedule names the end of each wait.
+#[tokio::test]
+async fn a_joiners_refused_self_update_is_paced() {
+    for (answer, burst) in [
+        (REFUSALS[0], false),
+        (REFUSALS[1], false),
+        (REFUSALS[0], true),
+        (REFUSALS[1], true),
+    ] {
+        let device = Device::new(false).await;
+        device.relays_answer(answer);
+        device.me.host.mark_caught_up(&device.group);
+        device.processor.set_background_burst(false);
+        let mut offered = vec![[0; 2]; 3];
+        let mut first = None;
+        loop {
+            let before = device.changes().map(|changes| changes.len());
+            if burst {
+                device.burst(true).await;
+            } else {
+                device.processor.drive_due().await;
+            }
+            let now = device.time.elapsed();
+            let after = device.changes().map(|changes| changes.len());
+            if after != before {
+                let state = device.manager.receive_state();
+                let wait = device.me.host.maintenance_wait_ms(state).await;
+                assert!(
+                    wait.is_some_and(|wait| (45_000..=3_600_000).contains(&wait)),
+                    "nothing wakes a pass when the wait ends"
+                );
+            }
+            if first.is_none() && after == [0, 0] {
+                assert!(now < Duration::from_hours(2), "premise: it is owed");
+                device.time.pass(Duration::from_mins(1));
+                continue;
+            }
+            let first = *first.get_or_insert(now);
+            let hour = usize::try_from(now.saturating_sub(first).as_secs() / 3_600).expect("small");
+            if hour == offered.len() {
+                break;
+            }
+            for relay in 0..2 {
+                offered[hour][relay] += after[relay] - before[relay];
+            }
+            device
+                .time
+                .pass(Duration::from_mins(if burst { 2 } else { 1 }));
+        }
+        assert!(
+            paced(&offered),
+            "a refused self-update was offered too often"
+        );
+        assert!(offered[0].iter().all(|n| *n >= 5), "it is still tried");
+    }
+}
