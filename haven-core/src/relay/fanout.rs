@@ -4031,7 +4031,7 @@ mod tests {
             assert!(then.iter().all(|member| !listed(&d, &group, member)));
             assert!(held.iter().all(|member| listed(&d, &group, member)));
             assert_eq!(
-                unmade_removal_members(&d, &alice.host, &group),
+                unmade_removal_members(&alice.host, &group),
                 Some(held),
                 "case {case}: the hold is not whom the removal set aside still names"
             );

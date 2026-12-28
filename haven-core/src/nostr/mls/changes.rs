@@ -1105,9 +1105,15 @@ fn settle_refused_drains(rx: &Receive<'_>, host: &SessionHost) {
 
 /// What the circle has not been told: Haven's notes, and MDK's records of
 /// the circle's changes that were undone on a later pass, each as its note.
-pub fn change_notice(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> ChangeNotice {
+///
+/// Needs no hold. What tells a change, a note or a record, stays until it is
+/// acknowledged and never moves from one to the other, and an acknowledgement drops only what its notice read:
+/// a write between the two reads is in this notice or in the next. One that
+/// overlaps an acknowledgement may still hold what that is dropping, as one
+/// read before it would.
+pub fn change_notice(host: &SessionHost, group: &GroupId) -> ChangeNotice {
     let mut notice = host.notes().notice(group);
-    if let Ok(records) = rx.group_changes_not_delivered(group) {
+    if let Ok(records) = host.store().changes_not_delivered(group) {
         for record in records {
             notice.add_undelivered(record.commit_id.clone(), note_of(&record));
         }
@@ -1158,20 +1164,21 @@ pub async fn acknowledge_change_notice(
 /// Whom a removal set aside unmade named who is still listed, while
 /// [`ChangeNote::QueuedRemovalDropped`] stands: whom "remove again" asks for.
 /// `None` when the roster or the notes cannot say.
-pub fn unmade_removal_members(
-    rx: &Receive<'_>,
-    host: &SessionHost,
-    group: &GroupId,
-) -> Option<Vec<MemberId>> {
+///
+/// Needs no hold: the roster is the snapshot's, which a hold in progress has
+/// yet to move.
+pub fn unmade_removal_members(host: &SessionHost, group: &GroupId) -> Option<Vec<MemberId>> {
     let notes = host.notes();
     if !notes.stands(group, ChangeNote::QueuedRemovalDropped)? {
         return Some(Vec::new());
     }
     let kept = notes.removal_targets(group)?;
-    let members = rx.members(group).ok()?;
+    let members = host
+        .read_groups(|groups| groups.member_pubkeys(group))
+        .ok()?;
     Some(
         kept.into_iter()
-            .filter(|target| members.iter().any(|member| member.id == *target))
+            .filter(|target| members.contains(&hex::encode(target.as_slice())))
             .collect(),
     )
 }
@@ -1740,7 +1747,7 @@ pub mod tests {
             Some(vec![bob.id()]),
             "not held"
         );
-        let notice = change_notice(&d, &alice.host, &group);
+        let notice = change_notice(&alice.host, &group);
         assert!(notice.notes.contains(&ChangeNote::QueuedRemovalDropped));
         assert!(
             notice.notes.contains(&ChangeNote::RemovalUndone),
@@ -1748,7 +1755,7 @@ pub mod tests {
         );
         assert_eq!(notes.asked_changes(&group).map(|kept| kept.len()), Some(0));
         assert_eq!(
-            unmade_removal_members(&d, &alice.host, &group),
+            unmade_removal_members(&alice.host, &group),
             Some(vec![bob.id()])
         );
 
@@ -1806,7 +1813,7 @@ pub mod tests {
             Some(vec![bob.id()]),
             "not held"
         );
-        let notice = change_notice(&rx, &alice.host, &group);
+        let notice = change_notice(&alice.host, &group);
         assert!(notice.notes.contains(&ChangeNote::QueuedRemovalDropped));
         assert!(
             notice.notes.contains(&ChangeNote::RemovalUndone),
@@ -2449,7 +2456,7 @@ pub mod tests {
             Some(vec![bob.id()]),
             "not held"
         );
-        let notice = change_notice(&rx, &alice.host, group);
+        let notice = change_notice(&alice.host, group);
         assert!(
             notice.notes.contains(&ChangeNote::QueuedRemovalDropped),
             "not told"
@@ -2487,7 +2494,7 @@ pub mod tests {
 
         relay.on_publish(|_| Verdict::Keep);
         let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
-        let notice = change_notice(&rx, &alice.host, &group);
+        let notice = change_notice(&alice.host, &group);
         assert_eq!(
             acknowledge_change_notice(&mut rx, &group, &notice)
                 .await

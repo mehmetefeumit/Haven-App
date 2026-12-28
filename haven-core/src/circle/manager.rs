@@ -673,12 +673,11 @@ impl CircleManager {
     }
 
     /// What the circle has not been told
-    /// ([`crate::nostr::mls::change_notice`]). `None`, without waiting, while
-    /// no hold is to be had at once: asked again, it is still there.
+    /// ([`crate::nostr::mls::change_notice`]), read without waiting for a
+    /// hold.
     #[must_use]
-    pub fn change_notice(&self, group: &GroupId) -> Option<ChangeNotice> {
-        let rx = self.host.try_receive(DriveMode::FinishOnly).ok()?;
-        Some(crate::nostr::mls::change_notice(&rx, &self.host, group))
+    pub fn change_notice(&self, group: &GroupId) -> ChangeNotice {
+        crate::nostr::mls::change_notice(&self.host, group)
     }
 
     /// Acknowledges what `notice` read of the circle, once it was shown
@@ -701,13 +700,11 @@ impl CircleManager {
     }
 
     /// Whom "remove again" asks for
-    /// ([`crate::nostr::mls::unmade_removal_members`]). `None` when that
-    /// cannot be read, or, without waiting, while no hold is to be had at
-    /// once.
+    /// ([`crate::nostr::mls::unmade_removal_members`]), read without waiting
+    /// for a hold. `None` when that cannot be read.
     #[must_use]
     pub fn unmade_removal_members(&self, group: &GroupId) -> Option<Vec<MemberId>> {
-        let rx = self.host.try_receive(DriveMode::FinishOnly).ok()?;
-        crate::nostr::mls::unmade_removal_members(&rx, &self.host, group)
+        crate::nostr::mls::unmade_removal_members(&self.host, group)
     }
 
     /// Retries hydrating a quarantined circle (MDK
@@ -25267,21 +25264,21 @@ mod tests {
         let gone = MemberId::new(vec![0x5a; 32]);
         let host = fx.alice.host();
         let notes = host.notes();
-        let rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
         assert!(notes.keep_removal_targets(group, &[bob.clone(), gone], 3, 0));
         assert!(
-            unmade_removal_members(&rx, host, group) == Some(Vec::new()),
+            unmade_removal_members(host, group) == Some(Vec::new()),
             "a removal kept with no dropped one standing was offered again",
         );
         assert!(notes.note(group, ChangeNote::QueuedRemovalDropped));
         assert!(
-            unmade_removal_members(&rx, host, group) == Some(vec![bob]),
+            unmade_removal_members(host, group) == Some(vec![bob]),
             "not exactly the listed member a dropped removal named was offered",
         );
     }
 
-    /// A circle's notice is read without waiting behind another hold, and
-    /// dropped only by the acknowledgement of a read no later write
+    /// A circle's notice and whom "remove again" asks for are read while
+    /// another hold is held, and the notice is dropped only by the
+    /// acknowledgement of a read no later write
     /// superseded, MDK's own record of an undone change with it.
     #[tokio::test]
     async fn a_circles_notice_is_read_at_once_and_goes_when_acknowledged() {
@@ -25306,11 +25303,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("recorded"));
 
         let hold = alice.host().drive().await.expect("a hold");
-        assert!(alice.change_notice(group).is_none());
-        assert!(alice.unmade_removal_members(group).is_none());
-        drop(hold);
-
-        let shown = alice.change_notice(group).expect("read");
+        let shown = alice.change_notice(group);
         assert_eq!(
             shown.notes,
             [ChangeNote::ChangeUndone, ChangeNote::QueuedRemovalDropped]
@@ -25319,19 +25312,20 @@ mod tests {
             alice.unmade_removal_members(group) == Some(vec![bob]),
             "not the member the removal named"
         );
+        drop(hold);
 
         assert!(notes.note(group, ChangeNote::QueuedChangeDropped));
         assert_eq!(
             alice.acknowledge_change_notice(group, &shown).await.ok(),
             Some(false)
         );
-        let shown = alice.change_notice(group).expect("read");
+        let shown = alice.change_notice(group);
         assert_eq!(shown.notes.len(), 3);
         assert_eq!(
             alice.acknowledge_change_notice(group, &shown).await.ok(),
             Some(true)
         );
-        assert_eq!(alice.change_notice(group).expect("read").notes, []);
+        assert_eq!(alice.change_notice(group).notes, []);
     }
 
     /// A fetched package is admissible to a circle and to a new one by

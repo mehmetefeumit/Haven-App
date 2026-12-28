@@ -1934,7 +1934,8 @@ pub mod tests {
     use futures::FutureExt;
 
     use crate::nostr::mls::changes::{
-        change, change_notice, fold_effects, send_location, ChangeError, LocationHeld, Made,
+        change, change_notice, fold_effects, send_location, unmade_removal_members, ChangeError,
+        LocationHeld, Made,
     };
     use crate::nostr::mls::commit_notes::{
         AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget,
@@ -4567,6 +4568,36 @@ pub mod tests {
         staged
     }
 
+    /// What a circle has not been told, and whom "remove again" asks for,
+    /// are read while an open's unsent removal is still to be asked again,
+    /// when no hold is to be had without waiting; and the read asks for
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circles_notice_is_read_while_an_opens_removal_is_still_to_be_asked_again() {
+        let (closed, _bob, relay, group, _, sent_before) =
+            a_killed_removal_closed(false, Clocks::default()).await;
+        let alice = closed.opened();
+        route(&alice, &group, &[&relay]);
+        let notes = alice.host.notes();
+        // Another removal, set aside unmade: it names a member still listed.
+        assert!(notes.keep_removal_targets(&group, &[alice.id()], 1, 0));
+        assert!(notes.note(&group, ChangeNote::QueuedRemovalDropped));
+        let owed = |host: &SessionHost| host.try_receive(DriveMode::FinishOnly).is_err();
+        assert!(owed(&alice.host), "premise");
+
+        assert_eq!(
+            change_notice(&alice.host, &group).notes,
+            [ChangeNote::QueuedRemovalDropped]
+        );
+        assert!(
+            unmade_removal_members(&alice.host, &group) == Some(vec![alice.id()]),
+            "not the member the removal named"
+        );
+
+        assert!(owed(&alice.host), "the read took a hold");
+        assert_eq!(relay.published().len(), sent_before);
+    }
+
     /// One circle whose record cannot be read holds back no other circle's
     /// owed removal: the first hold asks for it, and a caller that must not
     /// wait is held only while it is owed.
@@ -5294,7 +5325,9 @@ pub mod tests {
             .receive(DriveMode::FinishOnly)
             .await
             .expect("a hold");
-        !change_notice(&rx, &party.host, group).notes.is_empty()
+        let told = !change_notice(&party.host, group).notes.is_empty();
+        drop(rx);
+        told
     }
 
     /// Whether a change of Alice's to the circle waits in MDK's queue.
@@ -5939,7 +5972,7 @@ pub mod tests {
             Some(vec![member.id()]),
             "not held"
         );
-        let notice = change_notice(rx, &party.host, group);
+        let notice = change_notice(&party.host, group);
         for note in [ChangeNote::QueuedRemovalDropped, ChangeNote::RemovalUndone] {
             assert!(notice.notes.contains(&note), "not told");
         }
