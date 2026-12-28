@@ -5366,10 +5366,10 @@ impl CircleManager {
     ///
     /// # Errors
     ///
-    /// Only when no leave of the circle stands: as [`Self::leave_in`],
-    /// [`CircleError::EngineHeld`] when no hold can be taken, and a storage
-    /// error when an accept made before the leave could not be ended
-    /// (nothing is asked of MDK).
+    /// Only when no leave of the circle is read to stand: as
+    /// [`Self::leave_in`], [`CircleError::EngineHeld`] when no hold can be
+    /// taken, and a storage error when an accept made before the leave could
+    /// not be ended (nothing is asked of MDK).
     pub async fn leave_circle_driven(&self, group: &GroupId, now_ms: u64) -> Result<LeaveOutcome> {
         let mut d = match self.full_hold().await {
             Ok(d) => d,
@@ -5384,10 +5384,12 @@ impl CircleManager {
     }
 
     /// `asked`, or a pending leave where it failed and the leave of `group`
-    /// stands marked. A mark that cannot be read counts as standing.
+    /// is read to stand marked. A mark that cannot be read leaves the error
+    /// as it is: told a leave is pending that was never marked, the user
+    /// would not ask again, and the circle would go on being shared with.
     fn pressed(&self, group: &GroupId, asked: Result<LeaveOutcome>) -> Result<LeaveOutcome> {
         match asked {
-            Err(_) if !matches!(self.storage.has_leave_intent(group), Ok(false)) => {
+            Err(_) if matches!(self.storage.has_leave_intent(group), Ok(true)) => {
                 Ok(LeaveOutcome {
                     status: LeaveStatus::Pending,
                     retry_after_ms: None,
@@ -15650,11 +15652,13 @@ mod receive_tests {
         }
     }
 
-    /// A press that cannot read whether its leave stands is answered as one
-    /// that does, never as one that did not happen.
+    /// A press that cannot read whether its leave stands is answered as the
+    /// failure it met, never as a pending leave: nothing may have been
+    /// marked, and the user is to ask again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_press_whose_mark_cannot_be_read_is_pending() {
-        let (_alice, bob, _relay, group) = pair().await;
+    async fn a_press_whose_mark_cannot_be_read_is_not_told_as_a_leave() {
+        let (_alice, bob, relay, group) = pair().await;
+        let offered = relay.offers();
         exec(
             &bob.manager,
             "ALTER TABLE user_settings RENAME TO user_settings_away;",
@@ -15662,10 +15666,13 @@ mod receive_tests {
 
         let pressed = bob.manager.leave_circle_driven(&group, NOW_MS).await;
 
-        assert_eq!(
-            pressed.expect("answered as a leave").status,
-            LeaveStatus::Pending
+        assert!(pressed.is_err());
+        assert_eq!(relay.offers(), offered, "premise: nothing was asked");
+        exec(
+            &bob.manager,
+            "ALTER TABLE user_settings_away RENAME TO user_settings;",
         );
+        assert_eq!(bob.manager.leave_intent_at(&group).expect("read"), None);
     }
 
     /// A second press that cannot read whether a relay may hold the request
