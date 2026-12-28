@@ -506,9 +506,9 @@ impl PublishGate {
                 .is_some_and(|offered| offered.get_or_insert_with(|| id.clone()) == id)
     }
 
-    /// Ends the wait of `group`, if one runs: the user has asked for a
-    /// repair, which MDK merges into a self-update the circle already owes. A
-    /// refusal after it waits twice as long still.
+    /// Ends the wait of `group`, if one runs: the user has asked for
+    /// something of the circle, which MDK may make only after, or as part of,
+    /// what the wait holds. A refusal after it waits twice as long still.
     pub fn end_commit_wait(&self, group: &GroupId) {
         if let Some(refused) = locked(&self.refused_commits).get_mut(group) {
             refused.until = Duration::ZERO;

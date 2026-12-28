@@ -1662,6 +1662,11 @@ impl Publishing<'_> {
         let mut pass = Pass::default();
         self.begin(d, &mut pass);
         self.may_change(d, group, for_leave)?;
+        if !for_leave {
+            // MDK makes a removal it owes first, and a change queued behind
+            // one the wait holds would wait with it (T-REFUSED-REMAKE).
+            self.host.gate().end_commit_wait(group);
+        }
         let route = if for_leave {
             Some(self.leave_route(d, group, &mut pass).await)
         } else {
@@ -1884,6 +1889,9 @@ impl Publishing<'_> {
             .mark_leave(group, now_ms, Some(successor))
             .map_err(unread)?;
         let last = past_bound(asked.unwrap_or(now_ms), now_ms);
+        if last {
+            self.host.gate().press_leave(group);
+        }
         let mut tried = false;
         match self.hand_over(d, group, successor, last, &mut tried).await {
             Ok(None) => self.leave(d, group, now_ms).await,

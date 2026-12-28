@@ -551,6 +551,45 @@ impl Device {
             .is_ok_and(|members| members.iter().any(|member| member.id == self.me.id()))
     }
 
+    /// A change of the user's MDK keeps queued behind the eviction of the
+    /// member who left, which every relay has refused for an hour.
+    async fn queues_a_change_behind_a_refused_eviction(&self) {
+        self.owes_an_eviction().await;
+        self.relays_answer(REFUSALS[0]);
+        let _ = self.offered_by_hour(Driven::Idle, 60).await;
+        self.time.pass(Duration::from_secs(3));
+        let mut drive = self.me.host.drive().await.expect("a hold");
+        let asked = drive
+            .send_host_change(SendIntent::SelfUpdate {
+                group_id: self.group.clone(),
+            })
+            .await;
+        drop(drive);
+        assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+        assert!(self.holds_a_queued_change().await, "premise: queued");
+    }
+
+    async fn holds_a_queued_change(&self) -> bool {
+        let mut drive = self.me.host.drive().await.expect("a hold");
+        drive
+            .local(None, |rt| rt.has_queued_outbound_intents(&self.group))
+            .expect("the queue is read")
+    }
+
+    /// The leave of a circle whose third member takes this device's place, as
+    /// the app asks it and carries it on.
+    async fn hands_over_and_leaves(&self) {
+        let now = WallClock::now_ms(&*self.time);
+        let successor = self.peer.keys.public_key().to_bytes();
+        let mut drive = self.me.host.drive().await.expect("a hold");
+        let left = self
+            .publishing()
+            .hand_over_and_leave(&mut drive, &self.group, successor, now)
+            .await;
+        drop(drive);
+        assert!(left.is_ok(), "the leave is asked");
+    }
+
     /// Whether the member who left is still listed.
     async fn still_lists_the_leaver(&self) -> bool {
         let rx = self
@@ -832,6 +871,63 @@ async fn an_admins_refused_leave_is_paced_and_asks_every_relay_at_its_bound() {
             }
         }
     }
+}
+
+/// A change the user makes, or a leave, ends the wait an earlier refusal
+/// began: once the relays take changes again, what MDK queued behind the
+/// removal of a member who left goes out with it, not at the wait's end.
+#[tokio::test]
+async fn a_press_lets_out_a_change_queued_behind_a_refused_removal() {
+    for leaving in [false, true] {
+        let device = Device::new(true).await;
+        device.queues_a_change_behind_a_refused_eviction().await;
+        device.relays_answer(Answer::Takes);
+        // Each time the removal is due again, before what is queued.
+        device.time.pass(Duration::from_secs(3));
+        device.processor.drive_due().await;
+        assert!(device.holds_a_queued_change().await, "premise: it waits");
+        device.time.pass(Duration::from_secs(3));
+
+        if leaving {
+            device.leaves().await;
+        } else {
+            let successor = device.peer.keys.public_key().to_bytes();
+            let mut drive = device.me.host.drive().await.expect("a hold");
+            let made = device
+                .publishing()
+                .admin_handoff(&mut drive, &device.group, successor)
+                .await;
+            drop(drive);
+            assert!(made.is_ok(), "the change is asked");
+        }
+        for _ in 0..3 {
+            device.time.pass(Duration::from_secs(5));
+            device.processor.drive_due().await;
+        }
+        assert!(!device.still_lists_the_leaver().await);
+        assert!(!device.holds_a_queued_change().await, "it still waits");
+    }
+}
+
+/// So does the last try of a leave whose hand-over waits behind that change.
+#[tokio::test]
+async fn a_leave_at_its_bound_lets_out_what_its_hand_over_waits_behind() {
+    let device = Device::new(true).await;
+    device.queues_a_change_behind_a_refused_eviction().await;
+    device.hands_over_and_leaves().await;
+    for _ in 0..23 {
+        device.time.pass(Duration::from_mins(61));
+        device.hands_over_and_leaves().await;
+    }
+    device.relays_answer(Answer::Takes);
+    device.time.pass(Duration::from_mins(40));
+    assert!(
+        device.me.host.gate().commit_wait(&device.group).is_some(),
+        "premise: a wait runs"
+    );
+    assert!(device.holds_a_queued_change().await, "premise");
+    device.hands_over_and_leaves().await;
+    assert!(!device.still_lists_the_leaver().await);
 }
 
 /// While a relay leaves a change unanswered, the live plane drives when the
