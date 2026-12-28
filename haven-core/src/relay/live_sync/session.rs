@@ -2345,8 +2345,7 @@ impl LiveSyncCore {
 
     async fn stop_within(&self, budget: Duration) -> StopOutcome {
         self.shutdown.store(true, Ordering::Release);
-        // No drive begins a call from here on, and the cancel below ends the
-        // one under way: its attempt stays recorded as possibly exposed.
+        // No drive begins a hold from here on.
         self.processor.leave_foreground();
         // Raise cancel with the flag, not later: the receiver may be parked in
         // `recv().await` where it can never observe `shutdown`, and the pool's
@@ -2364,6 +2363,8 @@ impl LiveSyncCore {
         // processor's own receiver exists from construction; the tasks' do
         // not.)
         self.cancel_tx.send_replace(true);
+        // Before the lock, whose holder may be waiting for a relay's answer.
+        self.circle.host().gate().stop_sends();
         // Diagnostic (teardown-hang triage): these bracket the two awaits `stop`
         // can park on — the lifecycle-lock acquire and `stop_inner` — so a drive
         // log pinpoints WHERE a teardown stalls (or, if none of these appear at
@@ -2378,6 +2379,8 @@ impl LiveSyncCore {
         }
         self.stop_inner().await;
         drop(lifecycle);
+        // Again, for a hold that was beginning as the first landed.
+        self.circle.host().gate().stop_sends();
         self.join_tasks(Self::STOP_JOIN_BUDGET).await
     }
 
@@ -5355,8 +5358,8 @@ async fn release_silent_relays(
 ///
 /// **Rule 14.** It holds `Arc<CircleManager>` through the processor, so it is
 /// spawned with the supervisor and joined by `stop`. A drive under way at a
-/// stop is not awaited to its budget's end: the same cancel makes its
-/// transport give every relay up ([`super::drive`]), and it returns.
+/// stop is not awaited to its budget's end: the stop ends its sends where
+/// they stand (`PublishGate::stop_sends`), and it returns.
 ///
 /// It also serves the one NIP-77 pass a foreground entry is owed, after the
 /// drive it asked for and once the entry's stored replay is in, on the

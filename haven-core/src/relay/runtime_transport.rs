@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -208,7 +208,8 @@ pub enum MaintenanceStopped {
 /// [`set_background`](Self::set_background)) and closes it when the session
 /// stops ([`close`](Self::close)).
 pub struct PublishGate {
-    state: AtomicU8,
+    /// Written through the first half, read and waited on through the second.
+    state: (watch::Sender<u8>, watch::Receiver<u8>),
     maintenance: AtomicBool,
     background: Mutex<Option<Window>>,
     latch: Arc<SendsLatch>,
@@ -246,7 +247,7 @@ impl PublishGate {
     #[must_use]
     pub fn closed(uptime: Arc<dyn MonotonicClock>, latch: Arc<SendsLatch>) -> Arc<Self> {
         Arc::new(Self {
-            state: AtomicU8::new(CLOSED),
+            state: watch::channel(CLOSED),
             maintenance: AtomicBool::new(false),
             background: Mutex::new(None),
             latch,
@@ -297,8 +298,28 @@ impl PublishGate {
         self.begin(CLOSED);
     }
 
+    /// Closes the gate on the hold in progress, for a stop of the session,
+    /// which waits for no relay: a send under way ends at once, not sent
+    /// before its frame may have left and possibly exposed after, and the
+    /// hold begins no other. What it has tallied stands, and the next hold
+    /// sends as any does.
+    pub(crate) fn stop_sends(&self) {
+        self.state.0.send_replace(CLOSED);
+    }
+
+    /// Resolves once the gate is closed.
+    async fn closing(&self) {
+        // The sender is this gate's own, so the channel cannot close.
+        let mut state = self.state.1.clone();
+        let _ = state.wait_for(|state| *state == CLOSED).await;
+    }
+
+    fn state(&self) -> u8 {
+        *self.state.1.borrow()
+    }
+
     fn begin(&self, state: u8) {
-        self.state.store(state, Ordering::SeqCst);
+        self.state.0.send_replace(state);
         locked(&self.cleared).clear();
         *locked(&self.tally) = CallTally::default();
     }
@@ -311,7 +332,7 @@ impl PublishGate {
     /// otherwise it receives and re-sends as a receive-only hold does.
     #[must_use]
     pub fn mode(&self) -> Option<DriveMode> {
-        match self.state.load(Ordering::SeqCst) {
+        match self.state() {
             FULL => Some(DriveMode::Full),
             FINISH_ONLY => Some(DriveMode::FinishOnly),
             BACKGROUND => Some(if self.background_may_send() {
@@ -338,7 +359,7 @@ impl PublishGate {
     /// permitted or not: it then sends nothing it had not let go already.
     #[must_use]
     pub fn cut_short(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == BACKGROUND
+        self.state() == BACKGROUND
             && locked(&self.background).is_none_or(|window| window.epoch != self.latch.epoch())
     }
 
@@ -511,7 +532,8 @@ pub(crate) enum Unsent {
     Unreachable,
     /// Asked before the relay's wait after its last failure had passed.
     Early,
-    /// The dial was given up: another relay had acknowledged the location.
+    /// The dial was given up: another relay had acknowledged the location, or
+    /// the session is being stopped.
     Abandoned,
     /// The mode of the hold: owed to a later one.
     Held,
@@ -880,12 +902,23 @@ impl OneRelay {
         budget: Budget,
         quorum: Option<&LocationSend>,
     ) -> Answer {
-        let met = quorum_met(quorum, budget.grace).fuse();
+        let met = async {
+            tokio::select! {
+                () = quorum_met(quorum, budget.grace) => {}
+                () = self.gate.closing() => {}
+            }
+        }
+        .fuse();
         futures::pin_mut!(met);
         let relay = match self.connected(url, budget.dial, &mut met).await {
             Ok(relay) => relay,
             Err(unsent) => return Answer::NotSent(unsent),
         };
+        // Nor may a relay that answered the dial as the session was stopped be
+        // written to.
+        if self.gate.mode().is_none() {
+            return Answer::NotSent(Unsent::Held);
+        }
         // The wait for the relay may have outlived the user's choice to share.
         if quorum.is_some_and(|send| self.gate.ended_since(send.sends_epoch)) {
             return Answer::NotSent(Unsent::Declined);
@@ -4444,6 +4477,73 @@ mod tests {
             assert!(failure.rejection_category.is_none());
         }
         assert!(rig.relay.client.relays().await.is_empty());
+    }
+
+    /// A stop ends a send where it stands, dialling or written; the hold
+    /// begins no other, and keeps what it was answered before.
+    #[tokio::test]
+    async fn a_stop_ends_a_send_where_it_stands_and_its_hold_begins_no_other() {
+        for (stall, ended) in [
+            (Stall::BeforeUpgrade, Answer::NotSent(Unsent::Abandoned)),
+            (Stall::BeforeReading, Answer::Unanswered),
+        ] {
+            let mut stalled = Below::start(stall);
+            let rig = rig();
+            let endpoint = TransportEndpoint(stalled.url.clone());
+            let events = [change_event(&rig), change_event(&rig)];
+            let send = |event| {
+                let checked = Checked::of(event).expect("a signed event");
+                rig.relay.send(&endpoint, checked, AMPLE, None)
+            };
+            rig.gate.note(|tally| tally.accepted = true);
+            let began = tokio::time::Instant::now();
+
+            let (answer, ()) = tokio::join!(send(&events[0]), async {
+                if stall == Stall::BeforeReading {
+                    let written = stalled.unread.wait_for(|unread| *unread).await;
+                    written.expect("the relay runs");
+                }
+                while stalled.dials.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                rig.gate.stop_sends();
+            });
+
+            assert_eq!(answer, ended);
+            assert!(began.elapsed() < AMPLE.dial, "it waited its budget out");
+            assert_eq!(send(&events[1]).await, Answer::NotSent(Unsent::Held));
+            assert!(rig.gate.take_tally().accepted);
+        }
+    }
+
+    /// A relay whose dial has been answered when the session is stopped is
+    /// not written to: the send ends as one that sent nothing.
+    #[tokio::test]
+    async fn a_relay_connected_as_the_session_stops_is_not_written_to() {
+        let relay = ScriptedRelay::start();
+        let (connects, held) = watch::channel(false);
+        relay.hold_dials(held);
+        let rig = rig();
+        let event = change_event(&rig);
+        let endpoint = TransportEndpoint(relay.url().to_owned());
+        let checked = Checked::of(&event).expect("a signed event");
+        let send = rig.relay.send(&endpoint, checked, AMPLE, None);
+        futures::pin_mut!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "it dials");
+
+        // Nothing polls the send until it is both connected and stopped.
+        connects.send_replace(true);
+        let up = || async {
+            let relays = rig.relay.client.relays().await;
+            relays.values().any(|relay| relay.status().is_connected())
+        };
+        while !up().await {
+            tokio::task::yield_now().await;
+        }
+        rig.gate.stop_sends();
+
+        assert_eq!(send.await, Answer::NotSent(Unsent::Held));
+        assert_eq!(relay.offers(), 0);
     }
 
     /// MDK drops a send still dialling once another relay has the event. The

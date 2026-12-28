@@ -11240,12 +11240,15 @@ mod send_tests {
         assert_eq!(connected(&alice.manager).await, 0);
     }
 
-    /// A pause, and a stop, while a relay holds the `OK` of a commit the user
-    /// asked for: each returns with the answer still out, the answer then
-    /// confirms the commit on the socket it was written to, and the pool ends
-    /// empty.
+    /// A pause while a relay holds the `OK` of a commit the user asked for
+    /// returns with the answer still out: the answer then confirms the commit
+    /// on the socket it was written to, and the pool ends empty. A stop
+    /// returns with it out too and gives it up: the commit stays pending as
+    /// one the relay may hold, the pool is already empty, and the next drive
+    /// sends the relay the same bytes.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_pause_or_a_stop_neither_cuts_nor_waits_for_a_commits_answer() {
+    async fn a_pause_keeps_a_commits_answer_and_a_stop_gives_it_up_and_neither_waits() {
+        use cgka_traits::storage::OutboundFanoutStorage as _;
         for stops in [false, true] {
             let relay = ScriptedRelay::start();
             let (alice, bob) = (device(), device());
@@ -11256,28 +11259,121 @@ mod send_tests {
             let (answer, reached) = answers_when_told(&relay, || Verdict::Keep);
             let successor = bob.keys.public_key();
 
-            let (handed, ()) =
+            let (handed, answer) =
                 tokio::join!(manager.admin_handoff_driven(&group, &successor), async {
                     written(reached).await;
                     if stops {
                         let _ = core.stop().await;
                     } else {
                         core.pause_subscriptions().await.expect("paused");
+                        assert_eq!(connected(&manager).await, 1, "cut");
+                        // Only here does the relay answer: the call above did
+                        // not wait for it.
+                        answer.send_replace(true);
                     }
-                    assert_eq!(connected(&manager).await, 1, "stops {stops}: cut");
-                    // Only here does the relay answer: the call above did not
-                    // wait for it.
-                    answer.send_replace(true);
+                    answer
                 });
 
-            assert!(
-                matches!(handed.expect("handed").status, EvolutionStatus::Confirmed),
-                "stops {stops}"
-            );
+            let handed = handed.expect("handed").status;
             assert_eq!(relay.offers() - offered, 1, "stops {stops}: sent again");
             manager.host().send_pool().close_ended().await;
             assert_eq!(connected(&manager).await, 0, "stops {stops}: left up");
+            if !stops {
+                assert!(matches!(handed, EvolutionStatus::Confirmed));
+                continue;
+            }
+            assert!(!*answer.borrow(), "the relay has not answered yet");
+            assert!(matches!(handed, EvolutionStatus::Unresolved));
+            let owed = manager
+                .host()
+                .store()
+                .list_outbound_fanouts_for_group(&group)
+                .expect("the records");
+            assert!(owed
+                .iter()
+                .any(cgka_traits::OutboundFanout::possible_exposure));
+            assert!(!admins(&manager, &group).contains(&successor.to_bytes()));
         }
+    }
+
+    /// A stop that has to wait for whoever holds the session's lifecycle ends
+    /// the sends under way before that wait, since the holder may be waiting
+    /// for one, and those begun during it before it joins its tasks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_a_send_before_and_after_its_wait_for_the_lifecycle() {
+        for begun_during_the_wait in [false, true] {
+            let relay = ScriptedRelay::start();
+            let (alice, bob) = (device(), device());
+            let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+            let manager = Arc::new(alice.manager);
+            let core = crate::relay::live_sync::LiveSyncCore::new_local(Arc::clone(&manager));
+            let (_never, reached) = answers_when_told(&relay, || Verdict::Keep);
+            let successor = bob.keys.public_key();
+            let lifecycle = core.hold_lifecycle_for_test().await;
+            let stop = core.stop();
+            futures::pin_mut!(stop);
+            if begun_during_the_wait {
+                assert!(futures::poll!(&mut stop).is_pending(), "it waits");
+            }
+            let began = std::time::Instant::now();
+            let handed = manager.admin_handoff_driven(&group, &successor);
+            futures::pin_mut!(handed);
+            tokio::select! {
+                _ = &mut handed => panic!("ended before the stop"),
+                () = written(reached) => {}
+            }
+
+            let handed = if begun_during_the_wait {
+                drop(lifecycle);
+                futures::join!(&mut stop, handed).1
+            } else {
+                assert!(futures::poll!(&mut stop).is_pending(), "it waits");
+                let handed = handed.await;
+                drop(lifecycle);
+                let _ = stop.await;
+                handed
+            };
+
+            assert!(matches!(
+                handed.expect("handed").status,
+                EvolutionStatus::Unresolved
+            ));
+            assert!(
+                began.elapsed() < crate::relay::runtime_transport::CHANGE_BUDGET.answer,
+                "begun during the wait {begun_during_the_wait}: it waited for the relay"
+            );
+        }
+    }
+
+    /// A stop gives up a location where it stands: what a relay may hold is
+    /// told as the send it was, never as one that was stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_a_stop_cuts_is_told_as_what_a_relay_may_hold() {
+        let relay = ScriptedRelay::start();
+        let alice = device();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let manager = Arc::new(alice.manager);
+        let core = crate::relay::live_sync::LiveSyncCore::new_local(Arc::clone(&manager));
+        let (_never, reached) = answers_when_told(&relay, || Verdict::Keep);
+        let fix = LocationMessage::new(48.2, 16.3);
+
+        let (sealed, _) = tokio::join!(
+            manager.seal_location_driven(&group, &fix, DriveMode::Full, 0),
+            async {
+                written(reached).await;
+                core.stop().await
+            }
+        );
+
+        assert!(matches!(
+            sealed.expect("answered").seal,
+            LocationSeal::Sealed {
+                publish: LocationPublish::Unreachable,
+                ..
+            }
+        ));
+        manager.host().send_pool().close_ended().await;
+        assert_eq!(connected(&manager).await, 0);
     }
 
     /// MDK stops waiting at the first acknowledgement and drops the send a
@@ -13782,6 +13878,87 @@ mod receive_tests {
             let _resumed = driven.await.expect("driven");
 
             assert_eq!(messages(&relay).len() - before, sent, "{waited:?} waited");
+        }
+    }
+
+    /// How far the session's own drive has come with a commit it owes a relay
+    /// that never answers, when the session is stopped.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StopLands {
+        WhileDialling,
+        AtTheWrite,
+        TwoSecondsAfterIt,
+    }
+
+    /// A stop ends the send the session's own drive has under way and is
+    /// answered by its first call. The commit stays pending, as one the relay
+    /// may hold once it was written, and the next drive sends the same bytes.
+    #[tokio::test]
+    async fn a_stop_waits_for_no_relay_of_the_sessions_own_drive() {
+        use crate::relay::live_sync::{Claim, LiveSyncCore, StopOutcome};
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+        for lands in [
+            StopLands::WhileDialling,
+            StopLands::AtTheWrite,
+            StopLands::TwoSecondsAfterIt,
+        ] {
+            let was_written = lands != StopLands::WhileDialling;
+            let (alice, bob, relay, group) = pair().await;
+            promotion_queued(&alice, &bob, &group).await;
+            let pool = alice.manager.host().send_pool();
+            pool.close_when_idle(crate::relay::send_pool::CloseUntil::Closed)
+                .await;
+            let (reached, mut offered) = tokio::sync::watch::channel(false);
+            relay.on_publish(move |_| {
+                reached.send_replace(true);
+                Verdict::KeepSilently
+            });
+            let (connects, held) = tokio::sync::watch::channel(was_written);
+            relay.hold_dials(held);
+            let before = messages(&relay).len();
+            let manager = Arc::new(alice.manager);
+            let core = LiveSyncCore::new_local(Arc::clone(&manager));
+            core.start(&[], &[]).await.expect("started");
+            core.claim_foreground(Claim::Foreground).await;
+            if was_written {
+                offered.wait_for(|told| *told).await.expect("it runs");
+            } else {
+                while manager.drive_pool().get_relay_status().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if lands == StopLands::TwoSecondsAfterIt {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::time::resume();
+            }
+
+            assert_eq!(core.stop().await, StopOutcome::Drained, "{lands:?}");
+
+            manager.host().send_pool().close_ended().await;
+            assert!(manager.drive_pool().get_relay_status().await.is_empty());
+            let owed = manager
+                .host()
+                .store()
+                .list_outbound_fanouts_for_group(&group)
+                .expect("the records");
+            assert_eq!(owed.len(), 1, "{lands:?}: rolled back");
+            assert_eq!(owed[0].possible_exposure(), was_written, "{lands:?}");
+            assert_eq!(messages(&relay).len() - before, usize::from(was_written));
+
+            connects.send_replace(true);
+            relay.on_publish(|_| Verdict::Keep);
+            alice.wall.to(now_secs() + 600);
+            alice.uptime.advance(Duration::from_mins(2));
+            let _drive = manager.drive_foreground(NOW_MS).await.expect("driven");
+
+            let sent = messages(&relay).split_off(before);
+            assert_eq!(sent.len(), 1 + usize::from(was_written), "{lands:?}");
+            assert!(
+                sent.iter()
+                    .all(|event| event.id.as_bytes() == owed[0].message_id().as_slice()),
+                "{lands:?}: other bytes"
+            );
         }
     }
 
