@@ -115,6 +115,7 @@ RUNNER_DIR="${REPO_ROOT}/haven/ios/Runner"
 BG_PROVIDER="${REPO_ROOT}/haven/lib/src/providers/background_location_provider.dart"
 BG_PUBLISH_DRIVE="${REPO_ROOT}/haven/integration_test/ios_bg_publish_test.dart"
 BG_PUBLISH_WORKFLOW="${REPO_ROOT}/.github/workflows/e2e-ios-background-publish.yml"
+LANES_MANIFEST="${REPO_ROOT}/tooling/e2e/lanes.json"
 SLC_HANDLER="${REPO_ROOT}/haven/ios/Runner/HavenSLCHandler.swift"
 BGTASK_HANDLER="${REPO_ROOT}/haven/ios/Runner/HavenBGTaskHandler.swift"
 BURST_COORDINATOR="${REPO_ROOT}/haven/lib/src/services/background_burst_coordinator.dart"
@@ -140,7 +141,7 @@ lfail() {
   _lf=1
 }
 
-for f in "$SERVICE" "$PROVIDER" "$MAP_SHELL" "$PLIST" "$SESSION_HANDLER" "$APP_DELEGATE" "$SCENE_DELEGATE" "$BG_PROVIDER" "$BG_PUBLISH_DRIVE" "$BG_PUBLISH_WORKFLOW" "$STREAM_HANDLER" "$IOS_SOURCE" "$PBXPROJ"; do
+for f in "$SERVICE" "$PROVIDER" "$MAP_SHELL" "$PLIST" "$SESSION_HANDLER" "$APP_DELEGATE" "$SCENE_DELEGATE" "$BG_PROVIDER" "$BG_PUBLISH_DRIVE" "$BG_PUBLISH_WORKFLOW" "$LANES_MANIFEST" "$STREAM_HANDLER" "$IOS_SOURCE" "$PBXPROJ"; do
   [[ -f "$f" ]] || { echo "FAIL: expected file not found: $f" >&2; exit 1; }
 done
 command -v xmllint >/dev/null 2>&1 || { echo "FAIL: xmllint (libxml2-utils) is required by this guard" >&2; exit 1; }
@@ -1731,7 +1732,7 @@ check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
     return "$_lf"
   fi
   if [[ -z "$attempt_mins" ]]; then
-    lfail "e2e-ios-background-publish.yml declares no parseable \`timeout_minutes:\` for its retry step — without a per-attempt deadline the retry cannot bound an attempt at all, and the drive's own Timeout has nothing to sit inside"
+    lfail "${workflow##*/} declares no parseable \`timeout_minutes:\` for its retry step — without a per-attempt deadline the retry cannot bound an attempt at all, and the drive's own Timeout has nothing to sit inside"
     return "$_lf"
   fi
   local -a DRIVE_MIN ATTEMPT_MIN
@@ -1752,7 +1753,7 @@ check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
     grep -qF 'Timeout(Duration(minutes: liveSyncEnabled ?' <<<"$drive_line" ||
       lfail "ios_bg_publish_test.dart's per-leg drive Timeout does not key on \`liveSyncEnabled ?\` (it reads: ${drive_line#"${drive_line%%[![:space:]]*}"}). This check pairs the drive's values against the workflow's timeout_minutes values POSITIONALLY, so both ends must select legs in the same polarity — a negated or renamed condition here silently hands each leg the other leg's per-attempt deadline while every pair still clears the ${overhead}m overhead. Write it as \`liveSyncEnabled ? <live-sync leg> : <poll leg>\`, or teach this check the new condition in the same commit"
     grep -qF "live_sync == 'true' &&" <<<"$wf_line" ||
-      lfail "e2e-ios-background-publish.yml's per-leg \`timeout_minutes:\` does not key on \`matrix.live_sync == 'true' &&\` (it reads: ${wf_line}). This check pairs it against the drive's Timeout values POSITIONALLY, so both ends must select legs in the same polarity — flipping this one expression to \`!=\` (or reordering its arms) leaves the counts equal and every pair clearing the ${overhead}m overhead while the live-sync leg is bounded by the poll leg's deadline. Keep the true arm first, matching the drive"
+      lfail "${workflow##*/}'s per-leg \`timeout_minutes:\` does not key on \`matrix.live_sync == 'true' &&\` (it reads: ${wf_line}). This check pairs it against the drive's Timeout values POSITIONALLY, so both ends must select legs in the same polarity — flipping this one expression to \`!=\` (or reordering its arms) leaves the counts equal and every pair clearing the ${overhead}m overhead while the live-sync leg is bounded by the poll leg's deadline. Keep the true arm first, matching the drive"
   fi
   local i
   for i in "${!DRIVE_MIN[@]}"; do
@@ -1885,6 +1886,27 @@ check_poll_path_background_wake() { # <map_shell.dart>
   return "$_lf"
 }
 
+# check_bg_publish_rows <drive> <lanes.json> — checks 15 and 18 on the manifest's
+# lanes of this drive, written out as the matrix those two read. The shortest
+# attempt of each receive plane stands for it, so no row can hide behind
+# another; a plane with no row leaves its value out, which check 15 refuses.
+check_bg_publish_rows() { # <drive> <lanes.json>
+  local dir rc=0
+  dir="$(mktemp -d)"
+  jq -r '
+    [.ios_batches[].lanes[] | select(.scenario == "integration_test/ios_bg_publish_test.dart")] as $l
+    | def least(live): [$l[] | select(.env.HAVEN_LIVE_SYNC == live).attempt_min] | min;
+      "        include:",
+      ($l[] | "          - leg: \(.id)", "            tier: \(.env.HAVEN_BGP_AUTH_TIER)", "            live_sync: \"\(.env.HAVEN_LIVE_SYNC)\""),
+      "    steps:",
+      "          timeout_minutes: ${{ live_sync == \u0027true\u0027 && \(least("true")) || \(least("false")) }}"
+    ' "$2" >"${dir}/lanes.json" 2>/dev/null || true
+  check_bg_publish_timeout_ladder "$1" "${dir}/lanes.json" || rc=1
+  check_poll_leg_tier "${dir}/lanes.json" || rc=1
+  rm -rf "${dir:?}"
+  return "$rc"
+}
+
 # check_poll_leg_tier <workflow yml> — the poll leg's authorization tier keeps
 # P2d's list of the row's writers exact; it is not a sampling choice.
 #
@@ -1924,7 +1946,7 @@ check_poll_leg_tier() { # <workflow yml>
       END { if (n) print leg "\t" tier "\t" ls }
     ')"
   if [[ -z "$rows" ]]; then
-    lfail "e2e-ios-background-publish.yml declares no parseable matrix \`include:\` legs (leg/tier/live_sync) — the lane's three legs are what make it a matrix, and this check has nothing left to read. If the matrix shape changed, re-point this check in the same commit"
+    lfail "${workflow##*/} declares no parseable matrix \`include:\` legs (leg/tier/live_sync) — the lane's three legs are what make it a matrix, and this check has nothing left to read. If the matrix shape changed, re-point this check in the same commit"
     return "$_lf"
   fi
   local poll_legs
@@ -1933,13 +1955,13 @@ check_poll_leg_tier() { # <workflow yml>
   n_poll="$(grep -c . <<<"${poll_legs}" || true)"
   [[ -n "$poll_legs" ]] || n_poll=0
   if (( n_poll == 0 )); then
-    lfail "e2e-ios-background-publish.yml has no leg with live_sync: \"false\" — the POLL configuration's background receive branch is then unmeasured under a real OS backgrounding anywhere in the repo, which is the gap OD4-d was closed by adding that leg. If the rollback path was retired, remove P2d and this check in the same commit"
+    lfail "${workflow##*/} has no leg with live_sync: \"false\" — the POLL configuration's background receive branch is then unmeasured under a real OS backgrounding anywhere in the repo, which is the gap OD4-d was closed by adding that leg. If the rollback path was retired, remove P2d and this check in the same commit"
   fi
   local leg tier ls
   while IFS=$'\t' read -r leg tier ls; do
     [[ -n "$leg" ]] || continue
     if [[ "$tier" != 'when-in-use' ]]; then
-      lfail "e2e-ios-background-publish.yml's poll leg '${leg}' runs tier '${tier}', not when-in-use. P2d's oracle is the PERSISTED last-known store, and under an Always grant the native SLC wake writes that same store through the same runCatchup without advancing the receive timer's sweep count — a third writer of the row that the drive's and the lane header's list (the timer and a burst's receive-before-seal) does not name. Keep the poll leg at when-in-use, or restate that list in both before changing it"
+      lfail "${workflow##*/}'s poll leg '${leg}' runs tier '${tier}', not when-in-use. P2d's oracle is the PERSISTED last-known store, and under an Always grant the native SLC wake writes that same store through the same runCatchup without advancing the receive timer's sweep count — a third writer of the row that the drive's and the lane header's list (the timer and a burst's receive-before-seal) does not name. Keep the poll leg at when-in-use, or restate that list in both before changing it"
     fi
   done <<<"$poll_legs"
   return "$_lf"
@@ -3249,6 +3271,13 @@ check_poll_path_background_wake "$MAP_SHELL" || FAILED=1
 check_poll_leg_tier "$BG_PUBLISH_WORKFLOW" || FAILED=1
 
 # ---------------------------------------------------------------------------
+# 20. Both of the above for the same legs as lanes of tooling/e2e/lanes.json
+#     (docs/CI_RESTRUCTURE_PLAN.md §8.14). 15 and 18 themselves go with the old
+#     workflow.
+# ---------------------------------------------------------------------------
+check_bg_publish_rows "$BG_PUBLISH_DRIVE" "$LANES_MANIFEST" || FAILED=1
+
+# ---------------------------------------------------------------------------
 # 19. P3's settle window must have an oracle that OUTLIVES the app.
 #
 #     The disable is what removes the app's claim to execute in the
@@ -3297,7 +3326,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=419
+  local -r SELF_TEST_FIXTURES=425
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -6339,6 +6368,26 @@ EOF
             live_sync: \"false\"/          # - leg: when-in-use-poll
           #   tier: when-in-use
           #   live_sync: \"false\"}"
+
+  # --- check_bg_publish_rows -------------------------------------------------
+  #
+  # The committed manifest and drive, and one edit to the manifest at a time.
+  _rows() { # <label> <want-rc> <jq edit>
+    local got=0
+    jq "(.ios_batches[].lanes[] | select(.scenario | endswith(\"/ios_bg_publish_test.dart\"))) |= ($3)" \
+      "${LANES_MANIFEST}" >"${tmp}/rows.json"
+    ( check_bg_publish_rows "${BG_PUBLISH_DRIVE}" "${tmp}/rows.json" ) >/dev/null 2>&1 || got=$?
+    _record "$1" "$2" "${got}"
+  }
+  _rows 'rows: the committed lanes pass' 0 .
+  _rows 'rows: one live lane with a shorter attempt than its drive needs' 1 \
+    'if .env.HAVEN_BGP_AUTH_TIER == "always" then .attempt_min = 60 else . end'
+  _rows 'rows: the poll lane with a shorter one' 1 \
+    'if .env.HAVEN_LIVE_SYNC == "false" then .attempt_min = 60 else . end'
+  _rows 'rows: the poll lane under Always' 1 \
+    'if .env.HAVEN_LIVE_SYNC == "false" then .env.HAVEN_BGP_AUTH_TIER = "always" else . end'
+  _rows 'rows: no poll lane' 1 '.env.HAVEN_LIVE_SYNC = "true"'
+  _rows 'rows: no lane of this drive at all' 1 '.scenario = "integration_test/other_test.dart"'
 
   # --- check_pbxproj_stream_handler -----------------------------------------
   #
