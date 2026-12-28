@@ -1,0 +1,19 @@
+# EXPERIMENT, never merge: what `simctl privacy reset` does to a location grant.
+name: Probe simulator location reset
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-ios-privacy-probe*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+      - id: sim
+        run: bash tooling/e2e/ci/boot-ios-sim.sh no-flutter-build
+      - run: bash tooling/e2e/ci/privacy-probe.sh "${{ steps.sim.outputs.udid }}"
