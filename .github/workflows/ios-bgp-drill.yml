@@ -1,0 +1,21 @@
+# EXPERIMENT, never merge: two of the new batches alone, on two Macs.
+name: Drill ios-profile and one background-publish leg
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-ios-bgp-drill*']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  e2e-ios-profile:
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-profile
+      job_cap: 217
+  e2e-ios-bgp:
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-live-sync
+      job_cap: 297
