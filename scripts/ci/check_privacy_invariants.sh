@@ -2138,7 +2138,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=143
+EXPECTED_FIXTURES=145
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2618,6 +2618,7 @@ self_test() {
   # shellcheck disable=SC2064
   trap "rm -rf '${SELFTEST_TMP}'" RETURN
   _mkrepo "${SELFTEST_TMP}/base"
+  ( cd "${SELFTEST_TMP}/base" && _lane_template )
 
   log "self-test: the manifest describes its tree"
   _fixture "a fully-connected manifest passes" 0 - ""
@@ -2817,13 +2818,17 @@ self_test() {
   # The lane workflow is a template: what a row runs is in `lane.sh render`'s
   # copy only, here a stand-in that writes the fixture's rendering.
   local lanes_cite="jq '.invariants[0].guards = [\"tooling/e2e/ci/check-oracle.sh#workflow=e2e-android-lanes.yml\"]' docs/privacy/privacy_invariants.json > m.json && mv m.json docs/privacy/privacy_invariants.json"
-  _fixture "a lane oracle its row's rendering runs passes" 0 - "" "_lane_template && ${lanes_cite}"
+  _fixture "a lane oracle its row's rendering runs passes" 0 - "" "${lanes_cite}"
   _fixture "*** a lane oracle no row runs fails ***" 1 '[rule 6]' "" \
-    "_lane_template && sed -i 's|check-oracle|check-other|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+    "sed -i 's|check-oracle|check-other|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
   _fixture "*** a lane oracle in a continue-on-error step fails ***" 1 '[rule 6]' "" \
-    "_lane_template && sed -i 's|^      - name: Finish.*|&\\n        continue-on-error: true|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+    "sed -i 's|^      - name: Finish.*|&\\n        continue-on-error: true|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
   _fixture "*** lanes that do not render fail ***" 1 '[rule 6]' "" \
-    "_lane_template && rm tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+    "rm tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+  _fixture "*** a rendering with no lane fails ***" 1 '[rule 6]' "" \
+    "printf 'jobs:\\n' > tooling/e2e/ci/rendered.yml"
+  _fixture "*** a lane template that is gone fails ***" 1 '[rule 6]' "" \
+    "rm .github/workflows/e2e-android-lanes.yml"
   _fixture "a guard workflow no push/pull_request reaches fails" 1 '[rule 6]' "" \
     "rm .github/workflows/ci.yml"
   _fixture "a workflow with no runner steps at all fails" 1 '[rule 6]' "" \

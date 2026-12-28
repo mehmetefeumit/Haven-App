@@ -404,7 +404,7 @@ state_get() {
 
 arm_failed() {
   write_state "status=failed" "reason=$1"
-  err "ERROR: the app egress check could not be installed: $1. Infrastructure, not a verdict about the app: the drive still runs, and the App egress verdict step will be red (rc 3)."
+  err "ERROR: the app egress check could not be installed: $1. Infrastructure, not a verdict about the app: the drive still runs, and the app-egress-verdict oracle in \`Finish the lane\` will be red (rc 3)."
 }
 
 do_arm() {

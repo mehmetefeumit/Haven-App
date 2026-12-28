@@ -881,7 +881,11 @@ check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <
     fi
   done <<<"${jobs}"
 
-  [[ ! -f "${wf}/${LANE_TEMPLATE}" ]] || check_lane_template "${wf}" "${harness}"
+  if [[ -f "${wf}/${LANE_TEMPLATE}" ]]; then
+    check_lane_template "${wf}" "${harness}"
+  else
+    broken "(k) ${LANE_TEMPLATE} does not exist, so no Android lane was checked. If it was renamed, rename LANE_TEMPLATE with it."
+  fi
 
   for base in "${!NO_CAPTURE_WORKFLOWS[@]}"; do
     [[ -f "${wf}/${base}" ]] || violation "NO_CAPTURE_WORKFLOWS names ${base}, which does not exist under ${wf#"${REPO_ROOT}"/}. A record of a workflow that is gone is a record nobody can re-derive; delete the entry."
@@ -1231,7 +1235,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=79
+  local -r SELF_TEST_CASES=80
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1499,6 +1503,8 @@ self_test() {
   _expect "(k) a drive env that does not turn the scan on fails" "${d}" 1 "HAVEN_LOGSCAN=true"
   d="${tmp}/k10"; mut "${b}" "${d}" 'harness/lane.sh' 's|^  stage "|  copy_logs "|'
   _expect "(k) a finish that does not stage fails" "${d}" 1 "does not call stage"
+  d="${tmp}/k11"; rm -rf "${d}"; cp -r "${b}" "${d}"; mv "${d}/${lt}" "${d}/wf/e2e-renamed.yml"
+  _expect "(k) a lane template that is gone or renamed is BROKEN, never clean" "${d}" 2 "no Android lane was checked"
 
   # no-capture record, extractor cross-check
   d="${tmp}/n1"; mut "${b}" "${d}" 'wf/flutter-check.yml' 's|^(\s+)run: flutter analyze.*|\1run: flutter test 2>\&1 \| tee "${RUNNER_TEMP}/t.log"|'

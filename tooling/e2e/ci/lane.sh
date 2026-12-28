@@ -643,6 +643,10 @@ cmd_drive() {
 # check_wire_oracle_lane_reachable.sh reads the wire chain and
 # check_privacy_invariants.sh the scripts an invariant cites.
 readonly TEMPLATE_DRIVE='bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"'
+readonly TEMPLATE_STRATEGY='    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.lanes) }}'
 shown_lines() { # shown_lines <row> <verb>
   local name
   has_infra "$1" wire-proxy || return 0
@@ -661,14 +665,20 @@ cmd_render() {
   local out="$1" plan lanes entry id row script w q env_lines drive_env_lines uncapped
   plan="$(cmd_plan)"
   lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
-  # A line indented deeper than `script:` after the drive line continues its
-  # plain scalar (YAML folds it into the command), which a line-oriented
-  # guard would not read; the drive line ends its value.
-  awk -v want="          script: ${TEMPLATE_DRIVE}" '
-      $0 == want { after = 1; next }
-      after && NF { match($0, /^ */); if (RLENGTH > 10) bad = 1; after = 0 }
-      END { exit bad }' "${LANE_WORKFLOW}" \
-    || die "the lane workflow's drive line is continued on the next line; render replaces only that line, so the drive step must be exactly 'script: ${TEMPLATE_DRIVE}'"
+  # Each line whose exit code is the lane's, exactly and once, so nothing after
+  # it can swallow that code. A line indented deeper than its key continues the
+  # plain scalar (YAML folds it into the command), which a line-oriented guard
+  # would not read.
+  awk -v drive="          script: ${TEMPLATE_DRIVE}" -v run='        run: bash tooling/e2e/ci/lane.sh ' '
+      BEGIN { want[drive]; want[run "prepare \"${HAVEN_LANE}\" \"${RUNNER_TEMP}/in\""]
+              want[run "restore \"${HAVEN_LANE}\""]; want[run "finish \"${HAVEN_LANE}\""]; want[run "judge \"${HAVEN_LANE}\""] }
+      $0 in want { seen[$0]++; match($0, /^ */); key = RLENGTH; after = 1; next }
+      after && NF { match($0, /^ */); if (RLENGTH > key) bad = 1; after = 0 }
+      END { for (l in want) if (seen[l] != 1) bad = 1; exit bad }' "${LANE_WORKFLOW}" \
+    || die "the lane workflow's prepare, drive, restore, finish and judge lines must each be exactly 'lane.sh <verb> …', once, and end there; the drive's is 'script: ${TEMPLATE_DRIVE}'"
+  # The rendering drops this block, so a leg it left out would go unseen.
+  [[ "$(awk '/^    strategy:/ { s = 1; print; next } s && /^    [a-z-]+:/ { s = 0 } s' "${LANE_WORKFLOW}")" == "${TEMPLATE_STRATEGY}" ]] \
+    || die "the lane workflow's strategy is not exactly the matrix \`plan\` printed, every row and nothing else"
   {
     sed -n '1,/^jobs:$/p' "${LANE_WORKFLOW}"
     while IFS= read -r entry; do
@@ -1285,7 +1295,7 @@ self_test() {
   local fails=0 n=0
   # held_to_pins runs PINNED cases for each row.
   local -r PINNED=11 PINS="${REPO_ROOT}/tooling/e2e/lanes.pins.txt"
-  local -r SELF_TEST_CASES=$(( 291 + PINNED * $(jq '.lanes | length' "${MANIFEST}") ))
+  local -r SELF_TEST_CASES=$(( 299 + PINNED * $(jq '.lanes | length' "${MANIFEST}") ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1489,6 +1499,9 @@ EOF
       plan="$(bash -c "${cmd}" 2>/dev/null)" || true
       echo "${caller##*/}: $(sed -n 's/^android=//p' <<<"${plan}" | jq -r '[.[].id] | sort | join(" ")')"
       echo "${caller##*/} builds: $(sed -n 's/^build_shards=//p' <<<"${plan}" | jq -r '[.[].lanes | split(" ")[]] | sort | join(" ")')"
+      # A filter on the way to the matrix would drop a leg just as unseen.
+      [[ "$(grep -cxF -e '      android: ${{ steps.plan.outputs.android }}' -e '      lanes: ${{ needs.lane-plan.outputs.android }}' "${caller}")" == 2 ]] \
+        || echo "${caller##*/} does not hand on the lanes it planned"
     done)"
   local all
   all="$(pinned_ids | paste -sd' ' -)"
@@ -1574,10 +1587,21 @@ e2e-nightly.yml builds: core-poll integration relay-management" ]] \
     if cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}"; then bad "the drive-line mutation (${wf}) did not apply"; continue; fi
     expect_rc 2 "render refuses a drive line it would not replace (${wf})" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
   done
-  # Nor is a red the finish step would swallow shown as the oracles running.
-  sed 's|lane\.sh finish "${HAVEN_LANE}"$|& \|\| true|' "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
-  ! cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}" || bad "the finish mutation did not apply"
-  expect_rc 2 "render refuses a finish step whose code it would not show" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
+  # Nor is a red a step would swallow, on its line or folded into it.
+  local verb
+  for verb in restore finish judge; do
+    for wf in ' || true' '\n          || true'; do
+      sed "s#lane\.sh ${verb} \"\${HAVEN_LANE}\"\$#&${wf}#" "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
+      if cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}"; then bad "the ${verb} mutation (${wf}) did not apply"; continue; fi
+      expect_rc 2 "render refuses a ${verb} step that swallows its code (${wf})" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
+    done
+  done
+  # Nor a matrix that runs other legs than the rows it renders.
+  for wf in 's|^      matrix:$|&\n        exclude: [{id: core-live}]|' 's|fromJSON(inputs\.lanes)|fromJSON(inputs.lanes)[0]|' 's|^    strategy:$|    "strategy":|'; do
+    sed "${wf}" "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
+    if cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}"; then bad "the strategy mutation (${wf}) did not apply"; continue; fi
+    expect_rc 2 "render refuses another matrix than the rows (${wf})" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
+  done
   local sum
   sum="$(awk '/^    steps:/{seen=1} seen && /^ *timeout-minutes: [0-9]+ *(#.*)?$/ {s += $2} END{print s + 0}' "${LANE_WORKFLOW}")"
   [[ "${sum}" == "${TEMPLATE_FIXED_CAPS}" ]] \

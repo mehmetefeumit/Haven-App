@@ -13,17 +13,24 @@
 
 # lane_render_workflows <repo root> <out dir> — copies the repository's
 # workflow files into <out dir>, the lane template replaced by its rendering.
-# Returns 2, saying why on stderr, when the rendering fails: a guard that
-# cannot see the lanes must not pass them.
+# Returns 2, saying why on stderr, when there is no template, or its rendering
+# fails or holds no lane: a guard that cannot see the lanes must not pass them.
 lane_render_workflows() {
   local root="$1" out="$2" f
   mkdir -p "${out}"
   for f in "${root}"/.github/workflows/*.yml "${root}"/.github/workflows/*.yaml; do
     [[ -e "${f}" ]] && cp "${f}" "${out}/"
   done
-  [[ -f "${root}/.github/workflows/e2e-android-lanes.yml" ]] || return 0
+  if [[ ! -f "${root}/.github/workflows/e2e-android-lanes.yml" ]]; then
+    echo "lane_render: ${root} has no .github/workflows/e2e-android-lanes.yml; if the template was renamed, name it here" >&2
+    return 2
+  fi
   if ! HAVEN_LANE_REPO_ROOT="${root}" bash "${root}/tooling/e2e/ci/lane.sh" render "${out}/e2e-android-lanes.yml" >/dev/null; then
     echo "lane_render: tooling/e2e/ci/lane.sh render failed; the lane workflow cannot be checked" >&2
+    return 2
+  fi
+  if ! grep -qE '^  lane-[a-z0-9-]+:$' "${out}/e2e-android-lanes.yml"; then
+    echo "lane_render: the rendered lane workflow holds no lane" >&2
     return 2
   fi
 }

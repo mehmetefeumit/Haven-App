@@ -1129,7 +1129,7 @@ drive_log_check_markers() {
 # not by a floor: a floor lets a fixture be deleted and the suite stay green,
 # which is the same "reports coverage it does not have" shape this whole library
 # exists to catch. Change it only in the commit that adds or removes a fixture.
-readonly DRIVE_LOG_SELF_TEST_FIXTURES=92
+readonly DRIVE_LOG_SELF_TEST_FIXTURES=94
 
 # `ran=$(( ran + 1 ))`, never `(( ran++ ))`: the latter returns 1 when ran is
 # 0, which `set -e` on the direct-execution path would treat as a failure.
@@ -2124,6 +2124,7 @@ void main() {
   testWidgets('delta', (tester) async {});
 }
 DART
+  _dl_mk_lanes "${gtree}"
 
   # (44) All three halves clean. Without this the three below would also pass a
   #      gate that returned 1 unconditionally.
@@ -2202,6 +2203,13 @@ _dl_expect_markers_rc() { # <label> <want-rc> <log> <target> <live> [<want-out>]
     fail=1
   fi
 }
+# The Android lanes' template and its rendering: one row, which drives nothing.
+_dl_mk_lanes() { # <tree>
+  mkdir -p "$1/.github/workflows" "$1/tooling/e2e/ci"
+  printf 'jobs:\n' > "$1/.github/workflows/e2e-android-lanes.yml"
+  printf 'echo "  lane-x:" > "$2"\n' > "$1/tooling/e2e/ci/lane.sh"
+}
+
 _dl_expect_check_markers_rc() { # <label> <want-rc> <repo-root>
   local got=0
   ran=$(( ran + 1 ))
@@ -2291,6 +2299,8 @@ YAML
 missing=$(drive_log_missing_markers "${LOG}" "${TARGET}" "${HAVEN_LIVE_SYNC:-}") || exit 1
 SH
 
+  _dl_mk_lanes "${mtree}"
+
   # (m7) Source, manifest and runner agree.
   _dl_expect_check_markers_rc m7 0 "${mtree}"
   # (m8) A registered scenario the manifest does not declare.
@@ -2317,18 +2327,24 @@ echo "drive_log_missing_markers is consulted elsewhere"
 SH
   _dl_expect_check_markers_rc m10 1 "${mtree}"
   # (m10b) A lane row's runner is held too, by the rendering of its template;
-  #        a template that does not render is a broken guard.
+  #        a template that does not render, renders no lane or is gone is a
+  #        broken guard.
   cat > "${mtree}/tooling/e2e/ci/run-checked.sh" <<'SH'
 missing=$(drive_log_missing_markers "${LOG}" "${TARGET}" "${HAVEN_LIVE_SYNC:-}") || exit 1
 SH
-  printf 'jobs:\n' > "${mtree}/.github/workflows/e2e-android-lanes.yml"
-  printf 'echo "script: bash run-row.sh integration_test/e2e/combo.dart=/tmp/a.apk" > "$2"\n' > "${mtree}/tooling/e2e/ci/lane.sh"
+  printf 'printf "  lane-x:\\n script: bash run-row.sh integration_test/e2e/combo.dart=/tmp/a.apk\\n" > "$2"\n' > "${mtree}/tooling/e2e/ci/lane.sh"
   printf 'echo no check here\n' > "${mtree}/tooling/e2e/ci/run-row.sh"
   _dl_expect_check_markers_rc m10b 1 "${mtree}"
   cp "${mtree}/tooling/e2e/ci/run-checked.sh" "${mtree}/tooling/e2e/ci/run-row.sh"
   _dl_expect_check_markers_rc m10c 0 "${mtree}"
   printf 'exit 1\n' > "${mtree}/tooling/e2e/ci/lane.sh"
   _dl_expect_check_markers_rc m10d 2 "${mtree}"
+  printf 'echo "jobs:" > "$2"\n' > "${mtree}/tooling/e2e/ci/lane.sh"
+  _dl_expect_check_markers_rc m10e 2 "${mtree}"
+  _dl_mk_lanes "${mtree}"
+  rm "${mtree}/.github/workflows/e2e-android-lanes.yml"
+  _dl_expect_check_markers_rc m10f 2 "${mtree}"
+  _dl_mk_lanes "${mtree}"
   # (m11) A malformed manifest row is a broken guard, not a violation.
   printf '%s\n' 'integration_test/e2e/combo.dart|sometimes|a b' >> "${HAVEN_DRIVE_MARKER_MANIFEST}"
   _dl_expect_check_markers_rc m11 2 "${mtree}"

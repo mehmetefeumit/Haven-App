@@ -118,7 +118,7 @@ driver, which is how the later-step failures below (modes 4 and 5) were exposed.
 **This message is usually a MISDIAGNOSIS.** It reads as a product regression;
 the real cause is almost always an unreachable emulator.
 
-**Confirm** by reading `diag.log` in the `e2e-background-catchup-<run_id>` artifact:
+**Confirm** by reading `diag.log` in the `lane-background-catchup-<attempt>` artifact:
 
 ```
 === adb devices -l ===
