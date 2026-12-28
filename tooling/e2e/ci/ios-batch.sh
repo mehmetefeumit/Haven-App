@@ -474,7 +474,12 @@ lane_reset() {
   sim_step "the keychain emptied" keychain "$1" reset || ok=1
   sim_step "the canary granted location" privacy "$1" grant location "${CANARY_ID}" || ok=1
   location_permission "$1" granted || ok=1
-  sim_step "every app's permissions reset" privacy "$1" reset all || ok=1
+  # Location by the canary's name: without one, `reset all` and `reset location`
+  # exit 0 on Xcode 27 and leave every app's answer to it (run 52276149342).
+  # Haven's went with the app, above, and the proof below looks for both. What
+  # `reset all` does to the other permissions is not measured.
+  sim_step "every app's other permissions reset" privacy "$1" reset all || ok=1
+  sim_step "the canary's location permission reset" privacy "$1" reset location "${CANARY_ID}" || ok=1
   location_permission "$1" undetermined || ok=1
   sim_step "the simulated location cleared" location "$1" clear || ok=1
   case "$(ios_sim_state "$1")" in
@@ -874,7 +879,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=233
+  readonly SELF_TEST_CASES=236
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -971,7 +976,8 @@ SH
 echo "run-ios-sim-scenario.sh $*" >> "${FAKE_CALLS}"
 env > "${FAKE}/drive-env"
 ls "${FAKE}/host" "${FAKE}/host/haven-soak/needles" 2>/dev/null | grep -E '^(flutter-ios|haven-wire|haven-local-relay|ios-logscan|last-)' > "${FAKE}/leftovers"
-for f in haven keychain privacy location; do [[ ! -e "${FAKE}/sim/$f" ]] || echo "$f" >> "${FAKE}/leftovers"; done
+for f in haven keychain location; do [[ ! -e "${FAKE}/sim/$f" ]] || echo "$f" >> "${FAKE}/leftovers"; done
+[[ ! -s "${FAKE}/sim/privacy" ]] || echo privacy >> "${FAKE}/leftovers"
 s="${1##*/}"
 printf '%s\n' 'wire-journal sentinel acked as 1 conn=c-1' 'announced MLS group id #2' > "${FAKE}/host/flutter-ios-test.log"
 [[ -n "${FAKE_KILLED:-}" ]] || cp "${FAKE}/host/flutter-ios-test.log" "${FAKE}/host/flutter-ios-test.${s%.dart}.log"
@@ -993,7 +999,10 @@ SH
   # The simulator. FAKE_SIM is `<verb>=<code>`, `<verb>=hang` or `listapps=empty`;
   # sim/privacy holds the apps it has granted location. FAKE_GRANTS is a command
   # that lies about them: `none` grants nothing, `kept` resets nothing and
-  # `haven` resets every app but Haven, all with exit 0.
+  # `haven` is an uninstall that leaves Haven's, all with exit 0. Otherwise as
+  # measured on Xcode 27 (run 52276149342): a reset that names an app, and an
+  # uninstall, take that app's away; a reset that names none exits 0 and takes
+  # none.
   # Every command names the device, as the real one's messages do.
   cat > "${tmp}/bin/xcrun" <<'SH'
 #!/usr/bin/env bash
@@ -1007,18 +1016,21 @@ if [[ "$1" == list ]]; then
   exit "${rc}"
 fi
 echo "device $2 said something"; echo "device $2 warned" >&2
+ungrant() { left="$(grep -vxF -- "$1" "${FAKE}/sim/privacy")"; printf '%s' "${left:+${left}
+}" > "${FAKE}/sim/privacy"; }
 case "$1" in
   listapps)
     [[ " ${FAKE_SIM:-} " == *" listapps=empty "* ]] || echo '"com.apple.Preferences" = {'
     [[ ! -e "${FAKE}/sim/haven" ]] || echo '"com.oblivioustech.haven" = {' ;;
-  uninstall) (( rc )) || rm -f "${FAKE:?}/sim/haven" ;;
+  uninstall)
+    (( rc )) || rm -f "${FAKE:?}/sim/haven"
+    [[ "${rc}" != 0 || "${FAKE_GRANTS:-}" == haven ]] || ungrant "$3" ;;
   keychain) (( rc )) || rm -f "${FAKE:?}/sim/keychain" ;;
   privacy)
     case "${rc}:$3:${FAKE_GRANTS:-}" in
       0:grant:none | 0:reset:kept) ;;
       0:grant:*) echo "$5" >> "${FAKE}/sim/privacy" ;;
-      0:reset:haven) echo com.oblivioustech.haven > "${FAKE}/sim/privacy" ;;
-      0:reset:*) rm -f "${FAKE:?}/sim/privacy" ;;
+      0:reset:*) [[ -z "${5:-}" ]] || ungrant "$5" ;;
     esac ;;
   location)
     if [[ "$3" == set ]]; then : > "${FAKE}/sim/location"; elif (( ! rc )); then rm -f "${FAKE:?}/sim/location"; fi
@@ -1270,9 +1282,10 @@ no list of apps|Haven and its container gone: could not tell|FAKE_SIM=listapps=e
 a list that never comes|Haven and its container gone: could not tell|FAKE_SIM=listapps=hang
 a keychain that is not emptied|the keychain emptied: refused|FAKE_SIM=keychain=1
 a keychain command that hangs|the keychain emptied: could not tell|FAKE_SIM=keychain=hang
-permissions that stay|every app's permissions reset: refused|FAKE_SIM=privacy=1
+permissions that stay|every app's other permissions reset: refused|FAKE_SIM=privacy=1
+a canary that keeps its grant|the canary's location permission reset: refused|FAKE_SIM=privacy=1
 a reset that says it did|location permission not determined: refused|FAKE_GRANTS=kept
-a reset that leaves Haven's|location permission not determined: refused|FAKE_GRANTS=haven
+an uninstall that leaves Haven's|location permission not determined: refused|FAKE_GRANTS=haven
 a store that is not there|location permission not determined: could not tell|FAKE_STORE=unread
 a store that shows no grant|the canary's location permission seen: refused|FAKE_GRANTS=none
 a location that stays|the simulated location cleared: refused|FAKE_SIM=location=1
@@ -1296,10 +1309,11 @@ ROWS
 
   # Between the two lanes the proof is there for.
   fresh
-  quiet slot ios-auth-tier
+  quiet ib attempt ios-auth-tier "${UDID}"
+  quiet ib FAKE_GRANTS=haven finish ios-auth-tier success
   : > "${tmp}/calls"
   says "the grant of the lane before, kept: the lane after it is refused by name" 3 "reset: location permission not determined: refused" \
-    ib FAKE_GRANTS=kept attempt ios-real-gps "${UDID}"
+    ib FAKE_GRANTS=haven attempt ios-real-gps "${UDID}"
   is "and drives nothing" "" "$(calls '^run-')"
 
   # --- 6. a lane that did not run, a simulator that is lost ---------------------------

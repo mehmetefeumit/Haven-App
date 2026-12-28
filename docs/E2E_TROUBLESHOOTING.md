@@ -3114,11 +3114,14 @@ changed. The next lane resets for itself and can still pass.
 **Location permission.** `simctl` cannot say whether an app has it, so the reset
 reads the location daemon's store. `the canary granted location` and `the
 canary's location permission seen` are about Maps, which is granted location so
-that the store is known to show a grant; `location permission not determined`
-then means that the store shows none, for Maps or for Haven. If the canary's
-lines are red in every lane, the store moved or changed its form, or Maps can no
-longer be granted: fix the probe (`location_permission` in `ios-batch.sh`), no
-lane is at fault. If only the last is red, the reset left a grant.
+that the store is known to show a grant; `the canary's location permission
+reset` takes it back by name, because a `simctl privacy … reset all` that names
+no app exits 0 and leaves every location answer; `location permission not
+determined` then means that the store shows none, for Maps or for Haven. If the
+canary's lines are red in every lane, the store moved or changed its form, or
+Maps can no longer be granted: fix the probe (`location_permission` in
+`ios-batch.sh`), no lane is at fault. If only the last is red, Maps' reset or
+Haven's uninstall left a grant.
 
 **`… was cut off: …` / `… failed (exit N)`**: reading the simulator's log
 did not finish. What was read is scanned and kept, but it may lack the lane's
