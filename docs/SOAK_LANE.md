@@ -873,14 +873,18 @@ background burst, which makes nothing of it: the eviction comes due and stays
 due — nothing staged, nothing owed, nothing on the wire (canary 1). The
 foreground open that follows makes it: the session's own drive records the
 eviction and sends it into an `OK` the device's own endpoint swallows, and the
-device is hard-killed with that call out and reopened (canary 3). The record
+device is hard-killed with that call out and reopened (canary 2). The record
 outlives the process: the reopened device holds the commit staged under it,
 is named by no verdict, and a location
-asked for meanwhile is deferred, typed; a BACKGROUND BURST then sends the same
+asked for meanwhile is deferred as awaiting relays; a BACKGROUND BURST then sends the same
 event again when its relay is next due — thirty seconds after the cut attempt
 — and confirms it on the acknowledgement, in the mode that only finishes
-(canary 2 — which also reads that the device is still in that burst when the
-confirm lands), after which the circle sends (canary 4). The arm is priced
+(canary 3 — which also reads that the device is still in that burst when the
+confirm lands), after which the circle sends (canary 4). Both of canary 4's
+seals wait, as a probe's does, until the device has taken in what its
+foreground entry fetched: the reopened REQs' stored replay holds every seal
+for the circle (`SendHeld::StoredInput`), so a seal inside that window grades
+the hold, not the record. The arm is priced
 with `WithheldAcks::FanoutResends(1)`: its bound is derived, the driver's
 own thirty-second wait for a silent relay
 (`bounds::fanout_resend_after_silence`, haven-core's
@@ -1665,7 +1669,7 @@ there a finding here?" is answerable without a rule. `invariant` is absent from 
 violation too when what broke was the arm's own expectation floor rather than one
 of the registry's promises, because a borrowed id would make a reader group a
 floor with an oracle. An arm that checks its canaries through
-`vacuity::Canaries` (S02 today; the others still count) ends its report line
+`vacuity::Canaries` (S02, S05, S27 and S29; the others still count) ends its report line
 with the ordinals it missed — `missed=1,3` — because a `CanariesCaught` floor
 unmet by one of several instantaneous checks is otherwise unreadable: CI run
 41671663759 lost one of S02's four in a 2 s arm, and the count alone could not
