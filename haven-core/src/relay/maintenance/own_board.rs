@@ -75,9 +75,11 @@ pub enum OwnCell {
     Missing,
     /// It serves an event of this account that maintenance would replace.
     Outdated,
-    /// It returned `OK false` for what this pass sent it.
+    /// It returned `OK false` for what it was last sent, by this pass or, for
+    /// a `KeyPackage`, by any before it, and does not serve it.
     Refused,
-    /// Proven not to serve it, then sent it, and no `OK` came.
+    /// Proven not to serve it, and no `OK` came for what it was last sent;
+    /// for a `KeyPackage`, that attempt may have ended before it was sent.
     Unconfirmed,
     /// It could not be reached or did not finish its answer, and nothing it
     /// said proves what it holds.
@@ -475,13 +477,27 @@ impl OwnPass<'_> {
         answers: &[RelayFetchOutcome],
         verdict: impl Fn(&RelayFetchOutcome) -> Probed,
     ) -> Vec<Probed> {
+        self.judge_recorded(answers, verdict, |_| None)
+    }
+
+    /// [`Self::judge`], where `recorded` is what became of the last offer to
+    /// a relay that has not acknowledged it: it settles the cell as an
+    /// offer's own answer does ([`settle`]).
+    pub fn judge_recorded(
+        &mut self,
+        answers: &[RelayFetchOutcome],
+        verdict: impl Fn(&RelayFetchOutcome) -> Probed,
+        recorded: impl Fn(&RelayFetchOutcome) -> Option<SendAck>,
+    ) -> Vec<Probed> {
         let verdicts: Vec<Probed> = answers.iter().map(verdict).collect();
         self.write(|board| {
             for (answer, &probed) in answers.iter().zip(&verdicts) {
                 if let Some(entry) = board.entry(&answer.relay_url) {
                     entry.probed = Some(probed);
-                    entry.status = probed.into();
-                    entry.sent = None;
+                    entry.sent = recorded(answer);
+                    entry.status = entry
+                        .sent
+                        .map_or_else(|| probed.into(), |sent| settle(Some(probed), sent, false));
                 }
             }
         });
@@ -1325,6 +1341,7 @@ mod tests {
             slot: crate::relay::maintenance::kp_event_d_tag(event),
             current: Some((event.id, event.created_at.as_secs())),
             accepted: Vec::new(),
+            unacknowledged: Vec::new(),
             held: vec![event.id],
         }
     }

@@ -669,6 +669,7 @@ pub(crate) mod tests {
             slot: Some(slot.to_owned()),
             current: current.map(|event| (event.id, event.created_at.as_secs())),
             accepted: Vec::new(),
+            unacknowledged: Vec::new(),
             held: held.iter().map(|event| event.id).collect(),
         }
     }

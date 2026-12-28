@@ -1110,11 +1110,14 @@ impl OneRelay {
     /// `endpoints`, one relay at a time and each only while the pass may still
     /// publish: a hold cut between two relays begins no attempt on the next.
     ///
+    /// `failed` names the relays that answered `OK false` and no other: MDK
+    /// records each as a refusal, and a relay in neither list as one it heard
+    /// nothing from (tracker `T-KP-ANSWERS`). A receipt nobody accepted says a
+    /// frame may have been written.
+    ///
     /// # Errors
     ///
-    /// MDK's own reading of what crossed the transport: `unexposed` when no
-    /// frame can have been written, `exposed` when one may have been and no
-    /// relay acknowledged it.
+    /// `unexposed` when no frame can have been written.
     pub async fn publish_in_pass(
         &self,
         endpoints: &[TransportEndpoint],
@@ -1122,41 +1125,43 @@ impl OneRelay {
     ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
         let mut receipt = KeyPackagePublishReceipt::default();
         let mut written = false;
-        for (index, endpoint) in endpoints.iter().enumerate() {
+        for endpoint in endpoints {
             if !self.gate.key_packages_may_publish() {
-                receipt.failed.extend_from_slice(&endpoints[index..]);
                 break;
             }
-            match self.publish_one(endpoint, event).await {
-                RelayAnswer::Accepted => receipt.accepted.push(endpoint.clone()),
-                RelayAnswer::NotSent => receipt.failed.push(endpoint.clone()),
-                RelayAnswer::Refused | RelayAnswer::Unanswered => {
-                    written = true;
+            match self.answer_of(endpoint, event).await {
+                Answer::Accepted { .. } => receipt.accepted.push(endpoint.clone()),
+                Answer::Refused { .. } | Answer::Unclear { .. } => {
                     receipt.failed.push(endpoint.clone());
                 }
+                Answer::Unanswered => written = true,
+                Answer::NotSent(_) => {}
             }
         }
-        if !receipt.accepted.is_empty() {
+        if written || !receipt.accepted.is_empty() || !receipt.failed.is_empty() {
             Ok(receipt)
-        } else if written {
-            Err(KeyPackagePublishError::exposed(NONE_ACCEPTED))
         } else {
             Err(KeyPackagePublishError::unexposed(NOT_SENT))
         }
+    }
+
+    /// [`Self::send`] for an event no fanout carries.
+    async fn answer_of(&self, endpoint: &TransportEndpoint, event: &Event) -> Answer {
+        // Only a fanout sends these (Security Rule 13).
+        if matches!(event.kind, Kind::MlsGroupMessage | Kind::GiftWrap) {
+            return Answer::NotSent(Unsent::Barred);
+        }
+        let Some(event) = Checked::of(event) else {
+            return Answer::NotSent(Unsent::Barred);
+        };
+        self.send(endpoint, event, CHANGE_BUDGET, None).await
     }
 }
 
 #[async_trait]
 impl SingleRelayPublish for OneRelay {
     async fn publish_one(&self, endpoint: &TransportEndpoint, event: &Event) -> RelayAnswer {
-        // Only a fanout sends these (Security Rule 13).
-        if matches!(event.kind, Kind::MlsGroupMessage | Kind::GiftWrap) {
-            return RelayAnswer::NotSent;
-        }
-        let Some(event) = Checked::of(event) else {
-            return RelayAnswer::NotSent;
-        };
-        match self.send(endpoint, event, CHANGE_BUDGET, None).await {
+        match self.answer_of(endpoint, event).await {
             Answer::Accepted { .. } => RelayAnswer::Accepted,
             Answer::Refused { .. } => RelayAnswer::Refused,
             Answer::Unclear { .. } | Answer::Unanswered => RelayAnswer::Unanswered,
@@ -1208,7 +1213,7 @@ const UNANSWERED: &str = "unanswered";
 const NOT_SENT: &str = "not sent";
 const HELD: &str = "held";
 const EXPIRED: &str = "expired";
-const NONE_ACCEPTED: &str = "no relay acknowledged the event";
+pub(crate) const NONE_ACCEPTED: &str = "no relay acknowledged the event";
 
 /// What MDK is told `answer` was; `None` for an acknowledgement.
 ///
@@ -4006,7 +4011,7 @@ mod tests {
             .await
             .expect("one relay took it");
         assert_eq!(receipt.accepted, endpoints(&[a.url()]));
-        assert_eq!(receipt.failed, endpoints(&[b.url()]));
+        assert_eq!(receipt.failed, [], "a relay not asked refused nothing");
         assert_eq!(b.connections(), 0);
         drop(permit);
 
@@ -4018,14 +4023,48 @@ mod tests {
             Verdict::HangUp
         });
         let permit = open_pass();
-        let error = rig
+        let receipt = rig
             .relay
             .publish_in_pass(&endpoints(&[a.url(), b.url()]), &key_package)
             .await
-            .expect_err("no relay took it");
-        assert!(error.externally_exposed);
+            .expect("a frame was out");
+        assert_eq!((receipt.accepted, receipt.failed), (Vec::new(), Vec::new()));
         assert_eq!((a.offers(), b.connections()), (1, 0));
         drop(permit);
+    }
+
+    /// A publication's receipt names as failed the relays that answered
+    /// `OK false`, whatever the words, and neither one that answered
+    /// nothing nor one that was not reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_packages_receipt_names_as_failed_only_relays_that_said_no() {
+        let rig = rig();
+        let key_package = key_package_event(&rig);
+        rig.gate.set_background(background(&rig, true, None));
+        let _permit = rig.gate.open_for_pass().expect("a permitted hold");
+        let (took, no, unclear, silent) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        no.refuse(|_| true);
+        unclear.on_publish(|_| Verdict::Refuse("error: try later".to_owned()));
+        silent.on_publish(|_| Verdict::HangUp);
+        // A port nothing listens on.
+        let gone = ScriptedRelay::start().url().to_owned();
+
+        let receipt = rig
+            .relay
+            .publish_in_pass(
+                &endpoints(&[no.url(), took.url(), silent.url(), &gone, unclear.url()]),
+                &key_package,
+            )
+            .await
+            .expect("one relay took it");
+
+        assert_eq!(receipt.accepted, endpoints(&[took.url()]));
+        assert_eq!(receipt.failed, endpoints(&[no.url(), unclear.url()]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

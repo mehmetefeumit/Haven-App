@@ -6228,7 +6228,8 @@ impl CircleManager {
     ///
     /// Ticks take turns. The own-relay board says one is running from the
     /// call to the return, and holds, once it ends, what each relay was
-    /// found serving or acknowledged, or why nothing was published; a tick
+    /// found serving, acknowledged or was last sent without an
+    /// acknowledgement, or why nothing was published; a tick
     /// that failed before it could judge, or whose list was edited under
     /// it, leaves no verdict of its own.
     ///
@@ -6314,17 +6315,26 @@ impl CircleManager {
         self.after_maintenance();
         let after = after.map_err(CircleError::from_session)?;
         let took: Vec<_> = KpMaintenanceOutcome::took(&before, &after).collect();
-        pass.judge(&answers, |answer| {
-            if took.iter().any(|relay| relay.0 == answer.relay_url) {
-                return Probed::Current;
-            }
-            probe_verdict(
-                answer,
-                &own,
-                Kind::Custom(KIND_MARMOT_KEY_PACKAGE),
-                &|mine| serves_tracked_package(mine, &own, &after),
-            )
-        });
+        pass.judge_recorded(
+            &answers,
+            |answer| {
+                if took.iter().any(|relay| relay.0 == answer.relay_url) {
+                    return Probed::Current;
+                }
+                probe_verdict(
+                    answer,
+                    &own,
+                    Kind::Custom(KIND_MARMOT_KEY_PACKAGE),
+                    &|mine| serves_tracked_package(mine, &own, &after),
+                )
+            },
+            |answer| {
+                let mut unacknowledged = after.unacknowledged.iter();
+                unacknowledged
+                    .find(|(relay, _)| relay.0 == answer.relay_url)
+                    .map(|(_, sent)| *sent)
+            },
+        );
         if let Some(ran) = ran {
             ran.map_err(CircleError::from_session)?;
         }
@@ -9728,9 +9738,9 @@ mod send_tests {
         assert_eq!(board.cells.len(), 0);
     }
 
-    /// A relay reads current by its `OK` or by serving the package, missing
-    /// when it answered without it and took nothing, whatever it took
-    /// before, and unanswered when it said nothing.
+    /// A relay reads current by its `OK` or by serving the package, refused
+    /// when it took nothing, missing when it took the package before and
+    /// serves it no longer, and unanswered when it said nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_tick_writes_what_each_own_relay_serves_to_the_board() {
         let alice = device();
@@ -9740,7 +9750,7 @@ mod send_tests {
         let gone = own_relay(&alice).url().to_owned();
         let expected = [
             (serving.url().to_owned(), OwnCell::Current),
-            (refusing.url().to_owned(), OwnCell::Missing),
+            (refusing.url().to_owned(), OwnCell::Refused),
             (gone, OwnCell::NoAnswer),
         ];
 
@@ -15791,6 +15801,215 @@ mod receive_tests {
         let cells = bob.manager.own_relay_board().snapshot().key_package.cells;
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].status, OwnCell::Current);
+    }
+
+    /// What the own-relay board says of the device's `KeyPackage`, a cell to
+    /// a relay in the order they were added.
+    fn board(device: &Device) -> Vec<OwnCell> {
+        let snapshot = device.manager.own_relay_board().snapshot();
+        let cells = snapshot.key_package.cells;
+        cells.into_iter().map(|cell| cell.status).collect()
+    }
+
+    /// A tick at `secs`, its pass not spaced out behind the last.
+    async fn tick_at(device: &Device, secs: u64) {
+        device.to(secs);
+        tick(device).await;
+    }
+
+    /// A relay that refused the package reads refused at every tick after,
+    /// while it is not offered it again, in a new process too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_refused_the_key_package_reads_refused_until_it_takes_it() {
+        let bob = device();
+        let (serving, refusing) = (own_relay(&bob), own_relay(&bob));
+        // No prefix Haven knows: a refusal all the same.
+        refusing.on_publish(|_| Verdict::Refuse("not here".to_owned()));
+        let first = bob.wall.now().0;
+
+        for turn in 0..4 {
+            tick_at(&bob, first + turn).await;
+            assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Refused], "{turn}");
+        }
+        let bob = restarted(bob);
+        tick_at(&bob, first + 4).await;
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Refused]);
+        assert_eq!((serving.offers(), refusing.offers()), (1, 1));
+
+        refusing.on_publish(|_| Verdict::Keep);
+        tick_at(&bob, first + HOUR).await;
+        assert_eq!(refusing.offers(), 2, "premise: offered again");
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+    }
+
+    /// Closes the socket of whoever publishes to `relay`, unanswered; what
+    /// was last sent is left in the slot returned.
+    fn hangs_up(relay: &ScriptedRelay) -> Arc<Mutex<Option<Event>>> {
+        let sent = Arc::new(Mutex::new(None));
+        relay.on_publish({
+            let sent = Arc::clone(&sent);
+            move |event| {
+                *sent.lock().expect("the event") = Some(event.clone());
+                Verdict::HangUp
+            }
+        });
+        sent
+    }
+
+    /// From here on `relay` serves what `sent` holds, as one that kept it.
+    fn serves(relay: &ScriptedRelay, sent: &Mutex<Option<Event>>) {
+        let kept = sent.lock().expect("the event").clone().expect("sent");
+        relay.answer(|_| true, vec![Frame::Event(kept), Frame::Eose]);
+    }
+
+    /// A relay the package was sent to that never answered `OK` reads
+    /// unconfirmed, and current once it is found serving the package.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_never_said_ok_reads_unconfirmed() {
+        let bob = device();
+        let (serving, silent) = (own_relay(&bob), own_relay(&bob));
+        let sent = hangs_up(&silent);
+        let first = bob.wall.now().0;
+        for turn in 0..2 {
+            tick_at(&bob, first + turn).await;
+            assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Unconfirmed]);
+        }
+        serves(&silent, &sent);
+        tick_at(&bob, first + 2).await;
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+        assert_eq!((serving.offers(), silent.offers()), (1, 1));
+    }
+
+    /// A first package no relay acknowledged, found on the one that kept
+    /// it, reads unconfirmed and not outdated; the same event is sent again
+    /// once MDK's wait is over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_package_no_relay_acknowledged_is_sent_again_unchanged() {
+        let bob = device();
+        let own = own_relay(&bob);
+        let sent = hangs_up(&own);
+        let first = bob.wall.now().0;
+        tick_at(&bob, first).await;
+        assert_eq!(board(&bob), [OwnCell::Unconfirmed]);
+        serves(&own, &sent);
+        tick_at(&bob, first + 1).await;
+        assert_eq!(own.offers(), 1, "premise: not sent again");
+        assert_eq!(board(&bob), [OwnCell::Unconfirmed]);
+
+        own.on_publish(|_| Verdict::Keep);
+        tick_at(&bob, first + HOUR).await;
+
+        let kept = sent.lock().expect("the event").take().expect("sent");
+        let again: Vec<_> = key_packages_on(&own).iter().map(|e| e.id).collect();
+        assert!(again == [kept.id], "not the event signed first");
+        assert_eq!(board(&bob), [OwnCell::Current]);
+        let (_, retained) = schedule(&bob).await;
+        assert_eq!(retained, Vec::<u64>::new(), "another package was made");
+    }
+
+    /// A refusal met by the pass of a drive shows at the next tick, which
+    /// offers the relay nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_met_by_a_drives_pass_shows_at_the_next_tick() {
+        let bob = device();
+        let (_serving, refusing) = (own_relay(&bob), own_relay(&bob));
+        tick(&bob).await;
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current], "premise");
+        refusing.refuse(|_| true);
+        let (refresh, _) = schedule(&bob).await;
+        let due = refresh.expect("a refresh time");
+        bob.to(due);
+        let _drive = bob.manager.drive_foreground(NOW_MS).await.expect("a drive");
+        assert_eq!(refusing.offers(), 2, "premise: the drive met the refusal");
+
+        tick_at(&bob, due + 1).await;
+
+        assert_eq!(refusing.offers(), 2);
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Refused]);
+    }
+
+    /// A tick that replaces the package judges each relay by the new one: a
+    /// relay that refuses it reads refused though it serves the one the
+    /// tick found current.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_refuses_the_ticks_replacement_is_judged_by_the_new_package() {
+        let bob = device();
+        let (serving, refusing) = (own_relay(&bob), own_relay(&bob));
+        tick(&bob).await;
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current], "premise");
+        refusing.refuse(|_| true);
+
+        let _replaced = replaced_at_its_refresh(&bob, &serving).await;
+
+        assert_eq!(key_packages_on(&refusing).len(), 1, "premise");
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Refused]);
+    }
+
+    /// A tick whose pass fails says so, and still leaves the board what its
+    /// read found.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_whose_pass_fails_returns_the_failure() {
+        use crate::nostr::mls::storage::set_table_read_fault_for_test;
+        use crate::nostr::mls::StorageConfig;
+        let bob = device();
+        let _own = own_relay(&bob);
+        let fault = |on| {
+            set_table_read_fault_for_test(
+                &StorageConfig::new(bob.dir.path()).database_path(),
+                &StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+                "cgka_maintenance_obligations",
+                on,
+            )
+            .expect("the fault is set");
+        };
+        fault(true);
+
+        let failed = bob.manager.maintain_key_package().await;
+
+        assert!(failed.is_err());
+        assert_eq!(board(&bob).len(), 1);
+        fault(false);
+        tick_at(&bob, bob.wall.now().0 + HOUR).await;
+        assert_eq!(board(&bob), [OwnCell::Current]);
+    }
+
+    /// A tick dropped while it reads its relays, or while a relay holds the
+    /// package it published, leaves nothing running, no cell, and the next
+    /// tick its turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_tick_leaves_nothing_behind() {
+        for publishing in [false, true] {
+            let bob = device();
+            let own = own_relay(&bob);
+            let (reached, mut met) = tokio::sync::watch::channel(false);
+            if publishing {
+                own.on_publish(move |_| {
+                    reached.send_replace(true);
+                    Verdict::KeepSilently
+                });
+            } else {
+                own.answer(
+                    move |_| {
+                        reached.send_replace(true);
+                        true
+                    },
+                    Vec::new(),
+                );
+            }
+
+            tokio::select! {
+                met = met.wait_for(|met| *met) => assert!(met.is_ok()),
+                _ = bob.manager.maintain_key_package() => panic!("the tick did not wait"),
+            }
+
+            assert_eq!(board(&bob), [], "publishing: {publishing}");
+            assert!(!bob.manager.own_relay_board().snapshot().running);
+            assert!(bob.manager.key_package_tick.try_lock().is_ok());
+            own.answer(|_| true, vec![Frame::Eose]);
+            own.on_publish(|_| Verdict::Keep);
+            tick_at(&bob, bob.wall.now().0 + HOUR).await;
+            assert_eq!(board(&bob).len(), 1, "publishing: {publishing}");
+        }
     }
 
     /// An invitation held unanswered opens for 24 hours after the

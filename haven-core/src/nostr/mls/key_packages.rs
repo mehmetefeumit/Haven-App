@@ -33,7 +33,8 @@ use transport_nostr_adapter::{
 use transport_nostr_peeler::NostrTransportEvent;
 use zeroize::Zeroizing;
 
-use crate::relay::runtime_transport::{OneRelay, PublishGate};
+use crate::relay::runtime_transport::{OneRelay, PublishGate, NONE_ACCEPTED};
+use crate::relay::SendAck;
 
 /// A slot id's normative width: 64 lowercase hex characters, 32 bytes
 /// (`transports/nostr.md`).
@@ -208,6 +209,9 @@ impl KeyPackagePublisher for HavenKeyPackagePublisher {
             .await
     }
 
+    /// A deletion no relay acknowledged is `exposed` where a publication is a
+    /// receipt nobody accepted: MDK reads that receipt, for a deletion alone,
+    /// as one that never left, and takes back the refresh it made due.
     async fn delete_key_package_event(
         &self,
         deletion: &KeyPackageEventDeletion,
@@ -227,9 +231,14 @@ impl KeyPackagePublisher for HavenKeyPackagePublisher {
             .signer
             .sign(&request)
             .ok_or_else(|| KeyPackagePublishError::unexposed(UNSIGNABLE))?;
-        self.relay
+        let receipt = self
+            .relay
             .publish_in_pass(&deletion.endpoints, &event)
-            .await
+            .await?;
+        if receipt.accepted.is_empty() {
+            return Err(KeyPackagePublishError::exposed(NONE_ACCEPTED));
+        }
+        Ok(receipt)
     }
 }
 
@@ -348,6 +357,11 @@ impl std::fmt::Debug for SlotRead {
     }
 }
 
+/// MDK's `failure_code` for a relay the receipt named as failed.
+const TRANSPORT_REJECTED: &str = "transport_rejected";
+/// And for one it named neither as failed nor as accepted.
+const PUBLISH_FAILED: &str = "publish_failed";
+
 /// The account's `KeyPackage` as its own relays are judged against.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct KeyPackageState {
@@ -357,6 +371,11 @@ pub struct KeyPackageState {
     pub current: Option<(EventId, u64)>,
     /// The relays that acknowledged the current publication.
     pub accepted: Vec<TransportEndpoint>,
+    /// The relays that were due the publication and have not acknowledged it,
+    /// each with what became of its last offer; of the package waiting to be
+    /// first, while no relay has taken any. MDK's record, so it holds what
+    /// any pass met, before a restart too (tracker `T-KP-ANSWERS`).
+    pub unacknowledged: Vec<(TransportEndpoint, SendAck)>,
     /// Every publication of this device whose private material it still
     /// holds: the current one, a signed replacement, each retained one.
     pub held: Vec<EventId>,
@@ -368,6 +387,10 @@ impl KeyPackageState {
             return Self::default();
         };
         let event = |id: &MessageId| EventId::from_slice(id.as_slice()).ok();
+        let judged = match &record.pending_replacement {
+            Some(first) if record.authored_event_id.is_none() => &first.targets,
+            _ => &record.publication_targets,
+        };
         Self {
             slot: Some(record.stable_slot_id.clone()).filter(|slot| !slot.is_empty()),
             current: record
@@ -380,6 +403,17 @@ impl KeyPackageState {
                 .iter()
                 .filter(|target| target.state == TransportFanoutAttemptState::Accepted)
                 .map(|target| target.endpoint.clone())
+                .collect(),
+            unacknowledged: judged
+                .iter()
+                .filter_map(|target| {
+                    let sent = match target.failure_code.as_deref()? {
+                        TRANSPORT_REJECTED => SendAck::Refused { clock: None },
+                        PUBLISH_FAILED => SendAck::Unanswered,
+                        _ => return None,
+                    };
+                    Some((target.endpoint.clone(), sent))
+                })
                 .collect(),
             held: record
                 .held_publications()
@@ -395,6 +429,10 @@ impl std::fmt::Debug for KeyPackageState {
             .field("slot", &self.slot.is_some())
             .field("current", &self.current.is_some())
             .field("accepted", &crate::log_alias::bucket(self.accepted.len()))
+            .field(
+                "unacknowledged",
+                &crate::log_alias::bucket(self.unacknowledged.len()),
+            )
             .field("held", &crate::log_alias::bucket(self.held.len()))
             .finish()
     }
@@ -694,21 +732,21 @@ mod tests {
             Some(artifact.id.as_slice().to_vec())
         );
 
-        // Refused by the relay: written, so possibly exposed.
+        // Refused by the relay: written, so a receipt that says who refused.
         relay.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
-        let exposed = publisher
+        let receipt = publisher
             .publish_prepared_key_package(&publication, &artifact)
             .await
-            .expect_err("refused");
-        assert!(exposed.externally_exposed && !exposed.artifact_unusable);
+            .expect("written");
+        assert_eq!(receipt.accepted, []);
+        assert_eq!(receipt.failed, publication.endpoints);
         assert_eq!(
-            [refused, stale, not_ours, other, exposed].map(|error| error.message),
+            [refused, stale, not_ours, other].map(|error| error.message),
             [
                 NOT_PERMITTED,
                 ARTIFACT_STALE,
                 ARTIFACT_STALE,
-                ARTIFACT_NOT_RECORDED,
-                "no relay acknowledged the event"
+                ARTIFACT_NOT_RECORDED
             ],
             "fixed text, naming nothing"
         );
@@ -787,6 +825,72 @@ mod tests {
                 vec!["k".to_owned(), "30443".to_owned()]
             ]
         );
+    }
+
+    /// A deletion that reached a relay and that none acknowledged may have
+    /// been carried out, and is told to MDK as that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_no_relay_acknowledged_is_told_as_possibly_carried_out() {
+        let party = Party::open();
+        let relay = ScriptedRelay::start();
+        let event = published(&party, &relay).await;
+        let (publisher, gate) = publisher(&party.keys);
+        gate.set(DriveMode::Full);
+        let _pass = gate.open_for_pass().expect("a full hold");
+        relay.refuse(|_| true);
+
+        let untaken = publisher
+            .delete_key_package_event(&KeyPackageEventDeletion {
+                account_id: party.id(),
+                event_id: MessageId::new(event.id.to_bytes().to_vec()),
+                created_at: Timestamp(event.created_at.as_secs() + 1),
+                endpoints: endpoints(&[&relay]),
+            })
+            .await
+            .expect_err("no relay took it");
+
+        assert!(untaken.externally_exposed);
+    }
+
+    /// What MDK's record keeps of a relay that refused the package, and of
+    /// one that never answered, is what the state reads out of it: for the
+    /// package one relay took, and for a first one none did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_state_tells_a_relay_that_refused_from_one_that_never_answered() {
+        for taken in [true, false] {
+            let party = Party::open();
+            let (own, no, silent) = (
+                ScriptedRelay::start(),
+                ScriptedRelay::start(),
+                ScriptedRelay::start(),
+            );
+            if !taken {
+                own.refuse(|_| true);
+            }
+            no.refuse(|_| true);
+            silent.on_publish(|_| Verdict::HangUp);
+            let relays = endpoints(&[&own, &no, &silent]);
+            party.host.routing().set_own(relays.clone(), relays);
+
+            let mut drive = party.host.drive().await.expect("a hold");
+            let pass = ready_to_publish(&drive);
+            assert_eq!(drive.publish_fresh_key_package().await.is_ok(), taken);
+            drop((pass, drive));
+
+            let state = party.host.key_package_state().await.expect("a state");
+            assert_eq!(state.current.is_some(), taken);
+            let refused = SendAck::Refused { clock: None };
+            let mut expected = vec![(no.url(), refused), (silent.url(), SendAck::Unanswered)];
+            if !taken {
+                expected.insert(0, (own.url(), refused));
+            }
+            let read: Vec<_> = state
+                .unacknowledged
+                .iter()
+                .map(|(relay, sent)| (relay.0.as_str(), *sent))
+                .collect();
+            assert!(read == expected, "taken by one: {taken}");
+        }
     }
 
     #[test]
@@ -1035,6 +1139,7 @@ mod tests {
             slot: Some(slot.clone()),
             current: Some((id, 1_700_000_123)),
             accepted: vec![TransportEndpoint(relay.clone())],
+            unacknowledged: vec![(TransportEndpoint(relay.clone()), SendAck::Unanswered)],
             held: vec![id],
         };
         crate::assert_debug_redacted!(
