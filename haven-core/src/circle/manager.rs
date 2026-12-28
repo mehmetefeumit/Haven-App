@@ -11025,6 +11025,14 @@ mod send_tests {
         for asked in [true, false] {
             let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
             let (alice, _bob, group) = no_admin(&[&one, &two]).await;
+            // What the steps before the leave still owe the second relay is
+            // let go of: only the request is left to send.
+            let store = alice.manager.host().store();
+            for row in store.list_outbound_fanouts().expect("the rows") {
+                store
+                    .delete_outbound_fanout(row.message_id())
+                    .expect("let go of");
+            }
             if asked {
                 for relay in [&one, &two] {
                     relay.on_publish(|_| Verdict::HangUp);
@@ -11045,14 +11053,24 @@ mod send_tests {
             let (connects, held) = tokio::sync::watch::channel(false);
             two.hold_dials(held);
             // The second relay connects only once the first one's answer is
-            // stored, which MDK does as it stops waiting.
+            // stored, which MDK does as it stops waiting, and MDK's next pass
+            // over that send is under way: the second attempt of this drive.
+            let next_pass = if asked { 3 } else { 2 };
             let slow = async {
                 while !alice
                     .manager
                     .host()
                     .store()
                     .list_outbound_fanouts()
-                    .is_ok_and(|rows| rows.iter().any(|row| row.outcome().accepted_targets > 0))
+                    .is_ok_and(|rows| {
+                        rows.iter().any(|row| {
+                            row.outcome().accepted_targets > 0
+                                && (0..2).any(|at| {
+                                    row.target_endpoint(at) == Some(&endpoint(&two))
+                                        && row.target_attempt_count(at) >= next_pass
+                                })
+                        })
+                    })
                 {
                     tokio::task::yield_now().await;
                 }
