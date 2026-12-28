@@ -3083,10 +3083,10 @@ the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its nam
 | Result | Means | Do |
 |---|---|---|
 | `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in `e2e-ios.yml`; `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
-| `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict | re-run the job |
+| `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict, or the simulator was gone before any app of the lane ran and did not boot again | re-run the job |
 | `harness` | the runner refused its arguments or environment (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
 | `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |
-| `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, or an oracle or the scan could not see: its code is in the line | the drive's transcript, or the oracle's own message |
+| `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, an oracle or the scan could not see, or the simulator's log was not read whole (below): its code is in the line | the drive's transcript, or the oracle's own message |
 | `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`) | what stopped it; then re-run the job |
 
 **A `reset:` line.** Each step of the reset before a lane prints exactly one:
@@ -3098,6 +3098,12 @@ drive, and the retry step's second attempt refuses as well: a lane that may have
 met the last one's keychain or grants proves nothing about its own. Seen on
 every run after an Xcode change, it is that `simctl` command's behaviour that
 changed. The next lane resets for itself and can still pass.
+
+**`… was cut off after 180 s` / `… failed (exit N)`**: reading the simulator's log
+did not finish. What was read is scanned and kept, but it may lack the lane's
+last lines, so a clean scan of it proves nothing and the lane is `unproven`. On
+every run after an Xcode change, `simctl spawn … log collect --start` is the
+first suspect.
 
 **`… is empty or holds entries from before this lane`**: the export of the
 simulator's log did not start at the lane's start. It would be judged by one
