@@ -60,8 +60,8 @@ OUT="${RUNNER_TEMP:-/tmp}/lanes"
 # Where the runners and servers leave their fixed-name files.
 HOST_TMP=/tmp
 readonly BUNDLE_ID=com.oblivioustech.haven
-# The app of the simulator's own that a reset grants location before it resets
-# every app's permissions (location_permission).
+# The app of the simulator's own that a reset grants location, and takes it back
+# from by name (location_permission).
 readonly CANARY_ID=com.apple.Maps
 readonly SLOTS=3
 # GitHub's own limit on a job.
@@ -720,6 +720,26 @@ collect() {
   return "${rc}"
 }
 
+# seal_late — the needles of a lane none of whose attempts left a manifest: what
+# the test declared, if it got that far, and otherwise the constants. Without
+# them the scan reads the logs for key material alone, and they are the evidence
+# of why the drive ended so early.
+seal_late() (
+  local dir="${HOST_TMP}/haven-soak/needles" profile=host word
+  local -a more=()
+  # shellcheck source=tooling/e2e/ci/logscan-gate.sh
+  source "${BATCH_DIR}/logscan-gate.sh"
+  ! compgen -G "${dir}/*.needles.decl" >/dev/null || profile=proxy
+  # `host` for the lane's own endpoints alone: the floors it adds for `proxy` are
+  # an Android drive's.
+  # Blossom under the address it binds, as run-ios-sim-scenario.sh's own seal.
+  HAVEN_E2E_BLOSSOM_URLS="${HAVEN_E2E_BLOSSOM_URLS:-}"
+  HAVEN_E2E_BLOSSOM_URLS="${HAVEN_E2E_BLOSSOM_URLS//localhost/127.0.0.1}"
+  while IFS= read -r word; do more+=("${word}"); done < <(logscan_android_seal_args host)
+  [[ -z "${HAVEN_B4_GEO_LAT:-}" ]] || more+=(--host-decl "coordinate=${HAVEN_B4_GEO_LAT},${HAVEN_B4_GEO_LON}")
+  RELAY_URL="${HAVEN_E2E_RELAY}" logscan_seal "${profile}" "${dir}" ${more[@]+"${more[@]}"}
+)
+
 # drive_class <row> <dir> <outcome> — what the drive says, by its code and the
 # verdict its runner recorded.
 drive_class() {
@@ -736,7 +756,7 @@ drive_class() {
 }
 
 cmd_finish() { # <lane> <outcome>
-  local row dir="${STATE}/$1" stage class detail driven=idle oracle_rc=0 scan_rc=0 window_rc=0 bound_rc=0
+  local row dir="${STATE}/$1" stage class detail driven=idle oracle_rc=0 scan_rc=0 window_rc=0 bound_rc=0 late_rc=""
   local -a summary=()
   if [[ -z "$1" ]]; then echo "this slot holds no lane"; return 0; fi
   row="$(lane_of "$1")"
@@ -765,19 +785,26 @@ cmd_finish() { # <lane> <outcome>
     mkdir -p "${stage}" "${OUT}"
     collect "${row}" "${dir}" "${stage}" || window_rc=$?
     [[ ! -f "${stage}/wire-summary.log" ]] || summary=(--sink "diag=${stage}/wire-summary.log")
+    if ! compgen -G "${HOST_TMP}/haven-soak/needles/*.needles.json" >/dev/null; then
+      late_rc=0
+      seal_late || late_rc=$?
+    fi
     STAGE="${stage}" LANE_STATE="${dir}" bash -c "$(scan_cmd "${row}")"' "$@"' _ ${summary[@]+"${summary[@]}"} || scan_rc=$?
     if (( scan_rc == 1 )); then
       rm -rf "${stage:?}"
       mkdir -p "${stage}"
       echo "Logs withheld: the log-privacy gate tripped on them." > "${stage}/LEAK_DETECTED.txt"
-    elif ! compgen -G "${HOST_TMP}/haven-soak/needles/*.needles.json" >/dev/null; then
-      # Every attempt was killed before its runner sealed the needles, so the
-      # scan read these for key material and for no identifier.
+    elif [[ "${late_rc:-0}" != 0 || "${scan_rc}" != [034] ]]; then
+      # No needles, or a scanner that did not do its work or was killed at it:
+      # these were read for key material and maybe for no identifier.
       rm -rf "${stage:?}"
       mkdir -p "${stage}"
-      echo "Logs withheld: no needles were sealed, so they were not searched for identifiers." > "${stage}/NOT_SCANNED.txt"
+      echo "Logs withheld: they could not be searched for identifiers." > "${stage}/NOT_SCANNED.txt"
     fi
     mv "${stage}" "${OUT}/$1"
+    # A late seal is for the logs' sake. The drive proved no more for it than
+    # one without needles does: the scan's own code for that.
+    [[ -z "${late_rc}" || "${scan_rc}" != 0 ]] || scan_rc=4
     (( scan_rc != 0 )) || scan_rc="${window_rc}"
     rm -f "${HOST_TMP:?}"/haven-soak/needles/*.needles.decl "${HOST_TMP:?}"/haven-soak/needles/*.needles.json "${HOST_TMP:?}"/haven-soak/needles/*.canaries.json
     detail="drive ${class} (rc $(cat "${dir}/drive.rc" 2>/dev/null || echo none)), oracles rc ${oracle_rc}, scan rc ${scan_rc}"
@@ -980,7 +1007,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=310
+  readonly SELF_TEST_CASES=321
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1012,7 +1039,7 @@ self_test() {
   # Its name for the world outside, and its longest waits, are the test's.
   sed -e "s|^HOST_TMP=.*|HOST_TMP='${tmp}/host'|" -e 's/^RESET_SECS=.*/RESET_SECS=2/' -e 's/^LOG_SECS=.*/LOG_SECS=5/' -e 's/^GONE_SECS=.*/GONE_SECS=1/' \
     "${BATCH_DIR}/ios-batch.sh" > "${T}/tooling/e2e/ci/ios-batch.sh"
-  cp "${BATCH_DIR}"/{ios-sim-lib,ios-flake-lib,drive-log-lib,wire-oracles-lib}.sh "${T}/tooling/e2e/ci/"
+  cp "${BATCH_DIR}"/{ios-sim-lib,ios-flake-lib,drive-log-lib,wire-oracles-lib}.sh "${BATCH_DIR}"/{logscan-gate,host-needles}.sh "${T}/tooling/e2e/ci/"
   cp "${MANIFEST}" "${T}/tooling/e2e/lanes.json"
   cp "${REPO_ROOT}/${WORKFLOW_REL}" "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
   cp "${PINNED_IDS_FILE}" "${T}/scripts/ci/"
@@ -1061,15 +1088,41 @@ SH
 echo "summarize-wire-journal.sh ${1##*/}" >> "${FAKE_CALLS}"
 echo summary > "$2"
 SH
-  # The scan cannot judge a file that is not there.
+  # The scanner's seal: the real one's arguments, and a manifest that is the
+  # values it was given, one a line.
+  mkdir -p "${T}/tooling/logscan/target/release"
+  cat > "${T}/tooling/logscan/target/release/haven-logscan" <<SH
+#!/usr/bin/env bash
+bash "${BATCH_DIR}/fixtures/fake-haven-logscan.sh" "\$@" || exit \$?
+echo "haven-logscan \$*" >> "\${FAKE_CALLS}"
+shift
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --host-decl) values="\${values:-}\${2#*=}
+" ;;
+    --decl) values="\${values:-}\$(cat "\$2")
+" ;;
+    --out) out="\$2" ;;
+  esac
+  shift 2
+done
+printf '%s' "\${values}" > "\${out}"
+SH
+  # The scan: a manifest's values in a file are a leak; with no manifest, or a
+  # file that is not there, it cannot judge.
   cat > "${T}/tooling/e2e/ci/scan-logs.sh" <<'SH'
 #!/usr/bin/env bash
 echo "scan-logs.sh $*" >> "${FAKE_CALLS}"
+rc="${FAKE_SCAN:-0}"
+m="$(ls "${FAKE}"/host/haven-soak/needles/*.needles.json 2>/dev/null)" || { (( rc )) || rc=4; }
 for a in "$@"; do
   [[ "$a" == *=/* ]] || continue
-  for p in $(tr , ' ' <<<"${a#*=}"); do [[ -f "$p" ]] || exit 3; done
+  for p in $(tr , ' ' <<<"${a#*=}"); do
+    if [[ ! -f "$p" ]]; then (( rc == 1 )) || rc=3
+    elif [[ -n "$m" ]] && grep -qFf "$m" "$p"; then rc=1; fi
+  done
 done
-exit "${FAKE_SCAN:-0}"
+exit "${rc}"
 SH
   # A drive: what it can see of the lane before, then what it leaves itself.
   cat > "${T}/tooling/e2e/ci/run-ios-sim-scenario.sh" <<'SH'
@@ -1088,7 +1141,8 @@ mkdir -p "${FAKE}/host/haven-soak/needles"
 for f in haven-local-relay{,-gated,-profile-7778,-profile-7779,-profile-7780}.log haven-local-blossom-{3000,3002}.log haven-wire-proxy.log haven-wire-journal.ndjson; do
   echo x > "${FAKE}/host/$f"
 done
-[[ -n "${FAKE_KILLED:-}" ]] || echo x > "${FAKE}/host/haven-soak/needles/last-run.needles.json"
+[[ -n "${FAKE_KILLED:-}" ]] || echo "what this drive minted" > "${FAKE}/host/haven-soak/needles/last-run.needles.json"
+[[ -z "${FAKE_DECLARED:-}" ]] || echo "${FAKE_DECLARED}" > "${FAKE}/host/haven-soak/needles/run.needles.decl"
 touch "${FAKE}/sim/haven" "${FAKE}/sim/keychain"
 echo com.oblivioustech.haven > "${FAKE}/sim/privacy"
 if [[ -n "${FAKE_LOSE:-}" ]]; then echo Shutdown > "${FAKE}/sim/state"; fi
@@ -1159,7 +1213,7 @@ echo "log $*" >> "${FAKE_CALLS}"
 [[ "$*" != *oblivioustech* || "${FAKE_DAEMONS:-}" != silent ]] || exit 0
 echo 'Timestamp                       (process)[PID]'
 [[ "${FAKE_LOG:-}" != early ]] || echo '2001-01-01 00:00:00.000001+0000  localhost Runner[1]: another lane'
-echo "$(date '+%Y-%m-%d %H:%M:%S').000001+0000  localhost Runner[1]: a line"
+echo "$(date '+%Y-%m-%d %H:%M:%S').000001+0000  localhost Runner[1]: ${FAKE_SAYS:-a line}"
 [[ "${FAKE_LOG:-}" != hang ]] || exec /bin/sleep 20
 [[ "${FAKE_LOG:-}" != fails ]] || exit 1
 SH
@@ -1173,7 +1227,7 @@ SH
   # ios_sim_bounded looks once a second; a stub has answered long before.
   printf '%s\n' '#!/bin/sh' 'exec /bin/sleep 0.02' > "${tmp}/bin/sleep"
   printf '%s\n' '#!/bin/sh' 'echo "System-wide memory free percentage: 40%"' > "${tmp}/bin/memory_pressure"
-  chmod +x "${tmp}"/bin/*
+  chmod +x "${tmp}"/bin/* "${T}/tooling/logscan/target/release/haven-logscan"
 
   fresh() { # a new job, on a Mac and a simulator that hold another run's things
     rm -rf "${tmp:?}"/{host,sim,rt,sim-state,calls,summary}
@@ -1346,6 +1400,7 @@ a violation beside a broken instrument|product|FAKE_RC=check-wire-journal.sh=1 F
 an identifier in a log|product|FAKE_SCAN=1
 a scan that could not see|unproven|FAKE_SCAN=3
 a scan below its floor|unproven|FAKE_SCAN=4
+a drive that passed and sealed no needles|unproven|FAKE_KILLED=1
 a simulator's log from before the lane|unproven|FAKE_LOG=early
 an empty simulator's log|unproven|FAKE_LOG=empty
 a collection of the log cut off at its bound|unproven|FAKE_SIM=spawn=hang
@@ -1372,18 +1427,64 @@ ROWS
   quiet ib finish ios-real-gps failure
   is "a killed second attempt's transcript is staged, not the first's" 0 "$(grep -c "the first attempt's" "${tmp}/rt/lanes/ios-real-gps/flutter-ios-test.b4_ios_real_gps_test.log")"
 
-  # A second attempt killed before it sealed any needles. The first one's are the
-  # same constants, so they still judge the lane; a recorder's lane has none left.
+  # A second attempt that sealed no needles. The first one's are the same
+  # constants, so they still judge the lane; a recorder's lane has none left, and
+  # `finish` seals the constants for the logs.
   for lane in ios-real-gps ios-core-poll; do
     fresh
     quiet ib FAKE_DRIVE=1 FAKE_WORD=retryable attempt "${lane}" "${UDID}"
     quiet ib FAKE_DRIVE=1 FAKE_KILLED=1 FAKE_WORD=unproven attempt "${lane}" "${UDID}"
     quiet ib finish "${lane}" failure
     if [[ "${lane}" == ios-real-gps ]]; then want=0; else want=1; fi
-    is "${lane}: a killed second attempt's logs are kept only if needles judged them" "unproven ${want}" \
-      "$(result "${lane}") $(ls "${tmp}/rt/lanes/${lane}" | grep -cx NOT_SCANNED.txt)"
+    is "${lane}: a killed second attempt's logs are judged and kept" "unproven ${want} 1" \
+      "$(result "${lane}") $(calls '^haven-logscan seal' | grep -c .) $(ls "${tmp}/rt/lanes/${lane}" | grep -cx sim-unified.log)"
   done
-  is "and the notice is all there is to upload" NOT_SCANNED.txt "$(ls "${tmp}/rt/lanes/ios-core-poll")"
+  is "that seal exempts every address the lane and the recorder's log name" \
+    "$(printf 'ws://%s\n' 127.0.0.1:77{77,78,88,89,90,91,92} localhost:77{88,89,90,91,92})" \
+    "$(calls '^haven-logscan seal' | grep -oE 'exempt-endpoint ws://(localhost|127)[^ ]*' | cut -d' ' -f2 | LC_ALL=C sort -u)"
+  # The runner's own gate, over the environment its drive had, for the seal that
+  # `finish` made instead of it.
+  exempted() { calls '^haven-logscan seal' | grep -oE 'exempt-endpoint [^ ]+' | LC_ALL=C sort -u; }
+  own_seal() ( # <runner> <its gate's function>
+    while IFS= read -r label; do export "${label?}"; done < <(grep -E '^HAVEN_' "${tmp}/drive-env")
+    # shellcheck source=tooling/e2e/ci/logscan-gate.sh
+    source "${BATCH_DIR}/logscan-gate.sh"
+    logscan_gate() { logscan_seal "$1" "${tmp}/host" "${@:3:$#-7}"; }
+    eval "$(sed -n "/^$2() {/,/^}/p" "${BATCH_DIR}/$1")"
+    FAKE_CALLS="${tmp}/calls" HAVEN_LOGSCAN_BIN="${T}/tooling/logscan/target/release/haven-logscan" RELAY_URL="${HAVEN_E2E_RELAY}" \
+      BGP_DRIVE_FLOOR=4 "$2" "${tmp}/none.log" "${tmp}/none.log"
+  )
+  for lane in 'ios-profile-sharing run-ios-sim-scenario.sh scan_log_or_contain' 'ios-bg-publish-when-in-use-poll run-ios-bg-publish.sh bgp_scan_or_contain'; do
+    fresh
+    quiet slot "${lane%% *}" FAKE_KILLED=1 FAKE_DRIVE=1
+    want="$(exempted)"
+    : > "${tmp}/calls"
+    # shellcheck disable=SC2086
+    quiet own_seal ${lane#* }
+    is "${lane%% *}: the late seal exempts what its runner's own does" "$(exempted)" "${want:-nothing was sealed}"
+  done
+  # No attempt sealed any: what the logs are searched for, and what is kept.
+  local alice b4
+  alice="$(sed -n "s/^readonly HN_COORD_ALICE='\(.*\)'\$/\1/p" "${BATCH_DIR}/host-needles.sh")"
+  b4="$(sed -n "s/^readonly HN_COORD_B4='\(.*\)'\$/\1/p" "${BATCH_DIR}/host-needles.sh")"
+  while IFS='|' read -r lane label want mutation; do
+    mutation="${mutation/@ALICE@/${alice}}"; mutation="${mutation/@B4@/${b4}}"
+    fresh
+    # shellcheck disable=SC2086
+    quiet slot "${lane}" FAKE_KILLED=1 FAKE_DRIVE=1 ${mutation}
+    is "no needles sealed, ${label}" "${want}" \
+      "$(result "${lane}") $(ls "${tmp}/rt/lanes/${lane}" | grep -xE 'sim-unified.log|.*[.]txt')"
+  done <<'ROWS'
+ios-core-poll|nothing declared: the logs are kept|unproven sim-unified.log|
+ios-core-poll|a constant in the logs: a leak|product LEAK_DETECTED.txt|FAKE_SAYS=@ALICE@
+ios-real-gps|the lane's own coordinate in the logs: a leak|product LEAK_DETECTED.txt|FAKE_SAYS=@B4@
+ios-core-poll|what the test declared in the logs: a leak|product LEAK_DETECTED.txt|FAKE_DECLARED=minted FAKE_SAYS=minted
+ios-core-poll|and none can be: the logs are withheld|unproven NOT_SCANNED.txt|FAKE_SEAL_RC=3
+ios-core-poll|a scanner that does not work: the logs are withheld|unproven NOT_SCANNED.txt|FAKE_SCAN=2
+ios-core-poll|a scanner that was killed: the logs are withheld|unproven NOT_SCANNED.txt|FAKE_SCAN=137
+ROWS
+  fresh; quiet slot ios-core-poll FAKE_SCAN=2
+  is "sealed or not, a scanner that does not work leaves only the notice to upload" NOT_SCANNED.txt "$(ls "${tmp}/rt/lanes/ios-core-poll")"
 
   # --- 5. a reset that is not proven done ------------------------------------------
   while IFS='|' read -r label want mutation; do
