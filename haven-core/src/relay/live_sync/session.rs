@@ -2637,6 +2637,13 @@ impl LiveSyncCore {
         if !self.paused.load(Ordering::Acquire) {
             self.pause_locked(&lifecycle).await?;
         }
+        // The open withdraws the pause's close, and a send under way may hold
+        // sockets of the old network: this one stays owed until it has ended.
+        self.circle
+            .host()
+            .send_pool()
+            .close_when_idle(CloseUntil::Closed)
+            .await;
         self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None)
             .await?;
         self.repair.note_network_back();

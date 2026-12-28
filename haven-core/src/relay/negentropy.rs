@@ -1354,6 +1354,50 @@ mod tests {
         assert!(sink.ids().is_empty());
     }
 
+    /// A pass whose pool is closed under it, during its session or during its
+    /// fetch by id, judges nothing: the window stays open, and the next pass
+    /// asks the relay the same again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_a_close_of_the_pool_cuts_is_asked_again() {
+        use crate::relay::send_pool::{CloseUntil, SendPool};
+        let withheld = group_event("withheld", &[ROUTING]);
+        for (reports, cut_at) in [(None, "NEG-OPEN"), (Some(vec![withheld.id]), "REQ")] {
+            let relay = Liar::start(Lies {
+                reports,
+                never_ends: true,
+                ..Lies::default()
+            })
+            .await;
+            let (circle, _dir) = device();
+            let route = route_at(&[&relay]);
+            let relays = RelayManager::new();
+            let pool = SendPool::over(relays.publish_client().clone());
+            let sink = Taken::default();
+
+            for asked in 1..=2 {
+                relays.neg_prepare(&route.relays).await;
+                let pass = reconcile_route(
+                    &relays,
+                    circle.host(),
+                    circle.receive_state(),
+                    &route,
+                    &sink,
+                );
+                tokio::pin!(pass);
+                tokio::select! {
+                    _ = &mut pass => panic!("{cut_at}: the relay was not asked again"),
+                    () = async {
+                        while relay.heard(cut_at).len() < asked {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+                pool.close_when_idle(CloseUntil::Closed).await;
+                assert!(!pass.await.whole, "{cut_at}: a cut pass was read as final");
+            }
+        }
+    }
+
     /// An event a relay serves under an id it does not hash to never reaches
     /// the engine (Security Rule 16): it is dropped before the pass sees it,
     /// as if the relay had withheld it.

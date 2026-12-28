@@ -11491,6 +11491,86 @@ mod send_tests {
         assert!(relay.connections() <= dialled + 1, "the pool was closed");
     }
 
+    /// After a network change no socket the old network carried is left
+    /// listed as connected: at once when nothing is being sent, else once
+    /// the send under way has ended, which is not cut. The next send dials
+    /// every relay anew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_change_leaves_no_socket_of_the_old_network_after_the_send_under_way() {
+        use crate::relay::live_sync::{Claim, LiveSyncCore};
+        for sending in [false, true] {
+            let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let (alice, bob) = (device(), device());
+            let request = circle_request_at(
+                ROUTING,
+                &[endpoint(&one), endpoint(&two)],
+                vec![package_of(&bob).await],
+            );
+            let mut d = alice.manager.host().drive().await.expect("a hold");
+            let (group, _unread) = d
+                .create_group(request)
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"));
+            row(&alice.manager, &group, ROUTING);
+            crate::relay::fanout::reroute(&**d, alice.manager.host(), &[], &group);
+            drop(d);
+            let manager = Arc::new(alice.manager);
+            let core = LiveSyncCore::new_local(Arc::clone(&manager));
+            let changes = || async {
+                core.reconnect_after_network_change(Claim::Foreground)
+                    .await
+                    .expect("re-dialled");
+            };
+            let share = |at| {
+                let manager = Arc::clone(&manager);
+                let group = group.clone();
+                async move {
+                    let fix = LocationMessage::new(at, 16.3);
+                    let _sealed = manager
+                        .seal_location_driven(&group, &fix, DriveMode::Full, 0)
+                        .await
+                        .expect("answered");
+                }
+            };
+            share(48.2).await;
+            assert_eq!(connected(&manager).await, 2, "premise: both are up");
+
+            if sending {
+                let (answer, reached) = answers_when_told(&one, || Verdict::Keep);
+                let (_never, reached_two) = answers_when_told(&two, || Verdict::Keep);
+                let successor = bob.keys.public_key();
+                let (handed, ()) =
+                    tokio::join!(manager.admin_handoff_driven(&group, &successor), async {
+                        written(reached).await;
+                        written(reached_two).await;
+                        changes().await;
+                        assert_eq!(connected(&manager).await, 2, "a send was cut");
+                        answer.send_replace(true);
+                    });
+                assert!(matches!(
+                    handed.expect("handed").status,
+                    EvolutionStatus::Confirmed
+                ));
+                for relay in [&one, &two] {
+                    relay.on_publish(|_| Verdict::Keep);
+                }
+            } else {
+                changes().await;
+            }
+            manager.host().send_pool().close_ended().await;
+            assert_eq!(connected(&manager).await, 0, "sending {sending}");
+
+            let dialled = (one.connections(), two.connections());
+            share(48.3).await;
+            assert_eq!(
+                (one.connections(), two.connections()),
+                (dialled.0 + 1, dialled.1 + 1),
+                "sending {sending}: not dialled anew"
+            );
+            assert_eq!(connected(&manager).await, 2, "sending {sending}");
+        }
+    }
+
     // ---------- A location stopped ----------
 
     /// A device whose sends `latch` ends.

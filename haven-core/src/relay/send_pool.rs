@@ -110,13 +110,11 @@ impl SendPool {
         self.close_ended().await;
     }
 
-    /// Withdraws every owed close, for a caller about to use the pool, and
-    /// waits for one under way.
+    /// Withdraws the close that stands ([`CloseUntil::Reopened`]), for a
+    /// caller about to use the pool, and waits for one under way. One asked
+    /// for once stays owed: what it is to close is still there.
     pub async fn reopen(&self) {
-        self.usage.send_modify(|usage| {
-            usage.stands = false;
-            usage.once = false;
-        });
+        self.usage.send_modify(|usage| usage.stands = false);
         self.close_ended().await;
     }
 
@@ -348,6 +346,24 @@ mod tests {
         drop(attempt);
         pool.close_ended().await;
         assert_eq!(connected(&pool).await, 1, "the open withdraws it");
+    }
+
+    /// A relay dropped while an attempt is out is gone once that attempt has
+    /// ended, though the pool was opened in between.
+    #[tokio::test]
+    async fn a_relay_dropped_during_an_attempt_is_gone_after_it_whatever_opens_between() {
+        let relay = ScriptedRelay::start();
+        let pool = connected_to(&[&relay]).await;
+        let attempt = pool.attempt().await;
+
+        let url = RelayManager::validate_single_relay_url(relay.url()).expect("a relay");
+        pool.drop_relay(&url).await;
+        pool.reopen().await;
+        assert_eq!(connected(&pool).await, 1, "the attempt was cut");
+        drop(attempt);
+
+        pool.close_ended().await;
+        assert!(pool.client.relays().await.is_empty());
     }
 
     /// Neither an attempt nor an open uses the pool while a close is under
