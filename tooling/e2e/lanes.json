@@ -607,6 +607,29 @@
           "attempt_min": 35
         }
       ]
+    },
+    {
+      "id": "ios-profile",
+      "why": "The public profile and its photo, alone: when the old job goes a release will require it, and no other lane may be able to hold that up. The one batch whose cold build is for both simulator architectures, which it then checks. While .github/workflows/e2e-profile.yml still runs beside it, the lane equals its iOS job (ios-batch.sh --self-test compares them).",
+      "two_archs": true,
+      "lanes": [
+        {
+          "id": "ios-profile-sharing",
+          "why": "Kind 0 on its own three relays and the photo over HTTP, off the Blossom server that mimics Primal and off the fallback when that one fails. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
+          "scenario": "integration_test/e2e/e2e_profile_sharing.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_E2E_PROFILE_RELAY": "ws://localhost:7778",
+            "HAVEN_E2E_PROFILE_RELAYS": "ws://localhost:7778,ws://localhost:7779,ws://localhost:7780",
+            "HAVEN_E2E_BLOSSOM_URLS": "http://localhost:3000,http://localhost:3002",
+            "HAVEN_E2E_NO_BACKGROUND": "true",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "servers": "profile",
+          "drive_floor": 4,
+          "attempt_min": 30
+        }
+      ]
     }
   ]
 }

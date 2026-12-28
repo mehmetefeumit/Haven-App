@@ -255,6 +255,7 @@ readonly KNOWN_UNWIRED_LANES=(
   # profile relay and as zero kind-0 on the circle relay.
   'e2e-profile.yml:e2e_profile_android_ui'
   'e2e-android-lanes.yml:lane-profile-android'
+  'e2e-ios-batches.yml:batch-ios-profile'
   'e2e-android-lanes.yml:lane-profile-android-ui'
 
   # Not lanes: each reaches start-strfry.sh only through lane.sh, whose

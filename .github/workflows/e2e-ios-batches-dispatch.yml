@@ -1,0 +1,27 @@
+# The iOS batches that ci.yml does not call yet, by hand, one or all
+# (docs/CI_RESTRUCTURE_PLAN.md §8.14). Nothing here gates anything: their old
+# jobs still run in every ci.yml run.
+
+name: E2E iOS batches (by hand)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: The batch to run
+        type: choice
+        options: [all, ios-profile]
+        default: all
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-ios-profile:
+    name: E2E iOS (profile batch)
+    if: ${{ inputs.batch == 'all' || inputs.batch == 'ios-profile' }}
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-profile
+      job_cap: 217

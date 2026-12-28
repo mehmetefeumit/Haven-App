@@ -45,6 +45,7 @@ ios-auth-tier .github/workflows/e2e-ios-auth-tier.yml 5eac00e7990ad430791f1e55f3
 ios-bg-mirror .github/workflows/e2e-ios.yml 25072853b892124fba4a2f60794889d89f00f80d97540940f4c01fe154cab287
 ios-core-live .github/workflows/e2e-ios.yml 25072853b892124fba4a2f60794889d89f00f80d97540940f4c01fe154cab287
 ios-core-poll .github/workflows/e2e-ios.yml 25072853b892124fba4a2f60794889d89f00f80d97540940f4c01fe154cab287
+ios-profile-sharing .github/workflows/e2e-profile.yml ca4c31812aa661d1161fef4510624cab533c367b43c5fe15c9332de9ddf63615
 ios-real-gps .github/workflows/e2e-ios-real-gps.yml 08a2fd55c4c39089504bdd320b05ac5ab95c5e79ed9946b30f6cc5e563de5167
 integration .github/workflows/e2e-integration.yml e85aadc1739b537be1e4fdc090108100a88861042175750def370a4787a4a204
 kp-rotation .github/workflows/e2e-kp-rotation.yml 1b6d371b4b0a391105ce21eff99da4cb6712a128b5555b6e0d98206b3534852b
