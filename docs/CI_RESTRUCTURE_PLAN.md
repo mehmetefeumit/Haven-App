@@ -140,6 +140,9 @@ done (the 65 runs whose first attempt is in the data): median **9.7 h**, p90
   user-owned repository cannot use one.
 - One run needs 11 macOS jobs, **486 macOS-minutes** (sum of medians). Five
   runners give 7,200 minutes a day: room for 14.8 clean runs and nothing else.
+  Measured again over 13 runs of 2026-12-24/25: still 11 jobs, **447** minutes
+  (sum of medians), room for 16.1. Batching's saving is the same minutes off
+  the smaller number.
 - On 2026-12-13 → 12-16 completed runs occupied 61–86 % of that capacity, and
   68–93 % once the runs later cancelled are added (93 % on two days).
 - macOS jobs waited a median of **43–319 min** for a runner, by job (p90
@@ -371,6 +374,7 @@ programs were linked.
   The gain there is compute, failure exposure and cheap re-runs.
 - iOS batching saves 7–15 % of macOS minutes — about 1.1–1.2× throughput.
   Lane drive time, diagnostics and the launch gate are 53 % of the 486 minutes
+  of 2026-12-16 (447 on 2026-12-24/25)
   and are untouched.
 - Time to verdict is queue time, and the macOS pool is 61–93 % full on busy
   days. What moves it, in order of expected effect:
@@ -533,7 +537,7 @@ Appendix C.6.
 | 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
 | 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
-| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first | L |
+| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner and its first batch, `ios-core`, built beside the old jobs, §8.12) | L |
 | 6 Scheduled / manual | nightly calls the reusables with a filter (its Android half built, §8.10); delete `e2e-live-sync.yml` | S |
 | Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
 
@@ -859,6 +863,33 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 **Only CI can show** that the two callers' runs pass end to end, and what the nightly's second shard really takes to build and to fetch. Both have `workflow_dispatch`. `check_ci_verdict.sh` was run here over the real job lists of runs 52070708418 (both copies green: passes) and 51973000531 (before the two rows existed: refused). The first is a re-run, whose jobs GitHub mostly answers with a 502 when asked for 100 at a time, so the script now asks for 30.
 
+### 8.12 Phase 5, step 1 as built: the iOS batch runner and `ios-core` (2026-12-28)
+
+(§8.11 belongs to the change that retires the old Android workflows.) One macOS job builds the app once, boots one simulator and drives three lanes on it: `ios-core-poll`, `ios-bg-mirror`, `ios-core-live`. The old jobs, `e2e-ios` and `e2e-ios-live-sync`, are unchanged and run beside it until parity (C.6) is shown. The batch gates no release.
+
+| Item | Built | Differs from Appendix B, and why |
+|---|---|---|
+| Rows | `ios_batches` in `tooling/e2e/lanes.json`: a batch is an id and up to three lanes; a lane is its scenario, its defines, whether it runs behind the recorder, its attempt minutes and, for a transcript of the reporter's skeleton alone, its `drive` floor. Step caps, scan profile and oracles follow from those. The ids are pinned a second time, `PINNED_IOS_LANE_IDS` (V6). A new lane is a row and its id there | A.1 has one list with a `platform` field. `lane.sh`, V6 and the freeze guard hold every row of `.lanes` to Android's rules (APKs, an image, a deadline), so the iOS rows have a list of their own in the same file |
+| Workflow | `e2e-ios-batches.yml` (temporary name): setup, tools, boot, `prebuild`, then three fixed slots of three steps (attempt under `nick-fields/retry`, stop, finish), upload, needle discard, `Batch verdict` | B.3's `finish` stops the servers after the oracles. The recorder writes its account of itself when it stops, and an oracle reads it, so the stop comes first, as in the old job; it is a step of its own because every guard wants it under `always()`. B.3 builds the app before the boot; here the boot comes first, so that the host settles before the first launch (below), and a lane runs only if the build succeeded |
+| Runner | `tooling/e2e/ci/ios-batch.sh`: `plan`, `prebuild`, `attempt`, `stop`, `finish`, `verdict`, `render`. The oracles moved from `lane.sh` to `wire-oracles-lib.sh`, one text for both platforms | — |
+| Reset | Before a lane's first attempt, once: ports closed, the last lane's logs, journal and needles gone, app and container gone (the simulator's own list is asked), keychain, permissions, location, state Booted. Each step prints one line: done, refused (with the code), or could not tell. Any step not done: nothing is driven, the lane is `unproven` and red, and the retry step's second attempt refuses too. The next lane resets again for itself | `simctl privacy … reset all` names no app: with a bundle id it depends on an app the step before has just removed, and without one it covers every app, a wider reset. The host half is new: B.1 lists the shared paths, and this proves them gone |
+| A lane's logs | `finish` ends and removes the app, exports the simulator's log from the lane's start instant, and refuses an export that is empty or holds an earlier line; scans what it staged; a leak leaves only a notice to upload; then `ios_sim_lane_boundary` charges a lost simulator to the lane that lost it and boots it again for the next | The boundary has 5 fixtures, not 4 |
+| Caps | 10 + 20 + 35 + 15 for setup, 205 for the drives, 3 × (2 + 20) for stop and finish: 351, and 5.4 without a cap: 357, just under GitHub's 360 | B.1(vi) has 325, an estimate made without the stop steps and with one shorter pass per lane; `finish` can wait 16 minutes at its bounds when a simulator stops answering |
+| Old and new compared | `ios-batch.sh --self-test` runs each old step of `e2e-ios.yml` and the new lane under the same stubs and compares the drive's environment, the servers and the drive, caps, every oracle's arguments, the two log queries, the scan's sinks by class and the uploaded files | — |
+| Freeze | `check_migrating_lanes_frozen.sh` pins `e2e-ios.yml` for the three lanes | — |
+
+**What the mirror lane does differently.** It runs once a run, not twice (B.1(i)). It has no recorder, so its logs are scanned with the host's needles alone; the old job scanned them with the core lane's too, and here nothing of that lane is left for them to find. Its transcript is no longer read beside the core lane's, so it carries its own floor of 4 lines, as the real-GPS, auth-tier and background-publish lanes do. And the target now loads the Rust library: the scan requires a line of Haven's Rust and of its Swift in each lane's window of the simulator's log, and the old job's window had them from the core drive.
+
+**What a batch shares, and what it costs meanwhile.** The poll and the live-sync lane compile different defines, and `flutter test` builds for its own target each time, so no lane reuses another's app. The three share one setup, one build of the tools, one cold build and one boot; each still pays its own incremental rebuild. Estimates from the medians of §3.1's second measurement: the batch takes 65–80 macOS-minutes; beside the two old jobs it adds that to every run, 15–18 % on 447. Once they go (93.5 minutes), a run is 14–28 minutes shorter: 22–25 for the shared part and 4–7 for the second mirror run, less the resets and the servers' own build. It has no cargo cache: the old job's cannot be read under another job's name, a hit saves 90 s, and the store is over its size.
+
+**Guards (B.6).** `lane_render.sh` renders both templates, one job per batch, each slot's environment, commands, caps, oracles and scan written in, and fails when the workflow is missing or renders no batch. `render` refuses the workflow unless everything from the first slot on is exactly the text it knows, so a `||`, a `continue-on-error`, a weaker `if:` or another upload path is red. The rendering is what `check_e2e_step_timeout_ordering.sh`, `check_e2e_lane_budget.sh`, `check_wire_oracle_lane_reachable.sh` and `check_logscan_wired_everywhere.sh` judge; the last has a rule for it, (l): every drive is followed by the scan of its own lane before the next one starts. `HAVEN_LIVE_SYNC` is required in every row. The six `#workflow=e2e-ios.yml` citations and the SQLCipher stimulus check stay on the old file; they move at the rename.
+
+**A launch that never comes up.** On these Macs the app's first launch sometimes hangs. The lead is a host still overloaded after the simulator's boot (drills on the launch gate, 2026-12-28: a 1-minute load of 300 to 700 for 11 to 20 minutes; with a peak above 400, 8 of 42 launches took 150 s or more, one of which failed; at or below it, none of 90). `simctl install` is not the cause: the installer ends the app before that command returns. So the batch builds the app between the boot and the first lane: about 16 minutes, and that lane's own rebuild, about 5 more, before its launch. The price is a cold build beside a running simulator, which has taken up to 1649 s (the cap is 35 minutes) against a median of 15 to 16 minutes before a boot; the first runs show what it costs here, and whether the first lane still meets a busy host. Such a hang reads as the launch stall the runner admits, whose one retry is the old one.
+
+**Only CI can show**, since no Mac was at hand: every `reset:` line on Xcode 27 (`listapps`, `uninstall`, `keychain … reset`, `privacy … reset all` without an app, `location … clear`); that `nc -z` refuses at once; that `simctl spawn <udid> log collect` and `log show --start` cut the window to the second; that each lane's own window meets the `ios` sink's 2,000 lines and its Rust and Swift lines, the mirror's above all; that the whole script runs under `/bin/bash` 3.2 (a text check only here); that numeric step caps from an output reach `timeout-minutes` and the retry action; the cold build's time beside a booted simulator; and the minutes.
+
+**Not in this step:** `ios-location`, `ios-profile`, the background-publish legs, `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+
 ## 9. Measures of success
 
 Recomputed from the Actions API with the same queries, re-run copies of jobs
@@ -871,7 +902,7 @@ removed (Appendix C.9):
 | Runs needing a second attempt | 26 / 70 (37 %) |
 | Time to verdict, attempt 1 | median 9.7 h, p90 19.0 h (65 runs) |
 | Runner time per run | median 18.7 h |
-| macOS minutes per run | 486 sum of medians; 447 measured mean |
+| macOS minutes per run | 486 sum of medians; 447 measured mean (2026-12-24/25: 447 sum of medians over 13 runs) |
 | macOS queue wait | median 43–319 min by job |
 | macOS pool use, busiest days | 61–86 % completed runs; 68–93 % with cancelled runs |
 | Pull requests that only repair the CI | 22 / 70 |
@@ -1524,7 +1555,7 @@ Scope: the 11 macOS jobs of one `ci.yml` run (8 simulator E2E jobs, the iOS laun
 ## B.0 Objections to the starting brief (read first)
 
 1. **"≤5 macOS jobs" is not reachable with exact release-gate semantics and today's retry budgets.** GitHub's 360-min job cap is checked arithmetically (job cap ≥ Σ step caps, `check_e2e_step_timeout_ordering.sh` C6), and each lane's step cap is `2 × attempt + slack`: bg-publish 145/139 (`e2e-ios-background-publish.yml:601-605`), core 65/95 + mirror 45 (`e2e-ios.yml:377,510`), B7 95 (`e2e-ios-auth-tier.yml:186`), B4 75 (`e2e-ios-real-gps.yml:214`). Fixed per-job caps are ~95–115 min (logscan 10, prebuild 35, relay 15, proxy 20, boot 15, uncapped ~6, post steps). So at most ~245 min of lane step caps fit in a job: two bg-publish legs (290) do **not** fit without restating their attempt budget. The honest floor is **8 jobs with no budget change, 7 with one restated budget, 6 only with a stricter release gate**.
-2. **Batching alone saves roughly 7–15 % of macOS minutes, not ~30 %.** A merged lane saves only the fixed part of its old job (~22–25 min: setup + cold build + boot) minus an incremental rebuild of 3–9 min. Lane drive time (~175 min) + diagnostics (~35 min) + launch gate (~50 min) is 53 % of the 486 and is untouched by this section.
+2. **Batching alone saves roughly 7–15 % of macOS minutes, not ~30 %.** A merged lane saves only the fixed part of its old job (~22–25 min: setup + cold build + boot) minus an incremental rebuild of 3–9 min (measured since over 64 lane jobs: a median of 334 s for a lane's first one, 152–568, and 181 s for a second, 110–292; 68 macOS-minutes a run. The first is slow whether its settings equal the prebuild's, 332 s, or not, 391 s). Lane drive time (~175 min) + diagnostics (~35 min) + launch gate (~50 min) is 53 % of the 486 and is untouched by this section.
 3. **Idle-pool wall-clock barely moves** (≈95–111 min vs ≈100–125 today): one run never needed more than 5 slots for long. The gain is throughput under contention and two fewer boots/builds of failure exposure.
 4. Use **static `ci.yml` callers per iOS batch**, not a dynamic matrix: batches are few, and `check_ci_verdict.sh:144` refuses computed job names for release gating.
 
@@ -1532,7 +1563,7 @@ Scope: the 11 macOS jobs of one `ci.yml` run (8 simulator E2E jobs, the iOS laun
 
 **(i) The second bg-mirror run is a duplicate.** The mirror step pins `HAVEN_LIVE_SYNC: "false"` and `HAVEN_WIRE_SENTINEL: ""` in both callers of `e2e-ios.yml` ("poll-path in BOTH lane variants", `e2e-ios.yml:509-532`). The target (`haven/integration_test/ios_bg_mirror_test.dart`, 124 lines) imports only `backgroundCatchupEnabled` and `writeCatchupEnabledMirror` (lines 36-39) and asserts the NSUserDefaults read-back and two teardown channels. Same compiled defines, same assertions, same simulator image → the live-sync job's run (6.8 min measured) proves nothing the poll job's does not. **Run it once**, in the batch that holds core-poll. (Not a product promise lost: "mirror passes after a live-sync drive on the same simulator" is not a stated guarantee.)
 
-**(ii) E2E builds are two-arch; the launch gate is not.** `launch-gate-ios.yml:253-261` states it: Flutter's podhelper turns `ONLY_ACTIVE_ARCH` off for pods in Debug, so cargokit (`build_pod.sh:19-20`, `CARGOKIT_DARWIN_ARCHS=$ARCHS`) compiles Rust for x86_64 as well; the gate passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`:270-273`) and its Rust phase is 536–703 s vs "e2e-ios.yml's cold two-arch debug build" worst 1649 s. `prebuild-ios-app.sh:44-48` passes no arch setting (generic simulator destination). **Unverified:** whether the later `flutter test -d <udid>` build inside the attempt is already arm64-only (Flutter adds `ONLY_ACTIVE_ARCH=YES` for a concrete device) — if so the prebuild warms a slice the attempt does not use, or builds one it does not need. The runners are Apple silicon (`runs-on: xcode-27 # Apple Silicon; arm64 simulator`, `e2e-ios.yml:86`), so an x86_64 slice is never executed. → experiment E1, not assumed.
+**(ii) E2E builds are two-arch; the launch gate is not.** `launch-gate-ios.yml:253-261` states it: Flutter's podhelper turns `ONLY_ACTIVE_ARCH` off for pods in Debug, so cargokit (`build_pod.sh:19-20`, `CARGOKIT_DARWIN_ARCHS=$ARCHS`) compiles Rust for x86_64 as well; the gate passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`:270-273`) and its Rust phase is 536–703 s vs "e2e-ios.yml's cold two-arch debug build" worst 1649 s. `prebuild-ios-app.sh:44-48` passes no arch setting (generic simulator destination). Answered since from Flutter's source: the later `flutter test -d <udid>` build inside the attempt is two-arch too. Flutter passes `ONLY_ACTIVE_ARCH=YES ARCHS=…` for a physical device only (`ios/devices.dart:549`, `mac.dart:445`); for a simulator it passes neither (`simulators.dart:566`), and only the Runner target narrows itself. The runners are Apple silicon (`runs-on: xcode-27 # Apple Silicon; arm64 simulator`, `e2e-ios.yml:86`), so an x86_64 slice is never executed. → experiment E1, not assumed.
 
 **(iii) State left on the simulator, and the between-lane reset.**
 
@@ -1673,7 +1704,7 @@ build-check `ios` proves: shipped-default device build compiles (`flutter build 
 | # | Change | Est. saving | Risk | Measure |
 |---|---|---|---|---|
 | E1 | `ARCHS=arm64` in prebuild/wrapper builds (via `FLUTTER_XCODE_*` or xcodebuild settings) | 4–8 min per cold build × 6–7 | changes build settings the later `flutter test` build compares → may force a full rebuild (the reason `prebuild-ios-app.sh:23` avoids `--no-codesign`) | one dispatch run: cold build seconds and the attempt's "Xcode build done" seconds, before/after |
-| E2 | cache cargokit's Rust target dir (deps only), one shared key for all simulator jobs, saved on main | 5–8 min per cold build | 10 GB cache budget; fingerprint misses make it a no-op; must keep the cargokit flags so the SQLCipher probes still describe what ran | cache size + hit rate over 10 runs; probe still green |
+| E2 | (before it: main run 51817294543 saved 18.5 GiB of caches into the 10 GB store, and 53 of 64 iOS lane jobs restored nothing; a hit saves 90 s of tool builds) cache cargokit's Rust target dir (deps only), one shared key for all simulator jobs, saved on main | 5–8 min per cold build | 10 GB cache budget; fingerprint misses make it a no-op; must keep the cargokit flags so the SQLCipher probes still describe what ran | cache size + hit rate over 10 runs; probe still green |
 | E3 | build host tools (logscan, local-relay, wire proxy, local-blossom) once in `ios-build`, share as artifact | 2–4 min per sim job | artifact download adds a network touch | step seconds |
 | E4 | pin Flutter on iOS lanes to the Android pin | none (removes a float) | none | — (done 2026-12-20: every job installs `flutter_pin.env`'s SDK, §8.5) |
 | E5 | `log show --start` windows also shrink the 5–6 min bg-publish diagnostics | 2–3 min per leg | export must still cover the app's whole life in the lane | export sizes; scanner floors still met |
@@ -1701,7 +1732,7 @@ The plan itself adds no retry. The two D3 candidates above both require evidence
 | macOS jobs per run | 11 | 8 | 7 | 7 |
 | Cold native builds | 11 | 9 | 8 | 8 (cheaper) |
 | Simulator boots | 9 | 7 | 6 | 6 |
-| macOS-min per run (est.) | 486 | ≈ 436–450 | ≈ 412–431 | lower; not estimated until E1/E2 are measured |
+| macOS-min per run (est.; 486 is 2026-12-16, on 2026-12-24/25 it was 447) | 486 | ≈ 436–450 | ≈ 412–431 | lower; not estimated until E1/E2 are measured |
 | Runs/day at 7200 min | 14.8 | 16.0–16.5 | 16.7–17.5 | — |
 | Idle-pool wall-clock (est.) | 100–125 | 95–111 | 95–105 | 85–95 |
 
@@ -2119,6 +2150,8 @@ incidents whose fixes are likely but unproven. Phase 2 addresses a further 13 ex
 | C-014 | rollback path | coverage.yml flag-off `flutter test … HAVEN_LIVE_SYNC=false` | poll path unit break | unchanged |
 | L-001 | log gate | rust-check doctest transcript `scan-logs.sh --rules-only` | identifier in test output | unchanged |
 | W-003 | wire oracle | e2e-android.yml "Wire privacy oracles" C5 | real group id on the wire | lanes `core-poll`, `core-live`, oracle `wire-journal` (Appendix A) |
+| W-004 | wire oracle | e2e-ios.yml "Assert wire privacy invariants" C2–C6, C8, and the recorder's own account | a planted canary, a real group id or a kind on a foreign plane on the wire | lanes `ios-core-poll`, `ios-core-live`, every oracle of `wire-oracles-lib.sh` (§8.12) |
+| DV-BGM | device proof | e2e-ios.yml "Run iOS background-mirror scenario", twice a run | the native mirror does not read back what Dart wrote; a teardown channel does not answer | lane `ios-bg-mirror`, once a run (§8.12) |
 | DV-B3 | device proof | e2e-real-gps.yml / `run-b3-real-gps.sh` | peer decrypts ≠ injected fix | lane `real-gps` (Appendix A) |
 | LG-A3 | launch-gate leg | launch-gate-android.yml api-34 AOSP upgrade leg | release APK dies over previous release | unchanged |
 | R-001 | release gate | `check_ci_verdict.sh` REQUIRED_JOBS (18 names) | tag on a commit whose gate job is not green | same script, the literal list kept and edited |

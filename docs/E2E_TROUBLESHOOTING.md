@@ -27,6 +27,7 @@ what keeps that true).
 |---|---|---|---|
 | `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the step `App egress verdict` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
+| `e2e-ios-batches.yml` (`ios-core`) | the lanes of `e2e-ios.yml` again, in one job on one simulator: `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path, with a proven reset between them (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` | as `e2e-ios.yml`, started and stopped per lane; none for the mirror |
 | `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
@@ -1016,7 +1017,8 @@ proxy and unified-log exports, both against the same manifest.
 the manifest holds depends on the lane's profile (`HAVEN_LOGSCAN_PROFILE` on
 the iOS lanes, the runner's own choice elsewhere):
 
-* **`proxy`** — `e2e-android.yml` and `e2e-ios.yml`, the two recording lanes:
+* **`proxy`** — `e2e-android.yml`, `e2e-ios.yml` and the two core lanes of
+  `e2e-ios-batches.yml`, the recording lanes:
   sealed from the declaration sidecars the recording proxy wrote
   (`*.needles.decl`), with the host needles added. A sidecar the drive never
   wrote is rc 3 before the seal (`no needle declaration sidecar`: the drive
@@ -3070,6 +3072,36 @@ bootstrap is a margin, not a barrier; losing it can only redden the lane.
 `flushed` and the same symptom, check whether the force-stop lines still follow
 the stream's registration; if they do not, the stream was lost some other way —
 start at `dumpsys location`.
+
+## Failure mode 35 — the iOS batch (`E2E iOS (core batch)`) is red
+
+One job runs several lanes, one after another, and a red lane does not stop the
+next. The step `Batch verdict` says which lanes are red, as annotations and as a
+table in the run's summary. Read that first, then the lane's own three steps;
+the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its name.
+
+| Result | Means | Do |
+|---|---|---|
+| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in `e2e-ios.yml`; `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
+| `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict | re-run the job |
+| `harness` | the runner refused its arguments or environment (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
+| `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |
+| `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, or an oracle or the scan could not see: its code is in the line | the drive's transcript, or the oracle's own message |
+| `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`) | what stopped it; then re-run the job |
+
+**A `reset:` line.** Each step of the reset before a lane prints exactly one:
+`done`, `refused (exit N)`, or `could not tell (…)`. For `Haven ended`,
+`Settings ended` and `Haven removed` a refusal is normal: the app was not
+running or not installed. What proves the removal is the line `Haven and its
+container gone`. Any other step that is not `done` makes the lane red without a
+drive, and the retry step's second attempt refuses as well: a lane that may have
+met the last one's keychain or grants proves nothing about its own. Seen on
+every run after an Xcode change, it is that `simctl` command's behaviour that
+changed. The next lane resets for itself and can still pass.
+
+**`… is empty or holds entries from before this lane`**: the export of the
+simulator's log did not start at the lane's start. It would be judged by one
+lane's needles while holding another's lines, so it is not kept.
 
 ## Known coverage gaps
 
