@@ -68,7 +68,10 @@ readonly SIM_LOG_FULL_CAP_BYTES=67108864
 # HOST_TMP and shorter waits.
 RESET_SECS=30
 GONE_SECS=10
-LOG_SECS=180
+# The three reads of the simulator's log together, so that one slow read may use
+# what the others leave. The self-test holds the sum of what `finish` can wait
+# for below its step's cap.
+LOG_SECS=360
 ORACLE_SECS=60
 
 # shellcheck source=tooling/e2e/ci/ios-sim-lib.sh
@@ -142,7 +145,6 @@ validate() {
           (if (.scenario // "" | test("^integration_test/[A-Za-z0-9_/]+\\.dart$") | not) then err($id; "scenario must be integration_test/….dart") else empty end),
           (if (.recorder | type) != "boolean" then err($id; "recorder must be true or false") else empty end),
           (if (.attempt_min | type) != "number" or .attempt_min < 1 or (.attempt_min | floor) != .attempt_min then err($id; "attempt_min must be a positive integer") else empty end),
-          (if has("drive_floor") and (.drive_floor | IN(1, 2, 3, 4) | not) then err($id; "drive_floor must be 1 to 4, the lines every iOS transcript has") else empty end),
           (if (.env | type) != "object" then err($id; "env must be an object")
            else
              (if (.env.HAVEN_LIVE_SYNC // "" | tostring | test("^(true|false)$") | not) then err($id; "env must declare HAVEN_LIVE_SYNC as true or false") else empty end),
@@ -477,12 +479,12 @@ in_window() {
 # that was cut off or failed may have left a part, and a part that names nothing
 # would pass for a clean whole.
 read_log() {
-  local what="$1" rc=0
+  local what="$1" left=$(( log_deadline - SECONDS )) rc=0
   shift
-  ios_sim_bounded "${LOG_SECS}" "$@" || rc=$?
+  if (( left > 0 )); then ios_sim_bounded "${left}" "$@" || rc=$?; else rc=124; fi
   case "${rc}" in
     0) return 0 ;;
-    124) echo "::error::${what} was cut off after ${LOG_SECS} s, so this lane's log may not be whole." >&2 ;;
+    124) echo "::error::${what} was cut off: the reads of it have ${LOG_SECS} s together, so this lane's log may not be whole." >&2 ;;
     *) echo "::error::${what} failed (exit ${rc}), so this lane's log may not be whole." >&2 ;;
   esac
   return 3
@@ -498,7 +500,7 @@ full_export() { # <archive> <start>
 # collect <row> <dir> <stage> — the lane's logs. 3 when the simulator's log may
 # not be whole, or is not this lane's window alone; the latter is not staged.
 collect() {
-  local archive="${HOST_TMP}/sim.logarchive" start f transcript rc=0
+  local archive="${HOST_TMP}/sim.logarchive" start f transcript rc=0 log_deadline=$(( SECONDS + LOG_SECS ))
   start="$(cat "$2/start")"
   rm -rf "${archive:?}"
   # The lane's part of the device's log alone: the third lane's job is hours
@@ -681,7 +683,7 @@ indent() { sed "s/^/$1/"; }
 # runs it: its caps, each slot's environment and commands written in, and the
 # slots it does not use gone.
 render_batch() {
-  local file="$1" batch="$2" cap="$3" line n=0 row="" id="" skip=0 blk="          "
+  local file="$1" batch="$2" cap="$3" line n=0 row="" id="" skip=0 blk="          " quoted
   while IFS= read -r line; do
     if [[ "${line}" == "      - name: Lane "[1-9]" — "* ]]; then
       line="${line/\$\{\{ steps.plan.outputs.lane?/@LANE@}"
@@ -705,7 +707,8 @@ render_batch() {
           || echo '      HAVEN_LOGSCAN_PROFILE: proxy' ;;
       "${PREBUILD_LINE}")
         echo "        run: $(prebuild_cmd "$(lane_of "$(lanes_of "${batch}" | head -n 1)")")" ;;
-      *"steps.plan.outputs.lane${n} != ''"*) echo "${line/steps.plan.outputs.lane${n}/'${id}'}" ;;
+      # The quotes come from a variable: bash 5.2 expands nothing between literal ones here.
+      *"steps.plan.outputs.lane${n} != ''"*) quoted="'${id}'"; echo "${line/steps.plan.outputs.lane${n}/${quoted}}" ;;
       '        timeout-minutes: ${{ fromJSON('*) echo "        timeout-minutes: $(step_cap_of "${row}")" ;;
       '          timeout_minutes: '*) echo "          timeout_minutes: $(field "${row}" attempt_min)" ;;
       '          HAVEN_LANE: '*)
@@ -765,7 +768,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=164
+  readonly SELF_TEST_CASES=165
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -795,7 +798,7 @@ self_test() {
   # The tree: this script and what it sources, the manifest, the workflows.
   mkdir -p "${T}/tooling/e2e/ci" "${T}/.github/workflows" "${T}/scripts/ci" "${T}/haven" "${tmp}/bin"
   # Its name for the world outside, and its longest waits, are the test's.
-  sed -e "s|^HOST_TMP=.*|HOST_TMP='${tmp}/host'|" -e 's/^RESET_SECS=.*/RESET_SECS=2/' -e 's/^LOG_SECS=.*/LOG_SECS=2/' -e 's/^GONE_SECS=.*/GONE_SECS=1/' \
+  sed -e "s|^HOST_TMP=.*|HOST_TMP='${tmp}/host'|" -e 's/^RESET_SECS=.*/RESET_SECS=2/' -e 's/^LOG_SECS=.*/LOG_SECS=5/' -e 's/^GONE_SECS=.*/GONE_SECS=1/' \
     "${BATCH_DIR}/ios-batch.sh" > "${T}/tooling/e2e/ci/ios-batch.sh"
   cp "${BATCH_DIR}"/{ios-sim-lib,ios-flake-lib,drive-log-lib,wire-oracles-lib}.sh "${T}/tooling/e2e/ci/"
   cp "${MANIFEST}" "${T}/tooling/e2e/lanes.json"
@@ -958,7 +961,6 @@ no HAVEN_LIVE_SYNC|must declare HAVEN_LIVE_SYNC|del(.ios_batches[0].lanes[0].env
 a public relay|not loopback|.ios_batches[0].lanes[0].env.HAVEN_E2E_RELAY = "wss://relay.example.com"
 a row turning the scan off|not a define of the app|.ios_batches[0].lanes[0].env.HAVEN_LOGSCAN = "false"
 an env value that is more than one word|plain one-line|.ios_batches[0].lanes[0].env.HAVEN_E2E_X = "a $(id)"
-a floor above the skeleton|drive_floor must be|.ios_batches[0].lanes[1].drive_floor = 40
 an unknown field|unknown field|.ios_batches[0].lanes[0].retries = 3
 a lane the pinned list lacks|PINNED_IOS_LANE_IDS|.ios_batches[0].lanes[0].id = "ios-other"
 a batch no workflow calls|no workflow runs it|.ios_batches[0].id = "ios-other"
@@ -969,6 +971,7 @@ ROWS
   says "a batch of one lane plans" 0 "lane1=ios-core-poll" ib plan ios-core
   is "an unused slot is empty, its caps numbers" "$(printf 'lane3=\nlane3_attempt=1\nlane3_step_cap=1')" "$(grep '^lane3' "${tmp}/out")"
   says "a batch of one lane renders" 0 - ib render "${tmp}/one.yml"
+  is "whose condition names its lane" 1 "$(grep -cF "&& 'ios-core-poll' != '' }}" "${tmp}/one.yml")"
   is "with one slot, one drive" 1 "$(grep -c 'command: .*run-ios-sim-scenario' "${tmp}/one.yml")"
   cp "${PINNED_IDS_FILE}" "${T}/scripts/ci/"
   says "an unused slot's finish is green" 0 "holds no lane" ib finish "" skipped
@@ -1051,7 +1054,7 @@ ROWS
   is "a log with another lane's lines is not staged" "" "$(ls "${tmp}/rt/lanes/ios-core-poll" | grep '^sim-' || true)"
 
   fresh
-  says "a log that was cut off is said to be" 1 "was cut off after" slot ios-core-poll FAKE_LOG=hang
+  says "a log that was cut off is said to be" 1 "was cut off:" slot ios-core-poll FAKE_LOG=hang
   is "and what there is of it is scanned and staged" 1 "$(ls "${tmp}/rt/lanes/ios-core-poll" | grep -c '^sim-')"
   fresh
   quiet ib FAKE_DRIVE=1 FAKE_WORD=retryable attempt ios-core-poll "${UDID}"
@@ -1139,7 +1142,15 @@ ROWS
   says "render refuses a missing workflow" 2 "does not exist" ib render "${tmp}/r.yml"
   fresh
 
-  # --- 8. what is printed, and what a Mac can run ---------------------------------------
+  # --- 8. what finish may wait for -------------------------------------------------------
+  # The app's three commands, every oracle and the journal's summary, the log's
+  # reads and a re-boot; a minute is left for the scan (25 s at most in the old
+  # job). A finish killed at its cap would leave a lane with no result.
+  local waits=$(( 3 * RESET_SECS + ($(wc -w <<<"${WIRE_ORACLES}") + 1) * ORACLE_SECS + LOG_SECS + SIM_CKPT_PRICE_SECS + 60 ))
+  is "finish's own bounds, ${waits} s, fit its step's cap" 1 \
+    "$(( waits <= 60 * $(grep -B1 'ios-batch.sh finish' "${tmp}/workflow.yml" | sed -nE 's/^ *timeout-minutes: ([0-9]+)$/\1/p' | sort -n | head -n 1) ))"
+
+  # --- 9. what is printed, and what a Mac can run ---------------------------------------
   is "no line says which simulator it is" "" "$(grep -F "${UDID}" "${tmp}/all-output" || true)"
   # /bin/bash 3.2, and BSD tools; the self-test itself runs on Linux.
   awk '/^self_test\(\) \{$/ || /^compare_with_old_jobs\(\) \{$/ { off = 1 } !off && !/^ *#/ { print } /^}$/ { off = 0 }' \

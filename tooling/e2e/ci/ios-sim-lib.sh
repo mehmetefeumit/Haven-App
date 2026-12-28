@@ -233,12 +233,12 @@ ios_sim_checkpoint() {
     esac
     if [[ "$(cat "${first}")" == handed ]]; then
       echo "::error::IOS-SIM-LOST: the simulator is '${state}', not Booted, and" \
-           "an app has run on it since the job's first checkpoint, so its loss" \
+           "an app has run on it since a checkpoint could last boot it, so its loss" \
            "is not attributed to infrastructure and it is not booted again." >&2
       return 1
     fi
     echo "::error::IOS-SIM-INFRA: the simulator is '${state}', not Booted, and" \
-         "the job's one re-boot was already spent. Not retryable on this runner." >&2
+         "the one re-boot was already spent. Not retryable on this runner." >&2
     return 3
   fi
 
@@ -259,14 +259,14 @@ ios_sim_checkpoint() {
   restarted="$(ios_sim_service_restarted)"
   free="$(ios_sim_memory_free)"
   if ! _ios_sim_reboot "${udid}"; then
-    echo "::error::IOS-SIM-INFRA: the simulator was '${state}' at the job's first" \
-         "checkpoint, before any app ran on it, and did not boot again within" \
+    echo "::error::IOS-SIM-INFRA: the simulator was '${state}' at the lane's first" \
+         "checkpoint, before any app of the lane ran on it, and did not boot again within" \
          "${SIM_CKPT_BOOTSTATUS_SECS}s (service restarted since boot: ${restarted};" \
          "host memory free: ${free}). Not retryable on this runner: re-run the job." >&2
     return 3
   fi
-  echo "::warning::IOS-SIM-INFRA: the simulator was '${state}' at the job's first" \
-       "checkpoint, before any app ran on it, and was booted again (service" \
+  echo "::warning::IOS-SIM-INFRA: the simulator was '${state}' at the lane's first" \
+       "checkpoint, before any app of the lane ran on it, and was booted again (service" \
        "restarted since boot: ${restarted}; host memory free: ${free})."
   echo handed > "${first}"
   return 0
