@@ -607,6 +607,25 @@ impl Device {
         assert!(self.holds_a_queued_change().await, "premise: queued");
     }
 
+    /// What Haven reads of when the one change still owed a copy is sent again
+    /// is what MDK answers for the circle.
+    async fn reads_mdks_schedule(&self) -> Duration {
+        let mut drive = self.me.host.drive().await.expect("a hold");
+        let (rows, due) = drive.local(None, |rt| {
+            let rows = rt.outbound_fanouts_for_group(&self.group);
+            (rows, rt.outbound_fanout_retry_delay_ms(&self.group))
+        });
+        drop(drive);
+        let rows = rows.expect("the rows");
+        let [row] = rows.as_slice() else {
+            panic!("premise: one change is owed");
+        };
+        let now = WallClock::now_ms(&*self.time);
+        let read = self.me.host.routing().resend_wait_ms(row, now);
+        assert_eq!(due.expect("the schedule"), Some(read));
+        Duration::from_millis(read)
+    }
+
     async fn holds_a_queued_change(&self) -> bool {
         let mut drive = self.me.host.drive().await.expect("a hold");
         drive
@@ -1171,6 +1190,57 @@ async fn a_relay_that_asks_to_slow_down_delays_no_other_relay_or_circle() {
     device.drives_within(Duration::from_secs(35), 4).await;
     assert!(device.changes() == before, "premise: it waits");
     assert!(other.changes().len() == 2, "the other circle waits");
+}
+
+/// The copy one relay is still owed of a change another took is sent when it is
+/// due, and hurries no drive while the relays have asked for the change behind
+/// it more slowly; nor once MDK alone still keeps that relay waiting.
+#[tokio::test]
+async fn a_change_still_owed_a_copy_hurries_no_drive_of_the_one_behind_it() {
+    for past_havens_wait in [false, true] {
+        let device = Device::new(true).await;
+        device.processor.set_background_burst(false);
+        device.relays[0].answers(Answer::Takes);
+        device.relays[1].answers(Answer::Silent);
+        device.updates_itself(&device.group).await;
+        device.processor.request_drive();
+        // The first relay's answer may have ended the send to the second.
+        device.drives_within(Duration::from_mins(2), 8).await;
+        let mut copy_due = None;
+        if past_havens_wait {
+            for _ in 0..12 {
+                device.drives_within(Duration::from_mins(15), 8).await;
+                copy_due = Some(device.reads_mdks_schedule().await);
+            }
+            // The relay takes a location, which ends Haven's own wait for it.
+            assert_eq!(device.locate(DriveMode::Full).await, SendHeld::Nothing);
+        }
+        device.relays_answer(SLOWER);
+        let copy = device.relays[0].changes()[0];
+        let copies = || {
+            let sent = device.relays[1].changes();
+            sent.iter().filter(|id| **id == copy).count()
+        };
+        let before = copies();
+        assert!(
+            device.removes_a_member().await == EvolutionStatus::Unresolved,
+            "premise"
+        );
+        device.processor.request_drive();
+        let sends = device.relays[0].changes().len();
+        let mut first = 0;
+        if let Some(due) = copy_due {
+            // By then each relay is left alone longer for the change behind it.
+            first += device.drives_within(due + Duration::from_secs(1), 40).await;
+            assert!(copies() > before, "the copy owed was not sent when due");
+        }
+        first += device.drives_within(Duration::from_hours(1), 40).await;
+        assert!(copies() > before, "the copy owed was never sent again");
+        let later = device.drives_within(Duration::from_hours(2), 40).await;
+        assert!(first <= 16 && later <= 8, "{first} then {later} drives");
+        let sends = device.relays[0].changes().len() - sends;
+        assert!((6..=10).contains(&sends), "{sends} sends");
+    }
 }
 
 /// A relay that takes another circle's change is sent the one it had asked to

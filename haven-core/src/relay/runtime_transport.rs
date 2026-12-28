@@ -746,7 +746,34 @@ fn retry_delay(backoff: Backoff, calls: u32, seed: u64) -> Duration {
 }
 
 fn doubling(base: Duration, doublings: u32) -> Duration {
-    base.saturating_mul(1 << doublings.min(7)).min(RETRY_MAX)
+    base.saturating_mul(1 << doublings.min(10)).min(RETRY_MAX)
+}
+
+/// How long until MDK sends one relay the copy of a confirmed commit it is
+/// owed: MDK's own schedule (`frozen_fanout_target_retry_delay_ms` in
+/// `marmot-session/src/runtime.rs`), which it answers only for a whole group.
+fn copy_wait_ms(row: &OutboundFanout, index: usize, now_ms: u64) -> u64 {
+    let status = row.target_status(index);
+    if !matches!(
+        status,
+        Some(FanoutTargetStatus::PossiblyExposed | FanoutTargetStatus::RetryableUnavailable)
+    ) {
+        return 0;
+    }
+    let unavailable = row.target_failure(index).map_or_else(
+        || status == Some(FanoutTargetStatus::RetryableUnavailable),
+        |failure| failure.kind == TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let base = if unavailable {
+        UNAVAILABLE_RETRY
+    } else {
+        AMBIGUOUS_RETRY_BASE
+    };
+    let wait = doubling(base, row.target_attempt_count(index).saturating_sub(1)).as_millis();
+    row.target_last_attempt_at_ms(index).map_or(0, |last| {
+        last.saturating_add(u64::try_from(wait).unwrap_or(u64::MAX))
+            .saturating_sub(now_ms)
+    })
 }
 
 /// A relay that refused an event `auth-required:`. On an anonymous connection
@@ -1892,22 +1919,37 @@ impl HavenRouting {
         routes.own_key_package = key_package;
     }
 
-    /// How long until the first relay still owed what `row` records may be sent
-    /// it again; `None` when one may be now.
-    pub(crate) fn resend_wait_ms(&self, row: &OutboundFanout) -> Option<u64> {
-        let id = EventId::from_slice(row.message_id().as_slice()).ok()?;
+    /// How long until the first relay still owed what `row` records is sent it
+    /// again; nothing when one may be now.
+    ///
+    /// The end of Haven's own wait for that relay and, for the copies of a
+    /// commit already confirmed, no sooner than MDK sends them. MDK has a
+    /// commit not yet confirmed due every few seconds.
+    pub(crate) fn resend_wait_ms(&self, row: &OutboundFanout, now_ms: u64) -> u64 {
+        let id = EventId::from_slice(row.message_id().as_slice()).ok();
         let endpoints = row.request().target.endpoints();
-        let waits: Option<Vec<Duration>> = row
-            .outstanding_target_indexes()
+        let left = |index: usize| {
+            let url = RelayUrl::parse(endpoints.get(index)?.as_str()).ok()?;
+            let until = self.relay.waits_until(&url, id?)?;
+            u64::try_from(
+                until
+                    .saturating_sub(self.relay.uptime.elapsed())
+                    .as_millis(),
+            )
+            .ok()
+        };
+        row.outstanding_target_indexes()
             .into_iter()
             .map(|index| {
-                let url = RelayUrl::parse(endpoints.get(index)?.as_str()).ok()?;
-                self.relay.waits_until(&url, id)
+                let copy = if matches!(row.mls_state(), FanoutMlsState::Pending(_)) {
+                    0
+                } else {
+                    copy_wait_ms(row, index, now_ms)
+                };
+                left(index).unwrap_or(0).max(copy)
             })
-            .collect();
-        let wait = waits?.into_iter().min()?;
-        let wait = wait.saturating_sub(self.relay.uptime.elapsed());
-        u64::try_from(wait.as_millis()).ok()
+            .min()
+            .unwrap_or(0)
     }
 
     /// Whether every relay the circle whose transport group id is `id` is

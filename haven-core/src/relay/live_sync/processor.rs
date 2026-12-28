@@ -2045,7 +2045,7 @@ impl EngineProcessor {
                 self.circle.after_maintenance();
             }
             drop(sending);
-            let (retry, complaint) = drive_ended(&mut drive, host, &advanced);
+            let (retry, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
             (owed, cut, retry, complaint)
         } else {
             let Ok(mut rx) = host
@@ -2062,7 +2062,7 @@ impl EngineProcessor {
             let (advanced, cut) = self
                 .drive_circles(&mut rx, &leash, clock, deadline_ms, &mut owed)
                 .await;
-            let (retry, complaint) = drive_ended(&mut rx, host, &advanced);
+            let (retry, complaint) = drive_ended(&mut rx, host, &advanced, clock.now_ms());
             (owed, cut, retry, complaint)
         };
         // The live plane has no caller to answer: its evidence goes on the
@@ -2153,7 +2153,7 @@ impl EngineProcessor {
         let (advanced, _) = self
             .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
             .await;
-        let (_, complaint) = drive_ended(&mut drive, host, &advanced);
+        let (_, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
         drop(drive);
         self.take_in_drive(&owed, complaint).await;
     }
@@ -2201,7 +2201,7 @@ impl EngineProcessor {
             self.circle.after_maintenance();
         }
         drop(sending);
-        let (_, complaint) = drive_ended(&mut drive, host, &[]);
+        let (_, complaint) = drive_ended(&mut drive, host, &[], clock.now_ms());
         drop(drive);
         self.take_in_drive(&owed, complaint).await;
         ran
@@ -2833,6 +2833,7 @@ fn drive_ended(
     rx: &mut Receive<'_>,
     host: &SessionHost,
     advanced: &[GroupId],
+    now_ms: u64,
 ) -> (Option<u64>, Option<DeviceClockComplaint>) {
     let retry = advanced
         .iter()
@@ -2844,15 +2845,22 @@ fn drive_ended(
             let (due, rows) = read.ok()?;
             // MDK has a commit it still holds due every few seconds, and does
             // not know how long each relay is left alone: a drive before the
-            // first of those waits ends sends nothing (T-REFUSED-REMAKE).
-            let wait = rows
+            // first send any of these waits for sends nothing
+            // (T-REFUSED-REMAKE). Nothing behind that commit is sent first.
+            let held = rows
                 .iter()
-                .find(|row| {
-                    row.outcome().outstanding_targets > 0
-                        || !row.pending_post_confirmation_welcomes().is_empty()
-                })
-                .filter(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)))
-                .and_then(|row| host.routing().resend_wait_ms(row));
+                .position(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)))
+                .filter(|held| {
+                    // A Welcome MDK has not begun to send is due by its clock.
+                    let mut before = rows[..*held].iter();
+                    before.all(|row| row.pending_post_confirmation_welcomes().is_empty())
+                });
+            let wait = held.and_then(|held| {
+                let owed = rows[..=held].iter();
+                owed.filter(|row| row.outcome().outstanding_targets > 0)
+                    .map(|row| host.routing().resend_wait_ms(row, now_ms))
+                    .min()
+            });
             due.map(|due| due.max(wait.unwrap_or(0)))
         })
         .min();
