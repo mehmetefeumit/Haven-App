@@ -4548,53 +4548,68 @@ mod tests {
 
     /// MDK drops a send still dialling once another relay has the event. The
     /// next send to that relay joins the dial left behind, which ends at the
-    /// dropped send's deadline: it then dials for itself.
+    /// dropped send's deadline: it then dials for itself, in what is left of
+    /// its own dial budget and no longer.
     #[tokio::test]
     async fn a_send_that_joined_a_dropped_sends_dial_dials_again_when_it_fails() {
-        let mut stalled = Below::start(Stall::BeforeUpgrade);
-        let rig = rig();
-        let endpoint = TransportEndpoint(stalled.url.clone());
-        let (first, second) = (change_event(&rig), change_event(&rig));
-        let send = |event, budget| {
-            let checked = Checked::of(event).expect("a signed event");
-            rig.relay.send(&endpoint, checked, budget, None)
-        };
-        let dials = |count| {
-            let dials = Arc::clone(&stalled.dials);
-            async move {
-                while dials.load(Ordering::SeqCst) < count {
-                    tokio::task::yield_now().await;
+        for answers in [true, false] {
+            let mut stalled = Below::start(Stall::BeforeUpgrade);
+            let rig = rig();
+            let endpoint = TransportEndpoint(stalled.url.clone());
+            let (first, second) = (change_event(&rig), change_event(&rig));
+            let send = |event, budget| {
+                let checked = Checked::of(event).expect("a signed event");
+                rig.relay.send(&endpoint, checked, budget, None)
+            };
+            let dials = |count| {
+                let dials = Arc::clone(&stalled.dials);
+                async move {
+                    while dials.load(Ordering::SeqCst) < count {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            };
+            {
+                let dropped = send(&first, CHANGE_BUDGET);
+                futures::pin_mut!(dropped);
+                tokio::select! {
+                    answer = &mut dropped => panic!("ended before it was dropped: {answer:?}"),
+                    () = dials(1) => {}
                 }
             }
-        };
-        {
-            let dropped = send(&first, CHANGE_BUDGET);
-            futures::pin_mut!(dropped);
+
+            // It has the relay's whole AMPLE budget, and joins.
+            let began = tokio::time::Instant::now();
+            let joining = send(&second, AMPLE);
+            futures::pin_mut!(joining);
+            assert!(futures::poll!(&mut joining).is_pending());
+            tokio::time::pause();
+            tokio::time::advance(CHANGE_BUDGET.dial).await;
+            tokio::time::resume();
             tokio::select! {
-                answer = &mut dropped => panic!("ended before it was dropped: {answer:?}"),
-                () = dials(1) => {}
+                answer = &mut joining => panic!("ended with no dial of its own: {answer:?}"),
+                () = dials(2) => {}
             }
-        }
 
-        // It has the relay's whole AMPLE budget, and joins.
-        let joining = send(&second, AMPLE);
-        futures::pin_mut!(joining);
-        assert!(futures::poll!(&mut joining).is_pending());
-        tokio::time::pause();
-        tokio::time::advance(CHANGE_BUDGET.dial).await;
-        tokio::time::resume();
-        tokio::select! {
-            answer = &mut joining => panic!("ended with no dial of its own: {answer:?}"),
-            () = dials(2) => {}
-        }
-
-        stalled.release.send_replace(true);
-        tokio::select! {
-            answer = &mut joining => panic!("ended before its frame was read: {answer:?}"),
-            read = async {
-                // The connection given up reports its end, and no event.
-                while stalled.read.recv().await.expect("the relay runs").is_none() {}
-            } => read,
+            if !answers {
+                tokio::time::pause();
+                assert_eq!(joining.await, Answer::NotSent(Unsent::Unreachable));
+                let took = began.elapsed();
+                tokio::time::resume();
+                assert!(
+                    took < AMPLE.dial + CHANGE_BUDGET.dial,
+                    "a budget of its own"
+                );
+                continue;
+            }
+            stalled.release.send_replace(true);
+            tokio::select! {
+                answer = &mut joining => panic!("ended before its frame was read: {answer:?}"),
+                read = async {
+                    // The connection given up reports its end, and no event.
+                    while stalled.read.recv().await.expect("the relay runs").is_none() {}
+                } => read,
+            }
         }
     }
 

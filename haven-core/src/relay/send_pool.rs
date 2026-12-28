@@ -15,6 +15,7 @@
 //! Only sends are waited for. A fetch or a NIP-77 pass on the pool is cut by
 //! a close, and asked again like any failed read.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -30,6 +31,9 @@ use super::types::RelayConnectionStatus;
 
 // The bound above.
 const _: () = assert!(FIRST_SEND_ROOM.as_secs() == 15);
+
+/// The longest one close may keep attempts waiting.
+const CLOSE_BOUND: Duration = Duration::from_secs(RELAY_LIFECYCLE_OP_TIMEOUT_SECS);
 
 /// How long a request to close the pool lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,9 @@ pub struct SendPool {
     usage: watch::Sender<Use>,
     /// What each waiter reads through.
     seen: watch::Receiver<Use>,
+    /// A test's: no close ends by itself.
+    #[cfg(test)]
+    hangs: std::sync::atomic::AtomicBool,
 }
 
 impl SendPool {
@@ -76,6 +83,8 @@ impl SendPool {
             client,
             usage,
             seen,
+            #[cfg(test)]
+            hangs: false.into(),
         })
     }
 
@@ -147,6 +156,18 @@ impl SendPool {
             .then(|| Closing(Arc::clone(self)))
     }
 
+    /// Whether `close` ended within its bound.
+    async fn ended(&self, close: impl Future<Output = ()> + Send) -> bool {
+        let close = async {
+            #[cfg(test)]
+            if self.hangs.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            close.await;
+        };
+        tokio::time::timeout(CLOSE_BOUND, close).await.is_ok()
+    }
+
     /// Closes the pool in a task of its own when a close is owed and nothing
     /// uses it: whoever asks may be a future dropped at its next step.
     fn close_if_owed(self: &Arc<Self>, runtime: &Handle) {
@@ -155,12 +176,8 @@ impl SendPool {
         };
         runtime.spawn(async move {
             let pool = &closing.0;
-            let bound = Duration::from_secs(RELAY_LIFECYCLE_OP_TIMEOUT_SECS);
             // One cut by its bound is still owed: the next attempt out makes it.
-            if tokio::time::timeout(bound, close_pool(&pool.client))
-                .await
-                .is_ok()
-            {
+            if pool.ended(close_pool(&pool.client)).await {
                 pool.usage.send_modify(|usage| usage.once = false);
             }
         });
@@ -346,6 +363,27 @@ mod tests {
         drop(attempt);
         pool.close_ended().await;
         assert_eq!(connected(&pool).await, 1, "the open withdraws it");
+    }
+
+    /// A close that does not end is given up at its bound and stays owed,
+    /// whichever it was: the next attempt out makes it.
+    #[tokio::test]
+    async fn a_close_given_up_at_its_bound_is_made_by_the_next_attempt_out() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for until in [CloseUntil::Reopened, CloseUntil::Closed] {
+            let relay = ScriptedRelay::start();
+            let pool = connected_to(&[&relay]).await;
+            pool.hangs.store(true, SeqCst);
+            tokio::time::pause();
+            pool.close_when_idle(until).await;
+            tokio::time::resume();
+            assert_eq!(connected(&pool).await, 1, "premise: it closed nothing");
+            pool.hangs.store(false, SeqCst);
+
+            drop(pool.attempt().await);
+            pool.close_ended().await;
+            assert_eq!(connected(&pool).await, 0, "{until:?}: no longer owed");
+        }
     }
 
     /// A relay dropped while an attempt is out is gone once that attempt has

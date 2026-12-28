@@ -9221,24 +9221,120 @@ mod send_tests {
         assert!(!marked(&alice.manager));
     }
 
-    /// The same when the foreground drive's resume makes the replacement.
+    /// The same when a drive's resume makes the replacement, the
+    /// foreground's or a background wake's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resume_that_replaced_the_key_package_clears_the_held_invitation_marker() {
-        let relay = ScriptedRelay::start();
-        let alice = owing_a_first_key_package(&relay).await;
+        for in_front in [true, false] {
+            let relay = ScriptedRelay::start();
+            let alice = owing_a_first_key_package(&relay).await;
 
-        let _drive = alice
+            if in_front {
+                let _drive = driven_at(&alice.manager, NOW_MS).await;
+            } else {
+                let _resumed = alice.manager.drive_background(ALLOWED).await;
+            }
+
+            assert_eq!(
+                of_kind(&relay, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)),
+                1,
+                "in front {in_front}, premise: the package was published"
+            );
+            assert!(!marked(&alice.manager), "in front {in_front}");
+        }
+    }
+
+    /// What a background wake the user's choices let send, and no window
+    /// bounds, is given.
+    const ALLOWED: BackgroundSends = BackgroundSends {
+        permitted: true,
+        window: None,
+        epoch: 0,
+    };
+
+    /// A background drive leaves a leave MDK was not asked for where it
+    /// stands, though its sends are allowed: nothing is sent for it, and the
+    /// next foreground drive makes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_drive_begins_no_leave() {
+        let relay = ScriptedRelay::start();
+        let (alice, _bob, group) = no_admin(&[&relay]).await;
+        mark(&alice.manager, &group, NOW_MS);
+        let offered = relay.offers();
+
+        let _resumed = alice
             .manager
-            .drive_foreground(NOW_MS)
+            .drive_background(ALLOWED)
             .await
             .expect("driven");
 
-        assert_eq!(
-            of_kind(&relay, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)),
-            1,
-            "premise: the package was published"
-        );
-        assert!(!marked(&alice.manager));
+        assert_eq!(relay.offers(), offered);
+        assert!(held_as_leaving(&alice.manager, &group).await);
+        let _drive = driven_at(&alice.manager, NOW_MS).await;
+        assert!(relay.offers() > offered, "control: the foreground asks");
+    }
+
+    /// The user's choice holds in a background drive: neither one that was
+    /// never allowed to send, nor one allowed before sharing was ended,
+    /// sends anything of what is owed. Allowed since, the same drive sends
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_drive_the_user_did_not_allow_or_has_since_ended_sends_nothing() {
+        let latch = Arc::new(SendsLatch::default());
+        let alice = device_ended_by(&latch);
+        let bob = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let payload = crate::nostr::mls::admin_policy_payload_for_test(&[
+            alice.keys.public_key().to_bytes(),
+            bob.keys.public_key().to_bytes(),
+        ])
+        .expect("a payload");
+        crate::nostr::mls::queue_admin_policy_intent_for_test(
+            alice.manager.host(),
+            &group,
+            payload,
+        )
+        .await
+        .expect("queued");
+        let offered = relay.offers();
+        let allowed = || BackgroundSends {
+            epoch: latch.epoch(),
+            ..ALLOWED
+        };
+        let ended = allowed();
+        latch.end();
+        let refused = BackgroundSends {
+            permitted: false,
+            ..allowed()
+        };
+
+        for (sends, sent) in [(refused, 0), (ended, 0), (allowed(), 1)] {
+            let _resumed = alice.manager.drive_background(sends).await.expect("driven");
+            assert_eq!(relay.offers() - offered, sent);
+        }
+    }
+
+    /// A background drive looks up no inbox for a Welcome that has no route:
+    /// the lookup stays owed to the foreground.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_drive_looks_up_no_welcome_route() {
+        let relay = ScriptedRelay::start();
+        let (alice, bob) = (device(), device());
+        let _group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+
+        let _resumed = alice
+            .manager
+            .drive_background(ALLOWED)
+            .await
+            .expect("driven");
+
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let owed = d
+            .local(None, |rt| rt.plan_welcome_route_lookups(1, &[]))
+            .unwrap_or_else(|_| panic!("planned"));
+        drop(d);
+        assert_eq!(owed.start, [member_id(&bob.keys.public_key())]);
     }
 
     /// A session told no own endpoints, because the stored lists could not
@@ -11489,6 +11585,33 @@ mod send_tests {
         manager.host().send_pool().close_ended().await;
         assert_eq!(connected(&manager).await, 1, "the foreground's socket");
         assert!(relay.connections() <= dialled + 1, "the pool was closed");
+    }
+
+    /// A session started after another was stopped withdraws the close that
+    /// stop left standing: what is sent from then on keeps its socket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_withdraws_the_close_an_earlier_stop_left_standing() {
+        use crate::relay::live_sync::LiveSyncCore;
+        let relay = ScriptedRelay::start();
+        let alice = device();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let manager = Arc::new(alice.manager);
+        let _ = LiveSyncCore::new_local(Arc::clone(&manager)).stop().await;
+        let next = LiveSyncCore::new_local(Arc::clone(&manager));
+        let fix = LocationMessage::new(48.2, 16.3);
+
+        for started in [false, true] {
+            if started {
+                next.start(&[], &[]).await.expect("started");
+            }
+            let _sealed = manager
+                .seal_location_driven(&group, &fix, DriveMode::Full, 0)
+                .await
+                .expect("answered");
+            manager.host().send_pool().close_ended().await;
+            assert_eq!(connected(&manager).await, usize::from(started));
+        }
+        let _ = next.stop().await;
     }
 
     /// After a network change no socket the old network carried is left
@@ -13935,6 +14058,37 @@ mod receive_tests {
         assert!(!resumed.errored);
         assert_eq!(messages(&relay).len() - before, 1);
         assert!(alice.manager.host().drive().await.is_ok());
+    }
+
+    /// What a background drive's own commit changed is written down as a
+    /// foreground one's is: the row's relays are the circle's, and the
+    /// directory lists its members.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_drive_keeps_the_row_and_the_directory_in_step() {
+        let (alice, bob, relay, group) = pair().await;
+        let relays = || {
+            let row = alice.manager.storage.get_circle(&group).expect("read");
+            row.expect("the row").relays
+        };
+        assert!(relays().is_empty(), "premise: the row names no relay");
+        assert_eq!(
+            directory_tier(&alice.manager, &bob.hex()),
+            None,
+            "premise: nothing listed him"
+        );
+        promotion_queued(&alice, &bob, &group).await;
+
+        let _resumed = alice
+            .manager
+            .drive_background(for_window(Duration::from_mins(1)))
+            .await
+            .expect("driven");
+
+        assert_eq!(relays(), [relay.url()]);
+        assert_eq!(
+            directory_tier(&alice.manager, &bob.hex()),
+            Some(DirectoryTier::Current)
+        );
     }
 
     /// The window runs from the call: a wait for the session that outlasts
@@ -17098,14 +17252,16 @@ mod receive_tests {
         BackgroundCatchUp,
         LiveDrive,
         Burst,
+        WakeWithNoSession,
     }
 
     impl Maintaining {
-        const ALL: [Self; 4] = [
+        const ALL: [Self; 5] = [
             Self::ForegroundCatchUp,
             Self::BackgroundCatchUp,
             Self::LiveDrive,
             Self::Burst,
+            Self::WakeWithNoSession,
         ];
 
         /// One pass of the plane, and nothing of the session's before it.
@@ -17144,6 +17300,10 @@ mod receive_tests {
                     processor.for_test().set_background_burst(true);
                     let _ran = processor.for_test().burst_maintenance(0).await;
                 }
+                Self::WakeWithNoSession => {
+                    let sends = for_window(Duration::from_mins(1));
+                    let _resumed = manager.drive_background(sends).await;
+                }
             }
         }
     }
@@ -17152,13 +17312,17 @@ mod receive_tests {
         manager.host().gate().maintenance_stopped()
     }
 
-    /// The live plane makes the open's recovery before its maintenance pass
-    /// though no other pass of the session came first: the founding Welcome
+    /// The live plane, and a wake with no live session, make the open's
+    /// recovery before their maintenance pass though no other pass of the session came first: the founding Welcome
     /// of a group no row names never leaves, and that of a group a row names
     /// does.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_live_pass_recovers_before_its_maintenance_whatever_ran_before_it() {
-        for plane in [Maintaining::LiveDrive, Maintaining::Burst] {
+        for plane in [
+            Maintaining::LiveDrive,
+            Maintaining::Burst,
+            Maintaining::WakeWithNoSession,
+        ] {
             for named in [true, false] {
                 let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
                 let (alice, group) = killed_in_a_create(&relay, &inbox, named, false).await;
