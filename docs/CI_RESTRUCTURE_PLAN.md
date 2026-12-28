@@ -537,7 +537,7 @@ Appendix C.6.
 | 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
 | 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
-| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner and its first batch, `ios-core`, built beside the old jobs, §8.12) | L |
+| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner and its first two batches, `ios-core` and `ios-location`, built beside the old jobs, §8.12 and §8.13) | L |
 | 6 Scheduled / manual | nightly calls the reusables with a filter (its Android half built, §8.10); delete `e2e-live-sync.yml` | S |
 | Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
 
@@ -869,7 +869,7 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 | Item | Built | Differs from Appendix B, and why |
 |---|---|---|
-| Rows | `ios_batches` in `tooling/e2e/lanes.json`: a batch is an id and up to three lanes; a lane is its scenario, its defines, whether it runs behind the recorder, its attempt minutes and, for a transcript of the reporter's skeleton alone, its `drive` floor. Step caps, scan profile and oracles follow from those. The ids are pinned a second time, `PINNED_IOS_LANE_IDS` (V6). A new lane is a row and its id there | A.1 has one list with a `platform` field. `lane.sh`, V6 and the freeze guard hold every row of `.lanes` to Android's rules (APKs, an image, a deadline), so the iOS rows have a list of their own in the same file |
+| Rows | `ios_batches` in `tooling/e2e/lanes.json`: a batch is an id and up to three lanes; a lane is its scenario, its defines, the servers it talks to, its attempt minutes and, for a transcript of the reporter's skeleton alone, its `drive` floor. Step caps, scan profile and oracles follow from those. The ids are pinned a second time, `PINNED_IOS_LANE_IDS` (V6). A new lane is a row and its id there | A.1 has one list with a `platform` field. `lane.sh`, V6 and the freeze guard hold every row of `.lanes` to Android's rules (APKs, an image, a deadline), so the iOS rows have a list of their own in the same file |
 | Workflow | `e2e-ios-batches.yml` (temporary name): setup, tools, `configure`, boot, `prebuild`, then three fixed slots of three steps (attempt under `nick-fields/retry`, stop, finish), upload, needle discard, `Batch verdict` | B.3's `finish` stops the servers after the oracles. The recorder writes its account of itself when it stops, and an oracle reads it, so the stop comes first, as in the old job; it is a step of its own because every guard wants it under `always()`. B.3 builds the app before the boot; here the boot comes first, so that the host settles before the first launch (below), and a lane runs only if the build succeeded |
 | Runner | `tooling/e2e/ci/ios-batch.sh`: `plan`, `configure`, `prebuild`, `attempt`, `stop`, `finish`, `verdict`, `render`. The oracles moved from `lane.sh` to `wire-oracles-lib.sh`, one text for both platforms | — |
 | Reset | Before a lane's first attempt, once: first the job's checkpoint (`ios_sim_checkpoint`), which boots a dead simulator again, since no app of the lane has run (if it does not boot, the lane is `infra` and nothing is driven); then no `flutter` or `xcodebuild` of a killed attempt left, ports closed, the last lane's logs, journal and needles gone, app and container gone (the simulator's own list is asked), keychain, permissions, location, state Booted. Each step prints one line: done, refused (with the code), or could not tell. Any step not done: nothing is driven, the lane is `unproven` and red, and the retry step's second attempt refuses too. The next lane resets again for itself | `simctl privacy … reset all` names no app: with a bundle id it depends on an app the step before has just removed, and without one it covers every app, a wider reset. The host half is new: B.1 lists the shared paths, and this proves them gone |
@@ -901,7 +901,32 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 **Only CI can still show** that `log show --start` cuts the window to the second (the unfiltered export is cut at its cap, so its first line is hours of output later than the start, and the filtered one has no line of an app that was not running yet); that a planned step cap really ends a step (none was reached); how a batch reads when a lane is red or a simulator is lost; and whether the times above are typical, since one run is one sample.
 
-**Not in this step:** `ios-location`, `ios-profile`, the background-publish legs, `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+**Not in this step:** `ios-location` (§8.13), `ios-profile`, the background-publish legs, `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+
+### 8.13 Phase 5, step 2 as built: `ios-location` (2026-12-28)
+
+The second batch, on the runner of §8.12: `ios-auth-tier` (B7), then `ios-real-gps` (B4), in the job `e2e-ios-location`. The old jobs, `e2e-ios-auth-tier` and `e2e-ios-real-gps`, are unchanged and run beside it until parity. It gates no release.
+
+| Item | Built | Differs from Appendix B or §8.12, and why |
+|---|---|---|
+| Rows | Three fields changed. `servers` says what a lane talks to: `none`, `relay` (one plain relay) or `recorder` (both relays and the recorder); it replaces the yes or no of `recorder`. `runner` names a lane's own script, which takes the simulator alone, prepares it (grant, simulated location) and calls the shared `run-ios-sim-scenario.sh`. `logs` names the transcripts that script keeps, which are staged, scanned as `drive`, and gone before the next lane | B7 and B4 need one plain relay and no recorder, which a yes or no cannot say. `plan` refuses a runner whose own scenario is not the row's |
+| Order | B7 first: the cold build is made for its target, as in its old job. B4's target is built warm by its own drive | — |
+| Not determined at the start | Every lane's reset, in both batches, now proves it by reading the store of the simulator's location daemon, since `simctl` can grant and reset a permission but not tell one. Maps is granted location first, and the store has to show it; after the reset neither Maps nor Haven may have an answer in it. A store that is missing, moved or written differently, a grant that does not show, or a reset that exits 0 and did nothing: the lane is not driven, and a `reset:` line says which | B.1(iii) asks for an assertion that the second lane starts there. An empty answer alone would not be one: a store that can no longer be read has none either, hence the grant to Maps |
+| The simulated location | `simctl` offers no way to ask which location is set, so the reset can show only that `location … clear` exited 0. The rest is order: `plan` refuses a batch in which a lane whose runner sets a location is followed by another, so no lane can meet one. The self-test pins which scripts set one: B4's and background publish's | A proof by reading it back is not possible; this one needs none. B4 also compares its first fix with its own coordinate, so a leftover from anywhere else is red there |
+| A runner's refusal | `harness` for a lane's own runner too: those record a verdict for every failure, exit 2 included, and it read as `product` | — |
+| Caps | 80 for setup as in §8.12, 95 + 75 for the drives, 3 × (2 + 20) for stop and finish (the unused slot counts), and 5.4 without a cap: 322 | B.1(vi) has 270, made without the stop steps and with one shorter pass per lane. The attempts keep the old 45 and 35 minutes |
+| Old and new compared | §8.12's comparison, for each lane against its own old workflow, plus: every script the old job runs is one the batch's job runs | — |
+| Guards | (l) of `check_logscan_wired_everywhere.sh` sees any `run-….sh` as a drive, not the shared one alone. The tie of B4's coordinate to its needle reads the new row as well | — |
+
+**What the lanes do differently.** The old jobs rotated the needles once and here every attempt does; both lanes seal the constants of `host-needles.sh`, the same for each attempt, so no needle is lost. Neither has a cargo cache (§8.12). B4 no longer starts on a simulator that has run nothing: it follows B7, on what the reset leaves.
+
+**Minutes.** The old jobs took 46.7 and 45.6 minutes in run 52233607283. The batch should take 60 to 75: 35 to the first lane as `ios-core` did, then about 17 for B7 and 12 to 15 for B4, `finish` included. That is an estimate from those two jobs. Beside them it is added to every run; once they go, a run is 17 to 32 macOS-minutes shorter.
+
+**Goes with the old workflows:** their two rows in `compare_with_old_jobs` and in the freeze; their lines in `KNOWN_UNWIRED_LANES` and `e2e_lane_budget.manifest`; the workflow named for each in `app_lifecycle_test.dart`, which reads there that the engine is compiled out and must then read it from the row.
+
+**Only CI can show**, since no Mac was at hand: that `simctl` grants location to Maps on Xcode 27, that the location daemon writes that grant and its reset to the store within the 10 s allowed, and that nothing in the store of a fresh simulator already counts as an answer of Maps'. If any of these fails, every lane of both batches is red and undriven, and names it; that is the instrument's fault and no lane's. What is known: the store's path and form, and that a grant to Haven is in it at once, from the auth-tier job of the run above, whose runner prints it. Also open: whether B4's lane passes after B7's on one simulator, and the minutes.
+
+**Not in this step:** `ios-profile`, the background-publish legs, `ios-build`, E1 and E2, the ledger file, and parity's red drill.
 
 ## 9. Measures of success
 
@@ -935,7 +960,8 @@ removed (Appendix C.9):
 - ~~Whether a `docker load`ed image answers to its digest reference.~~
   Answered in phase 0 (§8.1): not until it is given a name in its repository.
 - `flutter test`'s architecture selection on iOS; ~~the simulator reset
-  commands on Xcode 27~~ (answered in phase 5, §8.12: each exits 0); whether any iOS lane's
+  commands on Xcode 27~~ (answered in phase 5, §8.12: each exits 0; what the
+  permission reset leaves is proven per lane, §8.13); whether any iOS lane's
   assertions depend on a fresh keychain beyond what the reset restores.
 - Define carry-over across consecutive APK builds in one tree.
 - Self-hosted runner rules for user-owned public repositories (the GitHub

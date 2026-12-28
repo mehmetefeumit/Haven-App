@@ -28,6 +28,7 @@ what keeps that true).
 | `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the step `App egress verdict` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
 | `e2e-ios-batches.yml` (`ios-core`) | the lanes of `e2e-ios.yml` again, in one job on one simulator: `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path, with a proven reset between them (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` | as `e2e-ios.yml`, started and stopped per lane; none for the mirror |
+| `e2e-ios-batches.yml` (`ios-location`) | the lanes of `e2e-ios-auth-tier.yml` and `e2e-ios-real-gps.yml` again, in one job on one simulator, in that order (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives them with `run-b7-ios-auth-tier.sh` and `run-b4-ios-real-gps.sh` | the host-native relay, started and stopped per lane |
 | `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
@@ -3073,7 +3074,7 @@ bootstrap is a margin, not a barrier; losing it can only redden the lane.
 the stream's registration; if they do not, the stream was lost some other way —
 start at `dumpsys location`.
 
-## Failure mode 35 — the iOS batch (`E2E iOS (core batch)`) is red
+## Failure mode 35 — an iOS batch (`E2E iOS (core batch)`, `E2E iOS (location batch)`) is red
 
 One job runs several lanes, one after another, and a red lane does not stop the
 next. The step `Batch verdict` says which lanes are red, as annotations and as a
@@ -3082,9 +3083,9 @@ the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its nam
 
 | Result | Means | Do |
 |---|---|---|
-| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in `e2e-ios.yml`; `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
+| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in its old workflow (`e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
 | `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict, or the simulator was gone before any app of the lane ran and did not boot again | re-run the job |
-| `harness` | the runner refused its arguments or environment (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
+| `harness` | the runner refused its arguments, its environment or a step of its own preparation, such as a grant (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
 | `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |
 | `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, an oracle or the scan could not see, or the simulator's log was not read whole (below): its code is in the line | the drive's transcript, or the oracle's own message |
 | `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`); "it left no result" is a third step that was killed, at its 20-minute cap or with the job | what stopped it; then re-run the job |
@@ -3098,6 +3099,15 @@ drive, and the retry step's second attempt refuses as well: a lane that may have
 met the last one's keychain or grants proves nothing about its own. Seen on
 every run after an Xcode change, it is that `simctl` command's behaviour that
 changed. The next lane resets for itself and can still pass.
+
+**Location permission.** `simctl` cannot say whether an app has it, so the reset
+reads the location daemon's store. `the canary granted location` and `the
+canary's location permission seen` are about Maps, which is granted location so
+that the store is known to show a grant; `location permission not determined`
+then means that the store shows none, for Maps or for Haven. If the canary's
+lines are red in every lane, the store moved or changed its form, or Maps can no
+longer be granted: fix the probe (`location_permission` in `ios-batch.sh`), no
+lane is at fault. If only the last is red, the reset left a grant.
 
 **`… was cut off: …` / `… failed (exit N)`**: reading the simulator's log
 did not finish. What was read is scanned and kept, but it may lack the lane's
