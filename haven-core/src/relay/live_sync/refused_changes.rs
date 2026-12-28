@@ -734,6 +734,29 @@ async fn an_invite_waits_for_no_relay_that_refused_the_engines_own_change() {
     }
 }
 
+/// A refusal of a change the user asked for begins no wait: the next change
+/// the engine makes by itself is offered at once.
+#[tokio::test]
+async fn a_refused_invite_holds_back_no_change_the_engine_makes() {
+    let device = Device::new(true).await;
+    device.relays_answer(REFUSALS[0]);
+    let (invitee, inbox) = (device.time.party(), ScriptedRelay::start());
+    let package = key_package(&invitee, &inbox).await;
+    let named = vec![(invitee.id(), package, endpoints(&[&inbox]))];
+    let mut drive = device.me.host.drive().await.expect("a hold");
+    let made = device
+        .publishing()
+        .add_members(&mut drive, &device.group, named)
+        .await
+        .unwrap_or_else(|_| panic!("the invite is asked"));
+    drop(drive);
+    assert_eq!(made.status, EvolutionStatus::RolledBack, "premise");
+
+    let before = device.changes();
+    device.updates_itself(&device.group).await;
+    each_was_offered_one_more(&device, &before);
+}
+
 /// A leave the user asks for is offered to every relay at once, in the wait
 /// that follows a refused self-update of a device that has just joined.
 #[tokio::test]

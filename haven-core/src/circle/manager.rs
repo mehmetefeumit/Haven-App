@@ -5899,7 +5899,8 @@ impl CircleManager {
         else {
             return Ok(RepairOutcome::Refused);
         };
-        // The user asked: no wait from an earlier refusal stands before it.
+        // The user asked: no wait from an earlier refusal stands before it
+        // (T-REFUSED-REMAKE).
         self.host.gate().end_commit_wait(group);
         // In the hold: no pass completes the obligation before its id is
         // kept.
