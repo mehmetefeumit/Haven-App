@@ -188,6 +188,9 @@ validate() {
     { grep -qxF "readonly SCENARIO_FILE=\"${scenario}\"" "${runner}" \
       && grep -qxF 'readonly SIM_RUNNER="${SCRIPT_DIR}/run-ios-sim-scenario.sh"' "${runner}"; } 2>/dev/null \
       || echo "${id}: ${runner##*/} does not drive ${scenario} through run-ios-sim-scenario.sh"
+    # What `attempt` gives such a lane a checkpoint of its own for.
+    grep -qE '^ *ios_sim_checkpoint "\$\{SIM_UDID\}" \|\| (exit|return) \$\?$' "${runner}" 2>/dev/null \
+      || echo "${id}: ${runner##*/} does not ask for the simulator between its own build and its first app (ios_sim_checkpoint)"
     # `simctl location` can set a location and clear it, but not say whether one
     # is set, so that the reset cleared it could never be proven.
     [[ "${last}" == true ]] || ! grep -qE "${SETS_LOCATION_RE}" "${runner}" 2>/dev/null \
@@ -258,7 +261,11 @@ drive_cmd() {
     profile) servers="${servers}bash tooling/e2e/ci/start-profile-relays.sh native ${PROFILE_PORTS} && bash tooling/e2e/ci/start-local-blossom.sh 3000 --profile primal --cdn-port 3001 --control && bash tooling/e2e/ci/start-local-blossom.sh 3002 --profile reference --control && " ;;
   esac
   drive="$(jq -r '.runner // "run-ios-sim-scenario.sh \(.scenario)"' <<<"$1")"
-  echo "${runner}${servers}bash tooling/e2e/ci/rotate-needle-dir.sh && $(! has_recorder "$1" || echo "${WIRE_START} && ")bash tooling/e2e/ci/${drive} $2"
+  # The recorder's needles are each drive's own. Every other lane's are the same
+  # constants for each attempt, so the manifest of the first stays for the scan,
+  # whatever becomes of the second.
+  ! has_recorder "$1" || servers="${servers}bash tooling/e2e/ci/rotate-needle-dir.sh && ${WIRE_START} && "
+  echo "${runner}${servers}bash tooling/e2e/ci/${drive} $2"
 }
 
 stop_cmds() {
@@ -577,6 +584,11 @@ cmd_attempt() { # <lane> <udid>
     echo "::error::lane $1 is not driven: the reset before it was not proven done (the \`reset:\` lines say which step), so it could not be told from the lane before."
     exit 3
   fi
+  # A lane's own runner builds first and then asks for the simulator itself.
+  # Nothing of the lane has run on it when that build ends, so one that died
+  # beside it is booted again, as in a job of its own. Once: a second attempt
+  # follows an app that may have run.
+  if [[ ! -f "${dir}/driven" && "$(field "${row}" runner)" != null ]]; then ios_sim_fresh_checkpoint; fi
   export_lane_env "${row}" "${dir}"
   : > "${dir}/driven"
   cd "${REPO_ROOT}"
@@ -751,6 +763,12 @@ cmd_finish() { # <lane> <outcome>
       rm -rf "${stage:?}"
       mkdir -p "${stage}"
       echo "Logs withheld: the log-privacy gate tripped on them." > "${stage}/LEAK_DETECTED.txt"
+    elif ! compgen -G "${HOST_TMP}/haven-soak/needles/*.needles.json" >/dev/null; then
+      # Every attempt was killed before its runner sealed the needles, so the
+      # scan read these for key material and for no identifier.
+      rm -rf "${stage:?}"
+      mkdir -p "${stage}"
+      echo "Logs withheld: no needles were sealed, so they were not searched for identifiers." > "${stage}/NOT_SCANNED.txt"
     fi
     mv "${stage}" "${OUT}/$1"
     (( scan_rc != 0 )) || scan_rc="${window_rc}"
@@ -760,7 +778,8 @@ cmd_finish() { # <lane> <outcome>
     elif [[ "${class}" == pass ]] && (( oracle_rc != 0 || scan_rc != 0 )); then class=unproven; fi
   fi
   if [[ -f "${dir}/udid" && ! -f "${STATE}/sim.down" ]]; then
-    [[ ! -f "${dir}/driven" ]] || driven=driven
+    # A lane's own runner may have stopped before it had the simulator.
+    [[ ! -f "${dir}/driven" ]] || ! ios_sim_handed_over || driven=driven
     ios_sim_lane_boundary "$(cat "${dir}/udid")" "${driven}" || bound_rc=$?
     (( bound_rc != 3 )) || : > "${STATE}/sim.down"
     if [[ "${bound_rc}" != 0 && "${driven}" == driven ]]; then class=product; detail="${detail}; the simulator was lost during it"; fi
@@ -954,7 +973,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=295
+  readonly SELF_TEST_CASES=306
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -994,16 +1013,24 @@ self_test() {
   while IFS= read -r f; do mkdir -p "${T}/haven/$(dirname "${f}")"; : > "${T}/haven/${f}"; done \
     < <(jq -r '.ios_batches[].lanes[].scenario' "${MANIFEST}")
   # A lane's own runner: the lines of the real one that `validate` reads, its
-  # transcripts, the shared runner, and the location the real one sets, set last
-  # so that the drive finds only what the lane before left.
+  # transcripts, its checkpoint between a build (FAKE_BUILD=dies: the simulator
+  # dies beside it) and the shared runner, and the location the real one sets,
+  # set last so that the drive finds only what the lane before left.
   while IFS=$'\t' read -r f want; do
     { printf '%s\n' '#!/usr/bin/env bash' 'SCRIPT_DIR="$(dirname "$0")"; SIM_UDID="$1"' 'echo "${0##*/} $*" >> "${FAKE_CALLS}"'
       grep -E '^readonly (SCENARIO_FILE|SIM_RUNNER)=' "${BATCH_DIR}/${f}" || true
-      printf '%s\n' "touch ${want}" 'rc=0; bash "${SIM_RUNNER}" "${SCENARIO_FILE}" "$1" || rc=$?'
+      printf '%s\n' 'source "${SCRIPT_DIR}/ios-sim-lib.sh"' \
+        '[[ "${FAKE_BUILD:-}" != dies ]] || echo Shutdown > "${FAKE}/sim/state"' \
+        'record() { w=genuine; (( $1 != 3 )) || w=infrastructure; printf "%s\t1\tr\n" "$w" > "${HAVEN_IOS_RETRY_STATE_DIR}/haven-ios-retry-verdict-${SCENARIO_FILE//\//-}"; }' \
+        "trap 'record \$?' EXIT"
+      grep -E '^ *ios_sim_checkpoint "' "${BATCH_DIR}/${f}" | sed 's/return/exit/' || true
+      printf '%s\n' 'trap - EXIT' "touch ${want}" 'rc=0; bash "${SIM_RUNNER}" "${SCENARIO_FILE}" "$1" || rc=$?'
       grep -oE 'xcrun simctl location .* set "[^"]*"' "${BATCH_DIR}/${f}" | sed 's|$| >/dev/null 2>\&1|' || true
       echo 'exit "${rc}"'
     } > "${T}/tooling/e2e/ci/${f}"
   done < <(jq -r --arg host "${tmp}/host/" '.ios_batches[].lanes[] | select(.runner) | [.runner, (.logs | map($host + .) | join(" "))] | @tsv' "${MANIFEST}")
+  # A runner that differs from the auth tier's in this alone.
+  grep -v 'ios_sim_checkpoint' "${T}/tooling/e2e/ci/run-b7-ios-auth-tier.sh" > "${T}/tooling/e2e/ci/run-blind.sh"
   cp "${T}/tooling/e2e/lanes.json" "${tmp}/lanes.json"
   cp "${T}/${WORKFLOW_REL}" "${tmp}/workflow.yml"
 
@@ -1013,10 +1040,15 @@ n="${0##*/}"
 echo "${n} $*${HAVEN_WIRE_PROXY_ROUTES:+ ${HAVEN_WIRE_PROXY_ROUTES}}" >> "${FAKE_CALLS}"
 [[ " ${FAKE_RC:-} " =~ " ${n}="([0-9]+)" " ]] && exit "${BASH_REMATCH[1]}"
 exit 0'
-  for f in {start,stop}-{local-relay,profile-relays,local-blossom,wire-proxy} rotate-needle-dir prebuild-ios-app boot-ios-sim \
+  for f in {start,stop}-{local-relay,profile-relays,local-blossom,wire-proxy} prebuild-ios-app boot-ios-sim \
            check-proxy-sidecar-summary check-wire-journal check-wire-planes check-wire-correlation; do
     printf '%s\n' "${stub}" > "${T}/tooling/e2e/ci/${f}.sh"
   done
+  cat > "${T}/tooling/e2e/ci/rotate-needle-dir.sh" <<'SH'
+#!/usr/bin/env bash
+echo "rotate-needle-dir.sh" >> "${FAKE_CALLS}"
+rm -f "${FAKE}"/host/haven-soak/needles/*
+SH
   cat > "${T}/tooling/e2e/ci/summarize-wire-journal.sh" <<'SH'
 #!/usr/bin/env bash
 echo "summarize-wire-journal.sh ${1##*/}" >> "${FAKE_CALLS}"
@@ -1045,9 +1077,10 @@ printf '%s\n' 'wire-journal sentinel acked as 1 conn=c-1' 'announced MLS group i
 printf 'aa\nbb\n' > "${FAKE}/host/ids"
 echo "${FAKE}/host/ids" > "${FAKE}/host/haven-wire-proxy.mlsgroupidpath"
 mkdir -p "${FAKE}/host/haven-soak/needles"
-for f in haven-local-relay{,-gated,-profile-7778,-profile-7779,-profile-7780}.log haven-local-blossom-{3000,3002}.log haven-wire-proxy.log haven-wire-journal.ndjson haven-soak/needles/last-run.needles.json; do
+for f in haven-local-relay{,-gated,-profile-7778,-profile-7779,-profile-7780}.log haven-local-blossom-{3000,3002}.log haven-wire-proxy.log haven-wire-journal.ndjson; do
   echo x > "${FAKE}/host/$f"
 done
+[[ -n "${FAKE_KILLED:-}" ]] || echo x > "${FAKE}/host/haven-soak/needles/last-run.needles.json"
 touch "${FAKE}/sim/haven" "${FAKE}/sim/keychain"
 echo com.oblivioustech.haven > "${FAKE}/sim/privacy"
 if [[ -n "${FAKE_LOSE:-}" ]]; then echo Shutdown > "${FAKE}/sim/state"; fi
@@ -1184,6 +1217,7 @@ servers it does not know|servers must be|.ios_batches[0].lanes[0].servers = true
 a runner that is a command|runner must be|.ios_batches[1].lanes[0].runner = "run-b7-ios-auth-tier.sh x; true"
 a runner that does not exist|does not drive|.ios_batches[1].lanes[0].runner = "run-gone.sh"
 a runner of another scenario|does not drive|.ios_batches[1].lanes[0].runner = "run-b4-ios-real-gps.sh"
+a runner that never asks for the simulator|does not ask for the simulator|.ios_batches[1].lanes[0].runner = "run-blind.sh"
 a transcript that is a path|logs must be|.ios_batches[1].lanes[0].logs = ["../x.log"]
 a lane after one that sets a location|the lane must be the last of its batch|.ios_batches[1].lanes |= reverse
 a fractional attempt|attempt_min must be|.ios_batches[0].lanes[0].attempt_min = 1.5
@@ -1312,12 +1346,25 @@ ROWS
   is "a read that used the budget up leaves none for the next" 1 "$(calls '^log show' | grep -c .)"
   is "and what there is of it is scanned and staged" 1 "$(ls "${tmp}/rt/lanes/ios-core-poll" | grep -c '^sim-')"
   fresh
-  quiet ib FAKE_DRIVE=1 FAKE_WORD=retryable attempt ios-core-poll "${UDID}"
-  echo "the first attempt's" > "${tmp}/host/flutter-ios-test.e2e_combined.log"
-  touch -t 202001010000 "${tmp}/host/flutter-ios-test.e2e_combined.log"
-  quiet ib FAKE_DRIVE=1 FAKE_KILLED=1 attempt ios-core-poll "${UDID}"
-  quiet ib finish ios-core-poll failure
-  is "a killed second attempt's transcript is staged, not the first's" 0 "$(grep -c "the first attempt's" "${tmp}/rt/lanes/ios-core-poll/flutter-ios-test.e2e_combined.log")"
+  quiet ib FAKE_DRIVE=1 FAKE_WORD=retryable attempt ios-real-gps "${UDID}"
+  echo "the first attempt's" > "${tmp}/host/flutter-ios-test.b4_ios_real_gps_test.log"
+  touch -t 202001010000 "${tmp}/host/flutter-ios-test.b4_ios_real_gps_test.log"
+  quiet ib FAKE_DRIVE=1 FAKE_KILLED=1 attempt ios-real-gps "${UDID}"
+  quiet ib finish ios-real-gps failure
+  is "a killed second attempt's transcript is staged, not the first's" 0 "$(grep -c "the first attempt's" "${tmp}/rt/lanes/ios-real-gps/flutter-ios-test.b4_ios_real_gps_test.log")"
+
+  # A second attempt killed before it sealed any needles. The first one's are the
+  # same constants, so they still judge the lane; a recorder's lane has none left.
+  for lane in ios-real-gps ios-core-poll; do
+    fresh
+    quiet ib FAKE_DRIVE=1 FAKE_WORD=retryable attempt "${lane}" "${UDID}"
+    quiet ib FAKE_DRIVE=1 FAKE_KILLED=1 FAKE_WORD=unproven attempt "${lane}" "${UDID}"
+    quiet ib finish "${lane}" failure
+    if [[ "${lane}" == ios-real-gps ]]; then want=0; else want=1; fi
+    is "${lane}: a killed second attempt's logs are kept only if needles judged them" "unproven ${want}" \
+      "$(result "${lane}") $(ls "${tmp}/rt/lanes/${lane}" | grep -cx NOT_SCANNED.txt)"
+  done
+  is "and the notice is all there is to upload" NOT_SCANNED.txt "$(ls "${tmp}/rt/lanes/ios-core-poll")"
 
   # --- 5. a reset that is not proven done ------------------------------------------
   while IFS='|' read -r label want mutation; do
@@ -1388,6 +1435,21 @@ ROWS
   says "and no later lane is tried" 3 "could not be booted again after an earlier lane" ib attempt ios-bg-mirror "${UDID}"
   quiet ib finish ios-bg-mirror failure
   is "or asks the simulator anything; it did not run" "not-run " "$(result ios-bg-mirror) $(calls .)"
+
+  # A lane's own runner, whose first app comes after a build of its own.
+  fresh
+  says "a simulator that dies in the runner's own build is booted again, and the lane passes" 0 "ios-auth-tier: pass" slot ios-auth-tier FAKE_BUILD=dies
+  is "by the runner's checkpoint, which was the first since the reset" 1 "$(grep -c "at the lane's first checkpoint" "${tmp}/last-attempt")"
+  fresh
+  quiet slot ios-auth-tier FAKE_BUILD=dies FAKE_SIM="boot=1 bootstatus=1"
+  is "one that then does not boot is no fault of the lane, which ran no app" infra "$(result ios-auth-tier)"
+  fresh
+  quiet ib FAKE_LOSE=1 FAKE_DRIVE=1 FAKE_WORD=retryable attempt ios-auth-tier "${UDID}"
+  says "one that died after the lane's app ran is lost, not booted for a second attempt" 1 "IOS-SIM-LOST" ib attempt ios-auth-tier "${UDID}"
+  is "and nothing more is driven" 1 "$(calls '^run-ios-sim' | grep -c .)"
+  is "nor booted" "" "$(calls '^simctl boot')"
+  quiet ib finish ios-auth-tier failure
+  is "the loss is the lane's" product "$(result ios-auth-tier)"
 
   # --- 7. what the guards read --------------------------------------------------------
   while IFS='|' read -r label want mutation; do
@@ -1532,9 +1594,6 @@ compare_with_old_jobs() {
     says "${lane}: one attempt, green" 0 - ib "${new_env[@]}" attempt "${lane}" "${UDID}"
     whole_env | grep -vE '^HAVEN_(BATCH|LANE|IOS_RETRY_STATE_DIR)=' > "${tmp}/new-env"
     want="$(calls '^(start|rotate|run)-|^simctl location [^ ]+ set ')"
-    # Only a recorder's old job rotates the needles with every attempt; every
-    # other lane's are the constants of host-needles.sh, sealed again by each.
-    has_recorder "$(lane_of "${lane}")" || want="$(grep -v '^rotate-' <<<"${want}")"
     : > "${tmp}/calls"
     old_cmd="$(folded "${d}" command)"
     ( cd "${T}"; env -u HAVEN_LANE_REPO_ROOT "${old_env[@]}" PATH="${tmp}/bin:${PATH}" RUNNER_TEMP="${tmp}/rt" HAVEN_IOS_SIM_STATE_DIR="${tmp}/sim-state" \
@@ -1548,7 +1607,8 @@ compare_with_old_jobs() {
       "$(whole_env | if [[ "${lane}" == ios-bg-mirror ]]; then
            sed -E '/^(HAVEN_WIRE_SENTINEL|WIRE_UPSTREAM|WIRE_GATED_UPSTREAM|HARNESS_CONN|ANNOUNCED_MLS_GROUP_IDS)=/d; s/PROFILE=proxy/PROFILE=host/'; echo HAVEN_LOGSCAN_DRIVE_FLOOR=4
          else cat; fi | LC_ALL=C sort)" "$(cat "${tmp}/new-env")"
-    is "${lane}: the servers and the drive" "$(calls .)" "${want}"
+    # The runner's own look at the simulator is no part of either.
+    is "${lane}: the servers and the drive" "$(calls . | grep -v '^simctl list ')" "${want}"
     is "${lane}: attempt, step cap and attempts" "$(number "${d}" timeout_minutes) $(number "${d}" timeout-minutes) $(number "${d}" max_attempts)" \
       "$(ib plan "${batch}" | awk -F= -v l="${lane}" '$2 == l { k = $1; next } k && $1 == k "_attempt" { a = $2 } k && $1 == k "_step_cap" { print a, $2, 2; exit }')"
 
