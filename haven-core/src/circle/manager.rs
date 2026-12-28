@@ -8942,6 +8942,13 @@ mod send_tests {
             "an unconfirmed repair is not charged"
         );
 
+        // The wait the refusal began ends when the user asks again.
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs() - 3_600)
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
         relay.on_publish(|_| Verdict::Keep);
         due(&alice.manager, &group);
         let before = epoch(&alice.manager, &group);

@@ -208,7 +208,7 @@ struct Spaced {
     slot: Option<Turn>,
     /// The uptime at which a circle whose self-update could be started stops
     /// waiting: for the gap, for a queued one ([`QUEUED_HOLD`]), or after a
-    /// refusal ([`SessionHost::refused_until`]).
+    /// refusal (`PublishGate::commit_wait`).
     gap: Option<Duration>,
     /// A circle that could start waits for a pass: another has the slot, or
     /// the store cannot say what was made. Owed work, tried at the spacing.
@@ -237,19 +237,16 @@ fn startable(obligation: &MaintenanceObligation, now: Timestamp) -> bool {
     }
 }
 
-const fn trigger_rank(trigger: MaintenanceTrigger) -> u8 {
-    match trigger {
+/// The order MDK's pass reaches the obligations in.
+fn pass_order(obligation: &MaintenanceObligation) -> (u32, u8, Timestamp, Timestamp) {
+    let priority = match obligation.trigger {
         MaintenanceTrigger::Manual => 0,
         MaintenanceTrigger::PostJoin => 1,
         MaintenanceTrigger::Periodic => 2,
-    }
-}
-
-/// The order MDK's pass reaches the obligations in.
-fn pass_order(obligation: &MaintenanceObligation) -> (u32, u8, Timestamp, Timestamp) {
+    };
     (
         obligation.attempt_count,
-        trigger_rank(obligation.trigger),
+        priority,
         obligation.not_before.unwrap_or(obligation.created_at),
         obligation.created_at,
     )
@@ -367,16 +364,6 @@ impl SessionHost {
         });
     }
 
-    /// The uptime at which the wait ends that a relay's refusal of a circle's
-    /// last engine-made commit began, for the self-update `owed`: never one
-    /// for the user's repair (T-REFUSED-REMAKE).
-    fn refused_until(&self, owed: &MaintenanceObligation) -> Option<Duration> {
-        if owed.trigger == MaintenanceTrigger::Manual {
-            return None;
-        }
-        self.gate().commit_wait(&owed.group_id)
-    }
-
     /// Of `groups`, those a pass authors no self-update for: not caught up in
     /// this session, or held behind a stall.
     fn held(&self, state: &ReceiveState, groups: &[GroupId]) -> Vec<GroupId> {
@@ -438,12 +425,16 @@ impl SessionHost {
                     .is_some_and(|view| view.removal_unsent)
             });
         owed.sort_by_key(pass_order);
+        // A refused self-update is made again no sooner than its circle's wait
+        // ends, the user's repair too (T-REFUSED-REMAKE).
+        let refused_until =
+            |obligation: &MaintenanceObligation| self.gate().commit_wait(&obligation.group_id);
         let ready: Vec<Turn> = owed
             .iter()
             .filter(|obligation| {
                 startable(obligation, now)
                     && !queued.contains(&obligation.group_id)
-                    && self.refused_until(obligation).is_none()
+                    && refused_until(obligation).is_none()
             })
             .map(|obligation| Turn {
                 group: obligation.group_id.clone(),
@@ -451,10 +442,10 @@ impl SessionHost {
                 rank: pass_order(obligation).1,
             })
             .collect();
-        let refused_until = owed
+        let wait_ends = owed
             .iter()
             .filter(|obligation| startable(obligation, now))
-            .filter_map(|obligation| self.refused_until(obligation))
+            .filter_map(refused_until)
             .min();
         let made = self.self_updates_made();
         let (slot, gap, owed_pass) =
@@ -473,7 +464,7 @@ impl SessionHost {
                 .map(|obligation| obligation.group_id)
                 .collect(),
             slot,
-            gap: [gap, refused_until].into_iter().flatten().min(),
+            gap: [gap, wait_ends].into_iter().flatten().min(),
             owed: owed_pass,
         }
     }
@@ -672,11 +663,6 @@ impl Drive<'_> {
         let slot = spaced.slot.as_ref().map(|slot| &slot.group);
         let before = slot.map(|slot| self.self_update_mark(slot));
         let held = [spaced.held, spaced.removal_unsent].concat();
-        let _users = spaced
-            .slot
-            .as_ref()
-            .filter(|slot| slot.rank == trigger_rank(MaintenanceTrigger::Manual))
-            .map(|slot| self.host().gate().users_pass(slot.group.clone()));
         let ran = self.run_due_maintenance_holding(&held).await;
         if let (Some(slot), Some(before)) = (&spaced.slot, before) {
             let moved = self.self_update_mark(&slot.group) != before;

@@ -245,8 +245,6 @@ pub struct PublishGate {
     /// The circles whose user pressed Leave, with the first commit the engine
     /// has since had a sending hold offer; `None` until it has.
     leave_commits: Mutex<HashMap<GroupId, Option<MessageId>>>,
-    /// The circle whose repair, the user's, the pass in progress makes.
-    users_pass: Mutex<Option<GroupId>>,
     tally: Mutex<CallTally>,
     /// Kept across holds: the last answer stands until the next.
     maintenance_stopped: Mutex<Option<MaintenanceStopped>>,
@@ -280,7 +278,6 @@ impl PublishGate {
             refused_drains: Mutex::new(HashMap::new()),
             refused_commits: Mutex::new(HashMap::new()),
             leave_commits: Mutex::new(HashMap::new()),
-            users_pass: Mutex::new(None),
             tally: Mutex::new(CallTally::default()),
             maintenance_stopped: Mutex::new(None),
         })
@@ -486,7 +483,6 @@ impl PublishGate {
     /// yet may still take.
     fn waits_to_commit(&self, group: &GroupId, id: &MessageId) -> bool {
         self.commit_wait(group).is_some()
-            && !self.is_users_pass(group)
             && locked(&self.refused_commits)
                 .get(group)
                 .is_some_and(|refused| refused.id.as_ref() != Some(id))
@@ -508,19 +504,6 @@ impl PublishGate {
             && locked(&self.leave_commits)
                 .get_mut(group)
                 .is_some_and(|offered| offered.get_or_insert_with(|| id.clone()) == id)
-    }
-
-    /// Marks the pass about to run as making the repair the user asked for in
-    /// `group`, until the permit is dropped: its commit is recorded as the
-    /// engine's own, but neither waits for a refusal nor begins a wait.
-    #[must_use]
-    pub fn users_pass(self: &Arc<Self>, group: GroupId) -> UsersPassPermit {
-        *locked(&self.users_pass) = Some(group);
-        UsersPassPermit(Arc::clone(self))
-    }
-
-    fn is_users_pass(&self, group: &GroupId) -> bool {
-        locked(&self.users_pass).as_ref() == Some(group)
     }
 
     /// Ends the wait of `group`, if one runs: the user has asked for a
@@ -589,16 +572,6 @@ pub struct PassPermit(Arc<PublishGate>);
 impl Drop for PassPermit {
     fn drop(&mut self) {
         self.0.maintenance.store(false, Ordering::SeqCst);
-    }
-}
-
-/// The mark of a pass that makes the user's repair
-/// ([`PublishGate::users_pass`]); dropping it ends the mark.
-pub struct UsersPassPermit(Arc<PublishGate>);
-
-impl Drop for UsersPassPermit {
-    fn drop(&mut self) {
-        *locked(&self.0.users_pass) = None;
     }
 }
 
@@ -1454,7 +1427,7 @@ impl HavenAdapter {
             // undoes nothing.
             let undoes = matches!(row.mls_state(), FanoutMlsState::Pending(_));
             if let Some(group) = row.group_id() {
-                if accepted || (undoes && !asked_for(&row) && !self.gate.is_users_pass(group)) {
+                if accepted || (undoes && !asked_for(&row)) {
                     self.gate.note_commit(group, id, accepted);
                 }
             }

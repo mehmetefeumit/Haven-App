@@ -1105,6 +1105,49 @@ async fn a_repair_the_user_asks_for_does_not_wait_for_an_earlier_refusal() {
     each_was_offered_one_more(&device, &before);
 }
 
+/// While every relay refuses the repair the user asked for, each is offered
+/// it at most seven times in the first hour and twice in each later one, and no
+/// pass is due for it before its wait ends. Asked for again, it is offered at
+/// once.
+#[tokio::test]
+async fn a_refused_repair_is_paced_until_the_user_asks_again() {
+    for answer in REFUSALS {
+        let device = Device::new(true).await;
+        device.manager.keep_circle_for_test(&device.group, CIRCLE);
+        device.me.host.mark_caught_up(&device.group);
+        device.relays_answer(answer);
+        let now = || device.time.now().0 + 86_400;
+        let asked = device.manager.repair_epoch_rotation(&device.group, now());
+        assert!(
+            matches!(asked.await, Ok(RepairOutcome::Scheduled)),
+            "premise"
+        );
+        let offered = device.offered_by_hour(Driven::Bursts, 180).await;
+        assert!(paced(&offered), "a refused repair was offered too often");
+        assert!(offered[0].iter().all(|n| *n >= 5), "it is still tried");
+
+        let before = device.changes();
+        device.burst(true).await;
+        assert!(device.changes() == before, "premise: it waits");
+        let host = &device.me.host;
+        let ends = host.gate().commit_wait(&device.group).expect("premise");
+        let next = host.maintenance_wait_ms(device.manager.receive_state());
+        assert!(
+            next.await.map(Duration::from_millis)
+                >= Some(ends.saturating_sub(device.time.elapsed())),
+            "a pass makes it before the wait ends"
+        );
+        let asked = device.manager.repair_epoch_rotation(&device.group, now());
+        assert!(
+            matches!(asked.await, Ok(RepairOutcome::Scheduled)),
+            "premise"
+        );
+        device.time.pass(LOCATION_TICK);
+        device.burst(true).await;
+        each_was_offered_one_more(&device, &before);
+    }
+}
+
 /// While every relay refuses the self-update a device owes for joining, each
 /// is offered it at most seven times in the hour that follows the first and
 /// twice in each later one, however often a pass runs, in front and in
