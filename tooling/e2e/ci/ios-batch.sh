@@ -701,9 +701,9 @@ cmd_finish() { # <lane> <outcome>
       rm -rf "${stage:?}"
       mkdir -p "${stage}"
       echo "Logs withheld: the log-privacy gate tripped on them." > "${stage}/LEAK_DETECTED.txt"
-    elif [[ "${late_rc:-0}" != 0 || "${scan_rc}" == 2 ]]; then
-      # No needles, or a scanner that did not do its work: these were read for
-      # key material and maybe for no identifier.
+    elif [[ "${late_rc:-0}" != 0 || "${scan_rc}" != [034] ]]; then
+      # No needles, or a scanner that did not do its work or was killed at it:
+      # these were read for key material and maybe for no identifier.
       rm -rf "${stage:?}"
       mkdir -p "${stage}"
       echo "Logs withheld: they could not be searched for identifiers." > "${stage}/NOT_SCANNED.txt"
@@ -903,7 +903,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=244
+  readonly SELF_TEST_CASES=245
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1341,6 +1341,7 @@ ios-real-gps|the lane's own coordinate in the logs: a leak|product LEAK_DETECTED
 ios-core-poll|what the test declared in the logs: a leak|product LEAK_DETECTED.txt|FAKE_DECLARED=minted FAKE_SAYS=minted
 ios-core-poll|and none can be: the logs are withheld|unproven NOT_SCANNED.txt|FAKE_SEAL_RC=3
 ios-core-poll|a scanner that does not work: the logs are withheld|unproven NOT_SCANNED.txt|FAKE_SCAN=2
+ios-core-poll|a scanner that was killed: the logs are withheld|unproven NOT_SCANNED.txt|FAKE_SCAN=137
 ROWS
   fresh; quiet slot ios-core-poll FAKE_SCAN=2
   is "sealed or not, a scanner that does not work leaves only the notice to upload" NOT_SCANNED.txt "$(ls "${tmp}/rt/lanes/ios-core-poll")"

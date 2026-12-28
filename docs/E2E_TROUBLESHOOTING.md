@@ -3099,8 +3099,8 @@ the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its nam
 | `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`); "it left no result" is a third step that was killed, at its 20-minute cap or with the job | what stopped it; then re-run the job |
 
 **`NOT_SCANNED.txt` alone in a lane's directory**: the logs could not be
-searched for identifiers and are withheld, because the scanner did not work (its
-exit 2 is in the lane's third step) or its needles could not be sealed. That no
+searched for identifiers and are withheld, because the scanner did not finish (its
+exit code is in the lane's third step) or its needles could not be sealed. That no
 attempt sealed any is not enough: `finish` then seals what the test declared, or
 the constants, and keeps the logs if they are clean. The build and the drive
 print to the lane's step as they run, so read that; only the simulator's log and
