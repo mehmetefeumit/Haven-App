@@ -113,10 +113,15 @@ impl SendPool {
             CloseUntil::Reopened => usage.stands = true,
             CloseUntil::Closed => usage.once = true,
         });
-        // One already under way may be `drop_relay`'s, of its relay alone.
-        self.close_ended().await;
-        self.close_if_owed(&Handle::current());
-        self.close_ended().await;
+        // In a task of its own: whoever asks may be dropped while it waits.
+        let pool = Arc::clone(self);
+        let made = tokio::spawn(async move {
+            // One already under way may be `drop_relay`'s, of its relay alone.
+            pool.close_ended().await;
+            pool.close_if_owed(&Handle::current());
+            pool.close_ended().await;
+        });
+        let _ = made.await;
     }
 
     /// Withdraws the close that stands ([`CloseUntil::Reopened`]), for a
@@ -133,8 +138,14 @@ impl SendPool {
         let Some(_closing) = self.begin_close(|_| true) else {
             return self.close_when_idle(CloseUntil::Closed).await;
         };
-        if let Ok(Some(relay)) = self.client.relay(url).await {
-            drop_publish_target(&self.client, &relay).await;
+        let dropped = async {
+            if let Ok(Some(relay)) = self.client.relay(url).await {
+                drop_publish_target(&self.client, &relay).await;
+            }
+        };
+        if !self.ended(dropped).await {
+            // Cut by its bound: the next attempt out closes the pool instead.
+            self.usage.send_modify(|usage| usage.once = true);
         }
     }
 
@@ -384,6 +395,50 @@ mod tests {
             pool.close_ended().await;
             assert_eq!(connected(&pool).await, 0, "{until:?}: no longer owed");
         }
+    }
+
+    /// Dropping a relay is given up at the same bound, and the next attempt
+    /// out then closes the pool in its place.
+    #[tokio::test]
+    async fn a_relay_not_dropped_within_the_bound_is_gone_after_the_next_attempt() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let relay = ScriptedRelay::start();
+        let pool = connected_to(&[&relay]).await;
+        let url = RelayManager::validate_single_relay_url(relay.url()).expect("a relay");
+        pool.hangs.store(true, SeqCst);
+        tokio::time::pause();
+        pool.drop_relay(&url).await;
+        tokio::time::resume();
+        assert_eq!(connected(&pool).await, 1, "premise: it was not dropped");
+        pool.hangs.store(false, SeqCst);
+
+        drop(pool.attempt().await);
+        pool.close_ended().await;
+        assert!(pool.client.relays().await.is_empty());
+    }
+
+    /// A close asked for while another is under way is made when that one
+    /// ends, though whoever asked is gone and no attempt follows.
+    #[tokio::test]
+    async fn a_close_asked_for_during_another_is_made_when_that_one_ends() {
+        let relay = ScriptedRelay::start();
+        let pool = connected_to(&[&relay]).await;
+        let closing = pool.begin_close(|_| true).expect("nothing uses it");
+        {
+            let ask = pool.close_when_idle(CloseUntil::Closed);
+            futures::pin_mut!(ask);
+            assert!(futures::poll!(&mut ask).is_pending());
+        }
+
+        drop(closing);
+
+        let mut seen = pool.seen.clone();
+        let made = seen.wait_for(|usage| !usage.once);
+        tokio::time::timeout(Duration::from_mins(1), made)
+            .await
+            .expect("the close was not made")
+            .expect("the pool is open");
+        assert_eq!(connected(&pool).await, 0);
     }
 
     /// A relay dropped while an attempt is out is gone once that attempt has
