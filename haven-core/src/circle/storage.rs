@@ -5953,6 +5953,30 @@ mod tests {
         );
     }
 
+    /// A leave is marked with its successor or not at all: a mark alone would
+    /// have a later process choose another member to hand the circle to.
+    #[test]
+    fn a_leave_whose_successor_cannot_be_kept_is_not_marked() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = create_test_circle(1);
+        storage.save_circle(&circle).unwrap();
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_successor BEFORE INSERT ON user_settings \
+                 WHEN NEW.key LIKE 'leave_handover_v1:%' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+
+        let marked = storage.mark_leave_intent(&circle.mls_group_id, 100, Some("aa"));
+
+        assert!(marked.is_err(), "premise: the successor was refused");
+        assert!(!storage.has_leave_intent(&circle.mls_group_id).unwrap());
+    }
+
     /// Leaving a circle destroys what Haven kept of its input: the events
     /// are that circle's traffic (Security Rule 5).
     #[test]

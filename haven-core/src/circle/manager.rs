@@ -13434,6 +13434,31 @@ mod receive_tests {
         }
     }
 
+    /// A position read in the batch that ends its circle, after the event
+    /// that says so, is neither stored nor handed on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_position_in_the_batch_that_ends_its_circle_is_not_stored() {
+        for ending in [EndedAs::Disbanded, EndedAs::Reinitialized] {
+            let (alice, bob, mut batch) = about_to_end(ending).await;
+            let row = bob
+                .manager
+                .storage
+                .get_all_circles()
+                .expect("read")
+                .remove(0);
+            batch.push(location_from(&row.mls_group_id, &alice.id(), 9));
+
+            let handed = bob.manager.persist_for_routing(&batch).await;
+
+            assert_eq!(locations(&handed), Vec::<String>::new(), "{ending:?}");
+            assert_eq!(
+                stored_senders(&bob.manager, &ROUTING),
+                Vec::<String>::new(),
+                "{ending:?}"
+            );
+        }
+    }
+
     /// A circle that had ended already when the store opens is purged by the
     /// open's recovery, whatever said so then, and shows nothing before it.
     #[tokio::test(flavor = "multi_thread")]
@@ -15639,6 +15664,68 @@ mod receive_tests {
             pressed.expect("answered as a leave").status,
             LeaveStatus::Pending
         );
+    }
+
+    /// A second press that cannot read whether a relay may hold the request
+    /// takes it as one that may: the first press's instant stands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_press_that_cannot_read_the_request_keeps_its_instant() {
+        let (_alice, bob, _relay, group) = pair().await;
+        let first = bob.manager.leave_circle_driven(&group, NOW_MS).await;
+        assert_eq!(first.expect("asked").status, LeaveStatus::Proposed);
+        let instant = bob.manager.leave_intent_at(&group).expect("read");
+        assert!(instant.is_some(), "premise: marked");
+
+        mdk_table_fails(&bob, "cgka_leave_requests", true);
+        let _again = bob
+            .manager
+            .leave_circle_driven(&group, NOW_MS + 3_600_000)
+            .await;
+        mdk_table_fails(&bob, "cgka_leave_requests", false);
+
+        assert_eq!(bob.manager.leave_intent_at(&group).expect("read"), instant);
+    }
+
+    /// A store that cannot say whether a circle is being left, Haven's or
+    /// MDK's, holds its locations as one that says it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_that_cannot_be_read_holds_the_seal() {
+        for of_mdk in [false, true] {
+            let (alice, _bob, relay, group) = pair().await;
+            let fails = |on: bool| {
+                if of_mdk {
+                    mdk_table_fails(&alice, "cgka_leave_requests", on);
+                } else {
+                    let (from, to) = if on {
+                        ("user_settings", "user_settings_away")
+                    } else {
+                        ("user_settings_away", "user_settings")
+                    };
+                    exec(
+                        &alice.manager,
+                        &format!("ALTER TABLE {from} RENAME TO {to};"),
+                    );
+                }
+            };
+            let offered = relay.offers();
+
+            fails(true);
+            let sent = alice
+                .manager
+                .seal_location_driven(&group, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+                .await;
+            fails(false);
+
+            assert!(
+                sent.is_ok_and(|sent| matches!(
+                    sent.seal,
+                    LocationSeal::Deferred(SendHeld::Leaving)
+                )),
+                "MDK's {of_mdk}"
+            );
+            assert_eq!(relay.offers(), offered, "MDK's {of_mdk}: a location left");
+            assert!(shares(&alice, &group).await, "MDK's {of_mdk}");
+        }
     }
 
     /// The process of a newer accept ended before it could end the consent
