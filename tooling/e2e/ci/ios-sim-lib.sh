@@ -44,7 +44,7 @@
 # ## The first build after a boot
 #
 # `ios_wait_build_settings`, the last thing boot-ios-sim.sh does, waits until
-# Xcode answers the question Flutter opens every build with. Its own header
+# Xcode answers the question a Flutter build cannot do without. Its own header
 # says why.
 #
 # Nothing here prints the device's UDID (Security Rule 15); the self-test
@@ -68,12 +68,13 @@ _HAVEN_IOS_SIM_LIB_SOURCED=1
 # Wall-clock bounds on the re-boot path, in seconds. Not readonly only so the
 # self-test can shorten one inside a subshell.
 #
-# The boot and its wait: measured boots of the whole boot step are 136-215 s,
-# and that step also chooses a runtime and may create the device. A re-boot of
-# a device that has already booted once does neither, so the worst boot ever
-# seen bounds its wait. The boot step's own cap is ~4x that, for a cold first
-# boot; spending 4x here would cost every attempt of these lanes 10 more
-# minutes of priced overhead for a re-boot that has never been measured slower.
+# The boot and its wait: the wait is the slowest whole boot step (136-215 s) of
+# the 32 measured in 2026-07 and 08. Boot steps have grown since: 259 of
+# 2026-12 took 244 s at the median and 480 s at worst. That step also chooses a
+# runtime and may create the device, which a re-boot of a device that has
+# already booted once does not, and no re-boot has been timed; so a re-boot cut
+# short here (IOS-SIM-INFRA, "did not boot again") is the sign to raise the
+# wait, and with it the price below and every attempt's overhead.
 SIM_CKPT_BOOT_SECS=30
 SIM_CKPT_BOOTSTATUS_SECS=215
 # `simctl list` answers in about a second; after a CoreSimulatorService crash
@@ -89,15 +90,17 @@ SIM_CKPT_PROBE_SECS=5
 SIM_CKPT_PRICE_SECS=300
 
 # How long the host may take, after a boot, to answer for the project's build
-# settings, and the answer quick enough to leave Flutter to: three quarters of
-# the 60 s it allows one. In 258 jobs of 2026-12-20 to 28 the first build after
-# a boot had its answer 250 s after the boot at the median and 415 s at worst.
-# The slowest of 157 boot steps took 480 s, so both worsts fit that step's 15
-# minutes.
+# settings; how long one question may take before it counts as hung and is
+# asked again, twice what Flutter allows one; and the answer quick enough to
+# leave Flutter to, three quarters of it. In 258 jobs of 2026-12-20 to 28 the
+# first build after a boot had its answer 250 s after the boot at the median and
+# 415 s at worst. The slowest of 259 boot steps took 480 s, so both worsts fit
+# that step's 15 minutes.
 SETTINGS_WAIT_SECS=415
+SETTINGS_ASK_SECS=120
 SETTINGS_QUICK_SECS=45
 
-readonly SIM_CKPT_SELF_TEST_FIXTURES=30
+readonly SIM_CKPT_SELF_TEST_FIXTURES=31
 
 # Overridable ONLY so the self-test runs hermetically, as ios_retry_state_dir.
 ios_sim_state_dir() {
@@ -330,34 +333,39 @@ ios_sim_lane_boundary() {
 _ios_host_load() { uptime | sed 's/.*load averages*: *//'; }
 
 # ios_wait_build_settings — wait until Xcode answers quickly for the app's
-# build settings.
+# build settings, or SETTINGS_WAIT_SECS have passed. Never fails.
 #
-# Every `flutter build ios` and `flutter test -d <simulator>` first runs
-# `xcodebuild -showBuildSettings`, gives it 60 s, asks once more, and then fails
-# with "No Xcode build settings have been found". Right after a boot the host can
-# need longer than that (job 161464269967 lost both tries). So the same question,
-# in the words of flutter_tools' getBuildSettings, is asked here first, where
-# nothing cuts a slow answer short, and again until an answer is quick. The
-# project must have been configured already (prebuild-ios-app.sh), as Flutter's
-# own is by then.
+# `flutter build ios` and `flutter test -d <simulator>` ask
+# `xcodebuild -showBuildSettings` for the simulator before they build. Flutter
+# gives it 60 s, asks once more, and then fails with "No Xcode build settings
+# have been found". Right after a boot the host can need longer (job
+# 161464269967 lost both tries). So the same question, in the words of
+# flutter_tools' getBuildSettings for `flutter build ios --simulator`, is asked
+# here first, with more time, and again until an answer is quick. For `flutter
+# test -d` it is a close stand-in: that one names the simulator as the
+# destination. The project must have been configured already
+# (prebuild-ios-app.sh), as it is when Flutter asks.
 #
-#   0  a quick answer; or only slow ones, or a refusal, each a warning: Flutter
-#      asks the same and reports its own failure
-#   1  no answer at all in SETTINGS_WAIT_SECS
+# No answer is a warning too: Flutter's own tries come after this and may still
+# succeed, and if they do not, it fails under its own message.
 ios_wait_build_settings() {
-  local haven deadline start took rc answered=0
+  local haven deadline left start took rc answered=0
   haven="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../haven" && pwd)"
   deadline=$(( SECONDS + SETTINGS_WAIT_SECS ))
-  while (( SECONDS < deadline )); do
+  while (( (left = deadline - SECONDS) > 0 )); do
+    (( left <= SETTINGS_ASK_SECS )) || left=${SETTINGS_ASK_SECS}
     start=${SECONDS} rc=0
-    ios_sim_bounded "$(( deadline - start ))" xcrun xcodebuild \
+    ios_sim_bounded "${left}" xcrun xcodebuild \
       -clonedSourcePackagesDirPath "${haven}/build/ios/SourcePackages" \
       -skipPackagePluginValidation -skipPackageSignatureValidation \
       -project "${haven}/ios/Runner.xcodeproj" -scheme Runner -configuration Debug \
       -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
       -showBuildSettings "BUILD_DIR=${haven}/build/ios" >/dev/null 2>&1 || rc=$?
     took=$(( SECONDS - start ))
-    (( rc != 124 )) || break
+    if (( rc == 124 )); then
+      echo "Xcode build settings: no answer in ${took} s (host load $(_ios_host_load))"
+      continue
+    fi
     echo "Xcode build settings: exit ${rc} after ${took} s (host load $(_ios_host_load))"
     if (( rc != 0 )); then
       echo "::warning::Xcode refused the build settings query (exit ${rc}), so this" \
@@ -371,13 +379,12 @@ ios_wait_build_settings() {
     echo "::warning::Xcode answers the build settings query, but not yet within" \
          "${SETTINGS_QUICK_SECS} s, and Flutter allows 60 s and one more try (host" \
          "load $(_ios_host_load))."
-    return 0
+  else
+    echo "::warning::Xcode has not answered the build settings query once in" \
+         "${SETTINGS_WAIT_SECS} s after the simulator booted (host load" \
+         "$(_ios_host_load)); an overloaded runner, not the change, is the likely" \
+         "cause. If a build now ends in \"No Xcode build settings have been found\", re-run the job."
   fi
-  echo "::error::IOS-HOST-INFRA: ${SETTINGS_WAIT_SECS} s after the simulator booted," \
-       "Xcode had not answered for the project's build settings once (host load" \
-       "$(_ios_host_load)). Flutter allows that query 60 s, so no build could start" \
-       "here. The runner is overloaded, not the change: re-run the job." >&2
-  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -400,7 +407,10 @@ ios_sim_lib_self_test() {
 #!/usr/bin/env bash
 if [[ "$1" == xcodebuild ]]; then
   echo "$*" >> "${FAKE_SIM}/events"
-  [[ "${FAKE_ASK:-}" != hang ]] || exec sleep 600
+  if [[ "${FAKE_ASK:-}" == hang-once ]]; then
+    (( $(grep -c ^xcodebuild "${FAKE_SIM}/events") > 1 )) || exec sleep 600
+    exit 0
+  fi
   exit "${FAKE_ASK:-0}"
 fi
 [[ "$1" == simctl ]] || exit 1
@@ -463,7 +473,7 @@ STUB
              bash -c 'source "$1"
                [[ -z "${TEST_BOOTSTATUS_SECS:-}" ]] || SIM_CKPT_BOOTSTATUS_SECS="${TEST_BOOTSTATUS_SECS}"
                [[ -z "${TEST_READ_SECS:-}" ]] || SIM_CKPT_READ_SECS="${TEST_READ_SECS}"
-               [[ -z "${TEST_WAIT_SECS:-}" ]] || SETTINGS_WAIT_SECS="${TEST_WAIT_SECS}"
+               [[ -z "${TEST_ASK_SECS:-}" ]] || SETTINGS_ASK_SECS="${TEST_ASK_SECS}"
                # A clock of its own: each ask takes the next of these seconds.
                [[ -z "${TEST_ANSWERS:-}" ]] || ios_sim_bounded() {
                  local secs="${TEST_ANSWERS%% *}"
@@ -476,7 +486,7 @@ STUB
       || rc=$?
     printf '%s\n' "${out}" >> "${out_all}"
     events="$(tr '\n' ';' < "${tmp}/sim/events")"
-    [[ "${want_events}" != "ask;" ]] || events="$(sed 's/^xcodebuild [^;]*;/ask;/' <<<"${events}")"
+    [[ "${want_events}" != "ask;"* ]] || events="$(sed 's/xcodebuild [^;]*;/ask;/g' <<<"${events}")"
     if (( rc != want_rc )) || [[ "${events}" != "${want_events}" ]] \
        || { [[ "${want_out}" != - ]] && ! grep -qE -- "${want_out}" <<<"${out}"; }; then
       printf 'SELF-TEST FAIL: %s: rc %s (want %s), events "%s" (want "%s")\n%s\n' \
@@ -688,18 +698,22 @@ STUB
     "xcodebuild -clonedSourcePackagesDirPath ${haven}/build/ios/SourcePackages -skipPackagePluginValidation -skipPackageSignatureValidation -project ${haven}/ios/Runner.xcodeproj -scheme Runner -configuration Debug -sdk iphonesimulator -destination generic/platform=iOS Simulator -showBuildSettings BUILD_DIR=${haven}/build/ios;" \
     '^Xcode build settings: exit 0 after [0-9]+ s \(host load [0-9]' TEST_CALL=ios_wait_build_settings
   : > "${tmp}/sim/events"
-  check "a slow answer is not cut short, and the next is asked for in what is left" 0 "ask 41x;ask 31x;" \
+  check "a slow answer is not cut at Flutter's 60 s, and another is asked for" 0 "ask 12x;ask 12x;" \
     '^Xcode build settings: exit 0 after 1[0-2] s' TEST_CALL=ios_wait_build_settings TEST_ANSWERS="100 10 "
   : > "${tmp}/sim/events"
   check "a host that answers only slowly is left to Flutter, with a warning" 0 \
-    "ask 41x;ask 28x;ask 15x;ask 2x;" '^::warning::Xcode answers .* not yet within 45 s' \
-    TEST_CALL=ios_wait_build_settings TEST_ANSWERS="130 130 130 130 "
+    "ask 12x;ask 12x;ask 12x;ask 11x;ask 1x;" '^::warning::Xcode answers .* not yet within 45 s' \
+    TEST_CALL=ios_wait_build_settings TEST_ANSWERS="100 100 100 100 100 "
   : > "${tmp}/sim/events"
   check "a refused query is Flutter's to report" 0 "ask;" '^::warning::Xcode refused .*exit 65' \
-    TEST_CALL=ios_wait_build_settings TEST_WAIT_SECS=20 FAKE_ASK=65
+    TEST_CALL=ios_wait_build_settings FAKE_ASK=65
   : > "${tmp}/sim/events"
-  check "a host that never answers is named as infrastructure" 1 "ask;" '^::error::IOS-HOST-INFRA: 2 s after' \
-    TEST_CALL=ios_wait_build_settings TEST_WAIT_SECS=2 FAKE_ASK=hang
+  check "a host that never answers is asked to the end, and left to Flutter with a warning" 0 \
+    "ask 12x;ask 12x;ask 12x;ask 5x;" '^::warning::Xcode has not answered .* once in 415 s .*overloaded runner, not the change' \
+    TEST_CALL=ios_wait_build_settings TEST_ANSWERS="999 999 999 999 "
+  : > "${tmp}/sim/events"
+  check "a question that hangs is cut and asked again" 0 "ask;ask;" '^Xcode build settings: exit 0' \
+    TEST_CALL=ios_wait_build_settings TEST_ASK_SECS=5 FAKE_ASK=hang-once
   # The step both run in has 15 minutes; the slowest boot measured took 480 s.
   ran=$(( ran + 1 ))
   if (( SETTINGS_WAIT_SECS + 480 > 900 || SETTINGS_QUICK_SECS >= 60 )); then

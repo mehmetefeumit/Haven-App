@@ -18,7 +18,7 @@
 # and to stdout. Once the device is Booted it resets ios-sim-lib.sh's state
 # dir, so the lanes' simulator checkpoint starts the job fresh and can tell
 # whether CoreSimulatorService was restarted since this boot. Then it waits
-# until the host answers the query a Flutter build starts with
+# until the host answers the query a Flutter build needs first
 # (ios_wait_build_settings), so the project must be configured before the boot;
 # `no-flutter-build` leaves that out, for a job whose builds after the boot are
 # its own `xcodebuild`, which nothing cuts short. Uses python3 (preinstalled on
@@ -36,7 +36,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ios-sim-lib.sh"
 
 # How many fixtures --self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=15
+readonly SELF_TEST_FIXTURES=14
 
 # The chosen runtime's identifier; rc 0 with no output when none is available.
 newest_runtime() {  # $1 = preferred device name
@@ -156,7 +156,7 @@ self_test() {
   mkdir -p "${tmp}/bin"
   cat >"${tmp}/bin/xcrun" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$1" == xcodebuild ]]; then echo settings >>"${FAKE_SIM}/events"; exit "${FAKE_SETTINGS_RC:-0}"; fi
+if [[ "$1" == xcodebuild ]]; then echo settings >>"${FAKE_SIM}/events"; exit 0; fi
 [[ "$1" == simctl ]] || exit 1
 shift
 case "$1 ${2:-}" in
@@ -286,13 +286,7 @@ STUB
     printf 'SELF-TEST FAIL: Xcode was not asked after the boot was done\n' >&2; fail=1
   fi
 
-  # (13) A host that does not answer (124, as the bound reports it) fails the
-  #      boot, so that no build starts on it.
-  export FAKE_SETTINGS_RC=124
-  case_ "a host that never answers fails the boot, by name" 1 NEW-RT-UDID - '^::error::IOS-HOST-INFRA'
-  unset FAKE_SETTINGS_RC
-
-  # (14) A job with no Flutter build after the boot does not ask.
+  # (13) A job with no Flutter build after the boot does not ask.
   fixture "${r272}" "\"rt.27-2\":[$(dev "iPhone 17" NEW-RT-UDID true)]"
   second=no-flutter-build
   case_ "no-flutter-build asks nothing" 0 NEW-RT-UDID -
@@ -300,7 +294,7 @@ STUB
     printf 'SELF-TEST FAIL: no-flutter-build still asked Xcode\n' >&2; fail=1
   fi
 
-  # (15) Any other word is refused before anything boots.
+  # (14) Any other word is refused before anything boots.
   fixture "${r272}" "\"rt.27-2\":[$(dev "iPhone 17" NEW-RT-UDID true)]"
   second=no-build
   case_ "an unknown second argument is refused" 2 - - 'unknown argument'
