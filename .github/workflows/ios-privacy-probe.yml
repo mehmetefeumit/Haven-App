@@ -15,5 +15,5 @@ jobs:
         with:
           xcode-version: latest-stable
       - id: sim
-        run: bash tooling/e2e/ci/boot-ios-sim.sh no-flutter-build
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "" no-flutter-build
       - run: bash tooling/e2e/ci/privacy-probe.sh "${{ steps.sim.outputs.udid }}"
