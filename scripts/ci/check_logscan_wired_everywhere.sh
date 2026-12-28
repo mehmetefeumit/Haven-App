@@ -734,6 +734,12 @@ lane_step() {
 # fn_body <file> <function> → the function's lines, comments dropped.
 fn_body() { sed -n "/^$2() {/,/^}/p" "$1" | grep -vE '^[[:space:]]*#' || true; }
 
+# copy_workflows <from> <to> — every workflow GitHub would run, by either name.
+copy_workflows() {
+  local f
+  for f in "$1"/*.yml "$1"/*.yaml; do [[ ! -e "${f}" ]] || cp "${f}" "$2/"; done
+}
+
 check_ios_batches() { # check_ios_batches <workflow-dir>
   local job n
   while read -r job n; do
@@ -1250,7 +1256,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=83
+  local -r SELF_TEST_CASES=84
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1536,6 +1542,12 @@ self_test() {
   d="${tmp}/l3"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh|run-ios-other.sh|'
   _expect "(l) a batch with no drive this guard can see fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 0 of"
 
+  # What main judges is a copy: a workflow the copy loses is one nobody read.
+  d="${tmp}/c1"; rm -rf "${d}"; cp -r "${b}" "${d}"; mkdir "${d}/given"; mv "${d}"/wf/* "${d}/given/"
+  printf 'name: z\non: push\njobs:\n  z:\n    runs-on: ubuntu-latest\n    steps:\n      - name: T\n        run: flutter test 2>&1 | tee /tmp/z.log\n' > "${d}/given/e2e-zz.yaml"
+  copy_workflows "${d}/given" "${d}/wf"
+  _expect "an unscanned capture in a .yaml workflow survives the copy and fails" "${d}" 1 "e2e-zz.yaml"
+
   # no-capture record, extractor cross-check
   d="${tmp}/n1"; mut "${b}" "${d}" 'wf/flutter-check.yml' 's|^(\s+)run: flutter analyze.*|\1run: flutter test 2>\&1 \| tee "${RUNNER_TEMP}/t.log"|'
   _expect "a NO_CAPTURE workflow that starts capturing is a stale record" "${d}" 1 "records this workflow as capturing nothing"
@@ -1578,7 +1590,7 @@ main() {
   source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
   RENDERED="$(mktemp -d)"
   trap 'rm -rf "${RENDERED:?}"' EXIT
-  cp "${wf}"/*.yml "${RENDERED}/"
+  copy_workflows "${wf}" "${RENDERED}"
   lane_render_ios "${REPO_ROOT}" "${RENDERED}" || exit 2
   check_tree "${RENDERED}" "${harness}" "${MIN_CAPTURING_JOBS}" "${MIN_TEE_CAPTURES}" "${REPO_ROOT}/scripts/ci"
   if (( BROKEN > 0 )); then
