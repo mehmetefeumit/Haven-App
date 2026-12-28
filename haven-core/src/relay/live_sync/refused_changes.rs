@@ -1052,6 +1052,120 @@ async fn a_drive_that_ran_out_of_time_goes_on_to_the_circles_it_did_not_reach() 
     assert!(sent() == 4, "the other circle's change was not sent");
 }
 
+/// So does one whose sends were all settled, taken or refused: it did not
+/// reach every circle, whatever became of what it sent.
+#[tokio::test]
+async fn a_drive_that_ran_out_of_time_on_settled_sends_goes_on_too() {
+    for taken in [true, false] {
+        let device = Device::new(true).await;
+        let circles = [Watched::new(), Watched::new()];
+        for (routing, circle) in [[0x5e; 32], [0x5f; 32]].into_iter().zip(&circles) {
+            let group_id = found_at(&device.me, routing, &[&circle.relay], vec![]).await;
+            // Made in a hold that may not send, for the next that may.
+            let mut drive = device.me.host.drive().await.expect("a hold");
+            device.me.host.gate().set(DriveMode::FinishOnly);
+            let asked = drive
+                .send_host_change(SendIntent::SelfUpdate { group_id })
+                .await;
+            drop(drive);
+            assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+        }
+        device.time.pass(Duration::from_mins(5));
+        for circle in &circles {
+            let (time, changes) = (Arc::clone(&device.time), Arc::clone(&circle.changes));
+            circle.relay.on_publish(move |event| {
+                time.pass(Duration::from_mins(2));
+                changes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(event.id);
+                if taken {
+                    Verdict::Keep
+                } else {
+                    Verdict::Refuse("blocked: not here".to_owned())
+                }
+            });
+        }
+        device.processor.set_background_burst(false);
+        let _ = device.processor.for_test().drive_was_requested();
+        device.processor.drive_due().await;
+        let sent = || circles[0].changes().len() + circles[1].changes().len();
+        assert!(sent() == 1, "premise: one circle's change was sent");
+        assert!(
+            device.processor.for_test().drive_was_requested(),
+            "the other circle waits for an unrelated wake"
+        );
+        device.processor.drive_due().await;
+        assert!(sent() == 2, "the other circle's change was not sent");
+    }
+}
+
+/// A drive begun once its burst's time has run out reaches no circle, and asks
+/// for no other to do the same.
+#[tokio::test]
+async fn a_drive_past_its_bursts_end_asks_for_no_other() {
+    let device = Device::new(true).await;
+    device.processor.set_background_burst(true);
+    let ends = device.processor.burst_end(Some(30_000));
+    device.processor.set_burst_end(ends);
+    device.time.pass(Duration::from_secs(31));
+    let _ = device.processor.for_test().drive_was_requested();
+    device.processor.drive_due().await;
+    assert!(!device.processor.for_test().drive_was_requested());
+}
+
+/// A drive in which a relay took a change asks for the next, which makes what
+/// was queued behind it; once nothing is queued no more is asked.
+#[tokio::test]
+async fn changes_queued_behind_one_another_are_made_with_no_other_wake() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(Answer::Takes);
+    device.processor.set_background_burst(false);
+    let peer = device.peer.id();
+    let group_id = device.group.clone();
+    let mut drive = device.me.host.drive().await.expect("a hold");
+    for intent in [
+        SendIntent::RemoveMembers {
+            group_id: group_id.clone(),
+            members: vec![peer.clone()],
+        },
+        SendIntent::SelfUpdate { group_id },
+    ] {
+        let asked = drive.send_host_change(intent).await;
+        assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+    }
+    drop(drive);
+    assert!(device.holds_a_queued_change().await, "premise: queued");
+    let _ = device.processor.for_test().drive_was_requested();
+    device.time.pass(Duration::from_secs(5));
+    device.processor.drive_due().await;
+    device.drives().await;
+    assert!(!device.holds_a_queued_change().await, "one still waits");
+    assert!(!device.processor.for_test().drive_was_requested());
+}
+
+/// A drive that only held a removal back, or whose change every relay
+/// refused, asks for no other: it would do the same again.
+#[tokio::test]
+async fn a_drive_that_sent_nothing_asks_for_no_other() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(REFUSALS[0]);
+    device.processor.set_background_burst(false);
+    let _ = device.processor.for_test().drive_was_requested();
+    device.processor.drive_due().await;
+    let refused = device.changes();
+    assert!(refused.iter().all(|c| c.len() == 1), "premise: refused");
+    assert!(!device.processor.for_test().drive_was_requested());
+
+    device.time.pass(Duration::from_secs(5));
+    device.processor.drive_due().await;
+    assert!(device.changes() == refused, "premise: held back");
+    assert!(!device.processor.for_test().drive_was_requested());
+    assert!(device.processor.for_test().drive_due_in().is_none());
+}
+
 /// While every relay refuses the removal of a member who left, each is
 /// offered it at most seven times in the first hour and twice in each later
 /// one, whatever the device takes in meanwhile, in front and in bursts.

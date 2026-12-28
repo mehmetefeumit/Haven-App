@@ -2098,9 +2098,14 @@ impl EngineProcessor {
                 .saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))
         });
         // The circles the deadline kept this pass from have no hint here, and
-        // the sends that took its time are not due again: the next pass
-        // reaches further.
-        if cut && still_owed {
+        // MDK makes what is queued behind a commit only once it is taken. No
+        // other end of a pass asks: what it held back or left unsent would
+        // end the next the same way.
+        let taken = owed
+            .pending
+            .iter()
+            .any(|made| matches!(made, marmot_session::PendingResolution::Confirmed { .. }));
+        if cut || taken {
             self.request_drive();
         }
     }
@@ -2255,7 +2260,8 @@ impl EngineProcessor {
     /// the pass began in stands, the hold is not cut short and `deadline_ms`
     /// has not come, folding what
     /// each advance hands back into `owed`; returns the circles advanced, and
-    /// whether the deadline came before the rest.
+    /// whether the deadline came before the rest. One already past, as after
+    /// a burst's end, is no pass to go on with: the next would end the same.
     async fn drive_circles(
         &self,
         rx: &mut Receive<'_>,
@@ -2271,7 +2277,7 @@ impl EngineProcessor {
         let mut cut = false;
         for group in groups {
             if clock.now_ms() >= deadline_ms {
-                cut = true;
+                cut = !advanced.is_empty();
                 break;
             }
             let sending = self.in_flight.count();
