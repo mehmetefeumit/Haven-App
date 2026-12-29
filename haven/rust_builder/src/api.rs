@@ -8232,44 +8232,67 @@ impl std::fmt::Debug for LeaveOutcomeFfi {
     }
 }
 
+impl From<haven_core::relay::fanout::LeaveOutcome> for LeaveOutcomeFfi {
+    fn from(outcome: haven_core::relay::fanout::LeaveOutcome) -> Self {
+        use haven_core::relay::fanout::LeaveStatus as L;
+        Self {
+            status: match outcome.status {
+                L::Proposed => LeaveStatusFfi::Proposed,
+                L::Pending => LeaveStatusFfi::Pending,
+                L::Completed => LeaveStatusFfi::Completed,
+                L::NotLeaving => LeaveStatusFfi::NotLeaving,
+            },
+            retry_after_ms: outcome.retry_after_ms,
+            clock_rejected: outcome.clock_rejected.map(Into::into),
+        }
+    }
+}
+
 impl LeaveOutcomeFfi {
-    /// A leave call's answer. An error no variant names is an error only when
-    /// no leave intent stands for the circle afterwards (`intent_stands`):
-    /// while one does, the leave goes on, and the press is told so —
-    /// [`LeaveStatusFfi::Pending`], with no hint — never "failed".
+    /// `status` alone, with no wait named and no relay's word on the clock.
+    const fn bare(status: LeaveStatusFfi) -> Self {
+        Self {
+            status,
+            retry_after_ms: None,
+            clock_rejected: None,
+        }
+    }
+
+    /// The press's answer. One that failed is [`LeaveStatusFfi::Pending`]
+    /// while a leave intent stands for the circle afterwards
+    /// (`intent_stands`), since the leave goes on, and otherwise an error,
+    /// whatever failed: no status may say a leave nobody recorded.
+    fn answer_press(
+        result: Result<haven_core::relay::fanout::LeaveOutcome, haven_core::circle::CircleError>,
+        intent_stands: impl FnOnce() -> bool,
+    ) -> Result<Self, String> {
+        match result {
+            Ok(outcome) => Ok(outcome.into()),
+            Err(_) if intent_stands() => Ok(Self::bare(LeaveStatusFfi::Pending)),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// The carry-on's answer. An error no variant names, and a hold that
+    /// could not be had before the intent was read, are errors only when no
+    /// leave intent stands afterwards (`intent_stands`). The core answers
+    /// `ForegroundOnly` only for a circle it read as being left, and keeps
+    /// the leave.
     fn answer_standing(
         result: Result<haven_core::relay::fanout::LeaveOutcome, haven_core::circle::CircleError>,
         intent_stands: impl FnOnce() -> bool,
     ) -> Result<Self, String> {
-        use haven_core::relay::fanout::LeaveStatus as L;
-        match result {
-            Ok(outcome) => Ok(Self {
-                status: match outcome.status {
-                    L::Proposed => LeaveStatusFfi::Proposed,
-                    L::Pending => LeaveStatusFfi::Pending,
-                    L::Completed => LeaveStatusFfi::Completed,
-                    L::NotLeaving => LeaveStatusFfi::NotLeaving,
-                },
-                retry_after_ms: outcome.retry_after_ms,
-                clock_rejected: outcome.clock_rejected.map(Into::into),
-            }),
-            Err(error) => {
-                use haven_core::circle::CircleError as E;
-                let status = match error {
-                    E::ForegroundOnly => LeaveStatusFfi::ForegroundOnly,
-                    E::AdminSelfDemoteRequired => LeaveStatusFfi::AdminMustStepDown,
-                    E::NotFound(_) => LeaveStatusFfi::CircleNotFound,
-                    E::EngineHeld => LeaveStatusFfi::EngineHeld,
-                    _ if intent_stands() => LeaveStatusFfi::Pending,
-                    other => return Err(other.to_string()),
-                };
-                Ok(Self {
-                    status,
-                    retry_after_ms: None,
-                    clock_rejected: None,
-                })
-            }
-        }
+        use haven_core::circle::CircleError as E;
+        let status = match result {
+            Ok(outcome) => return Ok(outcome.into()),
+            Err(E::ForegroundOnly) => LeaveStatusFfi::ForegroundOnly,
+            Err(E::AdminSelfDemoteRequired) => LeaveStatusFfi::AdminMustStepDown,
+            Err(E::NotFound(_)) => LeaveStatusFfi::CircleNotFound,
+            Err(error) if !intent_stands() => return Err(error.to_string()),
+            Err(E::EngineHeld) => LeaveStatusFfi::EngineHeld,
+            Err(_) => LeaveStatusFfi::Pending,
+        };
+        Ok(Self::bare(status))
     }
 }
 
@@ -8978,19 +9001,33 @@ impl RelayManagerFfi {
             .map_or(LocationPublishFfi::Ended, Into::into)
     }
 
-    /// Leaves the circle: the intent is written first, and from then nothing
-    /// is shared with the circle; the proposal is recorded and driven.
+    /// The user's press of Leave, taken wherever the app is by now: the leave
+    /// is recorded and its first steps made in one hold. From then nothing
+    /// is shared with the circle, and [`Self::resume_leave_driven`] carries
+    /// the leave on.
+    ///
+    /// # Errors
+    ///
+    /// A fixed message when the press failed and no leave of the circle
+    /// stands: the user asks again.
     pub async fn leave_driven(
         &self,
         circle: &CircleManagerFfi,
         mls_group_id: Vec<u8>,
         foreground: bool,
     ) -> Result<LeaveOutcomeFfi, String> {
+        // Not refused by `foreground`, which is read after a wait: the press
+        // landed in front of the user, and their choice is recorded when made
+        // (`docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-CHANGES).
+        let _ = foreground;
         let group = GroupId::from_slice(&mls_group_id);
-        let left = circle.inner.leave_circle_driven(&group, drive_now_ms());
-        LeaveOutcomeFfi::answer_standing(in_front(foreground, left).await, || {
-            leave_intent_stands(circle, &group)
-        })
+        LeaveOutcomeFfi::answer_press(
+            circle
+                .inner
+                .leave_circle_driven(&group, drive_now_ms())
+                .await,
+            || leave_intent_stands(circle, &group),
+        )
     }
 
     /// Carries a leave on: what a start and every drive call for each circle a
