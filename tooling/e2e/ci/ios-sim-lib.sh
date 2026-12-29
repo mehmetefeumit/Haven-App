@@ -352,9 +352,10 @@ _ios_host_load() { uptime | sed 's/.*load averages*: *//'; }
 # 161464269967 lost both tries). So the same question, in the words of
 # flutter_tools' getBuildSettings for `flutter build ios --simulator`, is asked
 # here first, with more time, and again until an answer is quick. That makes
-# the failure rarer and does not rule it out: one job lost both tries right after
-# an answer of 14 s (docs/E2E_TROUBLESHOOTING.md failure mode 36), so a batch
-# makes its first build after the boot without Flutter and does not wait.
+# the failure rarer and does not rule it out: two jobs of 45 lost both tries
+# right after answers of 14 and 16 s (docs/E2E_TROUBLESHOOTING.md failure mode
+# 36), so a batch makes its first build after the boot without Flutter and does
+# not wait.
 # The project must have been configured already (prebuild-ios-app.sh), as it is
 # when Flutter asks. A lane's FLUTTER_XCODE_ARCHS is in the question because
 # Flutter puts it there.

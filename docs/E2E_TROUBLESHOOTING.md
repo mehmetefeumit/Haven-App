@@ -3207,40 +3207,49 @@ Each question may take 120 s, and it asks again until an answer takes at most
 (host load …)`, or `… no answer in N s …`, is one question.
 
 The wait makes the message rarer and does not rule it out. In four Mac runs with
-it (52233607283, 52411703706, 52456968957, 52458163552) the first build after it
-spent these seconds outside Xcode's own step, counted from Flutter's notice
-about Swift Package Manager:
+it (52233607283, 52411703706, 52456968957, 52458163552; the 45 jobs that had
+ended by 2026-12-29, two more were running) the first build after it spent these
+seconds outside Xcode's own step, counted from Flutter's notice about Swift
+Package Manager. `-list` and the device query come before that notice, so of the
+three only the simulator query is in these figures:
 
 | First build after the wait | Seconds |
 |---|---|
-| `flutter build ios --simulator`, 18 jobs | 9, 14, 15, 16, 18, 18, 19, 22, 22, 22, 23, 23, 26, 31, 36, 59, 73, 112 |
-| `flutter test -d <udid>`, nine jobs | 15, 15, 19, 20, 76, 86, 94, 145, and one that lost both tries |
-| Any later build of the last three runs' jobs, 27 | 29 at most |
+| `flutter build ios --simulator`, 33 jobs | 10 to 37 in 27 of them; 56, 59, 73, 112, 170; and one that lost both tries |
+| `flutter test -d <udid>`, 12 jobs | 15, 15, 20, 21, 25, 50, 62, 76, 86, 95, 145; and one that lost both tries |
+| Any later build of these jobs, 69 | 29 at most |
 
-The one that lost both (e2e_profile_ios, job 162287550220 of run 52458163552,
-2026-12-29): in the boot step Xcode gave no answer in 120 s, then answered after
-61 s and after 14 s, at a 1-minute host load of 626, 666 and 576. The `flutter
-test` after it was at its Swift Package Manager notice at 07:29:28 and gave up at
-07:31:34, so everything before the simulator query, `-list` included, took 6 s
-and the two tries the rest. No test had started.
+Two jobs of run 52458163552 lost both, on 2026-12-29, one with each command and
+before any test had started:
 
-Nothing the wait can see would have told that job from the ones that passed. The
-builds of 73, 76, 86, 94, 112 and 145 s followed answers of 10 to 15 s too; the
-load at the last answer was 422 to 753 in the 17 jobs of the last three runs that
-passed; and the build began no sooner after the boot than theirs. So no longer
-wait or stricter answer is supported by what was measured. What Xcode does in the
-time, the logs do not say. `flutter test -d` names the simulator as the
-destination where the wait's question and `flutter build` name any, and it was
-over 60 s in five jobs of nine against two of 18, but its later builds were as
-quick as any other's.
+- e2e_profile_ios (job 162287550220). In the boot step Xcode gave no answer in
+  120 s, then answered after 61 s and after 14 s, at a 1-minute host load of 626,
+  666 and 576. `flutter test` started at 07:27:38 and reached the notice at
+  07:29:28, so `-list` and the device query were in those 110 s. It gave up at
+  07:31:34, 126 s later: the simulator query's two tries and 6 s of other work.
+- The background-publish batch for while-using, live-sync (job 162287550172), in
+  its `Pre-build the iOS app` step. No answer in 135 s, then answers after 51 s
+  and 16 s, at a load of 483, 538 and 546. `flutter build` was at the notice at
+  10:34:43, 72 s after its step began, and gave up at 10:36:53, 130 s later.
+
+Nothing the wait can see would have told those two from the 43 that passed. The
+builds of 62 to 170 s that passed followed answers of 10 to 18 s too, and 25
+builds of at most 60 s followed answers no slower than 16 s; the load at the last
+answer was 375 to 753 in the jobs that passed; and the two reached the notice 300
+and 546 s after the boot, the others 137 to 544 s after it. So no longer wait or
+stricter answer is supported by what was measured. What Xcode does in the time,
+the logs do not say. `flutter test -d` names the simulator as the destination
+where the wait's question and `flutter build` name any, and it was over 60 s in
+six jobs of 12 against four of 33, but its later builds were as quick as any
+other's.
 
 **So the batches do not ask under Flutter's limit while the host is slow**
 (since 2026-12-29). `e2e-ios-batches.yml` configures the app before the boot,
 where that query took 22 s at most in 259 builds. After the boot it makes the
 cold build with `xcodebuild` itself (`prebuild-ios-app.sh --build-only`), which
 nothing cuts short but the step's cap. Flutter asks next in the first lane, with
-a whole build done since the boot: the row "second after the boot" above, and 24 s
-at most in the 11 such builds that the last three runs' batches made. The batches
+a whole build done since the boot: the row "second after the boot" above, and 20 s
+at most in the 14 such builds that these runs' batches made. The batches
 therefore boot with `no-flutter-build` and do not wait. The old jobs still do,
 and can still end in this message.
 
