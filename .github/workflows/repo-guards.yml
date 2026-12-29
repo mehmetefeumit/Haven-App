@@ -439,6 +439,10 @@
 #     MDK's audit-trail recorder writes raw group ids and relay URLs; no Haven
 #     source may name one or any of its install paths.
 #
+#   No interim bridge answer          scripts/ci/check_no_interim_ffi_mapping.sh
+#     A bridge call whose exported surface has no word for what the core says
+#     carries a marker until the bridge is regenerated; red while one is left.
+#
 #   No subscription on the publish client
 #                                     scripts/ci/check_publish_client_no_subscription.sh
 #     The durable fanout runs MDK's relay client over Haven's publish client,
@@ -1661,6 +1665,14 @@ jobs:
       - name: Forensic recorder guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_no_forensic_recorder.sh --self-test
+
+      - name: No interim bridge answer
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_no_interim_ffi_mapping.sh
+
+      - name: Interim bridge answer guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_no_interim_ffi_mapping.sh --self-test
 
       - name: No subscription on the publish client
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
