@@ -783,6 +783,12 @@ A machine GitHub takes away in good order leaves another shape: a `failure` job
 whose log holds a runner-written shutdown-signal line, then `The operation was
 canceled.`, with every later step `cancelled` or `skipped` (run 32672237999).
 
+A job that never got a machine is a third shape: `cancelled`, no steps and no
+runner name, with the annotation "The job was not acquired by Runner of type
+hosted even after multiple attempts". Job 162477175302 waited two hours for a
+Mac and ended so (run 52517171038). Nothing of it ran: re-run it once the run is
+over.
+
 **Do not read it as a lane defect, and do not tune the lane for it.** In run
 32622119290 the lane that died builds ONE APK; `e2e_integration`, which builds
 SEVEN through the same `build-integration-apks.sh` on the same runner image,

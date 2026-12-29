@@ -1125,6 +1125,21 @@ Every iOS lane is a row of a batch and runs once per run, and `ios-build` is the
 
 **Parity (C.6).** The old jobs may go only once it is shown, so this change is written ahead of the evidence and merged after it: five consecutive green main runs with both paths, the diff of every oracle and scan call, and the red drill of each lane class and of `ios-build`. Of the second, the self-test's comparison named above covers each lane's oracles and sinks; a runner's own scans are one script on both paths, given the environment and arguments just compared.
 
+**The red drills (C.6, part 3), 2026-12-29.** Two throwaway branches over `eda7034b` and the batches' own cold build (`3afcc05a`), never merged and never a pull request: run 52517171038 broke every lane and `ios-build`, run 52508023537 the core lanes a second way, since a failed drive skips the wire oracles on both paths. All 20 Mac jobs were red, and in every lane the old job and the batch for the same planted reason.
+
+| Lane | Planted | Red on both paths |
+|---|---|---|
+| ios-core-poll | the end marker is not printed; then a kind Haven never publishes, and no plane checker once the drive has passed | the missing `INV-ui` and the scan's floor (rc 4); then kind 10063 on the wire (rc 1), the plane oracle that could not run (rc 3), the correlation's floor (rc 4) |
+| ios-bg-mirror | the app mirrors the opposite of its catch-up flag | the test's assertion |
+| ios-core-live | the canary coordinate in the proxy's log; then the journal's second half cut off | the scan's leak; then the wire oracle's missing sentinel (rc 4) |
+| ios-auth-tier, ios-bg-publish-always-live-sync | the blue bar asked for under a confirmed Always; the canary in the relay's log | the indicator's assertion; the scan's leak |
+| ios-bg-publish-when-in-use-live-sync and -poll | a pause stops the publishing; the canary in the relay's log | the paused-publish assertion; the scan's leak |
+| ios-real-gps | the peer's proof is not reported; the relay's log is gone | the missing `[b4] PEER_DECRYPT_MATCH`; the scan that could not see (rc 3) |
+| ios-profile-sharing | the end marker is not printed; the canary in the relay's log | the missing `PROFILE-peer`; the scan's leak |
+| `ios-build` | a tracer string of SQLCipher's in the app; an error only `cargo check` for the Mac meets | both, in one job; in the old build job and the old Apple cross-check, one each |
+
+Not broken on a Mac, and held by the scripts' self-tests alone: the MLS-id finding of the correlation, a canary on the wire, the proxy's sidecar check, a leak in the unified-log exports or the transcript, the background-publish phases after the first pause, the auth tier's while-using run, `ios-build`'s pins, SDK floor and `aarch64-apple-ios` check, the profile build's two-architecture check, and the infrastructure outcomes. The old real-GPS job (162477175302) got no Mac in two hours and was cancelled by GitHub (failure mode 10); its one re-run (162555777962) is the result above.
+
 **The rename (2026-12-29).** The batch workflow left its temporary name for `e2e-ios.yml`, and what names the file followed: its seven callers, `lane_render.sh`, `ios-batch.sh`, the guards' constants and exemptions, the six `#workflow=` citations, comments and documents. Nothing any run does changed. As on Android (§8.11), the display names stay, since a release reads its required jobs by them, and the records of the first file say it is deleted. `check_logscan_wired_everywhere.sh`'s self-test had an invented lane in a file of that name, which its rule for the batch workflow would now have judged; the invented file has another name.
 
 **Only CI can show** that `ci.yml` without the old callers runs through and that a release gate over such a run reads its 18 jobs.
