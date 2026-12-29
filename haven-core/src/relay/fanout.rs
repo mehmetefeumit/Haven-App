@@ -5473,7 +5473,8 @@ mod tests {
     }
 
     /// A drive's maintenance pass that makes a `KeyPackage` current says so,
-    /// once.
+    /// once; one of a store without a slot makes none and names no wake for
+    /// it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_package_a_drive_makes_current_is_told_once() {
         let alice = Party::open();
@@ -5485,6 +5486,8 @@ mod tests {
         let (state, rows) = (a_state(), Rows::default());
         let p = publishing(&alice, &state, &rows);
         let mut d = alice.host.drive().await.expect("a hold");
+        let slotless = p.resume(&mut d).await;
+        assert_eq!(slotless.maintenance_after_ms, None, "a wake for nothing");
         let read = crate::nostr::mls::SlotRead {
             provision: Some(crate::nostr::mls::mint_slot_id()),
             ..crate::nostr::mls::SlotRead::default()

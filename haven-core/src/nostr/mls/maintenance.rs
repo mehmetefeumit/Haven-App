@@ -34,6 +34,7 @@ use super::key_packages::{self, KeyPackageState, SlotRead};
 use super::receive::ReceiveState;
 use super::types::{AccountDeviceEffects, EpochState, GroupId, MessageId, SendIntent};
 use crate::nostr::error::NostrError;
+use crate::relay::runtime_transport::naming_no_key_package_relay;
 
 /// How long after a run owed work, and a stored time that run saw, are tried
 /// again: MDK's worker's spacing.
@@ -326,10 +327,11 @@ impl SessionHost {
     }
 
     /// How long until a pass has work, from the runtime's own schedule; `None`
-    /// when nothing is scheduled. Arms no timer. A hold that may not send
-    /// counts as a run, as MDK's worker counts a gated one, so a timer armed
-    /// from this never fires back to back; one is armed only where a hold can
-    /// make a pass.
+    /// when nothing is scheduled, as no first `KeyPackage` is before a tick
+    /// gives the store a slot. Arms no timer. A hold that may not send counts
+    /// as a run, as MDK's worker counts a gated one, so a timer armed from
+    /// this never fires back to back; one is armed only where a hold can make
+    /// a pass.
     pub async fn maintenance_wait_ms(&self, state: &ReceiveState) -> Option<u64> {
         let rt = self.reading().await.ok()?;
         self.wait_ms(&*rt, state)
@@ -340,7 +342,7 @@ impl SessionHost {
         let groups = rt.live_group_ids().ok()?;
         let now = rt.wall_clock_now();
         let spaced = self.spaced(state, &groups, now);
-        let due = due_or_owed(rt.maintenance_due(&held_until(&spaced.held)));
+        let due = maintenance_due_of(rt, &spaced.held);
         let wait = self.wait(due, now, &spaced)?;
         Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
     }
@@ -554,6 +556,22 @@ fn due_or_owed(read: AccountResult<MaintenanceDue>) -> MaintenanceDue {
     })
 }
 
+/// When the runtime next has work, `held` having none of their own.
+///
+/// It counts a package to make for any account with an own relay; a store
+/// without a slot is one no pass makes any for, so no such wake is owed it
+/// (tracker `T-KP-FIRST-CLOCK`). Whatever else is owed is still counted.
+fn maintenance_due_of(rt: &dyn RuntimeReads, held: &[GroupId]) -> MaintenanceDue {
+    let held = held_until(held);
+    let read = || rt.maintenance_due(&held);
+    let slotless = key_package_state_of(rt).is_ok_and(|state| state.slot.is_none());
+    due_or_owed(if slotless {
+        naming_no_key_package_relay(read)
+    } else {
+        read()
+    })
+}
+
 /// How long from `now` and `uptime` until `due` gives a pass work, as MDK's
 /// worker plans its runs: owed work, and a stored time `last` already saw,
 /// once [`OWED_RETRY`] has passed since `last`; a stored time stored since,
@@ -736,7 +754,7 @@ impl Drive<'_> {
 
     /// Whether the runtime has work at `now` ([`SessionHost::wait`]).
     fn pass_due(&self, spaced: &Spaced, now: Timestamp) -> bool {
-        let due = due_or_owed(self.maintenance_due(&held_until(&spaced.held)));
+        let due = maintenance_due_of(&***self, &spaced.held);
         self.host().wait(due, now, spaced) == Some(Duration::ZERO)
     }
 
@@ -1253,6 +1271,27 @@ mod tests {
         foreground_pass(&party, &state).await;
         assert_eq!(retained(record(&party).await), 0, "kept past its grace");
         assert_eq!(bundles(&party), held - 1, "its private material is kept");
+    }
+
+    /// A store with an own relay and no slot is owed no wake: no pass makes a
+    /// package for it. Given a slot, it is owed one at once, and the pass
+    /// publishes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_maintenance_wake_is_named_without_a_key_package_slot() {
+        let hands = Hands::new();
+        let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+        publishing_to(&party, &[&relay]);
+        for _ in 0..2 {
+            assert_eq!(party.host.maintenance_wait_ms(&state).await, None);
+            foreground_pass(&party, &state).await;
+            hands.uptime.advance(OWED_RETRY);
+        }
+        assert_eq!(relay.offers(), 0);
+
+        provisioned(&party).await;
+        assert_eq!(party.host.maintenance_wait_ms(&state).await, Some(0));
+        foreground_pass(&party, &state).await;
+        assert_eq!(key_packages_on(&relay).len(), 1);
     }
 
     /// A hold of each plane that may not send.

@@ -1986,11 +1986,23 @@ impl Inboxes {
 /// The founder's device, or one invited to the circle, in front of its user
 /// with nothing of its own left to do.
 async fn in_front_with_nothing_due(founder: bool) -> Device {
+    in_front(founder, true).await
+}
+
+/// [`in_front_with_nothing_due`], its own `KeyPackage` published, or with own
+/// relays and no slot to publish one in.
+async fn in_front(founder: bool, published: bool) -> Device {
     let device = Device::new(founder).await;
     device.manager.keep_circle_for_test(&device.group, CIRCLE);
     device.me.host.mark_caught_up(&device.group);
     device.relays_answer(Answer::Takes);
-    let _own = key_package(&device.me, &ScriptedRelay::start()).await;
+    let own = ScriptedRelay::start();
+    if published {
+        let _own = key_package(&device.me, &own).await;
+    } else {
+        let routing = device.me.host.routing();
+        routing.set_own(endpoints(&[&own]), endpoints(&[&own]));
+    }
     device.processor.set_background_burst(false);
     device.processor.drive_due().await;
     device.drives().await;
@@ -2076,11 +2088,21 @@ async fn an_invitation_reaches_the_inbox_relay_that_missed_it_with_no_other_wake
 }
 
 /// An inbox relay that never takes the invitation is asked as seldom as MDK
-/// asks it, and the drives made for it stay few.
+/// asks it, and the drives made for it stay few, whether or not the device
+/// has a slot to publish a `KeyPackage` in.
 #[tokio::test]
 async fn an_inbox_relay_that_never_takes_an_invitation_wakes_the_session_seldom() {
+    for published in [true, false] {
+        asked_seldom(published).await;
+    }
+}
+
+async fn asked_seldom(published: bool) {
     let inboxes = Inboxes::new();
-    let device = has_invited(&inboxes, false).await;
+    let device = in_front(true, published).await;
+    let slot = device.me.host.key_package_state().await.expect("read").slot;
+    assert_eq!(slot.is_some(), published, "premise");
+    invites(&device, &inboxes, false).await;
     let mut hours = Vec::new();
     for _ in 0..3 {
         let before = inboxes.second.offers();

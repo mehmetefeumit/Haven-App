@@ -22,6 +22,7 @@
 //! `OK` text is read once, by [`read_ok`], and dropped there, and every reason
 //! handed to MDK is one of this module's fixed strings (Security Rule 15).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2036,12 +2037,35 @@ impl HavenRouting {
     }
 }
 
+thread_local! {
+    /// Set while [`naming_no_key_package_relay`] runs on this thread.
+    static NO_KEY_PACKAGE_RELAY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `read` answers of an account with no `KeyPackage` relay, though the
+/// lists name some: on this thread alone, so what another thread reads
+/// meanwhile stands.
+pub(crate) fn naming_no_key_package_relay<T>(read: impl FnOnce() -> T) -> T {
+    struct Named;
+    impl Drop for Named {
+        fn drop(&mut self) {
+            NO_KEY_PACKAGE_RELAY.set(false);
+        }
+    }
+    NO_KEY_PACKAGE_RELAY.set(true);
+    let _named = Named;
+    read()
+}
+
 impl TransportRoutingPolicy for HavenRouting {
     fn local_inbox_endpoints(&self) -> Vec<TransportEndpoint> {
         own(&self.read().own_inbox)
     }
 
     fn key_package_endpoints(&self) -> Vec<TransportEndpoint> {
+        if NO_KEY_PACKAGE_RELAY.get() {
+            return Vec::new();
+        }
         own(&self.read().own_key_package)
     }
 
@@ -3033,6 +3057,33 @@ mod tests {
         assert_eq!(refused.kind, TransportEndpointFailureKind::TerminalRejected);
         let tally = rig.gate.take_tally();
         assert!(tally.refused && tally.clock.is_none());
+    }
+
+    /// The own `KeyPackage` relays are left out for the read asked to leave
+    /// them out alone: not for another thread meanwhile, and not after it,
+    /// though it panicked.
+    #[test]
+    fn a_read_naming_no_key_package_relay_changes_no_other() {
+        let rig = rig();
+        let own = endpoints(&["wss://relay.example"]);
+        rig.routing.set_own(own.clone(), own.clone());
+        let named = || rig.routing.key_package_endpoints();
+
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            naming_no_key_package_relay(|| {
+                assert!(named().is_empty());
+                assert_eq!(rig.routing.local_inbox_endpoints(), own);
+                let beside = std::thread::scope(|scope| scope.spawn(named).join());
+                assert_eq!(beside.expect("read"), own);
+                std::panic::resume_unwind(Box::new("the read ends here"));
+            });
+        }));
+
+        assert_eq!(
+            ended.expect_err("premise: it panicked").downcast_ref(),
+            Some(&"the read ends here")
+        );
+        assert_eq!(named(), own);
     }
 
     /// A `KeyPackage` refused for its stamp is told by its own id and never in
