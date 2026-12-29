@@ -74,7 +74,7 @@ use super::url_norm::may_dial;
 pub enum DriveMode {
     /// Everything: what the engine stages is sent, the user's queue is drained
     /// and Welcomes are delivered. For a caller that knows the app is in front
-    /// of its user.
+    /// of its user, and for a press of Leave wherever the app is by then.
     Full,
     /// Finishes what was begun and begins nothing: for a caller the operating
     /// system may end at any moment — a background burst, a session nobody
