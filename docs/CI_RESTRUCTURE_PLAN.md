@@ -289,7 +289,8 @@ verdict        every ci.yml job green, and the lane ids equal the pinned list
 - Between lanes the simulator is reset and the reset is verified (app removed,
   privacy grants, location, keychain); each lane's logs are scanned against
   its own needles before the next lane starts.
-- `ios-build` merges the iOS device build and the Apple cross-check.
+- `ios-build` merges the iOS device build and the Apple cross-check (built
+  beside the two old jobs, §8.15).
 - The bg-mirror target runs once instead of twice: both runs compile the same
   defines and assert the same things (confirmed by two reviewers).
 - **This layer cannot be made much smaller by structure alone** (§6).
@@ -537,7 +538,7 @@ Appendix C.6.
 | 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
 | 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
-| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner and all its batches built beside the old jobs, §8.12 to §8.14) | L |
+| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner, all its batches and `ios-build` built beside the old jobs, §8.12 to §8.15) | L |
 | 6 Scheduled / manual | nightly calls the reusables with a filter (its Android half built, §8.10); delete `e2e-live-sync.yml` | S |
 | Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
 
@@ -880,7 +881,7 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 **What the mirror lane does differently.** It runs once a run, not twice (B.1(i)). It has no recorder, so its logs are scanned with the host's needles alone; the old job scanned them with the core lane's too, and here nothing of that lane is left for them to find. Its transcript is no longer read beside the core lane's, so it carries its own floor of 4 lines, as the real-GPS, auth-tier and background-publish lanes do. And the target now loads the Rust library: the scan requires a line of Haven's Rust and of its Swift in each lane's window of the simulator's log, and the old job's window had them from the core drive.
 
-**What a batch shares, and what it costs meanwhile.** The poll and the live-sync lane compile different defines, and `flutter test` builds for its own target each time, so no lane reuses another's app. The three share one setup, one build of the tools, one cold build and one boot; each still pays its own incremental rebuild. Estimates from the medians of §3.1's second measurement: the batch takes 65–80 macOS-minutes; beside the two old jobs it adds that to every run, 15–18 % on 447. Once they go (93.5 minutes), a run is 14–28 minutes shorter: 22–25 for the shared part and 4–7 for the second mirror run, less the resets and the servers' own build. It has no cargo cache: the old job's cannot be read under another job's name, a hit saves 90 s, and the store is over its size.
+**What a batch shares, and what it costs meanwhile.** The poll and the live-sync lane compile different defines, and `flutter test` builds for its own target each time, so no lane reuses another's app. The three share one setup, one build of the tools, one cold build and one boot; each still pays its own incremental rebuild. Estimates from the medians of §3.1's second measurement: the batch takes 65–80 macOS-minutes; beside the two old jobs it adds that to every run, 15–18 % on 447. Once they go (93.5 minutes), a run is 14–28 minutes shorter: 22–25 for the shared part and 4–7 for the second mirror run, less the resets and the servers' own build. It has no cargo cache: the old job's cannot be read under another job's name, a hit saves 90 s, and the store is over its size (measured for all batches in §8.15).
 
 **Guards (B.6).** `lane_render.sh` renders both templates, one job per batch, each slot's environment, commands, caps, oracles and scan written in, and fails when the workflow is missing or renders no batch. `render` refuses the workflow unless everything from the first slot on is exactly the text it knows, so a `||`, a `continue-on-error`, a weaker `if:` or another upload path is red. The rendering is what `check_e2e_step_timeout_ordering.sh`, `check_e2e_lane_budget.sh`, `check_wire_oracle_lane_reachable.sh` and `check_logscan_wired_everywhere.sh` judge; the last has a rule for it, (l): every drive is followed by the scan of its own lane before the next one starts. `HAVEN_LIVE_SYNC` is required in every row. The six `#workflow=e2e-ios.yml` citations and the SQLCipher stimulus check stay on the old file; they move at the rename.
 
@@ -901,7 +902,7 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 **Only CI can still show** that `log show --start` cuts the window to the second (the unfiltered export is cut at its cap, so its first line is hours of output later than the start, and the filtered one has no line of an app that was not running yet); that a planned step cap really ends a step (none was reached); how a batch reads when a lane is red or a simulator is lost; and whether the times above are typical, since one run is one sample.
 
-**Not in this step:** `ios-location` (§8.13), `ios-profile` and the background-publish legs (§8.14), `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+**Not in this step:** `ios-location` (§8.13), `ios-profile` and the background-publish legs (§8.14), `ios-build` (§8.15), E1 and E2, the ledger file, and parity's red drill.
 
 ### 8.13 Phase 5, step 2 as built: `ios-location` (2026-12-28)
 
@@ -939,7 +940,7 @@ Run 52285499371 drove the batch with the new reset, alone on one Mac: the reset 
 
 **Still open:** what `reset all` does to permissions other than location. If the store moves or changes its form, every lane of both batches is red and undriven, and names it; that is the instrument's fault and no lane's.
 
-**Not in this step:** `ios-profile` and the background-publish legs (§8.14), `ios-build`, E1 and E2, the ledger file, and parity's red drill.
+**Not in this step:** `ios-profile` and the background-publish legs (§8.14), `ios-build` (§8.15), E1 and E2, the ledger file, and parity's red drill.
 
 ### 8.14 Phase 5, step 3 as built: `ios-profile` and the background-publish legs (2026-12-28)
 
@@ -983,7 +984,43 @@ They stay four jobs. The profile lane is alone because a release will require it
 
 **Only a Mac can show** what is still open: the other two legs; a run where iOS reclaims the app in P3's window, since here it survived and none of the four verdicts was called for; what the system says of the app in the leg's log, which was scanned clean but is uploaded only from a red run; and how far the times above vary.
 
-**Not in this step:** `ios-build`, E2, the ledger file, two background-publish legs in one job (B.1(vi)), and parity's red drill.
+**Not in this step:** `ios-build` (§8.15), E2, the ledger file, two background-publish legs in one job (B.1(vi)), and parity's red drill.
+
+### 8.15 Phase 5, step 4 as built: `ios-build`, and the shared cargo cache not built (2026-12-29)
+
+One macOS job, `ios-build` in `.github/workflows/ios-build.yml`, runs what `build-check.yml`'s `ios` and `cross-check.yml`'s `apple` run (B.5, owner decision D4). Both old jobs are unchanged and run beside it until parity. It gates no release: a release still requires `Cross-Platform Compile / Apple (macOS + iOS)` (`check_ci_verdict.sh`), and that name moves in the change that deletes the old jobs, not before.
+
+| Item | Built | Differs from Appendix B, and why |
+|---|---|---|
+| Commands | The device build and its three checks (native pins, SDK floor, SQLCipher's logger), then `cargo check` for `aarch64-apple-darwin` and `aarch64-apple-ios`, each as in its old job. Every step of the build is unconditional; the two `cargo check` steps run whatever became of the steps before them, because the two proofs were independent as two jobs | B.2 and B.5 do not name the native-pins check, which is newer than they are |
+| Configuration pass | `flutter build ios --debug --no-codesign --config-only` under `retry_on_network_failure.sh`, a step of its own before the build. It is where `pod install` and the Swift packages meet the network; the build itself is still tried once | — |
+| `needs:` | `[rust, guards, flutter]`, as every iOS-only job. Dropping `gradle-deps` is right: the job runs no Gradle, and `build-check.yml` waits for it only for its Android jobs | — |
+| Cargo cache | `shared-key: cross-apple-xcode27-apple`, the name rust-cache gives the entry of the old `apple` job, whose workspaces and toolchain are the same. So nothing is added to the store. On `main` both jobs try to save it, and the later one logs that it could not, as the second Android core lane does today | A key of its own would have been one more entry of 0.5 GB |
+| Cap | 60 minutes, twice the sum of the slowest green runs of the two old jobs (11.9 and 17.9) | — |
+| Old and new compared | `check_ios_build_matches_old_jobs.sh` derives the whole of `ios-build.yml`, comments aside, from the live text of the two old jobs and compares it: any step, flag, condition, environment or runner that is in one place only is red, whichever file it was changed in | Used instead of a frozen hash (`check_migrating_lanes_frozen.sh`), which holds whole files: these two also hold the Windows and Android jobs, which stay |
+| Guards | G9 (SDK floor) reads this file as it reads `build-check.yml`, with five mutations more, one of them of G10; G10's test for a job that builds for iOS (`flutter build ios`, `aarch64-apple-ios`) was read against it and matches. `check_live_sync_define_declared.sh` lists the file among those that build the shipped default. The Flutter pin, the pinned actions and `verdict` hold it without a change | — |
+
+**Minutes.** In main runs 52219993693 and 52340883683 and in pull request 242's run 52312481657 the two old jobs took 17.8, 18.6 and 15.2 minutes together. What the merge saves of that is one setup, about 20 s, and on `main` one cache save, about 23 s: less than B.5's estimate of 3 minutes. Its worth is the Mac slot. Until the old jobs go it adds 15 to 19 macOS-minutes to every run.
+
+**How much parity it needs.** §5 asks for five green main runs side by side. That stands, but the commands are held equal by the guard, so what a Mac can add is only that they work in one job: the first green run shows that, and a red drill (a failed `cargo check` and a failed probe, each turning the job red) shows the rest. Further runs beside the old jobs would show the same text running again.
+
+**Goes with the old jobs:** `ios` in `build-check.yml` and `apple` in `cross-check.yml`, whose other jobs stay; `check_ios_build_matches_old_jobs.sh` (a `retired` line in `guards.manifest`); G9's reading of `build-check.yml` with its three mutations; and the release's required name, which becomes `iOS Build / Device build and Apple cross-check`, with `ios-build.yml` added to `GATE_WORKFLOWS`. The two `enforce-elsewhere` lines of `check_ios_app_sdk.sh` and `check_ios_native_pinned.py` move to `ios-build.yml`. The old `apple` job starts at once and this one waits for the static checks, so the gate then hears of it later.
+
+**One cargo cache for the simulator batches: measured, not built.** The question was whether one key shared by the six batches would shorten their cold build. Read from the logs of the three runs above (decimal units):
+
+| Asked | Measured |
+|---|---|
+| Does the kind of entry the old lanes have shorten it? | No. It holds the scanner's and the relay's builds and the crate downloads, about 371 MB, and nothing of the app's Rust, which cargokit builds in Xcode's own directory. Pre-build with the entry and without, by run: 853 s against 783 to 1173, 533 against 536 to 1187, 629 against 485 to 681 (lanes for arm64 alone). It saves the 80 to 90 s of tool builds, as §8.12 says |
+| What could an entry with cargokit's own directory save (E2)? | At most the crates that are not Haven's: done after 216 s in E1's arm64 job. The five arm64 batches took 995 to 1387 s for that build, so 16 to 22 %, or 18 minutes a run if every batch found the entry, before its restore. Built beside a simulator the same crates may take longer than 216 s, which was not measured. Haven's own crates and the link are built again in any case |
+| Its size | 468 MB for arm64, compressed; 0.84 GB with the tools |
+| Can the batch for two architectures share it? | It can read it, and would find its arm64 half (281 s of its build) but not the x86_64 one (192 s). rust-cache does not add to an entry it found, so the half that is there is that of whichever batch saved first; if that is the profile batch, every batch loads both halves, a size not measured |
+| Would the entry be there? | Mostly not. The two main runs saved 17.6 and 17.8 GB into the 10 GB store, 8.5 and 14.4 GB of it before their first simulator lane looked. Of 33 Mac jobs in the three runs 5 found their entry: 2 of them because a twin with the same key had saved it about two hours earlier in the same run, 3 in the pull request's run, saved by that day's main run at 06:00 or later. What it had saved from 05:10 to 05:39 was gone |
+
+So it is not built. It would add 0.5 to 0.8 GB to a store that a main run fills nearly twice, where `haven-core`'s 1.0 GB, which the job every lane waits for would use, was missing in all three runs; and it is unproven that cargo accepts such a directory after a restore. The entries of the old iOS lanes (7, 2.6 GB) and the old Android ones (14, 4.4 GB) go with their workflows. A main run then still saves about 10.8 GB. E2 is worth its trial once that is clearly under 10; the trial is a Mac job that restores the directory and shows how many crates cargo builds again.
+
+**Only a Mac can show** that the configuration pass and then the build pass in this job, that the cross-check passes after them on the same machine, that the job finds the entry `apple` saved, and what it takes.
+
+**Not in this step:** E2, the ledger file, two background-publish legs in one job (B.1(vi)), and parity's red drill.
 
 ## 9. Measures of success
 
@@ -1688,7 +1725,7 @@ Shared host paths that collide when two lanes share a job, and the fix:
 
 | Job (static caller) | Lanes, in order | Est. min | Job cap |
 |---|---|---|---|
-| `ios-build` | device debug build + SDK floor + SQLCipher probe + `cargo check` darwin & ios | ~16 | 60 |
+| `ios-build` (built, §8.15) | device debug build + native pins + SDK floor + SQLCipher probe + `cargo check` darwin & ios | ~16 | 60 |
 | `launch-gate-ios` | unchanged | 49.5 (median) | 360 |
 | `ios-profile` | profile | 43 (median) | 135 |
 | `ios-core` | core-poll → mirror → core-live | ~72–84 | 325 |
@@ -1779,7 +1816,9 @@ Today's iOS gate jobs (`check_ci_verdict.sh:59-81`): `Cross-Platform Compile / A
 
 ## B.5 The merged build-only job
 
-build-check `ios` proves: shipped-default device build compiles (`flutter build ios --debug --no-codesign`, intent token `HAVEN_LIVE_SYNC-INTENT: production-default`), SDK floor from the bundle (G9), SQLCipher logger absent from the device artifact. cross-check `apple` proves `cargo check` of `rust_builder` for `aarch64-apple-darwin` (the only darwin compile anywhere) and `aarch64-apple-ios`. The merged job runs **all of those commands unchanged**, in one job, sharing checkout/Xcode/Rust/cache setup (the two target dirs differ, so no compile is shared; saving ≈ setup only, ~3 min, plus a slot). Also fixes the inventory's gap: wrap the config pass in `retry_on_network_failure.sh` as `prebuild-ios-app.sh:44` does. G9 must be re-pointed at the new file/job; G10 (same runner label and Xcode as TestFlight) holds by construction but its job-detection predicate must be re-read against the new files — **not verified here**. The job no longer `needs: gradle-deps` (today a Gradle-deps failure skips an iOS build that never used it).
+**Built 2026-12-29 beside the two old jobs; §8.15 has what differs.**
+
+build-check `ios` proves: shipped-default device build compiles (`flutter build ios --debug --no-codesign`, intent token `HAVEN_LIVE_SYNC-INTENT: production-default`), SDK floor from the bundle (G9), SQLCipher logger absent from the device artifact. cross-check `apple` proves `cargo check` of `rust_builder` for `aarch64-apple-darwin` (the only darwin compile anywhere) and `aarch64-apple-ios`. The merged job runs **all of those commands unchanged**, in one job, sharing checkout/Xcode/Rust/cache setup (the two target dirs differ, so no compile is shared; saving ≈ setup only, ~3 min estimated, under one measured, §8.15, plus a slot). Also fixes the inventory's gap: wrap the config pass in `retry_on_network_failure.sh` as `prebuild-ios-app.sh:44` does. G9 must be re-pointed at the new file/job; G10 (same runner label and Xcode as TestFlight) holds by construction but its job-detection predicate must be re-read against the new files (done, §8.15). The job no longer `needs: gradle-deps` (today a Gradle-deps failure skips an iOS build that never used it).
 
 ## B.6 Guard migration (no invariant dropped)
 
@@ -1793,7 +1832,7 @@ build-check `ios` proves: shipped-default device build compiles (`flutter build 
 | `check_wire_oracle_lane_reachable.sh` | proxy start, port 7788, oracle after proxy and drive, one sentinel binding, stop under always | **Re-pointed** to follow `ios-batch.sh` + the manifest's `oracles` field; `KNOWN_UNWIRED_LANES` keys become lane ids |
 | `privacy_invariants.json` `#workflow=e2e-ios.yml` (6 citations: scan-logs ×4, wire-journal, wire-planes) | cited oracle really runs on the PR path | **Citation unchanged** (the batch workflow keeps the name `e2e-ios.yml`); rule 6 takes the definition of A.5 row 12, applied to each slot's `finish` step and `ios-batch.sh --list-oracles` |
 | `check_live_sync_define_declared.sh` | every app build declares `HAVEN_LIVE_SYNC` | **By construction**: the manifest schema requires `live_sync` per lane; `prebuild-ios-app.sh` already refuses an unset value (`:34-37`) |
-| G9 / G10 | SDK floor on the device build; runner/Xcode parity | G9 re-pointed; G10 see B.5 |
+| G9 / G10 | SDK floor on the device build; runner/Xcode parity | G9 reads the new job beside the old one, and is re-pointed when that goes; G10 finds it as it stands (§8.15) |
 
 ## B.7 Experiments (not assumed by the arithmetic above)
 
@@ -1822,7 +1861,7 @@ The rule was fixed before the run: adopt if cargo's x86_64 pass takes at least 1
 - *What keeps x86_64.* `e2e_profile_ios` still builds both, and a step after its pre-build fails unless the Rust static library, the framework linked from it and the app's `Runner` and `Runner.debug.dylib` each hold both (`lipo -archs`). It is the only place left that compiles or links `x86_64-apple-ios`: `cross-check.yml` checks `aarch64-apple-darwin` and `aarch64-apple-ios`, and build-check, the launch gate and TestFlight are arm64. The manual `e2e-live-sync.yml` runs `e2e-ios.yml` without the profile lane, so it no longer compiles x86_64, while every `ci.yml` run does; it goes with that workflow in phase 6. It is the profile lane because a release requires that one and no other simulator E2E lane (B.4). The slice is compiled, never run, as before.
 - *What holds it.* `check_ios_simulator_arch.sh`: exactly one simulator lane builds both, it is the profile one, it runs that step, and the variable is `arm64` and nothing else everywhere else, a batch judged as it runs. The profile batch (§8.14) is held to the same until it replaces the old job.
 
-**E2 has not been tried.** In the arm64-only job the crates that are not Haven's were done after 216 s and compress to 468 MB, within the bounds set for trying it (at least 180 s, at most 700 MB); whether one main run's saves would then fit the 10 GB store is not measured.
+**E2 has not been tried.** In the arm64-only job the crates that are not Haven's were done after 216 s and compress to 468 MB, within the bounds set for trying it (at least 180 s, at most 700 MB). But one main run's saves do not fit the 10 GB store even without it: two saved 17.6 and 17.8 GB, and about 10.8 GB would be left once the old lanes' entries go. So it waits for that (§8.15).
 
 ## B.8 Reliability: each observed signature
 
@@ -1856,7 +1895,6 @@ The plan itself adds no retry. The two D3 candidates above both require evidence
 - `xcrun simctl privacy … reset all` on Xcode 27: it does not do what its help says. Without an app's id it leaves every location answer (§8.13), so the reset names the app, and its verification step, which found this, stays. `location clear` can be seen only to exit 0.
 - Whether a leftover grant survives an uninstall: a location answer does not (§8.13); no other permission was measured.
 - cargokit cache-ability (E2).
-- G10's job-detection predicate was not read line by line against the new files.
 - The fixed part and the incremental rebuild come from one green run, two failure logs and `prebuild-ios-app.sh:10-17`; the totals are ranges for that reason.
 - `simctl keychain reset` on Xcode 27, and whether `always()` steps run after a job-level timeout.
 - `steps.plan.outputs.*` in a step's `timeout-minutes` / `with:` is standard expression evaluation at step start, but must be confirmed for `nick-fields/retry`'s numeric inputs (`fromJSON` used for that reason).

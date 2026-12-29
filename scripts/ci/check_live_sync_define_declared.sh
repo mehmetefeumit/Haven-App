@@ -43,10 +43,10 @@
 #
 # # The production-default intent token
 #
-# build-check.yml and release-build.yml deliberately pass NO define, because
-# they build the artifact that SHIPS, and the shipped artifact's receive path
-# has to come from `defaultValue` — that const is the documented one-line
-# rollback lever (docs/M11_ROLLOUT.md §8, pinned by check 14b of
+# build-check.yml, ios-build.yml and release-build.yml deliberately pass NO
+# define, because they build the artifact that SHIPS, and the shipped artifact's
+# receive path has to come from `defaultValue` — that const is the documented
+# one-line rollback lever (docs/M11_ROLLOUT.md §8, pinned by check 14b of
 # check_m7_native_wake_guards.sh). A literal define in those workflows would
 # outrank it: flipping the default back to `false` would change production while
 # CI kept building and blessing the abandoned path. So they declare the decision
@@ -54,7 +54,7 @@
 #
 #   HAVEN_LIVE_SYNC-INTENT: production-default
 #
-# and the ALLOWLIST below names the only files where that token counts: the two
+# and the ALLOWLIST below names the only files where that token counts: the three
 # that build what ships, and the two launch gates, which build the shipped
 # artifact the same way (build_release.sh / Release native) to start it. A
 # new lane cannot reach for it without editing this script — which is the point:
@@ -124,6 +124,7 @@ readonly INTENT_TOKEN='HAVEN_LIVE_SYNC-INTENT: production-default'
 # Files where INTENT_TOKEN is honoured. Everything else must pass a value.
 readonly INTENT_ALLOWLIST=(
   "build-check.yml"
+  "ios-build.yml"
   "release-build.yml"
   "launch-gate-ios.yml"
   "launch-gate-android.yml"

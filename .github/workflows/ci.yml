@@ -554,6 +554,16 @@ jobs:
     needs: [rust, guards, guards-harness, gradle-deps]
     uses: ./.github/workflows/build-check.yml
 
+  # The iOS build above and cross-compile's Apple job again, as one
+  # (docs/CI_RESTRUCTURE_PLAN.md §8.15). Until the parity runs are in it runs
+  # beside them, one Mac job more in every run, and it gates no release: a
+  # release still requires cross-compile's. It uses no Gradle, so unlike the
+  # iOS build above it does not wait for gradle-deps.
+  ios-build:
+    name: iOS Build
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/ios-build.yml
+
   # ---------------------------------------------------------------------------
   # The verdict: red unless every job above succeeded. A job whose `needs:`
   # failed is SKIPPED, and a skipped job passes a required status check, so a
@@ -609,6 +619,7 @@ jobs:
       - e2e-profile
       - soak-core-pr
       - build
+      - ios-build
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

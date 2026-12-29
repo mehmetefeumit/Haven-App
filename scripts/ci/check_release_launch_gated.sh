@@ -26,8 +26,9 @@
 #      refused because a second job attached it after the first had published.
 #   G9 the TestFlight job runs check_ios_app_sdk.sh before uploading,
 #      launch-gate-ios.yml runs it on the candidate before launching it, and
-#      every build-check.yml job that builds the iOS app runs it on that build:
-#      from April 2027 App Store Connect refuses a build below the iOS 27 SDK.
+#      every job of build-check.yml and ios-build.yml that builds the iOS app
+#      runs it on that build: from April 2027 App Store Connect refuses a
+#      build below the iOS 27 SDK.
 #   G10 every job that builds for iOS or boots a simulator runs on the
 #      TestFlight job's runner and selects its Xcode before building, and that
 #      runner is an `xcode-NN` image with NN at least check_ios_app_sdk.sh's
@@ -110,13 +111,14 @@ readonly VERDICT_REL='scripts/ci/check_ci_verdict.sh'
 readonly LAUNCH_GATE_IOS_REL='.github/workflows/launch-gate-ios.yml'
 readonly SDK_CHECK_REL='scripts/ci/check_ios_app_sdk.sh'
 readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
+readonly IOS_BUILD_REL='.github/workflows/ios-build.yml'
 readonly RUST_CHECK_REL='.github/workflows/rust-check.yml'
 readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # What makes a job an Apple-toolchain job (G10): it builds for iOS or boots a
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=120
+readonly SELF_TEST_MUTATIONS=125
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -215,12 +217,12 @@ toolchain_of() { # <workflow> <job key>
 
 check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
-  local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}" bc="$1/${BUILD_CHECK_REL}"
+  local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}"
   local rc="$1/${RUST_CHECK_REL}" ios_runner="$1/${IOS_RUNNER_REL}"
   local f errs=0 key publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
-  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}" "${rc}" "${ios_runner}"; do
+  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${root}/${BUILD_CHECK_REL}" "${root}/${IOS_BUILD_REL}" "${rc}" "${ios_runner}"; do
     [[ -r "${f}" ]] || { echo "ERROR: ${f#"${root}"/} not found" >&2; return 2; }
   done
   err() { echo "FAIL $1" >&2; errs=$((errs + 1)); }
@@ -262,11 +264,13 @@ check() { # <root>
     || err "G16: every xcodebuild of launch-gate-ios.yml's candidate step (the one setting CANDIDATE_APP) must clone into haven/build/ios/SourcePackages (-clonedSourcePackagesDirPath), where the pin check reads"
   gated_step "$(run_line 'scripts/ci/check_ios_app_sdk\.sh' '--simulator "\$\{CANDIDATE_APP\}"[[:space:]]*$')" "${drive}" <"${lg}" \
     || err "G9: launch-gate-ios.yml must run check_ios_app_sdk.sh --simulator on the candidate before launching it, unconditionally and as its step's whole command"
-  builders="$(jobs_matching "${bc}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
-  [[ -n "${builders}" ]] || err "G9: no build-check.yml job builds the iOS app (expected ios)"
-  for key in ${builders}; do
-    job_block "${bc}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
-      || err "G9: build-check.yml ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
+  for f in "${BUILD_CHECK_REL}" "${IOS_BUILD_REL}"; do
+    builders="$(jobs_matching "${root}/${f}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
+    [[ -n "${builders}" ]] || err "G9: no ${f##*/} job builds the iOS app"
+    for key in ${builders}; do
+      job_block "${root}/${f}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
+        || err "G9: ${f##*/} ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
+    done
   done
 
   local tf tf_runs tf_xc floor wf runs xc sel
@@ -575,6 +579,11 @@ self_test() {
   expect "build-check drops its SDK check" 1 "${BUILD_CHECK_REL}" '/check_ios_app_sdk\.sh/d'
   expect "build-check's SDK check's failure is ignored" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
   expect "build-check's SDK check is skipped" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
+  expect "ios-build drops its SDK check" 1 "${IOS_BUILD_REL}" '/check_ios_app_sdk\.sh/d'
+  expect "ios-build's SDK check's failure is ignored" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
+  expect "ios-build's SDK check is skipped" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
+  expect "ios-build moves off the TestFlight runner" 1 "${IOS_BUILD_REL}" 's/^    runs-on: .*/    runs-on: macos-latest/'
+  expect "ios-build builds no iOS app" 1 "${IOS_BUILD_REL}" 's/^(        run: )flutter build ios .*$/\1true/'
   expect "the upgrade-fixture step is dropped" 1 "${RELEASE_REL}" '/- name: Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present\.sh/d'
   expect "the upgrade-fixture step runs on a dispatch too" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{/if: github\.ref_type/d}'
   expect "the upgrade-fixture step is handed a fixed tag" 1 "${RELEASE_REL}" 's/--previous-of "\$\{GITHUB_REF_NAME\}"/--previous-of v0.1.19/'
