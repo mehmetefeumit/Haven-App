@@ -15235,119 +15235,93 @@ mod maintenance_real_ffi_tests {
     // "republish into the SAME stable `d`, leaving healthy relays untouched"
     // invariant is retained by the re-expressed per-relay isolation test below.
 
-    // ------------------------------------------------------------------------
-    // TC-3: Per-relay presence isolation — one relay already serving the tracked
-    // slot + one freshly-added empty relay.
-    //
-    // Drives the REAL maintain_key_package across TWO own relays. The relay that
-    // already serves the tracked stable `d` (published on the first tick) must be
-    // left UNTOUCHED (RepublishedStableD targets only the drop), while only the
-    // newly-added empty relay is republished-to. This is the surviving half of
-    // the headline partial-drop fix, exercised through the real FFI over the Dark
-    // Matter presence gate. Re-expressed: a relay added AFTER the first publish
-    // stands in for a per-relay drop, since the deleted `record_published_key_packages`
-    // seam can no longer fabricate a dead-material state.
-    // ------------------------------------------------------------------------
+    /// An own relay without the package is healed and one that serves it keeps
+    /// what it serves: no other event is ever offered to it. MDK sends the
+    /// package to every own relay when one is added, so the relay that holds it
+    /// may be offered the identical event once more; a later tick offers
+    /// neither relay anything.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tc3_per_relay_isolation_heals_only_empty_relay_via_real_ffi() {
-        // Serialize with the M10 wipe tests + sibling tc* tests: they share the
-        // fixed global keyring key-ids that `CircleManagerFfi::new` provisions.
+    async fn tc3_the_relay_without_the_package_is_healed_and_the_other_offered_no_other_event_via_real_ffi(
+    ) {
+        use haven_core::relay::scripted_relay::ScriptedRelay;
+
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
-        let relay_live = MockRelay::run().await.expect("start live MockRelay");
-        let relay_empty = MockRelay::run().await.expect("start empty MockRelay");
-        let url_live = relay_live.url().await.to_string();
-        let url_empty = relay_empty.url().await.to_string();
-
+        let [live, empty] = [(); 2].map(|()| ScriptedRelay::start());
+        for relay in [&live, &empty] {
+            relay.serve_kept();
+        }
         let keys = Keys::generate();
-        let author = keys.public_key();
         let secret = secret_bytes(&keys);
-
-        let dir = DataDir::new("isolation");
-        let circle =
-            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
+        let (circle, _dir) = circle_of(&keys, "isolation");
         let relay_mgr = RelayManagerFfi::new_instance()
             .await
             .expect("RelayManagerFfi::new_instance");
-
-        // Only the LIVE relay is configured for the first publish, so the tracked
-        // canonical lands ONLY there (the empty relay is not yet in the own set).
         circle
-            .add_user_relay(url_live.clone(), RelayTypeFfi::Nip65)
+            .add_user_relay(live.url().to_owned(), RelayTypeFfi::Nip65)
             .await
-            .expect("register live own relay");
+            .expect("register the first own relay");
         let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
-        assert_eq!(
-            first.action,
-            KpMaintenanceActionFfi::RepublishedStableD,
-            "the first tick must mint + publish the tracked slot to the live relay"
-        );
+        assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedStableD);
         assert_eq!(
             first.relays_healed, 1,
-            "the live relay must have acknowledged, so stored, the first publish"
+            "the relay must have acknowledged, so stored, the first publish"
         );
+        let [tracked] = <[_; 1]>::try_from(kept(&live, Kind::Custom(30443)))
+            .unwrap_or_else(|_| panic!("premise: one package published"));
 
-        // Capture the live relay's canonical (id + stable `d`): it must stay
-        // untouched, and its `d` is the slot the healed relay must receive.
-        let on_live_before = fetch_by_kind(author, Kind::Custom(30443), &url_live).await;
-        assert_eq!(
-            on_live_before.len(),
-            1,
-            "the live relay must serve exactly the one first-published canonical"
-        );
-        let live_canonical = on_live_before.first().expect("one canonical present");
-        let live_id = live_canonical.id.to_hex();
-        let stable_d = kp_d_tag(live_canonical).expect("published canonical carries a `d`");
-
-        // Now add a SECOND own relay that serves NOTHING — a per-relay drop under
-        // the presence gate (tracked slot present on `live`, absent on `empty`).
         circle
-            .add_user_relay(url_empty.clone(), RelayTypeFfi::Nip65)
+            .add_user_relay(empty.url().to_owned(), RelayTypeFfi::Nip65)
             .await
-            .expect("register empty own relay");
-
-        // DRIVE THE REAL FFI across both relays.
-        let outcome = circle_maintain(&relay_mgr, &circle, secret).await;
+            .expect("register an own relay that serves nothing");
+        let outcome = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
         assert_eq!(
             outcome.responders_probed, 2,
             "both own relays must have responded"
         );
-        assert_eq!(
-            outcome.action,
-            KpMaintenanceActionFfi::RepublishedStableD,
-            "the per-relay drop must trigger a stable-slot republish"
-        );
+        assert_eq!(outcome.action, KpMaintenanceActionFfi::RepublishedStableD);
         assert_eq!(
             outcome.relays_healed, 1,
-            "exactly the ONE empty relay must be healed (per-relay isolation)"
+            "exactly the one relay without the package is healed"
         );
-
-        // The LIVE relay must STILL serve its original canonical, and NOT a rival
-        // republished id (it was already healthy → skipped).
-        let on_live = fetch_by_kind(author, Kind::Custom(30443), &url_live).await;
-        assert!(
-            on_live.iter().any(|e| e.id.to_hex() == live_id),
-            "the healthy relay must retain its original canonical"
-        );
-        assert!(
-            !on_live.iter().any(|e| {
-                e.id.to_hex() != live_id && kp_d_tag(e).as_deref() == Some(stable_d.as_str())
-            }),
-            "no rival same-`d` canonical may be published to the already-healthy relay"
-        );
-
-        // The EMPTY relay must now serve the tracked event itself: a heal signs
-        // nothing, it republishes the frozen bytes.
-        let on_empty = fetch_by_kind(author, Kind::Custom(30443), &url_empty).await;
-        assert!(
-            on_empty
+        assert_eq!(
+            kept(&empty, Kind::Custom(30443))
                 .iter()
-                .any(|e| e.as_json() == live_canonical.as_json()),
-            "the healed relay must receive the tracked event byte for byte"
+                .map(nostr::prelude::Event::as_json)
+                .collect::<Vec<_>>(),
+            [tracked.as_json()],
+            "it is sent the tracked event byte for byte, once: a heal signs nothing"
         );
+        assert_only_repeats(&live, &tracked, 1);
 
-        relay_live.shutdown();
-        relay_empty.shutdown();
+        let offered = (live.offers(), empty.offers());
+        let after = circle_maintain(&relay_mgr, &circle, secret).await;
+        assert_eq!(after.action, KpMaintenanceActionFfi::AlreadyHealthy);
+        assert_eq!(
+            (live.offers(), empty.offers()),
+            offered,
+            "two relays that serve the package were offered something"
+        );
+    }
+
+    /// Every `KeyPackage` `relay` was offered is `held`, byte for byte, offered
+    /// at most `again` times more after the first.
+    fn assert_only_repeats(
+        relay: &haven_core::relay::scripted_relay::ScriptedRelay,
+        held: &nostr::prelude::Event,
+        again: usize,
+    ) {
+        let offered = kept(relay, Kind::Custom(30443));
+        assert!(
+            offered
+                .iter()
+                .all(|event| event.as_json() == held.as_json()),
+            "a relay that serves the package was offered another one"
+        );
+        assert!(
+            (1..=1 + again).contains(&offered.len()),
+            "a relay that serves the package was offered it over and over"
+        );
     }
 
     /// Thin wrapper so each test reads as one call to the REAL FFI under test.
@@ -15879,9 +15853,11 @@ mod maintenance_real_ffi_tests {
     /// Adding a `KeyPackage` relay forgets every relay-list cell at once (each
     /// was judged against the old list); then one pass of each kind sends a
     /// new 10002 to every own and lookup relay, the tracked `KeyPackage`'s own
-    /// bytes to the new relay only, and the inbox relays nothing.
+    /// bytes to the new relay, and the inbox relays nothing. The relay that
+    /// already serves the package is offered no other one, and that one at most
+    /// once more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn adding_a_kp_relay_republishes_the_list_everywhere_and_the_package_only_to_it_via_real_ffi(
+    async fn adding_a_kp_relay_republishes_the_list_everywhere_and_no_other_package_anywhere_via_real_ffi(
     ) {
         use haven_core::relay::scripted_relay::ScriptedRelay;
         use OwnRelayStatusFfi::Current;
@@ -15916,11 +15892,9 @@ mod maintenance_real_ffi_tests {
             Some(Current),
             "premise"
         );
-        let tracked = kept(&kp_relay, Kind::Custom(30443))
-            .pop()
-            .expect("a published package");
+        let [tracked] = <[_; 1]>::try_from(kept(&kp_relay, Kind::Custom(30443)))
+            .unwrap_or_else(|_| panic!("premise: one package published"));
         let inbox_lists_before = kept(&inbox_relay, Kind::InboxRelays).len();
-        let kp_packages_before = kept(&kp_relay, Kind::Custom(30443)).len();
 
         circle
             .add_user_relay(added.url().to_owned(), RelayTypeFfi::Nip65)
@@ -15966,11 +15940,7 @@ mod maintenance_real_ffi_tests {
             [tracked.as_json()],
             "the new relay got the tracked event itself, once: a heal signs nothing"
         );
-        assert_eq!(
-            kept(&kp_relay, Kind::Custom(30443)).len(),
-            kp_packages_before,
-            "a relay already serving the package is sent nothing"
-        );
+        assert_only_repeats(&kp_relay, &tracked, 1);
         let mut configured = circle
             .inner
             .list_user_relays(RelayType::KeyPackage)

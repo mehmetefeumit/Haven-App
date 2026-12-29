@@ -3838,7 +3838,7 @@
         },
         {
           "file": "haven/rust_builder/src/api.rs",
-          "name": "adding_a_kp_relay_republishes_the_list_everywhere_and_the_package_only_to_it_via_real_ffi"
+          "name": "adding_a_kp_relay_republishes_the_list_everywhere_and_no_other_package_anywhere_via_real_ffi"
         },
         {
           "file": "haven-core/tests/invite_lookup_verdict_e2e.rs",
