@@ -781,9 +781,11 @@ impl Drive<'_> {
     /// Called after a pass. A replacement goes to the own relays as they are
     /// when it is sent: MDK republishes nothing while one waits, and is not
     /// asked where it would make one itself, which its passes do when it is
-    /// due. Once asked, MDK's record names the relay, and what it did not
-    /// take MDK's passes send again at their own spacing, so what fails here
-    /// is left to them.
+    /// due. A stored event this build's template no longer matches is never
+    /// sent: MDK makes a fresh package instead, its own rule, once per
+    /// signing build. Once asked, MDK's record names the relay, and what it
+    /// did not take MDK's passes send again at their own spacing, so what
+    /// fails here is left to them.
     pub async fn republish_key_package_to_added_relays(&mut self) {
         let host = self.host();
         let Ok(Some(record)) = self.key_package_maintenance_status() else {
@@ -3286,6 +3288,47 @@ mod tests {
                 .and_then(|record| record.authored_event_id)
                 .and_then(|id| nostr::prelude::EventId::from_slice(id.as_slice()).ok())
         );
+    }
+
+    /// A stored event this build would not make is never sent to an added
+    /// relay: MDK publishes a fresh package to every own relay instead, in
+    /// the same slot, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_added_relay_is_never_sent_an_event_this_build_would_not_make() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (first, added) = (ScriptedRelay::start(), ScriptedRelay::start());
+        publishing_to(&party, &[&first]);
+        provisioned(&party).await;
+        foreground_pass(&party, &state).await;
+        let published = key_packages_on(&first).pop().expect("published");
+        let mut planted = record(&party).await.expect("a record");
+        let artifact = planted.authored_signed_event.as_mut().expect("an event");
+        let mut event: serde_json::Value =
+            serde_json::from_slice(&artifact.bytes).expect("an event");
+        event["tags"]
+            .as_array_mut()
+            .expect("tags")
+            .push(serde_json::json!(["client", "an older build"]));
+        artifact.bytes = serde_json::to_vec(&event).expect("written");
+        party
+            .host
+            .store()
+            .put_key_package_lifecycle(DEFAULT_CIPHERSUITE_ID, &planted)
+            .expect("planted");
+
+        publishing_to(&party, &[&first, &added]);
+        for _ in 0..2 {
+            let mut drive = party.host.drive().await.expect("a hold");
+            drive.republish_key_package_to_added_relays().await;
+            drop(drive);
+        }
+
+        let sent = key_packages_on(&added);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].id != published.id && sent[0].content != published.content);
+        assert!(slot_of(&sent[0]) == slot_of(&published), "another slot");
+        assert_eq!(key_packages_on(&first).len(), 2);
     }
 
     /// MDK stamps a replacement one second after the latest publication
