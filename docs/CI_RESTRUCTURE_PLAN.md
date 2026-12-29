@@ -916,7 +916,7 @@ Every Android lane is a row and runs once per run. `ci.yml` has 31 jobs, 12 fewe
 | 52181999995 | f1cb3393 | green, both paths |
 | 52219993693 | 411600d7 | green, both paths |
 | 52340883683 | 318726d3 | green, both paths |
-| 52411703706 | 27582cbd | not finished when this was written; its result is to be confirmed here before this change merges |
+| 52411703706 | 27582cbd | green, both paths |
 
 **Only CI can show** that `ci.yml` without the old callers runs through, that the iOS profile job starts from its new needs, and that a release gate over such a run reads its 18 jobs.
 
