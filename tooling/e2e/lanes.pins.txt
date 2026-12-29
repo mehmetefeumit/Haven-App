@@ -9,49 +9,49 @@
 # row's blocks of one kind add up; `none` is written where a row does nothing.
 
 [clock-skew caps]
-drive step 41 min, job 114 min
+drive step 41 min, job 118 min
 
 [fgs-publish,kp-rotation caps]
-drive step 42 min, job 114 min
+drive step 42 min, job 118 min
 
 [real-gps caps]
-drive step 36 min, job 108 min
+drive step 36 min, job 112 min
 
 [permission-revocation caps]
-drive step 57 min, job 131 min
+drive step 57 min, job 135 min
 
 [network-reconnect caps]
-drive step 38 min, job 110 min
+drive step 38 min, job 114 min
 
 [location-provider-toggle caps]
-drive step 40 min, job 114 min
+drive step 40 min, job 118 min
 
 [background-catchup caps]
-drive step 40 min, job 113 min
+drive step 40 min, job 117 min
 
 [resume caps]
-drive step 146 min, job 219 min
+drive step 146 min, job 223 min
 
 [resume-stop caps]
-drive step 161 min, job 234 min
+drive step 161 min, job 238 min
 
 [integration caps]
-drive step 35 min, job 108 min
+drive step 35 min, job 112 min
 
 [relay-management caps]
-drive step 44 min, job 118 min
+drive step 44 min, job 122 min
 
 [core-poll caps]
-drive step 48 min, job 130 min
+drive step 48 min, job 134 min
 
 [core-live caps]
-drive step 64 min, job 146 min
+drive step 64 min, job 150 min
 
 [profile-android caps]
-drive step 45 min, job 127 min
+drive step 45 min, job 131 min
 
 [profile-android-ui caps]
-drive step 60 min, job 143 min
+drive step 60 min, job 147 min
 
 [clock-skew uncapped]
 3.1 (33 runs, worst 31507917222)

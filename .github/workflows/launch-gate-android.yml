@@ -88,11 +88,11 @@ jobs:
     # step below passes no HAVEN_LIVE_SYNC define on purpose.
     #
     # No emulator here. The cap clears the sum of the step caps: upgrade
-    # sources 5 + Fetch 7 and Install 2 this run's Gradle dependencies + Setup
-    # Flutter 15 + build 40 + verify 5 + prepare 5 + upload 5 = 84, plus the
+    # sources 5 + Fetch 11 and Install 2 this run's Gradle dependencies + Setup
+    # Flutter 15 + build 40 + verify 5 + prepare 5 + upload 5 = 88, plus the
     # uncapped setup (free disk, Java, Rust, cargo cache, pub get, the
-    # candidate download), rounded to 90.
-    timeout-minutes: 90
+    # candidate download), rounded to 94.
+    timeout-minutes: 94
     outputs:
       has_baseline: ${{ steps.sources.outputs.has_baseline }}
     env:
@@ -168,7 +168,7 @@ jobs:
       # here (scripts/ci/check_gradle_build_hardened.sh).
       - name: Fetch this run's Gradle dependencies
         if: env.MODE == 'build'
-        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        timeout-minutes: 11  # sized in android-gradle-deps.yml
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gradle-deps
