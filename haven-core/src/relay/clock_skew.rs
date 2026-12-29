@@ -261,9 +261,12 @@ pub fn classify_relay_rejection(reason: &str) -> Option<DeviceClockComplaint> {
 ///
 /// A single relay is allowed to trigger the verdict. Requiring corroboration
 /// here would leave every one- or two-relay account undiagnosable, and the
-/// blast radius of a lying relay is bounded: the verdict only ever produces a
+/// blast radius of a lying relay is bounded: this verdict only ever produces a
 /// user-visible warning. It never changes what Haven signs, publishes, or
-/// stores.
+/// stores. The one complaint that does change what is published holds back a
+/// first `KeyPackage`, and only while no relay has either own relay list
+/// (`OwnRelayBoard::own_lists_refused_as_ahead`): no more than those relays
+/// could do by refusing the package itself.
 #[must_use]
 pub fn classify_publish_outcome(
     any_accepted: bool,

@@ -6393,7 +6393,12 @@ impl CircleManager {
             .key_package_state()
             .await
             .map_err(CircleError::from_session)?;
-        let read = classify_own_slot(&answers, &own, &before);
+        let mut read = classify_own_slot(&answers, &own, &before);
+        // No pass makes a package for a store without a slot
+        // (T-KP-FIRST-CLOCK).
+        if read.provision.is_some() && board.own_lists_refused_as_ahead() {
+            read = crate::nostr::mls::SlotRead::default();
+        }
         self.recover_open_outputs().await;
         let mut d = self.full_hold().await?;
         // The pass sends whatever a live group owes, a row or none.
@@ -12801,7 +12806,7 @@ mod receive_tests {
     use crate::nostr::mls::host_tests::{circle_request_at, HandUptime};
     use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
     use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
-    use crate::relay::maintenance::{key_package_from_event, OwnCell};
+    use crate::relay::maintenance::{key_package_from_event, OfferMode, OwnCell, OwnKind, Probed};
     use crate::relay::runtime_transport::MaintenanceStopped;
     use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 
@@ -15987,6 +15992,206 @@ mod receive_tests {
         tick_at(&bob, first + HOUR).await;
         assert_eq!(refusing.offers(), 2, "premise: offered again");
         assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+    }
+
+    /// Has `relay` refuse every event stamped more than 15 minutes past the
+    /// true time it reads from `truth`, unix seconds.
+    fn refuses_the_future(relay: &ScriptedRelay, truth: &Arc<std::sync::atomic::AtomicU64>) {
+        let truth = Arc::clone(truth);
+        relay.on_publish(move |event| {
+            if event.created_at.as_secs() <= truth.load(Ordering::Acquire) + 900 {
+                Verdict::Keep
+            } else {
+                Verdict::Refuse("invalid: created_at too far in the future".to_owned())
+            }
+        });
+    }
+
+    /// Offers `device`'s kind 10002, stamped by its clock, to `relays` as the
+    /// relay-list pass does.
+    async fn lists_offered(device: &Device, relays: &[&ScriptedRelay]) {
+        let urls: Vec<String> = relays.iter().map(|r| r.url().to_owned()).collect();
+        let stamp = i64::try_from(device.wall.now().0).expect("a stamp");
+        let list = crate::relay::build_relay_list_event(
+            &device.keys,
+            RelayType::KeyPackage,
+            &urls,
+            Some(stamp),
+        )
+        .expect("a list");
+        let board = device.manager.own_relay_board();
+        let seen = board.generation(OwnKind::RelayList);
+        let _offered = board
+            .begin(OwnKind::RelayList, seen, &urls)
+            .offer(
+                &device.manager.relays,
+                &list,
+                &urls,
+                OfferMode::Heal,
+                Duration::from_secs(5),
+            )
+            .await;
+    }
+
+    /// The device's record, if it has one, holds a package or an attempt.
+    async fn has_made_a_key_package(device: &Device) -> bool {
+        let reading = device.manager.host().reading().await.expect("a runtime");
+        let record = reading.key_package_maintenance_status().ok().flatten();
+        drop(reading);
+        record.is_some_and(|record| {
+            record.pending_replacement.is_some() || record.current_key_package.is_some()
+        })
+    }
+
+    /// While the own relays refuse this account's relay list for its stamp,
+    /// no first package is made, by a tick, a drive or a new process. The
+    /// first tick after the clock is right publishes one stamped then, and
+    /// the account can be invited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_key_package_waits_while_the_relays_refuse_the_own_list_for_its_stamp() {
+        let bob = device();
+        let own = own_relay(&bob);
+        let start = bob.wall.now().0;
+        let truth = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        refuses_the_future(&own, &truth);
+        for turn in 0..3 {
+            let at = start + turn * 600;
+            truth.store(at, Ordering::Release);
+            bob.to(at + DAY);
+            lists_offered(&bob, &[&own]).await;
+            tick(&bob).await;
+            let _drive = bob.manager.drive_foreground(NOW_MS).await.expect("a drive");
+        }
+        let bob = restarted(bob);
+        let _drive = bob.manager.drive_foreground(NOW_MS).await.expect("a drive");
+        assert_eq!(own.offers(), 3, "only the lists were offered");
+        assert!(!has_made_a_key_package(&bob).await);
+        assert_eq!(board(&bob), []);
+
+        let right = start + 2_400;
+        truth.store(right, Ordering::Release);
+        bob.to(right);
+        lists_offered(&bob, &[&own]).await;
+        tick(&bob).await;
+
+        let sent = key_packages_on(&own);
+        assert_eq!(sent.len(), 1, "one package, taken");
+        assert!(sent[0].created_at.as_secs().abs_diff(right) <= 300);
+        assert_eq!(board(&bob), [OwnCell::Current]);
+        let alice = device();
+        let package = key_package_from_event(&sent[0]).expect("a package");
+        let wrap = invitation_with(&alice, &bob, package, ROUTING).await;
+        handed(&bob, &wrap).await;
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_ok());
+    }
+
+    /// One relay that takes the list is enough: the first package is offered
+    /// though another refused the list for its stamp.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_key_package_is_offered_once_one_relay_takes_the_own_list() {
+        let bob = device();
+        let (strict, lax) = (own_relay(&bob), own_relay(&bob));
+        let start = bob.wall.now().0;
+        refuses_the_future(&strict, &Arc::new(std::sync::atomic::AtomicU64::new(start)));
+        bob.to(start + DAY);
+        lists_offered(&bob, &[&strict, &lax]).await;
+
+        tick(&bob).await;
+
+        assert_eq!((strict.offers(), lax.offers()), (2, 2));
+        assert_eq!(board(&bob), [OwnCell::Refused, OwnCell::Current]);
+    }
+
+    /// The wait ends with the next pass of the lists that offers nothing: the
+    /// relay is found serving the list, and the first package is offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_key_package_is_offered_when_the_own_lists_need_no_offer() {
+        let bob = device();
+        let own = own_relay(&bob);
+        let start = bob.wall.now().0;
+        refuses_the_future(&own, &Arc::new(std::sync::atomic::AtomicU64::new(start)));
+        bob.to(start + DAY);
+        lists_offered(&bob, &[&own]).await;
+        tick(&bob).await;
+        assert_eq!(own.offers(), 1, "premise: the package waits");
+        bob.to(start);
+
+        lists_found_current(&bob, &own);
+        tick(&bob).await;
+
+        assert_eq!(key_packages_on(&own).len(), 1);
+        assert_eq!(board(&bob), [OwnCell::Current]);
+    }
+
+    /// A pass of the lists that finds `relay` serving the kind 10002 and
+    /// offers nothing.
+    fn lists_found_current(device: &Device, relay: &ScriptedRelay) {
+        let board = device.manager.own_relay_board();
+        let seen = board.generation(OwnKind::RelayList);
+        let answer = crate::relay::RelayFetchOutcome {
+            relay_url: relay.url().to_owned(),
+            responded: true,
+            drained: true,
+            refused: false,
+            events: Vec::new(),
+        };
+        let _verdicts = board
+            .begin(OwnKind::RelayList, seen, &[relay.url().to_owned()])
+            .judge(&[answer], |_| Probed::Current);
+    }
+
+    /// While the clock stays ahead, a package the relays refuse for its stamp
+    /// is offered again as the same event and no other is made: a first one
+    /// made before any list was offered, and a replacement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_package_refused_for_its_stamp_is_not_made_anew_while_the_clock_is_ahead() {
+        for first in [true, false] {
+            let bob = device();
+            let own = own_relay(&bob);
+            let ahead = if first {
+                bob.wall.now().0 + DAY
+            } else {
+                tick(&bob).await;
+                assert_eq!(key_packages_on(&own).len(), 1, "premise");
+                schedule(&bob).await.0.expect("a refresh time")
+            };
+            let refused: Arc<Mutex<Vec<Event>>> = Arc::default();
+            own.on_publish({
+                let refused = Arc::clone(&refused);
+                move |event| {
+                    refused.lock().expect("the offers").push(event.clone());
+                    Verdict::Refuse("invalid: created_at too far in the future".to_owned())
+                }
+            });
+            for turn in 0..3 {
+                tick_at(&bob, ahead + turn * HOUR).await;
+            }
+
+            let offers = refused.lock().expect("the offers").clone();
+            assert_eq!(offers.len(), 3, "first: {first}");
+            assert!(offers.iter().all(|offer| *offer == offers[0]), "{first}");
+        }
+    }
+
+    /// Only a first package waits: one a relay already took is replaced at
+    /// its refresh whatever the relays said of the lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_is_offered_whatever_the_relays_said_of_the_own_lists() {
+        let (bob, own, _) = publishing_a_key_package().await;
+        own.on_publish(|event| {
+            if event.kind == Kind::RelayList {
+                Verdict::Refuse("invalid: created_at too far in the future".to_owned())
+            } else {
+                Verdict::Keep
+            }
+        });
+        let (refresh, _) = schedule(&bob).await;
+        bob.to(refresh.expect("a refresh time"));
+        lists_offered(&bob, &[&own]).await;
+
+        tick(&bob).await;
+
+        assert_eq!(key_packages_on(&own).len(), 2);
     }
 
     /// Closes the socket of whoever publishes to `relay`, unanswered; what

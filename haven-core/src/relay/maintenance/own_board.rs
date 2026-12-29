@@ -367,6 +367,38 @@ impl OwnRelayBoard {
         });
     }
 
+    /// Whether the last pass of the account's relay lists met a relay that
+    /// refused one as stamped ahead, or without saying which way, and none
+    /// that has either list: the sign that this device's clock is ahead,
+    /// which holds back its first `KeyPackage` (tracker
+    /// `T-KP-FIRST-CLOCK`). Read from what each relay's cell already keeps.
+    ///
+    /// The one place a clock verdict changes what Haven publishes. It gives
+    /// a relay no more than its refusal of the package would: with no relay
+    /// holding a list and one refusing it, the package waits, and the next
+    /// tick asks again.
+    #[must_use]
+    pub fn own_lists_refused_as_ahead(&self) -> bool {
+        use DeviceClockComplaint::{Ahead, Unspecified};
+        let kinds = self.kinds();
+        let mut refused = false;
+        for kind in [OwnKind::RelayList, OwnKind::InboxRelayList] {
+            for entry in &kinds[kind.index()].cells {
+                if entry.status == OwnCell::Current {
+                    return false;
+                }
+                refused |= matches!(
+                    entry.sent,
+                    Some(SendAck::Refused {
+                        clock: Some(Ahead | Unspecified)
+                    })
+                );
+            }
+        }
+        drop(kinds);
+        refused
+    }
+
     /// Forgets every cell of `kind`: what they said was judged against a list
     /// that has changed, or by a pass that failed before it could judge.
     pub fn clear(&self, kind: OwnKind) {
@@ -898,6 +930,57 @@ mod tests {
             board.snapshot().key_package.cells.is_empty(),
             "each kind is its own"
         );
+    }
+
+    /// The own lists count as refused as ahead only while a relay said so, or
+    /// named no direction, and none has either list.
+    #[test]
+    fn own_lists_are_refused_as_ahead_only_while_no_relay_has_one() {
+        let said = |clock| SendAck::Refused { clock: Some(clock) };
+        let stamp = said(DeviceClockComplaint::Unspecified);
+        let (ahead, behind) = (
+            said(DeviceClockComplaint::Ahead),
+            said(DeviceClockComplaint::Behind),
+        );
+        let other = SendAck::Refused { clock: None };
+        let (yes, silent) = (SendAck::Accepted, SendAck::Unanswered);
+        // What the two relays of the 10002 and the one of the 10050 answered.
+        let cases = [
+            ([stamp, stamp, stamp], true),
+            ([stamp, silent, other], true),
+            ([silent, silent, ahead], true),
+            ([behind, behind, behind], false),
+            ([stamp, yes, stamp], false),
+            ([stamp, stamp, yes], false),
+            ([other, silent, other], false),
+        ];
+        for (at, ([a, b, inbox], expected)) in cases.into_iter().enumerate() {
+            let (board, _) = board_at();
+            assert!(!board.own_lists_refused_as_ahead(), "before any pass");
+            for (kind, sent) in [
+                (OwnKind::RelayList, vec![a, b]),
+                (OwnKind::InboxRelayList, vec![inbox]),
+            ] {
+                let targets: Vec<String> = (0..sent.len())
+                    .map(|relay| format!("wss://{relay}.example.com"))
+                    .collect();
+                let answers: Vec<_> = targets.iter().map(|url| answered(url, true)).collect();
+                board
+                    .begin(kind, board.generation(kind), &targets)
+                    .judge_recorded(
+                        &answers,
+                        |_| Probed::Missing,
+                        |answer| {
+                            let relay = targets.iter().position(|url| *url == answer.relay_url);
+                            relay.map(|relay| sent[relay])
+                        },
+                    );
+            }
+            assert_eq!(board.own_lists_refused_as_ahead(), expected, "case {at}");
+            board.clear(OwnKind::RelayList);
+            board.clear(OwnKind::InboxRelayList);
+            assert!(!board.own_lists_refused_as_ahead(), "case {at}: an edit");
+        }
     }
 
     #[test]
