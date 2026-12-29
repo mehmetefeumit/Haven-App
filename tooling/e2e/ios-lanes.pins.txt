@@ -47,15 +47,15 @@ subosito/flutter-action
 
 [ios-core build]
 prebuild-ios-app.sh --config-only integration_test/e2e/e2e_combined.dart
-prebuild-ios-app.sh --build-only integration_test/e2e/e2e_combined.dart
+prebuild-ios-app.sh --build-only
 
 [ios-location build]
 prebuild-ios-app.sh --config-only integration_test/b7_ios_auth_tier_test.dart
-prebuild-ios-app.sh --build-only integration_test/b7_ios_auth_tier_test.dart
+prebuild-ios-app.sh --build-only
 
 [ios-profile build]
 prebuild-ios-app.sh --config-only integration_test/e2e/e2e_profile_sharing.dart
-prebuild-ios-app.sh --build-only integration_test/e2e/e2e_profile_sharing.dart
+prebuild-ios-app.sh --build-only
 lipo -archs haven/build/ios/Debug-iphonesimulator/rust_lib_haven/librust_lib_haven.a
 lipo -archs haven/build/ios/iphonesimulator/Runner.app/Frameworks/rust_lib_haven.framework/rust_lib_haven
 lipo -archs haven/build/ios/iphonesimulator/Runner.app/Runner
@@ -63,7 +63,7 @@ lipo -archs haven/build/ios/iphonesimulator/Runner.app/Runner.debug.dylib
 
 [ios-bgp-when-in-use-live-sync,ios-bgp-always-live-sync,ios-bgp-when-in-use-poll build]
 prebuild-ios-app.sh --config-only integration_test/ios_bg_publish_test.dart
-prebuild-ios-app.sh --build-only integration_test/ios_bg_publish_test.dart
+prebuild-ios-app.sh --build-only
 
 [* env]
 FLUTTER_SUPPRESS_ANALYTICS=true
