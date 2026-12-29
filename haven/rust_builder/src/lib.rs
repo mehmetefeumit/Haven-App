@@ -5,6 +5,11 @@
 // Allow frb macro cfg attribute
 #![allow(unexpected_cfgs)]
 
+// RED DRILL (never merged): only `cargo check` for the Mac fails. An error for iOS
+// would fail the app's own build too, and hide the probe after it.
+#[cfg(target_os = "macos")]
+compile_error!("RED DRILL");
+
 pub mod api;
 
 // Test-only in-memory keyring backend. Compiled exclusively in debug builds

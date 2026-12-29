@@ -272,6 +272,9 @@ impl From<LogAliasClassFfi> for haven_core::log_alias::LogAliasClass {
 #[frb(sync)]
 #[must_use]
 pub fn log_alias(class: LogAliasClassFfi, value: String) -> String {
+    // RED DRILL (never merged): one of the tracer's strings, in the library the probe
+    // reads. The tracer itself would put lines into every lane's logs.
+    std::hint::black_box(b"Elapsed time:%.3f ms - %s".as_slice());
     haven_core::log_alias::alias(class.into(), value.as_bytes()).to_string()
 }
 

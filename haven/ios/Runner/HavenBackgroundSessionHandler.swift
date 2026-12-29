@@ -157,7 +157,9 @@ final class HavenBackgroundSessionHandler: NSObject {
   /// never cached: the user can turn Precise Location off in Settings at any
   /// moment.
   var indicatorRequested: Bool {
-    !alwaysConfirmed || CLLocationManager().accuracyAuthorization == .reducedAccuracy
+    // RED DRILL (never merged): the blue bar is asked for under a confirmed
+    // Always too.
+    true
   }
 
   // MARK: - Registration

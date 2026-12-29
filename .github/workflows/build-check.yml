@@ -40,6 +40,8 @@ on:
 jobs:
   android:
     name: Android (${{ matrix.arch }})
+    # RED DRILL (never merged): the drill is about the iOS jobs.
+    if: ${{ false }}
     # HAVEN_LIVE_SYNC-INTENT: production-default — see the header. This job
     # builds what ships, and what ships passes no define.
     runs-on: ubuntu-latest

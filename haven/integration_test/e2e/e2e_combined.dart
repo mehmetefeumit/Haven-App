@@ -1764,8 +1764,11 @@ void main() {
       }
     });
 
+    // RED DRILL (never merged): on the poll path the end marker names no
+    // registered scenario.
     _scenarioTestWidgets(
-      'INV-ui — a fresh install with no circle is invited, sees the '
+      '${liveSyncEnabled ? 'INV-ui' : 'INV-drilled'} — a fresh install with no '
+      'circle is invited, sees the '
       'invitation on its Invitations page and joins through it',
       (tester, generation) async {
         // seedOffset decouples this Bob from every other scenario's on the

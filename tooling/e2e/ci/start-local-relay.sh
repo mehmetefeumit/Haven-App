@@ -59,9 +59,17 @@ cargo build --release --manifest-path "${CRATE_DIR}/Cargo.toml"
 readonly BIN="${CRATE_DIR}/target/release/haven-local-relay"
 
 echo "Starting relay instance '${INSTANCE}' on 127.0.0.1:${PORT}..."
+# RED DRILL (never merged): the canary coordinate is the first line of the circle
+# relay's log, on every start, because a second attempt starts it again. Not for
+# the core lanes, whose second attempt also drops the needles.
+source "${SCRIPT_DIR}/host-needles.sh"
+: >"${LOG_FILE}"
+[[ "${INSTANCE}" != default || -n "${HAVEN_E2E_DISCOVERY_RELAY:-}" ]] || echo "${HN_COORD_CANARY}" >"${LOG_FILE}"
 HAVEN_RELAY_PORT="${PORT}" nohup "${BIN}" "--haven-relay-instance=${INSTANCE}" \
-  >"${LOG_FILE}" 2>&1 &
+  >>"${LOG_FILE}" 2>&1 &
 echo $! >"${PID_FILE}"
+# RED DRILL (never merged): real GPS loses its relay's log.
+[[ -z "${HAVEN_B4_GEO_LAT:-}" ]] || rm -f "${LOG_FILE}"
 
 # Wait up to 30s for the relay to accept TCP connections. nc is preinstalled
 # on GitHub macOS runners.

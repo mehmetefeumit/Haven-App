@@ -53,6 +53,8 @@ jobs:
 
   windows:
     name: Windows (x64)
+    # RED DRILL (never merged): the drill is about the Apple job.
+    if: ${{ false }}
     runs-on: windows-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 337 green runs, 2026-11-08..12-17 (run 48865311980), took 13.2 min; 30
@@ -83,6 +85,8 @@ jobs:
 
   android:
     name: Android (arm64)
+    # RED DRILL (never merged): the drill is about the Apple job.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 341 green runs, 2026-11-08..12-17 (run 43363822463), took 4.0 min; 20

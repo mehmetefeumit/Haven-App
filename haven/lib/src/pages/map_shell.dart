@@ -415,7 +415,8 @@ class MapShell extends ConsumerStatefulWidget {
   static bool shouldKeepPublishingWhilePaused({
     required bool backgroundSharingEnabled,
     required bool isIOS,
-  }) => backgroundSharingEnabled && isIOS;
+    // RED DRILL (never merged): on iOS a pause stops the publishing.
+  }) => backgroundSharingEnabled && !isIOS;
 
   /// Whether pausing should stop the live-sync engine outright.
   ///

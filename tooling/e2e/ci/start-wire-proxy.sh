@@ -500,12 +500,16 @@ echo "  journal: ${JOURNAL}"
 # deliberately leaves it in place, because the lane reads it after teardown,
 # and check_wire_proxy_test_only.sh check 3 keeps it out of every artifact.
 echo "  mls-group-id sidecar: ${MLS_GROUP_ID_FILE} (host-only, never an artifact)"
+# RED DRILL (never merged): on the live path the canary coordinate is in its log.
+source "${SCRIPT_DIR}/host-needles.sh"
+: >"${LOG_FILE}"
+[[ "${HAVEN_LIVE_SYNC:-}" != true ]] || echo "${HN_COORD_CANARY}" >"${LOG_FILE}"
 HAVEN_WIRE_PROXY_PORT="${PORT}" \
 HAVEN_WIRE_PROXY_UPSTREAM="${UPSTREAM}" \
 HAVEN_WIRE_JOURNAL="${JOURNAL}" \
 HAVEN_WIRE_MLS_GROUP_ID_FILE="${MLS_GROUP_ID_FILE}" \
   nohup "${BIN}" "--haven-wire-proxy-instance=${INSTANCE}" \
-  >"${LOG_FILE}" 2>&1 &
+  >>"${LOG_FILE}" 2>&1 &
 echo $! >"${PID_FILE}"
 # CLAIM the journal, so a second instance pointed at the same path refuses to
 # start rather than unlinking this one's file out from under it.

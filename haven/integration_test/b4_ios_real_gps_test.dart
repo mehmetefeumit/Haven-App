@@ -537,7 +537,8 @@ void main() {
         // two `closeTo` expects above already proved both axes are within
         // tolerance, so `withinTolerance=true` always holds here.
         // harness-log-ok: runner-grepped marker constant
-        debugPrint('$kPeerDecryptMatchMarker withinTolerance=true');
+        // RED DRILL (never merged): the peer's proof is never reported.
+        debugPrint('[b4] DRILLED');
       } finally {
         // Best-effort, and never allowed to mask the real verdict: a dispose
         // failure after a passing proof is noise, and after a failing one it
