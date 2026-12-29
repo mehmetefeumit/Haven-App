@@ -14,17 +14,15 @@
 #     step does NOT reliably reap the action's backgrounded emulator/adb/drive
 #     subtree. A hang once ran the FULL ~45 min to the 60-min JOB timeout
 #     TWICE (runs 28056995601, 28065762568) with the step cap set to 30.
-#     That is recorded in e2e-android.yml's own step comment.
 #   * The JOB timeout SIGKILLs the runner BEFORE any `if: failure()` step,
 #     so the diagnostics, the secret scan and the artifact upload never run.
 #     A job-cap death is the worst possible red: slow, and evidence-free.
 #
 # A plain coreutils `timeout` is immune to the action's process handling, so
-# it is the RELIABLE bound. e2e-android.yml and e2e-profile.yml already used a
-# raw `timeout --kill-after=60s <dur> ...` inline for exactly this reason.
+# it is the RELIABLE bound.
 #
-# This script exists to make that pattern (a) uniform across every lane rather
-# than present in two of seven, and (b) ATTRIBUTABLE. A raw `timeout` that
+# This script exists to make that pattern (a) uniform across every lane, and
+# (b) ATTRIBUTABLE. A raw `timeout` that
 # fires prints nothing: the log ends mid-stream and the step reports
 # "Process completed with exit code 124", which reads identically to a dozen
 # unrelated failures. Triage then has to reconstruct, from the workflow file,
@@ -72,7 +70,7 @@
 # either form.
 #
 # Usage:
-#   run-with-deadline.sh 28m e2e-integration -- bash tooling/e2e/ci/run-integration-tests.sh a=b
+#   run-with-deadline.sh 25m "integration drive" -- bash tooling/e2e/ci/run-integration-tests.sh a=b
 #   run-with-deadline.sh --self-test
 
 set -euo pipefail

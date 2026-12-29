@@ -8,7 +8,7 @@
 # `run-m7-background-catchup.sh` has always carried a `M7_REQUIRE_DECRYPT`
 # switch that hard-asserts the cold worker decrypted the seeded peer location.
 # It defaulted to 0 and was set in NO workflow, so for its entire life the
-# `e2e-background-catchup` lane proved that a WorkManager wake BOOTS (Rust +
+# background catch-up lane proved that a WorkManager wake BOOTS (Rust +
 # keyring + SQLCipher + a sweep over >=1 circle) and never that anything was
 # RECEIVED. It could not have: the debug `ws://` loopback opt-in is an
 # install-once `OnceLock` with no on-disk form, so the cold worker rejected the
@@ -19,9 +19,9 @@
 # lane to proving bootstrap under a name that says delivery. This guard pins
 # all three, plus the boundary that keeps the fix out of the shipped app:
 #
-#   1. The workflow SETS M7_REQUIRE_DECRYPT=1, so does every tooling/e2e/lanes.json
-#      row that drives the same script, and the script still hard-fails when
-#      delivery is not observed.
+#   1. Every tooling/e2e/lanes.json row that drives the script SETS
+#      M7_REQUIRE_DECRYPT=1, at least one does, and the script still hard-fails
+#      when delivery is not observed.
 #   2. The CI-only dispatcher arms the opt-in in the cold process AND delegates
 #      to the PRODUCTION wake body — a hand-copied gate chain would drift and
 #      the lane would prove the copy.
@@ -42,7 +42,6 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-readonly WORKFLOW='.github/workflows/e2e-background-catchup.yml'
 readonly RUNNER='tooling/e2e/ci/run-m7-background-catchup.sh'
 readonly LANES='tooling/e2e/lanes.json'
 readonly DISPATCHER='haven/integration_test/e2e/_lib/m7_worker_ci_oneoff.dart'
@@ -58,7 +57,7 @@ readonly TARGETS=(
 readonly WAKE_FN='runBackgroundCatchupWake'
 readonly OPTIN_FN='allowWsLoopbackForTest'
 
-readonly SELF_TEST_FIXTURES=24
+readonly SELF_TEST_FIXTURES=20
 
 FAILED=0
 fail() {
@@ -78,30 +77,8 @@ sh_code() { grep -vE '^[[:space:]]*#' "$1"; }
 # Checks. Each takes an explicit root so --self-test can point them at fixtures.
 # ---------------------------------------------------------------------------
 
-# 1. The workflow declares M7_REQUIRE_DECRYPT: "1" (quoted or bare), in a real
-#    env mapping and not in a comment.
-check_workflow_sets_flag() {
-  local root="$1" f="$1/${WORKFLOW}"
-  [[ -f "${f}" ]] || { fail "${WORKFLOW} not found — the delivery lane is gone; update or delete this guard"; return 1; }
-  # Matched from a capture, never a pipe: a `grep -q` that finds the "0" early
-  # SIGPIPEs the writer, and pipefail turns that into "no match" — a pass.
-  local decl code
-  code="$(sh_code "${f}")"
-  decl="$(grep -cE '^[[:space:]]*M7_REQUIRE_DECRYPT:[[:space:]]*"?1"?[[:space:]]*$' <<<"${code}")"
-  if (( decl < 1 )); then
-    fail "${WORKFLOW} does not set M7_REQUIRE_DECRYPT: \"1\" — Phase A falls back to asserting bootstrap only, which is exactly the B2 regression (a lane proving less than its name)."
-    return 1
-  fi
-  # A "0" anywhere would win depending on scope; refuse the ambiguity.
-  if grep -qE '^[[:space:]]*M7_REQUIRE_DECRYPT:[[:space:]]*"?0"?[[:space:]]*$' <<<"${code}"; then
-    fail "${WORKFLOW} sets M7_REQUIRE_DECRYPT to 0 somewhere — the delivery assertion is disabled."
-    return 1
-  fi
-  return 0
-}
-
-# 1b. The manifest path: at least one row drives the runner, and every drive of
-#     it sets the flag in its drive_env, which lane.sh hands the runner.
+# 1. At least one row drives the runner, and every drive of it sets the flag in
+#    its drive_env, which lane.sh hands the runner.
 check_lane_row_sets_flag() {
   local root="$1" values
   values="$(jq -r --arg r "${RUNNER}" '.lanes[].drive[] | select(.argv[0] == $r) | .drive_env.M7_REQUIRE_DECRYPT // "unset"' \
@@ -189,7 +166,6 @@ check_no_prod_test_hook() {
 
 run_all() {
   local root="$1"
-  check_workflow_sets_flag "${root}"
   check_lane_row_sets_flag "${root}"
   check_runner_still_asserts "${root}"
   check_dispatcher_shape "${root}"
@@ -225,16 +201,9 @@ self_test() {
   # --- fixture builder: a minimal tree in the shape the guard expects --------
   _mk() { # _mk <root>
     local r="$1"
-    mkdir -p "${r}/.github/workflows" "${r}/tooling/e2e/ci" \
+    mkdir -p "${r}/tooling/e2e/ci" \
              "${r}/haven/integration_test/e2e/_lib" \
              "${r}/haven/lib/src/services"
-    cat > "${r}/${WORKFLOW}" <<'YAML'
-jobs:
-  e2e_background_catchup:
-    env:
-      HAVEN_E2E_RELAY: ws://10.0.2.2:7777
-      M7_REQUIRE_DECRYPT: "1"
-YAML
     cat > "${r}/${RUNNER}" <<'SH'
 readonly REQUIRE_DECRYPT="${M7_REQUIRE_DECRYPT:-1}"
 fail "BACKGROUND DELIVERY FAILED: worker did not apply the seeded peer location"
@@ -260,56 +229,15 @@ DART
       > "${r}/${PROD_WORKER}"
   }
 
-  echo "self-test: check 1 — workflow sets the flag"
-  local ok="${tmp}/ok"; _mk "${ok}"
-  _case "healthy tree passes" 0 check_workflow_sets_flag "${ok}"
-
-  # THE CRITICAL FIXTURE: the defect itself. The switch exists in the script,
-  # reads plausibly, and no workflow sets it.
-  local unset_flag="${tmp}/unset"; _mk "${unset_flag}"
-  cat > "${unset_flag}/${WORKFLOW}" <<'YAML'
-jobs:
-  e2e_background_catchup:
-    env:
-      HAVEN_E2E_RELAY: ws://10.0.2.2:7777
-YAML
-  _case "workflow that sets NOTHING fails (the B2 defect)" 1 check_workflow_sets_flag "${unset_flag}"
-
-  # A comment mentioning the flag must not count as setting it.
-  local commented="${tmp}/commented"; _mk "${commented}"
-  cat > "${commented}/${WORKFLOW}" <<'YAML'
-jobs:
-  e2e_background_catchup:
-    env:
-      # M7_REQUIRE_DECRYPT: "1"
-      HAVEN_E2E_RELAY: ws://10.0.2.2:7777
-YAML
-  _case "commented-out flag does not count" 1 check_workflow_sets_flag "${commented}"
-
-  local zeroed="${tmp}/zeroed"; _mk "${zeroed}"
-  cat > "${zeroed}/${WORKFLOW}" <<'YAML'
-jobs:
-  e2e_background_catchup:
-    env:
-      M7_REQUIRE_DECRYPT: "0"
-YAML
-  _case "explicit 0 fails" 1 check_workflow_sets_flag "${zeroed}"
-
-  # The same "0", first, in a workflow far past the pipe's 64 KiB: a reader
-  # that stops at it must not let the rest of the file turn it into a pass.
-  local zeroed_big="${tmp}/zeroed_big"; _mk "${zeroed_big}"
-  {
-    printf 'jobs:\n  e2e_background_catchup:\n    env:\n'
-    printf '      M7_REQUIRE_DECRYPT: "0"\n      M7_REQUIRE_DECRYPT: "1"\n'
-    awk 'BEGIN { for (i = 0; i < 21000; i++) printf "      HAVEN_FILLER_%05d: \"padding padding padding\"\n", i }'
-  } > "${zeroed_big}/${WORKFLOW}"
-  _case "explicit 0 in a 1 MiB workflow still fails" 1 check_workflow_sets_flag "${zeroed_big}"
-
-  echo "self-test: check 1b — the manifest row sets the flag"
+  echo "self-test: check 1 — the manifest row sets the flag"
   local rows="${tmp}/rows" lane="{\"argv\":[\"${RUNNER}\"],\"drive_env\":{\"M7_REQUIRE_DECRYPT\":\"1\"}}"
   _row() { mkdir -p "${rows}/tooling/e2e"; printf '{"lanes":[{"drive":[%s]}]}\n' "$1" > "${rows}/${LANES}"; }
   _row "${lane}"
   _case "a row that sets it passes" 0 check_lane_row_sets_flag "${rows}"
+  # THE CRITICAL FIXTURE: the defect itself. The switch exists in the script,
+  # reads plausibly, and nothing sets it.
+  _row "{\"argv\":[\"${RUNNER}\"]}"
+  _case "a row that sets NOTHING fails (the B2 defect)" 1 check_lane_row_sets_flag "${rows}"
   _row "${lane/\"1\"/\"0\"}"
   _case "a row that sets 0 fails" 1 check_lane_row_sets_flag "${rows}"
   _row "${lane},{\"argv\":[\"${RUNNER}\"]}"
@@ -320,6 +248,7 @@ YAML
   _case "no manifest fails" 1 check_lane_row_sets_flag "${rows}"
 
   echo "self-test: check 2 — runner still hard-fails"
+  local ok="${tmp}/ok"; _mk "${ok}"
   _case "healthy runner passes" 0 check_runner_still_asserts "${ok}"
   local defaulted0="${tmp}/default0"; _mk "${defaulted0}"
   cat > "${defaulted0}/${RUNNER}" <<'SH'
@@ -422,7 +351,7 @@ main() {
 
   if (( FAILED )); then
     echo >&2
-    echo "The e2e-background-catchup lane must prove BACKGROUND DELIVERY, not" >&2
+    echo "The background-catchup lane must prove BACKGROUND DELIVERY, not" >&2
     echo "just that a wake boots. See docs/CI_HARDENING_BACKLOG.md B2 and the" >&2
     echo "header of ${RUNNER}." >&2
     exit 1

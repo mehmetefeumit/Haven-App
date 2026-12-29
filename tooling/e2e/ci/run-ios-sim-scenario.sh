@@ -1452,7 +1452,7 @@ readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 #
 # MANDATORY, with no default. The former `:-false` default was the last place a
 # caller could decline to answer: e2e-profile.yml's iOS job took it silently
-# while the Android job of the SAME lane took Dart's opposite default, so one
+# while the Android job of the same scenario took Dart's opposite default, so one
 # lane ran one scenario on two receive paths and neither half said so
 # (CI_HARDENING_BACKLOG.md A7). Both callers now set it per step, which is what
 # S1 always intended — a per-step decision, not a fallback that happens to be

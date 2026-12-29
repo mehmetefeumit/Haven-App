@@ -1,0 +1,109 @@
+# Reusable workflow: the iOS device build and the Apple cross-check in one job.
+#
+# The two old jobs, build-check.yml's `ios` and cross-check.yml's `apple`, with
+# every command unchanged and one setup between them
+# (docs/CI_RESTRUCTURE_PLAN.md §8.15, owner decision D4). It runs beside them
+# until its parity runs are in and gates no release: the release still requires
+# cross-check.yml's `apple`. scripts/ci/check_ios_build_matches_old_jobs.sh
+# holds it to the text of both.
+
+name: iOS Build
+
+on:
+  workflow_call:
+
+jobs:
+  ios-build:
+    name: Device build and Apple cross-check
+    # HAVEN_LIVE_SYNC-INTENT: production-default — build-check.yml's header.
+    # This job builds what ships, and what ships passes no define.
+    runs-on: xcode-27
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # green runs of the two old jobs took 11.9 and 17.9 min (their comments);
+    # 60 is twice their sum.
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: haven
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The image's default Xcode is not its newest; select the newest stable
+      # one, the Xcode release-build.yml archives TestFlight builds with.
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin, aarch64-apple-ios
+
+      # The entry cross-check.yml's `apple` job saves, under the name rust-cache
+      # gives that job's key: it holds what this job needs, and a second copy
+      # would take another 0.5 GB of a store that is already over its limit.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            haven-core
+            haven/rust_builder
+          shared-key: cross-apple-xcode27-apple
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
+      - name: Get dependencies
+        run: flutter pub get --enforce-lockfile
+
+      # The build's configuration pass by itself (`pod install`, the Swift
+      # packages), which meets the network: retried on a network failure alone,
+      # so a lost DNS lookup costs a wait and a compile error still fails once.
+      - name: Configure the iOS build
+        run: bash ../scripts/ci/retry_on_network_failure.sh -- flutter build ios --debug --no-codesign --config-only
+
+      - name: Build iOS
+        run: flutter build ios --debug --no-codesign
+
+      # The native packages the build compiled are the committed pins (the
+      # workspace's and the project's Package.resolved); flutter build clones
+      # them into build/ios/SourcePackages.
+      - name: Check the iOS build's native pins
+        run: python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages
+
+      # A per-PR proof of the iOS SDK floor App Store Connect enforces; the
+      # TestFlight archive is checked the same way, but only on a tag.
+      - name: Check the iOS build's SDK
+        run: bash ../scripts/ci/check_ios_app_sdk.sh build/ios/iphoneos/Runner.app
+
+      # Security Rule 15: SQLCipher's native logger is compiled out of what we
+      # build, whatever directory cargokit ran cargo from.
+      - name: Probe the iOS build for SQLCipher's logger
+        run: bash ../scripts/ci/check_sqlcipher_logger_omitted.sh build/ios/iphoneos/Runner.app
+
+      # The cross-check. It ran whatever became of the device build while it
+      # was a job of its own, so a failed step above does not skip it.
+      - name: Check macOS (aarch64-apple-darwin)
+        if: ${{ !cancelled() }}
+        working-directory: haven/rust_builder
+        run: cargo check --target aarch64-apple-darwin
+
+      - name: Check iOS (aarch64-apple-ios)
+        if: ${{ !cancelled() }}
+        working-directory: haven/rust_builder
+        run: cargo check --target aarch64-apple-ios

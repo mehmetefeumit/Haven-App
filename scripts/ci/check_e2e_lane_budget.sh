@@ -163,7 +163,7 @@ readonly LB_MANIFEST_REL="scripts/ci/e2e_lane_budget.manifest"
 # Unbounded work inside a deadline: adb install/grant/read round trips, the
 # docker and strfry calls, the secret scans. An ESTIMATE, applied once to every
 # lane and declared nowhere else, so no lane can pick its own. Provenance: the
-# figure e2e-android's hand budget carried since A8, kept because the sick
+# figure the core lane's hand budget carried since A8, kept because the sick
 # device that reaches the other bounds is the one that slows this work down;
 # run 34488512808's healthy single-target lanes spent under 30 s on it.
 readonly UNBOUNDED_WORK_ALLOWANCE_SECS=180

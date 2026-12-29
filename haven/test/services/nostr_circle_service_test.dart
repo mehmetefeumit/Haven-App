@@ -2226,7 +2226,7 @@ void _handoffTests() {
 
   group('handoff durability', () {
     // Releasing frees the Rule-14 guard for an INSTANT. Keeping it free is a
-    // separate property, and it is the one the `e2e-fgs-publish` lane caught
+    // separate property, and it is the one the `fgs-publish` lane caught
     // missing: the paused main isolate is not a dead one, so a suspended
     // publish chain, the live-sync re-subscriber or a maintenance tick simply
     // re-opened the database milliseconds later. The foreground service's next

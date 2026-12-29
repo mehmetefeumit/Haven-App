@@ -115,8 +115,8 @@ readonly HN_CIRCLE_NAME_STEM='Qzvx CIRCLE '
 readonly HN_PETNAME_STEM='Qzvx PETNAME '
 
 # Per-lane fixed coordinates, lat,lon. B1: run-b1-fgs-publish.sh's emulator fix
-# (Dam Square, Amsterdam). B3: HAVEN_B3_GEO_* in e2e-real-gps.yml and in the
-# real-gps row of tooling/e2e/lanes.json (Rothera Research Station, Adelaide
+# (Dam Square, Amsterdam). B3: HAVEN_B3_GEO_* in the real-gps row
+# of tooling/e2e/lanes.json (Rothera Research Station, Adelaide
 # Island — a public landmark in the southern AND western hemispheres, which is
 # what makes an NMEA hemisphere letter wrong loudly). B4: HAVEN_B4_GEO_* in
 # e2e-ios-real-gps.yml and in the ios-real-gps row of the same manifest (open

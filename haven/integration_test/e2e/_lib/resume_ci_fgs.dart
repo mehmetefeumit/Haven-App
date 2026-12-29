@@ -1,5 +1,5 @@
 /// The foreground-service entry point the Android resume lane
-/// (`e2e-android-resume.yml`) starts the service with.
+/// (`run-android-resume.sh`) starts the service with.
 ///
 /// The lane resumes sharing in a NEW process — after an update, a reboot and a
 /// kill — and asserts that it publishes. The debug-only `ws://` loopback

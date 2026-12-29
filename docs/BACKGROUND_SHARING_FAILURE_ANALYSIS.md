@@ -2186,7 +2186,7 @@ the FGS one-shot's ≈ 7–42 %, and P2a then takes that to ≈ 4 % and bounds t
 battery figure — with one COMPUTED figure kept in the list and labelled as such, because deleting it
 would hide the very confusion this block exists to prevent:
 
-- **Android emulator, `e2e-fgs-publish` (B1), device-clock-stamped `dumpsys` samples every ≤ 5 s.**
+- **Android emulator, `fgs-publish` (B1), device-clock-stamped `dumpsys` samples every ≤ 5 s.**
   Parsed `dumpsys location`: exactly ONE Haven registration while backgrounded, interval ≥ 62 s,
   never two in a sample, with the pre-handoff UI request (`@+1s0ms` with `minUpdateDistance=1.0`)
   present as the anti-vacuity arm. `dumpsys power`: `Haven:publish` present only with an `ACQ=` age
@@ -2246,7 +2246,7 @@ row here for battery is not a power change, it is this document's incident with 
   `map_shell_detached_release_test`, and B1's `HANDOFF_CONFIRMED` marker. *P2a*: the rewritten FGS
   cycle preserves the reclaim ordering — `session_reclaim_gate_test.dart`,
   `background_location_task_reclaim_orchestration_test`, `session_guard_contention_test`
-  (`e2e-integration`) — and the paused signal is sent only on a completed handoff, once the session
+  (the `integration` lane) — and the paused signal is sent only on a completed handoff, once the session
   it released is free (`map_shell_location_access_lifecycle_test.dart::the paused signal is the
   hand-off's prompt, and nothing else sends it`, `map_shell_pause_start_test.dart`'s `the prompt
   waits for the session it released`, `background_session_hand_back_test.dart::a read in flight

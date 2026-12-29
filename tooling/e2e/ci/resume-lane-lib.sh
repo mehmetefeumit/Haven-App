@@ -1790,12 +1790,11 @@ FIXTURES
     echo "SELF-TEST FAIL (wiring): the battery-optimisation exemption is removed; Android could then refuse a restart for its own reasons" >&2
     fail=1
   fi
-  local workflow="${BASH_SOURCE[0]%/*}/../../../.github/workflows/e2e-android-resume.yml" launched passed
-  launched="$(grep -E '^[[:space:]]+emulator-options: ' "${workflow}" | sed -E 's/^[[:space:]]+emulator-options: //' | sort -u)"
-  passed="$(grep -E '^[[:space:]]+RESUME_EMULATOR_OPTIONS: ' "${workflow}" | sed -E 's/^[[:space:]]+RESUME_EMULATOR_OPTIONS: //' | sort -u)"
-  if [[ -z "${launched}" || "${launched}" != "${passed}" || "$(wc -l <<<"${launched}")" != 1 ]] \
-     || (( $(grep -cE '^[[:space:]]+RESUME_EMULATOR_OPTIONS: ' "${workflow}") != 2 )); then
-    echo "SELF-TEST FAIL (wiring): both jobs' RESUME_EMULATOR_OPTIONS ('${passed}') must equal their emulator steps' options ('${launched}')" >&2
+  local passed
+  passed="$(jq -r '.lanes[].drive[] | select(.argv[0] | test("/run-android-resume(-stop)?[.]sh$")) | "\(.argv[0] | sub(".*/"; "")) \(.drive_env.RESUME_EMULATOR_OPTIONS)"' \
+    "${BASH_SOURCE[0]%/*}/../lanes.json" | LC_ALL=C sort)"
+  if [[ "${passed}" != $'run-android-resume-stop.sh {emulator_options}\nrun-android-resume.sh {emulator_options}' ]]; then
+    echo "SELF-TEST FAIL (wiring): one row of lanes.json must drive each resume runner, with RESUME_EMULATOR_OPTIONS '{emulator_options}', the options its emulator started with (found: ${passed//$'\n'/; })" >&2
     fail=1
   fi
   rm -rf "${tmp}"

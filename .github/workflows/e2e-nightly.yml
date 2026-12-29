@@ -9,10 +9,18 @@
 # proves the flow is green against the current `main`.
 #
 # The lanes are rows of tooling/e2e/lanes.json, run through the workflows the
-# PR path calls (android-build.yml and e2e-android-lanes.yml), so there is
+# PR path calls (android-build.yml and e2e-android.yml), so there is
 # exactly one definition of each lane — the nightly can't drift from what PRs
 # run. Which rows: those marked `nightly`, held to a literal list by
 # `lane.sh --self-test`.
+#
+# Started by hand, it takes a `filter`: `nightly`, the default, for the same
+# run, or one lane's id from tooling/e2e/lanes.json, on any branch. An Android
+# lane is that one row; an iOS lane is a batch of its own
+# (docs/CI_RESTRUCTURE_PLAN.md §8.16). A filter that is neither, or empty, is
+# red. The filter is text anyone who may start the workflow can write: it
+# reaches a script through the environment and is compared with the manifest's
+# ids there, and only an id from the manifest goes on from it.
 #
 # NOTE — fast-PR-subset split (CI-6, part b) is documented, not coded
 # here: trimming the PR check to a fast subset requires a Dart-side
@@ -26,17 +34,27 @@ name: E2E Nightly
 
 on:
   workflow_dispatch:
+    inputs:
+      filter:
+        description: "nightly, or one lane's id from tooling/e2e/lanes.json (core-live, ios-core-live, …)"
+        type: string
+        required: true
+        default: nightly
   schedule:
     # Nightly at 03:17 UTC: off the hour, where scheduled runs queue
     # hardest, and after soak-nightly.yml's job cap ends (that file's header).
     - cron: '17 3 * * *'
 
+# The Android jobs that wait for no plan are skipped for an iOS lane by its id's
+# prefix (ios-batch.sh refuses one without it). That decides no verdict: what a
+# run may leave out, `verdict` reads from the plan.
 jobs:
   # The run's Android Gradle dependency set, which every Android lane needs and
   # builds offline from (android-gradle-deps.yml). Its failure skips them and
   # reddens `verdict`.
   gradle-deps:
     name: Android Gradle Dependencies
+    if: ${{ !startsWith(inputs.filter, 'ios-') }}
     permissions:
       contents: read
       actions: read
@@ -47,24 +65,28 @@ jobs:
   # skips them and reddens `verdict`.
   relay-image:
     name: Relay Image
+    if: ${{ !startsWith(inputs.filter, 'ios-') }}
     uses: ./.github/workflows/relay-image.yml
 
   # The scanner and the host binaries the lanes run, built and tested by this
   # group's two jobs, whose outputs are their digests.
   rust:
     name: Rust Checks
+    if: ${{ !startsWith(inputs.filter, 'ios-') }}
     uses: ./.github/workflows/rust-check.yml
     with:
       group: lane-tools
 
   lane-plan:
-    name: Plan the Android lanes
+    name: Plan the lanes
     runs-on: ubuntu-latest
     # One jq pass over a small file; the cap bounds a runner that stalls.
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
+      platform: ${{ steps.plan.outputs.platform }}
+      ios: ${{ steps.plan.outputs.ios }}
       android: ${{ steps.plan.outputs.android }}
       build_shards: ${{ steps.plan.outputs.build_shards }}
     steps:
@@ -73,7 +95,9 @@ jobs:
 
       - name: Plan the lanes
         id: plan
-        run: bash tooling/e2e/ci/lane.sh plan nightly >> "${GITHUB_OUTPUT}"
+        env:
+          HAVEN_FILTER: ${{ github.event_name == 'schedule' && 'nightly' || inputs.filter }}
+        run: bash tooling/e2e/ci/lane.sh plan "${HAVEN_FILTER}" >> "${GITHUB_OUTPUT}"
 
   android-build:
     name: Android Build
@@ -85,18 +109,30 @@ jobs:
   # The rows of tooling/e2e/lanes.json marked `nightly`: the core flow on the
   # poll path, the component integration tests, and relay management (two
   # distinct relays, plus the fault relays the relay-status target reads every
-  # state from).
+  # state from). Or the one row the filter names.
   e2e-android-lanes:
     name: E2E Android Lanes (nightly)
     needs: [lane-plan, android-build, rust, relay-image]
-    uses: ./.github/workflows/e2e-android-lanes.yml
+    uses: ./.github/workflows/e2e-android.yml
     with:
       lanes: ${{ needs.lane-plan.outputs.android }}
       scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}
       e2e_tools_sha256: ${{ needs.rust.outputs.e2e_tools_sha256 }}
 
+  # The one iOS lane the filter names. The cap is the largest batch's, which
+  # ios-batch.sh holds it to; every step has its own.
+  e2e-ios-lane:
+    name: E2E iOS (one lane)
+    needs: [lane-plan]
+    if: ${{ needs.lane-plan.outputs.platform == 'ios' }}
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ${{ needs.lane-plan.outputs.ios }}
+      job_cap: 357
+
   # Red unless every job above succeeded: a lane skipped because the Gradle
   # dependency job failed is not a passed lane (scripts/ci/check_all_jobs_passed.sh).
+  # Only the other platform's jobs may be skipped, once the plan has named one.
   verdict:
     name: All jobs passed
     if: always()
@@ -107,6 +143,7 @@ jobs:
       - lane-plan
       - android-build
       - e2e-android-lanes
+      - e2e-ios-lane
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -120,4 +157,5 @@ jobs:
       - name: Every job this run needs succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
+          PLANNED_PLATFORM: ${{ needs.lane-plan.outputs.platform }}
         run: bash scripts/ci/check_all_jobs_passed.sh --judge

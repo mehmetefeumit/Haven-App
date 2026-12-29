@@ -10,6 +10,9 @@
 # simulator and calls that one; its oracles are the Android lanes'
 # (wire-oracles-lib.sh), its scan is scan-logs.sh.
 #
+# <batch> is a batch's id, or a lane's, which is then a batch of that lane alone
+# (e2e-nightly.yml's filter).
+#
 #   plan <batch>             the slots' lane ids and caps, for GITHUB_OUTPUT;
 #                            the architecture to build for goes to GITHUB_ENV
 #   servers <batch>          the relay, the recorder and the other servers of the
@@ -112,11 +115,11 @@ lane_of() {
   [[ -n "${row}" ]] || die "no iOS lane '$1' in the manifest"
   echo "${row}"
 }
-lanes_of() { jq -r --arg b "$1" '.ios_batches[] | select(.id == $b) | .lanes[].id' "${MANIFEST}"; }
+lanes_of() { jq -r --arg b "$1" '.ios_batches[] | if .id == $b then .lanes[].id else .lanes[].id | select(. == $b) end' "${MANIFEST}"; }
 field() { jq -r ".$2" <<<"$1"; }
 has_recorder() { [[ "$(field "$1" servers)" == recorder ]]; }
 has_lifecycle_log() { [[ "$(field "$1" lifecycle_log)" == true ]]; }
-two_archs() { jq -e --arg b "$1" 'any(.ios_batches[]; .id == $b and .two_archs == true)' "${MANIFEST}" >/dev/null; }
+two_archs() { jq -e --arg b "$1" 'any(.ios_batches[]; any(.id, .lanes[].id; . == $b) and .two_archs == true)' "${MANIFEST}" >/dev/null; }
 # The cap of the batch's cold build, in minutes. Beside the simulator it took 17
 # to 23 for one architecture (four batches) and 34.7 for two (run 52298948447).
 prebuild_cap_of() { if two_archs "$1"; then echo 55; else echo 35; fi; }
@@ -131,7 +134,8 @@ transcript_of() {
 logs_of() { jq -r '.logs[]?' <<<"$1"; }
 
 # callers — every `<workflow> <batch> <job_cap>` that calls the batch workflow;
-# `?` for an input that is not written beside the call.
+# `?` for an input that is not written beside the call, and `*` for the batch
+# that a run plans for itself, which is one lane.
 callers() {
   local f
   for f in "${REPO_ROOT}"/.github/workflows/*.yml; do
@@ -140,7 +144,7 @@ callers() {
       /^  [A-Za-z0-9_-]+:/ { out() }
       /^[[:space:]]*#/ { next }
       index($0, call) { on = 1 }
-      on && $1 == "batch:" { b = $2 }
+      on && $1 == "batch:" { b = $0 ~ /^ *batch: \$\{\{ needs\.lane-plan\.outputs\.ios \}\}$/ ? "*" : $2 }
       on && $1 == "job_cap:" { c = $2 }
       END { out() }' "${f}"
   done
@@ -208,7 +212,10 @@ validate() {
   got="$(callers)"
   while read -r wf batch cap; do
     [[ -n "${wf}" ]] || continue
-    [[ -n "$(lanes_of "${batch}" 2>/dev/null)" ]] || echo "${wf}: calls the batch '${batch}', which the manifest does not hold"
+    # One lane takes no longer than the batch that holds it.
+    if [[ "${batch}" == "*" ]]; then
+      awk -v cap="${cap}" '$2 != "*" && $3 > cap + 0 { exit 1 }' <<<"${got}" || echo "${wf}: job_cap '${cap}' for one planned lane is below a batch's"
+    else [[ -n "$(jq -r --arg b "${batch}" '.ios_batches[] | select(.id == $b) | .id' "${MANIFEST}" 2>/dev/null)" ]] || echo "${wf}: calls the batch '${batch}', which the manifest does not hold"; fi
     [[ "${cap}" =~ ^[0-9]+$ ]] && (( cap <= MAX_JOB_CAP )) || echo "${wf}: job_cap '${cap}' for ${batch} is not a number up to ${MAX_JOB_CAP}"
   done <<<"${got}"
   while IFS= read -r id; do
@@ -290,7 +297,7 @@ build_cmd() {
 # servers_cmd <batch> — builds what its lanes' servers run, before the attempts.
 servers_cmd() {
   printf '%s' "cargo build --release --manifest-path tooling/e2e/local-relay/Cargo.toml"
-  ! jq -e --arg b "$1" 'any(.ios_batches[] | select(.id == $b) | .lanes[]; .servers == "profile")' "${MANIFEST}" >/dev/null \
+  ! jq -e --arg b "$1" 'any(.ios_batches[] | (select(.id == $b) | .lanes[]), (.lanes[] | select(.id == $b)); .servers == "profile")' "${MANIFEST}" >/dev/null \
     || printf '%s' " && cargo build --release --manifest-path tooling/e2e/local-blossom/Cargo.toml"
   echo
 }
@@ -997,7 +1004,7 @@ cmd_render() { # <file>
     sed -n '1,/^jobs:$/p' "${workflow}"
     while read -r batch cap; do
       render_batch "${workflow}" "${batch}" "${cap}"
-    done < <(callers | cut -d' ' -f2- | sort -u)
+    done < <(callers | awk '$2 != "*" { print $2, $3 }' | sort -u)
   } > "${out}"
   if grep -nE '^[^#]*(steps\.plan\.outputs\.|ios-batch\.sh (attempt|servers|configure|prebuild|stop))' "${out}" >&2 \
      || sed '1,/^jobs:$/d' "${out}" | grep -nE 'inputs\.' >&2; then
@@ -1013,7 +1020,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=329
+  readonly SELF_TEST_CASES=342
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1047,7 +1054,7 @@ self_test() {
     "${BATCH_DIR}/ios-batch.sh" > "${T}/tooling/e2e/ci/ios-batch.sh"
   cp "${BATCH_DIR}"/{ios-sim-lib,ios-flake-lib,drive-log-lib,wire-oracles-lib}.sh "${BATCH_DIR}"/{logscan-gate,host-needles}.sh "${T}/tooling/e2e/ci/"
   cp "${MANIFEST}" "${T}/tooling/e2e/lanes.json"
-  cp "${REPO_ROOT}/${WORKFLOW_REL}" "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
+  cp "${REPO_ROOT}/${WORKFLOW_REL}" "${REPO_ROOT}"/.github/workflows/{ci,e2e-nightly}.yml "${T}/.github/workflows/"
   cp "${PINNED_IDS_FILE}" "${T}/scripts/ci/"
   local f want
   while IFS= read -r f; do mkdir -p "${T}/haven/$(dirname "${f}")"; : > "${T}/haven/${f}"; done \
@@ -1323,6 +1330,31 @@ ROWS
   done
   sed 's/batch: ios-core/batch: ios-typo/' "${REPO_ROOT}/.github/workflows/ci.yml" > "${T}/.github/workflows/ci.yml"
   says "refused: a caller of a batch the manifest lacks" 2 "the manifest does not hold" ib plan ios-core
+  cp "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
+
+  # A lane's id is a batch of that lane alone, built and judged as in its own.
+  fresh
+  says "a lane planned by itself" 0 - ib GITHUB_ENV="${tmp}/env-live" plan ios-core-live
+  is "is one slot, with its own caps" "$(printf '%s\n' prebuild_cap=35 lane1=ios-core-live lane1_attempt=45 lane1_step_cap=95 lane2= lane2_attempt=1 lane2_step_cap=1 lane3= lane3_attempt=1 lane3_step_cap=1)" "$(cat "${tmp}/out")"
+  is "is built for the one architecture" FLUTTER_XCODE_ARCHS=arm64 "$(cat "${tmp}/env-live")"
+  says "a lane of the batch for two architectures" 0 "prebuild_cap=55" ib GITHUB_ENV="${tmp}/env-profile" plan ios-profile-sharing
+  is "stays one for both" "" "$(cat "${tmp}/env-profile" 2>/dev/null || true)"
+  is "each has its own servers, no other lane's" "$(printf 'cargo build --release --manifest-path tooling/e2e/%s/Cargo.toml\n' local-relay local-relay local-blossom)" \
+    "$(: > "${tmp}/calls"; ib servers ios-core-live; ib servers ios-profile-sharing; calls .)"
+  is "its cold build is for its own defines" "HAVEN_LIVE_SYNC=true bash tooling/e2e/ci/prebuild-ios-app.sh --build-only integration_test/e2e/e2e_combined.dart" \
+    "$(build_cmd ios-core-live --build-only)"
+  quiet slot ios-core-live
+  says "and its verdict asks for that lane alone" 0 "| ios-core-live | pass |" ib verdict ios-core-live
+  is "in a table of one" 1 "$(grep -c '^| ios-' "${tmp}/out")"
+  sed 's/job_cap: .*/job_cap: 356/' "${REPO_ROOT}/.github/workflows/e2e-nightly.yml" > "${T}/.github/workflows/e2e-nightly.yml"
+  says "refused: a cap for one planned lane below a batch's" 2 "is below a batch's" ib plan ios-core
+  sed 's/job_cap: .*/job_cap: soon/' "${REPO_ROOT}/.github/workflows/e2e-nightly.yml" > "${T}/.github/workflows/e2e-nightly.yml"
+  says "refused: one that is no number" 2 "is not a number up to 360" ib plan ios-core
+  sed 's/lane-plan[.]outputs[.]ios/lane-plan.outputs.typed/' "${REPO_ROOT}/.github/workflows/e2e-nightly.yml" > "${T}/.github/workflows/e2e-nightly.yml"
+  says "refused: a batch from anywhere but the plan" 2 "the manifest does not hold" ib plan ios-core
+  cp "${REPO_ROOT}/.github/workflows/e2e-nightly.yml" "${T}/.github/workflows/"
+  sed 's/batch: ios-core$/batch: ios-core-live/' "${REPO_ROOT}/.github/workflows/ci.yml" > "${T}/.github/workflows/ci.yml"
+  says "refused: one lane in the place of its batch" 2 "the manifest does not hold" ib plan ios-core
   cp "${REPO_ROOT}/.github/workflows/ci.yml" "${T}/.github/workflows/"
 
   # A sourced helper that set one would be read by no lane's rule.
@@ -1624,7 +1656,7 @@ ROWS
     waits=$(( $(sed -nE 's/^        timeout-minutes: ([0-9]+)$/\1/p' "${tmp}/workflow.yml" | paste -sd+ -) + 6 + $(prebuild_cap_of "${batch}") ))
     while IFS= read -r lane; do waits=$(( waits + $(step_cap_of "$(lane_of "${lane}")") )); done < <(lanes_of "${batch}")
     is "${batch}: its job's cap is the sum of its steps'" "${waits}" "${cap}"
-  done < <(callers)
+  done < <(callers | awk '$2 != "*"')
   # The old poll leg took 448 s for the same reads once in 25 jobs.
   is "the lanes that read the log four times have the time for it" 1 "$(( $(log_budget "$(lane_of ios-bg-publish-when-in-use-poll)") > 448 ))"
 

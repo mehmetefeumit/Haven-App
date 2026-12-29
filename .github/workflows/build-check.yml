@@ -28,9 +28,9 @@
 #
 #   HAVEN_LIVE_SYNC-INTENT: production-default
 #
-# The guard allows that token in this file and in release-build.yml only; any
-# other workflow reaching for it has to edit the guard's allowlist, which is a
-# reviewable act rather than a silent omission.
+# The guard allows that token only in the files its allowlist names; any other
+# workflow reaching for it has to edit that list, which is a reviewable act
+# rather than a silent omission.
 
 name: Build Check
 

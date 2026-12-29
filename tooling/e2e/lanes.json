@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. While a lane's old workflow still runs beside its row, the two must stay equal: the row's env, target, runner, deadline and emulator options are the old job's, verbatim (lane.sh --self-test compares them).",
+  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. What each row does is pinned literally in tooling/e2e/lanes.pins.txt, which lane.sh --self-test compares it to.",
   "lanes": [
     {
       "id": "clock-skew",
@@ -474,7 +474,7 @@
       ],
       "deadline_min": 35,
       "uncapped_min": 12.9,
-      "uncapped_measured": "201 runs with e2e-android.yml's, worst 30792258968",
+      "uncapped_measured": "201 runs with the deleted e2e-android.yml's, worst 30792258968",
       "logscan_profile": "host",
       "logs": ["/tmp/profile-android-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-profile-7778.log", "/tmp/strfry-profile-7779.log", "/tmp/strfry-profile-7780.log", "/tmp/blossom-summary.log", "/tmp/blossom-primary.log"],
       "oracles": ["egress-report"],

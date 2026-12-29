@@ -346,7 +346,7 @@ class NostrCircleService implements CircleService {
   /// the guard held by a main isolate that is provably alive, its reclaim
   /// correctly declines (a reclaim is for a dead owner), and background
   /// publishing stays dead through the very handoff meant to enable it — which
-  /// is exactly what the `e2e-fgs-publish` lane observed.
+  /// is exactly what the `fgs-publish` lane observed.
   ///
   /// So this latches [_handedOff] as well as releasing, and the latch is what
   /// makes the handoff hold. It expires on the way back up ([_handoffHolds]).

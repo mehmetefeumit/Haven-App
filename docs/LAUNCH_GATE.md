@@ -124,7 +124,7 @@ receiver and the resume notice read by name (`fgs_notification_sharing`,
 `android_resume_notice_title`, `…_body`, `…_channel_name`) are in the APK. A
 violation is rc 1; an input that proves nothing is rc 2. `repo-guards.yml` runs
 its `--self-test`. What the receiver then DOES on a device is the
-`e2e-android-resume.yml` lane's.
+`resume` and `resume-stop` lanes'.
 
 ### 1d. Foreground-service declarations — `scripts/ci/check_apk_fgs_declarations.sh`
 
@@ -460,7 +460,7 @@ debug logging.
   the baseline leg the ONLY offline route to the MapShell photo round on a
   release build: if a migration ever stops supporting v0.1.13's data, the gate
   goes rc 2 rather than silently losing root cause A, and the debug photo UI
-  lane (`e2e-profile.yml` `e2e_profile_android_ui`) still catches it.
+  lane (`profile-android-ui`) still catches it.
 - The onboarding photo is not checked after a restart: offline, SETUP_HELD
   never shows it again.
 - Whether the photo is published: offline there is nothing to publish to; the
@@ -557,10 +557,11 @@ Every one of these jobs runs on GitHub's `xcode-27` image and selects Xcode
 (owner decision D1, 2026-11-28): from April 2027 App Store Connect refuses an
 upload not built with the iOS 27 SDK, and the gate launches what TestFlight
 receives. `scripts/ci/check_release_launch_gated.sh` holds the wiring: G9 the
-SDK check before the upload, before the launch and after every `build-check.yml`
-iOS build, each as an unconditional whole-command step, G10 every iOS-building job on
-the TestFlight job's runner and Xcode with the `xcode-NN` label at or above
-`IOS_SDK_FLOOR`, G11 the XCTest bundle below. The app targets iOS 15.0.
+SDK check before the upload, before the launch and after every iOS build of
+`build-check.yml` and `ios-build.yml`, each as an unconditional whole-command
+step, G10 every iOS-building job on the TestFlight job's runner and Xcode with
+the `xcode-NN` label at or above `IOS_SDK_FLOOR`, G11 the XCTest bundle below.
+The app targets iOS 15.0.
 
 The gate must run green at least ten times on `ci.yml` before it is relied on as
 a required release gate; it is wired as one now (owner decision OD2).

@@ -1,0 +1,918 @@
+# What each row of lanes.json does, written out: `tooling/e2e/ci/lane.sh
+# --self-test` computes it from the rendered workflow and lane.sh's own
+# functions, run among stubs, and compares (held_to_pins). First written from
+# the workflows the rows replaced (docs/CI_RESTRUCTURE_PLAN.md §8.11), which
+# held these values until they were deleted; nothing else does now. A change
+# here changes what a lane covers, so review it as one.
+#
+# A block is `[<ids, or * for every row> <kind>]` and the lines below it. A
+# row's blocks of one kind add up; `none` is written where a row does nothing.
+
+[clock-skew caps]
+drive step 41 min, job 114 min
+
+[fgs-publish,kp-rotation caps]
+drive step 42 min, job 114 min
+
+[real-gps caps]
+drive step 36 min, job 108 min
+
+[permission-revocation caps]
+drive step 57 min, job 131 min
+
+[network-reconnect caps]
+drive step 38 min, job 110 min
+
+[location-provider-toggle caps]
+drive step 40 min, job 114 min
+
+[background-catchup caps]
+drive step 40 min, job 113 min
+
+[resume caps]
+drive step 146 min, job 219 min
+
+[resume-stop caps]
+drive step 161 min, job 234 min
+
+[integration caps]
+drive step 35 min, job 108 min
+
+[relay-management caps]
+drive step 44 min, job 118 min
+
+[core-poll caps]
+drive step 48 min, job 130 min
+
+[core-live caps]
+drive step 64 min, job 146 min
+
+[profile-android caps]
+drive step 45 min, job 127 min
+
+[profile-android-ui caps]
+drive step 60 min, job 143 min
+
+[clock-skew uncapped]
+3.1 (33 runs, worst 31507917222)
+
+[fgs-publish uncapped]
+3.0 (47 runs, worst 30792258968)
+
+[real-gps uncapped]
+2.9 (33 runs, worst 32661622879)
+
+[permission-revocation uncapped]
+4.1 (33 runs, worst 32646436116)
+
+[network-reconnect uncapped]
+2.9 (33 runs, worst 32784223261)
+
+[kp-rotation uncapped]
+2.7 (31 runs, worst 31868809387)
+
+[location-provider-toggle uncapped]
+4.4 (32 runs, worst 31507917222)
+
+[background-catchup,resume,resume-stop uncapped]
+3.6 (52 runs, worst 34488512808)
+
+[integration uncapped]
+3.6 (96 runs, worst 34488512808)
+
+[relay-management uncapped]
+4.4 (259 runs, worst 28105109440)
+
+[core-poll,core-live uncapped]
+12.9 (149 runs, worst 30792258968)
+
+[profile-android uncapped]
+12.9 (201 runs with the deleted e2e-android.yml's, worst 30792258968)
+
+[profile-android-ui uncapped]
+14 (201 runs of e2e_profile_android's family, worst 30792258968)
+
+[* env]
+FLUTTER_SUPPRESS_ANALYTICS=true
+HAVEN_LOGSCAN=true
+STRFRY_IMAGE=${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
+
+[clock-skew,permission-revocation,location-provider-toggle env]
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=host
+
+[fgs-publish,network-reconnect,integration env]
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+
+[real-gps env]
+HAVEN_B3_GEO_LAT=-67.573047
+HAVEN_B3_GEO_LON=-68.069783
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=host
+
+[kp-rotation env]
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_E2E_RELAY_2=ws://10.0.2.2:7778
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=host
+
+[background-catchup env]
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+M7_EMULATOR_OPTIONS=-no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+M7_REQUIRE_DECRYPT=1
+
+[resume,resume-stop env]
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+RESUME_EMULATOR_OPTIONS=-no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+
+[relay-management env]
+HAVEN_E2E_FAULT_RELAYS=green=store@7779,refuse=refuse@7780,drop=drop@7781,stall=stall@7782,hole=blackhole@7783,closed=closed@7784,lookup=store@7785
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_E2E_RELAY_2=ws://10.0.2.2:7778
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+
+[core-poll env]
+HAVEN_DRIVE_TIMEOUT=12m
+HAVEN_E2E_DISCOVERY_RELAY=ws://10.0.2.2:7792
+HAVEN_E2E_GATED_INBOX_RELAY=ws://10.0.2.2:7790
+HAVEN_E2E_GATED_STORE_PROBE=ws://10.0.2.2:7791
+HAVEN_E2E_LOCATION_RELAY=ws://10.0.2.2:7789
+HAVEN_E2E_NO_BACKGROUND=true
+HAVEN_E2E_RELAY=ws://10.0.2.2:7788
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=proxy
+
+[core-live env]
+HAVEN_DRIVE_TIMEOUT=28m
+HAVEN_E2E_DISCOVERY_RELAY=ws://10.0.2.2:7792
+HAVEN_E2E_GATED_INBOX_RELAY=ws://10.0.2.2:7790
+HAVEN_E2E_GATED_STORE_PROBE=ws://10.0.2.2:7791
+HAVEN_E2E_LOCATION_RELAY=ws://10.0.2.2:7789
+HAVEN_E2E_NO_BACKGROUND=true
+HAVEN_E2E_RELAY=ws://10.0.2.2:7788
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=proxy
+
+[profile-android env]
+HAVEN_DRIVE_TIMEOUT=12m
+HAVEN_E2E_BLOSSOM_URLS=http://10.0.2.2:3000,http://10.0.2.2:3002
+HAVEN_E2E_NO_BACKGROUND=true
+HAVEN_E2E_PROFILE_RELAY=ws://10.0.2.2:7778
+HAVEN_E2E_PROFILE_RELAYS=ws://10.0.2.2:7778,ws://10.0.2.2:7779,ws://10.0.2.2:7780
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+
+[profile-android-ui env]
+HAVEN_DRIVE_TIMEOUT=20m
+HAVEN_E2E_BLOSSOM_URLS=http://10.0.2.2:3000,http://10.0.2.2:3002
+HAVEN_E2E_PROFILE_RELAY=ws://10.0.2.2:7778
+HAVEN_E2E_PROFILE_RELAYS=ws://10.0.2.2:7778,ws://10.0.2.2:7779,ws://10.0.2.2:7780
+HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+
+[* emulator]
+api-level: 34
+arch: x86_64
+disable-animations: true
+emulator-boot-timeout: 420
+force-avd-creation: false
+pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
+profile: pixel_6
+target: google_apis
+
+[clock-skew emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 31m "clock-skew drive" -- bash tooling/e2e/ci/run-b8-clock-skew.sh /tmp/integration-apks/b8_clock_skew_test.apk integration_test/b8_clock_skew_test.dart
+
+[fgs-publish emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 32m "fgs-publish drive" -- bash tooling/e2e/ci/run-b1-fgs-publish.sh /tmp/integration-apks/b1_fgs_live_foreground_test.apk integration_test/b1_fgs_live_foreground_test.dart
+
+[real-gps emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 26m "real-gps drive" -- bash tooling/e2e/ci/run-b3-real-gps.sh /tmp/integration-apks/b3_real_gps_test.apk integration_test/b3_real_gps_test.dart
+
+[permission-revocation emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 47m "permission-revocation drive" -- bash tooling/e2e/ci/run-b5-permission-revocation.sh /tmp/integration-apks/b5_permission_revocation_test.apk integration_test/b5_permission_revocation_test.dart
+
+[network-reconnect emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 28m "network-reconnect drive" -- bash tooling/e2e/ci/run-b9-network-reconnect.sh /tmp/integration-apks/b9_network_reconnect_test.apk integration_test/b9_network_reconnect_test.dart
+
+[kp-rotation emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 32m "kp-rotation drive" -- bash tooling/e2e/ci/run-kp-rotation.sh /tmp/integration-apks/kp_rotation_wire_test.apk integration_test/kp_rotation_wire_test.dart
+
+[location-provider-toggle emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 30m "location-provider-toggle drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-b6-location-provider-toggle.sh /tmp/integration-apks/b6_location_provider_toggle_test.apk integration_test/b6_location_provider_toggle_test.dart'
+
+[background-catchup emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
+script: bash tooling/e2e/ci/run-with-deadline.sh 30m "background-catchup drive" -- bash tooling/e2e/ci/run-m7-background-catchup.sh /tmp/integration-apks/m7_worker_setup_test.apk /tmp/integration-apks/m7_worker_pending_wipe_test.apk /tmp/integration-apks/m7_worker_disable_test.apk
+
+[resume emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 136m "resume drive" -- bash tooling/e2e/ci/run-android-resume.sh /tmp/integration-apks/android_resume_setup_test.apk
+
+[resume-stop emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 151m "resume-stop drive" -- bash tooling/e2e/ci/run-android-resume-stop.sh /tmp/integration-apks/android_resume_setup_test.apk
+
+[integration emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 25m "integration drive" -- bash tooling/e2e/ci/run-integration-tests.sh integration_test/e2e/smoke_test.dart=/tmp/integration-apks/smoke_test.apk integration_test/app_test.dart=/tmp/integration-apks/app_test.apk integration_test/keyring_test.dart=/tmp/integration-apks/keyring_test.apk integration_test/encryption_pipeline_test.dart=/tmp/integration-apks/encryption_pipeline_test.apk integration_test/circle_service_remove_member_test.dart=/tmp/integration-apks/circle_service_remove_member_test.apk integration_test/circle_admin_leave_ghost_test.dart=/tmp/integration-apks/circle_admin_leave_ghost_test.apk integration_test/session_guard_contention_test.dart=/tmp/integration-apks/session_guard_contention_test.apk integration_test/welcome_redelivery_test.dart=/tmp/integration-apks/welcome_redelivery_test.apk integration_test/onboarding_online_test.dart=/tmp/integration-apks/onboarding_online_test.apk
+
+[relay-management emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 34m "relay-management drive" -- bash -c 'bash tooling/e2e/ci/run-relay-management.sh integration_test/relay_customization_publish_test.dart=/tmp/integration-apks/relay_customization_publish_test.apk integration_test/relay_customization_trigger_test.dart=/tmp/integration-apks/relay_customization_trigger_test.apk integration_test/relay_resync_convergence_test.dart=/tmp/integration-apks/relay_resync_convergence_test.apk integration_test/relay_two_plane_privacy_test.dart=/tmp/integration-apks/relay_two_plane_privacy_test.apk; r1=$?; HAVEN_DRIVE_TIMEOUT=27m HAVEN_RELAY_MGMT_LOG_DIR=/tmp/relay-mgmt-logs/status bash tooling/e2e/ci/run-relay-management.sh integration_test/relay_management_status_test.dart=/tmp/integration-apks/relay_management_status_test.apk; r2=$?; test "${r1}" = 0 && test "${r2}" = 0'
+
+[core-poll emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 38m "core-poll drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart=/tmp/integration-apks/e2e_combined.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
+
+[core-live emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 54m "core-live drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart=/tmp/integration-apks/e2e_combined.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
+
+[profile-android emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 35m "profile-android drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_profile_sharing.dart=/tmp/integration-apks/e2e_profile_sharing.apk'
+
+[profile-android-ui emulator]
+emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+script: bash tooling/e2e/ci/run-with-deadline.sh 50m "profile-android-ui drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-photo-ui-scenario.sh integration_test/e2e/e2e_profile_ui_photo.dart=/tmp/integration-apks/e2e_profile_ui_photo.apk'
+
+[clock-skew build]
+--target=integration_test/b8_clock_skew_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=false
+1 android-x64
+
+[fgs-publish build]
+--target=integration_test/b1_fgs_live_foreground_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=true
+1 android-x64
+
+[real-gps build]
+--target=integration_test/b3_real_gps_test.dart
+1 --dart-define=HAVEN_B3_GEO_LAT=-67.573047
+1 --dart-define=HAVEN_B3_GEO_LON=-68.069783
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=false
+1 android-x64
+
+[permission-revocation build]
+--target=integration_test/b5_permission_revocation_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=false
+1 android-x64
+
+[network-reconnect build]
+--target=integration_test/b9_network_reconnect_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=true
+1 android-x64
+
+[kp-rotation build]
+--target=integration_test/kp_rotation_wire_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_E2E_RELAY_2=ws://10.0.2.2:7778
+1 --dart-define=HAVEN_LIVE_SYNC=false
+1 android-x64
+
+[location-provider-toggle build]
+--target=integration_test/b6_location_provider_toggle_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=false
+1 android-x64
+
+[background-catchup build]
+--target=integration_test/m7_worker_setup_test.dart
+--target=integration_test/m7_worker_pending_wipe_test.dart
+--target=integration_test/m7_worker_disable_test.dart
+3 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+3 --dart-define=HAVEN_LIVE_SYNC=true
+3 android-x64
+
+[resume,resume-stop build]
+--target=integration_test/android_resume_setup_test.dart
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=true
+1 android-x64
+
+[integration build]
+--target=integration_test/e2e/smoke_test.dart
+--target=integration_test/app_test.dart
+--target=integration_test/keyring_test.dart
+--target=integration_test/encryption_pipeline_test.dart
+--target=integration_test/circle_service_remove_member_test.dart
+--target=integration_test/circle_admin_leave_ghost_test.dart
+--target=integration_test/session_guard_contention_test.dart
+--target=integration_test/welcome_redelivery_test.dart
+--target=integration_test/onboarding_online_test.dart
+1 --dart-define=HAVEN_E2E_LOCATION_RELAY=ws://10.0.2.2:7782
+9 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+9 --dart-define=HAVEN_LIVE_SYNC=true
+9 android-x64
+
+[relay-management build]
+--target=integration_test/relay_customization_publish_test.dart
+--target=integration_test/relay_customization_trigger_test.dart
+--target=integration_test/relay_resync_convergence_test.dart
+--target=integration_test/relay_two_plane_privacy_test.dart
+--target=integration_test/relay_management_status_test.dart
+5 --dart-define=HAVEN_E2E_FAULT_RELAYS=green=store@7779,refuse=refuse@7780,drop=drop@7781,stall=stall@7782,hole=blackhole@7783,closed=closed@7784,lookup=store@7785
+5 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+5 --dart-define=HAVEN_E2E_RELAY_2=ws://10.0.2.2:7778
+5 --dart-define=HAVEN_LIVE_SYNC=true
+5 android-x64
+
+[core-poll build]
+--target=integration_test/e2e/e2e_combined.dart
+1 --dart-define=HAVEN_E2E_DISCOVERY_RELAY=ws://10.0.2.2:7792
+1 --dart-define=HAVEN_E2E_GATED_INBOX_RELAY=ws://10.0.2.2:7790
+1 --dart-define=HAVEN_E2E_GATED_STORE_PROBE=ws://10.0.2.2:7791
+1 --dart-define=HAVEN_E2E_LOCATION_RELAY=ws://10.0.2.2:7789
+1 --dart-define=HAVEN_E2E_NO_BACKGROUND=true
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7788
+1 --dart-define=HAVEN_LIVE_SYNC=false
+1 --dart-define=HAVEN_WIRE_SENTINEL=the-sentinel
+1 android-x64
+
+[core-live build]
+--target=integration_test/e2e/e2e_combined.dart
+1 --dart-define=HAVEN_E2E_DISCOVERY_RELAY=ws://10.0.2.2:7792
+1 --dart-define=HAVEN_E2E_GATED_INBOX_RELAY=ws://10.0.2.2:7790
+1 --dart-define=HAVEN_E2E_GATED_STORE_PROBE=ws://10.0.2.2:7791
+1 --dart-define=HAVEN_E2E_LOCATION_RELAY=ws://10.0.2.2:7789
+1 --dart-define=HAVEN_E2E_NO_BACKGROUND=true
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7788
+1 --dart-define=HAVEN_LIVE_SYNC=true
+1 --dart-define=HAVEN_WIRE_SENTINEL=the-sentinel
+1 android-x64
+
+[profile-android build]
+--target=integration_test/e2e/e2e_profile_sharing.dart
+1 --dart-define=HAVEN_E2E_BLOSSOM_URLS=http://10.0.2.2:3000,http://10.0.2.2:3002
+1 --dart-define=HAVEN_E2E_NO_BACKGROUND=true
+1 --dart-define=HAVEN_E2E_PROFILE_RELAY=ws://10.0.2.2:7778
+1 --dart-define=HAVEN_E2E_PROFILE_RELAYS=ws://10.0.2.2:7778,ws://10.0.2.2:7779,ws://10.0.2.2:7780
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=true
+1 android-x64
+
+[profile-android-ui build]
+--target=integration_test/e2e/e2e_profile_ui_photo.dart
+1 --dart-define=HAVEN_E2E_BLOSSOM_URLS=http://10.0.2.2:3000,http://10.0.2.2:3002
+1 --dart-define=HAVEN_E2E_PROFILE_RELAY=ws://10.0.2.2:7778
+1 --dart-define=HAVEN_E2E_PROFILE_RELAYS=ws://10.0.2.2:7778,ws://10.0.2.2:7779,ws://10.0.2.2:7780
+1 --dart-define=HAVEN_E2E_RELAY=ws://10.0.2.2:7777
+1 --dart-define=HAVEN_LIVE_SYNC=true
+1 android-x64
+
+[clock-skew,fgs-publish,real-gps,permission-revocation,network-reconnect,location-provider-toggle,background-catchup,resume,resume-stop,integration relays]
+start-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+
+[kp-rotation relays]
+start-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+start-strfry.sh  container=strfry2 port=7778 data=/tmp/strfry2-data config=strfry.conf alias= routes= blossom=
+stop-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-strfry.sh  container=strfry2 port=7777 data=/tmp/strfry2-data config=strfry.conf alias= routes= blossom=
+
+[relay-management relays]
+start-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+start-strfry.sh  container=strfry2 port=7778 data=/tmp/strfry2-data config=strfry-negentropy.conf alias= routes= blossom=
+stop-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-strfry.sh  container=strfry2 port=7777 data=/tmp/strfry2-data config=strfry.conf alias= routes= blossom=
+pkill -f -- --haven-fault-relay-instance= | all
+
+[core-poll,core-live relays]
+start-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+start-strfry.sh  container=strfry-gated port=7778 data=/tmp/strfry-gated-data config=strfry.conf alias= routes= blossom=
+start-wire-proxy.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes=7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777 blossom=
+stop-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-strfry.sh  container=strfry-gated port=7777 data=/tmp/strfry-gated-data config=strfry.conf alias= routes= blossom=
+
+[profile-android,profile-android-ui relays]
+start-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+start-profile-relays.sh docker 7778 7779 7780 container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+start-local-blossom.sh 3000 --profile primal --cdn-port 3001 --control container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+start-blossom.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=3002
+stop-strfry.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-profile-relays.sh docker 7778 7779 7780 container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-local-blossom.sh 3000 container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-blossom.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+
+[clock-skew,fgs-publish,real-gps,permission-revocation,kp-rotation,background-catchup,resume,resume-stop,integration,relay-management restore]
+none
+
+[network-reconnect restore]
+adb shell cmd connectivity airplane-mode disable | all
+sudo iptables -D OUTPUT -j HAVEN_B9_OUTAGE | all
+sudo iptables -F HAVEN_B9_OUTAGE | all
+sudo iptables -X HAVEN_B9_OUTAGE | all
+
+[location-provider-toggle,profile-android,profile-android-ui restore]
+setup-network-guard.sh report container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+setup-network-guard.sh teardown container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+
+[core-poll,core-live restore]
+setup-network-guard.sh report container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+setup-network-guard.sh teardown container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+stop-wire-proxy.sh  container=strfry port=7777 data=/tmp/strfry-data config=strfry.conf alias= routes= blossom=
+
+[clock-skew logs]
+/tmp/b8-logs
+
+[fgs-publish logs]
+/tmp/b1-logs
+
+[real-gps logs]
+/tmp/b3-logs
+
+[permission-revocation logs]
+/tmp/b5-logs
+
+[network-reconnect logs]
+/tmp/b9-logs
+
+[kp-rotation logs]
+/tmp/kpr-logs
+
+[location-provider-toggle logs]
+/tmp/b6-logs
+/tmp/haven-egress/egress-raw.log
+/tmp/haven-egress/egress-summary.txt
+
+[background-catchup logs]
+/tmp/m7-logs
+
+[resume,resume-stop logs]
+/tmp/resume-logs
+
+[integration logs]
+/tmp/integration-logs
+
+[relay-management logs]
+/tmp/relay-mgmt-logs
+
+[core-poll logs]
+/tmp/adb-logcat.log
+/tmp/core-poll-logs
+/tmp/flutter-drive.final-attempt.log
+/tmp/flutter-drive.log
+/tmp/haven-egress/egress-raw.log
+/tmp/haven-egress/egress-summary.txt
+/tmp/haven-wire-proxy.log
+/tmp/strfry-gated.log
+/tmp/strfry.log
+
+[core-live logs]
+/tmp/adb-logcat.log
+/tmp/core-live-logs
+/tmp/flutter-drive.final-attempt.log
+/tmp/flutter-drive.log
+/tmp/haven-egress/egress-raw.log
+/tmp/haven-egress/egress-summary.txt
+/tmp/haven-wire-proxy.log
+/tmp/strfry-gated.log
+/tmp/strfry.log
+
+[profile-android logs]
+/tmp/adb-logcat.log
+/tmp/blossom-primary.log
+/tmp/blossom-summary.log
+/tmp/flutter-drive.final-attempt.log
+/tmp/flutter-drive.log
+/tmp/haven-egress/egress-raw.log
+/tmp/haven-egress/egress-summary.txt
+/tmp/profile-android-logs
+/tmp/strfry-profile-7778.log
+/tmp/strfry-profile-7779.log
+/tmp/strfry-profile-7780.log
+/tmp/strfry.log
+
+[profile-android-ui logs]
+/tmp/adb-logcat.log
+/tmp/blossom-primary.log
+/tmp/blossom-summary.log
+/tmp/flutter-drive.final-attempt.log
+/tmp/flutter-drive.log
+/tmp/haven-egress/egress-raw.log
+/tmp/haven-egress/egress-summary.txt
+/tmp/photo-sidecar.log
+/tmp/profile-android-ui-logs
+/tmp/strfry-profile-7778.log
+/tmp/strfry-profile-7779.log
+/tmp/strfry-profile-7780.log
+/tmp/strfry.log
+
+[clock-skew,fgs-publish,real-gps,permission-revocation,network-reconnect,kp-rotation,location-provider-toggle,background-catchup,resume,resume-stop,integration,relay-management,profile-android,profile-android-ui oracles]
+none
+
+[core-poll oracles]
+WIRE_GATED_UPSTREAM=ws://127.0.0.1:7778
+WIRE_JOURNAL=<fixture>/run/the-journal.ndjson
+WIRE_UPSTREAM=ws://127.0.0.1:7777
+case healthy
+called check-proxy-sidecar-summary.sh </tmp/haven-wire-proxy.log>
+called check-wire-journal.sh
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--sentinel> <the-sentinel>
+  <--min-distinct-publishers> <2>
+  <--min-distinct-conns> <2>
+  <--exclude-conn> <c-2>
+called check-wire-planes.sh
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--sentinel> <the-sentinel>
+  <--plane> <inbox=127.0.0.1:7788>
+  <--plane> <keypackage=127.0.0.1:7788>
+  <--plane> <inbox=127.0.0.1:7790>
+  <--plane> <keypackage=127.0.0.1:7790>
+  <--plane> <inbox=127.0.0.1:7791>
+  <--plane> <keypackage=127.0.0.1:7791>
+  <--plane> <location=127.0.0.1:7789>
+  <--plane> <discovery=127.0.0.1:7792>
+  <--exclude-conn> <c-2>
+called check-wire-correlation.sh
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--sentinel> <the-sentinel>
+  <--pool> <0=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <5=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <445=ws://127.0.0.1:7777>
+  <--pool> <1059=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <10002=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <10050=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <30443=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--exclude-conn> <c-2>
+  <--mls-group-id> <aa>
+  <--mls-group-id> <bb>
+  <--mls-group-id> <cc>
+  <--expect-mls-group-ids> <10>
+  <--c51-precondition-not-asserted> <on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only>
+called check-wire-canaries.dart
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--manifest> </tmp/haven-soak/needles/*.canaries.json>
+  <--sentinel> <the-sentinel>
+called app-egress-gate.sh <verdict>
+ends 0
+case no-conn
+7d6
+<   <--exclude-conn> <c-2>
+19d17
+<   <--exclude-conn> <c-2>
+30d27
+<   <--exclude-conn> <c-2>
+41c38
+< ends 0
+---
+> ends 3
+case no-count
+34d33
+<   <--expect-mls-group-ids> <10>
+41c40
+< ends 0
+---
+> ends 3
+case no-ids
+31,33d30
+<   <--mls-group-id> <aa>
+<   <--mls-group-id> <bb>
+<   <--mls-group-id> <cc>
+41c38
+< ends 0
+---
+> ends 3
+case no-claim
+31,33d30
+<   <--mls-group-id> <aa>
+<   <--mls-group-id> <bb>
+<   <--mls-group-id> <cc>
+41c38
+< ends 0
+---
+> ends 3
+case no-newline
+32,33c32
+<   <--mls-group-id> <bb>
+<   <--mls-group-id> <cc>
+---
+>   <--mls-group-id> <dd>
+case violation check-wire-planes.sh=1 check-wire-canaries.dart=4
+41c41
+< ends 0
+---
+> ends 1
+case floor check-wire-correlation.sh=4 check-wire-journal.sh=3
+41c41
+< ends 0
+---
+> ends 4
+case unusable check-wire-canaries.dart=3
+41c41
+< ends 0
+---
+> ends 3
+case other check-wire-journal.sh=2
+41c41
+< ends 0
+---
+> ends 2
+
+[core-live oracles]
+WIRE_GATED_UPSTREAM=ws://127.0.0.1:7778
+WIRE_JOURNAL=<fixture>/run/the-journal.ndjson
+WIRE_UPSTREAM=ws://127.0.0.1:7777
+case healthy
+called check-proxy-sidecar-summary.sh </tmp/haven-wire-proxy.log>
+called check-wire-journal.sh
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--sentinel> <the-sentinel>
+  <--min-distinct-publishers> <2>
+  <--min-distinct-conns> <2>
+  <--exclude-conn> <c-2>
+called check-wire-planes.sh
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--sentinel> <the-sentinel>
+  <--plane> <inbox=127.0.0.1:7788>
+  <--plane> <keypackage=127.0.0.1:7788>
+  <--plane> <inbox=127.0.0.1:7790>
+  <--plane> <keypackage=127.0.0.1:7790>
+  <--plane> <inbox=127.0.0.1:7791>
+  <--plane> <keypackage=127.0.0.1:7791>
+  <--plane> <location=127.0.0.1:7789>
+  <--plane> <discovery=127.0.0.1:7792>
+  <--exclude-conn> <c-2>
+called check-wire-correlation.sh
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--sentinel> <the-sentinel>
+  <--pool> <0=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <5=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <445=ws://127.0.0.1:7777>
+  <--pool> <1059=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <10002=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <10050=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--pool> <30443=ws://127.0.0.1:7777,ws://127.0.0.1:7778>
+  <--exclude-conn> <c-2>
+  <--mls-group-id> <aa>
+  <--mls-group-id> <bb>
+  <--mls-group-id> <cc>
+  <--expect-mls-group-ids> <10>
+called check-wire-canaries.dart
+  <--journal> <<fixture>/run/the-journal.ndjson>
+  <--manifest> </tmp/haven-soak/needles/*.canaries.json>
+  <--sentinel> <the-sentinel>
+called app-egress-gate.sh <verdict>
+ends 0
+case no-conn
+7d6
+<   <--exclude-conn> <c-2>
+19d17
+<   <--exclude-conn> <c-2>
+30d27
+<   <--exclude-conn> <c-2>
+40c37
+< ends 0
+---
+> ends 3
+case no-count
+34d33
+<   <--expect-mls-group-ids> <10>
+40c39
+< ends 0
+---
+> ends 3
+case no-ids
+31,33d30
+<   <--mls-group-id> <aa>
+<   <--mls-group-id> <bb>
+<   <--mls-group-id> <cc>
+40c37
+< ends 0
+---
+> ends 3
+case no-claim
+31,33d30
+<   <--mls-group-id> <aa>
+<   <--mls-group-id> <bb>
+<   <--mls-group-id> <cc>
+40c37
+< ends 0
+---
+> ends 3
+case no-newline
+32,33c32
+<   <--mls-group-id> <bb>
+<   <--mls-group-id> <cc>
+---
+>   <--mls-group-id> <dd>
+case violation check-wire-planes.sh=1 check-wire-canaries.dart=4
+40c40
+< ends 0
+---
+> ends 1
+case floor check-wire-correlation.sh=4 check-wire-journal.sh=3
+40c40
+< ends 0
+---
+> ends 4
+case unusable check-wire-canaries.dart=3
+40c40
+< ends 0
+---
+> ends 3
+case other check-wire-journal.sh=2
+40c40
+< ends 0
+---
+> ends 2
+
+[clock-skew,fgs-publish,real-gps,permission-revocation,network-reconnect,kp-rotation,location-provider-toggle diag-when]
+failure()
+
+[background-catchup,resume,resume-stop,integration,relay-management,core-poll,core-live,profile-android,profile-android-ui diag-when]
+always()
+
+[clock-skew diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== host vs device clock (the lane's own subject) ===
+host   date -u +%s | all
+device 12345678910111213141516171819202122232425262728293031323334353637383940
+
+=== automatic-time settings (must both read 0) ===
+auto_time      adb shell settings get global auto_time | all
+auto_time_zone adb shell settings get global auto_time_zone | all
+
+[fgs-publish diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== running services (app slice) ===
+adb shell dumpsys activity services com.oblivioustech.haven | all
+
+=== appops location slice ===
+adb shell cmd appops get com.oblivioustech.haven | all
+
+[real-gps,location-provider-toggle diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== location provider state ===
+adb shell cmd location is-location-enabled | all
+
+=== appops location slice ===
+adb shell cmd appops get com.oblivioustech.haven | all
+
+[permission-revocation diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== location permission state === | ACCESS_FINE_LOCATION | ACCESS_COARSE_LOCATION | ACCESS_BACKGROUND_LOCATION
+
+=== appops location slice ===
+adb shell cmd appops get com.oblivioustech.haven | all
+
+[network-reconnect diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== airplane mode ===
+adb shell settings get global airplane_mode_on | all
+
+=== active default network ===
+adb shell dumpsys connectivity | ACCESS_FINE_LOCATION | ACCESS_COARSE_LOCATION | ACCESS_BACKGROUND_LOCATION | ACCESS_MOCK_LOCATION | com.oblivioustech.haven | ServiceRecord | isForeground=true | 1..22
+
+=== host iptables OUTPUT ===
+sudo iptables -L OUTPUT -n -v --line-numbers | all
+
+[kp-rotation diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== device clock / auto_time state ===
+adb shell date -u | all
+adb shell settings get global auto_time | all
+adb shell settings get global auto_time_zone | all
+
+=== relay containers ===
+docker ps -a --filter name=strfry | all
+
+[background-catchup diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== dumpsys jobscheduler (app slice) === | com.oblivioustech.haven | ServiceRecord | isForeground=true | 1
+
+[resume,resume-stop diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== dumpsys activity services (app slice) === | ServiceRecord | isForeground=true
+
+[integration,relay-management,core-poll,core-live,profile-android,profile-android-ui diag]
+adb: resolved
+device: present
+
+=== df -h ===
+df -h | all
+
+=== free -h ===
+free -h | all
+
+=== adb devices -l (after reconnect attempt) ===
+adb devices -l | all
+
+=== adb shell dumpsys meminfo com.oblivioustech.haven ===
+adb shell dumpsys meminfo com.oblivioustech.haven | all
+
+=== top (1 sample) ===
+top -bn1 | ACCESS_FINE_LOCATION | ACCESS_COARSE_LOCATION | ACCESS_BACKGROUND_LOCATION | ACCESS_MOCK_LOCATION | com.oblivioustech.haven | ServiceRecord | isForeground=true | 1..32
