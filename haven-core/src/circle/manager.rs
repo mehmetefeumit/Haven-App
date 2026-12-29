@@ -13223,10 +13223,11 @@ mod receive_tests {
 
     // ---------- Persist ----------
 
-    /// A hold folds more than one batch. The session's snapshot is read
-    /// again only when a hold ends, so a batch is judged against what the
-    /// hold itself reads: a removal an earlier batch of the hold applied
-    /// declines the removed member's fix in a later one.
+    /// A hold folds more than one batch. The session's snapshot is behind
+    /// what a hold has changed until the hold ends or reads it again, so a
+    /// batch is judged against what the hold itself reads: a removal an
+    /// earlier batch of the hold applied declines the removed member's fix
+    /// in a later one.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_roster_change_in_an_earlier_batch_of_a_hold_is_seen_by_a_later_batchs_persist() {
         let (alice, bob) = (device(), device());

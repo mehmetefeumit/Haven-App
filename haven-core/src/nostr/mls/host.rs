@@ -10,8 +10,9 @@
 //!
 //! What the UI reads is served from a snapshot ([`CircleView`]) and never
 //! waits for the lock. The snapshot is written only with the lock held, from
-//! the runtime's own state: at the open, and when a guard that could have
-//! changed a circle is dropped.
+//! the runtime's own state: at the open, when a guard that could have changed
+//! a circle is dropped, and before that when its holder reads the snapshot
+//! again ([`Receive::refresh_reads`]).
 //!
 //! A runtime call is never cancelled by Haven. No guard method wraps one in a
 //! timeout or a `select!`; a deadline is the adapter's, or is checked by the

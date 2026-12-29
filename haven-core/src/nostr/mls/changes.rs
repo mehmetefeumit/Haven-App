@@ -1165,8 +1165,8 @@ pub async fn acknowledge_change_notice(
 /// [`ChangeNote::QueuedRemovalDropped`] stands: whom "remove again" asks for.
 /// `None` when the roster or the notes cannot say.
 ///
-/// Needs no hold: the roster is the snapshot's, which a hold in progress has
-/// yet to move.
+/// Needs no hold: the roster is the snapshot's, which a hold in progress may
+/// have yet to move.
 pub fn unmade_removal_members(host: &SessionHost, group: &GroupId) -> Option<Vec<MemberId>> {
     let notes = host.notes();
     if !notes.stands(group, ChangeNote::QueuedRemovalDropped)? {

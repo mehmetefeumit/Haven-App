@@ -1,8 +1,8 @@
 //! What the UI reads about circles, served from the host's snapshot.
 //!
 //! Nothing here takes the session lock or awaits: a read returns what the
-//! runtime held when the last hold that could have changed the circle ended,
-//! however long a hold in progress lasts.
+//! runtime held when a hold last wrote the snapshot, at its end or when it
+//! read the snapshot again itself, however long a hold in progress lasts.
 
 use std::sync::{Arc, PoisonError, RwLockReadGuard};
 
