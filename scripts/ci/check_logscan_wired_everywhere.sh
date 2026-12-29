@@ -223,13 +223,16 @@ declare -A RULES_ONLY_SCRIPTS=(
 readonly RUST_TEST_SINK_RE='--sink[[:space:]]+rust-test='
 readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage' 'coverage.yml:rust-builder-coverage')
 
-# Measured 2026-09-18, with the soak lane landed: 21 e2e/soak jobs +
-# rust-check's five cargo jobs + coverage's flutter job = 27 capturing jobs; the
-# floor is 80 % of that. Ten tee'd transcripts since 2026-11-28 (rust-check's
-# six cargo jobs, haven-core-suite among them, coverage's two `cargo llvm-cov`
-# runs and its two flutter runs) — one fewer is a scan that stopped, which is a
-# decision to record here rather than to absorb.
-readonly MIN_CAPTURING_JOBS=21
+# Every capturing job, counted by hand 2026-12-28, when the last Android lane
+# workflow went: 40 before, less the 14 jobs of the lanes that are rows of
+# tooling/e2e/lanes.json now, which (k) holds instead. The 26 are the five iOS
+# lanes, the six iOS batches that run beside them, the three launch gates,
+# rust-check's six cargo jobs, coverage's three and soak-core's three. Ten
+# tee'd transcripts since 2026-11-28 (rust-check's six cargo jobs,
+# haven-core-suite among them, coverage's two `cargo llvm-cov` runs and its
+# two flutter runs) — one fewer is a scan that stopped, which is a decision to
+# record here rather than to absorb.
+readonly MIN_CAPTURING_JOBS=26
 readonly MIN_TEE_CAPTURES=10
 
 # The gated runners: every `run-*.sh` that sources logscan-gate.sh, paired
@@ -905,7 +908,11 @@ check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <
     fi
   done <<<"${jobs}"
 
-  [[ ! -f "${wf}/${LANE_TEMPLATE}" ]] || check_lane_template "${wf}" "${harness}"
+  if [[ -f "${wf}/${LANE_TEMPLATE}" ]]; then
+    check_lane_template "${wf}" "${harness}"
+  else
+    broken "(k) ${LANE_TEMPLATE} does not exist, so no Android lane was checked. If it was renamed, rename LANE_TEMPLATE with it."
+  fi
   [[ ! -f "${wf}/${IOS_BATCHES}" ]] || check_ios_batches "${wf}"
 
   for base in "${!NO_CAPTURE_WORKFLOWS[@]}"; do
@@ -1256,7 +1263,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=85
+  local -r SELF_TEST_CASES=86
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1524,6 +1531,8 @@ self_test() {
   _expect "(k) a drive env that does not turn the scan on fails" "${d}" 1 "HAVEN_LOGSCAN=true"
   d="${tmp}/k10"; mut "${b}" "${d}" 'harness/lane.sh' 's|^  stage "|  copy_logs "|'
   _expect "(k) a finish that does not stage fails" "${d}" 1 "does not call stage"
+  d="${tmp}/k11"; rm -rf "${d}"; cp -r "${b}" "${d}"; mv "${d}/${lt}" "${d}/wf/e2e-renamed.yml"
+  _expect "(k) a lane template that is gone or renamed is BROKEN, never clean" "${d}" 2 "no Android lane was checked"
 
   # (l) — a batch of two lanes, and each way one goes unscanned.
   local ib="wf/${IOS_BATCHES}"

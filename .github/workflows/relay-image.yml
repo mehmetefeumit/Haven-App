@@ -44,7 +44,7 @@ jobs:
 
       - name: Pull the relay image and prove its copy
         env:
-          # The reference every lane's relay start names; see e2e-android.yml.
+          # The reference every lane's relay start names; see start-strfry.sh.
           STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
         run: bash tooling/e2e/ci/relay-image.sh save "${RUNNER_TEMP}/relay-image"
 

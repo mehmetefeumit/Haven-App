@@ -17,23 +17,23 @@
 # have at least one `success`. The functional E2E lanes stay out of the gate:
 # they drive debug builds with peers and relays. Two are in it. The iOS launch
 # gate: offline and peerless by design, so a red one on main is a real reason
-# not to tag (docs/LAUNCH_GATE.md). And the public-profile lane
-# (e2e-profile.yml), since 2026-11-16: hermetic (local relays, local Blossom
-# servers, no production host), peer-free on the device (Bob is in-process),
-# and the only lane that sees the picture DOWNLOAD path a redirecting server
-# takes — the half of the photo bug no offline gate can see — and that runs
-# the photo trip through the real picker and uCrop with background sharing on
-# against real servers (the Android launch gate runs that trip offline). Re-run
-# one of its jobs only when its logs attribute the failure to infrastructure:
+# not to tag (docs/LAUNCH_GATE.md). And the public-profile lanes, since
+# 2026-11-16 — e2e-profile.yml on iOS, the `profile-android` and
+# `profile-android-ui` rows of tooling/e2e/lanes.json on Android: hermetic
+# (local relays, local Blossom servers, no production host), peer-free on the
+# device (Bob is in-process), and the only lanes that see the picture DOWNLOAD
+# path a redirecting server takes — the half of the photo bug no offline gate
+# can see — and that run the photo trip through the real picker and uCrop with
+# background sharing on against real servers (the Android launch gate runs that
+# trip offline). Re-run
+# one of those jobs only when its logs attribute the failure to infrastructure:
 # the photo UI job's verdict rc 3, or, for the two API-level jobs, which print
 # no verdict class, a red step outside the drive or a device lost mid-drive. A
 # harness red is fixed in the harness, never re-run to green; any other red is
 # product and blocks the tag (docs/E2E_TROUBLESHOOTING.md failure mode 28).
-# Its two Android jobs also run as rows of tooling/e2e/lanes.json, and both
-# copies gate until the old ones are deleted. Every other Android lane is a leg
-# of the same ci.yml job, so a row gates by its own leg's name, listed exactly
-# once: the caller's prefix, which holds every job of a gate workflow, would
-# hold a release to all of them.
+# Every Android lane is a leg of one ci.yml job, so a row gates by its own leg's
+# name, listed exactly once: the caller's prefix, which holds every job of a
+# gate workflow, would hold a release to all of them.
 # Android's launch gate is not in the list: release-build.yml launches the
 # tag's exact APKs itself.
 # While a gate job is still running the gate waits, so a tag may be pushed
@@ -79,9 +79,7 @@ readonly REQUIRED_JOBS=(
   'Cross-Platform Compile / Windows (x64)'
   'E2E Android Lanes / lane (profile-android)'
   'E2E Android Lanes / lane (profile-android-ui)'
-  'E2E Public Profile (Android + iOS) / e2e_profile_android'
-  'E2E Public Profile (Android + iOS) / e2e_profile_android_ui'
-  'E2E Public Profile (Android + iOS) / e2e_profile_ios'
+  'E2E Public Profile (iOS) / e2e_profile_ios'
   'Launch Gate (iOS) / Simulator launch, relaunch and upgrade'
   'Repo Guards / E2E harness self-tests'
   'Repo Guards / Static checks'
@@ -106,7 +104,7 @@ DEADLINE_SECS="${CI_VERDICT_DEADLINE_SECS:-10800}"
 readonly API_MISS_LIMIT=3
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=34
+readonly SELF_TEST_FIXTURES=35
 
 log() {
   printf '\033[1;34m[check_ci_verdict]\033[0m %s\n' "$*"
@@ -339,14 +337,13 @@ self_test() {
   _edit cancelled.tsv 's#^(Coverage / Rust Coverage\tcompleted\t)success#\1cancelled#'
   _case "a cancelled gate job fails" 1 _gate "${tmp}/cancelled.tsv"
 
-  _edit profile-red.tsv 's#^(E2E Public Profile \(Android \+ iOS\) / e2e_profile_android_ui\tcompleted\t)success#\1failure#'
+  _edit profile-red.tsv 's#^(E2E Public Profile \(iOS\) / e2e_profile_ios\tcompleted\t)success#\1failure#'
   _case "a failed public-profile E2E job fails the gate" 1 _gate "${tmp}/profile-red.tsv"
 
-  _edit profile-running.tsv 's#^(E2E Public Profile \(Android \+ iOS\) / e2e_profile_ios\t)completed\tsuccess#\1in_progress\t#'
+  _edit profile-running.tsv 's#^(E2E Public Profile \(iOS\) / e2e_profile_ios\t)completed\tsuccess#\1in_progress\t#'
   _case "a public-profile E2E job still running at the deadline fails" 1 _gate "${tmp}/profile-running.tsv"
 
-  # A gate lane, each way its own leg can fall short; the old copy of the same
-  # lane is green in every one.
+  # A gate lane, each way its own leg can fall short.
   local lane='E2E Android Lanes \/ lane \(profile-android\)' ended
   for ended in failure cancelled skipped; do
     _edit "lane-${ended}.tsv" "s#^(${lane}\tcompleted\t)success#\1${ended}#"
@@ -364,15 +361,19 @@ self_test() {
   _edit skipped.tsv 's#^(Repo Guards / Static checks\tcompleted\t)success#\1skipped#'
   _case "a required job that only skipped fails" 1 _gate "${tmp}/skipped.tsv"
 
-  # The shape a failed Android Gradle dependency job leaves: every job that
-  # needs it is skipped before its reusable workflow expands, so the API lists
-  # ONE row under the caller's bare name and none of its jobs. Nothing in it is
-  # a failure under a gate prefix; the gate fails because the required
-  # public-profile jobs never passed.
-  { grep -v '^E2E Public Profile (Android + iOS) / ' "${tmp}/green.tsv"
-    printf 'Android Gradle Dependencies / Resolve and verify offline\tcompleted\tfailure\n'
-    printf 'E2E Public Profile (Android + iOS)\tcompleted\tskipped\n'; } >"${tmp}/deps-red.tsv"
-  _case "public-profile jobs skipped because the Gradle dependency job failed fail the gate" 1 _gate "${tmp}/deps-red.tsv"
+  # The shape a failed dependency job leaves: every job that needs it is
+  # skipped before its reusable workflow expands, so the API lists ONE row
+  # under the caller's bare name and none of its jobs. Nothing in it is a
+  # failure under a gate prefix; the gate fails because the required jobs never
+  # passed.
+  _skipped_whole() { # <out> <caller> <failed job>
+    { grep -v "^$2 / " "${tmp}/green.tsv"
+      printf '%s\tcompleted\tfailure\n%s\tcompleted\tskipped\n' "$3" "$2"; } >"${tmp}/$1"
+  }
+  _skipped_whole deps-red.tsv 'E2E Android Lanes' 'Android Gradle Dependencies / Resolve and verify offline'
+  _case "gate lanes skipped because the Gradle dependency job failed fail the gate" 1 _gate "${tmp}/deps-red.tsv"
+  _skipped_whole analysis-red.tsv 'E2E Public Profile (iOS)' 'Flutter Checks / Analyze'
+  _case "the public-profile job skipped because the analysis failed fails the gate" 1 _gate "${tmp}/analysis-red.tsv"
 
   { cat "${tmp}/green.tsv"; printf 'Rust Checks / a job added later\tcompleted\tfailure\n'; } >"${tmp}/unlisted.tsv"
   _case "a failed job under a gate workflow fails even when the list does not name it" 1 _gate "${tmp}/unlisted.tsv"
@@ -461,7 +462,7 @@ self_test() {
     fails=1
   fi
   (( fails == 0 )) || { echo "check_ci_verdict.sh --self-test: FAILED" >&2; return 1; }
-  log "OK: self-test passed — each way a gate job can fail, skip, go missing or never finish (the public-profile E2E jobs among them, skipped whole when the Gradle dependency job failed; a gate lane also renamed or listed twice, while another lane's failure is no concern of the gate), a missing or bare run, an API blip and outage, both queries, and each way the pinned list can drift."
+  log "OK: self-test passed — each way a gate job can fail, skip, go missing or never finish (the public-profile E2E jobs among them, skipped whole when a job they need failed; a gate lane also renamed or listed twice, while another lane's failure is no concern of the gate), a missing or bare run, an API blip and outage, both queries, and each way the pinned list can drift."
 }
 
 case "${1:-}" in

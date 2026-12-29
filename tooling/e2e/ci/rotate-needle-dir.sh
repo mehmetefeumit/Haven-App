@@ -3,9 +3,9 @@
 # Rotates the needle directory the recording wire proxy declares into and
 # `haven-logscan seal` writes to: the declaration sidecars, the sealed
 # manifest and the wire-canary manifest of any previous run are removed, and
-# the directory exists owner-only. The same three `rm -f` shapes a lane runs
-# inline before its first proxy start (e2e-android.yml, e2e-ios.yml); this
-# script exists for the ONE place they cannot be written inline — a
+# the directory exists owner-only. The same three `rm -f` shapes e2e-ios.yml
+# runs inline before its first proxy start and `lane.sh prepare` through this
+# script, which exists for the ONE place they cannot be written inline — a
 # `nick-fields/retry` command, which restarts the proxy per attempt and which
 # scripts/ci/check_e2e_lane_budget.sh admits only as a chain of tooling
 # scripts. It must run BEFORE the proxy starts: the proxy creates its sidecar

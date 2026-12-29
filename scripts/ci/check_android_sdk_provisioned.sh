@@ -582,7 +582,7 @@ run_self_test() {
   label=18
   for cmd in "${BUILD_CMD}" \
     'bash ../tooling/e2e/ci/build-integration-apks.sh' \
-    'bash ../tooling/e2e/ci/build-b3-real-gps-apk.sh integration_test/b3_real_gps_test.dart' \
+    'bash ../tooling/e2e/ci/build-other-apk.sh integration_test/other_test.dart' \
     'flutter build apk --debug --target-platform android-x64'; do
     ran=$(( ran + 1 )); d="${tmp}/unreleased${label}"; mkdir -p "${d}"
     compliant_job | splice_before "${PROV_STEP}" "$(build_step Build "${cmd}" norelease)" > "${d}/lane.yml"

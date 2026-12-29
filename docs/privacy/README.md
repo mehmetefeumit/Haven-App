@@ -317,6 +317,8 @@ exist:
   repository, so a citation satisfied only by a self-test fails unless the
   manifest names the enforcing workflow with the `#workflow=` suffix — and one
   with no enforcing run anywhere is not proof of anything and must not be cited.
+  For an Android lane that workflow is the lanes' template, read as `lane.sh
+  render` fills it in for each row: at least one row must run the script.
   No count is written here: it was "four" for as long as it took to add two more.
 * **Native configuration is guard-pinned, not test-pinned.** The Swift and
   Kotlin that carry the background-location and presence promises —

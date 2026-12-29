@@ -80,7 +80,10 @@
 #       never in a comment or an echoed string, in a step that is not
 #       `continue-on-error` and whose `if:` is absent or the standard one. A
 #       manual-only workflow, or a Markdown file with a fenced `bash …` block,
-#       is exactly the "does not run on this PR" citation 6b exists to reject
+#       is exactly the "does not run on this PR" citation 6b exists to reject.
+#       The Android lane and iOS batch workflows are templates, so `#workflow=`
+#       files are read as scripts/ci/lib/lane_render.sh writes them: one job per
+#       row of tooling/e2e/lanes.json, showing the oracles that row runs
 #    7. `enforced` ⇒ at least one test or guard
 #    8. `ratcheted` ⇒ a stated residual
 #    9. `accepted_deviation` ⇒ resolves to a declared deviation and carries NO
@@ -897,6 +900,8 @@ it used to assert is not an assertion."
 # ---------------------------------------------------------------------------
 
 readonly RUN_GUARDS="${REPO_ROOT}/scripts/ci/run_guards.sh"
+# shellcheck source=scripts/ci/lib/lane_render.sh
+source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
 readonly -A RUNNER_COMMANDS=(
   [static]='bash scripts/ci/run_guards.sh --group static --baseline auto --out "${RUNNER_TEMP}/guards"'
   [harness]='bash scripts/ci/run_guards.sh --group harness --out "${RUNNER_TEMP}/guards"'
@@ -1088,7 +1093,7 @@ workflow_pr_reachable() { # workflow_pr_reachable <workflows-dir> <file-name>
 check_guards() { # check_guards <manifest> <root> <repo-guards-workflow>
   local manifest="$1" root="$2" wf="$3" fail=0 n=0
   local inv spec problems rows
-  local wfdir="${wf%/*}"
+  local wfdir="${wf%/*}" rendered=""
 
   if [[ ! -f "${wf}" ]]; then
     fail_msg "[rule 6] the guard workflow does not exist: ${wf} — with nothing to scan, \
@@ -1109,6 +1114,15 @@ be proven for any citation: $(tr '\n' ' ' <<< "${problems}")"
   if ! rows="$(bash "${RUN_GUARDS}" --list --root "${root}" 2>&1)"; then
     fail_msg "[rule 6] the guard registry cannot be read, so wiring cannot be proven for any \
 citation: $(tail -n 3 <<< "${rows}" | tr '\n' ' ')"
+    return 1
+  fi
+
+  rendered="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${rendered}'" RETURN
+  if ! lane_render_workflows "${root}" "${rendered}"; then
+    fail_msg "[rule 6] the device lanes cannot be rendered, so wiring cannot be proven for any \
+citation of their workflows."
     return 1
   fi
 
@@ -1172,7 +1186,7 @@ never a path and never another kind of file."
       fail=1
       continue
     fi
-    local target="${wfdir}/${wf_override}"
+    local target="${rendered}/${wf_override}"
     if [[ ! -f "${target}" ]]; then
       fail_msg "[rule 6] ${inv}: ${path} names enforcing workflow '${wf_override}', \
 which does not exist in .github/workflows/."
@@ -2124,7 +2138,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=139
+EXPECTED_FIXTURES=146
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2513,6 +2527,19 @@ _manifest_edit() { # _manifest_edit <repo> <jq-filter>
   mv "${tmp}" "${repo}/docs/privacy/privacy_invariants.json"
 }
 
+# In the current directory: the lane template, reached from ci.yml, a stand-in
+# `lane.sh render` and the rendering it writes, whose one row runs an oracle; and
+# a stand-in `ios-batch.sh render`.
+_lane_template() {
+  mkdir -p tooling/e2e/ci
+  printf 'on:\n  workflow_call:\njobs:\n  lane:\n    steps:\n      - name: Finish the lane\n        run: bash tooling/e2e/ci/lane.sh finish x\n' > .github/workflows/e2e-android-lanes.yml
+  printf '  lanes:\n    uses: ./.github/workflows/e2e-android-lanes.yml\n' >> .github/workflows/ci.yml
+  printf 'on:\n  workflow_call:\njobs:\n  lane-x:\n    steps:\n      - name: Finish the lane\n        run: |\n          bash tooling/e2e/ci/lane.sh finish x\n          bash tooling/e2e/ci/check-oracle.sh --journal j\n' > tooling/e2e/ci/rendered.yml
+  printf 'exit 0\n' > tooling/e2e/ci/check-oracle.sh
+  printf 'cat "${HAVEN_LANE_REPO_ROOT}/tooling/e2e/ci/rendered.yml" > "$2"\n' > tooling/e2e/ci/lane.sh
+  printf 'printf "jobs:\\n  batch-x:\\n" > "$2"\n' > tooling/e2e/ci/ios-batch.sh
+}
+
 _fixture() { # _fixture <label> <want-rc> <want-tag> <jq-filter-or-empty> [shell-mutation]
   local label="$1" want="$2" tag="$3" filter="$4" mutation="${5:-}"
   local repo="${SELFTEST_TMP}/case-${FIXTURES}"
@@ -2593,6 +2620,7 @@ self_test() {
   # shellcheck disable=SC2064
   trap "rm -rf '${SELFTEST_TMP}'" RETURN
   _mkrepo "${SELFTEST_TMP}/base"
+  ( cd "${SELFTEST_TMP}/base" && _lane_template )
 
   log "self-test: the manifest describes its tree"
   _fixture "a fully-connected manifest passes" 0 - ""
@@ -2789,6 +2817,22 @@ self_test() {
     '.invariants[0].guards = ["scripts/ci/check_selftest_only.sh#workflow=manual-only.yml"]'
   _fixture "a #workflow= step with continue-on-error fails" 1 '[rule 6]' "" \
     "awk '/run: bash scripts\/ci\/check_selftest_only.sh flutter/ { print \"        continue-on-error: true\" } { print }' .github/workflows/coverage.yml > w.yml && mv w.yml .github/workflows/coverage.yml && jq '.invariants[0].guards = [\"scripts/ci/check_selftest_only.sh#workflow=coverage.yml\"]' docs/privacy/privacy_invariants.json > m.json && mv m.json docs/privacy/privacy_invariants.json"
+  # The lane workflow is a template: what a row runs is in `lane.sh render`'s
+  # copy only, here a stand-in that writes the fixture's rendering.
+  local lanes_cite="jq '.invariants[0].guards = [\"tooling/e2e/ci/check-oracle.sh#workflow=e2e-android-lanes.yml\"]' docs/privacy/privacy_invariants.json > m.json && mv m.json docs/privacy/privacy_invariants.json"
+  _fixture "a lane oracle its row's rendering runs passes" 0 - "" "${lanes_cite}"
+  _fixture "*** a lane oracle no row runs fails ***" 1 '[rule 6]' "" \
+    "sed -i 's|check-oracle|check-other|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+  _fixture "*** a lane oracle in a continue-on-error step fails ***" 1 '[rule 6]' "" \
+    "sed -i 's|^      - name: Finish.*|&\\n        continue-on-error: true|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+  _fixture "*** lanes that do not render fail ***" 1 '[rule 6]' "" \
+    "rm tooling/e2e/ci/rendered.yml && ${lanes_cite}"
+  _fixture "*** a rendering with no lane fails ***" 1 '[rule 6]' "" \
+    "printf 'jobs:\\n' > tooling/e2e/ci/rendered.yml"
+  _fixture "*** iOS batches that do not render fail ***" 1 '[rule 6]' "" \
+    "printf 'exit 1\\n' > tooling/e2e/ci/ios-batch.sh"
+  _fixture "*** a lane template that is gone fails ***" 1 '[rule 6]' "" \
+    "rm .github/workflows/e2e-android-lanes.yml"
   _fixture "a guard workflow no push/pull_request reaches fails" 1 '[rule 6]' "" \
     "rm .github/workflows/ci.yml"
   _fixture "a workflow with no runner steps at all fails" 1 '[rule 6]' "" \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# M7-E runtime-proof orchestrator for the `e2e-background-catchup` CI lane
+# M7-E runtime-proof orchestrator for the `background-catchup` CI lane
 # (docs/M7_BACKGROUND_SHARING.md D6). Proves the Android WorkManager background
 # catch-up worker at RUNTIME on the action-booted emulator-5554, across four
 # phases against PERSISTENT job + app state (which is exactly why this is a
@@ -60,7 +60,7 @@
 # Set M7_REQUIRE_DECRYPT=0 only for a local run against a relay the cold worker
 # genuinely cannot reach; CI pins it to 1 and
 # scripts/ci/check_m7_background_delivery_assertion.sh fails the build if the
-# workflow stops doing so.
+# lane's row stops doing so.
 #
 # # Marker strings
 #
@@ -523,15 +523,12 @@ STUB
     echo "SELF-TEST FAIL (wiring): Phase B must restart the guest through restart_guest, and no \`adb reboot\` may reset it in place" >&2
     fail=1
   fi
-  # The options the restart launches with are the ones the workflow's step
-  # launched the emulator with.
-  local wf step step_opts env_opts
-  wf="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/.github/workflows/e2e-background-catchup.yml"
-  step="$(sed -n '/^      - name: Run background catch-up phases on the emulator$/,/^      - name: /p' "${wf}")"
-  step_opts="$(sed -n -E 's/^ +emulator-options: (.*)$/\1/p' <<<"${step}")"
-  env_opts="$(sed -n -E 's/^ +M7_EMULATOR_OPTIONS: (.*)$/\1/p' <<<"${step}")"
-  if [[ -z "${step_opts}" || "${step_opts}" != "${env_opts}" ]]; then
-    echo "SELF-TEST FAIL (restart): the workflow's M7_EMULATOR_OPTIONS ('${env_opts}') is not its emulator-options ('${step_opts}'), so Phase B would boot a different emulator than the one the lane started" >&2
+  # The options the restart launches with are the row's own, which lane.sh
+  # writes in place of the placeholder.
+  local lanes
+  lanes="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/tooling/e2e/lanes.json"
+  if [[ "$(jq -r '.lanes[].drive[] | select(.argv[0] | endswith("/run-m7-background-catchup.sh")) | .drive_env.M7_EMULATOR_OPTIONS' "${lanes}")" != '{emulator_options}' ]]; then
+    echo "SELF-TEST FAIL (restart): one row of lanes.json must drive this runner, with M7_EMULATOR_OPTIONS '{emulator_options}', or Phase B would boot a different emulator than the one the lane started" >&2
     fail=1
   fi
   # THE WAKE-TIME FILE CHECK, through the real helper against a stub adb that

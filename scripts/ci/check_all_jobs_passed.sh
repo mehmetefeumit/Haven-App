@@ -7,8 +7,8 @@
 # A job whose `needs:` failed is SKIPPED, and GitHub reports a skipped job as
 # neither red nor green: a required status check that names it passes. Since
 # every Android lane needs android-gradle-deps.yml's job, a run that could not
-# get its Gradle dependencies would skip ~17 lanes — the iOS jobs sharing
-# e2e-profile.yml and build-check.yml with them too — and a check reading only
+# get its Gradle dependencies would skip every one of them — the iOS build that
+# shares build-check.yml with the debug APKs too — and a check reading only
 # their status could pass. The owner's decision (2026-11-26): such a run is red
 # and a human re-runs it; nothing skipped ever reads as passed. So each
 # workflow below carries one job that needs every other job, runs whatever they
@@ -193,7 +193,7 @@ run_self_test() {
     if (( rc != $2 )); then echo "SELF-TEST FAIL (${1}): rc ${rc}, want $2" >&2; sed 's/^/    /' "${tmp}/out" >&2; failures=1; fi
   }
   _expect_judge "every job succeeded" 0 '{"rust":{"result":"success","outputs":{}},"gradle-deps":{"result":"success","outputs":{}}}'
-  _expect_judge "a lane skipped because the deps job failed" 1 '{"gradle-deps":{"result":"failure","outputs":{}},"e2e-android":{"result":"skipped","outputs":{}}}'
+  _expect_judge "a lane skipped because the deps job failed" 1 '{"gradle-deps":{"result":"failure","outputs":{}},"e2e-android-lanes":{"result":"skipped","outputs":{}}}'
   _expect_judge "a skipped job alone is red" 1 '{"rust":{"result":"success"},"e2e-profile":{"result":"skipped"}}'
   _expect_judge "a cancelled job is red" 1 '{"rust":{"result":"success"},"coverage":{"result":"cancelled"}}'
   _expect_judge "no needs context is a misconfiguration" 2 ''
@@ -205,7 +205,7 @@ run_self_test() {
     {
       printf 'name: X\non:\n  push:\njobs:\n'
       printf '  gradle-deps:\n    permissions:\n      contents: read\n      actions: read\n    uses: ./.github/workflows/android-gradle-deps.yml\n'
-      printf '  lane:\n    needs: [gradle-deps]\n    uses: ./.github/workflows/e2e-android.yml\n'
+      printf '  lane:\n    needs: [gradle-deps]\n    uses: ./.github/workflows/e2e-android-lanes.yml\n'
       printf '  %s:\n    name: All jobs passed\n    if: always()\n    needs:\n' "${VERDICT_JOB}"
       local n; for n in "$@"; do printf '      - %s\n' "${n}"; done
       printf '    runs-on: ubuntu-latest\n    steps:\n      - name: Every job succeeded\n        env:\n          %s\n        %s\n' "${JUDGE_ENV}" "${JUDGE_RUN}"

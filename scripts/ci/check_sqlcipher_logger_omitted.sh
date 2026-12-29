@@ -28,8 +28,8 @@
 #
 # The device lanes provide the stimulus the runtime scanner's S-SQLC rule needs:
 # `e2e_combined.dart` makes a wrong-key SQLCipher open inside the app
-# (`_lib/sqlcipher_wrong_key.dart`), and the Android and iOS lanes that drive it
-# run their captured device logs through the log-privacy gate, where one
+# (`_lib/sqlcipher_wrong_key.dart`), and the lanes that drive it, the iOS one
+# and the Android rows of tooling/e2e/lanes.json, run their captured device logs through the log-privacy gate, where one
 # SQLCipher line from Haven's process is a finding no allowlist can name. The
 # helper plants its undecryptable pages under the live circle store's name
 # (`CIRCLES_DB_FILENAME`): under any other name the open never reads them —
@@ -39,8 +39,8 @@
 # Modes:
 #   (no arguments)   the two sources carry the same value, with `force`, and
 #                    it holds both flags; the drive target makes the wrong-key open, over the
-#                    file the product opens; both lanes drive that target with the log-privacy
-#                    gate on; both podspecs build the Rust library with thin LTO.
+#                    file the product opens; the iOS lane and an Android row drive that target
+#                    with the log-privacy gate on; both podspecs build the Rust library with thin LTO.
 #   <path>...        one built artifact (files and/or directories, searched
 #                    whole): the pragma name `cipher_log_level`, which lives
 #                    outside the omit guards, must be present somewhere — it
@@ -51,7 +51,7 @@
 #                    they built.
 #   --self-test      plants each failure shape.
 #
-# Pure grep, no toolchain.
+# Pure grep and jq, no toolchain.
 #
 # Exit codes:
 #   0  clean (or the self-test passed)
@@ -67,7 +67,9 @@ CARGOKIT_YAML="${REPO_ROOT}/haven/rust_builder/cargokit.yaml"
 STIMULUS_TARGET="${REPO_ROOT}/haven/integration_test/e2e/e2e_combined.dart"
 STIMULUS_HELPER="${REPO_ROOT}/haven/integration_test/e2e/_lib/sqlcipher_wrong_key.dart"
 CIRCLE_MANAGER="${REPO_ROOT}/haven-core/src/circle/manager.rs"
-STIMULUS_LANES=("${REPO_ROOT}/.github/workflows/e2e-android.yml" "${REPO_ROOT}/.github/workflows/e2e-ios.yml")
+IOS_LANE="${REPO_ROOT}/.github/workflows/e2e-ios.yml"
+LANES="${REPO_ROOT}/tooling/e2e/lanes.json"
+LANE_SH="${REPO_ROOT}/tooling/e2e/ci/lane.sh"
 PODSPECS=("${REPO_ROOT}/haven/rust_builder/ios/rust_lib_haven.podspec" "${REPO_ROOT}/haven/rust_builder/macos/rust_lib_haven.podspec")
 POD_SCRIPT="    :script => 'CARGO_PROFILE_DEV_LTO=thin CARGO_PROFILE_RELEASE_LTO=thin sh \"\$PODS_TARGET_SRCROOT/../cargokit/build_pod.sh\" .. rust_lib_haven',"
 FLAGS=('-DSQLCIPHER_OMIT_LOG' '-DSQLITE_OMIT_TRACE')
@@ -95,17 +97,18 @@ if [[ "${1:-}" == "--self-test" ]]; then
 
   value='-DSQLCIPHER_OMIT_LOG -DSQLCIPHER_OMIT_DEFAULT_LOGGING -DSQLITE_OMIT_TRACE'
   write_tree() { # <root> <config value> <cargokit value> <cargokit force>
-    mkdir -p "$1/.cargo" "$1/haven/rust_builder" "$1/haven/integration_test/e2e/_lib" "$1/.github/workflows" \
+    mkdir -p "$1/.cargo" "$1/haven/rust_builder" "$1/haven/integration_test/e2e/_lib" "$1/.github/workflows" "$1/tooling/e2e/ci" \
       "$1/haven-core/src/circle"
     printf 'pub const CIRCLES_DB_FILENAME: &str = "circles-v2.db";\n' > "$1/haven-core/src/circle/manager.rs"
     printf "const String _circleStoreFilename = 'circles-v2.db';\n    File('\${stimulus.path}/\$_circleStoreFilename').writeAsBytesSync(\n" \
       > "$1/haven/integration_test/e2e/_lib/sqlcipher_wrong_key.dart"
     printf 'void main() {\n  setUpAll(() async {\n    await provokeSqlcipherWrongKeyOpen();\n  });\n}\n' \
       > "$1/haven/integration_test/e2e/e2e_combined.dart"
-    for lane in e2e-android e2e-ios; do
-      printf 'jobs:\n  lane:\n    env:\n      HAVEN_LOGSCAN: "true"\n    steps:\n      - run: drive integration_test/e2e/e2e_combined.dart\n' \
-        > "$1/.github/workflows/${lane}.yml"
-    done
+    printf 'jobs:\n  lane:\n    env:\n      HAVEN_LOGSCAN: "true"\n    steps:\n      - run: drive integration_test/e2e/e2e_combined.dart\n' \
+      > "$1/.github/workflows/e2e-ios.yml"
+    printf '{"lanes":[{"drive":[{"argv":["run.sh","integration_test/other_test.dart={apk:other_test}"]}]},{"drive":[{"argv":["run.sh","integration_test/e2e/e2e_combined.dart={apk:e2e_combined}"]}]}]}\n' \
+      > "$1/tooling/e2e/lanes.json"
+    printf '    export HAVEN_LOGSCAN=true\n' > "$1/tooling/e2e/ci/lane.sh"
     for os in ios macos; do
       mkdir -p "$1/haven/rust_builder/${os}"
       printf '  s.script_phase = {\n%s\n  }\n' "${POD_SCRIPT}" > "$1/haven/rust_builder/${os}/rust_lib_haven.podspec"
@@ -146,10 +149,16 @@ if [[ "${1:-}" == "--self-test" ]]; then
   [[ "$(rc_of wiring "${tmp}/literal")" == 1 ]] || fail "self-test: a helper writing a file other than the pinned name must exit 1"
   write_tree "${tmp}/noscan" "${value}" "${value}" true
   sed -i 's/HAVEN_LOGSCAN: "true"/HAVEN_LOGSCAN: "false"/' "${tmp}/noscan/.github/workflows/e2e-ios.yml"
-  [[ "$(rc_of wiring "${tmp}/noscan")" == 1 ]] || fail "self-test: a lane that does not scan its logs must exit 1"
+  [[ "$(rc_of wiring "${tmp}/noscan")" == 1 ]] || fail "self-test: an iOS lane that does not scan its logs must exit 1"
+  write_tree "${tmp}/norowscan" "${value}" "${value}" true
+  sed -i 's/export/# export/' "${tmp}/norowscan/tooling/e2e/ci/lane.sh"
+  [[ "$(rc_of wiring "${tmp}/norowscan")" == 1 ]] || fail "self-test: Android rows whose drive does not scan its logs must exit 1"
   write_tree "${tmp}/nodrive" "${value}" "${value}" true
-  sed -i 's|^      - run: drive integration_test/e2e/e2e_combined.dart|      # - run: drive integration_test/e2e/e2e_combined.dart|' "${tmp}/nodrive/.github/workflows/e2e-android.yml"
-  [[ "$(rc_of wiring "${tmp}/nodrive")" == 1 ]] || fail "self-test: a lane that no longer drives the stimulus target must exit 1"
+  sed -i 's|^      - run: drive integration_test/e2e/e2e_combined.dart|      # - run: drive integration_test/e2e/e2e_combined.dart|' "${tmp}/nodrive/.github/workflows/e2e-ios.yml"
+  [[ "$(rc_of wiring "${tmp}/nodrive")" == 1 ]] || fail "self-test: an iOS lane that no longer drives the stimulus target must exit 1"
+  write_tree "${tmp}/norow" "${value}" "${value}" true
+  sed -i 's|,{"drive":.*$|]}|' "${tmp}/norow/tooling/e2e/lanes.json"
+  [[ "$(rc_of wiring "${tmp}/norow")" == 1 ]] || fail "self-test: a lane manifest with no row that drives the stimulus target must exit 1"
   for os in ios macos; do
     write_tree "${tmp}/nolto" "${value}" "${value}" true
     sed -i 's/CARGO_PROFILE_DEV_LTO=thin CARGO_PROFILE_RELEASE_LTO=thin //' "${tmp}/nolto/haven/rust_builder/${os}/rust_lib_haven.podspec"
@@ -197,7 +206,7 @@ if [[ $# -gt 0 ]]; then
   exit 0
 fi
 
-for source in "${CARGO_CONFIG}" "${CARGOKIT_YAML}" "${STIMULUS_TARGET}" "${STIMULUS_HELPER}" "${CIRCLE_MANAGER}" "${STIMULUS_LANES[@]}" "${PODSPECS[@]}"; do
+for source in "${CARGO_CONFIG}" "${CARGOKIT_YAML}" "${STIMULUS_TARGET}" "${STIMULUS_HELPER}" "${CIRCLE_MANAGER}" "${IOS_LANE}" "${LANES}" "${LANE_SH}" "${PODSPECS[@]}"; do
   [[ -f "${source}" ]] || { echo "ERROR: ${source} not found" >&2; exit 2; }
 done
 config_value="$(sed -nE 's/^LIBSQLITE3_FLAGS = \{ value = "([^"]*)", force = true \}$/\1/p' "${CARGO_CONFIG}")"
@@ -222,15 +231,17 @@ grep -qxF "const String _circleStoreFilename = '${store_name}';" "${STIMULUS_HEL
   || fail "sqlcipher_wrong_key.dart does not plant its pages under '${store_name}', the file the product opens, so the open never decrypts them"
 grep -qxE "[[:space:]]+File\\('\\\$\\{stimulus\\.path\\}/\\\$_circleStoreFilename'\\)\\.writeAsBytesSync\\(" "${STIMULUS_HELPER}" \
   || fail "sqlcipher_wrong_key.dart no longer writes its pages to the pinned circle store name"
-for lane in "${STIMULUS_LANES[@]}"; do
-  code="$(grep -vE '^[[:space:]]*#' "${lane}")"
-  grep -qF 'integration_test/e2e/e2e_combined.dart' <<<"${code}" \
-    || fail "${lane#"${REPO_ROOT}/"} no longer drives e2e_combined.dart, the target that makes the wrong-key open"
-  grep -qxE '[[:space:]]+HAVEN_LOGSCAN: "true"' <<<"${code}" \
-    || fail "${lane#"${REPO_ROOT}/"} does not run its captured logs through the log-privacy gate"
-done
+code="$(grep -vE '^[[:space:]]*#' "${IOS_LANE}")"
+grep -qF 'integration_test/e2e/e2e_combined.dart' <<<"${code}" \
+  || fail "e2e-ios.yml no longer drives e2e_combined.dart, the target that makes the wrong-key open"
+grep -qxE '[[:space:]]+HAVEN_LOGSCAN: "true"' <<<"${code}" \
+  || fail "e2e-ios.yml does not run its captured logs through the log-privacy gate"
+jq -e 'any(.lanes[].drive[].argv[]; startswith("integration_test/e2e/e2e_combined.dart="))' "${LANES}" >/dev/null \
+  || fail "no row of tooling/e2e/lanes.json drives e2e_combined.dart, the target that makes the wrong-key open"
+grep -qxE '[[:space:]]*export HAVEN_LOGSCAN=true' "${LANE_SH}" \
+  || fail "lane.sh does not run a row's captured logs through the log-privacy gate"
 for podspec in "${PODSPECS[@]}"; do
   grep -qxF -- "${POD_SCRIPT}" "${podspec}" \
     || fail "${podspec#"${REPO_ROOT}/"} does not build the Rust library with thin LTO in both cargo profiles, so -force_load links rusqlite's trace wrappers and the link needs the tracer SQLITE_OMIT_TRACE removed"
 done
-log "OK: .cargo/config.toml and cargokit.yaml both force '${config_value}'; e2e_combined.dart makes the wrong-key open over '${store_name}' and both lanes scan it; both pods build with thin LTO."
+log "OK: .cargo/config.toml and cargokit.yaml both force '${config_value}'; e2e_combined.dart makes the wrong-key open over '${store_name}' and the iOS lane and the Android rows scan it; both pods build with thin LTO."

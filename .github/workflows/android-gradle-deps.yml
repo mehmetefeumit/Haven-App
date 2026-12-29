@@ -16,8 +16,8 @@
 # scripts/ci/gradle_deps.sh.
 #
 # Failure is red, never a skip (owner decision, 2026-11-26): every Android
-# lane, and the iOS jobs that share e2e-profile.yml and build-check.yml with
-# them, is skipped, the run fails, and each caller's `verdict` job
+# lane, and the iOS job that shares build-check.yml with the debug builds, is
+# skipped, the run fails, and each caller's `verdict` job
 # (scripts/ci/check_all_jobs_passed.sh) fails with it. A human re-runs it.
 # It runs beside the ~23-minute rust gate every lane already waits for, so it
 # adds no wall-clock.

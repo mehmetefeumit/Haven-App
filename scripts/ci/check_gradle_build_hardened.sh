@@ -106,7 +106,7 @@ readonly PIN="\${{ env.HAVEN_FLUTTER_VERSION }}"
 # processes escape sequences first, so `\.` arrives as a bare `.` AND warns on
 # the way (gawk does; mawk silently differs). A bracket expression means the
 # same thing to both and survives the hand-off intact.
-readonly BUILDERS=(build_apk_with_retry.sh build-integration-apks.sh build-b3-real-gps-apk.sh build-kp-rotation-apk.sh)
+readonly BUILDERS=(build_apk_with_retry.sh build-integration-apks.sh)
 # `lane.sh build` builds a shard's lanes through build-integration-apks.sh.
 BUILD_SITE_RE="$(printf '%s|' "${BUILDERS[@]//./[.]}")build_release[.]sh (apk|appbundle)|lane[.]sh build "
 readonly BUILD_SITE_RE

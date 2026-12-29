@@ -3960,7 +3960,7 @@ cycle before collecting a fix. The receiver, the rule and the notice log
 nothing (`check_m7_native_wake_guards.sh` 14l). `RestartReceiver` stays
 disabled. A `START_STICKY` restart after a kill is proven on a device only with
 "Allow all the time" and the battery-optimisation exemption (the
-`e2e-android-resume.yml` lane's leg K); without the exemption Android 12+ may
+`resume-stop` lane's leg K); without the exemption Android 12+ may
 refuse it, and on 14+ without the background grant the plugin's start fails
 before any Dart runs, posting no notice. `ResumeWatchdog`, WorkManager periodic
 work at its 15-minute minimum with no constraint, armed at every start of the
@@ -4092,8 +4092,8 @@ Android 12+ lets it start the service only with the battery-optimisation
 exemption; without it the run posts the notice (a refused start), once until
 the task next starts. It cancels itself once sharing is off, the status reads
 `API_STOP` or a verdict is latched, and the opt-out's and identity deletion's
-`Workmanager().cancelAll()` cancel it. On a device (`e2e-android-resume.yml`,
-two jobs): leg WU, Task Manager's Stop and then an update starts nothing and
+`Workmanager().cancelAll()` cancel it. On a device (the `resume` and
+`resume-stop` lanes): leg WU, Task Manager's Stop and then an update starts nothing and
 posts nothing; leg F, a force stop survives an update; leg S, a Stop and then
 at once a normal restart, with no Haven run in between, latches a verdict
 and starts nothing, with no notice after `user_stopped` and one after

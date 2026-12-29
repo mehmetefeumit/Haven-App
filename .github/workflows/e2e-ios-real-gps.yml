@@ -1,8 +1,8 @@
 # Reusable workflow: iOS REAL-GPS end-to-end lane
 # (docs/CI_HARDENING_BACKLOG.md Workstream B, item B4).
 #
-# The iOS twin of e2e-real-gps.yml (B3, Android). It proves the whole location
-# chain with nothing faked and asserts the VALUE rather than the event:
+# The iOS twin of the `real-gps` row of tooling/e2e/lanes.json (B3, Android). It
+# proves the whole location chain with nothing faked and asserts the VALUE rather than the event:
 #
 #   `xcrun simctl location <udid> set <lat>,<lon>` -> CoreLocation ->
 #   geolocator plugin -> GeolocatorLocationService ->

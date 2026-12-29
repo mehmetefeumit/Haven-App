@@ -81,7 +81,7 @@ jobs:
   # launches the exact APKs before anything is published, and launches a
   # simulator build of the tag's tree before TestFlight (a signed device IPA
   # cannot run on a simulator); ci.yml's iOS launch gate and its public-profile
-  # E2E jobs are also among the gate jobs check_ci_verdict.sh requires.
+  # E2E jobs, Android and iOS, are also among the gate jobs check_ci_verdict.sh requires.
   # ---------------------------------------------------------------------------
   gate:
     name: CI passed on this commit
