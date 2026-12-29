@@ -103,6 +103,17 @@ pub enum CircleError {
     #[error("MLS error")]
     Mls(String),
 
+    /// The manager did not open: another live session holds the account's
+    /// session store (Security Rule 14).
+    #[error("MLS error")]
+    SessionHeld,
+
+    /// The manager did not open: the circle store or the session store cannot
+    /// be read. What failed is not kept (Security Rule 15); the payload is
+    /// the fixed sentence of the store that refused.
+    #[error("{0}")]
+    StoreUnreadable(&'static str),
+
     /// Circle already exists.
     #[error("Circle already exists")]
     AlreadyExists(String),
@@ -285,6 +296,8 @@ impl CircleError {
             Self::InvalidData(_) => "invalid-data",
             Self::InvalidRelayInput(rejection) => rejection.code(),
             Self::Mls(_) => "mls",
+            Self::SessionHeld => "session-held",
+            Self::StoreUnreadable(_) => "store-unreadable",
             Self::AlreadyExists(_) => "already-exists",
             Self::MembershipConflict(_) => "membership-conflict",
             Self::OrphanedCircleRemoved => "orphaned-circle-removed",
@@ -480,6 +493,8 @@ mod tests {
             CircleError::ContactNotFound(String::new()).code(),
             CircleError::InvalidData(String::new()).code(),
             CircleError::Mls(String::new()).code(),
+            CircleError::SessionHeld.code(),
+            CircleError::StoreUnreadable("").code(),
             CircleError::AlreadyExists(String::new()).code(),
             CircleError::MembershipConflict(String::new()).code(),
             CircleError::OrphanedCircleRemoved.code(),

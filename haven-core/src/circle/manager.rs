@@ -168,18 +168,30 @@ fn redact_storage_error(err: &CircleError) -> CircleError {
     CircleError::Storage(redact_hex_sequences(&err.to_string()))
 }
 
-/// A session that did not open, at the circle boundary: each cause as the
-/// session error it has always been there, whose sentence carries no
-/// payload. A store another live session holds keeps its own sentence
-/// (Security Rule 14).
+/// A session that did not open, at the circle boundary: a held store and an
+/// unreadable one typed, the rest as the session error it has always been.
 fn open_refused(error: OpenError) -> CircleError {
     use crate::nostr::NostrError;
-    CircleError::from_session(match error {
-        OpenError::SessionHeld => NostrError::SessionBusy,
-        OpenError::StoreUnreadable => NostrError::StorageError("store".to_owned()),
-        OpenError::Keyring => NostrError::StorageError("keyring".to_owned()),
-        OpenError::Engine => NostrError::MdkError("open"),
-    })
+    match error {
+        OpenError::SessionHeld => CircleError::SessionHeld,
+        OpenError::StoreUnreadable => CircleError::StoreUnreadable("MLS error"),
+        OpenError::Keyring => {
+            CircleError::from_session(NostrError::StorageError("keyring".to_owned()))
+        }
+        OpenError::Engine => CircleError::from_session(NostrError::MdkError("open")),
+    }
+}
+
+/// The circle store of `path`, opened with `key`. One that cannot be read is
+/// told as [`CircleError::StoreUnreadable`]; a malformed key, refused before
+/// the file is touched, is not.
+fn open_circle_store(path: &Path, key: Option<&str>) -> Result<Arc<CircleStorage>> {
+    match CircleStorage::new(path, key) {
+        Ok(storage) => Ok(Arc::new(storage)),
+        Err(CircleError::Storage(_)) => Err(CircleError::StoreUnreadable("Storage error")),
+        Err(CircleError::Database(_)) => Err(CircleError::StoreUnreadable("Database error")),
+        Err(other) => Err(other),
+    }
 }
 
 /// The account's stored inbox list and its stored NIP-65 list, in that
@@ -396,8 +408,10 @@ impl CircleManager {
     ///
     /// # Errors
     ///
-    /// Returns an error if initialization fails; a store another live
-    /// session holds is refused (Security Rule 14).
+    /// [`CircleError::SessionHeld`] while another live session holds the
+    /// store (Security Rule 14); [`CircleError::StoreUnreadable`] when the
+    /// circle store or the session store cannot be read; any other variant
+    /// for every other cause, a key or keyring failure among them.
     pub fn new(
         data_dir: &Path,
         keys: &Keys,
@@ -413,7 +427,7 @@ impl CircleManager {
         // The circle store first: the session's open notes what it finds in
         // it.
         let db_path = data_dir.join(CIRCLES_DB_FILENAME);
-        let storage = Arc::new(CircleStorage::new(&db_path, circle_db_hex_key)?);
+        let storage = open_circle_store(&db_path, circle_db_hex_key)?;
         let relays = Arc::new(RelayManager::new());
         let host = SessionHost::open(
             data_dir,
@@ -648,7 +662,7 @@ impl CircleManager {
             .map_err(|e| CircleError::Storage(format!("Failed to create data directory: {e}")))?;
 
         let db_path = data_dir.join(CIRCLES_DB_FILENAME);
-        let storage = Arc::new(CircleStorage::new(&db_path, None)?);
+        let storage = open_circle_store(&db_path, None)?;
         let host = SessionHost::open_for_test(TestOpening {
             db_path: StorageConfig::new(data_dir).database_path(),
             key: StorageConfig::test_sqlcipher_key().map_err(CircleError::from_session)?,
@@ -7353,8 +7367,7 @@ mod spine_tests {
     }
 
     /// Security Rule 14: a second manager over the same store is refused
-    /// while the first lives, in the fixed sentence a busy session has
-    /// always had, and opens once the first is gone.
+    /// while the first lives, typed, and opens once the first is gone.
     #[tokio::test]
     async fn a_second_manager_on_the_same_store_is_refused_as_a_held_session() {
         let (first, keys, dir) = opened();
@@ -7363,36 +7376,80 @@ mod spine_tests {
             panic!("a second session was opened on a held store");
         };
 
-        let CircleError::Mls(said) = &refused else {
-            panic!("a held store was not refused as a session error");
-        };
-        assert_eq!(said, &crate::nostr::NostrError::SessionBusy.to_string());
+        assert!(matches!(refused, CircleError::SessionHeld));
+        assert_eq!(refused.to_string(), "MLS error");
         drop(first);
         let _second = opened_in(&dir, &keys);
     }
 
-    /// A store another session holds is told apart from every other failed
-    /// open, and no cause's sentence carries anything of the store.
+    /// A circle store and a session store that cannot be read are each told
+    /// as such, in the sentence they always had, naming neither the path nor
+    /// what the file held.
     #[test]
-    fn a_held_store_is_the_only_failed_open_told_as_a_busy_session() {
-        let busy = crate::nostr::NostrError::SessionBusy.to_string();
-        let said = |cause| match open_refused(cause) {
-            CircleError::Mls(said) => said,
-            _ => panic!("a failed open was not a session error"),
+    fn a_store_that_cannot_be_read_is_told_as_unreadable_and_names_nothing() {
+        const PLANTED: &str = "4b3a29180f7e6d5c4b3a29180f7e6d5c4b3a29180f7e6d5c4b3a29180f7e6d5c";
+        const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let keys = Keys::generate();
+        let parent = tempfile::TempDir::new().expect("a directory");
+        let planted_in = |name: &str| {
+            let dir = parent.path().join(format!("Quux9-{name}"));
+            std::fs::create_dir_all(&dir).expect("a directory");
+            dir
+        };
+        let not_a_database = PLANTED.repeat(64);
+        let unkeyed = planted_in("unkeyed");
+        let keyed = planted_in("keyed");
+        for dir in [&unkeyed, &keyed] {
+            std::fs::write(dir.join(CIRCLES_DB_FILENAME), &not_a_database).expect("planted");
+        }
+        let session = planted_in("session");
+        // A directory where the session's database file should be.
+        let session_store = crate::nostr::mls::StorageConfig::new(&session).database_path();
+        std::fs::create_dir_all(session_store).expect("planted");
+
+        for (opened, sentence) in [
+            (
+                CircleManager::new_unencrypted(&unkeyed, &keys),
+                "Database error",
+            ),
+            (
+                CircleManager::new(&keyed, &keys, Some(KEY), Arc::default()),
+                "Storage error",
+            ),
+            (CircleManager::new_unencrypted(&session, &keys), "MLS error"),
+        ] {
+            let Err(refused) = opened else {
+                panic!("a store that cannot be read was opened");
+            };
+            assert!(matches!(refused, CircleError::StoreUnreadable(_)));
+            assert_eq!(refused.to_string(), sentence);
+            assert_eq!(format!("{refused:?}"), "CircleError(store-unreadable)");
+        }
+    }
+
+    /// Every other failed open is neither: a key the circle store is not
+    /// opened with, a keyring that does not answer, an engine that does not
+    /// open.
+    #[test]
+    fn a_key_or_engine_failure_is_neither_a_held_nor_an_unreadable_store() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let malformed =
+            CircleManager::new(dir.path(), &Keys::generate(), Some("abc"), Arc::default());
+        let Err(malformed) = malformed else {
+            panic!("a malformed key was taken");
         };
 
-        assert_eq!(said(OpenError::SessionHeld), busy);
-        for cause in [
-            OpenError::StoreUnreadable,
-            OpenError::Engine,
-            OpenError::Keyring,
+        for (refused, sentence) in [
+            (malformed, "Invalid data"),
+            (open_refused(OpenError::Keyring), "MLS error"),
+            (open_refused(OpenError::Engine), "MLS error"),
         ] {
-            assert!(!said(cause).is_empty());
-            assert_ne!(said(cause), busy);
+            assert!(!matches!(
+                refused,
+                CircleError::SessionHeld | CircleError::StoreUnreadable(_)
+            ));
+            assert_eq!(refused.to_string(), sentence);
         }
-        assert_ne!(said(OpenError::Engine), said(OpenError::StoreUnreadable));
-        assert_eq!(said(OpenError::Engine), "MDK error");
-        assert_eq!(said(OpenError::Keyring), "Storage error");
     }
 
     /// The session's upgrade marker is the circle store's: the first open
