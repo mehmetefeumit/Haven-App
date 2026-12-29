@@ -21,12 +21,12 @@ Since I have never seen Haven's code, I will never cut a 1.0 release until I get
 
 ### Android
 
-- **Direct APK** — download from the [Releases page](https://github.com/mehmetefeumit/Haven-App/releases).
+- **Direct APK** — download from the [Releases page](https://github.com/efefe34/Haven-App/releases).
   Most people want **`app-arm64-v8a-release.apk`**. `armeabi-v7a` is only for very old 32-bit devices; `x86_64`
   is only for emulators/ChromeOS.
 - **Obtainium** — install
   [Obtainium](https://github.com/ImranR98/Obtainium), tap **Add App**, and paste:
-  `https://github.com/mehmetefeumit/Haven-App`. It auto-selects the right APK for
+  `https://github.com/efefe34/Haven-App`. It auto-selects the right APK for
   your device. To receive beta builds, enable **Include prereleases** for Haven.
 - **Zapstore** — install [Zapstore](https://zapstore.dev) and
   search for Haven.
