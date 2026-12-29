@@ -17548,6 +17548,33 @@ mod receive_tests {
         }
     }
 
+    /// A press that never had the session is still a leave asked for when the
+    /// first step of carrying it on fails: the next drive makes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_whose_carried_on_hand_over_fails_once_is_not_dropped() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (alice, _bob, _relay, group) = pair().await;
+        let held = alice.manager.host().drive().await.expect("a hold");
+        {
+            let mut press = Box::pin(alice.manager.leave_circle_driven(&group, NOW_MS));
+            waits(&mut press).await;
+        }
+        drop(held);
+        let alice = restarted(alice);
+        refuse(&alice.manager, "INSERT", "asked_changes");
+        let front = DriveHold::Foreground;
+        let carried = alice
+            .manager
+            .resume_leave_driven(&group, NOW_MS + 1_000, front);
+        assert!(carried.await.is_err(), "premise: the hand-over failed");
+        allow(&alice.manager, "INSERT", "asked_changes");
+
+        assert!(!shares(&alice, &group).await, "the press was dropped");
+        driven(&alice, NOW_MS + 2_000).await;
+        driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
+        assert!(gone(&alice.manager, &group));
+    }
+
     /// A leave that waits for its hand-over is a leave: an accept before it,
     /// recorded or not, does not end it, in the next drives or the next
     /// process, and the circle is left once the hand-over is made.
