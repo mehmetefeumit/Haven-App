@@ -2851,7 +2851,9 @@ fn drive_ended(
                 .iter()
                 .position(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)))
                 .filter(|held| {
-                    // A Welcome MDK has not begun to send is due by its clock.
+                    // A Welcome a confirmed change still holds is due by MDK's
+                    // clock. Every pass over the circle hands those over before
+                    // it goes on, so only a store that failed one leaves any.
                     let mut before = rows[..*held].iter();
                     before.all(|row| row.pending_post_confirmation_welcomes().is_empty())
                 });
