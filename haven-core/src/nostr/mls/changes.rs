@@ -365,13 +365,13 @@ pub async fn change(
     d: &mut Drive<'_>,
     host: &SessionHost,
     intent: SendIntent,
-) -> Result<(Made, AccountDeviceEffects), ChangeError> {
+) -> Result<(Made, AccountDeviceEffects, Folded), ChangeError> {
     let group = intent_group(&intent).clone();
     let (made, effects) = ask(d, host, intent).await?;
-    fold_effects(d, host, &effects);
+    let folded = fold_effects(d, host, &effects);
     // Read here whatever the batch resolved: this circle is named by it.
     settle_asked(d, host, &group);
-    Ok((made, effects))
+    Ok((made, effects, folded))
 }
 
 /// Asks the runtime for one change the user asked for, kept first as
@@ -614,6 +614,10 @@ pub struct Folded {
     /// The kinds of the user's changes branch selection withdrew in the
     /// batch, each once.
     pub withdrawn: Vec<SupersededIntentKind>,
+    /// The invitations this batch told a circle of: a
+    /// [`ChangeNote::ReinviteOwed`] or a [`ChangeNote::WelcomeTooLarge`], as
+    /// written here, never one that stood.
+    pub invites_told: Vec<(GroupId, ChangeNote)>,
 }
 
 /// Reads one batch of what the runtime returned, for every circle it names.
@@ -648,6 +652,7 @@ pub fn fold_effects(
         location_accepted: !effects.published_app_messages.is_empty(),
         replayed: !effects.fanout.is_empty(),
         withdrawn: Vec::new(),
+        invites_told: Vec::new(),
     };
     let mut named: HashSet<GroupId> = HashSet::new();
 
@@ -663,7 +668,11 @@ pub fn fold_effects(
         {
             folded.withdrawn.push(report.kind);
         }
-        fold_superseded(rx, host, report);
+        if fold_superseded(rx, host, report) {
+            folded
+                .invites_told
+                .push((report.group_id.clone(), ChangeNote::ReinviteOwed));
+        }
     }
 
     for event in &effects.events {
@@ -709,8 +718,12 @@ pub fn fold_effects(
 
     for failure in &effects.welcome_failures {
         if let (Some(_), Some(group_id)) = (failure.size_class, failure.group_id.as_ref()) {
-            if notes.mark_welcome_too_large(group_id, &failure.message_id) == Some(true) {
-                notes.note(group_id, ChangeNote::WelcomeTooLarge);
+            if notes.mark_welcome_too_large(group_id, &failure.message_id) == Some(true)
+                && notes.note(group_id, ChangeNote::WelcomeTooLarge)
+            {
+                folded
+                    .invites_told
+                    .push((group_id.clone(), ChangeNote::WelcomeTooLarge));
             }
         }
     }
@@ -758,12 +771,13 @@ fn refused_removal(
 
 /// What branch selection did with one of this device's commits: a removal
 /// MDK queued again is taken back and held (decision 233), a change it
-/// dropped is told, an invite it could not replay is owed again.
-fn fold_superseded(rx: &Receive<'_>, host: &SessionHost, report: &SupersededIntentReport) {
+/// dropped is told, an invite it could not replay is owed again: whether
+/// this told that last.
+fn fold_superseded(rx: &Receive<'_>, host: &SessionHost, report: &SupersededIntentReport) -> bool {
     let notes = host.notes();
     match (report.kind, report.outcome) {
         (SupersededIntentKind::Invite, SupersededIntentOutcome::ReinviteRequired) => {
-            notes.note(&report.group_id, ChangeNote::ReinviteOwed);
+            return notes.note(&report.group_id, ChangeNote::ReinviteOwed);
         }
         (SupersededIntentKind::RemoveMembers, SupersededIntentOutcome::Reissued) => {
             stop_removal_reissue(rx, host, &report.group_id, &report.commit_id);
@@ -786,6 +800,7 @@ fn fold_superseded(rx: &Receive<'_>, host: &SessionHost, report: &SupersededInte
         }
         _ => {}
     }
+    false
 }
 
 /// The change kept for the circle as `id`, if it is kept.
@@ -2255,7 +2270,7 @@ pub mod tests {
         });
         let mut d = alice.host.drive().await.expect("a hold");
         let made = change(&mut d, &alice.host, removal(&group, &bob)).await;
-        assert!(!matches!(made, Ok((Made::AlreadySo, _))), "claimed made");
+        assert!(!matches!(made, Ok((Made::AlreadySo, ..))), "claimed made");
         assert_eq!(removes_kept(&alice.host, &group), [vec![bob.id()]]);
         drop(d);
         let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");

@@ -449,6 +449,12 @@ pub struct EvolutionOutcome {
     pub welcomes_sent: usize,
     /// How many invitees this change carries a Welcome for.
     pub welcomes_total: usize,
+    /// The call told the circle that an invitation has to be made again
+    /// ([`ChangeNote::ReinviteOwed`]).
+    pub reinvite_owed: bool,
+    /// The call told the circle that no inbox relay takes an invitation for
+    /// its size ([`ChangeNote::WelcomeTooLarge`]).
+    pub welcome_too_large: bool,
     /// What the call's advance handed back: every location is stored.
     pub replayed: Vec<LocationMessageResult>,
     /// How long until MDK next has something to send for the circle, when it
@@ -484,6 +490,12 @@ pub struct CreateOutcome {
     /// The invitees whose founding Welcome is still owed: MDK sends it again
     /// from its record.
     pub unsent_recipients: Vec<MemberId>,
+    /// The call told the circle that an invitation has to be made again
+    /// ([`ChangeNote::ReinviteOwed`]).
+    pub reinvite_owed: bool,
+    /// The call told the circle that no inbox relay takes an invitation for
+    /// its size ([`ChangeNote::WelcomeTooLarge`]).
+    pub welcome_too_large: bool,
     /// MDK refused the send once the circle's row was written: the circle
     /// stands, and a later drive sends its Welcomes from their records.
     pub send_owed: bool,
@@ -1126,6 +1138,7 @@ pub(crate) fn route_at_open(
 struct Pass {
     replayed: Vec<LocationMessageResult>,
     withdrawn: Vec<SupersededIntentKind>,
+    invites_told: Vec<(GroupId, ChangeNote)>,
     location_accepted: bool,
     errored: bool,
     /// The circles whose advance this pass did not make, or made in error.
@@ -1133,6 +1146,15 @@ struct Pass {
     /// A batch it folded added someone to a roster, took someone off one,
     /// or ended a circle.
     roster_changed: bool,
+}
+
+impl Pass {
+    /// Whether this pass told `group` of an invitation by `note`.
+    fn told(&self, group: &GroupId, note: ChangeNote) -> bool {
+        self.invites_told
+            .iter()
+            .any(|(to, told)| to == group && *told == note)
+    }
 }
 
 /// Whether `events` change who a Welcome is wanted by.
@@ -1309,6 +1331,7 @@ impl Publishing<'_> {
             reroute_named(&**rx, self.host, &claims, effects);
         }
         pass.location_accepted |= folded.location_accepted;
+        pass.invites_told.extend(folded.invites_told);
         pass.roster_changed |= roster_changed(&effects.events);
         for kind in folded.withdrawn {
             if !pass.withdrawn.contains(&kind) {
@@ -1688,7 +1711,7 @@ impl Publishing<'_> {
         }
         let changed = change(d, self.host, intent).await;
         drop(route);
-        let (made, effects) = match changed {
+        let (made, effects, folded) = match changed {
             Ok(made) => made,
             Err(ChangeError::Engine(error)) => return Err(refusal(&error)),
             // Nothing was asked of MDK: kept state could not be written, or
@@ -1698,6 +1721,7 @@ impl Publishing<'_> {
             }
         };
         self.fold_received(d, &effects, &mut pass);
+        pass.invites_told.extend(folded.invites_told);
         if pass.roster_changed {
             self.withdraw_unwanted_welcomes(d);
         }
@@ -1712,6 +1736,8 @@ impl Publishing<'_> {
             status: made.into(),
             welcomes_sent: sent,
             welcomes_total: invitees.len(),
+            reinvite_owed: pass.told(group, ChangeNote::ReinviteOwed),
+            welcome_too_large: pass.told(group, ChangeNote::WelcomeTooLarge),
             replayed: pass.replayed,
             retry_after_ms: Self::retry_after_ms(d, group),
             clock_rejected: self.host.gate().take_tally().clock.or(tally.clock),
@@ -2105,6 +2131,8 @@ impl Publishing<'_> {
                 .into_iter()
                 .filter(|member| !sent(member))
                 .collect(),
+            reinvite_owed: pass.told(&group, ChangeNote::ReinviteOwed),
+            welcome_too_large: pass.told(&group, ChangeNote::WelcomeTooLarge),
             group_id: group,
             send_owed: published.is_err(),
         })
@@ -3705,6 +3733,8 @@ mod tests {
             status: EvolutionStatus::Unresolved,
             welcomes_sent: 7,
             welcomes_total: 9,
+            reinvite_owed: false,
+            welcome_too_large: false,
             replayed: Vec::new(),
             retry_after_ms: Some(31_337),
             clock_rejected: None,
@@ -8599,6 +8629,122 @@ mod tests {
         assert!(!listed(&d, &group, &carol.id()));
         assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
         drop(d);
+    }
+
+    /// Both facts an invite or a create tells of its invitations:
+    /// `(reinvite_owed, welcome_too_large)`.
+    async fn invites(
+        p: &Publishing<'_>,
+        alice: &Party,
+        group: &GroupId,
+        inbox: &ScriptedRelay,
+    ) -> (bool, bool) {
+        let invitee = Party::open();
+        let package = key_package(&invitee, inbox).await;
+        let mut d = alice.host.drive().await.expect("a hold");
+        let told = p
+            .add_members(
+                &mut d,
+                group,
+                vec![(invitee.id(), package, endpoints(&[inbox]))],
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the invite is made"));
+        drop(d);
+        assert_eq!(told.status, EvolutionStatus::Confirmed, "premise");
+        (told.reinvite_owed, told.welcome_too_large)
+    }
+
+    /// The invite whose Welcome no inbox relay takes for its size says so,
+    /// and not that it has to be made again; one refused for anything else
+    /// says neither, nor does a later invite while the first is still told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invite_says_its_welcome_is_too_large_only_when_it_is() {
+        let alice = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        inbox.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        assert_eq!(invites(&p, &alice, &group, &inbox).await, (false, false));
+        inbox.on_publish(|_| Verdict::Refuse("invalid: event too large: 65536".to_owned()));
+        assert_eq!(invites(&p, &alice, &group, &inbox).await, (false, true));
+
+        assert!(
+            alice
+                .host
+                .notes()
+                .peek(&group)
+                .contains(&ChangeNote::WelcomeTooLarge),
+            "premise: still told"
+        );
+        inbox.on_publish(|_| Verdict::Keep);
+        assert_eq!(invites(&p, &alice, &group, &inbox).await, (false, false));
+    }
+
+    /// The same of a circle's creation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_says_its_welcome_is_too_large_only_when_it_is() {
+        for (answer, too_large) in [
+            ("invalid: event too large: 65536", true),
+            ("blocked: not now", false),
+        ] {
+            let (alice, bob) = (Party::open(), Party::open());
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let invited = key_package(&bob, &inbox).await;
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+            inbox.on_publish(move |_| Verdict::Refuse(answer.to_owned()));
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            let made = p
+                .create_circle(
+                    &mut d,
+                    circle_request(&endpoints(&[&relay]), vec![invited]),
+                    vec![(bob.id(), endpoints(&[&inbox]))],
+                    &|_, _| Ok(()),
+                    &|_| Ok(()),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the circle is made"));
+            drop(d);
+
+            assert_eq!(made.welcome_too_large, too_large, "{answer}");
+            assert!(!made.reinvite_owed, "{answer}");
+        }
+    }
+
+    /// The call in which an invite is found lost to a peer's longer branch
+    /// says one has to be made again, and not that one is too large; the
+    /// next call says neither, while the circle is still told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invite_lost_to_a_peers_branch_is_owed_again_in_the_call_that_finds_it() {
+        let moved = Moved::new();
+        let alice = Party::open_beside(moved.clocks(), Beside::default());
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        let bobs = [
+            a_peer_commit(&bob, &relay, &group).await,
+            a_peer_commit(&bob, &relay, &group).await,
+        ];
+        let inbox = ScriptedRelay::start();
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        assert_eq!(invites(&p, &alice, &group, &inbox).await, (false, false));
+        assert_eq!(takes_in(&alice, &group, &bobs).await, 0);
+        moved.pass();
+
+        assert_eq!(invites(&p, &alice, &group, &inbox).await, (true, false));
+
+        assert!(
+            alice
+                .host
+                .notes()
+                .peek(&group)
+                .contains(&ChangeNote::ReinviteOwed),
+            "premise: still told"
+        );
+        assert_eq!(invites(&p, &alice, &group, &inbox).await, (false, false));
     }
 
     // ── Input parked behind this device's own commit ─────────────────────────

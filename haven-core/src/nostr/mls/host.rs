@@ -5301,7 +5301,7 @@ pub mod tests {
         let commit = a_peer_commit(&bob, &relay, &group).await;
         assert_eq!(takes_in(alice, &group, &[commit]).await, 0);
         let mut drive = alice.host.drive().await.expect("a hold");
-        let (made, _) = change(&mut drive, &alice.host, intent(&group, &bob))
+        let (made, ..) = change(&mut drive, &alice.host, intent(&group, &bob))
             .await
             .unwrap_or_else(|_| panic!("the change is asked"));
         drop(drive);
