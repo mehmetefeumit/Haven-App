@@ -2509,7 +2509,7 @@ impl CircleManager {
                 ))
             }
         }
-        if !self.end_earlier_leave(rx, &group_id)? {
+        if !self.end_earlier_leave(rx, &group_id, Some(&via))? {
             self.resolve_invitation(gift_wrap_id);
             crate::nostr::mls::acknowledge_outputs(rx, &self.host, &[via]);
             drop(self.persist_batch(rx, &events));
@@ -2551,17 +2551,33 @@ impl CircleManager {
     /// is written, so that no drive carries the leave on into the circle
     /// joined. `false`, with nothing ended, while MDK holds a request to
     /// leave, which no call of its own takes back for a circle that can be
-    /// left: that leave goes on.
-    fn end_earlier_leave(&self, rx: &Receive<'_>, group_id: &GroupId) -> Result<bool> {
+    /// left, and while a press of Leave no session has taken stands that was
+    /// made after the accept of the Welcome `accept`, or, with none named, at
+    /// all: that leave goes on.
+    fn end_earlier_leave(
+        &self,
+        rx: &Receive<'_>,
+        group_id: &GroupId,
+        accept: Option<&MessageId>,
+    ) -> Result<bool> {
         if rx
             .leave_in_progress(group_id)
             .map_err(|e| CircleError::from_session(map_mls_err(e)))?
+            || self
+                .storage
+                .leave_pressed_after(group_id, accept.map(MessageId::as_slice))?
         {
             return Ok(false);
         }
         self.storage.clear_leave_intent(group_id)?;
         self.host.gate().forget_leave(group_id);
         Ok(true)
+    }
+
+    /// Ends the consent to the join `via_welcome` made. Whether it is ended.
+    fn end_accept(&self, via_welcome: &MessageId) -> bool {
+        EventId::from_slice(via_welcome.as_slice())
+            .is_ok_and(|wrap| self.storage.clear_accept_intent(&wrap).is_ok())
     }
 
     /// Ends the consent to every join of `group_id` still owed its row but
@@ -2731,7 +2747,7 @@ impl CircleManager {
         };
         // `being_left` read no leave above but one that may still wait for
         // its hand-over.
-        self.end_earlier_leave(rx, &group_id)?;
+        self.end_earlier_leave(rx, &group_id, None)?;
         self.end_accepts(&group_id, Some(&offer.welcome_id))?;
         let (circle, membership) =
             Self::joined_circle_rows(&**rx, &group_id, Some(hex::encode(&inviter)))?;
@@ -2845,12 +2861,13 @@ impl CircleManager {
     }
 
     /// Whether a leave of the circle this device asked for is past taking
-    /// back: the row's leave mark or MDK's own request. One that still waits
-    /// for its hand-over is not, and a later accept ends it
-    /// ([`Self::end_earlier_leave`]). A store that cannot say reads as
-    /// leaving.
+    /// back: the row's leave mark, a press no session has taken, or MDK's own
+    /// request. One that still waits for its hand-over is not, and a later
+    /// accept ends it ([`Self::end_earlier_leave`]). A store that cannot say
+    /// reads as leaving.
     fn being_left(&self, rx: &Receive<'_>, group_id: &GroupId) -> bool {
-        let waits = matches!(self.storage.leave_successor(group_id), Ok(Some(_)));
+        let waits = matches!(self.storage.leave_successor(group_id), Ok(Some(_)))
+            && matches!(self.storage.leave_pressed_after(group_id, None), Ok(false));
         (!waits && !matches!(self.storage.has_leave_intent(group_id), Ok(false)))
             || !matches!(rx.leave_in_progress(group_id), Ok(false))
     }
@@ -3269,10 +3286,10 @@ impl CircleManager {
                 .undo_unconsented_join(rx, group_id, &gift_wrap_id)
                 .is_ok();
         }
-        match self.end_earlier_leave(rx, group_id) {
+        match self.end_earlier_leave(rx, group_id, Some(via_welcome)) {
             Ok(true) => {}
             // The leave goes on, and the join is spent.
-            Ok(false) => return self.end_accepts(group_id, None).is_ok(),
+            Ok(false) => return self.end_accept(via_welcome),
             Err(_) => return false,
         }
         let Ok((circle, membership)) = Self::joined_circle_rows(&**rx, group_id, None) else {
@@ -5436,7 +5453,11 @@ impl CircleManager {
 
     // ---------- Leave ----------
 
-    /// The user's press of Leave, in one full hold: see [`Self::leave_in`].
+    /// The user's press of Leave, recorded before it waits for the session
+    /// ([`CircleStorage::record_leave_press`]) and made in one full hold: see
+    /// [`Self::leave_in`]. A process that ends in that wait has the next one
+    /// carry the leave on, and a drive that had the session first may have
+    /// ended it already ([`LeaveStatus::Completed`]).
     /// Pressed again, a leave no relay can hold yet
     /// ([`Publishing::leave_unsent`]) is given its whole bound anew. Never
     /// the way to carry a leave on ([`Self::resume_leave_driven`]).
@@ -5449,14 +5470,28 @@ impl CircleManager {
     ///
     /// Only when no leave of the circle is read to stand: as
     /// [`Self::leave_in`], [`CircleError::EngineHeld`] when no hold can be
-    /// taken, and a storage error when an accept made before the leave could
-    /// not be ended (nothing is asked of MDK).
+    /// taken for a press that could not be recorded, and a storage error when
+    /// an accept made before the leave could not be ended (nothing is asked of
+    /// MDK).
     pub async fn leave_circle_driven(&self, group: &GroupId, now_ms: u64) -> Result<LeaveOutcome> {
+        // One that could not be recorded is marked by the leave itself, below.
+        let recorded = self
+            .storage
+            .record_leave_press(group, leave_secs(now_ms))
+            .unwrap_or(false);
         let mut d = match self.full_hold().await {
             Ok(d) => d,
             Err(held) => return self.pressed(group, Err(held)),
         };
-        let asked = self.press_leave(&mut d, group, now_ms).await;
+        let asked = if recorded && matches!(self.storage.get_circle(group), Ok(None)) {
+            Ok(LeaveOutcome {
+                status: LeaveStatus::Completed,
+                retry_after_ms: None,
+                clock_rejected: None,
+            })
+        } else {
+            self.press_leave(&mut d, group, now_ms).await
+        };
         let outcome = self.pressed(group, asked);
         drop(d);
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
@@ -5497,11 +5532,18 @@ impl CircleManager {
         // Asked now, the leave is a later choice than any accept made. Ended
         // here and not where a leave is carried on, which a drive does too:
         // a consent that stands beside a leave is then always the later one.
-        let ended = self.end_accepts(group, None)?;
+        let ended = self.end_accepts(group, None).inspect_err(|_| {
+            let _ = self.storage.drop_leave_press(group);
+        })?;
         // This hold may be the first handed their joins: one settled while
         // its consent is out would leave a consent put back nothing to record.
         self.set_consents_out(ended.iter().map(|(wrap, _)| *wrap).collect());
         let outcome = self.leave_in(d, group, now_ms).await;
+        // The press is the leave's from here, or was refused with it.
+        let _ = match &outcome {
+            Ok(_) => self.storage.take_leave_press(group),
+            Err(_) => self.storage.drop_leave_press(group),
+        };
         // A leave that was refused, and that nothing carries on, takes no
         // consent with it.
         if outcome.is_err() && matches!(self.storage.has_leave_intent(group), Ok(false)) {
@@ -5540,6 +5582,7 @@ impl CircleManager {
                 .map_err(|_| CircleError::EngineHeld)?,
         };
         self.forget_left_groups(&mut d);
+        self.storage.take_leave_press(group)?;
         let outcome = if self.storage.has_leave_intent(group)? {
             self.leave_in(&mut d, group, now_ms).await
         } else {
@@ -5587,7 +5630,7 @@ impl CircleManager {
         now_ms: u64,
     ) -> Result<LeaveOutcome> {
         let publishing = self.publishing();
-        let marked = self.storage.has_leave_intent(group)?;
+        let marked = self.storage.leave_is_marked(group)?;
         let asked = if Publishing::over(d, group) {
             publishing.end_here(group)
         } else if marked && d.leave_in_progress(group).unwrap_or(true) {
@@ -5658,7 +5701,9 @@ impl CircleManager {
         let mut left = Vec::new();
         for circle in self.storage.get_all_circles().unwrap_or_default() {
             let group = circle.mls_group_id;
-            if !matches!(self.storage.has_leave_intent(&group), Ok(true)) {
+            if self.storage.take_leave_press(&group).is_err()
+                || !matches!(self.storage.has_leave_intent(&group), Ok(true))
+            {
                 continue;
             }
             match self.leave_in(d, &group, now_ms).await {
@@ -5708,10 +5753,16 @@ impl CircleManager {
         // A leave ends the consents before it
         // ([`Self::leave_circle_driven`]): one that stands is the later
         // choice, whose accept did not live to end the leave a drive would
-        // now carry on.
+        // now carry on. One a leave outlasts ends here: standing, it would
+        // give the circle its row again once that leave has ended.
         for join in &owed {
-            if self.consented(join) {
-                let _ = self.end_earlier_leave(rx, &join.group_id);
+            if self.consented(join)
+                && matches!(
+                    self.end_earlier_leave(rx, &join.group_id, Some(&join.via_welcome)),
+                    Ok(false)
+                )
+            {
+                self.end_accept(&join.via_welcome);
             }
         }
         let Ok(kept) = self.storage.left_groups() else {
@@ -17118,6 +17169,329 @@ mod receive_tests {
             bob.manager.sweep_orphaned_groups().await.expect("swept");
             assert!(!live(&bob.manager).await.contains(&group));
             assert!(!routed(&bob.manager, &group));
+        }
+    }
+
+    /// Has `call` go as far as its wait for the session, which the test holds.
+    async fn waits<T>(call: &mut (impl Future<Output = T> + Unpin)) {
+        assert!(
+            futures::poll!(call).is_pending(),
+            "premise: the session is held"
+        );
+    }
+
+    /// A press of Leave is recorded before it waits for the session: a
+    /// location asked for in the hold it waits behind is held as a leave
+    /// holds it, and a process that ends in that wait has its leave carried
+    /// on by the next one, to its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_that_never_had_the_session_is_carried_on_by_the_next_process() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        use cgka_traits::LeaveRequestStorage as _;
+        for sole_admin in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            let device = if sole_admin { alice } else { bob };
+            let offered = relay.offers();
+            let mut held = device.manager.host().drive().await.expect("a hold");
+            {
+                let mut press = Box::pin(device.manager.leave_circle_driven(&group, NOW_MS));
+                waits(&mut press).await;
+
+                assert_eq!(
+                    device.manager.leave_intent_at(&group).expect("read"),
+                    Some(i64::try_from(NOW_MS / 1_000).expect("a time")),
+                    "sole admin {sole_admin}: not recorded"
+                );
+                let asked = device
+                    .manager
+                    .publishing()
+                    .seal_location(&mut held, &group, vec![0x7b; 16], 0)
+                    .await
+                    .expect("answered");
+                assert!(
+                    matches!(asked.seal, LocationSeal::Deferred(SendHeld::Leaving)),
+                    "sole admin {sole_admin}: not held"
+                );
+            }
+            drop(held);
+            assert_eq!(relay.offers(), offered, "premise: nothing was asked");
+
+            let device = restarted(device);
+            assert!(!shares(&device, &group).await);
+            device.window.advance_ms(60_000);
+            driven(&device, NOW_MS + 1_000).await;
+            assert!(
+                device
+                    .manager
+                    .host()
+                    .store()
+                    .leave_request(&group)
+                    .expect("read")
+                    .is_some(),
+                "sole admin {sole_admin}: not carried on"
+            );
+            assert!(relay.offers() > offered);
+            driven(&device, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(gone(&device.manager, &group), "sole admin {sole_admin}");
+        }
+    }
+
+    /// A press that starts no leave leaves nothing behind, whether it had to
+    /// wait for the session or not: one of a circle this device never had or
+    /// has left already, and one refused as its leave could not be marked or its
+    /// hand-over not asked, whose circle goes on sharing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_that_starts_no_leave_leaves_none_recorded() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Of {
+            Unknown,
+            Left,
+            Mark,
+            HandOver,
+        }
+        for of in [Of::Unknown, Of::Left, Of::Mark, Of::HandOver] {
+            for waiting in [false, true] {
+                let (alice, bob, _relay, circle) = pair().await;
+                // A member hands nothing over: the refusal is of the mark alone.
+                let device = if of == Of::Mark { &bob } else { &alice };
+                let manager = &device.manager;
+                let mut group = circle;
+                match of {
+                    Of::Unknown => group = GroupId::new(vec![7; 32]),
+                    Of::Left => {
+                        let _asked = manager.leave_circle_driven(&group, NOW_MS).await;
+                        driven(device, NOW_MS + LEAVE_BOUND_MS).await;
+                        assert!(gone(manager, &group), "premise: left");
+                    }
+                    Of::Mark => exec(
+                        manager,
+                        "CREATE TRIGGER refuse_mark BEFORE INSERT ON user_settings \
+                         WHEN NEW.key LIKE 'leave_intent%' \
+                         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                    ),
+                    Of::HandOver => refuse(manager, "INSERT", "asked_changes"),
+                }
+
+                let mut press = Box::pin(manager.leave_circle_driven(&group, NOW_MS));
+                if waiting {
+                    let held = manager.host().drive().await.expect("a hold");
+                    waits(&mut press).await;
+                    drop(held);
+                }
+                let pressed = press.await;
+
+                match of {
+                    Of::Mark | Of::HandOver => {
+                        assert!(pressed.is_err(), "{of:?}: told as a leave");
+                    }
+                    Of::Unknown | Of::Left => {
+                        assert_eq!(pressed.expect("answered").status, LeaveStatus::Completed);
+                    }
+                }
+                assert_eq!(manager.leave_intent_at(&group).expect("read"), None);
+                if matches!(of, Of::Mark | Of::HandOver) {
+                    if of == Of::Mark {
+                        exec(manager, "DROP TRIGGER refuse_mark;");
+                    } else {
+                        assert!(!manager.host().gate().marks_leave(&group));
+                        allow(manager, "INSERT", "asked_changes");
+                    }
+                    driven(device, NOW_MS + 1_000).await;
+                    assert!(stands(device, &group).await);
+                }
+            }
+        }
+    }
+
+    /// An invitation accepted before Leave was pressed, both waiting for the
+    /// session: the press is the later choice, so the circle is left and is
+    /// shared with at no point, in this process or the next, whether or not
+    /// an earlier leave was pending and whatever of the two calls the first
+    /// process still made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_waiting_behind_an_accept_is_the_later_choice() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Ends {
+            Never,
+            BeforeThePress,
+            BeforeTheRows,
+            /// The same, and the next one begins in the background, where it
+            /// may not send, with the leave: before it takes in what its open
+            /// handed back.
+            BeforeTheRowsInBackground,
+        }
+        for left_before in [false, true] {
+            for ends in [
+                Ends::Never,
+                Ends::BeforeThePress,
+                Ends::BeforeTheRows,
+                Ends::BeforeTheRowsInBackground,
+            ] {
+                let (_alice, bob, _relay, group, wrap) = if left_before {
+                    invited_while_leaving().await
+                } else {
+                    let (alice, bob, relay, group) = pair().await;
+                    let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+                    let _handed = takes_in(&bob, &group, &removal).await;
+                    handed(&bob, &wrap).await;
+                    (alice, bob, relay, group, wrap)
+                };
+                let held = bob.manager.host().drive().await.expect("a hold");
+                {
+                    let mut accept = Box::pin(async {
+                        if matches!(ends, Ends::Never | Ends::BeforeThePress) {
+                            bob.manager.accept_invitation(&wrap.id).await.map(|_| ())
+                        } else {
+                            bob.manager.accept_and_die_for_test(&wrap.id).await
+                        }
+                    });
+                    waits(&mut accept).await;
+                    let mut press =
+                        Box::pin(bob.manager.leave_circle_driven(&group, NOW_MS + 1_000));
+                    waits(&mut press).await;
+                    drop(held);
+                    if ends == Ends::Never {
+                        let (_accepted, pressed) = tokio::join!(accept, press);
+                        assert!(pressed.is_ok(), "the press failed");
+                    } else {
+                        let _accepted = accept.await;
+                    }
+                }
+                let bob = if ends == Ends::Never {
+                    bob
+                } else {
+                    restarted(bob)
+                };
+
+                if ends == Ends::BeforeTheRowsInBackground {
+                    let silent = DriveHold::Background(BackgroundSends {
+                        permitted: false,
+                        window: None,
+                        epoch: 0,
+                    });
+                    let asked = bob
+                        .manager
+                        .resume_leave_driven(&group, NOW_MS + 1_000, silent);
+                    assert!(
+                        matches!(asked.await, Err(CircleError::ForegroundOnly)),
+                        "premise: MDK is not asked"
+                    );
+                }
+                assert!(!shares(&bob, &group).await, "{ends:?}");
+                driven(&bob, NOW_MS + 2_000).await;
+                bob.manager.recover_owed_outputs().await;
+                assert!(!shares(&bob, &group).await, "{ends:?}");
+                driven(&bob, NOW_MS + 1_000 + LEAVE_BOUND_MS).await;
+
+                assert!(gone(&bob.manager, &group), "{ends:?}: the press was lost");
+                let bob = restarted(bob);
+                bob.manager.recover_owed_outputs().await;
+                assert!(gone(&bob.manager, &group), "{ends:?}: joined again");
+            }
+        }
+    }
+
+    /// And the other way round: an invitation accepted after a press that
+    /// never had the session ends the leave, in the process that pressed or
+    /// in the next, its rows written or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_after_a_press_that_never_had_the_session_ends_the_leave() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for unrecorded_before in [false, true] {
+            let (_alice, bob, _relay, group, wrap) = invited_while_leaving().await;
+            if unrecorded_before {
+                // Accepted before the press as well as after it.
+                accepts_unrecorded(&bob, &wrap).await;
+            }
+            let held = bob.manager.host().drive().await.expect("a hold");
+            {
+                let mut press = Box::pin(bob.manager.leave_circle_driven(&group, NOW_MS + 1_000));
+                waits(&mut press).await;
+            }
+            drop(held);
+
+            let _joined = bob
+                .manager
+                .accept_invitation(&wrap.id)
+                .await
+                .expect("joined");
+
+            let bob = restarted(bob);
+            driven(&bob, NOW_MS + 1_000 + LEAVE_BOUND_MS).await;
+            assert!(stands(&bob, &group).await);
+        }
+    }
+
+    /// A press waiting behind the call that ends its circle's leave is told as
+    /// that leave, and marks none anew though MDK's copy of the circle is
+    /// kept, a member of it having invited this device elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_whose_leave_the_call_before_it_ended_is_completed() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (alice, bob, relay, group) = pair().await;
+        let elsewhere = another_invitation(&alice, &bob).await;
+        handed(&bob, &elsewhere).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let first = bob.manager.leave_circle_driven(&group, NOW_MS).await;
+        assert_eq!(first.expect("asked").status, LeaveStatus::Pending);
+        let bound = NOW_MS + LEAVE_BOUND_MS;
+        let held = bob.manager.host().drive().await.expect("a hold");
+        let front = DriveHold::Foreground;
+        let mut ends = Box::pin(bob.manager.resume_leave_driven(&group, bound, front));
+        waits(&mut ends).await;
+        let mut press = Box::pin(bob.manager.leave_circle_driven(&group, bound));
+        waits(&mut press).await;
+        drop(held);
+
+        let (ended, pressed) = tokio::join!(ends, press);
+
+        let premise = ended.expect("carried on").status;
+        assert_eq!(premise, LeaveStatus::Completed, "premise: it ended");
+        assert!(gone(&bob.manager, &group), "premise: it ended");
+        assert!(live(&bob.manager).await.contains(&group), "premise: kept");
+        assert_eq!(pressed.expect("asked").status, LeaveStatus::Completed);
+        assert_eq!(bob.manager.leave_intent_at(&group).expect("read"), None);
+    }
+
+    /// A replacement confirmed before Leave was pressed, both waiting for the
+    /// session, ends no leave, one that waited for its hand-over included,
+    /// and is not told as made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_press_waiting_behind_a_confirmed_rejoin_is_the_later_choice() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for left_before in [false, true] {
+            let (alice, bob, relay, group) = pair().await;
+            if left_before {
+                bob.manager
+                    .storage
+                    .mark_leave_intent(&group, 1, Some(&alice.hex()))
+                    .expect("kept");
+            }
+            let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+            handed(&bob, &wrap).await;
+            assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+            let offers = bob
+                .manager
+                .rejoin_offers_for_invitation(&wrap.id)
+                .await
+                .expect("offers");
+            let held = bob.manager.host().drive().await.expect("a hold");
+            {
+                let token = &offers[0].local_state_token;
+                let mut confirm = Box::pin(bob.manager.confirm_group_rejoin(&wrap.id, token));
+                waits(&mut confirm).await;
+                let mut press = Box::pin(bob.manager.leave_circle_driven(&group, NOW_MS));
+                waits(&mut press).await;
+                drop(held);
+                assert!(matches!(confirm.await, Err(CircleError::NeedsNewInvite)));
+            }
+
+            let bob = restarted(bob);
+            assert!(!shares(&bob, &group).await);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            assert!(gone(&bob.manager, &group));
         }
     }
 

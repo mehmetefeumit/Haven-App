@@ -2143,8 +2143,9 @@ impl CircleStorage {
         // eviction from a re-joined group read as voluntary, and a kept
         // successor would carry on there a leave nobody asked of it.
         tx.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3, ?4)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
             params![
+                Self::leave_press_key(mls_group_id),
                 Self::leave_intent_key(mls_group_id),
                 Self::leave_recorded_key(mls_group_id),
                 Self::leave_successor_key(mls_group_id),
@@ -2231,6 +2232,13 @@ impl CircleStorage {
 
     fn leave_successor_key(mls_group_id: &GroupId) -> String {
         format!("leave_handover_v1:{}", hex::encode(mls_group_id.as_slice()))
+    }
+
+    /// A press of Leave no session has taken yet: its instant in unix
+    /// seconds, then the gift wrap id (hex) of each accept that stood when it
+    /// was made, which are the earlier choices.
+    fn leave_press_key(mls_group_id: &GroupId) -> String {
+        format!("leave_pressed_v1:{}", hex::encode(mls_group_id.as_slice()))
     }
 
     /// The `user_settings` key a removal of this device from the circle is
@@ -2388,6 +2396,126 @@ impl CircleStorage {
             .optional()?)
     }
 
+    /// Records a press of Leave for a circle this device holds, at `at_secs`,
+    /// before anything waits for the session: from here on the circle reads as
+    /// being left ([`Self::leave_intent_at`]). Whether it was recorded; a
+    /// circle with no row has nothing to leave.
+    ///
+    /// Kept apart from the mark the leave itself makes
+    /// ([`Self::mark_leave_intent`]), which takes its place: a press that is
+    /// refused leaves none, and a press is the later choice than each accept
+    /// that stood when it was made, where a mark is the earlier one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn record_leave_press(&self, mls_group_id: &GroupId, at_secs: i64) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let recorded = conn.execute(
+            "INSERT OR REPLACE INTO user_settings (key, value)
+             SELECT ?1, ?2 || ' ' || COALESCE(
+                 (SELECT group_concat(lower(hex(gift_wrap_id)), ' ') FROM accept_intents), '')
+             FROM circles WHERE mls_group_id = ?3",
+            params![
+                Self::leave_press_key(mls_group_id),
+                at_secs.to_string(),
+                mls_group_id.as_slice()
+            ],
+        )?;
+        Ok(recorded == 1)
+    }
+
+    /// Whether a press of Leave no session has taken stands for
+    /// `mls_group_id` and was made after the accept of the gift wrap `accept`;
+    /// with none named, whether one stands.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn leave_pressed_after(
+        &self,
+        mls_group_id: &GroupId,
+        accept: Option<&[u8]>,
+    ) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let press: Option<String> = conn
+            .query_row(
+                "SELECT value FROM user_settings WHERE key = ?1",
+                params![Self::leave_press_key(mls_group_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(press.is_some_and(|press| accept.is_none_or(|id| press.contains(&hex::encode(id)))))
+    }
+
+    /// Makes a press of Leave that stands for `mls_group_id` the mark of its
+    /// leave, one already marked keeping its instant.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn take_leave_press(&self, mls_group_id: &GroupId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let press = Self::leave_press_key(mls_group_id);
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO user_settings (key, value)
+             SELECT ?1, substr(value, 1, instr(value, ' ') - 1)
+             FROM user_settings WHERE key = ?2",
+            params![Self::leave_intent_key(mls_group_id), press],
+        )?;
+        tx.execute("DELETE FROM user_settings WHERE key = ?1", params![press])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ends a press of Leave that was refused; a leave marked stays marked.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn drop_leave_press(&self, mls_group_id: &GroupId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::leave_press_key(mls_group_id)],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the leave of `mls_group_id` itself is marked, beyond a press of
+    /// it no session has taken.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn leave_is_marked(&self, mls_group_id: &GroupId) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM user_settings WHERE key = ?1",
+                params![Self::leave_intent_key(mls_group_id)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Records that THIS device asked to leave `mls_group_id`, and when:
     /// `at_secs`, unix seconds, on the caller's clock. One already marked
     /// keeps its instant — the leave's bound is measured from it, and only
@@ -2443,6 +2571,10 @@ impl CircleStorage {
         } else {
             tx.execute("DELETE FROM user_settings WHERE key = ?1", params![key])?;
         }
+        tx.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::leave_press_key(mls_group_id)],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -2479,8 +2611,9 @@ impl CircleStorage {
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         conn.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3, ?4)",
             params![
+                Self::leave_press_key(mls_group_id),
                 Self::leave_intent_key(mls_group_id),
                 Self::leave_recorded_key(mls_group_id),
                 Self::leave_successor_key(mls_group_id)
@@ -2490,8 +2623,10 @@ impl CircleStorage {
     }
 
     /// When this device asked to leave `mls_group_id`, unix seconds — see
-    /// [`Self::mark_leave_intent`]. A marker an older build wrote holds no
-    /// instant and reads as the epoch, whose bound is long past.
+    /// [`Self::mark_leave_intent`] — or, with no leave marked, when it
+    /// recorded the press of one ([`Self::record_leave_press`]). A marker an
+    /// older build wrote holds no instant and reads as the epoch, whose bound
+    /// is long past.
     ///
     /// # Errors
     ///
@@ -2503,12 +2638,19 @@ impl CircleStorage {
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         let found: Option<String> = conn
             .query_row(
-                "SELECT value FROM user_settings WHERE key = ?1",
-                params![Self::leave_intent_key(mls_group_id)],
+                "SELECT value FROM user_settings WHERE key IN (?1, ?2)
+                 ORDER BY key = ?1 DESC LIMIT 1",
+                params![
+                    Self::leave_intent_key(mls_group_id),
+                    Self::leave_press_key(mls_group_id)
+                ],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(found.map(|value| value.parse().unwrap_or(0)))
+        Ok(found.map(|value| {
+            let at = value.split(' ').next().unwrap_or_default();
+            at.parse().unwrap_or(0)
+        }))
     }
 
     /// Whether this device asked to leave `mls_group_id` — see
@@ -3969,20 +4111,29 @@ impl CircleStorage {
     }
 
     /// Records that the user accepted the invitation `gift_wrap_id` from
-    /// `inviter` (its raw key), before the engine ingests its Welcome.
+    /// `inviter` (its raw key), before the engine ingests its Welcome. It is
+    /// the later choice than every press of Leave recorded so far, one made
+    /// after an earlier accept of the same invitation included.
     ///
     /// # Errors
     ///
     /// Returns a database error on failure; the accept must not proceed.
     pub fn record_accept_intent(&self, gift_wrap_id: &EventId, inviter: &[u8]) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO accept_intents (gift_wrap_id, inviter) VALUES (?1, ?2)",
             params![gift_wrap_id.as_bytes().as_slice(), inviter],
         )?;
+        tx.execute(
+            "UPDATE user_settings SET value = replace(value, ?1, '')
+             WHERE key LIKE 'leave_pressed_v1:%'",
+            params![gift_wrap_id.to_hex()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -5951,6 +6102,78 @@ mod tests {
                 && recorded(&kept) == 1,
             "ending one circle's leave took another's markers",
         );
+    }
+
+    /// A press of Leave reads as a leave until the leave is marked in its
+    /// place, the first mark's instant standing, or the press is refused; and
+    /// goes with its circle. One is recorded only for a circle with a row.
+    #[test]
+    fn a_leave_press_stands_until_its_leave_is_marked_or_refused() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = create_test_circle(1);
+        let group = &circle.mls_group_id;
+        let stands = || {
+            let at = storage.leave_intent_at(group).unwrap();
+            let marked = storage.leave_is_marked(group).unwrap();
+            let pressed = storage.leave_pressed_after(group, None).unwrap();
+            (at, marked, pressed)
+        };
+        assert!(!storage.record_leave_press(group, 100).unwrap());
+        assert_eq!(stands(), (None, false, false), "no circle");
+
+        storage.save_circle(&circle).unwrap();
+        for ends in [
+            CircleStorage::drop_leave_press,
+            CircleStorage::clear_leave_intent,
+            |storage: &CircleStorage, group: &GroupId| storage.delete_circle(group).map(|_| ()),
+        ] {
+            storage.save_circle(&circle).unwrap();
+            assert!(storage.record_leave_press(group, 100).unwrap());
+            assert_eq!(stands(), (Some(100), false, true));
+            ends(&storage, group).unwrap();
+            assert_eq!(stands(), (None, false, false));
+        }
+
+        storage.save_circle(&circle).unwrap();
+        storage.take_leave_press(group).unwrap();
+        assert_eq!(stands(), (None, false, false), "nothing was pressed");
+        assert!(storage.record_leave_press(group, 100).unwrap());
+        storage.take_leave_press(group).unwrap();
+        assert_eq!(stands(), (Some(100), true, false));
+        assert!(storage.record_leave_press(group, 200).unwrap());
+        assert_eq!(stands(), (Some(100), true, true));
+        storage.mark_leave_intent(group, 300, None).unwrap();
+        assert_eq!(stands(), (Some(100), true, false));
+        assert!(storage.record_leave_press(group, 400).unwrap());
+        storage.drop_leave_press(group).unwrap();
+        assert_eq!(stands(), (Some(100), true, false), "still marked");
+    }
+
+    /// A press of Leave is the later choice than each accept that stood when
+    /// it was made and than no other: one made since, the same invitation's
+    /// again included, comes after it.
+    #[test]
+    fn a_leave_press_comes_after_the_accepts_that_stood_and_before_the_rest() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = create_test_circle(1);
+        let group = &circle.mls_group_id;
+        storage.save_circle(&circle).unwrap();
+        let [first, again, since] = [1_u8, 2, 3].map(|id| EventId::from_byte_array([id; 32]));
+        let after = |accept: &EventId| {
+            storage
+                .leave_pressed_after(group, Some(accept.as_bytes()))
+                .unwrap()
+        };
+        storage.record_accept_intent(&first, &[9; 32]).unwrap();
+        storage.record_accept_intent(&again, &[9; 32]).unwrap();
+        assert!(storage.record_leave_press(group, 100).unwrap());
+        assert!(after(&first) && after(&again) && !after(&since));
+
+        storage.record_accept_intent(&since, &[9; 32]).unwrap();
+        storage.record_accept_intent(&again, &[9; 32]).unwrap();
+        assert!(after(&first) && !after(&again) && !after(&since));
+        assert!(storage.record_leave_press(group, 200).unwrap());
+        assert!(after(&first) && after(&again) && after(&since));
     }
 
     /// A leave is marked with its successor or not at all: a mark alone would
