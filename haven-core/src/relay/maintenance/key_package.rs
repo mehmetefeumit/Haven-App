@@ -452,9 +452,11 @@ pub struct KpMaintenanceOutcome {
     pub relays_healed: usize,
     /// Reads a reachable relay did not finish.
     pub relay_errors: usize,
-    /// Whether this tick deleted private material that reached its
-    /// `not_after`. [`Self::of_tick`] never sets it: the caller does, from
-    /// the sweep it made.
+    /// Whether the last package a relay took has ended and no relay has
+    /// taken another: MDK's record names its publication and holds neither
+    /// it nor its key (tracker `T-KP-ENDED`). So at every tick while that
+    /// lasts, whichever hold deleted the key; never where nothing was ever
+    /// published.
     pub expired_init_key_purged: bool,
     /// Whether this tick completed the one-time retirement of a malformed
     /// slot. [`Self::of_tick`] never sets it.
@@ -529,6 +531,9 @@ impl KpMaintenanceOutcome {
                 .filter(|answer| answer.events.iter().any(|event| event.id == current))
                 .count()
         });
+        let current_is_held = after
+            .current
+            .map(|(current, _)| after.held.contains(&current));
         Self {
             action,
             canonical_on_relays,
@@ -539,11 +544,9 @@ impl KpMaintenanceOutcome {
                 .iter()
                 .filter(|answer| answer.responded && !answer.drained)
                 .count(),
-            expired_init_key_purged: false,
+            expired_init_key_purged: current_is_held == Some(false),
             retired_malformed_slot: false,
-            published_current: after
-                .current
-                .is_some_and(|(current, _)| after.held.contains(&current))
+            published_current: current_is_held == Some(true)
                 && !after.accepted.is_empty()
                 && (relays_healed > 0 || canonical_on_relays > 0),
         }
@@ -1048,7 +1051,9 @@ pub(crate) mod tests {
             held: Vec::new(),
             ..held.clone()
         };
-        assert!(!KpMaintenanceOutcome::of_tick(&answers, &held, &lost).published_current);
+        let ended = KpMaintenanceOutcome::of_tick(&answers, &held, &lost);
+        assert!(!ended.published_current && ended.expired_init_key_purged);
+        assert!(!outcome.expired_init_key_purged);
         let unacknowledged = accepted(held.clone(), &[]);
         assert!(!KpMaintenanceOutcome::of_tick(&answers, &held, &unacknowledged).published_current);
     }

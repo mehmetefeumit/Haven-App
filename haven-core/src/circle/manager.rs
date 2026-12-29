@@ -15830,6 +15830,22 @@ mod receive_tests {
         record_of(device).await.current_not_after.map(|at| at.0)
     }
 
+    /// Puts the current package's end a day before that of any made after it,
+    /// and returns it: MDK dates a package by the system's clock, which no
+    /// test moves.
+    async fn ending_a_day_sooner(device: &Device) -> u64 {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        let mut record = record_of(device).await;
+        let end = record.current_not_after.expect("an end").0 - DAY;
+        record.current_not_after = Some(Timestamp(end));
+        let store = device.manager.host().store();
+        store
+            .put_key_package_lifecycle(DEFAULT_CIPHERSUITE_ID, &record)
+            .expect("planted");
+        end
+    }
+
     /// When MDK replaces the device's current package, and when each
     /// package it keeps past its replacement was replaced: unix seconds.
     async fn schedule(device: &Device) -> (Option<u64>, Vec<u64>) {
@@ -16424,6 +16440,47 @@ mod receive_tests {
 
         tick_at(&bob, bob.wall.now().0 + 60).await;
         assert_eq!(key_packages_on(&own).len(), 2, "replaced again");
+    }
+
+    /// While the package's key has ended and no relay has taken another,
+    /// every tick says so; not before, not once a relay takes one, and not
+    /// for an install that never published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_tick_says_the_key_ended_until_a_relay_takes_a_replacement() {
+        async fn ticked(bob: &Device, secs: u64) -> KpMaintenanceOutcome {
+            bob.to(secs);
+            bob.manager.maintain_key_package().await.expect("ticked")
+        }
+
+        let bob = device();
+        let own = own_relay(&bob);
+        own.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
+        let first = bob.wall.now().0;
+        let never = ticked(&bob, first).await;
+        assert_eq!(own.offers(), 1, "premise: refused");
+        assert!(!never.expired_init_key_purged, "none was ever published");
+
+        own.on_publish(|_| Verdict::Keep);
+        let published = ticked(&bob, first + HOUR).await;
+        assert!(published.published_current, "premise");
+        assert!(!published.expired_init_key_purged);
+        let end = ending_a_day_sooner(&bob).await;
+        drop(own);
+
+        let before = ticked(&bob, end - 60).await;
+        assert!(!before.expired_init_key_purged, "said before its end");
+        for later in [0, 1, HOUR] {
+            let ended = ticked(&bob, end + later).await;
+            assert!(ended.expired_init_key_purged, "not said at {later}");
+            assert_eq!((ended.relays_targeted, ended.responders_probed), (1, 0));
+            assert!(!ended.published_current);
+        }
+
+        let reached = own_relay(&bob);
+        let replaced = ticked(&bob, end + 2 * HOUR).await;
+        assert_eq!(key_packages_on(&reached).len(), 1, "premise: taken");
+        assert!(!replaced.expired_init_key_purged, "said of a replaced one");
+        assert!(replaced.published_current);
     }
 
     /// Runs `work` until `relay` has been offered `offers` events.
