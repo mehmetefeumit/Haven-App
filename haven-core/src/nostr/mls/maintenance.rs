@@ -1307,6 +1307,77 @@ mod tests {
         }
     }
 
+    /// Rule 5: the current package's private material is deleted at its
+    /// `not_after`, by a hold that sends nothing, and a Welcome made for it
+    /// opens nothing from then on. A replacement no relay took is kept, its
+    /// own life being longer, and what is published next goes into the same
+    /// slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_current_package_is_deleted_at_its_not_after_and_the_slot_stays() {
+        for replacement_refused in [false, true] {
+            let hands = Hands::new();
+            let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+            publishing_to(&party, &[&relay]);
+            provisioned(&party).await;
+            foreground_pass(&party, &state).await;
+            let first = key_packages_on(&relay).pop().expect("published");
+            let mut published = record(&party).await.expect("a record");
+            // MDK dates a package by the system's clock, which no test moves:
+            // this one's end is put a day before that of any made after it.
+            let end = published.current_not_after.expect("an end").0 - DAY;
+            published.current_not_after = Some(Timestamp(end));
+            party
+                .host
+                .store()
+                .put_key_package_lifecycle(DEFAULT_CIPHERSUITE_ID, &published)
+                .expect("planted");
+            relay.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
+            if replacement_refused {
+                hands.to(published.refresh_at.expect("a refresh time").0);
+                foreground_pass(&party, &state).await;
+            }
+            let wrap = invited(&party, &first).await;
+            let held = bundles(&party);
+            let heard = (relay.offers(), relay.connections());
+
+            hands.to(end - 1);
+            a_hold(&party, &state, Plane::Receive).await;
+            // Compared, never printed: the record holds private material.
+            let kept = record(&party).await.expect("a record");
+            let current = published.current_key_package_ref;
+            assert!(kept.current_key_package_ref == current, "gone early");
+            assert_eq!(kept.pending_replacement.is_some(), replacement_refused);
+            assert_eq!(bundles(&party), held, "deleted before its end");
+
+            hands.to(end);
+            a_hold(&party, &state, Plane::Receive).await;
+            let ended = record(&party).await.expect("a record");
+            assert!(ended.current_key_package.is_none(), "kept past its end");
+            assert!(ended.current_key_package_ref.is_none());
+            assert_eq!(bundles(&party), held - 1, "its private material is kept");
+            assert_eq!(ended.pending_replacement.is_some(), replacement_refused);
+            assert_eq!(
+                (relay.offers(), relay.connections()),
+                heard,
+                "a relay was contacted"
+            );
+
+            hands.to(end);
+            a_hold(&party, &state, Plane::Receive).await;
+            assert!(record(&party).await == Some(ended), "deleted twice");
+            assert!(!joins(&party, &state, &wrap).await, "its key still opens");
+
+            relay.on_publish(|_| Verdict::Keep);
+            hands.to(end + 1);
+            foreground_pass(&party, &state).await;
+            let packages = key_packages_on(&relay);
+            assert_eq!(packages.len(), 2, "no fresh package was published");
+            assert!(packages[1].content != first.content, "the same package");
+            assert!(slot_of(&first).is_some());
+            assert!(slot_of(&packages[1]) == slot_of(&first), "another slot");
+        }
+    }
+
     /// A hold finds nothing expired and does not sweep: MDK's sweep, had it
     /// run, would have moved the consumption marker planted here onto the
     /// retained package it names.

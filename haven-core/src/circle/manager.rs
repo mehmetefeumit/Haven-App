@@ -15808,10 +15808,9 @@ mod receive_tests {
         let _outcome = device.manager.maintain_key_package().await.expect("ticked");
     }
 
-    /// When MDK replaces the device's current package, and when each
-    /// package it keeps past its replacement was replaced: unix seconds.
-    async fn schedule(device: &Device) -> (Option<u64>, Vec<u64>) {
-        let record = device
+    /// MDK's record of the device's `KeyPackage`.
+    async fn record_of(device: &Device) -> cgka_traits::KeyPackageLifecycleState {
+        device
             .manager
             .host()
             .reading()
@@ -15820,7 +15819,18 @@ mod receive_tests {
             .key_package_maintenance_status()
             .ok()
             .flatten()
-            .expect("a record");
+            .expect("a record")
+    }
+
+    /// When the current package ends, while the device holds its key.
+    async fn current_end(device: &Device) -> Option<u64> {
+        record_of(device).await.current_not_after.map(|at| at.0)
+    }
+
+    /// When MDK replaces the device's current package, and when each
+    /// package it keeps past its replacement was replaced: unix seconds.
+    async fn schedule(device: &Device) -> (Option<u64>, Vec<u64>) {
+        let record = record_of(device).await;
         let replaced = record
             .retained_private_material
             .iter()
@@ -16336,6 +16346,34 @@ mod receive_tests {
             if past_the_day {
                 assert!(matches!(answered, Err(CircleError::NeedsNewInvite)));
                 assert_eq!(held_invitations(&bob.manager), 0);
+            } else {
+                assert!(answered.is_ok());
+            }
+        }
+    }
+
+    /// An invitation held unanswered does not keep the package it was made
+    /// for past that package's own end: accepted before the end it opens, at
+    /// the end it needs a new invitation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_invitation_does_not_keep_the_current_package_past_its_end() {
+        for at_the_end in [false, true] {
+            let alice = device();
+            let (bob, _own, first) = publishing_a_key_package().await;
+            let package = key_package_from_event(&first).expect("a package");
+            let wrap = invitation_with(&alice, &bob, package, ROUTING).await;
+            handed(&bob, &wrap).await;
+            let end = current_end(&bob).await.expect("an end");
+
+            bob.to(if at_the_end { end } else { end - HOUR });
+            // A hold that sends nothing.
+            drop(bob.manager.host().receive(DriveMode::FinishOnly).await);
+
+            assert_eq!(held_invitations(&bob.manager), 1, "premise: held");
+            assert_eq!(current_end(&bob).await.is_none(), at_the_end);
+            let answered = bob.manager.accept_invitation(&wrap.id).await;
+            if at_the_end {
+                assert!(matches!(answered, Err(CircleError::NeedsNewInvite)));
             } else {
                 assert!(answered.is_ok());
             }
