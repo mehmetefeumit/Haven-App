@@ -3394,7 +3394,7 @@ fn keys_from_secret_bytes(identity_secret_bytes: Vec<u8>) -> Result<nostr::prelu
         return Err("Invalid secret bytes length".to_string());
     }
     let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
-        .map_err(|e| format!("Invalid secret key: {e}"))?;
+        .map_err(|_| "Invalid secret key".to_string())?;
     Ok(nostr::prelude::Keys::new(secret_key))
 }
 
@@ -3724,7 +3724,7 @@ impl CircleManagerFfi {
         gift_wrap_id: Vec<u8>,
     ) -> Result<AcceptInvitationOutcomeFfi, String> {
         let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
-            .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
+            .map_err(|_| "Invalid gift-wrap id".to_string())?;
         match self.inner.accept_invitation(&event_id).await {
             Ok(joined) => Ok(AcceptInvitationOutcomeFfi {
                 joined: Some(CircleWithMembersFfi::from(&joined)),
@@ -3754,7 +3754,7 @@ impl CircleManagerFfi {
         gift_wrap_id: Vec<u8>,
     ) -> Result<RejoinOffersOutcomeFfi, String> {
         let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
-            .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
+            .map_err(|_| "Invalid gift-wrap id".to_string())?;
         match self.inner.rejoin_offers_for_invitation(&event_id).await {
             Ok(offers) => Ok(RejoinOffersOutcomeFfi {
                 offers: offers
@@ -3787,7 +3787,7 @@ impl CircleManagerFfi {
         local_state_token: Vec<u8>,
     ) -> Result<AcceptInvitationOutcomeFfi, String> {
         let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
-            .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
+            .map_err(|_| "Invalid gift-wrap id".to_string())?;
         match self
             .inner
             .confirm_group_rejoin(&event_id, &local_state_token)
@@ -3814,7 +3814,7 @@ impl CircleManagerFfi {
     /// and redelivery opens none again.
     pub async fn decline_group_rejoin(&self, gift_wrap_id: Vec<u8>) -> Result<(), String> {
         let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
-            .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
+            .map_err(|_| "Invalid gift-wrap id".to_string())?;
         self.inner
             .decline_group_rejoin(&event_id)
             .await
@@ -3877,7 +3877,7 @@ impl CircleManagerFfi {
     /// marks the gift wrap resolved so a re-poll never re-surfaces it.
     pub async fn decline_invitation(&self, gift_wrap_id: Vec<u8>) -> Result<(), String> {
         let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
-            .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
+            .map_err(|_| "Invalid gift-wrap id".to_string())?;
         self.inner
             .decline_invitation(&event_id)
             .await
@@ -3912,7 +3912,7 @@ impl CircleManagerFfi {
             return Err("No event IDs provided for deletion".to_string());
         }
         let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
-            .map_err(|e| format!("Invalid secret key: {e}"))?;
+            .map_err(|_| "Invalid secret key".to_string())?;
         let keys = nostr::prelude::Keys::new(secret_key);
 
         let ids: Vec<nostr::prelude::EventId> = event_ids
@@ -4664,7 +4664,7 @@ impl CircleManagerFfi {
             return Err("Invalid secret bytes length".to_string());
         }
         let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
-            .map_err(|e| format!("Invalid secret key: {e}"))?;
+            .map_err(|_| "Invalid secret key".to_string())?;
         let keys = nostr::prelude::Keys::new(secret_key);
 
         let core_type = haven_core::circle::RelayType::from(relay_type);
@@ -4788,7 +4788,7 @@ impl CircleManagerFfi {
         let pubkey =
             parse_public_key(&identity_pubkey_hex).ok_or_else(|| "Invalid pubkey".to_string())?;
         let event_id = nostr::prelude::EventId::from_hex(&event_id_hex)
-            .map_err(|e| format!("Invalid event id: {e}"))?;
+            .map_err(|_| "Invalid event id".to_string())?;
         let inner = self.inner.clone();
         let now = published_at_secs;
         run_blocking(move || {
@@ -4821,7 +4821,7 @@ impl CircleManagerFfi {
             return Err("Invalid secret bytes length".to_string());
         }
         let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
-            .map_err(|e| format!("Invalid secret key: {e}"))?;
+            .map_err(|_| "Invalid secret key".to_string())?;
         let keys = nostr::prelude::Keys::new(secret_key);
         let pubkey = keys.public_key();
 
@@ -4914,7 +4914,7 @@ impl CircleManagerFfi {
             return Err("Invalid secret bytes length".to_string());
         }
         let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
-            .map_err(|e| format!("Invalid secret key: {e}"))?;
+            .map_err(|_| "Invalid secret key".to_string())?;
         let keys = nostr::prelude::Keys::new(secret_key);
         let pubkey = keys.public_key();
 
@@ -16476,6 +16476,120 @@ mod maintenance_real_ffi_tests {
                     .any(|tag| tag.as_slice().get(1).map(String::as_str) == Some(own_url.as_str())),
                 "the first list of kind {kind} names the relay the user added first"
             );
+        }
+    }
+
+    /// No event id: too short, and no hex.
+    const MALFORMED_ID: &str = "planted-marker";
+
+    /// The refusal is `words`, and quotes `planted` in no spelling.
+    fn assert_refused_as<T>(words: &str, answer: Result<T, String>, planted: &[u8]) {
+        let said = answer.err().expect("refused");
+        for spelling in [
+            String::from_utf8_lossy(planted).into_owned(),
+            hex::encode(planted),
+            format!("{planted:?}"),
+        ] {
+            assert!(!said.contains(&spelling), "the refusal quotes its input");
+        }
+        assert_eq!(said, words);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn accept_invitation_refuses_a_malformed_id_without_quoting_it() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let (circle, _dir) = circle_of(&Keys::generate(), "malformed_id");
+        let answer = circle.accept_invitation(MALFORMED_ID.into()).await;
+        assert_refused_as("Invalid gift-wrap id", answer, MALFORMED_ID.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rejoin_offers_for_invitation_refuses_a_malformed_id_without_quoting_it() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let (circle, _dir) = circle_of(&Keys::generate(), "malformed_id");
+        let answer = circle
+            .rejoin_offers_for_invitation(MALFORMED_ID.into())
+            .await;
+        assert_refused_as("Invalid gift-wrap id", answer, MALFORMED_ID.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn confirm_group_rejoin_refuses_a_malformed_id_without_quoting_it() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let (circle, _dir) = circle_of(&Keys::generate(), "malformed_id");
+        let answer = circle
+            .confirm_group_rejoin(MALFORMED_ID.into(), vec![7; 32])
+            .await;
+        assert_refused_as("Invalid gift-wrap id", answer, MALFORMED_ID.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn decline_group_rejoin_refuses_a_malformed_id_without_quoting_it() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let (circle, _dir) = circle_of(&Keys::generate(), "malformed_id");
+        let answer = circle.decline_group_rejoin(MALFORMED_ID.into()).await;
+        assert_refused_as("Invalid gift-wrap id", answer, MALFORMED_ID.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn decline_invitation_refuses_a_malformed_id_without_quoting_it() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let (circle, _dir) = circle_of(&Keys::generate(), "malformed_id");
+        let answer = circle.decline_invitation(MALFORMED_ID.into()).await;
+        assert_refused_as("Invalid gift-wrap id", answer, MALFORMED_ID.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_published_relay_list_refuses_a_malformed_id_without_quoting_it() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let (circle, _dir) = circle_of(&keys, "malformed_event_id");
+        let answer = circle
+            .record_published_relay_list(
+                keys.public_key().to_hex(),
+                Kind::RelayList.as_u16(),
+                MALFORMED_ID.to_owned(),
+                1,
+            )
+            .await;
+        assert_refused_as("Invalid event id", answer, MALFORMED_ID.as_bytes());
+    }
+
+    /// Thirty-two bytes that are no key: every wire that signs refuses them in
+    /// the same fixed words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_signing_wire_refuses_bytes_that_are_no_key_without_quoting_them() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let no_key = || vec![0xff_u8; 32];
+        let (circle, dir) = circle_of(&Keys::generate(), "no_key");
+        let nip65 = RelayTypeFfi::Nip65;
+        let refusals = [
+            CircleManagerFfi::new(dir.as_str(), no_key()).map(drop),
+            circle
+                .sign_deletion_event(no_key(), vec!["aa".repeat(32)])
+                .map(drop),
+            circle
+                .build_relay_list_publish(no_key(), nip65)
+                .await
+                .map(drop),
+            circle
+                .build_unpublish_relay_list(no_key(), nip65)
+                .await
+                .map(drop),
+            circle
+                .build_relay_removal_scrub(no_key(), nip65, Vec::new())
+                .await
+                .map(drop),
+        ];
+        for refused in refusals {
+            assert_refused_as("Invalid secret key", refused, &no_key());
         }
     }
 
