@@ -15708,13 +15708,12 @@ mod maintenance_real_ffi_tests {
         );
     }
 
-    /// An older package of this account in the tracked slot is not this
-    /// device's own: the pass sends the relay the tracked event, its cell reads
-    /// current on the relay's `OK` and not before, and the relay holds the
-    /// tracked bytes.
+    /// An own relay added to the list, already serving an older package of this
+    /// account in the slot, is sent the tracked event byte for byte: its cell
+    /// reads current on the relay's `OK` and not before. It is sent the event
+    /// because it was added, not because what it serves is older.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_older_package_in_the_slot_is_healed_and_current_only_on_the_relays_ok_via_real_ffi()
-    {
+    async fn an_added_relay_is_sent_the_tracked_package_and_current_only_on_its_ok_via_real_ffi() {
         use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -17194,8 +17193,9 @@ mod maintenance_real_ffi_tests {
 
     /// Two invitations made for one package: accepting one leaves the other
     /// open. The held copy lives in memory, so after a restart it is gone until
-    /// the next poll finds it again; a tick in between, whatever it replaces,
-    /// takes no key the other invitation needs.
+    /// the next poll finds it again; a tick in between leaves it opening. That
+    /// tick is too early to replace the used-up package: how long a replacement
+    /// leaves the other invitation its key is held in the core.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc19_a_held_invitation_outlives_a_restart_before_the_next_poll() {
         use haven_core::relay::scripted_relay::ScriptedRelay;
@@ -18175,7 +18175,7 @@ mod maintenance_real_ffi_tests {
     // ========================================================================
     // A relay answers a per-author REQ with whatever it likes. The probes of
     // the user's OWN relays must act only on this account's own events, or a
-    // hostile own relay steers the slot migration and the relay-list heal.
+    // hostile own relay steers the KeyPackage pass and the relay-list heal.
     // ========================================================================
 
     /// A relay that ignores a filter's `authors` and `kinds`: every REQ naming
