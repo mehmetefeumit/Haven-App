@@ -1,7 +1,7 @@
-# DRILL 2, never merged: tooling/e2e/ci/first-launch-drill.sh's three arms, each on
+# DRILL 3, never merged: tooling/e2e/ci/first-launch-drill.sh's two arms with the wait, each on
 # the emulator launch-gate-android.yml's API 34 job boots. Red means a launch
-# got no answer or the drill itself broke; the error line says which. The
-# control, `tight`, is expected red; the other two green.
+# got no answer or the drill itself broke; the error line says which. Expected
+# green; drill 2 ran the control.
 name: First launch drill
 
 on:
@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        arm: [tight, tight-wait, gate]
+        arm: [tight-wait, gate]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
