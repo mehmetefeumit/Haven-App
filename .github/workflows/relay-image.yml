@@ -20,7 +20,7 @@
 # under a minute in CI run 50147224156, beside jobs every such lane already
 # waits far longer for (the rust gate, the Gradle dependency set).
 #
-# ci.yml, e2e-nightly.yml and e2e-live-sync.yml call it.
+# ci.yml and e2e-nightly.yml call it.
 
 name: Relay Image
 

@@ -26,9 +26,9 @@
 # `group` splits the jobs between three callers in ci.yml: the E2E lanes wait
 # for `core` (haven-core, rust_builder, e2e tooling, logscan tooling) only —
 # not for the suite (`suite`) or the soak rig's build (`tooling`). The nightly
-# and the manual live-sync run take `lane-tools` (e2e tooling, logscan tooling):
-# what their Android lanes run on the host, and no lint of the shipped crates
-# between them and their lanes. `all`, the default, is what every other caller
+# takes `lane-tools` (e2e tooling, logscan tooling):
+# what its Android lanes run on the host, and no lint of the shipped crates
+# between it and its lanes. `all`, the default, is what every other caller
 # gets.
 #
 # Both must pass clippy individually. Until 2026-05-24, rust_builder

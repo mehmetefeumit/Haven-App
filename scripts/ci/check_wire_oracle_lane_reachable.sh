@@ -253,7 +253,6 @@ readonly KNOWN_UNWIRED_LANES=(
   # `lane.sh build`, which start none.
   'ci.yml:lane-plan'
   'e2e-nightly.yml:lane-plan'
-  'e2e-live-sync.yml:lane-plan'
   'android-build.yml:build'
 )
 

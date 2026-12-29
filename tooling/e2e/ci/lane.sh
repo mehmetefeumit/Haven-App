@@ -15,8 +15,10 @@
 #   plan [nightly | <id>]         validate the manifest; print the lane and
 #                                 build-shard matrices for $GITHUB_OUTPUT: of
 #                                 every row, of the rows marked `nightly`, or of
-#                                 one row. A selection no row answers to is an
-#                                 error, never an empty matrix
+#                                 one row; or, for an iOS lane, its id, which
+#                                 e2e-ios-batches.yml runs as a batch of one.
+#                                 `platform` says which. A selection nothing
+#                                 answers to is an error, never an empty matrix
 #   build <out-dir> <id>...       (android-build) build each row's APKs and
 #                                 write its build-info.json
 #   flutter-version <in-dir> <id> print HAVEN_FLUTTER_VERSION=<v> from the
@@ -314,12 +316,18 @@ emulator_options_of() {
 cmd_plan() {
   (( $# <= 1 )) || die "usage: plan [nightly | <id>]"
   require_valid
+  if (( $# )) && jq -e --arg id "$1" 'any(.ios_batches[]?.lanes[]; .id == $id)' "${MANIFEST}" >/dev/null; then
+    GITHUB_ENV=/dev/null bash "${LANE_DIR}/ios-batch.sh" plan "$1" >/dev/null || die "the iOS lane '$1' does not plan"
+    printf 'platform=ios\nios=%s\n' "$1"
+    return
+  fi
   # An empty matrix is undocumented in Actions, and an empty argument is a
   # caller that lost its own: both are refused rather than read as "every row".
+  # The selection can be what someone typed, so it is printed as one word.
   local rows
   rows="$(jq -c --argjson all "$(( $# == 0 ))" --arg only "${1:-}" \
     '[.lanes[] | select($all == 1 or (if $only == "nightly" then .nightly else .id == $only end))]' "${MANIFEST}")"
-  [[ "${rows}" != '[]' ]] || die "no row answers to the selection '${1:-}': nightly, or one lane id"
+  [[ "${rows}" != '[]' ]] || die "no lane answers to the selection $(printf '%q' "${1:-}"): nightly, or one lane's id"
   # Build shards. One holds rows of one receive path only: no define is read
   # back from an APK, and a lane whose APK kept another row's HAVEN_LIVE_SYNC
   # would still run, proving the other path. The rows go in by env, so that
@@ -355,6 +363,7 @@ cmd_plan() {
       '{id: $id, api: $api, image: $image, emulator_options: $opts, step_cap: $step, job_cap: $job, shard: $shard}')"
     lanes="$(jq -c --argjson e "${entry}" '. + [$e]' <<<"${lanes}")"
   done < <(jq -r '.[].id' <<<"${rows}")
+  echo platform=android
   echo "android=${lanes}"
   echo "build_shards=$(jq -c 'map({shard, lanes: (.ids | join(" "))})' <<<"${assign}")"
 }
@@ -1213,7 +1222,7 @@ self_test() {
   local fails=0 n=0
   # held_to_pins runs PINNED cases for each row.
   local -r PINNED=11 PINS="${REPO_ROOT}/tooling/e2e/lanes.pins.txt"
-  local -r SELF_TEST_CASES=$(( 299 + PINNED * $(jq '.lanes | length' "${MANIFEST}") ))
+  local -r SELF_TEST_CASES=$(( 319 + PINNED * $(jq '.lanes | length' "${MANIFEST}") ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -1414,7 +1423,8 @@ EOF
   got="$(cd "${REPO_ROOT}"
     grep -lx '    uses: ./.github/workflows/e2e-android.yml' .github/workflows/*.yml | while IFS= read -r caller; do
       cmd="$(sed -n 's/^        run: \(bash tooling\/e2e\/ci\/lane\.sh plan.*\) >> "${GITHUB_OUTPUT}"$/\1/p' "${caller}")"
-      plan="$(bash -c "${cmd}" 2>/dev/null)" || true
+      # What the schedule gives the nightly's plan; the text below holds that.
+      plan="$(HAVEN_FILTER=nightly bash -c "${cmd}" 2>/dev/null)" || true
       echo "${caller##*/}: $(sed -n 's/^android=//p' <<<"${plan}" | jq -r '[.[].id] | sort | join(" ")')"
       echo "${caller##*/} builds: $(sed -n 's/^build_shards=//p' <<<"${plan}" | jq -r '[.[].lanes | split(" ")[]] | sort | join(" ")')"
       # A filter on the way to the matrix would drop a leg just as unseen.
@@ -1425,11 +1435,37 @@ EOF
   all="$(pinned_ids | paste -sd' ' -)"
   [[ "${got}" == "ci.yml: ${all}
 ci.yml builds: ${all}
-e2e-live-sync.yml: core-live
-e2e-live-sync.yml builds: core-live
 e2e-nightly.yml: core-poll integration relay-management
 e2e-nightly.yml builds: core-poll integration relay-management" ]] \
     && ok "each caller of the lane workflow plans exactly its own lanes" || bad "a caller of the lane workflow plans other lanes than its own: ${got}"
+  # The nightly's filter is text someone typed: the schedule never reads it, and
+  # it goes nowhere but into the plan's environment and the skipping of jobs.
+  local nightly="${REPO_ROOT}/.github/workflows/e2e-nightly.yml"
+  got="$(grep -vE '^ *#' "${nightly}" | grep -E 'inputs|github\.event|HAVEN_FILTER|^        default:' | sed 's/^ *//' | LC_ALL=C sort | uniq -c | sed 's/^ *//')"
+  [[ "${got}" == "$(LC_ALL=C sort -k2 <<'TXT'
+1 HAVEN_FILTER: ${{ github.event_name == 'schedule' && 'nightly' || inputs.filter }}
+1 default: nightly
+3 if: ${{ !startsWith(inputs.filter, 'ios-') }}
+1 inputs:
+1 run: bash tooling/e2e/ci/lane.sh plan "${HAVEN_FILTER}" >> "${GITHUB_OUTPUT}"
+TXT
+)" ]] \
+    && ok "the nightly's filter reaches only the plan, and the schedule has none" || bad "the nightly uses its filter another way: ${got}"
+  local want
+  got="$(jq -r '.ios_batches[].lanes[].id' "${MANIFEST}" | while IFS= read -r id; do bash "${self}" plan "${id}"; done 2>&1)"
+  want="$(jq -r '.ios_batches[].lanes[].id | "platform=ios\nios=\(.)"' "${MANIFEST}")"
+  [[ -n "${want}" && "${got}" == "${want}" ]] && ok "each iOS lane plans as one lane of iOS, with nothing for Android" || bad "an iOS lane's plan is ${got}"
+  got="$(bash "${self}" plan core-live | cut -d= -f1 | paste -sd' ' -)"
+  [[ "${got}" == "platform android build_shards" ]] && ok "an Android lane plans as Android, with nothing for iOS" || bad "an Android lane's plan holds ${got}"
+  # A batch, a name in other letters, an id with a line of its own after it, and
+  # what a shell or the job's log would read as a command.
+  local typed
+  for typed in '' ' ' ios-core ios-gone core-gone CORE-LIVE NIGHTLY $'core-live\n' $'ios-core-live\nnightly' 'nightly || true' "\$(touch ${tmp}/ran)" "\`touch ${tmp}/ran\`" '*' '.*' '" or true or "' $'x\n::error::planted' $'x\nplatform=ios\nios=ios-core-live'; do
+    want=0
+    got="$(bash "${self}" plan "${typed}" 2>"${tmp}/err")" || want=$?
+    [[ "${want}" == 2 && -z "${got}" && ! -e "${tmp}/ran" && "$(grep -c . "${tmp}/err")" == 1 && "$(cat "${tmp}/err")" == "lane.sh: no lane answers to the selection "* ]] \
+      && ok "refused, in one line, with nothing planned: $(printf '%q' "${typed}")" || bad "the filter $(printf '%q' "${typed}") gave rc ${want}: ${got} $(cat "${tmp}/err")"
+  done
   # The rendering the workflow guards read: one job per row, no matrix
   # reference left.
   if bash "${self}" render "${tmp}/rendered.yml" 2>"${tmp}/err"; then

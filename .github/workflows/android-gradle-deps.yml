@@ -34,7 +34,7 @@
 #
 # Callers grant the calling job `permissions: {contents: read, actions: read}`:
 # reading a main run's source means listing artifacts and reading the run that
-# made them. ci.yml, e2e-nightly.yml, e2e-live-sync.yml and
+# made them. ci.yml, e2e-nightly.yml and
 # launch-gate-android-dispatch.yml call it; release-build.yml never does — it
 # builds what it signs online, from no set (HAVEN_GRADLE_DEPS-EXEMPT there).
 

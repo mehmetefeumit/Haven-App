@@ -108,7 +108,7 @@ jobs:
     #     the runner and at the scan step, unmeasured yet: re-measure
     #     — the post-job tail), measured to the job's COMPLETION time:
     #     at most 5.4 min over 210 runs of both paths (ci.yml and
-    #     e2e-live-sync.yml, 2026-06-24..09-10). Worst is flag-on
+    #     e2e-live-sync.yml (deleted), 2026-06-24..09-10). Worst is flag-on
     #     run 29548776682, whose Setup Flutter failed and which
     #     then sat 125 s past "Complete job" (unique in 5,131
     #     jobs); poll's worst is 4.733 (29367847488)              6

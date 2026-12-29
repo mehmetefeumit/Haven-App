@@ -33,7 +33,7 @@ what keeps that true).
 | `e2e-ios-batches.yml` (`ios-profile`) | the iOS lane of `e2e-profile.yml` again, in a job of its own (failure mode 35), built for both simulator architectures | `ios-batch.sh`, which drives it with `run-ios-sim-scenario.sh` | host-native: the circle relay, the three profile relays (`:7778`–`:7780`) and both `local-blossom` servers, started and stopped by the lane |
 | `e2e-ios-batches.yml` (`ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync`, `ios-bgp-when-in-use-poll`) | the legs of `e2e-ios-background-publish.yml` again, one job each (failure modes 17 and 35); the system's own lines about the app are kept and scanned as well (`sim-lifecycle.log`) | `ios-batch.sh`, which drives them with `run-ios-bg-publish.sh` | the host-native relay, started and stopped by the lane |
 | row `background-catchup` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
-| `e2e-live-sync.yml` | The two core lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
+| `e2e-nightly.yml` | The rows marked `nightly`, every night; by hand, those or the one lane its `filter` names, on any branch: `gh workflow run e2e-nightly.yml --ref <branch> -f filter=core-live` (or `ios-core-live`, any id of `tooling/e2e/lanes.json`) | schedule and `workflow_dispatch` | as the lane |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
 | `soak-nightly.yml` | the same rig at the `nightly` profile on four matrix slots (`Soak Core (nightly, s1)` … `s4`), each with its own seed from `scripts/ci/soak_seed.sh` (the run's `created_at`, never the local clock); the three expected-red arms (C7/C8/C9) are deliberately NOT in the nightly — `verdict.log` keeps a run's first violation only, so they would mask every later defect — and are asserted red by `cargo test` instead, so a red night is a finding. A red night files one issue per key (`docs/SOAK_LANE.md`, "When a night goes red") | cron `23 0 * * 1-6`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
 | `soak-weekly.yml` | the same rig at the `weekly` profile on one slot (`Soak Core (weekly, s1)`), seeded the same way: the only lane running S03's `lost-commit-unnamed` and S17's `full-intake` (each waits out the 684-second delivery-silence window) and the arms held out of the nightly by price or by the owner (S05's `kill-receive-auto-commit`, S25, S27, S28, S29). A red week files one `soak(weekly): <key>` issue per key, as a night does | cron `47 9 * * 0`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
@@ -48,9 +48,10 @@ Every row names `HAVEN_LIVE_SYNC` in its `env`, and `e2e-ios.yml` takes a
 rather than inheriting the compiled-in default.
 
 `ci.yml` runs **both paths on every commit**: `core-poll` / `e2e-ios` on the
-poll path (flag-off) and `core-live` / `e2e-ios-live-sync` on the live path (flag-on). All four gate. `e2e-live-sync.yml` is retained only as a
-convenience for re-running the flag-on pair on a branch without the full fleet;
-it calls the same reusable lanes, so it cannot drift from the gate.
+poll path (flag-off) and `core-live` / `e2e-ios-live-sync` on the live path (flag-on). All four gate. To re-run one
+lane on a branch without the full fleet, start `e2e-nightly.yml` by hand with
+its id as the `filter`: it calls the same reusable workflows, so it cannot drift
+from the gate.
 
 Note which way round the two paths sit today: `liveSyncEnabled` defaults to
 **true** (M11 Phase B), so the LIVE path is what production ships. The flag-off
@@ -320,7 +321,7 @@ use `flutter drive` (Android) which leaves the app installed.
 
 ## Failure mode 6 — `Android Gradle Dependencies` is red, so every Android lane is skipped
 
-**Symptom.** In ci.yml (or e2e-nightly.yml, e2e-live-sync.yml,
+**Symptom.** In ci.yml (or e2e-nightly.yml,
 launch-gate-android-dispatch.yml) the job `Android Gradle Dependencies /
 Resolve and verify offline` is red; every Android lane, `Debug Builds`, the
 Android launch gate and the iOS job that shares

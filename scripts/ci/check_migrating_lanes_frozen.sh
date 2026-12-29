@@ -38,12 +38,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # <lane id> - new
 readonly FROZEN="
 ios-auth-tier .github/workflows/e2e-ios-auth-tier.yml d9bbfc8890216cabb29b931091b3b5cfdb6ecdc0b0ee73fcc47882247e1c2bd6
-ios-bg-mirror .github/workflows/e2e-ios.yml b787a70d047cb3927f2ae25dcee8d2bc7d6dfac0572dc91ddc6bb1d46a2d5163
+ios-bg-mirror .github/workflows/e2e-ios.yml 0788d7094588c58302525e4aac46d4bd4bcfbfe21fc23e2132e8de578a5711a8
 ios-bg-publish-always-live-sync .github/workflows/e2e-ios-background-publish.yml 1961f40cd332d56e86b192d9e571c1cefe2468ba8e5a276a5aee1a6be62a223a
 ios-bg-publish-when-in-use-live-sync .github/workflows/e2e-ios-background-publish.yml 1961f40cd332d56e86b192d9e571c1cefe2468ba8e5a276a5aee1a6be62a223a
 ios-bg-publish-when-in-use-poll .github/workflows/e2e-ios-background-publish.yml 1961f40cd332d56e86b192d9e571c1cefe2468ba8e5a276a5aee1a6be62a223a
-ios-core-live .github/workflows/e2e-ios.yml b787a70d047cb3927f2ae25dcee8d2bc7d6dfac0572dc91ddc6bb1d46a2d5163
-ios-core-poll .github/workflows/e2e-ios.yml b787a70d047cb3927f2ae25dcee8d2bc7d6dfac0572dc91ddc6bb1d46a2d5163
+ios-core-live .github/workflows/e2e-ios.yml 0788d7094588c58302525e4aac46d4bd4bcfbfe21fc23e2132e8de578a5711a8
+ios-core-poll .github/workflows/e2e-ios.yml 0788d7094588c58302525e4aac46d4bd4bcfbfe21fc23e2132e8de578a5711a8
 ios-profile-sharing .github/workflows/e2e-profile.yml 00263bd08dfada2719ded807760537d37339923e13c45e1d923446278194ef53
 ios-real-gps .github/workflows/e2e-ios-real-gps.yml bf656095caf0c3accbf6f1d7426e18fa1e1edee2f5b28b002c3e037573e728e0
 "
