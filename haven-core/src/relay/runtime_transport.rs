@@ -246,6 +246,10 @@ pub struct PublishGate {
     /// has since had a sending hold offer; `None` until it has.
     leave_commits: Mutex<HashMap<GroupId, Option<MessageId>>>,
     tally: Mutex<CallTally>,
+    /// What refusals of each `KeyPackage` publication of this hold said about
+    /// this device's clock. Apart from the tally, which [`crate::relay::fanout`]
+    /// reads as a change's own.
+    key_package_clocks: Mutex<HashMap<EventId, DeviceClockComplaint>>,
     /// Kept across holds: the last answer stands until the next.
     maintenance_stopped: Mutex<Option<MaintenanceStopped>>,
 }
@@ -279,6 +283,7 @@ impl PublishGate {
             refused_commits: Mutex::new(HashMap::new()),
             leave_commits: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
+            key_package_clocks: Mutex::new(HashMap::new()),
             maintenance_stopped: Mutex::new(None),
         })
     }
@@ -345,6 +350,7 @@ impl PublishGate {
         self.state.0.send_replace(state);
         locked(&self.cleared).clear();
         *locked(&self.tally) = CallTally::default();
+        locked(&self.key_package_clocks).clear();
     }
 
     /// The mode of the hold in progress, read anew at every call; `None` while
@@ -438,6 +444,20 @@ impl PublishGate {
     #[must_use]
     pub fn take_tally(&self) -> CallTally {
         std::mem::take(&mut *locked(&self.tally))
+    }
+
+    fn note_key_package_clock(&self, publication: EventId, complaint: DeviceClockComplaint) {
+        locked(&self.key_package_clocks)
+            .entry(publication)
+            .and_modify(|held| *held = held.merge(complaint))
+            .or_insert(complaint);
+    }
+
+    /// What refusals said about this device's clock for each `KeyPackage`
+    /// publication of the hold so far, which starts over. A relay may have
+    /// taken the same publication.
+    pub(crate) fn take_key_package_clocks(&self) -> HashMap<EventId, DeviceClockComplaint> {
+        std::mem::take(&mut *locked(&self.key_package_clocks))
     }
 
     /// The queued changes a relay refused a drained commit of for
@@ -1164,8 +1184,15 @@ impl OneRelay {
             let _offering = (event.kind != Kind::EventDeletion).then(|| self.offering.to(endpoint));
             match self.answer_of(endpoint, event).await {
                 Answer::Accepted { .. } => receipt.accepted.push(endpoint.clone()),
-                Answer::Refused { .. } | Answer::Unclear { .. } => {
+                Answer::Refused { clock, .. } | Answer::Unclear { clock } => {
                     receipt.failed.push(endpoint.clone());
+                    let age_secs = self.wall.now().0.saturating_sub(event.created_at.as_secs());
+                    if let Some(complaint) = clock
+                        .filter(|_| event.kind != Kind::EventDeletion)
+                        .and_then(|complaint| on_this_clock(complaint, age_secs))
+                    {
+                        self.gate.note_key_package_clock(event.id, complaint);
+                    }
                 }
                 Answer::Unanswered => written = true,
                 Answer::NotSent(_) => {}
@@ -3006,6 +3033,49 @@ mod tests {
         assert_eq!(refused.kind, TransportEndpointFailureKind::TerminalRejected);
         let tally = rig.gate.take_tally();
         assert!(tally.refused && tally.clock.is_none());
+    }
+
+    /// A `KeyPackage` refused for its stamp is told by its own id and never in
+    /// the hold's tally, whose clock is a change's; one that is old in fact, or
+    /// a deletion, says nothing of this device's clock, and the next hold
+    /// starts over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_packages_clock_refusal_stays_out_of_the_holds_tally() {
+        let rig = rig();
+        let relays = [ScriptedRelay::start(), ScriptedRelay::start()];
+        relays[0].on_publish(|_| Verdict::Refuse("invalid: event too old".to_owned()));
+        relays[1].on_publish(|_| {
+            Verdict::Refuse("invalid: event creation date is too far off".to_owned())
+        });
+        let own = endpoints(&[relays[0].url(), relays[1].url()]);
+        let open_pass = || {
+            rig.gate.set_background(background(&rig, true, None));
+            rig.gate.open_for_pass().expect("a permitted hold")
+        };
+        let hours_ago = rig.clock.secs() - 3 * 3_600;
+        let fresh = key_package_event(&rig);
+        let old = signed(Kind::Custom(30443), Vec::new(), "key package", hours_ago);
+        let deletion = signed(Kind::EventDeletion, Vec::new(), "", rig.clock.secs());
+
+        let permit = open_pass();
+        for event in [&fresh, &old, &deletion] {
+            let receipt = rig.relay.publish_in_pass(&own, event).await;
+            let refused = receipt.expect("each answered").failed;
+            assert_eq!(refused, own, "premise: each relay refused it");
+        }
+        assert_eq!(rig.gate.take_tally(), CallTally::default());
+        let told = rig.gate.take_key_package_clocks();
+        assert_eq!(told.len(), 1, "an old package or a deletion was told of");
+        assert_eq!(told.get(&fresh.id), Some(&DeviceClockComplaint::Behind));
+        drop(permit);
+
+        let permit = open_pass();
+        let again = key_package_event(&rig);
+        let receipt = rig.relay.publish_in_pass(&own, &again).await;
+        assert_eq!(receipt.expect("each answered").failed, own, "premise");
+        drop(permit);
+        let _next = open_pass();
+        assert!(rig.gate.take_key_package_clocks().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -34,7 +34,7 @@
 //! ([`slot_winner`]). The own-relay board ([`super::own_board`]) judges a
 //! relay by the same event and the same rule ([`InSlot`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use nostr::prelude::{Event, EventId, Kind, PublicKey};
 
@@ -49,6 +49,7 @@ use marmot_session::ForeignSlotPublication;
 
 use crate::nostr::mls::{is_conformant_slot_id, mint_slot_id, KeyPackageState, SlotRead};
 use crate::nostr::NostrError;
+use crate::relay::clock_skew::DeviceClockComplaint;
 use crate::relay::RelayFetchOutcome;
 
 /// The Marmot `KeyPackage` event kind (NIP-33 addressable).
@@ -424,7 +425,8 @@ pub enum KpMaintenanceAction {
 
 /// Presence-only tally of a `KeyPackage` maintenance tick.
 ///
-/// The action is an enum and the remaining fields are counts — no urls, hex,
+/// The action and the clock's word are fieldless enums and the remaining fields
+/// are counts and flags — no urls, hex,
 /// `d` values, or group ids — so the derived `Debug` is leak-free by
 /// construction (Security Rule 15). This is the shape the FFI folds ticks into
 /// and returns to Dart.
@@ -465,6 +467,10 @@ pub struct KpMaintenanceOutcome {
     /// publication, this device still holds its private material, and this
     /// tick read a relay serving it or saw one take it.
     pub published_current: bool,
+    /// What the relays that refused a publication this tick said about this
+    /// device's clock, where no relay has accepted that publication
+    /// ([`Self::with_clocks`]).
+    pub clock_rejected: Option<DeviceClockComplaint>,
 }
 
 impl KpMaintenanceOutcome {
@@ -485,6 +491,30 @@ impl KpMaintenanceOutcome {
             expired_init_key_purged: false,
             retired_malformed_slot: false,
             published_current: false,
+            clock_rejected: None,
+        }
+    }
+
+    /// This, with what refusals of the tick's publications said about this
+    /// device's clock (`clocks`), but for one a relay had accepted by `after`:
+    /// one acceptance says the stamp is good.
+    pub(crate) fn with_clocks(
+        self,
+        clocks: HashMap<EventId, DeviceClockComplaint>,
+        after: &KeyPackageState,
+    ) -> Self {
+        let accepted = after
+            .current
+            .filter(|_| !after.accepted.is_empty())
+            .map(|(current, _)| current);
+        let clock_rejected = clocks
+            .into_iter()
+            .filter(|(publication, _)| Some(*publication) != accepted)
+            .map(|(_, complaint)| complaint)
+            .reduce(DeviceClockComplaint::merge);
+        Self {
+            clock_rejected,
+            ..self
         }
     }
 
@@ -507,7 +537,8 @@ impl KpMaintenanceOutcome {
     }
 
     /// The outcome of a tick that read `answers` (one per own relay) with
-    /// the device at `before`, and left it at `after`. Pure.
+    /// the device at `before`, and left it at `after`, but for the clock's
+    /// word ([`Self::with_clocks`]), which neither says. Pure.
     #[must_use]
     pub fn of_tick(
         answers: &[RelayFetchOutcome],
@@ -549,6 +580,7 @@ impl KpMaintenanceOutcome {
             published_current: current_is_held == Some(true)
                 && !after.accepted.is_empty()
                 && (relays_healed > 0 || canonical_on_relays > 0),
+            clock_rejected: None,
         }
     }
 }
@@ -1056,6 +1088,31 @@ pub(crate) mod tests {
         assert!(!outcome.expired_init_key_purged);
         let unacknowledged = accepted(held.clone(), &[]);
         assert!(!KpMaintenanceOutcome::of_tick(&answers, &held, &unacknowledged).published_current);
+    }
+
+    #[test]
+    fn outcome_debug_has_no_relay_url() {
+        let o = KpMaintenanceOutcome {
+            action: KpMaintenanceAction::RepublishedStableD,
+            canonical_on_relays: 2,
+            relays_targeted: 3,
+            responders_probed: 3,
+            relays_healed: 2,
+            relay_errors: 1,
+            expired_init_key_purged: true,
+            retired_malformed_slot: true,
+            published_current: true,
+            clock_rejected: Some(DeviceClockComplaint::Ahead),
+        };
+        let dbg = format!("{o:?}");
+        assert!(
+            !dbg.contains("wss://"),
+            "outcome must not carry a relay url"
+        );
+        assert!(dbg.contains("responders_probed"));
+        assert!(dbg.contains("relays_healed"));
+        assert!(dbg.contains("expired_init_key_purged"));
+        assert!(dbg.contains("retired_malformed_slot"));
     }
 
     #[test]

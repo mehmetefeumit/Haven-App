@@ -400,7 +400,12 @@ async fn a_clock_refusal_is_reported_only_when_no_relay_accepted() {
         let offered = pass
             .offer(&manager, &event, &targets, OfferMode::Mint, NEVER)
             .await;
-        assert_eq!(offered.clock, expected, "{} relay(s)", targets.len());
+        assert_eq!(
+            offered.clock_rejected,
+            expected,
+            "{} relay(s)",
+            targets.len()
+        );
         assert_eq!(board.snapshot().key_package.cells[0].status, Refused);
     }
 }

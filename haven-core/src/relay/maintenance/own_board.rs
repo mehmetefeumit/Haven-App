@@ -128,7 +128,7 @@ pub struct Offered {
     /// The targets that returned `OK true`, as they were given.
     pub accepted: Vec<String>,
     /// When none accepted: what the refusals said about this device's clock.
-    pub clock: Option<DeviceClockComplaint>,
+    pub clock_rejected: Option<DeviceClockComplaint>,
 }
 
 /// One relay's cell of one kind, the relay as the user's list names it.
@@ -612,7 +612,7 @@ impl OwnPass<'_> {
             });
         }
         if offered.accepted.is_empty() {
-            offered.clock = clocks;
+            offered.clock_rejected = clocks;
         }
         offered
     }

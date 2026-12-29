@@ -6378,14 +6378,10 @@ impl CircleManager {
         // Dropped unjudged, it takes its cells with it.
         let mut pass = board.begin(OwnKind::KeyPackage, seen, &urls(&own_relays));
         let own = self.host.identity_pubkey();
-        let filter = Filter::new()
-            .kind(Kind::Custom(KIND_MARMOT_KEY_PACKAGE))
-            .author(own)
-            .limit(KEY_PACKAGE_READ_LIMIT);
         // A read that failed answered nothing: no slot is provisioned on it.
         let answers = self
             .relays
-            .fetch_events_per_relay(filter, &urls(&own_relays))
+            .fetch_events_per_relay(own_slot_filter(own), &urls(&own_relays))
             .await
             .unwrap_or_default();
         let mut before = self
@@ -6424,6 +6420,8 @@ impl CircleManager {
             None
         };
         let after = d.key_package_state();
+        // Before the hold ends: the next one starts them over.
+        let clocks = self.host.gate().take_key_package_clocks();
         drop(d);
         self.wake_for_what_is_owed();
         self.after_maintenance();
@@ -6452,8 +6450,17 @@ impl CircleManager {
         if let Some(ran) = ran {
             ran.map_err(CircleError::from_session)?;
         }
-        Ok(KpMaintenanceOutcome::of_tick(&answers, &before, &after))
+        let outcome = KpMaintenanceOutcome::of_tick(&answers, &before, &after);
+        Ok(outcome.with_clocks(clocks, &after))
     }
+}
+
+/// What a tick reads the own relays for.
+fn own_slot_filter(own: PublicKey) -> Filter {
+    Filter::new()
+        .kind(Kind::Custom(KIND_MARMOT_KEY_PACKAGE))
+        .author(own)
+        .limit(KEY_PACKAGE_READ_LIMIT)
 }
 
 /// Each invitee and the inbox relays their Welcome goes to.
@@ -12817,8 +12824,11 @@ mod receive_tests {
     use crate::circle::types::CircleType;
     use crate::nostr::mls::host_tests::{circle_request_at, HandUptime};
     use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
+    use crate::relay::clock_skew::DeviceClockComplaint;
     use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
-    use crate::relay::maintenance::{key_package_from_event, OfferMode, OwnCell, OwnKind, Probed};
+    use crate::relay::maintenance::{
+        key_package_from_event, OfferMode, Offered, OwnCell, OwnKind, Probed,
+    };
     use crate::relay::runtime_transport::MaintenanceStopped;
     use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 
@@ -16021,14 +16031,14 @@ mod receive_tests {
 
     /// Offers `device`'s kind 10002, stamped by its clock, to `relays` as the
     /// relay-list pass does.
-    async fn lists_offered(device: &Device, relays: &[&ScriptedRelay]) {
+    async fn lists_offered(device: &Device, relays: &[&ScriptedRelay]) -> Offered {
         let urls: Vec<String> = relays.iter().map(|r| r.url().to_owned()).collect();
         let stamp = i64::try_from(device.wall.now().0).expect("a stamp");
         let list = crate::relay::build_nip65_relay_list_event(&device.keys, &urls, Some(stamp))
             .expect("a list");
         let board = device.manager.own_relay_board();
         let seen = board.generation(OwnKind::RelayList);
-        let _offered = board
+        board
             .begin(OwnKind::RelayList, seen, &urls)
             .offer(
                 &device.manager.relays,
@@ -16037,7 +16047,159 @@ mod receive_tests {
                 OfferMode::Heal,
                 Duration::from_secs(5),
             )
-            .await;
+            .await
+    }
+
+    const PLANTED: &str = "npub1planted wss://planted.example.com";
+
+    /// A relay's word that an event is from the future, and prose of its own.
+    fn from_the_future() -> Verdict {
+        Verdict::Refuse(format!(
+            "invalid: created_at too far in the future {PLANTED}"
+        ))
+    }
+
+    fn all_from_the_future(relay: &ScriptedRelay) {
+        relay.on_publish(|_| from_the_future());
+    }
+
+    /// A tick blames the device's clock when every relay that answered for
+    /// the `KeyPackage` refused its stamp, and says nothing once one relay has
+    /// taken that same package, at that tick or an earlier one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_blames_the_clock_only_for_a_key_package_no_relay_took() {
+        let bob = device();
+        let (strict, other) = (own_relay(&bob), own_relay(&bob));
+        all_from_the_future(&strict);
+        all_from_the_future(&other);
+
+        let refused = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!((strict.offers(), other.offers()), (1, 1), "premise");
+        assert_eq!(refused.clock_rejected, Some(DeviceClockComplaint::Ahead));
+
+        other.on_publish(|_| Verdict::Keep);
+        bob.to(bob.wall.now().0 + HOUR);
+        let taken = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!((strict.offers(), other.offers()), (2, 2), "premise");
+        assert_eq!(taken.clock_rejected, None);
+
+        bob.to(bob.wall.now().0 + DAY);
+        let offered = (strict.offers(), other.offers());
+        let healed = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(
+            (strict.offers(), other.offers()),
+            (offered.0 + 1, offered.1),
+            "premise: only the relay that refused it was asked again"
+        );
+        assert_eq!(healed.clock_rejected, None);
+    }
+
+    /// `device` owes the circle a self-update that is due now.
+    async fn owes_a_change(device: &Device, group: &GroupId) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        let host = device.manager.host();
+        let asked = host
+            .drive()
+            .await
+            .expect("a hold")
+            .local(Some(group), |rt| rt.schedule_manual_self_update(group));
+        assert!(asked.is_ok(), "premise: a change is owed");
+        let store = host.store();
+        for mut owed in store
+            .list_maintenance_obligations_for_group(group)
+            .expect("listed")
+        {
+            owed.phase = cgka_traits::maintenance::MaintenancePhase::Jitter;
+            owed.not_before = Some(cgka_traits::Timestamp(0));
+            store.put_maintenance_obligation(&owed).expect("planted");
+        }
+        host.mark_caught_up(group);
+    }
+
+    /// A circle's change refused for its stamp in the hold that publishes the
+    /// `KeyPackage` is no word on the package or the own list, and a package
+    /// refused for its stamp none on the change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clock_refusal_is_told_of_the_event_it_was_given_for_alone() {
+        let ahead = Some(DeviceClockComplaint::Ahead);
+        for change_refused in [false, true] {
+            let bob = device();
+            let (own, circles) = (own_relay(&bob), ScriptedRelay::start());
+            let group = founded(&bob.manager, &circles, vec![]).await;
+            all_from_the_future(if change_refused { &circles } else { &own });
+
+            owes_a_change(&bob, &group).await;
+            let offered = circles.offers();
+            let ticked = bob.manager.maintain_key_package().await.expect("ticked");
+            assert_eq!(own.offers(), 1, "premise: the package was offered");
+            assert_eq!(circles.offers(), offered + 1, "premise: so was a change");
+            let list = lists_offered(&bob, &[&own]).await;
+            let of_own = if change_refused { None } else { ahead };
+            assert_eq!(ticked.clock_rejected, of_own);
+            assert_eq!(list.clock_rejected, of_own);
+
+            // A foreground drive tells of the change alone.
+            bob.to(bob.wall.now().0 + HOUR);
+            owes_a_change(&bob, &group).await;
+            let offered = (own.offers(), circles.offers());
+            let drive = bob.manager.drive_foreground(NOW_MS).await.expect("a drive");
+            assert!(
+                circles.offers() > offered.1,
+                "premise: a change was offered"
+            );
+            assert_eq!(
+                own.offers() > offered.0,
+                !change_refused,
+                "premise: only a package no relay took is offered again"
+            );
+            assert_eq!(
+                drive.resumed.clock_rejected,
+                if change_refused { ahead } else { None }
+            );
+        }
+    }
+
+    /// An offer of the own list blames the device's clock only when no relay
+    /// took the list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_offer_blames_the_clock_only_when_no_relay_took_the_list() {
+        let bob = device();
+        let (strict, other) = (own_relay(&bob), own_relay(&bob));
+        all_from_the_future(&strict);
+        all_from_the_future(&other);
+
+        let refused = lists_offered(&bob, &[&strict, &other]).await;
+        assert_eq!(refused.clock_rejected, Some(DeviceClockComplaint::Ahead));
+
+        other.on_publish(|_| Verdict::Keep);
+        let taken = lists_offered(&bob, &[&strict, &other]).await;
+        assert_eq!(taken.accepted, [other.url()]);
+        assert_eq!(taken.clock_rejected, None);
+    }
+
+    /// What a relay wrote beside its complaint reaches neither the outcomes
+    /// nor a log line (Security Rule 15).
+    #[tokio::test]
+    async fn a_clock_refusals_own_words_go_no_further() {
+        let bob = device();
+        let own = own_relay(&bob);
+        all_from_the_future(&own);
+        let mut told = None;
+        let lines = Box::pin(crate::test_log::capture_log_lines(async {
+            log::info!("anti-vacuity: the capture is armed");
+            let ticked = bob.manager.maintain_key_package().await.expect("ticked");
+            let list = lists_offered(&bob, &[&own]).await;
+            told = Some((ticked, list.clock_rejected));
+        }))
+        .await;
+
+        let (ticked, list) = told.expect("told");
+        assert!(ticked.clock_rejected.is_some() && list.is_some(), "premise");
+        assert!(!lines.is_empty(), "nothing was captured");
+        let said = format!("{ticked:?} {list:?} {}", lines.join("\n"));
+        for planted in ["planted", own.url()] {
+            assert!(!said.contains(planted), "a relay's own words were kept");
+        }
     }
 
     /// The device's record, if it has one, holds a package or an attempt.
