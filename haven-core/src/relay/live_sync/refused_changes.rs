@@ -19,7 +19,9 @@ use marmot_session::MonotonicClock;
 use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
 
 use super::{CircleSpec, EngineProcessor, EventBus, LiveDriver, LiveSyncCore, StopOutcome};
-use crate::circle::{CircleConfig, CircleManager, DriveHold, MemberKeyPackage, RepairOutcome};
+use crate::circle::{
+    CircleConfig, CircleManager, DriveHold, MemberKeyPackage, RelayType, RepairOutcome,
+};
 use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
 use crate::nostr::mls::{accept_welcome, ready_to_publish, send_location};
@@ -2080,4 +2082,126 @@ async fn a_change_and_an_invitations_copy_owed_together_each_wake_the_session() 
     device.drives_within(COPYS_FLOOR, 3).await;
     assert_eq!(inboxes.second.offers(), 2, "the copy was not sent");
     assert!(device.changes() == offered, "premise: the removal waits");
+}
+
+/// A removal no relay answers is offered to each again when the wait its
+/// outcome names ends, and not before, by the session's own wakes alone; once a
+/// relay takes it, the circle's locations are shared again.
+#[tokio::test]
+async fn a_removal_no_relay_answers_is_made_with_no_other_wake() {
+    let device = in_front_with_nothing_due(true).await;
+    device.relays_answer(Answer::Silent);
+    let named = [device.leaver.keys.public_key().to_hex()];
+    let made = device.manager.remove_members_driven(&device.group, &named);
+    let made = made.await.unwrap_or_else(|_| panic!("asked"));
+    assert!(made.status == EvolutionStatus::Unresolved, "premise");
+    let wait = Duration::from_millis(made.retry_after_ms.expect("premise: a wait"));
+    let offered = device.changes();
+
+    device.drives_within(Duration::ZERO, 2).await;
+    assert!(device.changes() == offered, "sent before its time");
+    let due = device.processor.for_test().drive_due_in();
+    assert_eq!(due, Some(wait), "nothing wakes the session");
+    let held = device.locate(DriveMode::Full).await;
+    assert!(held != SendHeld::Nothing, "premise: locations are held");
+
+    device.drives_within(wait, 2).await;
+    each_was_offered_it_again(&device, &offered);
+
+    device.relays_answer(Answer::Takes);
+    let wait = device.processor.for_test().drive_due_in();
+    let wait = wait.expect("nothing wakes the session again");
+    device.drives_within(wait, 2).await;
+    assert_eq!(device.locate(DriveMode::Full).await, SendHeld::Nothing);
+    assert!(!device.still_lists_the_leaver().await);
+}
+
+/// A leave no relay answers is sent again when the wait its outcome names
+/// ends, and not before, by the session's own wakes alone, pressed or carried
+/// on.
+#[tokio::test]
+async fn a_leave_no_relay_answers_is_sent_with_no_other_wake() {
+    for carried_on in [false, true] {
+        let device = in_front_with_nothing_due(false).await;
+        device.relays_answer(Answer::Silent);
+        let now = || WallClock::now_ms(&*device.time);
+        let (manager, group) = (&device.manager, &device.group);
+        let pressed = manager.leave_circle_driven(group, now()).await;
+        let left = if carried_on {
+            // The press's own wake is spent.
+            assert!(device.processor.for_test().drive_was_requested(), "premise");
+            manager
+                .resume_leave_driven(group, now(), DriveHold::Foreground)
+                .await
+        } else {
+            pressed
+        };
+        let left = left.unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending, "premise");
+        let wait = Duration::from_millis(left.retry_after_ms.expect("premise: a wait"));
+        let offered = device.changes();
+
+        device.drives_within(Duration::ZERO, 2).await;
+        assert!(device.changes() == offered, "sent before its time");
+        let due = device.processor.for_test().drive_due_in();
+        assert_eq!(due, Some(wait), "nothing wakes the session");
+
+        device.relays_answer(Answer::Takes);
+        device.drives_within(wait, 2).await;
+        assert!(device.changes() != offered, "it was not sent again");
+        assert_eq!(device.carries_its_leave_on().await, LeaveStatus::Proposed);
+    }
+}
+
+/// Once the session is paused, a removal no relay answered wakes nothing and
+/// is sent to no relay, however long the pause.
+#[tokio::test]
+async fn a_paused_session_sends_no_removal_again() {
+    let device = in_front_with_nothing_due(true).await;
+    device.relays_answer(Answer::Silent);
+    let named = [device.leaver.keys.public_key().to_hex()];
+    let made = device.manager.remove_members_driven(&device.group, &named);
+    let made = made.await.unwrap_or_else(|_| panic!("asked"));
+    assert!(made.retry_after_ms.is_some(), "premise: a wait");
+    let offered = device.changes();
+
+    device.processor.leave_foreground();
+    for _ in 0..2 {
+        device.drives_within(Duration::from_hours(1), 1).await;
+        assert_eq!(device.processor.for_test().drive_due_in(), None);
+        device.time.pass(Duration::from_hours(1));
+        // Whatever else asks for a drive while it is paused.
+        device.processor.request_drive();
+    }
+    assert!(device.changes() == offered, "a paused session sent it");
+}
+
+/// What the app's own drive, or its `KeyPackage` tick, finds still owed to a
+/// relay wakes the session as the change itself does.
+#[tokio::test]
+async fn what_the_apps_own_calls_leave_owed_wakes_the_session() {
+    for ticked in [false, true] {
+        let device = in_front_with_nothing_due(true).await;
+        let own = ScriptedRelay::start();
+        device
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        device.relays_answer(Answer::Silent);
+        let removed = device.removes_a_member().await;
+        assert!(removed == EvolutionStatus::Unresolved, "premise");
+        device.drives().await;
+        let parts = device.processor.for_test();
+        assert_eq!(parts.drive_due_in(), None, "premise: nothing woke it");
+
+        if ticked {
+            let ticked = device.manager.maintain_key_package().await;
+            assert!(ticked.is_ok(), "premise: ticked");
+        } else {
+            device.drives_in_front().await;
+        }
+
+        device.drives().await;
+        assert!(parts.drive_due_in().is_some(), "nothing wakes the session");
+    }
 }

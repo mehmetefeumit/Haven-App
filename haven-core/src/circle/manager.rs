@@ -255,9 +255,9 @@ pub struct CircleManager {
     /// applied the change: the live session's follow waits on it
     /// ([`Self::routing_moved`]).
     routing_moved: tokio::sync::Notify,
-    /// Fired when a change made here left an invitation owed to an inbox
-    /// relay: the live session's drive waits on it ([`Self::copy_left_owed`]).
-    copy_left_owed: tokio::sync::Notify,
+    /// Fired when a call here left a relay owed a change or an invitation:
+    /// the live session's drive waits on it ([`Self::left_owed`]).
+    left_owed: tokio::sync::Notify,
     /// A test's stand-in for a process killed between a commit and its
     /// persist: the next follow at the persist is not made.
     #[cfg(any(test, feature = "test-utils"))]
@@ -467,7 +467,7 @@ impl CircleManager {
             pending_welcomes: PendingWelcomeStore::new(),
             data_dir: data_dir.to_path_buf(),
             routing_moved: tokio::sync::Notify::new(),
-            copy_left_owed: tokio::sync::Notify::new(),
+            left_owed: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "test-utils"))]
             skip_next_follow: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1314,20 +1314,28 @@ impl CircleManager {
         self.routing_moved.notified().await;
     }
 
-    /// Resolves once a change made here has left an invitation owed to an
-    /// inbox relay of its invitee, held for a waiter as
-    /// [`Self::routing_moved`] is.
-    pub(crate) async fn copy_left_owed(&self) {
-        self.copy_left_owed.notified().await;
+    /// Resolves once a call here has left a relay owed a change or an
+    /// invitation, held for a waiter as [`Self::routing_moved`] is.
+    pub(crate) async fn left_owed(&self) {
+        self.left_owed.notified().await;
     }
 
-    /// Wakes the live session's drive when an invitation is still owed to an
-    /// inbox relay: the hold that made it was not the session's own, so
-    /// nothing else has it read when MDK sends the copy.
-    fn wake_for_owed_copy(&self) {
-        if self.owes_invitation_copy() {
-            self.copy_left_owed.notify_one();
+    /// Wakes the live session's drive when a relay is still owed a change or
+    /// an invitation: the hold that left it so was not the session's own, so
+    /// nothing else has it read when MDK sends that again (tracker
+    /// T-SCHEDULER).
+    fn wake_for_what_is_owed(&self) {
+        if self.owes_a_change() || self.owes_invitation_copy() {
+            self.left_owed.notify_one();
         }
+    }
+
+    /// Whether MDK still has a relay to send a circle's change to.
+    fn owes_a_change(&self) -> bool {
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+        let records = self.host.store().list_outbound_fanouts();
+        let mut records = records.unwrap_or_default().into_iter();
+        records.any(|record| !record.outstanding_target_indexes().is_empty())
     }
 
     /// Whether MDK still has an inbox relay to send an invitation to: of what
@@ -5323,7 +5331,7 @@ impl CircleManager {
             .create_circle(&mut d, request, inboxes, &record_relays, &before_publish)
             .await?;
         drop(d);
-        self.wake_for_owed_copy();
+        self.wake_for_what_is_owed();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
         // As stored, where the row can be read back: its name is sanitized.
@@ -5348,7 +5356,7 @@ impl CircleManager {
         group: &GroupId,
         made: Result<EvolutionOutcome>,
     ) -> Result<EvolutionOutcome> {
-        self.wake_for_owed_copy();
+        self.wake_for_what_is_owed();
         if let Ok(outcome) = &made {
             self.resync_updated_circles(&outcome.replayed);
             if let Err(e) = self.resync_circle_relays_from_mdk(group) {
@@ -5538,6 +5546,7 @@ impl CircleManager {
         };
         let outcome = self.pressed(group, asked);
         drop(d);
+        self.wake_for_what_is_owed();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
         outcome
@@ -5637,6 +5646,7 @@ impl CircleManager {
             })
         };
         drop(d);
+        self.wake_for_what_is_owed();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
         outcome
@@ -6188,7 +6198,7 @@ impl CircleManager {
             .reinvite(&lookup, now_ms)
             .await
             .unwrap_or_default();
-        self.wake_for_owed_copy();
+        self.wake_for_what_is_owed();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
         Ok(ForegroundDrive {
@@ -6410,6 +6420,7 @@ impl CircleManager {
         };
         let after = d.key_package_state();
         drop(d);
+        self.wake_for_what_is_owed();
         self.after_maintenance();
         let after = after.map_err(CircleError::from_session)?;
         let took: Vec<_> = KpMaintenanceOutcome::took(&before, &after).collect();
@@ -17162,7 +17173,7 @@ mod receive_tests {
 
         let alice = restarted(alice);
         driven(&alice, NOW_MS).await;
-        let woken = alice.manager.copy_left_owed().now_or_never();
+        let woken = alice.manager.left_owed().now_or_never();
         assert!(woken.is_some(), "the live session is not told of the copy");
         second.on_publish(|_| Verdict::Keep);
         alice.to(now_secs() + 60);

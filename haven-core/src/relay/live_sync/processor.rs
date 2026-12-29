@@ -1985,12 +1985,12 @@ impl EngineProcessor {
         woken.is_ok()
     }
 
-    /// Completes when a drive has been asked for, here or by a change made
-    /// outside the session that left an invitation owed to a relay.
+    /// Completes when a drive has been asked for, here or by a call made
+    /// outside the session that left a relay owed a change or an invitation.
     pub(super) async fn drive_requested(&self) {
         tokio::select! {
             () = self.drive_wanted.notified() => {}
-            () = self.circle.copy_left_owed() => {}
+            () = self.circle.left_owed() => {}
         }
     }
 
