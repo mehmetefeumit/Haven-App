@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use cgka_engine::openmls_projection::{project_mls_message, OpenMlsContentKind};
 use cgka_traits::app_components::{decode_nostr_routing_v1, NOSTR_ROUTING_COMPONENT_ID};
 use cgka_traits::engine::{GroupEvent, GroupStateChange, GroupStateInvalidationReason, SendIntent};
+use cgka_traits::error::EngineError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
     InboundResourceLimit, IngestOutcome, InputRejectionCategory, LocalIngestState, PeeledContent,
@@ -2346,7 +2347,8 @@ fn inviter_from_sender(sender: Option<&MemberId>) -> Result<String, NotAnInvitat
 ///
 /// # Errors
 ///
-/// The runtime's, typed to a fixed code.
+/// [`NostrError::OwnChangeUnresolved`] while a change of this device's own
+/// holds the join; otherwise the runtime's, typed to a fixed code.
 pub async fn accept_welcome(
     rx: &mut Receive<'_>,
     host: &SessionHost,
@@ -2365,10 +2367,12 @@ pub async fn accept_welcome(
         state.wall.as_ref(),
     );
     let listed = ListedBeforeJoin::read(rx, host);
-    let accepted = rx
-        .ingest_delivery(&delivery, None)
-        .await
-        .map_err(map_mls_err)?;
+    let accepted = rx.ingest_delivery(&delivery, None).await.map_err(|error| {
+        match error.as_engine_error() {
+            Some(engine) if awaits_own_change(engine) => NostrError::OwnChangeUnresolved,
+            _ => map_mls_err(error),
+        }
+    })?;
     // Only this Welcome's own join: the first batch after an open also
     // hands out every join MDK still holds unacknowledged, a repeat's
     // among them.
@@ -2407,6 +2411,20 @@ pub async fn accept_welcome(
         } => WelcomeAcceptance::RejoinConfirmationRequired,
         _ => WelcomeAcceptance::Ingested(Box::new(accepted)),
     })
+}
+
+/// Whether MDK refused a join for a change of this device's own that is still
+/// being resolved. MDK names the state in fixed strings of a typed error
+/// (tracker `T-JOIN-REFUSAL-STATE`): `ActiveMember` is a commit staged on the
+/// copy, and is also what a confirmation whose copy moved on is refused with,
+/// so a caller that confirms reads the circle's epoch state beside it. The
+/// quarantine that lasts until the next open is not one of them.
+pub fn awaits_own_change(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::InvalidTransition(refused) if refused.to == "JoinWelcome"
+            && matches!(refused.from, "ActiveMember" | "PendingPublish" | "Merging")
+    )
 }
 
 /// Joins the circle a held Welcome offers in place of the copy this device
@@ -6041,6 +6059,28 @@ mod tests {
             );
             assert!(read > 0, "premise: the first advance reads rows");
         }
+    }
+
+    /// Only a join MDK refuses for a change of this device's own is one that
+    /// goes on by itself: never the quarantine that lasts until the next open.
+    #[test]
+    fn only_a_join_behind_this_devices_own_change_awaits_it() {
+        use cgka_traits::engine_state::InvalidTransition;
+        let refused = |from, to| {
+            EngineError::InvalidTransition(InvalidTransition {
+                from,
+                to,
+                reason: "",
+            })
+        };
+        for from in ["ActiveMember", "PendingPublish", "Merging"] {
+            assert!(awaits_own_change(&refused(from, "JoinWelcome")), "{from}");
+            assert!(!awaits_own_change(&refused(from, "Stable")), "{from}");
+        }
+        for from in ["RewindRestoreFailed", "Recovering", "Unrecoverable"] {
+            assert!(!awaits_own_change(&refused(from, "JoinWelcome")), "{from}");
+        }
+        assert!(!awaits_own_change(&EngineError::InvalidWelcome));
     }
 
     /// The state holds circles' ids and the ids of events they owe; its

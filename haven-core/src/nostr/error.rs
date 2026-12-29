@@ -113,6 +113,12 @@ pub enum NostrError {
     #[error("the engine is held until what stands ahead of this call is cleared")]
     EngineHeld,
 
+    /// The engine did not join on a held Welcome: a change of this device's
+    /// own in its copy of that circle awaits its relays. The Welcome joins
+    /// once that change is resolved.
+    #[error("a change of this device's own is unresolved")]
+    OwnChangeUnresolved,
+
     /// This device asked to leave the circle: nothing is sealed for it.
     #[error("this device is leaving the circle")]
     LeaveInProgress,
@@ -211,6 +217,7 @@ impl NostrError {
             Self::EpochUnrecoverable => "epoch-unrecoverable",
             Self::FanoutOwned => "fanout-owned",
             Self::EngineHeld => "engine-held",
+            Self::OwnChangeUnresolved => "own-change-unresolved",
             Self::LeaveInProgress => "leave-in-progress",
             Self::SendBlockedByDeparture => "send-blocked-by-departure",
             Self::GroupNotFound(_) => "group-not-found",
@@ -455,6 +462,7 @@ mod tests {
             NostrError::EpochUnrecoverable.code(),
             NostrError::FanoutOwned.code(),
             NostrError::EngineHeld.code(),
+            NostrError::OwnChangeUnresolved.code(),
             NostrError::LeaveInProgress.code(),
             NostrError::SendBlockedByDeparture.code(),
             NostrError::Serialization(serde_json::from_str::<i32>("!").unwrap_err()).code(),

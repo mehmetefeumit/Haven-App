@@ -92,6 +92,7 @@ pub use open_timings::{
     SessionOpenPhase,
 };
 pub use reads::{CommitStanding, EngineRecovery, GroupReads, SessionHeld};
+pub(crate) use receive::awaits_own_change;
 #[cfg(any(test, feature = "test-utils"))]
 pub use receive::ORDER_PANIC_FOR_TEST;
 pub use receive::{

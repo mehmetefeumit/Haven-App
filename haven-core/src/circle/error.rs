@@ -235,6 +235,13 @@ pub enum CircleError {
     #[error("The circle is held until what it has not yet read is cleared; try again shortly")]
     EngineHeld,
 
+    /// The invitation was not joined: a change of this device's own in its
+    /// copy of the circle awaits its relays. The invitation is kept, and
+    /// accepting it goes on once that change is resolved. Typed so the
+    /// caller routes on the variant, and payload-free (Security Rule 15).
+    #[error("MLS error")]
+    OwnChangeUnresolved,
+
     /// This device asked to leave the circle, and from that instant shares
     /// nothing with it, on any plane. Ends when the leave ends — the circle
     /// is left — or is refused for good. Typed so the UI routes on the
@@ -310,6 +317,7 @@ impl CircleError {
             Self::RejoinConfirmationRequired => "rejoin-confirmation-required",
             Self::FanoutOwned => "fanout-owned",
             Self::EngineHeld => "engine-held",
+            Self::OwnChangeUnresolved => "own-change-unresolved",
             Self::LeaveInProgress => "leave-in-progress",
             Self::SendBlockedByDeparture => "send-blocked-by-departure",
             Self::ForegroundOnly => "foreground-only",
@@ -351,6 +359,7 @@ impl CircleError {
     pub(crate) fn from_session(err: crate::nostr::NostrError) -> Self {
         match err {
             crate::nostr::NostrError::EngineHeld => Self::EngineHeld,
+            crate::nostr::NostrError::OwnChangeUnresolved => Self::OwnChangeUnresolved,
             crate::nostr::NostrError::LeaveInProgress => Self::LeaveInProgress,
             crate::nostr::NostrError::SendBlockedByDeparture => Self::SendBlockedByDeparture,
             other => Self::Mls(crate::nostr::mls::redact_hex_sequences(&other.to_string())),
@@ -507,6 +516,7 @@ mod tests {
             CircleError::RejoinConfirmationRequired.code(),
             CircleError::FanoutOwned.code(),
             CircleError::EngineHeld.code(),
+            CircleError::OwnChangeUnresolved.code(),
             CircleError::LeaveInProgress.code(),
             CircleError::SendBlockedByDeparture.code(),
             CircleError::ForegroundOnly.code(),

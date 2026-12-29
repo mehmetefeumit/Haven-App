@@ -5386,6 +5386,59 @@ fn mdk_source(file: &str) -> String {
     std::fs::read_to_string(crates.join(file)).expect("read MDK's source")
 }
 
+/// The states MDK refuses a join in, which it names only in strings: what
+/// `awaits_own_change` reads ("try again once your own change is through") and
+/// what it must not (the quarantine that lasts until the next open). A plain
+/// accept, which carries no consent, errs as `ActiveMember` for a staged commit
+/// alone: five other sites are behind a consent, and the last stores the offer
+/// first, which the ingest answers with a typed state instead.
+#[test]
+fn mdks_join_refusals_name_the_states_haven_reads() {
+    let squash = |text: &str| text.split_whitespace().collect::<String>();
+    let join = squash(&mdk_source("cgka-engine/src/group_lifecycle.rs"));
+    let ingest = squash(&mdk_source("cgka-engine/src/message_processor/ingest.rs"));
+    let states = squash(&mdk_source("traits/src/engine_state.rs"));
+    let refused = "returnErr(rejoin_confirmation_required());";
+
+    for guard in [
+        "ifSha256::digest(group.epoch_authenticator().as_slice()).as_slice()!=local_state_token{",
+        "ifold.pending_commit().is_some(){",
+        "Err(StorageError::NotFound)ifconsent.is_some()=>{",
+        "iftrusted_removal&&consent.is_some(){",
+        "ifexpected_group!=&group_id||expected_token!=token{",
+        "ifconsent.is_some()&&(!copy_is_member||group.unrecoverable){",
+        "local_state_token,)),reinit_deferred:None,});",
+    ] {
+        assert!(join.contains(&format!("{guard}{refused}")), "{guard}");
+    }
+    assert_eq!(
+        join.matches(refused).count(),
+        7,
+        "MDK asks for a rejoin's confirmation somewhere new"
+    );
+    assert!(ingest.contains(
+        ".is_some_and(|rejoin|content_id.offered_by(rejoin))}){\
+         Ok(IngestOutcome::LocalState{state:LocalIngestState::RejoinConfirmationRequired,})"
+    ));
+    assert!(join.contains(
+        "fnrejoin_confirmation_required()->EngineError{EngineError::InvalidTransition(\
+         cgka_traits::engine_state::InvalidTransition{from:\"ActiveMember\",to:\"JoinWelcome\","
+    ));
+    assert!(join.contains(
+        "state.is_resolving_local_publish(){returnErr(EngineError::InvalidTransition(\
+         cgka_traits::engine_state::InvalidTransition{from:state.name(),to:\"JoinWelcome\","
+    ));
+    assert!(join.contains("from:\"RewindRestoreFailed\",to:\"JoinWelcome\","));
+    assert_eq!(
+        join.matches("to:\"JoinWelcome\"").count(),
+        3,
+        "MDK refuses a join in a state Haven has not read"
+    );
+    assert!(states.contains("matches!(self,EpochState::PendingPublish(_)|EpochState::Merging(_))"));
+    assert!(states.contains("EpochState::PendingPublish(_)=>\"PendingPublish\","));
+    assert!(states.contains("EpochState::Merging(_)=>\"Merging\","));
+}
+
 /// Three things of MDK's that Haven's handling of what the engine parks,
 /// refuses and errs on rests on, each re-read at a bump.
 ///

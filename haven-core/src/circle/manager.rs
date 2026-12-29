@@ -2793,6 +2793,16 @@ impl CircleManager {
         .await;
         let group_id = match confirmed {
             Ok(group_id) => group_id,
+            // Told before the copy's own refusal: the token would be refused
+            // again for as long as this device's change is unresolved.
+            Err(SessionError::Engine(error))
+                if crate::nostr::mls::awaits_own_change(&error)
+                    && rx
+                        .epoch_state(&offer.group_id)
+                        .is_some_and(|state| state.is_resolving_local_publish()) =>
+            {
+                return Err(CircleError::OwnChangeUnresolved)
+            }
             // The copy moved on since the token was shown: asked again.
             Err(SessionError::Engine(EngineError::InvalidTransition(transition)))
                 if transition.from == "ActiveMember" && transition.to == "JoinWelcome" =>
@@ -16058,6 +16068,177 @@ mod receive_tests {
             "the copy joined anew is a member's"
         );
         assert_eq!(asked_relays(&bob.manager, &group), [relay.url()]);
+    }
+
+    /// A self-update of `device`'s in `group` that its relay never answers.
+    async fn unresolved_change(device: &Device, relay: &ScriptedRelay, group: &GroupId) {
+        relay.on_publish(|_| Verdict::HangUp);
+        let mut d = device.manager.host().drive().await.expect("a hold");
+        let asked = d
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+        let state = d.epoch_state(group);
+        drop(d);
+        assert!(
+            state.is_some_and(|state| state.is_resolving_local_publish()),
+            "premise: unresolved"
+        );
+        relay.on_publish(|_| Verdict::Keep);
+    }
+
+    /// Drives `device` past its relays' retry wait: its change is resolved.
+    async fn resolves(device: &Device, group: &GroupId) {
+        device.to(SystemWallClock.now().0 + 3_600);
+        driven(device, NOW_MS + 3_600_000).await;
+        let rx = device
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let state = rx.epoch_state(group);
+        drop(rx);
+        assert!(
+            state.is_some_and(|state| state.is_stable()),
+            "premise: resolved"
+        );
+    }
+
+    /// The rejoin offers of `wrap`, confirmed with the token just read.
+    async fn confirmed(device: &Device, wrap: &Event) -> Result<CircleWithMembers> {
+        let offers = device
+            .manager
+            .rejoin_offers_for_invitation(&wrap.id)
+            .await?;
+        assert_eq!(offers.len(), 1, "premise: one offer");
+        device
+            .manager
+            .confirm_group_rejoin(&wrap.id, &offers[0].local_state_token)
+            .await
+    }
+
+    /// An invitation accepted while a change of this device's own in the
+    /// copy it would replace awaits its relays is told as that and kept, and
+    /// is joined once the change is resolved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accept_behind_an_unresolved_change_is_told_so_and_goes_on_after_it() {
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        unresolved_change(&bob, &relay, &group).await;
+
+        let waits = bob.manager.accept_invitation(&wrap.id).await;
+
+        assert!(matches!(waits, Err(CircleError::OwnChangeUnresolved)));
+        assert_eq!(held_invitations(&bob.manager), 1);
+        resolves(&bob, &group).await;
+        let again = bob.manager.accept_invitation(&wrap.id).await;
+        assert!(matches!(
+            again,
+            Err(CircleError::RejoinConfirmationRequired)
+        ));
+        let joined = confirmed(&bob, &wrap).await.expect("joined");
+        assert_eq!(joined.circle.mls_group_id, group);
+    }
+
+    /// The same for the confirmation of a replacement already offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmation_behind_an_unresolved_change_is_told_so_and_goes_on_after_it() {
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+        unresolved_change(&bob, &relay, &group).await;
+
+        let waits = confirmed(&bob, &wrap).await;
+
+        assert!(matches!(waits, Err(CircleError::OwnChangeUnresolved)));
+        assert_eq!(held_invitations(&bob.manager), 1);
+        resolves(&bob, &group).await;
+        let joined = confirmed(&bob, &wrap).await.expect("joined");
+        assert_eq!(joined.circle.mls_group_id, group);
+    }
+
+    /// A confirmation with the token of a copy that has moved on, with no
+    /// change of this device's own unresolved, is asked for again, as ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmation_of_a_copy_that_moved_on_is_asked_for_again() {
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+        let offers = bob
+            .manager
+            .rejoin_offers_for_invitation(&wrap.id)
+            .await
+            .expect("offers");
+        unresolved_change(&bob, &relay, &group).await;
+        resolves(&bob, &group).await;
+
+        let stale = bob
+            .manager
+            .confirm_group_rejoin(&wrap.id, &offers[0].local_state_token)
+            .await;
+
+        assert!(matches!(
+            stale,
+            Err(CircleError::RejoinConfirmationRequired)
+        ));
+        assert_eq!(held_invitations(&bob.manager), 1);
+    }
+
+    /// A confirmation MDK refuses for the copy itself, with no change of
+    /// this device's own unresolved, is asked for again, as ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmation_refused_for_a_halted_copy_is_asked_for_again() {
+        use cgka_traits::storage::GroupStorage as _;
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+        let store = bob.manager.host().store();
+        let mut record = store.get_group(&group).expect("the record");
+        record.unrecoverable = true;
+        store.put_group_keeping_roster(&record).expect("halted");
+
+        let refused = confirmed(&bob, &wrap).await;
+
+        assert!(matches!(
+            refused,
+            Err(CircleError::RejoinConfirmationRequired)
+        ));
+        assert_eq!(held_invitations(&bob.manager), 1);
+    }
+
+    /// While the session hands out no hold, each step of an invitation's
+    /// answer is told so and the invitation is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitations_answer_while_the_session_is_held_is_told_so_and_kept() {
+        let (alice, bob, relay, group) = pair().await;
+        let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+        handed(&bob, &wrap).await;
+        assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+        let offers = bob
+            .manager
+            .rejoin_offers_for_invitation(&wrap.id)
+            .await
+            .expect("offers");
+        bob.manager.host().outrun_for_test();
+
+        let accepted = bob.manager.accept_invitation(&wrap.id).await;
+        let offered = bob.manager.rejoin_offers_for_invitation(&wrap.id).await;
+        let confirmed = bob
+            .manager
+            .confirm_group_rejoin(&wrap.id, &offers[0].local_state_token)
+            .await;
+
+        assert!(matches!(accepted, Err(CircleError::EngineHeld)));
+        assert!(matches!(offered, Err(CircleError::EngineHeld)));
+        assert!(matches!(confirmed, Err(CircleError::EngineHeld)));
+        assert_eq!(held_invitations(&bob.manager), 1);
     }
 
     // ---------- KeyPackage retention (K2) ----------
