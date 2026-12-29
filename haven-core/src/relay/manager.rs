@@ -54,6 +54,7 @@ use super::verified::{verified_client, VerifiedOptions};
 use crate::circle::MemberKeyPackage;
 use crate::log_alias::{self, bucket, RelayUrl as AliasRelayUrl};
 use crate::nostr::mls::types::KeyPackageAdmissionRule;
+use crate::validation::parse_public_key;
 
 /// Default timeout for relay operations.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1303,7 +1304,7 @@ impl RelayManager {
     ///
     /// Returns an error if the pubkey is invalid or fetching fails.
     async fn fetch_relay_list(&self, pubkey: &str, kind: Kind) -> RelayResult<Vec<String>> {
-        let pk = PublicKey::parse(pubkey).map_err(|_| RelayError::InvalidPubkey)?;
+        let pk = parse_public_key(pubkey).ok_or(RelayError::InvalidPubkey)?;
 
         let filter = Filter::new().kind(kind).author(pk).limit(1);
         let discovery = discovery_relays();
@@ -1355,7 +1356,7 @@ impl RelayManager {
     ///
     /// Returns an error if the pubkey is invalid or fetching fails.
     pub async fn fetch_nip65_relay_list(&self, pubkey: &str) -> RelayResult<Nip65Relays> {
-        let pk = PublicKey::parse(pubkey).map_err(|_| RelayError::InvalidPubkey)?;
+        let pk = parse_public_key(pubkey).ok_or(RelayError::InvalidPubkey)?;
 
         let filter = Filter::new().kind(Kind::RelayList).author(pk).limit(1);
 
@@ -1505,7 +1506,7 @@ impl RelayManager {
         write_relays: Option<&[String]>,
         req_timeout: Duration,
     ) -> RelayResult<MemberLookup> {
-        let account = PublicKey::parse(pubkey).map_err(|_| RelayError::InvalidPubkey)?;
+        let account = parse_public_key(pubkey).ok_or(RelayError::InvalidPubkey)?;
         let lookup = Self::new();
         // Boxed: a lookup holds several relays' answers at once, and every
         // caller's own future would otherwise carry them.
@@ -2451,7 +2452,7 @@ impl RelayManager {
         recipient: &str,
         req_timeout: Duration,
     ) -> Option<Vec<String>> {
-        let account = PublicKey::parse(recipient).ok()?;
+        let account = parse_public_key(recipient)?;
         let filter = Filter::new()
             .kind(Kind::InboxRelays)
             .author(account)
@@ -4922,6 +4923,34 @@ mod tests {
             RelayManager::inbox_lookup_on(&on(&[&serving]), "not an account", budget).await,
             None,
         );
+    }
+
+    /// A key written longer than 32 bytes names no account: it is not read
+    /// as the account its first 32 bytes spell, by any lookup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_lookup_reads_a_longer_key_as_the_account_it_begins_with() {
+        let keys = nostr::prelude::Keys::generate();
+        let longer = format!("{}00", keys.public_key().to_hex());
+        let serving = serving_inbox(&keys, &["wss://inbox.example"]);
+        let manager = RelayManager::new();
+
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&[serving.url().to_owned()], &longer, wait_budget(10))
+                .await,
+            None
+        );
+        assert!(matches!(
+            RelayManager::member_lookup(&longer, None, Some(&[]), wait_budget(10)).await,
+            Err(RelayError::InvalidPubkey)
+        ));
+        assert!(matches!(
+            manager.fetch_relay_list(&longer, Kind::InboxRelays).await,
+            Err(RelayError::InvalidPubkey)
+        ));
+        assert!(matches!(
+            manager.fetch_nip65_relay_list(&longer).await,
+            Err(RelayError::InvalidPubkey)
+        ));
     }
 
     /// A circle's admission rule, the account `keys` it may invite, and a

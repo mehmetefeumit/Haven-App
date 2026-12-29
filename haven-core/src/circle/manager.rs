@@ -59,6 +59,7 @@ use crate::relay::fanout::{
 };
 use crate::relay::runtime_transport::{BackgroundSends, MaintenanceStopped, SendsLatch};
 use crate::relay::{RelayManager, VerifiedEvent};
+use crate::validation::public_key_from_hex;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -4902,7 +4903,7 @@ fn member_id(pubkey: &PublicKey) -> MemberId {
 fn parse_member_ids(pubkeys: &[String]) -> Vec<MemberId> {
     pubkeys
         .iter()
-        .filter_map(|pubkey| PublicKey::from_hex(pubkey).ok())
+        .filter_map(|hex| public_key_from_hex(hex))
         .map(|pubkey| member_id(&pubkey))
         .collect()
 }
@@ -11199,6 +11200,17 @@ mod send_tests {
             pending_proposal_in_window(store, &unknown),
             Ok(false)
         ));
+    }
+
+    /// A member named by more than 32 bytes is nobody's: a removal does not
+    /// take it for the member it begins with.
+    #[test]
+    fn a_member_written_longer_than_a_key_names_nobody() {
+        let key = Keys::generate().public_key();
+        let (hex, longer) = (key.to_hex(), format!("{key}00"));
+
+        assert_eq!(parse_member_ids(&[longer]), []);
+        assert_eq!(parse_member_ids(&[hex]), [member_id(&key)]);
     }
 
     // ---------- KeyPackage, the second round ----------

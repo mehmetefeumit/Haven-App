@@ -357,6 +357,24 @@ mod tests {
         assert!(IdentityKeypair::from_nsec("").is_err());
     }
 
+    /// A secret key written in hex names a key at exactly 32 bytes.
+    #[test]
+    fn a_hex_secret_key_of_the_wrong_length_is_refused() {
+        let hex = "11".repeat(32);
+        assert!(IdentityKeypair::from_nsec(&hex).is_ok(), "control");
+        for wrong in [
+            &hex[2..],
+            &hex[1..],
+            &format!("{hex}1"),
+            &format!("{hex}11"),
+        ] {
+            assert!(matches!(
+                IdentityKeypair::from_nsec(wrong),
+                Err(IdentityError::InvalidNsec(_))
+            ));
+        }
+    }
+
     #[test]
     fn npub_format() {
         let keypair = IdentityKeypair::generate();

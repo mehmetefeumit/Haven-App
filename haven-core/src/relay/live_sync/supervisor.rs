@@ -59,6 +59,7 @@ use tokio::sync::{mpsc, oneshot, watch, RwLock};
 
 use crate::relay::circle_handle;
 use crate::relay::identity::{AuthTracker, AuthVerdict};
+use crate::validation::public_key_from_hex;
 
 use super::config::{STORED_REPLAY_BYTE_CAP, WORKER_QUEUE_CAP};
 use super::event::SyncStatusReason;
@@ -345,7 +346,11 @@ pub fn plane_wants_event(ctx: &SubCtx, event: &Event, own_pubkey: &PublicKey) ->
         // A gift wrap is authored by a throwaway key by construction (NIP-59),
         // so the `#p` routing tag — never the author — is what says it is ours.
         PlaneKind::Inbox => {
-            event.kind == Kind::GiftWrap && event.tags.public_keys().any(|pk| pk == *own_pubkey)
+            event.kind == Kind::GiftWrap
+                && event.tags.iter().any(|tag| match tag.as_slice() {
+                    [name, key, ..] => name == "p" && public_key_from_hex(key) == Some(*own_pubkey),
+                    _ => false,
+                })
         }
     }
 }
@@ -1535,6 +1540,12 @@ mod tests {
             &giftwrap_routed_to(&stranger),
             &own
         ));
+        // Ours with a byte after it names nobody.
+        let longer = EventBuilder::new(Kind::GiftWrap, "sealed")
+            .tags([nostr::prelude::Tag::custom("p", [format!("{own}00")])])
+            .finalize(&Keys::generate())
+            .unwrap();
+        assert!(!plane_wants_event(&ctx, &longer, &own));
         // No routing tag at all.
         let untagged = EventBuilder::new(Kind::GiftWrap, "sealed")
             .finalize(&Keys::generate())
