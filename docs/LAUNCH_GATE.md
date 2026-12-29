@@ -956,7 +956,9 @@ used to start at once. That gives the host the build's length, usually about 17
 minutes and 7.6 at the shortest of 177 builds; nothing waits for the load
 itself, which every leg notes. That the failure is the slowness's far end is
 likely, not proven: job 161348729179 ended so again on 27 December 2026, before
-this order.
+this order. A simulator that died during the build is booted again before the
+legs, once and with a warning (`docs/E2E_TROUBLESHOOTING.md` failure mode 30);
+the legs then start on a host that has not settled.
 
 When such a leg has no crash report and the app's process is still there, the
 runner asks the simulator once, for at most 25 s and a 2 s kill grace, to launch

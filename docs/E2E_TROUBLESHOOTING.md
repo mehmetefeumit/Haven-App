@@ -2617,7 +2617,10 @@ died during that first build, before any app had run on it (jobs 148051403237
 and 141021681153): the install failed with CoreSimulator error 405, "current
 state: Shutdown", and both attempts were spent on a device that was gone.
 `tooling/e2e/ci/ios-sim-lib.sh`'s checkpoint now runs between each build and
-its install:
+its install. The iOS launch gate makes the same checkpoint between its
+RunnerTests build and its legs, since job 162649235472 (2026-12-29) found its
+simulator dead after that build and spent both attempts on "the simulator is not
+booted":
 
 | Line | Means | Do |
 |---|---|---|
