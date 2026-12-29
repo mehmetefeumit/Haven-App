@@ -7699,6 +7699,9 @@ impl From<haven_core::relay::fanout::EvolutionOutcome> for EvolutionOutcomeFfi {
             refusal: None,
             welcomes_delivered: count(outcome.welcomes_sent),
             welcomes_total: count(outcome.welcomes_total),
+            // INTERIM-FFI-MAPPING: the core's outcome does not say it; an
+            // invite reads it from the circle's notes
+            // ([`RelayManagerFfi::add_members_driven`]).
             reinvite_owed: false,
             retry_after_ms: outcome.retry_after_ms,
             replayed: outcome
@@ -10236,11 +10239,12 @@ impl std::fmt::Debug for RelayManagerFfi {
 /// answers in the interim, here or beside its wire, carries the marker
 /// `scripts/ci/check_no_interim_ffi_mapping.sh` looks for.
 mod interim_ffi_mapping {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     use haven_core::nostr::mls::ChangeNote;
     use haven_core::relay::runtime_transport::BackgroundSends;
+    use tokio::runtime::Runtime;
 
     use super::{
         sends_latch, ChangeNoteFfi, ChangeNoticeFfi, CoreCircleManager, GroupId, RecoveryCauseFfi,
@@ -10288,21 +10292,25 @@ mod interim_ffi_mapping {
     const ACKNOWLEDGE_WAIT: Duration = Duration::from_millis(100);
 
     /// INTERIM-FFI-MAPPING: the core waits for a hold and this wire cannot.
-    /// The acknowledgement runs to its end on a thread of its own, so a
+    /// The acknowledgement runs to its end on a runtime of its own, so a
     /// dismissal is never lost; one that outlasts the wait is answered
     /// `false`, and the notice read next no longer has it once it is made.
     pub fn acknowledge(circle: &Arc<CoreCircleManager>, notice: &ChangeNoticeFfi) -> bool {
+        static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
+        let Some(runtime) = RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .ok()
+        }) else {
+            return false;
+        };
         let circle = Arc::clone(circle);
         let (group, notice) = (notice.group_id.clone(), notice.notice.clone());
         let (tell, told) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            let acknowledged = runtime.block_on(circle.acknowledge_change_notice(&group, &notice));
+        runtime.spawn(async move {
+            let acknowledged = circle.acknowledge_change_notice(&group, &notice).await;
             let _ = tell.send(acknowledged.unwrap_or(false));
         });
         told.recv_timeout(ACKNOWLEDGE_WAIT).unwrap_or(false)
