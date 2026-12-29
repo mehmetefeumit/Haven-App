@@ -33,7 +33,7 @@ readonly REPO_ROOT
 check() (
   cd "$1"
   local tracked files
-  tracked="$(git ls-files)" || exit 2
+  tracked="$(git ls-files '*.yml')" || exit 2
   files="$(git grep -lIF .yml -- . ':!third_party' ':!haven/rust_builder/cargokit')" || {
     echo "FAIL no tracked file names a .yml file, so nothing was checked"
     exit 2
@@ -51,13 +51,13 @@ check() (
       open(my $fh, "<", $file) or do { print "FAIL $file: $!\n"; exit 2 };
       my $text = do { local $/; <$fh> };
       $text =~ s/^(?!\s*#).*$//mg if $file =~ /\.(sh|py)$/;
-      while ($text =~ m{(?<![\w<\$\}*./-])(\.github/workflows/)?(\w[\w.-]*\.yml)\b}g) {
+      while ($text =~ m{(?<![\w<\$\}*./-])(?:\./)?(\.github/workflows/)?(\w[\w.-]*\.yml)\b}g) {
         my ($path, $yml, $at) = ($1, $2, pos $text);
         $seen++ if $workflow{$yml};
         next if $path ? $workflow{$yml} : $name{$yml};
         next if substr($text, $at) =~ m{^(?:[\s`\x27"*,:#0-9-]|and\s|(?:\.github/workflows/)?\w[\w.-]*\.yml)*\(deleted};
         my $line = 1 + (substr($text, 0, $at) =~ tr/\n//);
-        print "FAIL $file:$line: names $yml, which is no workflow here: name the one that took its place, or write (deleted...) after it\n";
+        print "FAIL $file:$line: names $yml, which is no workflow here: name the one that took its place, or write (deleted...) after it; if it never was one, write its path or leave out .yml\n";
         $bad = 1;
       }
     }
@@ -97,6 +97,7 @@ self_test() {
   _case "another file's name under the workflows' path fails" 1 "names deps.yml" d.md 'See .github/workflows/deps.yml.'
   _case "a name that is gone fails, with its place" 1 "d.md:2: names e2e-old.yml" d.md 'One.' 'See `e2e-old.yml`.'
   _case "its path fails too" 1 "names e2e-old.yml" d.md 'See `.github/workflows/e2e-old.yml`.'
+  _case "so does a call of it" 1 "names e2e-old.yml" .github/workflows/n.yml '    uses: ./.github/workflows/e2e-old.yml'
   _case "marked deleted, it passes" 0 "OK" d.md 'See `e2e-old.yml` (deleted 2026-12-28).'
   _case "with a line number and a line break before the mark, too" 0 "OK" run2.sh '# see `e2e-old.yml:12`' '# (deleted)'
   _case "one mark covers a list" 0 "OK" d.md 'See `a.yml`, `.github/workflows/b.yml` and `c.yml` (deleted).'
