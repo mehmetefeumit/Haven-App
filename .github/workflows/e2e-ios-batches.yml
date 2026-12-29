@@ -97,12 +97,11 @@ jobs:
         working-directory: haven
         run: flutter pub get
 
-      # Before the boot, which ends by asking Xcode for the configured project's
-      # build settings: Flutter allows that query 60 s, too little on a host
-      # that has just booted a simulator (ios-sim-lib.sh,
-      # ios_wait_build_settings). It downloads pods and packages, so a lost
-      # network may run it again: three runs of the slowest measured, 93 s, and
-      # their waits take under 7 minutes.
+      # Before the boot: Flutter asks Xcode for the build settings here, and
+      # allows it 60 s, too little on a host that has just booted a simulator
+      # (docs/E2E_TROUBLESHOOTING.md failure mode 36). It downloads pods and
+      # packages, so a lost network may run it again: three runs of the slowest
+      # measured, 93 s, and their waits take under 7 minutes.
       - name: Configure the iOS app
         timeout-minutes: 10
         run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"
@@ -110,11 +109,12 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build
 
       # Outside the attempts, for the reason prebuild-ios-app.sh gives, but after
       # the boot: the host is overloaded for 11 to 20 minutes from then, and an
-      # app launched into that can take minutes to come up. The cap is the
+      # app launched into that can take minutes to come up. Xcode builds alone, so
+      # Flutter asks it again only when that is done. The cap is the
       # plan's, higher for the one batch built for both architectures
       # (prebuild_cap_of in ios-batch.sh).
       - name: Pre-build the iOS app

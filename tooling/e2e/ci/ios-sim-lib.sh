@@ -46,8 +46,8 @@
 # ## The first build after a boot
 #
 # `ios_wait_build_settings`, the last thing boot-ios-sim.sh does, waits until
-# Xcode answers the question a Flutter build cannot do without. Its own header
-# says why.
+# Xcode answers the question a Flutter build cannot do without, unless it is told
+# that none comes next. Its own header says why.
 #
 # Nothing here prints the device's UDID (Security Rule 15); the self-test
 # asserts it.
@@ -351,9 +351,11 @@ _ios_host_load() { uptime | sed 's/.*load averages*: *//'; }
 # have been found". Right after a boot the host can need longer (job
 # 161464269967 lost both tries). So the same question, in the words of
 # flutter_tools' getBuildSettings for `flutter build ios --simulator`, is asked
-# here first, with more time, and again until an answer is quick. That is shown
-# to help `flutter build`, and not shown to cover `flutter test -d`, which names
-# the simulator as the destination (docs/E2E_TROUBLESHOOTING.md failure mode 36).
+# here first, with more time, and again until an answer is quick. That makes
+# the failure rarer and does not rule it out: two jobs of 45 lost both tries
+# right after answers of 14 and 16 s (docs/E2E_TROUBLESHOOTING.md failure mode
+# 36), so a batch makes its first build after the boot without Flutter and does
+# not wait.
 # The project must have been configured already (prebuild-ios-app.sh), as it is
 # when Flutter asks. A lane's FLUTTER_XCODE_ARCHS is in the question because
 # Flutter puts it there.
