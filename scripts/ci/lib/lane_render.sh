@@ -3,7 +3,7 @@
 # The workflow directory as the manifest's lanes run, sourced by the workflow
 # guards that read lane workflows as text.
 #
-# e2e-android-lanes.yml is a template: its caps, emulator options and drive
+# e2e-android.yml is a template: its caps, emulator options and drive
 # command are `${{ matrix.* }}` values that tooling/e2e/lanes.json decides. A
 # guard reading the template would see no number to compare and no command
 # to follow, so it reads `lane.sh render`'s copy instead — one job per row,
@@ -24,15 +24,15 @@ lane_render_workflows() {
     [[ -e "${f}" ]] && cp "${f}" "${out}/"
   done
   lane_render_ios "${root}" "${out}" || return 2
-  if [[ ! -f "${root}/.github/workflows/e2e-android-lanes.yml" ]]; then
-    echo "lane_render: ${root} has no .github/workflows/e2e-android-lanes.yml; if the template was renamed, name it here" >&2
+  if [[ ! -f "${root}/.github/workflows/e2e-android.yml" ]]; then
+    echo "lane_render: ${root} has no .github/workflows/e2e-android.yml; if the template was renamed, name it here" >&2
     return 2
   fi
-  if ! HAVEN_LANE_REPO_ROOT="${root}" bash "${root}/tooling/e2e/ci/lane.sh" render "${out}/e2e-android-lanes.yml" >/dev/null; then
+  if ! HAVEN_LANE_REPO_ROOT="${root}" bash "${root}/tooling/e2e/ci/lane.sh" render "${out}/e2e-android.yml" >/dev/null; then
     echo "lane_render: tooling/e2e/ci/lane.sh render failed; the lane workflow cannot be checked" >&2
     return 2
   fi
-  if ! grep -qE '^  lane-[a-z0-9-]+:$' "${out}/e2e-android-lanes.yml"; then
+  if ! grep -qE '^  lane-[a-z0-9-]+:$' "${out}/e2e-android.yml"; then
     echo "lane_render: the rendered lane workflow holds no lane" >&2
     return 2
   fi

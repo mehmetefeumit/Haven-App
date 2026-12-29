@@ -2532,8 +2532,8 @@ _manifest_edit() { # _manifest_edit <repo> <jq-filter>
 # a stand-in `ios-batch.sh render`.
 _lane_template() {
   mkdir -p tooling/e2e/ci
-  printf 'on:\n  workflow_call:\njobs:\n  lane:\n    steps:\n      - name: Finish the lane\n        run: bash tooling/e2e/ci/lane.sh finish x\n' > .github/workflows/e2e-android-lanes.yml
-  printf '  lanes:\n    uses: ./.github/workflows/e2e-android-lanes.yml\n' >> .github/workflows/ci.yml
+  printf 'on:\n  workflow_call:\njobs:\n  lane:\n    steps:\n      - name: Finish the lane\n        run: bash tooling/e2e/ci/lane.sh finish x\n' > .github/workflows/e2e-android.yml
+  printf '  lanes:\n    uses: ./.github/workflows/e2e-android.yml\n' >> .github/workflows/ci.yml
   printf 'on:\n  workflow_call:\njobs:\n  lane-x:\n    steps:\n      - name: Finish the lane\n        run: |\n          bash tooling/e2e/ci/lane.sh finish x\n          bash tooling/e2e/ci/check-oracle.sh --journal j\n' > tooling/e2e/ci/rendered.yml
   printf 'exit 0\n' > tooling/e2e/ci/check-oracle.sh
   printf 'cat "${HAVEN_LANE_REPO_ROOT}/tooling/e2e/ci/rendered.yml" > "$2"\n' > tooling/e2e/ci/lane.sh
@@ -2819,7 +2819,7 @@ self_test() {
     "awk '/run: bash scripts\/ci\/check_selftest_only.sh flutter/ { print \"        continue-on-error: true\" } { print }' .github/workflows/coverage.yml > w.yml && mv w.yml .github/workflows/coverage.yml && jq '.invariants[0].guards = [\"scripts/ci/check_selftest_only.sh#workflow=coverage.yml\"]' docs/privacy/privacy_invariants.json > m.json && mv m.json docs/privacy/privacy_invariants.json"
   # The lane workflow is a template: what a row runs is in `lane.sh render`'s
   # copy only, here a stand-in that writes the fixture's rendering.
-  local lanes_cite="jq '.invariants[0].guards = [\"tooling/e2e/ci/check-oracle.sh#workflow=e2e-android-lanes.yml\"]' docs/privacy/privacy_invariants.json > m.json && mv m.json docs/privacy/privacy_invariants.json"
+  local lanes_cite="jq '.invariants[0].guards = [\"tooling/e2e/ci/check-oracle.sh#workflow=e2e-android.yml\"]' docs/privacy/privacy_invariants.json > m.json && mv m.json docs/privacy/privacy_invariants.json"
   _fixture "a lane oracle its row's rendering runs passes" 0 - "" "${lanes_cite}"
   _fixture "*** a lane oracle no row runs fails ***" 1 '[rule 6]' "" \
     "sed -i 's|check-oracle|check-other|' tooling/e2e/ci/rendered.yml && ${lanes_cite}"
@@ -2832,7 +2832,7 @@ self_test() {
   _fixture "*** iOS batches that do not render fail ***" 1 '[rule 6]' "" \
     "printf 'exit 1\\n' > tooling/e2e/ci/ios-batch.sh"
   _fixture "*** a lane template that is gone fails ***" 1 '[rule 6]' "" \
-    "rm .github/workflows/e2e-android-lanes.yml"
+    "rm .github/workflows/e2e-android.yml"
   _fixture "a guard workflow no push/pull_request reaches fails" 1 '[rule 6]' "" \
     "rm .github/workflows/ci.yml"
   _fixture "a workflow with no runner steps at all fails" 1 '[rule 6]' "" \

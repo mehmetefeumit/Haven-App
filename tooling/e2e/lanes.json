@@ -474,7 +474,7 @@
       ],
       "deadline_min": 35,
       "uncapped_min": 12.9,
-      "uncapped_measured": "201 runs with e2e-android.yml's, worst 30792258968",
+      "uncapped_measured": "201 runs with the deleted e2e-android.yml's, worst 30792258968",
       "logscan_profile": "host",
       "logs": ["/tmp/profile-android-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-profile-7778.log", "/tmp/strfry-profile-7779.log", "/tmp/strfry-profile-7780.log", "/tmp/blossom-summary.log", "/tmp/blossom-primary.log"],
       "oracles": ["egress-report"],

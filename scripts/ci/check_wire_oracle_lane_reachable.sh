@@ -194,7 +194,7 @@ readonly KNOWN_UNWIRED_LANES=(
   # Component integration tests. They exercise the FFI and service layer
   # against a relay, not the product's own publish path, so a send-side wire
   # transcript would assert over traffic no user ever generates.
-  'e2e-android-lanes.yml:lane-integration'
+  'e2e-android.yml:lane-integration'
 
   # Single-purpose runtime lanes. Each proves ONE behaviour with its own
   # purpose-built oracle (a publish count, a permission read, a servo log, an
@@ -210,15 +210,15 @@ readonly KNOWN_UNWIRED_LANES=(
   'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-live-sync'
   'e2e-ios-batches.yml:batch-ios-bgp-always-live-sync'
   'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-poll'
-  'e2e-android-lanes.yml:lane-clock-skew'
-  'e2e-android-lanes.yml:lane-fgs-publish'
-  'e2e-android-lanes.yml:lane-real-gps'
-  'e2e-android-lanes.yml:lane-permission-revocation'
-  'e2e-android-lanes.yml:lane-location-provider-toggle'
-  'e2e-android-lanes.yml:lane-network-reconnect'
-  'e2e-android-lanes.yml:lane-background-catchup'
-  'e2e-android-lanes.yml:lane-resume'
-  'e2e-android-lanes.yml:lane-resume-stop'
+  'e2e-android.yml:lane-clock-skew'
+  'e2e-android.yml:lane-fgs-publish'
+  'e2e-android.yml:lane-real-gps'
+  'e2e-android.yml:lane-permission-revocation'
+  'e2e-android.yml:lane-location-provider-toggle'
+  'e2e-android.yml:lane-network-reconnect'
+  'e2e-android.yml:lane-background-catchup'
+  'e2e-android.yml:lane-resume'
+  'e2e-android.yml:lane-resume-stop'
 
   # Multi-relay lanes without the recorder. Proxying them would pull in the
   # `proxy` logscan profile, whose declaration floors belong to e2e_combined,
@@ -227,8 +227,8 @@ readonly KNOWN_UNWIRED_LANES=(
   # plane_store_check.dart): relay customization's R2 per test with that
   # test's roles and R1 for no kind 0, key-package rotation's R2 for the
   # key-package plane only.
-  'e2e-android-lanes.yml:lane-kp-rotation'
-  'e2e-android-lanes.yml:lane-relay-management'
+  'e2e-android.yml:lane-kp-rotation'
+  'e2e-android.yml:lane-relay-management'
 
   # The kind-0 + Blossom plane. C7's egress guard already runs here; the wire
   # oracles have never been wired to these lanes. The allow-list question that
@@ -239,14 +239,14 @@ readonly KNOWN_UNWIRED_LANES=(
   # (plane_store_check.dart): every profile-pool relay holds the profile
   # plane's kinds only, and the circle relay no kind 0 from anyone. Kind-0 REQ
   # containment needs a recorder and is proved by the Rust layers.
-  'e2e-android-lanes.yml:lane-profile-android'
+  'e2e-android.yml:lane-profile-android'
   'e2e-profile.yml:e2e_profile_ios'
   'e2e-ios-batches.yml:batch-ios-profile'
   # The photo UI row: the same hosts, the same exemption. Its
   # subject is the device-side trip through the picker and uCrop, which no
   # wire journal can see; its kind-0 plane is asserted per edit on every
   # profile relay and as zero kind-0 on the circle relay.
-  'e2e-android-lanes.yml:lane-profile-android-ui'
+  'e2e-android.yml:lane-profile-android-ui'
 
   # Not lanes: each reaches start-strfry.sh only through lane.sh, whose
   # `prepare` starts relays, while the job itself runs `lane.sh plan` or

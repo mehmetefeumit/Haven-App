@@ -205,7 +205,7 @@ run_self_test() {
     {
       printf 'name: X\non:\n  push:\njobs:\n'
       printf '  gradle-deps:\n    permissions:\n      contents: read\n      actions: read\n    uses: ./.github/workflows/android-gradle-deps.yml\n'
-      printf '  lane:\n    needs: [gradle-deps]\n    uses: ./.github/workflows/e2e-android-lanes.yml\n'
+      printf '  lane:\n    needs: [gradle-deps]\n    uses: ./.github/workflows/e2e-android.yml\n'
       printf '  %s:\n    name: All jobs passed\n    if: always()\n    needs:\n' "${VERDICT_JOB}"
       local n; for n in "$@"; do printf '      - %s\n' "${n}"; done
       printf '    runs-on: ubuntu-latest\n    steps:\n      - name: Every job succeeded\n        env:\n          %s\n        %s\n' "${JUDGE_ENV}" "${JUDGE_RUN}"

@@ -75,7 +75,7 @@ jobs:
   e2e-android-lanes:
     name: E2E Core Flow (Android, live-sync)
     needs: [lane-plan, android-build, rust, relay-image]
-    uses: ./.github/workflows/e2e-android-lanes.yml
+    uses: ./.github/workflows/e2e-android.yml
     with:
       lanes: ${{ needs.lane-plan.outputs.android }}
       scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}

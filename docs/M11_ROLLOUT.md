@@ -64,7 +64,7 @@ M11 is a **ROLLOUT, not a build**: the persistent receive engine (M3), the conve
 | # | File | Change |
 |---|---|---|
 | A1 | `liveSyncEnabled` (`live_sync_provider.dart`) | `const liveSyncEnabled = false;` → `= bool.fromEnvironment('HAVEN_LIVE_SYNC', defaultValue: false);` + doc-comment update |
-| A2 | `.github/workflows/e2e-android.yml` build step | append `--dart-define=HAVEN_LIVE_SYNC=true` to `flutter build apk` |
+| A2 | `.github/workflows/e2e-android.yml` (deleted since; the file of that name now is another) build step | append `--dart-define=HAVEN_LIVE_SYNC=true` to `flutter build apk` |
 | A3 | `e2e-ios.yml` / `run-ios-sim-scenario.sh` | pass `HAVEN_LIVE_SYNC=true` into the iOS build (env passthrough, per-step — see S1) |
 | A4 | `NostrCircleService.addMember`'s re-stage loop | **L1 MUST-fix**: re-fetch `identitySecretBytes` per re-stage attempt; zeroize each `Uint8List` after `stageAddMembersConverging`. Requires threading a `Future<List<int>> Function()` secret-provider through `addMember` + its UI caller + the `CircleService` mock (bigger blast radius than a local closure edit — MEDIUM below) |
 | A5 | `runConvergeFinalize`'s settle wait (`converge_finalize.dart`) + `NostrCircleService`'s settle-wait call sites | **waitWindow cancellation**: race the settle-wait against a cancellation `Completer`/token owned by `NostrCircleService`, completed on dispose/logout, so a logout during a ~8 s window returns promptly and `abort()`s the staged commit. (A `Future.delayed` cannot be cancelled once created → `Future.any([...])`) |

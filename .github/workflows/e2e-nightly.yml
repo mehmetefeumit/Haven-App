@@ -9,7 +9,7 @@
 # proves the flow is green against the current `main`.
 #
 # The lanes are rows of tooling/e2e/lanes.json, run through the workflows the
-# PR path calls (android-build.yml and e2e-android-lanes.yml), so there is
+# PR path calls (android-build.yml and e2e-android.yml), so there is
 # exactly one definition of each lane — the nightly can't drift from what PRs
 # run. Which rows: those marked `nightly`, held to a literal list by
 # `lane.sh --self-test`.
@@ -89,7 +89,7 @@ jobs:
   e2e-android-lanes:
     name: E2E Android Lanes (nightly)
     needs: [lane-plan, android-build, rust, relay-image]
-    uses: ./.github/workflows/e2e-android-lanes.yml
+    uses: ./.github/workflows/e2e-android.yml
     with:
       lanes: ${{ needs.lane-plan.outputs.android }}
       scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}

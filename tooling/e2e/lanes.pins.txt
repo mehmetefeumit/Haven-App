@@ -87,7 +87,7 @@ drive step 60 min, job 143 min
 12.9 (149 runs, worst 30792258968)
 
 [profile-android uncapped]
-12.9 (201 runs with e2e-android.yml's, worst 30792258968)
+12.9 (201 runs with the deleted e2e-android.yml's, worst 30792258968)
 
 [profile-android-ui uncapped]
 14 (201 runs of e2e_profile_android's family, worst 30792258968)

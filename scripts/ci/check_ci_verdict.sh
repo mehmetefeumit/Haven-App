@@ -67,7 +67,7 @@ readonly GATE_WORKFLOWS=(rust-check.yml cross-check.yml coverage.yml repo-guards
 # is skipped on every good run; the "nothing failed" rule still holds them.
 readonly EXEMPT_JOBS=('rust-check.yml:group' 'repo-guards.yml:group')
 # The Android lanes: one matrix job, whose legs are rows of the manifest.
-readonly LANE_WORKFLOW=e2e-android-lanes.yml
+readonly LANE_WORKFLOW=e2e-android.yml
 readonly LANE_JOBS=$'lane\tlane (${{ matrix.id }})'
 readonly LANES_REL='tooling/e2e/lanes.json'
 readonly REQUIRED_JOBS=(

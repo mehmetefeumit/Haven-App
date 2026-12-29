@@ -110,7 +110,7 @@ readonly BUILDERS=(build_apk_with_retry.sh build-integration-apks.sh)
 # `lane.sh build` builds a shard's lanes through build-integration-apks.sh.
 BUILD_SITE_RE="$(printf '%s|' "${BUILDERS[@]//./[.]}")build_release[.]sh (apk|appbundle)|lane[.]sh build "
 readonly BUILD_SITE_RE
-readonly LANE_TEMPLATE="e2e-android-lanes.yml"
+readonly LANE_TEMPLATE="e2e-android.yml"
 
 # A build that does NOT go through the wrapper: Flutter's Android builds and
 # Gradle itself. The iOS lanes build through `flutter test integration_test/`,

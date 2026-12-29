@@ -452,9 +452,9 @@ logscan-exit cleanup#1/lib:logscan_gate_dir#1 charge @
 # on the same emulator: integration p50 4.3 / p95 4.8 / worst 4.9 min over 31
 # runs against 25, relay management 5.8 / 6.5 / 25.8 over 34 against 34,
 # background catch-up 5.5 / 6.8 / 7.2 over 33 against 30.
-reaper e2e-android-lanes.yml::lane-background-catchup three phase drives, a guest reboot and marker waits; sized from measurement, the per-phase drive timeout names a hung phase
-reaper e2e-android-lanes.yml::lane-integration nine targets, each a full run-single-avd-scenario.sh; the deadline reaps a degraded run, the per-target drive timeout names a hung target
-reaper e2e-android-lanes.yml::lane-relay-management five targets over two runner invocations, each target up to two run-single-avd-scenario.sh runs; the deadline reaps a degraded run, the per-target drive timeout names a hung target
+reaper e2e-android.yml::lane-background-catchup three phase drives, a guest reboot and marker waits; sized from measurement, the per-phase drive timeout names a hung phase
+reaper e2e-android.yml::lane-integration nine targets, each a full run-single-avd-scenario.sh; the deadline reaps a degraded run, the per-target drive timeout names a hung target
+reaper e2e-android.yml::lane-relay-management five targets over two runner invocations, each target up to two run-single-avd-scenario.sh runs; the deadline reaps a degraded run, the per-target drive timeout names a hung target
 
 unit tooling/e2e/ci/run-integration-tests.sh
 strfry run_one#1/bash:start-strfry.sh#1 charge @ times ARGC

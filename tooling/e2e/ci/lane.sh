@@ -64,7 +64,7 @@ REPO_ROOT="${HAVEN_LANE_REPO_ROOT:-$(cd "${LANE_DIR}/../../.." && pwd)}"
 MANIFEST="${HAVEN_LANES_MANIFEST:-${REPO_ROOT}/tooling/e2e/lanes.json}"
 STATE="${HAVEN_LANE_STATE:-${RUNNER_TEMP:-/tmp}/lane}"
 PINNED_IDS_FILE="${HAVEN_LANE_PINNED_FILE:-${REPO_ROOT}/scripts/ci/check_all_jobs_passed.sh}"
-LANE_WORKFLOW="${HAVEN_LANE_WORKFLOW:-${REPO_ROOT}/.github/workflows/e2e-android-lanes.yml}"
+LANE_WORKFLOW="${HAVEN_LANE_WORKFLOW:-${REPO_ROOT}/.github/workflows/e2e-android.yml}"
 # Fixed, never arguments: the runners read the APKs from here and the log
 # gate's default scanner path is this one (logscan-gate.sh LOGSCAN_DEFAULT_BIN),
 # so `prepare` is its one writer and no lane chooses the scanner.
@@ -1412,7 +1412,7 @@ EOF
   # shards must hold those lanes and no other.
   local caller cmd got
   got="$(cd "${REPO_ROOT}"
-    grep -lx '    uses: ./.github/workflows/e2e-android-lanes.yml' .github/workflows/*.yml | while IFS= read -r caller; do
+    grep -lx '    uses: ./.github/workflows/e2e-android.yml' .github/workflows/*.yml | while IFS= read -r caller; do
       cmd="$(sed -n 's/^        run: \(bash tooling\/e2e\/ci\/lane\.sh plan.*\) >> "${GITHUB_OUTPUT}"$/\1/p' "${caller}")"
       plan="$(bash -c "${cmd}" 2>/dev/null)" || true
       echo "${caller##*/}: $(sed -n 's/^android=//p' <<<"${plan}" | jq -r '[.[].id] | sort | join(" ")')"
@@ -1533,9 +1533,9 @@ e2e-nightly.yml builds: core-poll integration relay-management" ]] \
   # is left to them.
   # The oracles, the journal's summary and the containers' logs come out of the
   # other half, each at its own bound.
-  (( DIAG_BUDGET_SECS + 6 * ORACLE_SECS + ORACLE_SECS + 5 * 15 <= $(step_cap e2e-android-lanes.yml "Finish the lane") * 60 - 120 )) \
+  (( DIAG_BUDGET_SECS + 6 * ORACLE_SECS + ORACLE_SECS + 5 * 15 <= $(step_cap e2e-android.yml "Finish the lane") * 60 - 120 )) \
     && ok "every oracle and log at its bound leaves finish two minutes to stage and scan" || bad "the oracles' bounds leave finish's cap too little for staging"
-  (( DIAG_BUDGET_SECS + 5 <= $(step_cap e2e-android-lanes.yml "Finish the lane") * 30 )) \
+  (( DIAG_BUDGET_SECS + 5 <= $(step_cap e2e-android.yml "Finish the lane") * 30 )) \
     && ok "the diagnostics may take at most half of finish's cap" || bad "the diagnostics' ${DIAG_BUDGET_SECS} s leave finish's cap too little for staging"
 
   # A fixture tree: a git repo holding two targets and one runner.

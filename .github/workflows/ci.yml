@@ -267,7 +267,7 @@ jobs:
   # The Android lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix A): a lane is a row
   # of tooling/e2e/lanes.json, whose `why` says what it proves; its APKs are
   # built once per run in android-build.yml, and it runs as one leg of
-  # e2e-android-lanes.yml through tooling/e2e/ci/lane.sh, scanning with the
+  # e2e-android.yml through tooling/e2e/ci/lane.sh, scanning with the
   # binary the rust core group's logscan-tooling job tested. `lane-plan`
   # validates the manifest and derives every cap. The rows marked
   # `release_gate` are release gate jobs by their own legs' names
@@ -300,7 +300,7 @@ jobs:
   e2e-android-lanes:
     name: E2E Android Lanes
     needs: [lane-plan, android-build, rust, relay-image]
-    uses: ./.github/workflows/e2e-android-lanes.yml
+    uses: ./.github/workflows/e2e-android.yml
     with:
       lanes: ${{ needs.lane-plan.outputs.android }}
       scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}

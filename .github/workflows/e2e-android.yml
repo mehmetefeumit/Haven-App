@@ -12,9 +12,6 @@
 # runner's own exit code, `finish` fails on a scan that did not pass, and
 # `judge` is a backstop that fails unless both passed. None of them is
 # `continue-on-error`.
-#
-# TEMPORARY NAME. The lanes' old workflows are gone (§8.11), so this file takes
-# the name e2e-android.yml in a rename-only change.
 
 name: E2E Android lanes
 

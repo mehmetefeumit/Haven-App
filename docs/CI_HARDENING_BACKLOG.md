@@ -14,6 +14,11 @@ IMPLEMENTED or RESOLVED. Each carries evidence so it can be picked up cold.
 > `run-relay-customization.sh` runner were renamed `e2e-relay-management` /
 > `run-relay-management.sh`. Entries below keep the old names as records.
 
+> **Historical note (2026-12-29).** The per-lane Android workflows are deleted
+> (`docs/CI_RESTRUCTURE_PLAN.md` §8.11). Where an entry below names one, a line
+> number in it included, it is a record of that file. `e2e-android.yml` is now
+> the name of the manifest-driven lane workflow, another file.
+
 **Context.** The audit asked three questions: is location sharing reliable in
 foreground and background on both platforms; can we prove from the relay's side
 that only the expected data leaves the device; and can CI self-confirm that the
@@ -1266,10 +1271,10 @@ there is no lane passing it at one and not the other.
 *One lane's inherited value was actively wrong, and expensive.*
 `e2e-flakiness-stress` inherited `true`, so since the Phase-B flip it has been
 running the ten M11 live-sync scenarios inside a budget derived entirely from the
-poll path: its header says it mirrors `e2e-android.yml`, its envelope cites "the
+poll path: its header says it mirrors `e2e-android.yml` (deleted), its envelope cites "the
 ~12-minute `e2e_combined` ceiling", and each iteration gets
 `run-single-avd-scenario.sh`'s default 20-minute `DRIVE_TIMEOUT` — against a
-suite `e2e-android.yml` explicitly widens to `HAVEN_DRIVE_TIMEOUT=28m` under a
+suite `e2e-android.yml` (deleted) explicitly widens to `HAVEN_DRIVE_TIMEOUT=28m` under a
 45-minute wrapper. Nightly run 30733446211 shows iterations reporting `+15 -1` /
 `+14 -2` (the LIVE test count) and failing on `[MapShell] live-sync start error:
 ... an MLS session is already open on this database (Rule 14)`; the schedule was
@@ -1346,7 +1351,7 @@ when the item was written, exactly four ran their drive with no coreutils
 2026-08-02 — so the count at implementation time was 5 of 7. This matters
 because the step cap is not a substitute: on a `reactivecircus/android-emulator-runner`
 step it does not reliably reap the action's backgrounded emulator/adb/drive
-subtree (recorded in `e2e-android.yml` from runs 28056995601 and 28065762568,
+subtree (recorded in `e2e-android.yml` (deleted) from runs 28056995601 and 28065762568,
 where a hang ran the full ~45 min past a 30-minute step cap to the 60-minute job
 cap), and a job-cap death SIGKILLs the runner before every `if: failure()` step —
 no logcat, no drive log, no relay log. An unbounded drive step routes every hang
@@ -1424,7 +1429,7 @@ relaunch hang in CI run 34511084722) makes it 30m40s, and both wrappers became
 **31m** with a **40** step cap — then **35m** / **45**, and a 65 job cap,
 once the connect-flake retry's restore of the app was counted the same day; see
 "CI run 34511084722" below. The job cap has since been re-derived from the sum
-of the job's step caps, at e2e-android.yml's `timeout-minutes`). Net effect on
+of the job's step caps, at `timeout-minutes` in e2e-android.yml (deleted)). Net effect on
 a plain hang: it dies at ~13 min **named** instead of at 16 min anonymous.
 
 *What landed.* `tooling/e2e/ci/run-with-deadline.sh` is the shared inner bound —
@@ -1460,7 +1465,7 @@ workflow's derivation above its job `timeout-minutes` is the source of truth;
 this column only records where the ladder ended.
 
 Step caps must CLEAR `deadline + 1m kill grace + 7m emulator boot`, which is the
-arithmetic `e2e-android.yml` already did by hand; the guard now enforces it as a
+arithmetic `e2e-android.yml` (deleted) already did by hand; the guard now enforces it as a
 strict lower bound rather than leaving it maintained by hand (real caps sit 1-2m
 above the sum, e.g. 26+1+7=34 against a 35 cap).
 
@@ -2735,7 +2740,7 @@ returned untouched on the first attempt, and exhaustion naming every port that
 was taken. Proved deterministically — the interleaving is forced, so it fails
 100% pre-fix and passes 100% post-fix, with no sleeps.
 
-**Wiring, 2026-08-10.** Both `e2e-android.yml` and `e2e-ios.yml` point the app at
+**Wiring, 2026-08-10.** Both `e2e-android.yml` (deleted) and `e2e-ios.yml` point the app at
 the proxy on 7788, mint ONE sentinel token and thread the same string through the
 APK build, the drive and the host-side oracles. `e2e_combined.dart` emits the
 sentinel from a final `testWidgets` (not `tearDownAll`, whose failures never
@@ -2755,7 +2760,7 @@ after a green journal shows the oracle equivalent firing.
 all nine C5 invariants holding with a non-empty sample each, including the
 sidecar-fed C5.8. That discharges the exit condition **for the live-sync lanes
 only**: the whole C5 arm is gated on the `live_sync` input in both
-`e2e-android.yml` and `e2e-ios.yml` (C5.1 needs an application kind-445 from two
+`e2e-android.yml` (deleted) and `e2e-ios.yml` (C5.1 needs an application kind-445 from two
 distinct groups, which only the two-circle live-sync scenario produces), so on
 the poll lanes the oracle asserts none of C5.7/C5.8/C5.9. Deleting the in-drive
 ephemeral-key and group-id checks would therefore have left Security Rules 2 and
@@ -4305,8 +4310,8 @@ job caps in the table are sized that way, and the ordering guard's C6 enforces
 it.
 
 *CLOSED 2026-09-10 — two lines of prose in a file this change did not own:*
-`scripts/ci/check_e2e_step_timeout_ordering.sh`'s header quoted e2e-android.yml's
-arithmetic with superseded deadlines and a 1-minute setup term, and cited
+`scripts/ci/check_e2e_step_timeout_ordering.sh`'s header quoted the
+arithmetic of e2e-android.yml (deleted) with superseded deadlines and a 1-minute setup term, and cited
 "run-b1-fgs-publish.sh's 18m" (the default is 20m). Both passages now say what
 the guard checks without restating numbers a later change would stale: the C2
 note names the action's setup/teardown term as measured and unenforced, and the
@@ -4441,7 +4446,7 @@ workflow) now read their input to the end.
   and `start-strfry.sh`'s `docker logs … | grep -q '^strfry error'` had the
   same shape the other way. Both now search a captured string instead of a
   pipe; each script says why at the site.
-- e2e-android.yml's poll cap was sized from measured time below its own step
+- The poll cap of e2e-android.yml (deleted) was sized from measured time below its own step
   caps. Every lane's job cap now clears the sum of its step caps plus its
   measured uncapped time, derived at the job cap, and the ordering guard's C6
   fails a job that does not — or that does not declare that time.

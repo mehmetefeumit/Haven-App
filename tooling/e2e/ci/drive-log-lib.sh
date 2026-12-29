@@ -2207,7 +2207,7 @@ _dl_expect_markers_rc() { # <label> <want-rc> <log> <target> <live> [<want-out>]
 # each, which drives nothing.
 _dl_mk_lanes() { # <tree>
   mkdir -p "$1/.github/workflows" "$1/tooling/e2e/ci"
-  printf 'jobs:\n' > "$1/.github/workflows/e2e-android-lanes.yml"
+  printf 'jobs:\n' > "$1/.github/workflows/e2e-android.yml"
   printf 'echo "  lane-x:" > "$2"\n' > "$1/tooling/e2e/ci/lane.sh"
   printf 'echo "  batch-x:" > "$2"\n' > "$1/tooling/e2e/ci/ios-batch.sh"
 }
@@ -2344,7 +2344,7 @@ SH
   printf 'echo "jobs:" > "$2"\n' > "${mtree}/tooling/e2e/ci/lane.sh"
   _dl_expect_check_markers_rc m10e 2 "${mtree}"
   _dl_mk_lanes "${mtree}"
-  rm "${mtree}/.github/workflows/e2e-android-lanes.yml"
+  rm "${mtree}/.github/workflows/e2e-android.yml"
   _dl_expect_check_markers_rc m10f 2 "${mtree}"
   _dl_mk_lanes "${mtree}"
   # (m11) A malformed manifest row is a broken guard, not a violation.

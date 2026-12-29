@@ -298,9 +298,9 @@ verdict        every ci.yml job green, and the lane ids equal the pinned list
 
 - File names: the manifest-driven workflows keep today's names
   **`e2e-android.yml`** and **`e2e-ios.yml`** once migration ends (temporary
-  names while old and new coexist, Appendix C.6). The privacy manifest's
-  Android `#workflow=` citations name `e2e-android-lanes.yml` until its rename
-  (§8.11).
+  names while old and new coexist, Appendix C.6). Android's has its name
+  (§8.11), so the privacy manifest's Android `#workflow=` citations name
+  `e2e-android.yml`.
 - The scanner binary is shared by artifact only with the Android device lanes;
   unit-tier jobs, iOS batches and the launch gates keep building it in-job.
 - Gating: `android-build` needs `plan` + `gradle-deps`; device lanes need the
@@ -682,7 +682,7 @@ One lane moves first, clock-skew, chosen because it has no oracle, no proxy and 
 | `lane.sh` | `plan`, `build`, `flutter-version`, `prepare`, `drive`, `render`, `finish`, `judge`, `discard-needles`, `teardown`, and `--self-test` (110 cases, the count pinned, a registry row in the harness group with its old `repo-guards.yml` step). Caps are derived: step = deadline + 10, job = the template's fixed caps (65, re-added from the workflow text by the self-test) + step + uncapped, rounded up. Clock-skew's come out at 41 and 110, the old workflow's | `--list-oracles` and the dispatch table wait for the first lane with an oracle (§8.9) |
 | Build once | `android-build.yml`: ≤ 2 shards, longest deadline first (superseded by §8.6: by receive path and env); each builds its lanes through `lane.sh build` (G1–G3 hold it: the Gradle guard counts `lane.sh build` as a build site) and uploads `android-apks-shard-<n>` with a `build-info.json` per lane: commit, the row's `env` and its digest, the Flutter version, and every APK's sha256. `prepare` refuses inputs from another commit, env, APK list or digest, and a Flutter other than the build's. A shard whose lanes' `env` differ is refused (superseded by §8.6) | One artifact per shard, not per lane: an upload step cannot loop over a matrix leg's lanes. `build-info.json` records the env the build was handed, not the defines read back from the APK |
 | Scanner | Built, tested and mutation-checked once in rust-check's `logscan-tooling` job, uploaded as `e2e-host-tools`, its sha256 published as a job output (`needs.rust.outputs.scanner_sha256`, outside the artifact it vouches for). `prepare` checks the file against it and installs it at the gate's default path; no lane builds the scanner any more | — |
-| Lane workflow | `e2e-android-lanes.yml` (temporary name, C.6), one job per row from `lane.sh plan`'s matrix: fetch the shard, the scanner and the relay image; `prepare`; provision the SDK; drive in the emulator action; `finish` and `judge` under the standard `if:`; upload the verdict and the staged directory; tear down; discard the needles last. `ci.yml` gains `lane-plan`, `android-build` and `e2e-android-lanes`, each in `verdict.needs` | The old diagnostics step's text moved verbatim into `lane.sh` as two named slices, `base` and `clock`. `finish` exits 1 on a leak only and a scan's own code otherwise, as the old step did (A.5 row 14), proved by the self-test |
+| Lane workflow | `e2e-android.yml` (under a temporary name until §8.11, C.6), one job per row from `lane.sh plan`'s matrix: fetch the shard, the scanner and the relay image; `prepare`; provision the SDK; drive in the emulator action; `finish` and `judge` under the standard `if:`; upload the verdict and the staged directory; tear down; discard the needles last. `ci.yml` gains `lane-plan`, `android-build` and `e2e-android-lanes`, each in `verdict.needs` | The old diagnostics step's text moved verbatim into `lane.sh` as two named slices, `base` and `clock`. `finish` exits 1 on a leak only and a scan's own code otherwise, as the old step did (A.5 row 14), proved by the self-test |
 | Staging | `stage` is the one writer of what a lane uploads: `*.log` files and three fixed-text markers, never a needle or canary file, scanned as a directory through the runners' own `logscan_gate_dir`. A leak empties the upload to its marker; a file the scan did not walk removes the upload; an unusable scan keeps its code and the captures. The copies are made and scanned beside the upload directory and renamed to it only after the verdict, so a cancel or a cap mid-scan leaves nothing for the `always()` upload. The self-test runs it through the real gate and wrapper with the shared fake binary: each of the four sink classes reaches the scan by name, and a leak verdict empties the upload | — |
 
 **Guards** (A.5), each with fixtures in its own self-test:
@@ -817,7 +817,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 ### 8.9 Phase 4, batch 5 as built: core-poll, core-live, profile-android, profile-android-ui (2026-12-26)
 
-`core-poll` and `core-live` (the two receive paths of `e2e-android.yml`), `profile-android` and `profile-android-ui` (the two Android jobs of `e2e-profile.yml`, whose iOS job stays where it is) ran beside their old workflows until §8.11, on the terms of §8.6. With them every Android lane is a row.
+`core-poll` and `core-live` (the two receive paths of the old `e2e-android.yml` (deleted, §8.11)), `profile-android` and `profile-android-ui` (the two Android jobs of `e2e-profile.yml`, whose iOS job stays where it is) ran beside their old workflows until §8.11, on the terms of §8.6. With them every Android lane is a row.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -841,7 +841,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 - `check_ci_verdict.sh`'s two `REQUIRED_JOBS` entries for `e2e-profile.yml`'s Android jobs, and its self-test's fixture that reddens one of them; the two lanes stay (§8.10).
 - `e2e-profile.yml` keeps its iOS job, so it is edited, not deleted: `check_migrating_lanes_frozen.sh` knows a pinned file or a file that is gone, and needs the new hash or a third state.
-- What reads `e2e-android.yml` as text: `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, `app-egress-gate.sh`'s wiring self-test, `host_needles_tie.rs`'s set of `proxy` workflows, and the privacy manifest's `#workflow=e2e-android.yml` citations (A.5 rows 12, 15 and 16).
+- What reads the old `e2e-android.yml` (deleted, §8.11) as text: `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, `app-egress-gate.sh`'s wiring self-test, `host_needles_tie.rs`'s set of `proxy` workflows, and the privacy manifest's `#workflow=e2e-android.yml` citations (A.5 rows 12, 15 and 16).
 - `KNOWN_UNWIRED_LANES`' two Android profile entries, `check_logscan_wired_everywhere.sh`'s and `check_diag_scan_exit_codes.sh`'s floors, and the build halves of `start-wire-proxy.sh` and `start-local-blossom.sh` as far as no iOS lane or local run uses them.
 - In `lane.sh --self-test`, `compare_with_old`'s oracle comparison, replaced by literal pins of each oracle's arguments: nothing else holds the floors, the planes and the pools of the core rows to a value.
 
@@ -866,18 +866,18 @@ What had to change before an old Android workflow can go. Nothing `ci.yml` runs 
 
 ### 8.11 Phase 4 as finished: the old Android workflows are gone (2026-12-28)
 
-Every Android lane is a row and runs once per run. `ci.yml` has 31 jobs, 12 fewer: the callers of the eleven deleted workflows (two of them of `e2e-android.yml`). The lists "what goes, or is counted again" of §8.6 to §8.9 are done, and what they missed is marked below. The rename of `e2e-android-lanes.yml` to `e2e-android.yml` is a change of its own.
+Every Android lane is a row and runs once per run. `ci.yml` has 31 jobs, 12 fewer: the callers of the eleven deleted workflows (two of them of the old `e2e-android.yml`). The lists "what goes, or is counted again" of §8.6 to §8.9 are done, and what they missed is marked below. The lane workflow then took the name of the first of them, in a change of its own ("The rename" below); so `e2e-android.yml` is a deleted file in every record of the time before, and the manifest-driven workflow in every other text.
 
 | Gone | In its place |
 |---|---|
-| `e2e-android.yml`, `e2e-android-resume.yml`, `e2e-background-catchup.yml`, `e2e-fgs-publish.yml`, `e2e-integration.yml`, `e2e-kp-rotation.yml`, `e2e-location-provider-toggle.yml`, `e2e-network-reconnect.yml`, `e2e-permission-revocation.yml`, `e2e-real-gps.yml`, `e2e-relay-management.yml` | the 13 rows of those names (`e2e-android.yml` was `core-poll` and `core-live`) |
+| The old `e2e-android.yml`, `e2e-android-resume.yml`, `e2e-background-catchup.yml`, `e2e-fgs-publish.yml`, `e2e-integration.yml`, `e2e-kp-rotation.yml`, `e2e-location-provider-toggle.yml`, `e2e-network-reconnect.yml`, `e2e-permission-revocation.yml`, `e2e-real-gps.yml`, `e2e-relay-management.yml` (deleted) | the 13 rows of those names (the old `e2e-android.yml` was `core-poll` and `core-live`) |
 | `e2e-profile.yml`'s two Android jobs | `profile-android`, `profile-android-ui`. Its iOS job stays; with no Android job beside it, its caller joins §8.3's iOS tier and needs neither `gradle-deps` nor `relay-image` |
 | `lane.sh --self-test`'s comparison with the old files | `tooling/e2e/lanes.pins.txt`: per row, the literal caps, uncapped minutes, emulator options and drive command, step environment, build calls, oracle arguments over ten cases, relays and servers, diagnostics and when, belt, uploads. Written from the old files while they existed: what the comparison read from them (176 values) was dumped and equals the pins but for the differences it had always allowed (each job cap, the relay image's variable at the drive step, the scenario APK's path, real GPS's tolerance define). It must name exactly the manifest's rows |
 | `check_migrating_lanes_frozen.sh`'s Android rows | The guard stays for phase 5: it holds each old iOS workflow, and every lane of a batch to one, and names no Android row any more. F1 and F2 (each old file unchanged, or gone) have no Android subject. F3 (every row accounted for) is the pins file's rule and V6's there. F3 also refused a new row whose runner another workflow ran; nothing refuses that for an Android row now: it would be duplicate work, not lost coverage. `e2e-profile.yml` needs no third state: its iOS lane is pinned at the file's new hash. The comments edited in three other old iOS workflows, which named deleted files, take new pins too; no step of theirs changed |
 | `build-b3-real-gps-apk.sh`, `build-kp-rotation-apk.sh`, `build-integration-apks.sh`'s `DEFAULT_TARGETS` | `lane.sh build`, from the row's env. What they refused, `plan` refuses (a relay URL that is not loopback, two that are equal, an unset `HAVEN_LIVE_SYNC`), or `run-b3-real-gps.sh` (a malformed coordinate) |
 | `check_ci_verdict.sh`'s two old Android entries | 18 required jobs. The fixture that reddened one now reddens the iOS profile job, and a new one judges a run whose gate lanes were skipped whole |
 
-**Guards that read an old file as text, and read the rows now:** `check_sqlcipher_logger_omitted.sh`, `check_m7_background_delivery_assertion.sh`, `app-egress-gate.sh`, `run-m7-background-catchup.sh`, `resume-lane-lib.sh`, `run-relay-management.sh`, `host_needles_tie.rs`, `integration_lane_targets_test.dart`, `app_lifecycle_test.dart`. Privacy rule 6 reads `#workflow=` files through `lane_render.sh`, and its citations name `e2e-android-lanes.yml` until the rename; `render` shows the diagnostics scan too, and refuses a template whose `prepare`, `drive`, `restore`, `finish` or `judge` line is not exact, so no step swallows its code, or whose `strategy` is not exactly the planned matrix, so no leg goes missing. A guard that finds no template, or a rendering with no lane, is red, so the rename cannot leave one checking nothing. New, on no list: `drive-log-lib.sh --check-manifest` found a scenario's Android runner only in the old workflows, so once they were gone it would have stopped holding `run-single-avd-scenario.sh` to the scenarios' end markers, and stayed green; it reads the rendering now.
+**Guards that read an old file as text, and read the rows now:** `check_sqlcipher_logger_omitted.sh`, `check_m7_background_delivery_assertion.sh`, `app-egress-gate.sh`, `run-m7-background-catchup.sh`, `resume-lane-lib.sh`, `run-relay-management.sh`, `host_needles_tie.rs`, `integration_lane_targets_test.dart`, `app_lifecycle_test.dart`. Privacy rule 6 reads `#workflow=` files through `lane_render.sh`, and its citations name the lane workflow; `render` shows the diagnostics scan too, and refuses a template whose `prepare`, `drive`, `restore`, `finish` or `judge` line is not exact, so no step swallows its code, or whose `strategy` is not exactly the planned matrix, so no leg goes missing. A guard that finds no template, or a rendering with no lane, is red, so the rename cannot leave one checking nothing. New, on no list: `drive-log-lib.sh --check-manifest` found a scenario's Android runner only in the old workflows, so once they were gone it would have stopped holding `run-single-avd-scenario.sh` to the scenarios' end markers, and stayed green; it reads the rendering now.
 
 **Floors, counted again by hand.** `check_logscan_wired_everywhere.sh`'s `MIN_CAPTURING_JOBS` was 21 of 40 capturing jobs, the six iOS batches among them. The 14 that left are rows, which its rule (k) holds; 40 − 14 = 26, and the floor is that count, tighter than the four fifths of the count the old one was set by (20). `check_diag_scan_exit_codes.sh`'s `MIN_STEPS` was 6, the six Android scenario workflows' diagnostics steps; 6 − 6 = 0, so the constant goes, and `lane.sh --self-test` holds `finish`'s codes. `check_wire_oracle_lane_reachable.sh` loses the 13 old jobs' exemptions, and `e2e_lane_budget.manifest` three `reaper` lines whose rows had their own.
 
@@ -1192,7 +1192,7 @@ comments, so each row carries a `why` string. Schema (Android fields):
 | `deadline_min` | the inner `run-with-deadline.sh` bound (today's literal) |
 | `uncapped_min` | today's measured `# job-uncapped-minutes:` value (C6) |
 | `logscan_profile` | `host` \| `proxy` |
-| `oracles[]` | host oracles, each a row of `lane.sh`'s dispatch table: `wire-journal`, `wire-correlation`, `wire-canaries`, `wire-planes`, `proxy-sidecar`, `app-egress-verdict`, and `egress-report` (the host guard's own verdict, which today reddens the lane when its capture is absent or empty, `e2e-android.yml:551-562`; required on every row with `egress-guard`) |
+| `oracles[]` | host oracles, each a row of `lane.sh`'s dispatch table: `wire-journal`, `wire-correlation`, `wire-canaries`, `wire-planes`, `proxy-sidecar`, `app-egress-verdict`, and `egress-report` (the host guard's own verdict, which today reddens the lane when its capture is absent or empty, `:551-562` of the old `e2e-android.yml` (deleted, §8.11); required on every row with `egress-guard`) |
 | `diag[]` | named diagnostic slices (clock, perms+appops, location, power …) |
 | `caller` | the `ci.yml` job that runs the row: `e2e-android` for most; each release-gate row has its own |
 | `release_gate`, `nightly` | booleans. `nightly` is true for exactly today's nightly set — `core-poll`, `integration`, `relay-management` (`e2e-nightly.yml`) — and false elsewhere |
@@ -1430,7 +1430,7 @@ the SDK that drives is the SDK that compiled.
 
 **The wire sentinel can be minted in the build job.** It is a random token
 compiled into the APK and handed to the host oracles; the two must be the same
-string (e2e-android.yml:220-231). Its only uniqueness requirement is per
+string (:220-231 of the old e2e-android.yml (deleted, §8.11)). Its only uniqueness requirement is per
 journal — "a journal only ever covers one run, so a fixed default cannot
 collide" (IT/e2e/_lib/test_relay.dart:108-135) — and each lane job has its own
 journal. The build stage mints one per sentinel-carrying APK, writes it to that
@@ -1548,12 +1548,12 @@ against an already-booted emulator replaces the stale `scripts/run_e2e_local.sh`
 3. `drive <id>` — runs inside the emulator action. For each entry of the row's
    `drive[]`, in order: host guard install → in-guest egress gate `arm` →
    `run-with-deadline.sh <deadline> -- <argv>` with that entry's `drive_env` →
-   gate `collect` — the order `e2e-android.yml:549` has today, each part only
-   where the row lists it. Writes the verdict record and **exits with the
+   gate `collect` — the order the old `e2e-android.yml` (deleted, §8.11) has
+   today (`:549`), each part only where the row lists it. Writes the verdict record and **exits with the
    runner's exit code**.
 4. `finish <id>` — runs the row's oracles through **one dispatch table**
    (name → script and arguments) and one loop: the wire oracles only when the
-   drive passed, as today (`e2e-android.yml:635-641`); the host egress report
+   drive passed, as today (`:635-641` of that file); the host egress report
    on every outcome, before the guard is removed, as today (`:551-562`).
    Captures `diag[]` slices. Scans every sink with `scan-logs.sh`. Stages the
    upload directory (below). **Exits non-zero on any oracle or scan failure.**
@@ -2084,7 +2084,7 @@ not self-test-only); (ii) `repo-guards.yml` has an enabled step, standard `if:` 
 `continue-on-error`, that runs `scripts/ci/run_guards.sh --group <g>` covering that row with no
 `--fast`; (iii) reachability unchanged. Rule 6b unchanged in meaning: an `enforce-elsewhere`
 script must be cited as `path#workflow=<file>.yml`. Citations of the form
-`#workflow=e2e-android.yml` (temporarily `e2e-android-lanes.yml`, §8.11) / `e2e-ios.yml` / `launch-gate-android.yml` stay as written: the
+`#workflow=e2e-android.yml` / `e2e-ios.yml` / `launch-gate-android.yml` stay as written: the
 files keep their names (§4.6), and rule 6 follows one more hop through `lane.sh` / `ios-batch.sh`
 into the lane manifest's oracle list (Appendix A.5 row 12, Appendix B.6).
 Self-test: keep every fixture at :2517-2553, re-expressed against a fixture registry

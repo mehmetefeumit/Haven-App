@@ -699,7 +699,7 @@ jobs:
           rm -rf "${RUNNER_TEMP}/logscan-mutation"
 
       # The binary every step above proved, handed to the manifest-driven
-      # Android lanes (e2e-android-lanes.yml) so they scan with it instead of
+      # Android lanes (e2e-android.yml) so they scan with it instead of
       # building their own: only after its tests, self-test and mutation check
       # passed, and with its digest as a job output, which `lane.sh prepare`
       # checks before it installs the file. `overwrite: true` for a re-run.
