@@ -16686,6 +16686,32 @@ mod receive_tests {
         }
     }
 
+    /// An accept ends all the leave was given: the next change Haven makes
+    /// for the circle by itself waits after a refusal, as in any circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_made_after_an_accept_ended_a_leave_waits_after_a_refusal() {
+        let (_alice, bob, relay, group, wrap) = invited_while_leaving().await;
+        let _joined = bob
+            .manager
+            .accept_invitation(&wrap.id)
+            .await
+            .expect("joined");
+        relay.on_publish(|_| Verdict::Refuse("auth-required: members only".to_owned()));
+        assert!(shares(&bob, &group).await, "premise: a location is offered");
+        assert!(
+            bob.manager.host().routing().route_walled(&ROUTING),
+            "premise: refused"
+        );
+        let before = relay.offers();
+
+        let mut drive = bob.manager.host().drive().await.expect("a hold");
+        let asked = drive.send(SendIntent::SelfUpdate { group_id: group }).await;
+        drop(drive);
+
+        assert!(matches!(asked, Ok(Ok(_))), "premise: made");
+        assert!(relay.offers() == before, "it did not wait");
+    }
+
     /// The same when the accept joined and none of its rows were written:
     /// the leave's bound passes, and the next open gives the circle its row.
     #[tokio::test(flavor = "multi_thread")]
