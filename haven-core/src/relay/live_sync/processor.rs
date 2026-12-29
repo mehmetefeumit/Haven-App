@@ -2860,14 +2860,7 @@ fn drive_ended(
             // (T-REFUSED-REMAKE). Nothing behind that commit is sent first.
             let held = rows
                 .iter()
-                .position(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)))
-                .filter(|held| {
-                    // A Welcome a confirmed change still holds is due by MDK's
-                    // clock. Every pass over the circle hands those over before
-                    // it goes on, so only a store that failed one leaves any.
-                    let mut before = rows[..*held].iter();
-                    before.all(|row| row.pending_post_confirmation_welcomes().is_empty())
-                });
+                .position(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)));
             let wait = held.and_then(|held| {
                 let owed = rows[..=held].iter();
                 owed.filter(|row| row.outcome().outstanding_targets > 0)
