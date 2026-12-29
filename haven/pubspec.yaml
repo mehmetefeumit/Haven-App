@@ -43,7 +43,7 @@ dependencies:
   # Direct dep for the certificate-pinned tile HTTP client
   # (lib/src/network/pinned_tile_client.dart). Tracks flutter_map's transitive
   # http; keep the constraint in sync with flutter_map on upgrades.
-  http: ^1.6.0
+  http: ^1.7.0
   # Internationalization
   intl: ^0.20.0
   # Preferences
