@@ -2509,7 +2509,7 @@ impl CircleManager {
                 ))
             }
         }
-        if !self.end_earlier_leave(rx, &group_id, Some(&via))? {
+        if !self.end_earlier_leave(rx, &group_id, &via)? {
             self.resolve_invitation(gift_wrap_id);
             crate::nostr::mls::acknowledge_outputs(rx, &self.host, &[via]);
             drop(self.persist_batch(rx, &events));
@@ -2552,20 +2552,19 @@ impl CircleManager {
     /// joined. `false`, with nothing ended, while MDK holds a request to
     /// leave, which no call of its own takes back for a circle that can be
     /// left, and while a press of Leave no session has taken stands that was
-    /// made after the accept of the Welcome `accept`, or, with none named, at
-    /// all: that leave goes on.
+    /// made after the accept of the Welcome `accept`: that leave goes on.
     fn end_earlier_leave(
         &self,
         rx: &Receive<'_>,
         group_id: &GroupId,
-        accept: Option<&MessageId>,
+        accept: &MessageId,
     ) -> Result<bool> {
         if rx
             .leave_in_progress(group_id)
             .map_err(|e| CircleError::from_session(map_mls_err(e)))?
             || self
                 .storage
-                .leave_pressed_after(group_id, accept.map(MessageId::as_slice))?
+                .leave_pressed_after(group_id, Some(accept.as_slice()))?
         {
             return Ok(false);
         }
@@ -2649,7 +2648,7 @@ impl CircleManager {
         let mut shown = Vec::with_capacity(offers.len());
         for offer in offers {
             if offer.welcomer.as_slice() == inviter.as_slice()
-                && !self.being_left(&rx, &offer.group_id)
+                && !self.being_left(&rx, &offer.group_id, gift_wrap_id)
             {
                 shown.push(offer);
             } else {
@@ -2717,7 +2716,9 @@ impl CircleManager {
         let Some(offer) = offers.into_iter().next() else {
             return Err(CircleError::RejoinConfirmationRequired);
         };
-        if offer.welcomer.as_slice() != inviter.as_slice() || self.being_left(rx, &offer.group_id) {
+        if offer.welcomer.as_slice() != inviter.as_slice()
+            || self.being_left(rx, &offer.group_id, gift_wrap_id)
+        {
             let _ = Self::decline_offer(rx, &offer);
             self.resolve_invitation(gift_wrap_id);
             return Err(CircleError::NeedsNewInvite);
@@ -2746,8 +2747,10 @@ impl CircleManager {
             Err(e) => return Err(CircleError::from_session(map_mls_err(e))),
         };
         // `being_left` read no leave above but one that may still wait for
-        // its hand-over.
-        self.end_earlier_leave(rx, &group_id, None)?;
+        // its hand-over, or was pressed before the accept. That accept was of
+        // the wrap held here, which `welcome_id` need not name.
+        let accepted = MessageId::new(gift_wrap_id.to_bytes().to_vec());
+        self.end_earlier_leave(rx, &group_id, &accepted)?;
         self.end_accepts(&group_id, Some(&offer.welcome_id))?;
         let (circle, membership) =
             Self::joined_circle_rows(&**rx, &group_id, Some(hex::encode(&inviter)))?;
@@ -2860,15 +2863,19 @@ impl CircleManager {
         Ok(offers)
     }
 
-    /// Whether a leave of the circle this device asked for is past taking
-    /// back: the row's leave mark, a press no session has taken, or MDK's own
-    /// request. One that still waits for its hand-over is not, and a later
-    /// accept ends it ([`Self::end_earlier_leave`]). A store that cannot say
-    /// reads as leaving.
-    fn being_left(&self, rx: &Receive<'_>, group_id: &GroupId) -> bool {
-        let waits = matches!(self.storage.leave_successor(group_id), Ok(Some(_)))
-            && matches!(self.storage.leave_pressed_after(group_id, None), Ok(false));
-        (!waits && !matches!(self.storage.has_leave_intent(group_id), Ok(false)))
+    /// Whether a leave of the circle this device asked for outlasts the answer
+    /// to the invitation `accepted`: the row's leave mark, MDK's own request,
+    /// or a press no session has taken that was made after that invitation was
+    /// last accepted. A leave that still waits for its hand-over does not, nor
+    /// does an earlier press ([`Self::end_earlier_leave`]). A store that cannot
+    /// say reads as leaving.
+    fn being_left(&self, rx: &Receive<'_>, group_id: &GroupId, accepted: &EventId) -> bool {
+        let waits = matches!(self.storage.leave_successor(group_id), Ok(Some(_)));
+        let pressed = self
+            .storage
+            .leave_pressed_after(group_id, Some(accepted.as_bytes()));
+        !matches!(pressed, Ok(false))
+            || (!waits && !matches!(self.storage.leave_is_marked(group_id), Ok(false)))
             || !matches!(rx.leave_in_progress(group_id), Ok(false))
     }
 
@@ -3286,7 +3293,7 @@ impl CircleManager {
                 .undo_unconsented_join(rx, group_id, &gift_wrap_id)
                 .is_ok();
         }
-        match self.end_earlier_leave(rx, group_id, Some(via_welcome)) {
+        match self.end_earlier_leave(rx, group_id, via_welcome) {
             Ok(true) => {}
             // The leave goes on, and the join is spent.
             Ok(false) => return self.end_accept(via_welcome),
@@ -5758,7 +5765,7 @@ impl CircleManager {
         for join in &owed {
             if self.consented(join)
                 && matches!(
-                    self.end_earlier_leave(rx, &join.group_id, Some(&join.via_welcome)),
+                    self.end_earlier_leave(rx, &join.group_id, &join.via_welcome),
                     Ok(false)
                 )
             {
@@ -17492,6 +17499,52 @@ mod receive_tests {
             assert!(!shares(&bob, &group).await);
             driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
             assert!(gone(&bob.manager, &group));
+        }
+    }
+
+    /// And the other way round: a replacement confirmed after a press that
+    /// never had the session ends the leave, one that waited for its hand-over
+    /// included, and whether or not the invitation was accepted before the
+    /// press as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejoin_confirmed_after_a_press_that_never_had_the_session_ends_the_leave() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for (left_before, accepted_before) in [(false, false), (false, true), (true, false)] {
+            let (alice, bob, relay, group) = pair().await;
+            if left_before {
+                bob.manager
+                    .storage
+                    .mark_leave_intent(&group, 1, Some(&alice.hex()))
+                    .expect("kept");
+            }
+            let (_removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+            handed(&bob, &wrap).await;
+            if accepted_before {
+                assert!(bob.manager.accept_invitation(&wrap.id).await.is_err());
+            }
+            let held = bob.manager.host().drive().await.expect("a hold");
+            {
+                let mut press = Box::pin(bob.manager.leave_circle_driven(&group, NOW_MS));
+                waits(&mut press).await;
+            }
+            drop(held);
+            let bob = restarted(bob);
+            handed(&bob, &wrap).await;
+
+            assert!(matches!(
+                bob.manager.accept_invitation(&wrap.id).await,
+                Err(CircleError::RejoinConfirmationRequired)
+            ));
+            let offers = bob.manager.rejoin_offers_for_invitation(&wrap.id).await;
+            let token = &offers.expect("the later choice is offered")[0].local_state_token;
+            let joined = bob.manager.confirm_group_rejoin(&wrap.id, token).await;
+            let _joined = joined.expect("joined");
+
+            assert_eq!(bob.manager.leave_intent_at(&group).expect("read"), None);
+            driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+            let bob = restarted(bob);
+            driven(&bob, NOW_MS + 2 * LEAVE_BOUND_MS).await;
+            assert!(stands(&bob, &group).await);
         }
     }
 
