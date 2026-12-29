@@ -373,10 +373,11 @@ impl OwnRelayBoard {
     /// which holds back its first `KeyPackage` (tracker
     /// `T-KP-FIRST-CLOCK`). Read from what each relay's cell already keeps.
     ///
-    /// The one place a clock verdict changes what Haven publishes. It gives
-    /// a relay no more than its refusal of the package would: with no relay
-    /// holding a list and one refusing it, the package waits, and the next
-    /// tick asks again.
+    /// The one place a clock verdict changes what Haven publishes. The
+    /// lists go to relays the package is not offered to, and their answers
+    /// count too: any relay that takes or serves a list lets the package go,
+    /// and a wait lasts no longer than the next pass of the lists unless
+    /// that pass finds the same.
     #[must_use]
     pub fn own_lists_refused_as_ahead(&self) -> bool {
         use DeviceClockComplaint::{Ahead, Unspecified};

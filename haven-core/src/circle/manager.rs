@@ -16012,13 +16012,8 @@ mod receive_tests {
     async fn lists_offered(device: &Device, relays: &[&ScriptedRelay]) {
         let urls: Vec<String> = relays.iter().map(|r| r.url().to_owned()).collect();
         let stamp = i64::try_from(device.wall.now().0).expect("a stamp");
-        let list = crate::relay::build_relay_list_event(
-            &device.keys,
-            RelayType::KeyPackage,
-            &urls,
-            Some(stamp),
-        )
-        .expect("a list");
+        let list = crate::relay::build_nip65_relay_list_event(&device.keys, &urls, Some(stamp))
+            .expect("a list");
         let board = device.manager.own_relay_board();
         let seen = board.generation(OwnKind::RelayList);
         let _offered = board
@@ -16188,6 +16183,10 @@ mod receive_tests {
         let (refresh, _) = schedule(&bob).await;
         bob.to(refresh.expect("a refresh time"));
         lists_offered(&bob, &[&own]).await;
+        assert!(
+            bob.manager.own_relay_board().own_lists_refused_as_ahead(),
+            "premise: a first package would wait",
+        );
 
         tick(&bob).await;
 

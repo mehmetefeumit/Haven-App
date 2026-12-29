@@ -265,8 +265,8 @@ pub fn classify_relay_rejection(reason: &str) -> Option<DeviceClockComplaint> {
 /// user-visible warning. It never changes what Haven signs, publishes, or
 /// stores. The one complaint that does change what is published holds back a
 /// first `KeyPackage`, and only while no relay has either own relay list
-/// (`OwnRelayBoard::own_lists_refused_as_ahead`): no more than those relays
-/// could do by refusing the package itself.
+/// (`OwnRelayBoard::own_lists_refused_as_ahead`). Each pass of the lists
+/// judges that afresh, and one relay that takes or serves a list ends it.
 #[must_use]
 pub fn classify_publish_outcome(
     any_accepted: bool,
