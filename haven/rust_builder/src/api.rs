@@ -2060,7 +2060,7 @@ fn member_key_packages(
         .map(|m| {
             let key_package_event: nostr::prelude::Event =
                 serde_json::from_str(&m.key_package_json)
-                    .map_err(|e| format!("Invalid key package JSON: {e}"))?;
+                    .map_err(|_| "Invalid key package JSON".to_string())?;
             if parsed_pubkey(&m.author_npub) != Some(key_package_event.pubkey) {
                 return Err("Key package author does not match the member".to_string());
             }
@@ -8760,8 +8760,8 @@ impl RelayManagerFfi {
         // opened with, so the secret is not used.
         drop(zeroize::Zeroizing::new(identity_secret_bytes));
         let members = member_key_packages(members)?;
-        let circle_type = CoreCircleType::parse(&circle_type)
-            .ok_or_else(|| format!("Invalid circle type: {circle_type}"))?;
+        let circle_type =
+            CoreCircleType::parse(&circle_type).ok_or_else(|| "Invalid circle type".to_string())?;
         let config = CoreCircleConfig::new(&name)
             .with_type(circle_type)
             .with_relays(relays);
@@ -26354,6 +26354,1222 @@ mod driver_real_ffi_tests {
 #[cfg(debug_assertions)] // the ws:// loopback + in-memory-keyring seams are debug-only
 #[path = "split_plane_invite_tests.rs"]
 mod split_plane_invite_tests;
+
+/// What the driven entries promise whatever the circle's state: a change is
+/// refused away from the foreground without the session, a leave asked for is
+/// recorded, every error is fixed text, and each core answer this surface has
+/// no word for crosses as the word documented for it. Real managers over the
+/// in-memory keyring and scripted loopback relays.
+#[cfg(test)]
+#[cfg(debug_assertions)] // the ws:// loopback + in-memory-keyring seams are debug-only
+mod driven_entries_tests {
+    use super::interim_ffi_mapping;
+    use super::maintenance_real_ffi_tests::{install_test_seams, secret_bytes, DataDir};
+    use super::{
+        hex_to_npub, ChangeNoteFfi, CircleManagerFfi, GroupId, LeaveStatusFfi, LocationMessage,
+        LocationPublishFfi, MemberKeyPackageFfi, PublishStatusFfi, RefusalFfi, RelayManagerFfi,
+        RepairKindFfi, SendHeldFfi, SkipReasonFfi,
+    };
+    use haven_core::circle::{CircleConfig, CircleManager as CoreCircleManager, CircleStorage};
+    use haven_core::nostr::mls::types::GroupIdExt as _;
+    use haven_core::nostr::mls::{ChangeNote, CommitNotes, StorageConfig};
+    use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use nostr::prelude::{Event, Keys, Kind};
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    /// `future`, run as far as it goes without waiting for anything.
+    fn polled<T>(future: &mut Pending<'_, T>) -> Poll<T> {
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// This device: its identity, its store and the bridge's manager over it.
+    struct Device {
+        keys: Keys,
+        dir: DataDir,
+        manager: CircleManagerFfi,
+    }
+
+    impl Device {
+        fn new(tag: &str) -> Self {
+            let keys = Keys::generate();
+            let dir = DataDir::new(tag);
+            let manager =
+                CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("a manager");
+            Self { keys, dir, manager }
+        }
+
+        /// The same store in a new process.
+        fn reopened(self) -> Self {
+            let Self { keys, dir, manager } = self;
+            drop(manager);
+            let manager =
+                CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("a manager");
+            Self { keys, dir, manager }
+        }
+
+        /// A circle of this device's on `relay`, with `members`.
+        async fn circle(
+            &self,
+            relay: &ScriptedRelay,
+            members: Vec<MemberKeyPackageFfi>,
+        ) -> Vec<u8> {
+            self.manager
+                .inner
+                .create_circle(
+                    &self.keys,
+                    super::member_key_packages(members).expect("the members"),
+                    &CircleConfig::new("Driven").with_relays([relay.url().to_owned()]),
+                )
+                .await
+                .expect("a circle")
+                .circle
+                .mls_group_id
+                .as_slice()
+                .to_vec()
+        }
+
+        /// The store the manager keeps its notes in, on a connection of its own.
+        fn notes(&self) -> CircleStorage {
+            let key = super::get_or_create_circle_db_key().expect("the store's key");
+            CircleStorage::new(
+                &Path::new(&self.dir.as_str()).join(haven_core::circle::CIRCLES_DB_FILENAME),
+                Some(&key),
+            )
+            .expect("the circle store")
+        }
+
+        fn leaving(&self, group: &[u8]) -> bool {
+            self.manager
+                .inner
+                .leave_intent_at(&GroupId::from_slice(group))
+                .expect("the leave intent is read")
+                .is_some()
+        }
+    }
+
+    /// Makes the session unable to delete a sent event's record (`on`), or able
+    /// to again. An open that finds a location's record it cannot delete does not
+    /// finish its pass over the store, and until it does the session gives no
+    /// hold.
+    fn keep_sent_records(dir: &DataDir, on: bool) {
+        let config = StorageConfig::new(Path::new(&dir.as_str()));
+        haven_core::nostr::mls::storage::set_engine_write_fault_for_test(
+            &config.database_path(),
+            &config.sqlcipher_key().expect("the session's key"),
+            haven_core::nostr::mls::storage::EngineWrite::FanoutDelete,
+            on,
+        )
+        .expect("the fault is set or cleared");
+    }
+
+    /// A location of `group` whose record stays in the store.
+    async fn leave_a_sent_record(relays: &RelayManagerFfi, device: &Device, group: &[u8]) {
+        keep_sent_records(&device.dir, true);
+        let _sent = relays
+            .seal_location_driven(&device.manager, group.to_vec(), &a_fix(), true)
+            .await;
+    }
+
+    /// Someone else, opened over a store of their own, with a key package whose
+    /// Welcome goes to `inbox`.
+    async fn invitee(
+        inbox: &ScriptedRelay,
+    ) -> (Keys, DataDir, CoreCircleManager, MemberKeyPackageFfi) {
+        let keys = Keys::generate();
+        let dir = DataDir::new("driven_invitee");
+        let manager = CoreCircleManager::new_unencrypted(Path::new(&dir.as_str()), &keys)
+            .expect("the invitee's manager");
+        let package = haven_core::relay::maintenance::build_kp_maintenance_events(
+            manager.host(),
+            &keys,
+            &[inbox.url().to_owned()],
+            None,
+            None,
+        )
+        .await
+        .expect("a key package")
+        .event;
+        let member = MemberKeyPackageFfi {
+            key_package_json: serde_json::to_string(&package).expect("json"),
+            inbox_relays: vec![inbox.url().to_owned()],
+            nip65_relays: Vec::new(),
+            nip65_write_relays: Vec::new(),
+            author_npub: hex_to_npub(&keys.public_key().to_hex()),
+        };
+        (keys, dir, manager, member)
+    }
+
+    fn again(member: &MemberKeyPackageFfi) -> MemberKeyPackageFfi {
+        MemberKeyPackageFfi {
+            key_package_json: member.key_package_json.clone(),
+            inbox_relays: member.inbox_relays.clone(),
+            nip65_relays: member.nip65_relays.clone(),
+            nip65_write_relays: member.nip65_write_relays.clone(),
+            author_npub: member.author_npub.clone(),
+        }
+    }
+
+    fn a_fix() -> LocationMessage {
+        LocationMessage {
+            inner: haven_core::location::LocationMessage::new(51.5, -0.12),
+        }
+    }
+
+    async fn relays() -> RelayManagerFfi {
+        RelayManagerFfi::new_instance()
+            .await
+            .expect("a relay manager")
+    }
+
+    /// How many group messages `relay` was handed.
+    fn group_messages(relay: &ScriptedRelay) -> usize {
+        relay
+            .published()
+            .iter()
+            .filter(|event| event.kind == Kind::Custom(445))
+            .count()
+    }
+
+    /// Every manager opened in the process gets the process's one latch on
+    /// background sends, so one end counts against every token read before it,
+    /// whichever session it was read for: a location that waited for its session
+    /// across the end is not sealed. One asked for afterwards is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_manager_opened_in_the_process_shares_one_sends_latch() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let (one, other) = (Device::new("latch_one"), Device::new("latch_other"));
+        let fix = a_fix();
+        let circles = [
+            (&one, one.circle(&relay, vec![]).await),
+            (&other, other.circle(&relay, vec![]).await),
+        ];
+        let sent_before = group_messages(&relay);
+
+        let mut holds = Vec::new();
+        let mut seals: Vec<Pending<'_, _>> = Vec::new();
+        for (device, group) in &circles {
+            holds.push(device.manager.inner.host().drive().await.expect("a hold"));
+            seals.push(Box::pin(relays.seal_location_driven(
+                &device.manager,
+                group.clone(),
+                &fix,
+                false,
+            )));
+        }
+        for seal in &mut seals {
+            assert!(
+                polled(seal).is_pending(),
+                "premise: it waits for the session"
+            );
+        }
+        super::sends_latch().end();
+        drop(holds);
+        for seal in seals {
+            let outcome = seal.await.expect("a stop is an answer, not an error");
+            assert!(
+                outcome.sealed.is_none(),
+                "a location was sealed after the end"
+            );
+            assert_eq!(outcome.held_by, Some(SendHeldFfi::Nothing));
+            assert_eq!(outcome.refusal, None);
+            assert!(!outcome.errored);
+        }
+        assert_eq!(group_messages(&relay), sent_before, "a location was sent");
+
+        for (device, group) in &circles {
+            let outcome = relays
+                .seal_location_driven(&device.manager, group.clone(), &fix, false)
+                .await
+                .expect("the seal");
+            assert!(
+                outcome.sealed.is_some(),
+                "an earlier end stopped a later send"
+            );
+        }
+        assert_eq!(group_messages(&relay), sent_before + circles.len());
+    }
+
+    /// A change is made only by the app in front of its user: asked for away
+    /// from the foreground, each is refused at once, typed, while another call
+    /// holds the session — it never asks for it. The same change in front waits
+    /// for the session. A leave is no such change: its press is recorded
+    /// wherever the app is by then (`a_press_of_leave_away_from_the_foreground…`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_change_is_refused_away_from_the_foreground_and_takes_no_hold() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("foreground_changes");
+        let (bob, _bob_dir, _bob, bob_member) = invitee(&relay).await;
+        let (_, _carol_dir, _carol, carol_member) = invitee(&relay).await;
+        let group = alice.circle(&relay, vec![bob_member]).await;
+        let circles = alice
+            .manager
+            .inner
+            .host()
+            .reading()
+            .await
+            .expect("a runtime")
+            .live_group_ids()
+            .expect("read")
+            .len();
+        let sent = relay.offers();
+
+        let held = alice.manager.inner.host().drive().await.expect("a hold");
+        let changes = |foreground: bool| -> Vec<(&str, Pending<'_, Option<RefusalFfi>>)> {
+            let (relays, alice, group) = (&relays, &alice, &group);
+            let bob = bob.public_key().to_hex();
+            let (carol, invited) = (again(&carol_member), again(&carol_member));
+            let on = vec![relay.url().to_owned()];
+            let moved = on.clone();
+            vec![
+                (
+                    "create",
+                    Box::pin(async move {
+                        relays
+                            .create_circle_driven(
+                                &alice.manager,
+                                secret_bytes(&alice.keys),
+                                vec![carol],
+                                "Another".to_owned(),
+                                None,
+                                "location_sharing".to_owned(),
+                                on,
+                                foreground,
+                            )
+                            .await
+                            .expect("an answer")
+                            .refusal
+                    }),
+                ),
+                (
+                    "invite",
+                    Box::pin(async move {
+                        relays
+                            .add_members_driven(
+                                &alice.manager,
+                                group.clone(),
+                                vec![invited],
+                                foreground,
+                            )
+                            .await
+                            .expect("an answer")
+                            .refusal
+                    }),
+                ),
+                (
+                    "removal",
+                    Box::pin({
+                        let bob = bob.clone();
+                        async move {
+                            relays
+                                .remove_members_driven(
+                                    &alice.manager,
+                                    group.clone(),
+                                    vec![bob],
+                                    foreground,
+                                )
+                                .await
+                                .expect("an answer")
+                                .refusal
+                        }
+                    }),
+                ),
+                (
+                    "relay change",
+                    Box::pin(async move {
+                        relays
+                            .update_circle_relays_driven(
+                                &alice.manager,
+                                group.clone(),
+                                moved,
+                                foreground,
+                            )
+                            .await
+                            .expect("an answer")
+                            .refusal
+                    }),
+                ),
+                (
+                    "hand-over",
+                    Box::pin(async move {
+                        relays
+                            .admin_handoff_driven(&alice.manager, group.clone(), bob, foreground)
+                            .await
+                            .expect("an answer")
+                            .refusal
+                    }),
+                ),
+                (
+                    "step-down",
+                    Box::pin(async move {
+                        relays
+                            .self_demote_driven(&alice.manager, group.clone(), foreground)
+                            .await
+                            .expect("an answer")
+                            .refusal
+                    }),
+                ),
+                (
+                    "repair",
+                    Box::pin(async move {
+                        relays
+                            .repair_rotation_driven(&alice.manager, group.clone(), foreground)
+                            .await
+                            .expect("an answer")
+                            .refusal
+                    }),
+                ),
+            ]
+        };
+        for (name, mut change) in changes(false) {
+            assert_eq!(
+                polled(&mut change),
+                Poll::Ready(Some(RefusalFfi::ForegroundOnly)),
+                "{name}: away from the foreground it was not refused at once",
+            );
+        }
+        for (name, mut change) in changes(true) {
+            assert!(
+                polled(&mut change).is_pending(),
+                "{name}: in front, it did not wait for the session",
+            );
+        }
+        drop(held);
+        assert_eq!(
+            alice
+                .manager
+                .inner
+                .host()
+                .reading()
+                .await
+                .expect("a runtime")
+                .live_group_ids()
+                .expect("read")
+                .len(),
+            circles
+        );
+        assert_eq!(relay.offers(), sent, "a refused change was sent");
+    }
+
+    /// Whatever a driven entry is handed or meets, its error is fixed text:
+    /// asked with two different sets of planted ids, relays, keys and events it
+    /// answers the same words, and none of what was planted is in any answer
+    /// (Security Rules 8 and 15).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_driven_error_string_is_fixed_text() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("fixed_text");
+        let (_, _dir, _bob, member) = invitee(&relay).await;
+        let circle = alice.circle(&relay, vec![]).await;
+
+        let mut told: Vec<Vec<(&str, String)>> = Vec::new();
+        for plant in ["51d3canary", "77e2canary"] {
+            let answers = driven_answers(&relays, &alice, &member, &circle, plant).await;
+            for (entry, answer) in &answers {
+                assert!(
+                    !answer.contains("canary") && !answer.contains(&hex::encode(plant)),
+                    "{entry}: an answer carries what it was handed",
+                );
+            }
+            told.push(answers);
+        }
+        let errors = |answers: &[(&str, String)]| {
+            answers
+                .iter()
+                .filter(|(_, answer)| answer.starts_with("Err("))
+                .count()
+        };
+        assert!(errors(&told[0]) >= 15, "premise: the plants are errors");
+        for (first, second) in told[0].iter().zip(&told[1]) {
+            assert_eq!(first, second, "an answer is not fixed text");
+        }
+    }
+
+    /// Every driven entry's answer, rendered, to inputs that carry `plant`.
+    async fn driven_answers(
+        relays: &RelayManagerFfi,
+        alice: &Device,
+        member: &MemberKeyPackageFfi,
+        circle: &[u8],
+        plant: &str,
+    ) -> Vec<(&'static str, String)> {
+        fn told<T, E: std::fmt::Debug>(
+            answer: Result<T, E>,
+            shown: impl FnOnce(T) -> String,
+        ) -> String {
+            match answer {
+                Ok(outcome) => format!("Ok({})", shown(outcome)),
+                Err(error) => format!("Err({error:?})"),
+            }
+        }
+        let manager = &alice.manager;
+        let unknown = plant.as_bytes().to_vec();
+        let url = format!("http://{plant}.example");
+        let quoted = format!("\"{plant}\"");
+        let unread = MemberKeyPackageFfi {
+            key_package_json: quoted.clone(),
+            ..again(member)
+        };
+        let field = MemberKeyPackageFfi {
+            key_package_json: format!("{{\"id\":\"{plant}\"}}"),
+            ..again(member)
+        };
+        let misnamed = MemberKeyPackageFfi {
+            author_npub: plant.to_owned(),
+            ..again(member)
+        };
+        let mut answers = Vec::new();
+        for (entry, members, kind, on) in [
+            (
+                "create: package",
+                vec![unread],
+                "location_sharing",
+                relays_of(&url),
+            ),
+            (
+                "create: field",
+                vec![field],
+                "location_sharing",
+                relays_of(&url),
+            ),
+            (
+                "create: author",
+                vec![misnamed],
+                "location_sharing",
+                relays_of(&url),
+            ),
+            ("create: type", vec![], plant, relays_of(&url)),
+            ("create: relay", vec![], "location_sharing", relays_of(&url)),
+        ] {
+            let created = relays
+                .create_circle_driven(
+                    manager,
+                    secret_bytes(&alice.keys),
+                    members,
+                    "Named".to_owned(),
+                    None,
+                    kind.to_owned(),
+                    on,
+                    true,
+                )
+                .await;
+            answers.push((
+                entry,
+                told(created, |outcome| format!("{:?}", outcome.refusal)),
+            ));
+        }
+        for (entry, group) in [("known", circle.to_vec()), ("unknown", unknown.clone())] {
+            let added = relays
+                .add_members_driven(manager, unknown.clone(), vec![again(member)], true)
+                .await;
+            answers.push(("invite", told(added, |outcome| format!("{outcome:?}"))));
+            for who in [plant.to_owned(), Keys::generate().public_key().to_hex()] {
+                let removed = relays
+                    .remove_members_driven(manager, group.clone(), vec![who.clone()], true)
+                    .await;
+                answers.push(("removal", told(removed, |outcome| format!("{outcome:?}"))));
+                let handed = relays
+                    .admin_handoff_driven(manager, group.clone(), who, true)
+                    .await;
+                answers.push(("hand-over", told(handed, |outcome| format!("{outcome:?}"))));
+            }
+            let moved = relays
+                .update_circle_relays_driven(manager, group.clone(), relays_of(&url), true)
+                .await;
+            answers.push(("relays", told(moved, |outcome| format!("{outcome:?}"))));
+            let recovery = relays.circle_recovery(manager, group, true).await;
+            answers.push((entry, told(recovery, |cause| format!("{cause:?}"))));
+        }
+        let demoted = relays
+            .self_demote_driven(manager, unknown.clone(), true)
+            .await;
+        answers.push(("step-down", told(demoted, |outcome| format!("{outcome:?}"))));
+        let repaired = relays
+            .repair_rotation_driven(manager, unknown.clone(), true)
+            .await;
+        answers.push((
+            "repair",
+            told(repaired, |outcome| format!("{:?}", outcome.kind)),
+        ));
+        let ingested = relays.ingest_driven(manager, quoted, true).await;
+        answers.push(("ingest", told(ingested, |outcome| format!("{outcome:?}"))));
+        let sealed = relays
+            .seal_location_driven(manager, unknown.clone(), &a_fix(), true)
+            .await;
+        answers.push(("seal", told(sealed, |outcome| format!("{outcome:?}"))));
+        let left = relays.leave_driven(manager, unknown.clone(), true).await;
+        answers.push(("leave", told(left, |outcome| format!("{outcome:?}"))));
+        let carried = relays
+            .resume_leave_driven(manager, unknown.clone(), true)
+            .await;
+        answers.push(("carry-on", told(carried, |outcome| format!("{outcome:?}"))));
+        let proposed = manager.propose_leave(unknown.clone()).await;
+        answers.push((
+            "propose",
+            told(proposed, |proposal| format!("{proposal:?}")),
+        ));
+        let completed = manager.complete_leave(unknown.clone()).await;
+        answers.push(("complete", told(completed, |()| String::new())));
+        let abandoned = manager.abandon_circle_local_only(unknown).await;
+        answers.push(("abandon", told(abandoned, |()| String::new())));
+        answers
+    }
+
+    fn relays_of(url: &str) -> Vec<String> {
+        vec![url.to_owned()]
+    }
+
+    /// A received event is shown to be its author's before the session is asked
+    /// for: one whose content or id is not what its author signed is refused
+    /// while another call holds the session. The event as signed waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forged_event_handed_to_ingest_is_refused_before_any_hold() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        let alice = Device::new("forged_ingest");
+        let signed = |content: &str| -> Event {
+            use nostr::prelude::FinalizeEvent as _;
+            nostr::prelude::EventBuilder::new(Kind::Custom(445), content)
+                .finalize(&Keys::generate())
+                .expect("signed")
+        };
+        let (genuine, another) = (signed("sealed"), signed("other"));
+        let forged = |field: &str, from: &Event| {
+            let mut json = serde_json::to_value(&genuine).expect("json");
+            json[field] = serde_json::to_value(from).expect("json")[field].clone();
+            json.to_string()
+        };
+
+        let held = alice.manager.inner.host().drive().await.expect("a hold");
+        for field in ["content", "id", "sig", "pubkey"] {
+            let mut ingest: Pending<'_, _> =
+                Box::pin(relays.ingest_driven(&alice.manager, forged(field, &another), true));
+            assert!(
+                matches!(polled(&mut ingest), Poll::Ready(Err(_))),
+                "an event with another's {field} was not refused at once",
+            );
+        }
+        let mut ingest: Pending<'_, _> =
+            Box::pin(relays.ingest_driven(&alice.manager, genuine.as_json(), true));
+        assert!(
+            polled(&mut ingest).is_pending(),
+            "premise: the hold is taken"
+        );
+        drop(held);
+        ingest.await.expect("an event of no circle is an answer");
+    }
+
+    /// A relay's words about a location it refused never cross: the seal and the
+    /// send answer in variants, and no rendering of either holds the text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ok_false_reason_never_crosses_the_ffi() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("relay_words");
+        let group = alice.circle(&relay, vec![]).await;
+        relay.on_publish(|_| Verdict::Refuse("blocked: relay-authored canary 51d3".to_owned()));
+        let offered = relay.offers();
+
+        let outcome = relays
+            .seal_location_driven(&alice.manager, group.clone(), &a_fix(), true)
+            .await
+            .expect("the seal");
+        let sealed = outcome.sealed.as_ref().expect("a location sealed");
+        assert_eq!(relay.offers(), offered + 1, "premise: the relay was asked");
+        let published = relays.publish_location_driven(&alice.manager, sealed).await;
+        assert_eq!(published, LocationPublishFfi::Refused);
+        let changed = relays
+            .update_circle_relays_driven(
+                &alice.manager,
+                group,
+                vec![relay.url().to_owned(), "wss://other.example".to_owned()],
+                true,
+            )
+            .await;
+        for rendered in [
+            format!("{outcome:?}"),
+            format!("{sealed:?}"),
+            format!("{published:?}"),
+            format!("{changed:?}"),
+        ] {
+            assert!(
+                !rendered.contains("51d3") && !rendered.contains("blocked"),
+                "a relay's words crossed the bridge",
+            );
+        }
+    }
+
+    /// While no hold of the session is to be had, a change, a seal and an ingest
+    /// each say so typed, and a drive says it ended on an error and when to ask
+    /// again: nothing reads as done, and nothing as failed for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_that_gives_no_hold_is_answered_typed_by_every_entry() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("no_hold");
+        let group = alice.circle(&relay, vec![]).await;
+        leave_a_sent_record(&relays, &alice, &group).await;
+        let alice = alice.reopened();
+        let sent = relay.offers();
+
+        let sealed = relays
+            .seal_location_driven(&alice.manager, group.clone(), &a_fix(), true)
+            .await
+            .expect("typed");
+        assert!(sealed.sealed.is_none());
+        assert_eq!(sealed.refusal, Some(RefusalFfi::EngineHeld));
+        let demoted = relays
+            .self_demote_driven(&alice.manager, group.clone(), true)
+            .await
+            .expect("typed");
+        assert_eq!(
+            (demoted.status, demoted.refusal),
+            (PublishStatusFfi::Refused, Some(RefusalFfi::EngineHeld)),
+        );
+        for foreground in [true, false] {
+            let drive = relays.resume_driven(&alice.manager, foreground).await;
+            assert!(drive.errored);
+            assert_eq!(drive.retry_after_ms, Some(5_000));
+            assert!(drive.withdrawn.is_empty() && drive.requeued.is_empty());
+        }
+        assert_eq!(relay.offers(), sent);
+
+        keep_sent_records(&alice.dir, false);
+        let drive = relays.resume_driven(&alice.manager, true).await;
+        assert!(!drive.errored, "the session did not come back by itself");
+    }
+
+    /// The user's press is recorded wherever the app is by the time it reaches
+    /// Rust, and is answered as a leave under way, never as an error or as
+    /// refused for the foreground. Whatever the relay says, the leave stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_press_of_leave_away_from_the_foreground_is_recorded_and_answered_as_a_leave() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        for relay_answers in [true, false] {
+            let relay = ScriptedRelay::start();
+            let relays = relays().await;
+            let alice = Device::new("press_away");
+            let (_, _dir, _bob, member) = invitee(&relay).await;
+            let group = alice.circle(&relay, vec![member]).await;
+            assert!(!alice.leaving(&group), "premise: no leave stands");
+            if !relay_answers {
+                relay.on_publish(|_| Verdict::HangUp);
+            }
+
+            let pressed = relays
+                .leave_driven(&alice.manager, group.clone(), false)
+                .await
+                .expect("a press is never an error once it is recorded");
+
+            assert!(
+                matches!(
+                    pressed.status,
+                    LeaveStatusFfi::Proposed | LeaveStatusFfi::Pending
+                ),
+                "{:?}",
+                pressed.status
+            );
+            assert!(alice.leaving(&group), "the press was not recorded");
+            let sealed = relays
+                .seal_location_driven(&alice.manager, group, &a_fix(), true)
+                .await
+                .expect("typed");
+            assert_eq!(sealed.held_by, Some(SendHeldFfi::Leaving));
+        }
+    }
+
+    /// Alone in the circle, a press away from the foreground ends it there and
+    /// then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_press_of_leave_alone_in_the_circle_ends_it_wherever_the_app_is() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("press_alone");
+        let group = alice.circle(&relay, vec![]).await;
+
+        let pressed = relays
+            .leave_driven(&alice.manager, group.clone(), false)
+            .await
+            .expect("the leave");
+
+        assert_eq!(pressed.status, LeaveStatusFfi::Completed);
+        assert!(!alice.leaving(&group));
+        assert!(alice
+            .manager
+            .inner
+            .get_circle(&GroupId::from_slice(&group))
+            .expect("read")
+            .is_none());
+    }
+
+    /// A press that could record nothing is an error, so the user asks again; a
+    /// carry-on that could not have the session is an error where no leave
+    /// stands and says so typed where one does. The leave stands throughout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leave_call_without_the_session_errs_unless_a_leave_stands() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        for stands in [false, true] {
+            relay.on_publish(|_| Verdict::Keep);
+            let alice = Device::new("leave_no_hold");
+            let (_, _dir, _bob, member) = invitee(&relay).await;
+            let group = alice.circle(&relay, vec![member]).await;
+            leave_a_sent_record(&relays, &alice, &group).await;
+            if stands {
+                relay.on_publish(|_| Verdict::HangUp);
+                relays
+                    .leave_driven(&alice.manager, group.clone(), true)
+                    .await
+                    .expect("the press");
+            }
+            assert_eq!(alice.leaving(&group), stands, "premise");
+            let alice = alice.reopened();
+
+            for foreground in [true, false] {
+                let carried = relays
+                    .resume_leave_driven(&alice.manager, group.clone(), foreground)
+                    .await;
+                let pressed = relays
+                    .leave_driven(&alice.manager, group.clone(), foreground)
+                    .await;
+                if stands {
+                    assert_eq!(carried.expect("typed").status, LeaveStatusFfi::EngineHeld);
+                    assert_eq!(pressed.expect("typed").status, LeaveStatusFfi::Pending);
+                } else {
+                    assert!(
+                        carried.is_err(),
+                        "a leave nobody asked for was answered as one to wait for",
+                    );
+                    assert!(
+                        pressed.is_err(),
+                        "a press nothing recorded was answered as a leave",
+                    );
+                }
+                assert_eq!(alice.leaving(&group), stands);
+            }
+        }
+    }
+
+    /// Away from the foreground a standing leave whose hand-over no relay took
+    /// is not carried on: the call says it waits for the foreground, asks no
+    /// relay anything and keeps the leave, and the next one in front goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leave_step_still_to_be_made_waits_for_the_foreground_and_stands() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("carry_on_away");
+        let (_, _dir, _bob, member) = invitee(&relay).await;
+        let group = alice.circle(&relay, vec![member]).await;
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        relays
+            .leave_driven(&alice.manager, group.clone(), true)
+            .await
+            .expect("the press");
+        assert!(alice.leaving(&group), "premise: the leave stands");
+        let alice = alice.reopened();
+        relay.on_publish(|_| Verdict::Keep);
+        let offered = relay.offers();
+
+        let carried = relays
+            .resume_leave_driven(&alice.manager, group.clone(), false)
+            .await
+            .expect("typed");
+        assert_eq!(carried.status, LeaveStatusFfi::ForegroundOnly);
+        assert!(alice.leaving(&group), "the leave was dropped");
+        let _drive = relays.resume_driven(&alice.manager, false).await;
+        assert_eq!(relay.offers(), offered, "a step was made in the background");
+        assert!(alice.leaving(&group), "the leave was dropped");
+
+        let carried = relays
+            .resume_leave_driven(&alice.manager, group.clone(), true)
+            .await
+            .expect("typed");
+        assert_ne!(carried.status, LeaveStatusFfi::ForegroundOnly);
+    }
+
+    /// The two leave entries the driven one replaced: a leave is never proposed
+    /// for Dart to send, and an unfinished one is an error that leaves it
+    /// standing, never a success.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_older_leave_entries_never_say_a_leave_ended_that_did_not() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let alice = Device::new("older_leave");
+        let (_, _dir, _bob, member) = invitee(&relay).await;
+        let shared = alice.circle(&relay, vec![member]).await;
+        let (alone, alone_too) = (
+            alice.circle(&relay, vec![]).await,
+            alice.circle(&relay, vec![]).await,
+        );
+
+        assert!(alice.manager.propose_leave(shared.clone()).await.is_err());
+        assert!(
+            !alice.leaving(&shared),
+            "a proposal nobody made was recorded"
+        );
+
+        assert!(alice.manager.complete_leave(shared.clone()).await.is_err());
+        assert!(
+            alice.leaving(&shared),
+            "the leave asked for was not recorded"
+        );
+
+        alice.manager.complete_leave(alone).await.expect("it ended");
+        alice
+            .manager
+            .abandon_circle_local_only(alone_too)
+            .await
+            .expect("it ended");
+        assert_eq!(
+            alice.manager.inner.get_circles().expect("the list").len(),
+            1
+        );
+    }
+
+    /// Whether a change's invitee is owed another invite, read from the notes
+    /// around it: said when the note arrives during the invite, and not when it
+    /// stood before, which the circle's own notice tells.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_invite_says_it_is_owed_again_only_when_it_became_so() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        for note in [ChangeNote::ReinviteOwed, ChangeNote::WelcomeTooLarge] {
+            let alice = Device::new("reinvite_owed");
+            let group = alice.circle(&relay, vec![]).await;
+            let notes = alice.notes();
+            for stood_before in [false, true] {
+                let (_, _dir, _member, member) = invitee(&relay).await;
+                let held = alice.manager.inner.host().drive().await.expect("a hold");
+                let mut invite: Pending<'_, _> = Box::pin(relays.add_members_driven(
+                    &alice.manager,
+                    group.clone(),
+                    vec![member],
+                    true,
+                ));
+                assert!(polled(&mut invite).is_pending(), "premise: it waits");
+                assert!(notes.note(&GroupId::from_slice(&group), note));
+                drop(held);
+                let added = invite.await.expect("the invite");
+                assert_eq!(added.status, PublishStatusFfi::Confirmed);
+                assert_eq!(added.reinvite_owed, !stood_before, "{note:?}");
+            }
+            assert_eq!(
+                alice.manager.change_notice(group).notes(),
+                [ChangeNoteFfi::ReinviteOwed],
+                "{note:?}",
+            );
+        }
+    }
+
+    /// A dismissal that cannot have the session in the time the caller's thread
+    /// is given is answered "not yet", is made all the same once the session is
+    /// free, and the notice read next no longer has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dismissal_that_outlasts_the_wait_is_still_made() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let alice = Device::new("late_dismissal");
+        let group = alice.circle(&relay, vec![]).await;
+        assert!(alice
+            .notes()
+            .note(&GroupId::from_slice(&group), ChangeNote::ChangeUndone));
+        let shown = alice.manager.change_notice(group.clone());
+        assert_eq!(shown.notes(), [ChangeNoteFfi::ChangeUndone]);
+
+        let held = alice.manager.inner.host().drive().await.expect("a hold");
+        let owners = Arc::strong_count(&alice.manager.inner);
+        // A dismissal owns the manager until it has ended, made or given up: its
+        // share going back is the end, whenever it is scheduled. The first still
+        // stands after the whole of the second one's wait.
+        for asked in [1, 2] {
+            assert!(
+                !alice.manager.acknowledge_shown_notice(&shown),
+                "a dismissal that was not made was answered as made",
+            );
+            assert_eq!(
+                Arc::strong_count(&alice.manager.inner),
+                owners + asked,
+                "a dismissal was given up",
+            );
+        }
+        assert_eq!(
+            alice.manager.change_notice(group.clone()).notes(),
+            [ChangeNoteFfi::ChangeUndone],
+        );
+        drop(held);
+        while Arc::strong_count(&alice.manager.inner) > owners {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            alice.manager.change_notice(group).notes().is_empty(),
+            "the dismissal was lost",
+        );
+    }
+
+    /// A dismissal is of what was shown: one a later note superseded drops
+    /// nothing, and the notice read next shows it all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dismissal_never_drops_a_note_that_was_not_shown() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let alice = Device::new("superseded_notice");
+        let group = alice.circle(&relay, vec![]).await;
+        let (id, notes) = (GroupId::from_slice(&group), alice.notes());
+        assert!(notes.note(&id, ChangeNote::ChangeUndone));
+        let shown = alice.manager.change_notice(group.clone());
+        assert!(notes.note(&id, ChangeNote::RemovalUndone));
+
+        let before = Arc::strong_count(&alice.manager.inner);
+        assert!(!alice.manager.acknowledge_shown_notice(&shown));
+        while Arc::strong_count(&alice.manager.inner) > before {
+            tokio::task::yield_now().await;
+        }
+
+        let notes = alice.manager.change_notice(group).notes();
+        assert!(
+            notes.contains(&ChangeNoteFfi::ChangeUndone)
+                && notes.contains(&ChangeNoteFfi::RemovalUndone)
+        );
+    }
+
+    /// Whom an unmade removal named cannot be read for a circle the engine does
+    /// not list: an error of fixed text, never an empty list, which would hide a
+    /// member the user tried to remove.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unmade_removal_that_cannot_be_read_is_an_error_not_nobody() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let alice = Device::new("unmade_unread");
+        let unlisted = vec![0x51; 16];
+        assert_eq!(
+            alice.manager.unmade_removal_members(unlisted.clone()),
+            Ok(Vec::new()),
+        );
+        assert!(alice.notes().note(
+            &GroupId::from_slice(&unlisted),
+            ChangeNote::QueuedRemovalDropped,
+        ));
+        let error = alice
+            .manager
+            .unmade_removal_members(unlisted.clone())
+            .expect_err("an unread removal read as nobody");
+        assert!(!error.contains(&hex::encode(unlisted)));
+    }
+
+    /// A Welcome withdrawn because its invitee was removed before any relay took
+    /// it is over: the circle has no cause to show, no notice and no re-invite
+    /// for it, and the drives after it end without an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_withdrawn_welcome_is_told_neither_as_unsent_nor_as_failed() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let relays = relays().await;
+        let alice = Device::new("withdrawn_welcome");
+        let (bob, _dir, _bob, member) = invitee(&inbox).await;
+        let group = alice.circle(&relay, vec![]).await;
+        inbox.on_publish(|_| Verdict::HangUp);
+        let added = relays
+            .add_members_driven(&alice.manager, group.clone(), vec![member], true)
+            .await
+            .expect("the invite");
+        assert_eq!(
+            (added.status, added.welcomes_delivered, added.welcomes_total),
+            (PublishStatusFfi::Confirmed, 0, 1),
+            "premise: the Welcome is owed",
+        );
+
+        let removed = relays
+            .remove_members_driven(
+                &alice.manager,
+                group.clone(),
+                vec![bob.public_key().to_hex()],
+                true,
+            )
+            .await
+            .expect("the removal");
+        assert_eq!(
+            (
+                removed.status,
+                removed.welcomes_delivered,
+                removed.welcomes_total,
+                removed.reinvite_owed,
+            ),
+            (PublishStatusFfi::Confirmed, 0, 0, false),
+        );
+        inbox.on_publish(|_| Verdict::Keep);
+        let offered = inbox.offers();
+        let driven = relays.reinvite_driven(&alice.manager, true).await;
+        assert!(driven.reinvites.is_empty() && !driven.drive.errored);
+        assert_eq!(inbox.offers(), offered, "a withdrawn Welcome was sent");
+        assert_eq!(
+            relays
+                .circle_recovery(&alice.manager, group.clone(), true)
+                .await,
+            Ok(None),
+        );
+        assert!(alice.manager.change_notice(group).notes().is_empty());
+    }
+
+    /// The secret two entries still take is dropped unused: with none at all a
+    /// circle is created and a key package maintained, both as the identity the
+    /// session was opened with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_unused_identity_secret_decides_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("unused_secret");
+        let created = relays
+            .create_circle_driven(
+                &alice.manager,
+                Vec::new(),
+                Vec::new(),
+                "Alone".to_owned(),
+                None,
+                "location_sharing".to_owned(),
+                vec![relay.url().to_owned()],
+                true,
+            )
+            .await
+            .expect("the create");
+        let group = created.circle.expect("a circle").mls_group_id;
+        let members = alice
+            .manager
+            .inner
+            .get_members(&GroupId::from_slice(&group))
+            .expect("the roster");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pubkey, alice.keys.public_key().to_hex());
+
+        alice
+            .manager
+            .add_user_relay(relay.url().to_owned(), super::RelayTypeFfi::Nip65)
+            .await
+            .expect("an own relay");
+        relays
+            .maintain_key_package(&alice.manager, Vec::new())
+            .await
+            .expect("the tick");
+        let packages: Vec<_> = relay
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::Custom(30_443))
+            .collect();
+        assert!(!packages.is_empty(), "no key package was published");
+        assert!(packages
+            .iter()
+            .all(|event| event.pubkey == alice.keys.public_key()));
+    }
+
+    /// A repair MDK will make in a later pass is told as deferred, never as
+    /// made, and a gate's refusal as its reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scheduled_repair_is_told_as_deferred_and_a_gated_one_as_skipped() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("repair_words");
+        let group = alice.circle(&relay, vec![]).await;
+        let nostr_group_id = alice
+            .manager
+            .inner
+            .get_circle(&GroupId::from_slice(&group))
+            .expect("read")
+            .expect("the circle")
+            .circle
+            .nostr_group_id;
+
+        let scheduled = relays
+            .repair_rotation_driven(&alice.manager, group.clone(), true)
+            .await
+            .expect("the repair");
+        assert_eq!(scheduled.kind, RepairKindFfi::Deferred);
+        assert!(scheduled.rotated.is_none() && scheduled.skipped.is_none());
+        assert_eq!((scheduled.held_by, scheduled.refusal), (None, None));
+
+        alice
+            .notes()
+            .note_epoch_change_seen(&nostr_group_id, i64::MAX / 2)
+            .expect("the epoch's age is written");
+        let skipped = relays
+            .repair_rotation_driven(&alice.manager, group, true)
+            .await
+            .expect("the repair");
+        assert_eq!(skipped.kind, RepairKindFfi::Skipped);
+        assert_eq!(skipped.skipped, Some(SkipReasonFfi::RecentEpochChange));
+    }
+
+    /// Each core answer this surface has no word for, and the word it crosses
+    /// as until it has one. Every arm of the interim mapping is here.
+    #[test]
+    fn each_core_word_the_bridge_lacks_crosses_as_the_one_documented_for_it() {
+        use super::RecoveryCauseFfi;
+        use haven_core::relay::fanout::RecoveryCause;
+
+        assert_eq!(
+            RecoveryCauseFfi::from(RecoveryCause::RelaysRequireAuth),
+            RecoveryCauseFfi::AwaitingRelays,
+        );
+        assert_eq!(
+            RecoveryCauseFfi::from(RecoveryCause::Reinitialized),
+            RecoveryCauseFfi::Disbanded,
+        );
+        assert_eq!(
+            ChangeNoteFfi::from(ChangeNote::WelcomeTooLarge),
+            ChangeNoteFfi::ReinviteOwed,
+        );
+        assert_eq!(interim_ffi_mapping::SEAL_STOPPED, SendHeldFfi::Nothing);
+        assert_eq!(
+            interim_ffi_mapping::REPAIR_SCHEDULED,
+            RepairKindFfi::Deferred,
+        );
+        for window in [None, Some(std::time::Duration::from_secs(7))] {
+            let sends = interim_ffi_mapping::background_sends(window);
+            assert!(
+                !sends.permitted,
+                "a background send of a change was permitted"
+            );
+            assert_eq!(sends.window, window);
+        }
+    }
+}
 
 #[cfg(test)]
 mod publish_event_ffi_tests {
