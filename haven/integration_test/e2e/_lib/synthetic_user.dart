@@ -63,6 +63,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
 
+import 'driven_leave.dart';
 import 'driven_location.dart';
 import 'test_relay.dart';
 import 'test_user.dart';
@@ -838,75 +839,26 @@ class SyntheticUser {
   // Phase D — leave the circle (non-admin path only)
   // ===========================================================================
 
-  /// Drives the non-admin leave flow:
-  ///   1. `planLeave` confirms this peer is `LeavePlanKindFfi.nonAdmin`
-  ///   2. `proposeLeave` produces the SelfRemove commit
-  ///   3. publish the commit to [relay]
-  ///   4. `completeLeave` advances local MDK state
+  /// Leaves [circle] as a member who is no admin, through this peer's fanout
+  /// driver: the product's driven leave, sent to the circle's relays. Returns
+  /// once a relay holds the proposal; a remaining member commits it.
   ///
-  /// Throws if `planLeave` produces any other variant — the synthetic
-  /// peer is expected to be non-admin in the residual two-member group
-  /// (admin status moved to the lex-smallest non-self member when
-  /// Alice left via UI).
-  Future<void> leaveAsNonAdmin({
-    required CircleWithMembersFfi circle,
-    required TestRelay relay,
-  }) async {
-    final plan = await user.circleManager.planLeave(
-      mlsGroupId: circle.circle.mlsGroupId,
-      selfPubkeyHex: pubkeyHex,
-    );
-    debugPrint(
-      '[SyntheticUser:$role] planLeave → ${plan.kind.name}',
-    );
-    // Exhaustive switch with explicit arms per LeavePlanKindFfi
-    // variant. Future variants added to `haven-core`'s LeavePlan
-    // surface compile cleanly here (no exhaustiveness enforcement
-    // because FRB generates plain enums) but throw a named
-    // diagnostic at runtime, making the failure message actionable
-    // when the test invariant changes.
-    switch (plan.kind) {
-      case LeavePlanKindFfi.nonAdmin:
-        break; // expected path — fall through to the propose+publish steps
-      case LeavePlanKindFfi.adminHandoff:
-      case LeavePlanKindFfi.adminDemote:
-      case LeavePlanKindFfi.abandon:
-      case LeavePlanKindFfi.orphanLocalOnly:
-        throw StateError(
-          '[SyntheticUser:$role] leaveAsNonAdmin invoked but planLeave '
-          'returned ${plan.kind.name}. Test invariant violated: this '
-          'synthetic peer should not be admin (or sole-remaining / '
-          'orphaned) in the residual group.',
-        );
-    }
-
-    // `propose_leave` returns a bare SelfRemove *proposal* event JSON — a
-    // remaining member commits it later (RFC 9420 §12.1.2), so there is no
-    // `PendingStateRef` here to confirm or roll back on publish failure.
-    final proposalEventJson = await user.circleManager.proposeLeave(
-      mlsGroupId: circle.circle.mlsGroupId,
-    );
-    // A fresh peer's first leave is always a new proposal; `null` (already
-    // requested this epoch) would mean the scenario left it twice.
-    if (proposalEventJson == null) {
+  /// Throws if this peer is an admin: the driver would hand the circle over or
+  /// step down first, which is more epochs than the scenario asserts.
+  Future<void> leaveAsNonAdmin({required CircleWithMembersFfi circle}) async {
+    final members = await getMembers(circle.circle.mlsGroupId);
+    final self = pubkeyHex.toLowerCase();
+    if (members.any((m) => m.isAdmin && m.pubkey.toLowerCase() == self)) {
       throw StateError(
-        '[SyntheticUser:$role] leaveAsNonAdmin: leave already requested',
+        '[SyntheticUser:$role] leaveAsNonAdmin invoked by an admin',
       );
     }
-    final (accepted, _) = await relay.publishAndAwaitOk(proposalEventJson);
-    if (!accepted) {
-      // Never the relay's OK reason text (remote-authored prose, Security
-      // Rule 15) — the boolean rejection is the whole diagnostic here.
-      throw StateError(
-        '[SyntheticUser:$role] relay rejected SelfRemove',
-      );
-    }
-    await user.circleManager.completeLeave(
+    await proposeLeaveForTest(
+      relay: await _driverPool(),
+      circle: user.circleManager,
       mlsGroupId: circle.circle.mlsGroupId,
     );
-    debugPrint(
-      '[SyntheticUser:$role] leaveAsNonAdmin complete',
-    );
+    debugPrint('[SyntheticUser:$role] leaveAsNonAdmin complete');
   }
 
   /// Removes [memberPubkeyHexes] from [circle] as an admin, through this

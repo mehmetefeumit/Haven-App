@@ -852,7 +852,8 @@ admin's Leave CTA is enabled and carries no caveat copy.
 * `haven/integration_test/circle_admin_leave_ghost_test.dart` — the 2-admin variant is
   restored, so the `AdminCannotSelfRemove` tripwire again rules out the
   "a second admin lets you bypass self-demote" loophole rather than being confounded by
-  admin-depletion.
+  admin-depletion. (Superseded 2026-12-29: the raw proposal has no FFI any more, so the test
+  now proves the driven leave instead: a sole admin's leave hands the circle over first.)
 * `haven/integration_test/e2e/e2e_combined.dart` PHASE 5 — unchanged; it always encoded the
   correct behaviour (3 commits: AdminHandoff → SelfDemote → SelfRemove, epoch +3) and was
   the CI lane failing against the stubs.

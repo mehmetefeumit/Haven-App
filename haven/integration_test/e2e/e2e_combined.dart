@@ -36,8 +36,8 @@
 ///   `signKeyPackageEvent` + relay publish; `create_circle` +
 ///   gift-wrap delivery; `process_gift_wrapped_invitation` +
 ///   `accept_invitation`; `encrypt_location` + relay publish +
-///   `decrypt_location`; `plan_leave` + `propose_admin_handoff` +
-///   `propose_self_demote` + `propose_leave` + `complete_leave`.
+///   `decrypt_location`; `leave_driven`, as a sole admin and as a member
+///   who is no admin.
 /// - Production providers and services on Alice's side:
 ///   `locationPublisherProvider`, `memberLocationsProvider`,
 ///   `evolutionPollerProvider`, `circlesProvider` (asserted after
@@ -141,7 +141,7 @@
 /// - `LeavePlan::AdminHandoff`'s `propose_admin_handoff` or
 ///   `propose_self_demote` — Alice's leave fails at MDK's admin gate;
 ///   Bob/Carol's residual-state assertion (`adminCount == 1`) fails.
-/// - `LeavePlan::NonAdmin` — non-admin's `leaveAsNonAdmin` throws or
+/// - `leave_driven` for a non-admin — `leaveAsNonAdmin` throws or
 ///   the admin's drain never sees the SelfRemove.
 library;
 
@@ -1208,9 +1208,8 @@ void main() {
         );
 
         // Assert the admin's epoch advanced by exactly 1 after the
-        // non-admin's SelfRemove commit was applied. The non-admin's
-        // proposeLeave + completeLeave is one MLS commit, so the admin
-        // advances by exactly 1 when they apply it.
+        // non-admin's leave: the leaver only proposes, and the
+        // admin's commit of that proposal is one MLS commit.
         final adminEpochAfterLeave =
             await phase6.admin.currentEpoch(
               phase6.adminResidual.circle.mlsGroupId,
@@ -2633,7 +2632,7 @@ void main() {
 
           // Bob leaves as a non-admin (publishes a SelfRemove). Alice's engine
           // must converge it (auto-commit / REV-1 backstop) and evict Bob.
-          await bob.leaveAsNonAdmin(circle: bobCircle, relay: m11Relay);
+          await bob.leaveAsNonAdmin(circle: bobCircle);
           await _m11PumpUntilRosterDrops(
             tester,
             container,
@@ -5877,10 +5876,7 @@ _nonAdminLeavesAndAdminObserves({
   // Choose the non-admin's circle handle (the up-to-date residual
   // view from the previous phase).
   final nonAdminCircle = nonAdmin == bob ? bobCircle : carolCircle;
-  await nonAdmin.leaveAsNonAdmin(
-    circle: nonAdminCircle,
-    relay: ctx.relay,
-  );
+  await nonAdmin.leaveAsNonAdmin(circle: nonAdminCircle);
 
   // Admin drains until the leaver's pubkey is gone. The nostr/MLS
   // group id is stable across rounds, so the drain filter and the
@@ -5955,18 +5951,11 @@ _nonAdminLeavesAndAdminObserves({
 /// client uses. The leaver MUST NOT decrypt it.
 ///
 /// This asserts the end-to-end "removed member cannot read post-removal
-/// traffic" property. In Haven that holds via the COMBINATION of two
-/// real, user-facing mechanisms:
-///   1. `leaveAsNonAdmin` → `complete_leave` purges the leaver's local
-///      MDK group state (forward-secrecy-on-leave), so there is no key
-///      material to decrypt with; and
-///   2. the admin's SelfRemove commit advanced the group to a new epoch
-///      whose secrets the leaver never held.
-///
-/// It deliberately does NOT assert the narrower "even with retained
-/// pre-removal state, the ratchet alone blocks it" property — Haven's
-/// purge-on-leave makes that moot, and keeping the leaver's state alive
-/// just to test the ratchet in isolation would not reflect production.
+/// traffic" property. It holds because the admin's SelfRemove commit advanced
+/// the group to a new epoch whose secrets the leaver never held: the leaver
+/// still has its pre-removal state when this phase begins, since a driven
+/// leave ends, and that state is forgotten, only once the leaver has taken
+/// the commit in.
 ///
 /// ## Why this is the inverse of Phase 4
 ///
@@ -5978,8 +5967,9 @@ _nonAdminLeavesAndAdminObserves({
 /// ## Robustness
 ///
 /// A null / `Unprocessable` / `PreviouslyFailed` result and a thrown FFI
-/// error ALL legitimately mean "cannot decrypt" (the wiped group and the
-/// epoch advance both manifest that way), and the drain path
+/// error ALL legitimately mean "cannot decrypt" (an epoch it holds no
+/// secrets for and a group it was removed from both manifest that way),
+/// and the drain path
 /// (`_applyEventsInOrder`) already absorbs each into "not decrypted"
 /// without adding the sender. So the assertion is simply "the admin's
 /// pubkey is absent from the leaver's decrypted set", which fails ONLY
@@ -6029,8 +6019,8 @@ Future<void> _assertForwardSecrecyAfterRemoval({
   );
 
   // Step 3 — the evicted leaver attempts to decrypt via the SAME
-  // drain/apply path a live client uses. `complete_leave` purged the
-  // leaver's local group state, so MDK has nothing to decrypt with;
+  // drain/apply path a live client uses. It holds no secrets of the
+  // epoch its removal began, so MDK has nothing to decrypt with;
   // the drain absorbs the null/Unprocessable/throw without adding the
   // admin to its decrypted set. Poll a few times so a slow relay
   // round-trip cannot produce a false "can't decrypt".
@@ -6041,7 +6031,7 @@ Future<void> _assertForwardSecrecyAfterRemoval({
     // the passed circle to build the relay filter and FFI lookup; both
     // are stable across the leave, so reusing the admin's `adminResidual`
     // handle here just targets the right group — the decrypt itself runs
-    // against the LEAVER's own (now-purged) MDK state.
+    // against the LEAVER's own MDK state.
     final summary = await leaver.drainPendingCommits(
       relay: ctx.relay,
       circle: adminResidual,
@@ -6067,8 +6057,7 @@ Future<void> _assertForwardSecrecyAfterRemoval({
         'FORWARD SECRECY VIOLATION: ${leaver.role} was removed from the '
         "circle yet decrypted ${admin.role}'s post-removal kind-445 "
         '(event ${_eventHandle(eventId)}). A removed member MUST NOT read '
-        'messages sent after their removal — broken if `complete_leave` '
-        "failed to purge the leaver's MLS state or the post-removal "
+        'messages sent after their removal — broken if the post-removal '
         'epoch advance did not take effect. Leaver decrypted-location '
         'keys: ${lastKeys.map(_pkHandle).toList()}.',
   );
