@@ -26,7 +26,7 @@ use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRC
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
 use crate::nostr::mls::{accept_welcome, ready_to_publish, send_location};
 use crate::relay::fanout::{
-    EvolutionStatus, FanoutClock, LeaveStatus, LocationSeal, Publishing, SendHeld,
+    EvolutionStatus, FanoutClock, LeaveStatus, LocationPublish, LocationSeal, Publishing, SendHeld,
 };
 use crate::relay::maintenance::build_kp_maintenance_events;
 use crate::relay::retick::next_receive_retick;
@@ -98,6 +98,7 @@ struct Watched {
     relay: ScriptedRelay,
     changes: Arc<Mutex<Vec<EventId>>>,
     locations: Arc<Mutex<usize>>,
+    refuses_locations: Arc<AtomicBool>,
 }
 
 impl Watched {
@@ -106,12 +107,15 @@ impl Watched {
             relay: ScriptedRelay::start(),
             changes: Arc::default(),
             locations: Arc::default(),
+            refuses_locations: Arc::default(),
         }
     }
 
-    /// Answers each change of the circle with `answer`, and takes the rest.
+    /// Answers each change of the circle with `answer`, and takes the rest but
+    /// a location it is told to refuse.
     fn answers(&self, answer: Answer) {
         let (changes, locations) = (Arc::clone(&self.changes), Arc::clone(&self.locations));
+        let refuses_locations = Arc::clone(&self.refuses_locations);
         let before = self.changes().len();
         self.relay.on_publish(move |event| {
             if event.kind != Kind::MlsGroupMessage {
@@ -120,6 +124,9 @@ impl Watched {
             // Only a location expires.
             if event.tags.expiration().is_some() {
                 *locations.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+                if refuses_locations.load(Ordering::SeqCst) {
+                    return Verdict::Refuse("blocked: not here".to_owned());
+                }
                 return Verdict::Keep;
             }
             let mut changes = changes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -413,6 +420,32 @@ impl Device {
 
     /// One location tick in a hold of `mode`: what held it, if anything did.
     async fn locate(&self, mode: DriveMode) -> SendHeld {
+        match self.seals(mode).await {
+            LocationSeal::Deferred(held) => held,
+            LocationSeal::Sealed { .. } => SendHeld::Nothing,
+            LocationSeal::Stopped => panic!("nothing ended the sends"),
+        }
+    }
+
+    /// The relay at `index` is heard to take a location, which ends every wait
+    /// Haven keeps for it. The other refuses that location: once one relay has
+    /// taken it, Haven listens to the rest for a second and no longer.
+    async fn hears_a_location_taken_by(&self, index: usize) {
+        let refuses = &self.relays[1 - index].refuses_locations;
+        refuses.store(true, Ordering::SeqCst);
+        let taken = matches!(
+            self.seals(DriveMode::Full).await,
+            LocationSeal::Sealed {
+                publish: LocationPublish::Accepted,
+                ..
+            }
+        );
+        refuses.store(false, Ordering::SeqCst);
+        assert!(taken, "premise: the relay took a location");
+    }
+
+    /// One location tick in a hold of `mode`: what became of its location.
+    async fn seals(&self, mode: DriveMode) -> LocationSeal {
         let mut rx = self.me.host.receive(mode).await.expect("a hold");
         let outcome = self
             .publishing()
@@ -420,11 +453,7 @@ impl Device {
             .await
             .unwrap_or_else(|_| panic!("the seal is asked"));
         drop(rx);
-        match outcome.seal {
-            LocationSeal::Deferred(held) => held,
-            LocationSeal::Sealed { .. } => SendHeld::Nothing,
-            LocationSeal::Stopped => panic!("nothing ended the sends"),
-        }
+        outcome.seal
     }
 
     /// The drives asked for, as the session's drive task makes them, to a
@@ -1249,8 +1278,15 @@ async fn a_change_still_owed_a_copy_hurries_no_drive_of_the_one_behind_it() {
                 device.drives_within(Duration::from_mins(15), 8).await;
                 copy_due = Some(device.reads_mdks_schedule().await);
             }
-            // The relay takes a location, which ends Haven's own wait for it.
-            assert_eq!(device.locate(DriveMode::Full).await, SendHeld::Nothing);
+            device.hears_a_location_taken_by(1).await;
+            // The removal's waits are spread by its event id, a random one, and
+            // a drive that ends just before the copy is due comes back for it
+            // up to five seconds late. Begun now, the removal is sent at most
+            // 525 s and then at least 900 s on, never beside the copy.
+            let ahead = Duration::from_secs(700);
+            let left = copy_due.and_then(|due| due.checked_sub(ahead));
+            device.time.pass(left.expect("premise: MDK waits longer"));
+            copy_due = Some(ahead);
         }
         device.relays_answer(SLOWER);
         let copy = device.relays[0].changes()[0];
@@ -1807,6 +1843,11 @@ async fn a_refused_repair_is_paced_until_the_user_asks_again() {
                 >= Some(ends.saturating_sub(device.time.elapsed())),
             "a pass makes it before the wait ends"
         );
+        // Else one that asked for authentication may still be left alone.
+        for relay in 0..2 {
+            device.hears_a_location_taken_by(relay).await;
+        }
+        assert!(device.changes() == before, "premise: it waits still");
         let asked = device.manager.repair_epoch_rotation(&device.group, now());
         assert!(
             matches!(asked.await, Ok(RepairOutcome::Scheduled)),
