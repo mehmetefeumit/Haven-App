@@ -33,7 +33,7 @@ use transport_nostr_adapter::{
 use transport_nostr_peeler::NostrTransportEvent;
 use zeroize::Zeroizing;
 
-use crate::relay::runtime_transport::{OneRelay, PublishGate, NONE_ACCEPTED};
+use crate::relay::runtime_transport::{OneRelay, PublishGate};
 use crate::relay::SendAck;
 
 /// A slot id's normative width: 64 lowercase hex characters, 32 bytes
@@ -209,9 +209,10 @@ impl KeyPackagePublisher for HavenKeyPackagePublisher {
             .await
     }
 
-    /// A deletion no relay acknowledged is `exposed` where a publication is a
-    /// receipt nobody accepted: MDK reads that receipt, for a deletion alone,
-    /// as one that never left, and takes back the refresh it made due.
+    /// The receipt whatever the relays answered, as MDK's own host returns
+    /// it: MDK replaces the package only when one accepted. A slot that a
+    /// deletion whose `OK` was lost left empty is filled by MDK's refill
+    /// (`refill_emptied_slot`, tracker `T-KP-DELETION`).
     async fn delete_key_package_event(
         &self,
         deletion: &KeyPackageEventDeletion,
@@ -231,14 +232,9 @@ impl KeyPackagePublisher for HavenKeyPackagePublisher {
             .signer
             .sign(&request)
             .ok_or_else(|| KeyPackagePublishError::unexposed(UNSIGNABLE))?;
-        let receipt = self
-            .relay
+        self.relay
             .publish_in_pass(&deletion.endpoints, &event)
-            .await?;
-        if receipt.accepted.is_empty() {
-            return Err(KeyPackagePublishError::exposed(NONE_ACCEPTED));
-        }
-        Ok(receipt)
+            .await
     }
 }
 
@@ -827,29 +823,48 @@ mod tests {
         );
     }
 
-    /// A deletion that reached a relay and that none acknowledged may have
-    /// been carried out, and is told to MDK as that.
+    /// A deletion's outcome is told to MDK as it happened: who accepted, who
+    /// refused, and `unexposed` only when no relay was sent it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_deletion_no_relay_acknowledged_is_told_as_possibly_carried_out() {
+    async fn a_deletions_outcome_is_told_as_it_happened() {
         let party = Party::open();
         let relay = ScriptedRelay::start();
         let event = published(&party, &relay).await;
         let (publisher, gate) = publisher(&party.keys);
         gate.set(DriveMode::Full);
         let _pass = gate.open_for_pass().expect("a full hold");
-        relay.refuse(|_| true);
+        let (no, silent, took) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        no.refuse(|_| true);
+        silent.on_publish(|_| Verdict::HangUp);
+        // A port nothing listens on.
+        let gone = endpoints(&[&ScriptedRelay::start()]);
+        let deletion = |relays: Vec<TransportEndpoint>, after| KeyPackageEventDeletion {
+            account_id: party.id(),
+            event_id: MessageId::new(event.id.to_bytes().to_vec()),
+            created_at: Timestamp(event.created_at.as_secs() + after),
+            endpoints: relays,
+        };
 
-        let untaken = publisher
-            .delete_key_package_event(&KeyPackageEventDeletion {
-                account_id: party.id(),
-                event_id: MessageId::new(event.id.to_bytes().to_vec()),
-                created_at: Timestamp(event.created_at.as_secs() + 1),
-                endpoints: endpoints(&[&relay]),
-            })
+        for (after, sent_to, accepted) in [
+            (1, vec![&no, &silent], vec![]),
+            (2, vec![&no, &took], vec![&took]),
+        ] {
+            let told = publisher
+                .delete_key_package_event(&deletion(endpoints(&sent_to), after))
+                .await
+                .expect("a receipt");
+            assert_eq!(told.accepted, endpoints(&accepted));
+            assert_eq!(told.failed, endpoints(&[&no]));
+        }
+        let unsent = publisher
+            .delete_key_package_event(&deletion(gone, 3))
             .await
-            .expect_err("no relay took it");
-
-        assert!(untaken.externally_exposed);
+            .expect_err("no relay was reached");
+        assert!(!unsent.externally_exposed);
     }
 
     /// What MDK's record keeps of a relay that refused the package, and of

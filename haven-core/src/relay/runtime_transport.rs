@@ -1246,7 +1246,7 @@ const UNANSWERED: &str = "unanswered";
 const NOT_SENT: &str = "not sent";
 const HELD: &str = "held";
 const EXPIRED: &str = "expired";
-pub(crate) const NONE_ACCEPTED: &str = "no relay acknowledged the event";
+const NONE_ACCEPTED: &str = "no relay acknowledged the event";
 
 /// What MDK is told `answer` was; `None` for an acknowledgement.
 ///

@@ -16608,6 +16608,76 @@ mod receive_tests {
         ticking.await;
     }
 
+    /// A relay that serves an event in the slot this device cannot outrank,
+    /// and does not accept its deletion, makes no tick replace the package:
+    /// refusing it, never answering or hanging up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_no_relay_accepts_replaces_no_key_package() {
+        let arm = |verdict: fn() -> Verdict| async move {
+            let (bob, own, first) = publishing_a_key_package().await;
+            let other = a_later_one_in_the_slot(&bob, &first);
+            own.answer(|_| true, vec![Frame::Event(other), Frame::Eose]);
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            own.on_publish({
+                let asked = Arc::clone(&asked);
+                move |event| {
+                    if event.kind != Kind::EventDeletion {
+                        return Verdict::Keep;
+                    }
+                    asked.fetch_add(1, Ordering::AcqRel);
+                    verdict()
+                }
+            });
+            let at = bob.wall.now().0;
+            for turn in 1..=2 {
+                tick_at(&bob, at + turn * 600).await;
+            }
+            (asked.load(Ordering::Acquire), key_packages_on(&own).len())
+        };
+        let verdicts: [fn() -> Verdict; 3] = [
+            || Verdict::Refuse("blocked: not here".to_owned()),
+            || Verdict::KeepSilently,
+            || Verdict::HangUp,
+        ];
+        for (asked, packages) in futures::future::join_all(verdicts.map(arm)).await {
+            assert_eq!(asked, 2, "premise: a deletion was asked for");
+            assert_eq!(packages, 1, "the first package and no other");
+        }
+    }
+
+    /// A relay that carried out a deletion and whose `OK` was lost serves
+    /// nothing in the slot; it is sent a new package once the current one is
+    /// a day old, and once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slot_left_empty_by_a_deletion_whose_ok_was_lost_is_filled_again() {
+        let (bob, own, first) = publishing_a_key_package().await;
+        let other = a_later_one_in_the_slot(&bob, &first);
+        own.answer(|_| true, vec![Frame::Event(other), Frame::Eose]);
+        own.on_publish(|event| {
+            if event.kind == Kind::EventDeletion {
+                Verdict::HangUp
+            } else {
+                Verdict::Keep
+            }
+        });
+        let published = first.created_at.as_secs();
+        tick_at(&bob, published + 600).await;
+        assert_eq!(own.offers(), 2, "premise: the deletion was sent");
+        own.answer(|_| true, vec![Frame::Eose]);
+        tick_at(&bob, published + DAY - 600).await;
+        assert_eq!(key_packages_on(&own).len(), 1, "filled early");
+
+        tick_at(&bob, published + DAY).await;
+
+        let sent = key_packages_on(&own);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].id != first.id, "a new package");
+        own.answer(|_| true, vec![Frame::Event(sent[1].clone()), Frame::Eose]);
+        tick_at(&bob, published + DAY + 600).await;
+        assert_eq!(key_packages_on(&own).len(), 2);
+        assert_eq!(board(&bob), [OwnCell::Current]);
+    }
+
     /// The pass of a drive shows the same, and a drive that ends before the
     /// relay answers leaves the cell as the last tick judged it.
     #[tokio::test(flavor = "multi_thread")]
