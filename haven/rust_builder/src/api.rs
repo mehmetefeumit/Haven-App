@@ -2025,7 +2025,7 @@ fn redact_directory_err(e: impl std::fmt::Display) -> String {
 ///
 /// # This is a re-encoding, not a validation
 ///
-/// `PublicKey::parse` accepts hex, bech32 or a NIP-21 URI and — on the pinned
+/// [`parsed_pubkey`] accepts hex, bech32 or a NIP-21 URI and — on the pinned
 /// `nostr` — decodes 32 bytes without touching secp256k1; the curve check lives
 /// in `PublicKey::xonly`, which nothing on this path calls. So the fallback
 /// fires on a STRUCTURALLY unusable string, never on a well-formed key that is
@@ -2035,10 +2035,18 @@ fn redact_directory_err(e: impl std::fmt::Display) -> String {
 /// would buy nothing, and it would silently change what the fallback means.
 fn hex_to_npub(hex: &str) -> String {
     use nostr::prelude::ToBech32 as _;
-    nostr::prelude::PublicKey::parse(hex)
-        .ok()
+    parsed_pubkey(hex)
         .and_then(|pk| pk.to_bech32().ok())
         .unwrap_or_else(|| hex.to_string())
+}
+
+/// Parses a public key written as hex, bech32 or a NIP-21 URI. The pinned
+/// `nostr` reads a longer hex string as its first 32 bytes; that names no key.
+fn parsed_pubkey(text: &str) -> Option<nostr::prelude::PublicKey> {
+    if text.len() > 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    nostr::prelude::PublicKey::parse(text).ok()
 }
 
 /// Parses the members' key packages, refusing one whose
@@ -2053,9 +2061,7 @@ fn member_key_packages(
             let key_package_event: nostr::prelude::Event =
                 serde_json::from_str(&m.key_package_json)
                     .map_err(|e| format!("Invalid key package JSON: {e}"))?;
-            if nostr::prelude::PublicKey::parse(&m.author_npub).ok()
-                != Some(key_package_event.pubkey)
-            {
+            if parsed_pubkey(&m.author_npub) != Some(key_package_event.pubkey) {
                 return Err("Key package author does not match the member".to_string());
             }
             Ok(haven_core::circle::MemberKeyPackage {
@@ -5669,7 +5675,7 @@ impl CircleManagerFfi {
     /// sweep.
     ///
     /// The other thing this adds over `fetch_member_profiles`: `pubkey` accepts
-    /// EITHER hex or bech32 (`npub1…`), via `PublicKey::parse` (the pattern
+    /// EITHER hex or bech32 (`npub1…`), via [`parsed_pubkey`] (the pattern
     /// already used to resolve another user's pubkey in
     /// `relay/manager.rs`). `fetch_member_profiles` itself stays hex-only
     /// (`PublicKey::from_hex`) — Dart has no npub-to-hex decoder, so that
@@ -5693,7 +5699,7 @@ impl CircleManagerFfi {
         pubkey: String,
         max_age_secs: i64,
     ) -> Result<Option<ProfileMetadataFfi>, String> {
-        let Ok(parsed) = nostr::prelude::PublicKey::parse(&pubkey) else {
+        let Some(parsed) = parsed_pubkey(&pubkey) else {
             return Ok(None);
         };
         let hex = parsed.to_hex();
@@ -8722,7 +8728,7 @@ fn drive_now_ms() -> u64 {
 }
 
 fn pubkey_of(text: &str) -> Result<nostr::prelude::PublicKey, String> {
-    nostr::prelude::PublicKey::parse(text).map_err(|_| "Invalid public key".to_string())
+    parsed_pubkey(text).ok_or_else(|| "Invalid public key".to_string())
 }
 
 impl RelayManagerFfi {
