@@ -11,7 +11,10 @@ use base64::Engine as _;
 use cgka_engine::ManualConvergenceClock;
 use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
 use cgka_traits::engine::SendIntent;
-use cgka_traits::{SystemWallClock, Timestamp, TransportEndpoint, WallClock};
+use cgka_traits::{
+    FanoutAcknowledgement, OutboundFanoutStorage as _, SystemWallClock, Timestamp,
+    TransportEndpoint, WallClock,
+};
 use marmot_session::MonotonicClock;
 use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
 
@@ -629,6 +632,23 @@ impl Device {
         let read = self.me.host.routing().resend_wait_ms(row, now);
         assert_eq!(due.expect("the schedule"), Some(read));
         Duration::from_millis(read)
+    }
+
+    /// Whether the relay at `endpoint` was tried with the one change owed it
+    /// and is left alone for now, read beside the hold that sends it.
+    fn waits_to_send_again_to(&self, endpoint: &TransportEndpoint) -> bool {
+        let rows = self.me.host.store().list_outbound_fanouts();
+        let Some(mut row) = rows.expect("the rows").pop() else {
+            return false;
+        };
+        for index in row.outstanding_target_indexes() {
+            if row.target_endpoint(index) != Some(endpoint) {
+                row.acknowledge_target(index, FanoutAcknowledgement::Echo)
+                    .expect("a target of the row");
+            }
+        }
+        let now = WallClock::now_ms(&*self.time);
+        self.me.host.routing().resend_wait_ms(&row, now) > 0
     }
 
     async fn holds_a_queued_change(&self) -> bool {
@@ -1261,8 +1281,9 @@ async fn a_copy_owed_to_a_relay_that_cannot_be_reached_is_read_as_mdk_sends_it()
         .bind(([127, 0, 0, 1], 0).into())
         .expect("a loopback port");
     let port = unreachable.local_addr().expect("its address").port();
+    let unreachable = TransportEndpoint(format!("ws://127.0.0.1:{port}"));
     let mut relays = endpoints(&[&device.relays[0].relay]);
-    relays.push(TransportEndpoint(format!("ws://127.0.0.1:{port}")));
+    relays.push(unreachable.clone());
     device.me.host.routing().set_circle(
         CIRCLE.to_vec(),
         Some(CircleRoute {
@@ -1272,8 +1293,19 @@ async fn a_copy_owed_to_a_relay_that_cannot_be_reached_is_read_as_mdk_sends_it()
         }),
     );
     device.processor.set_background_burst(false);
-    device.relays[0].answers(Answer::Takes);
-    device.updates_itself(&device.group).await;
+    // The first relay answers once the dial of the other was refused: MDK
+    // gives up a send under way as soon as one relay has taken the change.
+    let (answer, held) = tokio::sync::watch::channel(false);
+    device.relays[0]
+        .relay
+        .on_publish(move |_| Verdict::HoldThen(held.clone(), Box::new(Verdict::Keep)));
+    let refused = async {
+        while !device.waits_to_send_again_to(&unreachable) {
+            tokio::task::yield_now().await;
+        }
+        answer.send_replace(true);
+    };
+    tokio::join!(device.updates_itself(&device.group), refused);
     device.processor.request_drive();
 
     let mut waits = Vec::new();
@@ -1353,12 +1385,15 @@ async fn an_event_taken_in_behind_a_stop_sends_no_change_again() {
         _ = &mut stop => panic!("premise: the event was not waiting"),
         lifecycle = core.hold_lifecycle_for_test() => drop(lifecycle),
     }
+    // The stop's wait for its tasks runs only while none of them has anything
+    // to do: a slow machine does not end it.
+    tokio::time::pause();
     drop(busy.expect("a hold"));
 
     let stopped = stop.await;
 
     assert!(offers() == before, "a change was sent again");
-    assert_eq!(stopped, StopOutcome::Drained);
+    assert_eq!(stopped, StopOutcome::Drained, "it waited for a relay");
 }
 
 /// A relay that takes another circle's change is sent the one it had asked to
