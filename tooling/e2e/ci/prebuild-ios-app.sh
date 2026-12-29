@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# prebuild-ios-app.sh — the cold iOS app build, once per job, before the
-# simulator boots and outside the drive step's `nick-fields/retry` attempt.
+# prebuild-ios-app.sh — the cold iOS app build, once per job, outside the drive
+# steps' `nick-fields/retry` attempts.
 #
-# Usage: HAVEN_LIVE_SYNC=<true|false> prebuild-ios-app.sh [--config-only] <scenario path relative to haven/>
+# Usage: HAVEN_LIVE_SYNC=<true|false> prebuild-ios-app.sh --config-only <scenario path relative to haven/>
 #        prebuild-ios-app.sh --build-only        what --config-only configured
 #
-# A job that builds after the boot (e2e-ios.yml) runs the two halves
-# apart, one on each side of it. Its build is Xcode's own, with Flutter's
-# arguments: Flutter first asks Xcode for the build settings and fails if two
-# tries of 60 s bring none, and a host that has just booted a simulator can take
-# longer (docs/E2E_TROUBLESHOOTING.md failure mode 36). `xcodebuild` has no such
-# limit, and Flutter does not ask again before a whole build has been made.
+# e2e-ios.yml configures before the simulator's boot and builds after it. The
+# build is Xcode's own, with Flutter's arguments: Flutter first asks Xcode for
+# the build settings and fails if two tries of 60 s bring none, and a host that
+# has just booted a simulator can take longer (docs/E2E_TROUBLESHOOTING.md
+# failure mode 36). `xcodebuild` has no such limit, and Flutter does not ask
+# again before a whole build has been made.
 #
 # The pod builds the Rust staticlib with thin LTO in debug too
 # (haven/rust_builder/ios/rust_lib_haven.podspec: -force_load needs it). Since
@@ -50,10 +50,8 @@ if [[ "$*" == --build-only ]]; then
   exit 0
 fi
 
-config_only=0
-if [[ "${1:-}" == --config-only ]]; then config_only=1; shift; fi
-if [[ $# -ne 1 ]]; then
-  echo "usage: HAVEN_LIVE_SYNC=<true|false> $0 [--config-only] <scenario path relative to haven/> | --build-only" >&2
+if [[ $# -ne 2 || "$1" != --config-only ]]; then
+  echo "usage: HAVEN_LIVE_SYNC=<true|false> $0 --config-only <scenario path relative to haven/> | --build-only" >&2
   exit 2
 fi
 if [[ ! "${HAVEN_LIVE_SYNC:-}" =~ ^(true|false)$ ]]; then
@@ -66,8 +64,5 @@ fi
 # 43740289712), as it did v0.1.15's launch gate. A network-level failure of
 # that pass, and only that, runs it again; the build after it fetches nothing
 # CocoaPods would, and cargo retries its own fetches.
-bash ../scripts/ci/retry_on_network_failure.sh -- flutter build ios --simulator --debug --config-only --target "$1" \
+bash ../scripts/ci/retry_on_network_failure.sh -- flutter build ios --simulator --debug --config-only --target "$2" \
   --dart-define=HAVEN_LIVE_SYNC="${HAVEN_LIVE_SYNC}"
-(( config_only )) \
-  || flutter build ios --simulator --debug --target "$1" \
-    --dart-define=HAVEN_LIVE_SYNC="${HAVEN_LIVE_SYNC}"

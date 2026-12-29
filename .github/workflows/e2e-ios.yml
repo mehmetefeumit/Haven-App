@@ -111,7 +111,7 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # Outside the attempts, for the reason prebuild-ios-app.sh gives, but after
       # the boot: the host is overloaded for 11 to 20 minutes from then, and an

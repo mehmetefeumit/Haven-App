@@ -915,7 +915,7 @@ YAML
 readonly PLAN_LINE='        run: bash tooling/e2e/ci/ios-batch.sh plan "${HAVEN_BATCH}" >> "${GITHUB_OUTPUT}"'
 readonly SERVERS_LINE='        run: bash tooling/e2e/ci/ios-batch.sh servers "${HAVEN_BATCH}"'
 readonly CONFIGURE_LINE='        run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"'
-readonly BOOT_LINE='        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build'
+readonly BOOT_LINE='        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"'
 readonly PREBUILD_CAP_LINE='        timeout-minutes: ${{ fromJSON(steps.plan.outputs.prebuild_cap) }}'
 readonly PREBUILD_LINE='        run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"'
 
@@ -1369,7 +1369,7 @@ ROWS
 
   # --- 2. each lane against its pins, and the cold build's two halves ----
   held_to_pins
-  # prebuild-ios-app.sh: the whole, and its two halves.
+  # prebuild-ios-app.sh: its two halves, and nothing else.
   local d want
   mkdir -p "${tmp}/mac"
   printf '%s\n' "${stub}" | tee "${tmp}/mac/ditto" > "${tmp}/mac/xcrun"
@@ -1382,9 +1382,9 @@ ROWS
       bash "${REPO_ROOT}/tooling/e2e/ci/prebuild-ios-app.sh" "$@" > /dev/null 2>&1 || echo failed >> "${tmp}/calls"
     calls .
   }
-  want="$(printf 'flutter build ios --simulator --debug%s --target integration_test/x_test.dart --dart-define=HAVEN_LIVE_SYNC=false\n' " --config-only" "")"
-  is "the whole configures, then builds" "${want}" "$(prebuilt HAVEN_LIVE_SYNC=false integration_test/x_test.dart)"
-  is "its first half configures alone" "$(head -n 1 <<<"${want}")" "$(prebuilt HAVEN_LIVE_SYNC=false --config-only integration_test/x_test.dart)"
+  is "its first half configures alone" "flutter build ios --simulator --debug --config-only --target integration_test/x_test.dart --dart-define=HAVEN_LIVE_SYNC=false" \
+    "$(prebuilt HAVEN_LIVE_SYNC=false --config-only integration_test/x_test.dart)"
+  is "a call that names neither half builds nothing" "failed" "$(prebuilt HAVEN_LIVE_SYNC=false integration_test/x_test.dart)"
   # Nothing of Flutter's, whose query of the build settings is cut short.
   d="${REPO_ROOT}/haven/build/ios"
   want="xcrun xcodebuild -quiet -clonedSourcePackagesDirPath ${d}/SourcePackages -workspace Runner.xcworkspace -scheme Runner -configuration Debug -sdk iphonesimulator -destination generic/platform=iOS Simulator BUILD_DIR=${d} FLUTTER_SUPPRESS_ANALYTICS=true COMPILER_INDEX_STORE_ENABLE=NO"
@@ -1656,7 +1656,7 @@ a job cap of its own|must hold this line once|{ if (/^    timeout-minutes:/) $0 
 an app configured after the boot|must plan, then configure the app|/ios-batch.sh configure/ { c = $0; next } { print } /boot-ios-sim.sh/ { print c }
 a cold build with a cap of its own|must hold this line once|{ sub(/[$][{][{] fromJSON.steps.plan.outputs.prebuild_cap. }}/, "35"); print }
 a plan that is not made before the build|must plan, then configure the app|/ios-batch.sh plan/ { c = $0; next } { print } /ios-batch.sh prebuild/ { print c }
-a boot that waits for an answer no build here needs|must hold this line once|{ sub(/ no-flutter-build/, ""); print }
+a boot of another device|must hold this line once|{ sub(/"iPhone 17"/, "\"iPhone Air\""); print }
 a second job|must hold one job|{ if (/^  batch:$/) print "  other:"; print }
 a workflow with no slot|holds no lane slot|/name: Lane 1/ { exit } { print }
 ROWS
