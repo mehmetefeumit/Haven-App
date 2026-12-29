@@ -13,9 +13,9 @@ use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
 use cgka_traits::engine::SendIntent;
 use cgka_traits::{SystemWallClock, Timestamp, TransportEndpoint, WallClock};
 use marmot_session::MonotonicClock;
-use nostr::prelude::{EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag};
+use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
 
-use super::{EngineProcessor, EventBus, LiveDriver};
+use super::{CircleSpec, EngineProcessor, EventBus, LiveDriver, LiveSyncCore, StopOutcome};
 use crate::circle::{CircleManager, DriveHold, RepairOutcome};
 use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
@@ -25,7 +25,7 @@ use crate::relay::fanout::{
 };
 use crate::relay::retick::next_receive_retick;
 use crate::relay::runtime_transport::{CircleRoute, DriveMode};
-use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 use crate::relay::verified::VerifiedEvent;
 
 const LOCATION_TICK: Duration = Duration::from_mins(2);
@@ -379,12 +379,17 @@ impl Device {
 
     /// Takes in an event of the circle's that this device cannot open.
     async fn takes_in_an_unread_event(&self) {
-        let event = EventBuilder::new(Kind::MlsGroupMessage, STANDARD.encode([7; 600]))
+        let event = self.an_unread_event();
+        let _ = self.processor.process_group_event(&event, &CIRCLE).await;
+    }
+
+    /// An event of the circle's that this device cannot open.
+    fn an_unread_event(&self) -> Event {
+        EventBuilder::new(Kind::MlsGroupMessage, STANDARD.encode([7; 600]))
             .tags(vec![Tag::custom("h", [hex::encode(CIRCLE)])])
             .custom_created_at(nostr::prelude::Timestamp::from(self.time.now().0))
             .finalize(&Keys::generate())
-            .expect("signs");
-        let _ = self.processor.process_group_event(&event, &CIRCLE).await;
+            .expect("signs")
     }
 
     /// A location of `author`'s.
@@ -1288,6 +1293,72 @@ async fn a_copy_owed_to_a_relay_that_cannot_be_reached_is_read_as_mdk_sends_it()
         .filter(|w| **w > Duration::from_mins(58))
         .count();
     assert!(longest >= 2, "premise: never past the longest wait");
+}
+
+/// An event the session was about to take in as it was stopped, behind a hold
+/// that outlasted the stop's own work, sends no change that is due again: the
+/// stop waits for no relay.
+#[tokio::test]
+async fn an_event_taken_in_behind_a_stop_sends_no_change_again() {
+    let device = Device::new(true).await;
+    device.relays_answer(Answer::Silent);
+    assert!(
+        device.removes_a_member().await == EvolutionStatus::Unresolved,
+        "premise"
+    );
+    let (arrive, arrives) = tokio::sync::watch::channel(false);
+    let event = Frame::Event(device.an_unread_event());
+    device.relays[0]
+        .relay
+        .answer(|_| true, vec![Frame::Eose, Frame::Hold(arrives), event]);
+    let driver = LiveDriver {
+        clock: device.time.clone(),
+    };
+    let core = LiveSyncCore::new_local_with_driver_for_test(Arc::clone(&device.manager), driver);
+    let circle = CircleSpec {
+        group_id_hex: hex::encode(CIRCLE),
+        relays: device
+            .relays
+            .iter()
+            .map(|relay| relay.relay.url().to_owned())
+            .collect(),
+    };
+    let urls = circle.relays.clone();
+    device.manager.keep_circle_for_test(&device.group, CIRCLE);
+    core.start(&[circle], &[]).await.expect("it starts");
+    // What the first end of stored events has the session do is done before it
+    // takes in the second: then it waits for the event alone.
+    let settled = |url: &String| {
+        RelayUrl::parse(url).is_ok_and(|relay| core.endpoint_settled_for_test(&relay))
+    };
+    core.settles_until_for_test(|| urls.iter().all(settled))
+        .await;
+
+    let busy = device.me.host.receive(DriveMode::FinishOnly).await;
+    let offers = || device.relays.each_ref().map(|relay| relay.relay.offers());
+    for relay in &device.relays {
+        relay.relay.on_publish(|_| Verdict::KeepSilently);
+    }
+    let before = offers();
+    device.time.pass(Duration::from_mins(5));
+    arrive.send_replace(true);
+    while core.group_events_taken_in_for_test().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let stop = core.stop();
+    futures::pin_mut!(stop);
+    // The stop lets go of the lifecycle as it begins to wait for its tasks.
+    tokio::select! {
+        biased;
+        _ = &mut stop => panic!("premise: the event was not waiting"),
+        lifecycle = core.hold_lifecycle_for_test() => drop(lifecycle),
+    }
+    drop(busy.expect("a hold"));
+
+    let stopped = stop.await;
+
+    assert!(offers() == before, "a change was sent again");
+    assert_eq!(stopped, StopOutcome::Drained);
 }
 
 /// A relay that takes another circle's change is sent the one it had asked to

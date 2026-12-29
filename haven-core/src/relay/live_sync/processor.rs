@@ -1764,6 +1764,12 @@ impl EngineProcessor {
                 })
             })
             .await?;
+        // A stop closes the gate only on a hold it finds: one that begins
+        // behind it still takes in, and sends nothing. Read once the gate is
+        // set, so either sees the other.
+        if self.stopped() {
+            host.gate().stop_sends();
+        }
         let owed = begin_hold(&mut rx, host, self.receive_state()).await;
         Ok((sending, rx, owed))
     }
@@ -1830,7 +1836,12 @@ impl EngineProcessor {
     /// what a NIP-77 pass reads before each step that touches a relay or the
     /// engine.
     pub(super) fn still_serves(&self, lifecycle: Lifecycle) -> bool {
-        self.lifecycle.get() == lifecycle && !self.halt.as_ref().is_some_and(|halt| *halt.borrow())
+        self.lifecycle.get() == lifecycle && !self.stopped()
+    }
+
+    /// Whether the session has been stopped.
+    fn stopped(&self) -> bool {
+        self.halt.as_ref().is_some_and(|halt| *halt.borrow())
     }
 
     /// Which stretch of lifecycle a pass begins in
