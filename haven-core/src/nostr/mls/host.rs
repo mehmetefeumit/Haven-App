@@ -1888,6 +1888,22 @@ impl Drive<'_> {
         published
     }
 
+    /// Sends the current `KeyPackage`'s own event to every own relay and
+    /// makes each one the record names. A replacement MDK makes instead is
+    /// noted as a pass's is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run_due_maintenance_holding`].
+    pub(super) async fn republish_key_package(&mut self) -> AccountResult<KeyPackage> {
+        let before = self.package_before_pass();
+        self.0.in_flight = true;
+        let republished = Box::pin(self.0.rt.republish_key_package()).await;
+        self.0.in_flight = false;
+        self.note_pass_replaced(before);
+        republished
+    }
+
     /// Replaces what another device left in this account's slot.
     ///
     /// # Errors

@@ -23,7 +23,9 @@ use cgka_traits::maintenance::{
 };
 use cgka_traits::storage::{MaintenanceStorage, OutboundIntentStorage};
 use cgka_traits::Timestamp;
-use marmot_session::{AccountResult, ForeignSlotOutcome, MaintenanceDue};
+use marmot_session::{
+    AccountResult, ForeignSlotOutcome, MaintenanceDue, TransportRoutingPolicy as _,
+};
 use rand::rngs::OsRng;
 use rand::RngCore as _;
 
@@ -770,6 +772,40 @@ impl Drive<'_> {
         })
         .map_err(|_| NostrError::MdkError(UNRECORDED))?;
         Ok(outcome)
+    }
+
+    /// Has MDK republish the current `KeyPackage` when an own relay is not
+    /// among the relays its record publishes it to: one the user added
+    /// since, which no pass sends it to (tracker `T-KP-ADDED-RELAY`).
+    ///
+    /// Called after a pass. A replacement goes to the own relays as they are
+    /// when it is sent: MDK republishes nothing while one waits, and is not
+    /// asked where it would make one itself, which its passes do when it is
+    /// due. Once asked, MDK's record names the relay, and what it did not
+    /// take MDK's passes send again at their own spacing, so what fails here
+    /// is left to them.
+    pub async fn republish_key_package_to_added_relays(&mut self) {
+        let host = self.host();
+        let Ok(Some(record)) = self.key_package_maintenance_status() else {
+            return;
+        };
+        let targets = &record.publication_targets;
+        let named = |relay| targets.iter().any(|target| target.endpoint == relay);
+        if host
+            .routing()
+            .key_package_endpoints()
+            .into_iter()
+            .all(named)
+            || self
+                .local(None, Runtime::key_package_republish_falls_back)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        if let Some(permit) = host.gate().open_for_pass() {
+            let _ = self.republish_key_package().await;
+            drop(permit);
+        }
     }
 }
 

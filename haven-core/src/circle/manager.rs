@@ -6207,15 +6207,18 @@ impl CircleManager {
     /// One tick of the account's `KeyPackage` upkeep: the own relays are
     /// read for the slot, with no hold taken; MDK is told what they serve;
     /// and one maintenance pass in a full hold provisions, republishes or
-    /// replaces as MDK decides. The hold forgets what Rule 5 says must go
-    /// before the pass, as [`Self::drive_foreground`] does before its own,
-    /// and withdraws each sealed Welcome owed that no row names
+    /// replaces as MDK decides, after which an own relay added since the
+    /// package was published is sent it
+    /// ([`Drive::republish_key_package_to_added_relays`]). The hold forgets
+    /// what Rule 5 says must go before the pass, as
+    /// [`Self::drive_foreground`] does before its own, and withdraws each
+    /// sealed Welcome owed that no row names
     /// ([`Publishing::withdraw_unwanted_welcomes`]); while one of those is
     /// left that is not known to be of a circle a row names, or the open's
-    /// recovery is owed, the tick runs no pass, as when none is due. A founding Welcome a create left
-    /// unsealed is not among them: only the forget stops it, and where the
-    /// forget is deferred the pass seals it and sends it where its
-    /// invitee's inbox is routed.
+    /// recovery is owed, the tick runs no pass, as when none is due. A
+    /// founding Welcome a create left unsealed is not among them: only the
+    /// forget stops it, and where the forget is deferred the pass seals it
+    /// and sends it where its invitee's inbox is routed.
     ///
     /// A session that was told no own endpoints, because the stored lists
     /// could not be read, is told them again first. While the storage-reset
@@ -6303,6 +6306,7 @@ impl CircleManager {
         let ran = if may_maintain {
             // The pass folded what it did; its events are the rows' to keep.
             let ran = d.run_maintenance(&self.receive).await;
+            d.republish_key_package_to_added_relays().await;
             Some(ran.map(|effects| drop(self.persist(&mut d, &effects.events))))
         } else {
             None
@@ -15941,6 +15945,182 @@ mod receive_tests {
 
         assert_eq!(key_packages_on(&refusing).len(), 1, "premise");
         assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Refused]);
+    }
+
+    /// Bob, his own relay and his first published `KeyPackage`, found
+    /// healthy by a tick, and when that was.
+    async fn found_healthy() -> (Device, ScriptedRelay, Event, u64) {
+        let (bob, own, first) = publishing_a_key_package().await;
+        let at = bob.wall.now().0 + 1;
+        bob.to(at);
+        let outcome = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(
+            outcome.action,
+            KpMaintenanceAction::AlreadyHealthy,
+            "premise"
+        );
+        assert_eq!(own.offers(), 1, "premise: nothing more is owed");
+        (bob, own, first, at)
+    }
+
+    /// The fanout state MDK's record keeps of `relay`, if it names it.
+    async fn recorded(
+        device: &Device,
+        relay: &ScriptedRelay,
+    ) -> Option<cgka_traits::TransportFanoutAttemptState> {
+        let reading = device.manager.host().reading().await.expect("a runtime");
+        let record = reading.key_package_maintenance_status().ok().flatten();
+        drop(reading);
+        let targets = record.expect("a record").publication_targets;
+        targets
+            .into_iter()
+            .find(|target| target.endpoint == endpoint(relay))
+            .map(|target| target.state)
+    }
+
+    /// A relay added to the own list after the package was published is
+    /// sent that same event by the next tick, and no other is made. MDK
+    /// sends it once to every own relay, so one that holds it is sent the
+    /// event it holds and no other; the tick after sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_relay_added_later_takes_the_current_key_package_at_the_next_tick() {
+        let (bob, own, first, at) = found_healthy().await;
+        let added = own_relay(&bob);
+
+        bob.to(at + 1);
+        let outcome = bob.manager.maintain_key_package().await.expect("ticked");
+
+        assert!(
+            key_packages_on(&added) == [first.clone()],
+            "the added relay was not sent the current package, once"
+        );
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+        assert_eq!(outcome.action, KpMaintenanceAction::RepublishedStableD);
+        assert_eq!((outcome.relays_healed, outcome.relays_targeted), (1, 2));
+        assert!(outcome.published_current);
+        let (_, retained) = schedule(&bob).await;
+        assert_eq!(retained, Vec::<u64>::new(), "another package was made");
+        let held = key_packages_on(&own);
+        assert!(held.len() <= 2 && held.iter().all(|event| *event == first));
+
+        let offered = (own.offers(), added.offers());
+        bob.to(at + HOUR);
+        let after = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(after.action, KpMaintenanceAction::AlreadyHealthy);
+        assert_eq!((own.offers(), added.offers()), offered);
+    }
+
+    /// An added relay that refuses the package, or never answers, fails no
+    /// tick and reads as it answered; it is offered the package again only
+    /// once MDK's wait is over, and then it alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_added_relay_that_does_not_take_the_key_package_is_offered_it_at_mdks_spacing() {
+        for (silent, read) in [(false, OwnCell::Refused), (true, OwnCell::Unconfirmed)] {
+            let (bob, own, first, at) = found_healthy().await;
+            let added = own_relay(&bob);
+            added.on_publish(move |_| {
+                if silent {
+                    Verdict::HangUp
+                } else {
+                    Verdict::Refuse("blocked: not here".to_owned())
+                }
+            });
+            tick_at(&bob, at + 1).await;
+            assert_eq!(board(&bob), [OwnCell::Current, read]);
+            let offered = own.offers();
+
+            for turn in 2..5 {
+                tick_at(&bob, at + turn).await;
+                assert_eq!(board(&bob), [OwnCell::Current, read], "{turn}");
+            }
+            assert_eq!((own.offers(), added.offers()), (offered, 1));
+
+            added.on_publish(|_| Verdict::Keep);
+            tick_at(&bob, at + HOUR).await;
+            assert!(key_packages_on(&added) == [first], "not the same event");
+            assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+            assert_eq!((own.offers(), added.offers()), (offered, 2));
+        }
+    }
+
+    /// While a replacement waits for its first acknowledgement the added
+    /// relay is sent the replacement, and not the package it replaces.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_relay_added_while_a_replacement_waits_is_sent_the_replacement() {
+        let (bob, own, first, _) = found_healthy().await;
+        own.refuse(|_| true);
+        let due = schedule(&bob).await.0.expect("a refresh time");
+        tick_at(&bob, due).await;
+        assert_eq!(own.offers(), 2, "premise: the replacement was refused");
+        let added = own_relay(&bob);
+
+        bob.to(due + 1);
+        let outcome = bob.manager.maintain_key_package().await.expect("ticked");
+
+        let taken = key_packages_on(&added);
+        assert_eq!((taken.len(), added.offers()), (1, 1));
+        assert!(taken[0].id != first.id, "the package being replaced");
+        assert_eq!(outcome.action, KpMaintenanceAction::RotatedExpiringMaterial);
+        assert_eq!(board(&bob), [OwnCell::Refused, OwnCell::Current]);
+    }
+
+    /// A package a Welcome used up is offered to no relay added since: its
+    /// replacement, made when MDK's wait is over, is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_relay_added_after_the_package_was_used_up_is_sent_its_replacement() {
+        let alice = device();
+        let (bob, own, first, _) = found_healthy().await;
+        let package = key_package_from_event(&first).expect("a package");
+        let wrap = invitation_with(&alice, &bob, package, ROUTING).await;
+        handed(&bob, &wrap).await;
+        let joined = bob.manager.accept_invitation(&wrap.id).await;
+        assert!(joined.is_ok(), "premise");
+        let added = own_relay(&bob);
+
+        tick(&bob).await;
+        assert_eq!((own.offers(), added.offers()), (1, 0));
+
+        tick_at(&bob, bob.wall.now().0 + 60).await;
+        let taken = key_packages_on(&added);
+        assert_eq!(taken.len(), 1);
+        assert!(taken[0].id != first.id, "the package used up");
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+    }
+
+    /// A relay the user removed is sent nothing again, though the package
+    /// goes to one added since and it still owed an `OK`; added back, it is
+    /// sent the package.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_relay_that_was_removed_is_sent_nothing_until_it_is_added_back() {
+        use cgka_traits::TransportFanoutAttemptState::{Accepted, PolicyProhibited};
+        let bob = device();
+        let (own, removed) = (own_relay(&bob), own_relay(&bob));
+        removed.on_publish(|_| Verdict::HangUp);
+        let at = bob.wall.now().0;
+        tick_at(&bob, at).await;
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Unconfirmed]);
+        bob.manager
+            .remove_user_relay(removed.url(), RelayType::KeyPackage)
+            .expect("the user removes it");
+        let before = (removed.offers(), removed.connections());
+        let added = own_relay(&bob);
+
+        tick_at(&bob, at + 1).await;
+        assert_eq!(key_packages_on(&added).len(), 1);
+        assert_eq!(recorded(&bob, &removed).await, Some(PolicyProhibited));
+        tick_at(&bob, at + HOUR).await;
+        assert_eq!((removed.offers(), removed.connections()), before);
+        assert_eq!(board(&bob), [OwnCell::Current, OwnCell::Current]);
+
+        removed.on_publish(|_| Verdict::Keep);
+        let offered = (own.offers(), added.offers());
+        bob.manager
+            .add_user_relay(removed.url(), RelayType::KeyPackage)
+            .expect("the user adds it back");
+        tick_at(&bob, at + HOUR + 1).await;
+        assert_eq!(key_packages_on(&removed).len(), 1);
+        assert_eq!(recorded(&bob, &removed).await, Some(Accepted));
+        assert_eq!((own.offers(), added.offers()), offered);
     }
 
     /// A tick whose pass fails says so, and still leaves the board what its
