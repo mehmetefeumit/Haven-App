@@ -2025,7 +2025,7 @@ fn redact_directory_err(e: impl std::fmt::Display) -> String {
 ///
 /// # This is a re-encoding, not a validation
 ///
-/// [`parsed_pubkey`] accepts hex, bech32 or a NIP-21 URI and — on the pinned
+/// [`parse_public_key`] accepts hex, bech32 or a NIP-21 URI and — on the pinned
 /// `nostr` — decodes 32 bytes without touching secp256k1; the curve check lives
 /// in `PublicKey::xonly`, which nothing on this path calls. So the fallback
 /// fires on a STRUCTURALLY unusable string, never on a well-formed key that is
@@ -2035,18 +2035,9 @@ fn redact_directory_err(e: impl std::fmt::Display) -> String {
 /// would buy nothing, and it would silently change what the fallback means.
 fn hex_to_npub(hex: &str) -> String {
     use nostr::prelude::ToBech32 as _;
-    parsed_pubkey(hex)
+    parse_public_key(hex)
         .and_then(|pk| pk.to_bech32().ok())
         .unwrap_or_else(|| hex.to_string())
-}
-
-/// Parses a public key written as hex, bech32 or a NIP-21 URI. The pinned
-/// `nostr` reads a longer hex string as its first 32 bytes; that names no key.
-fn parsed_pubkey(text: &str) -> Option<nostr::prelude::PublicKey> {
-    if text.len() > 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    nostr::prelude::PublicKey::parse(text).ok()
 }
 
 /// Parses the members' key packages, refusing one whose
@@ -2061,7 +2052,7 @@ fn member_key_packages(
             let key_package_event: nostr::prelude::Event =
                 serde_json::from_str(&m.key_package_json)
                     .map_err(|_| "Invalid key package JSON".to_string())?;
-            if parsed_pubkey(&m.author_npub) != Some(key_package_event.pubkey) {
+            if parse_public_key(&m.author_npub) != Some(key_package_event.pubkey) {
                 return Err("Key package author does not match the member".to_string());
             }
             Ok(haven_core::circle::MemberKeyPackage {
@@ -3216,7 +3207,10 @@ impl std::fmt::Debug for BuiltUnpublishFfi {
 //
 // The actual validators live in `haven_core::validation` so they can be
 // unit-tested from `cargo test -p haven-core` without the Flutter bridge.
-use haven_core::validation::{normalize_pubkey_hex, parse_nostr_group_id, validate_pubkey_hex};
+use haven_core::validation::{
+    normalize_pubkey_hex, parse_nostr_group_id, parse_public_key, public_key_from_hex,
+    validate_pubkey_hex,
+};
 
 /// Circle manager (FFI wrapper).
 ///
@@ -3492,8 +3486,8 @@ impl CircleManagerFfi {
         self_pubkey_hex: String,
     ) -> Result<LeavePlanFfi, String> {
         let group_id = GroupId::from_slice(&mls_group_id);
-        let self_pk = nostr::prelude::PublicKey::from_hex(&self_pubkey_hex)
-            .map_err(|_| "Invalid self_pubkey_hex".to_string())?;
+        let self_pk = public_key_from_hex(&self_pubkey_hex)
+            .ok_or_else(|| "Invalid self_pubkey_hex".to_string())?;
         let plan = self
             .inner
             .plan_leave(&group_id, &self_pk)
@@ -4791,8 +4785,8 @@ impl CircleManagerFfi {
         event_id_hex: String,
         published_at_secs: i64,
     ) -> Result<(), String> {
-        let pubkey = nostr::prelude::PublicKey::parse(&identity_pubkey_hex)
-            .map_err(|e| format!("Invalid pubkey: {e}"))?;
+        let pubkey =
+            parse_public_key(&identity_pubkey_hex).ok_or_else(|| "Invalid pubkey".to_string())?;
         let event_id = nostr::prelude::EventId::from_hex(&event_id_hex)
             .map_err(|e| format!("Invalid event id: {e}"))?;
         let inner = self.inner.clone();
@@ -5563,7 +5557,7 @@ impl CircleManagerFfi {
             if all_hex.contains(&hex) {
                 continue;
             }
-            if let Ok(pk) = nostr::prelude::PublicKey::from_hex(&hex) {
+            if let Some(pk) = public_key_from_hex(&hex) {
                 all_hex.push(hex.clone());
                 parsed.push((hex, pk));
             }
@@ -5675,10 +5669,10 @@ impl CircleManagerFfi {
     /// sweep.
     ///
     /// The other thing this adds over `fetch_member_profiles`: `pubkey` accepts
-    /// EITHER hex or bech32 (`npub1…`), via [`parsed_pubkey`] (the pattern
+    /// EITHER hex or bech32 (`npub1…`), via [`parse_public_key`] (the pattern
     /// already used to resolve another user's pubkey in
     /// `relay/manager.rs`). `fetch_member_profiles` itself stays hex-only
-    /// (`PublicKey::from_hex`) — Dart has no npub-to-hex decoder, so that
+    /// (`public_key_from_hex`) — Dart has no npub-to-hex decoder, so that
     /// translation has to happen on this side of the boundary.
     ///
     /// A `pubkey` that parses (bech32 checksum included) but resolves to no
@@ -5699,7 +5693,7 @@ impl CircleManagerFfi {
         pubkey: String,
         max_age_secs: i64,
     ) -> Result<Option<ProfileMetadataFfi>, String> {
-        let Some(parsed) = parsed_pubkey(&pubkey) else {
+        let Some(parsed) = parse_public_key(&pubkey) else {
             return Ok(None);
         };
         let hex = parsed.to_hex();
@@ -6040,7 +6034,7 @@ impl CircleManagerFfi {
         let mut order: Vec<String> = Vec::with_capacity(pubkeys_hex.len());
         for hex in pubkeys_hex {
             let hex = normalize_pubkey_hex(&hex);
-            if nostr::prelude::PublicKey::from_hex(&hex).is_ok() && !order.contains(&hex) {
+            if public_key_from_hex(&hex).is_some() && !order.contains(&hex) {
                 order.push(hex);
             }
         }
@@ -6297,8 +6291,8 @@ impl CircleManagerFfi {
             return Ok(report);
         }
 
-        let own_pk = nostr::prelude::PublicKey::from_hex(&self.own_pubkey_hex)
-            .map_err(|_| PROFILE_IDENTITY_MISMATCH.to_string())?;
+        let own_pk = public_key_from_hex(&self.own_pubkey_hex)
+            .ok_or_else(|| PROFILE_IDENTITY_MISMATCH.to_string())?;
         // Only a saved edit is signed. A pass that re-sends what the pool
         // already serves is given no key (Rule 9).
         let save_pending = self
@@ -6424,8 +6418,8 @@ impl CircleManagerFfi {
         force: bool,
         now: i64,
     ) -> Result<ProfileMetadataFfi, String> {
-        let own_pk = nostr::prelude::PublicKey::from_hex(&pubkey_hex)
-            .map_err(|_| "Invalid pubkey_hex".to_string())?;
+        let own_pk =
+            public_key_from_hex(&pubkey_hex).ok_or_else(|| "Invalid pubkey_hex".to_string())?;
         // Canonical lowercase key (matches how fetched rows are keyed), so the
         // newer-wins gate and the winning-row re-read line up.
         let own_hex = own_pk.to_hex();
@@ -8728,7 +8722,7 @@ fn drive_now_ms() -> u64 {
 }
 
 fn pubkey_of(text: &str) -> Result<nostr::prelude::PublicKey, String> {
-    parsed_pubkey(text).ok_or_else(|| "Invalid public key".to_string())
+    parse_public_key(text).ok_or_else(|| "Invalid public key".to_string())
 }
 
 impl RelayManagerFfi {
@@ -12694,8 +12688,8 @@ impl LiveSyncFfi {
     /// or not `circle`'s identity.
     pub fn new_instance(circle: &CircleManagerFfi, own_pubkey_hex: String) -> Result<Self, String> {
         validate_pubkey_hex(&own_pubkey_hex, "own_pubkey")?;
-        let pk = nostr::prelude::PublicKey::from_hex(&normalize_pubkey_hex(&own_pubkey_hex))
-            .map_err(|e| e.to_string())?;
+        let pk = public_key_from_hex(&normalize_pubkey_hex(&own_pubkey_hex))
+            .ok_or_else(|| "own_pubkey is not a public key".to_string())?;
         if pk != circle.inner.nip42_signer().public_key() {
             return Err("own_pubkey is not this account's identity".to_string());
         }
@@ -19822,6 +19816,51 @@ mod maintenance_real_ffi_tests {
     }
 
     const DELETED_PROFILE: &str = r#"{"display_name":"Old","about":"old bio","picture":"https://p.example.com/old.jpg","lud16":"old@wallet.example.com","nip05":"old@example.com","gone":true}"#;
+
+    /// A hex string longer than a key names no account: no entry reads it as
+    /// the key it begins with, and no relay is asked for that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hex_string_longer_than_a_key_names_nobody_at_the_bridge() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let fx = ScriptedProfilePool::start("longer_key");
+        let dials = || -> usize { fx.pool.iter().map(|relay| relay.connections()).sum() };
+        let key = Keys::generate().public_key().to_hex();
+        let longer = format!("{key}00");
+
+        assert_eq!(
+            fx.circle
+                .fetch_member_profiles(vec![longer.clone()], 900)
+                .await
+                .expect("a malformed entry never fails the batch")
+                .len(),
+            0
+        );
+        assert_eq!(dials(), 0, "a relay was asked for the key it begins with");
+        assert!(fx
+            .circle
+            .fetch_my_profile(longer.clone(), true)
+            .await
+            .is_err());
+        assert_eq!(
+            fx.circle
+                .plan_leave(vec![0x5a; 16], longer.clone())
+                .await
+                .expect_err("the key is refused"),
+            "Invalid self_pubkey_hex"
+        );
+        assert!(fx
+            .circle
+            .record_published_relay_list(longer, 10002, "ab".repeat(32), 1)
+            .await
+            .is_err());
+
+        fx.circle
+            .fetch_member_profiles(vec![key], 900)
+            .await
+            .expect("the fetch");
+        assert!(dials() > 0, "control: a key is asked for");
+    }
 
     /// Deleting the public profile publishes a blank one. A relay that never
     /// took the blank still serves the deleted profile, and if it is the only
