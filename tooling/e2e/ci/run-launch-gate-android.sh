@@ -572,7 +572,7 @@ crash_summary() {
     }
     { gsub(/\/data\/app\/[^ ]*/, "<app>"); gsub(/r8-map-id-[0-9a-f]+/, "r8") }
     /FATAL EXCEPTION|Caused by:|^[[:space:]]*at |Exception|Error:|Fatal signal|Abort message/ { print }
-  ' | head -n 80
+  ' | awk 'NR <= 80'
 }
 
 # ---------------------------------------------------------------------------

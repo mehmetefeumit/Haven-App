@@ -205,6 +205,11 @@ readonly KNOWN_UNWIRED_LANES=(
   'e2e-ios-real-gps.yml:e2e_ios_real_gps'
   'e2e-ios-auth-tier.yml:e2e_ios_auth_tier'
   'e2e-ios-background-publish.yml:e2e_ios_bg_publish'
+  # Those three again, as `ios-batch.sh render` writes them.
+  'e2e-ios-batches.yml:batch-ios-location'
+  'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-live-sync'
+  'e2e-ios-batches.yml:batch-ios-bgp-always-live-sync'
+  'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-poll'
   'e2e-android-lanes.yml:lane-clock-skew'
   'e2e-android-lanes.yml:lane-fgs-publish'
   'e2e-android-lanes.yml:lane-real-gps'
@@ -236,6 +241,7 @@ readonly KNOWN_UNWIRED_LANES=(
   # containment needs a recorder and is proved by the Rust layers.
   'e2e-android-lanes.yml:lane-profile-android'
   'e2e-profile.yml:e2e_profile_ios'
+  'e2e-ios-batches.yml:batch-ios-profile'
   # The photo UI row: the same hosts, the same exemption. Its
   # subject is the device-side trip through the picker and uCrop, which no
   # wire journal can see; its kind-0 plane is asserted per edit on every
@@ -608,8 +614,9 @@ readonly LOGSCAN_RUNNER_RE='run-(single-avd-scenario|ios-sim-scenario|ios-bg-pub
 check_logscan_is_on() { # <records> <file> <job>
   local records="$1" file="$2" job="$3"
   local decl value
-  job_records "${records}" "${file}" "${job}" | text_of \
-    | grep -qE -- "${LOGSCAN_RUNNER_RE}" || return
+  # Not piped: a SIGPIPEd writer would read as "no runner here", a pass.
+  grep -qE -- "${LOGSCAN_RUNNER_RE}" \
+    <<<"$(job_records "${records}" "${file}" "${job}" | text_of)" || return
   decl="$(step_records "${records}" "${file}" "${job}" 0 | text_of \
             | grep -E '^[[:space:]]*HAVEN_LOGSCAN[[:space:]]*:' | head -n 1 || true)"
   if [[ -z "${decl}" ]]; then

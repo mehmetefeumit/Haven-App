@@ -81,9 +81,9 @@
 #       `continue-on-error` and whose `if:` is absent or the standard one. A
 #       manual-only workflow, or a Markdown file with a fenced `bash …` block,
 #       is exactly the "does not run on this PR" citation 6b exists to reject.
-#       The Android lane workflow is a template, so `#workflow=` files are read
-#       as scripts/ci/lib/lane_render.sh writes them: one job per row of
-#       tooling/e2e/lanes.json, showing the oracles that row runs
+#       The Android lane and iOS batch workflows are templates, so `#workflow=`
+#       files are read as scripts/ci/lib/lane_render.sh writes them: one job per
+#       row of tooling/e2e/lanes.json, showing the oracles that row runs
 #    7. `enforced` ⇒ at least one test or guard
 #    8. `ratcheted` ⇒ a stated residual
 #    9. `accepted_deviation` ⇒ resolves to a declared deviation and carries NO
@@ -1121,8 +1121,8 @@ citation: $(tail -n 3 <<< "${rows}" | tr '\n' ' ')"
   # shellcheck disable=SC2064
   trap "rm -rf '${rendered}'" RETURN
   if ! lane_render_workflows "${root}" "${rendered}"; then
-    fail_msg "[rule 6] the Android lanes cannot be rendered, so wiring cannot be proven for any \
-citation of their workflow."
+    fail_msg "[rule 6] the device lanes cannot be rendered, so wiring cannot be proven for any \
+citation of their workflows."
     return 1
   fi
 
@@ -2138,7 +2138,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=145
+EXPECTED_FIXTURES=146
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2528,7 +2528,8 @@ _manifest_edit() { # _manifest_edit <repo> <jq-filter>
 }
 
 # In the current directory: the lane template, reached from ci.yml, a stand-in
-# `lane.sh render` and the rendering it writes, whose one row runs an oracle.
+# `lane.sh render` and the rendering it writes, whose one row runs an oracle; and
+# a stand-in `ios-batch.sh render`.
 _lane_template() {
   mkdir -p tooling/e2e/ci
   printf 'on:\n  workflow_call:\njobs:\n  lane:\n    steps:\n      - name: Finish the lane\n        run: bash tooling/e2e/ci/lane.sh finish x\n' > .github/workflows/e2e-android-lanes.yml
@@ -2536,6 +2537,7 @@ _lane_template() {
   printf 'on:\n  workflow_call:\njobs:\n  lane-x:\n    steps:\n      - name: Finish the lane\n        run: |\n          bash tooling/e2e/ci/lane.sh finish x\n          bash tooling/e2e/ci/check-oracle.sh --journal j\n' > tooling/e2e/ci/rendered.yml
   printf 'exit 0\n' > tooling/e2e/ci/check-oracle.sh
   printf 'cat "${HAVEN_LANE_REPO_ROOT}/tooling/e2e/ci/rendered.yml" > "$2"\n' > tooling/e2e/ci/lane.sh
+  printf 'printf "jobs:\\n  batch-x:\\n" > "$2"\n' > tooling/e2e/ci/ios-batch.sh
 }
 
 _fixture() { # _fixture <label> <want-rc> <want-tag> <jq-filter-or-empty> [shell-mutation]
@@ -2827,6 +2829,8 @@ self_test() {
     "rm tooling/e2e/ci/rendered.yml && ${lanes_cite}"
   _fixture "*** a rendering with no lane fails ***" 1 '[rule 6]' "" \
     "printf 'jobs:\\n' > tooling/e2e/ci/rendered.yml"
+  _fixture "*** iOS batches that do not render fail ***" 1 '[rule 6]' "" \
+    "printf 'exit 1\\n' > tooling/e2e/ci/ios-batch.sh"
   _fixture "*** a lane template that is gone fails ***" 1 '[rule 6]' "" \
     "rm .github/workflows/e2e-android-lanes.yml"
   _fixture "a guard workflow no push/pull_request reaches fails" 1 '[rule 6]' "" \

@@ -194,11 +194,13 @@ fn the_canary_constants_are_wire_canaries_verbatim() {
     assert_eq!(constants["PETNAME_STEM"], format!("{stem}{petname}"));
 }
 
+fn lane_manifest() -> serde_json::Value {
+    serde_json::from_str(&read("tooling/e2e/lanes.json")).expect("lanes.json parses")
+}
+
 /// The Android lanes: the rows of `tooling/e2e/lanes.json`.
 fn manifest_lanes() -> Vec<serde_json::Value> {
-    let manifest: serde_json::Value =
-        serde_json::from_str(&read("tooling/e2e/lanes.json")).expect("lanes.json parses");
-    manifest["lanes"].as_array().expect("lanes").clone()
+    lane_manifest()["lanes"].as_array().expect("lanes").clone()
 }
 
 #[test]
@@ -225,6 +227,23 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             "{},{}",
             between(&b4, "HAVEN_B4_GEO_LAT: \"", "\""),
             between(&b4, "HAVEN_B4_GEO_LON: \"", "\"")
+        )
+    );
+    let manifest = lane_manifest();
+    let env = manifest["ios_batches"]
+        .as_array()
+        .expect("ios_batches")
+        .iter()
+        .flat_map(|batch| batch["lanes"].as_array().expect("lanes"))
+        .find(|lane| lane["id"] == "ios-real-gps")
+        .map(|lane| &lane["env"])
+        .expect("the ios-real-gps row");
+    assert_eq!(
+        constants["COORD_B4"],
+        format!(
+            "{},{}",
+            env["HAVEN_B4_GEO_LAT"].as_str().expect("latitude"),
+            env["HAVEN_B4_GEO_LON"].as_str().expect("longitude")
         )
     );
     // …and the RUNNER's own fallback, which is a second source of truth: the

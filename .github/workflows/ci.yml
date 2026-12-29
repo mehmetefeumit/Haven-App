@@ -206,14 +206,72 @@ jobs:
     with:
       live_sync: true
 
+  # Both jobs above again, as one: their lanes one after another on one
+  # simulator and one warm build (docs/CI_RESTRUCTURE_PLAN.md §8.12). Until the
+  # parity runs are in it runs beside them, one Mac job more in every run, and
+  # it gates no release.
+  e2e-ios-core:
+    name: E2E iOS (core batch)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-core
+      job_cap: 357
+
+  # The iOS auth tier and iOS real GPS jobs below again, as one, on the same
+  # terms (docs/CI_RESTRUCTURE_PLAN.md §8.13).
+  e2e-ios-location:
+    name: E2E iOS (location batch)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-location
+      job_cap: 322
+
+  # The iOS job of the public-profile workflow again, on the same terms
+  # (docs/CI_RESTRUCTURE_PLAN.md §8.14). A release still requires the old one.
+  e2e-ios-profile:
+    name: E2E iOS (profile batch)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-profile
+      job_cap: 237
+
+  # The three legs of the iOS background-publish job below again, on the same
+  # terms, each its own job as there.
+  e2e-ios-bgp-when-in-use-live-sync:
+    name: E2E iOS (background publish batch, while-using, live-sync)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-live-sync
+      job_cap: 297
+
+  e2e-ios-bgp-always-live-sync:
+    name: E2E iOS (background publish batch, always, live-sync)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-always-live-sync
+      job_cap: 297
+
+  e2e-ios-bgp-when-in-use-poll:
+    name: E2E iOS (background publish batch, while-using, poll)
+    needs: [rust, guards, flutter]
+    uses: ./.github/workflows/e2e-ios-batches.yml
+    with:
+      batch: ios-bgp-when-in-use-poll
+      job_cap: 291
+
   # The Android lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix A): a lane is a row
   # of tooling/e2e/lanes.json, whose `why` says what it proves; its APKs are
   # built once per run in android-build.yml, and it runs as one leg of
   # e2e-android-lanes.yml through tooling/e2e/ci/lane.sh, scanning with the
   # binary the rust core group's logscan-tooling job tested. `lane-plan`
-  # validates the manifest and
-  # derives every cap. The rows marked `release_gate` are release gate jobs by
-  # their own legs' names (scripts/ci/check_ci_verdict.sh).
+  # validates the manifest and derives every cap. The rows marked
+  # `release_gate` are release gate jobs by their own legs' names
+  # (scripts/ci/check_ci_verdict.sh).
   lane-plan:
     name: Plan the Android lanes
     runs-on: ubuntu-latest
@@ -376,6 +434,12 @@ jobs:
       - launch-gate-ios
       - e2e-ios
       - e2e-ios-live-sync
+      - e2e-ios-core
+      - e2e-ios-location
+      - e2e-ios-profile
+      - e2e-ios-bgp-when-in-use-live-sync
+      - e2e-ios-bgp-always-live-sync
+      - e2e-ios-bgp-when-in-use-poll
       - lane-plan
       - android-build
       - e2e-android-lanes

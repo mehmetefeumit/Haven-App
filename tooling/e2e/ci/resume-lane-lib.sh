@@ -432,7 +432,9 @@ background_granted() {
 }
 
 package_stopped() {
-  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys package "${PKG}" 2>/dev/null | package_stopped_in
+  local out
+  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys package "${PKG}" 2>/dev/null)" \
+    && package_stopped_in <<<"${out}"
 }
 
 # resume_prefs — Haven's native resume state, as the debug app's own uid reads it.

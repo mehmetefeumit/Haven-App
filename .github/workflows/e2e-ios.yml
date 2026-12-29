@@ -144,6 +144,10 @@ jobs:
       # run-ios-sim-scenario.sh compiles it in as a --dart-define.
       HAVEN_E2E_LOCATION_RELAY: ws://localhost:7789
       FLUTTER_SUPPRESS_ANALYTICS: "true"
+      # Flutter hands this to every xcodebuild as ARCHS: the simulator is arm64,
+      # and the x86_64 slice nothing runs is built by one lane, e2e-profile.yml's
+      # (scripts/ci/check_ios_simulator_arch.sh).
+      FLUTTER_XCODE_ARCHS: arm64
       # The runtime log scanner is wired into this lane: run-ios-sim-scenario.sh
       # reads the flag and, after each drive, seals the run's needle manifest
       # and runs the transcript through tooling/e2e/ci/scan-logs.sh before the

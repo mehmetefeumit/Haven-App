@@ -139,7 +139,10 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
             -clonedSourcePackagesDirPath "${PWD}/../build/ios/SourcePackages" \
             SYMROOT="${PWD}/../build/ios" build)
-          app="${PWD}/build/ios/Release-iphonesimulator/Runner.app"
+          # A copy no later build writes to: what is checked and packaged below
+          # is what the legs launch.
+          app="${RUNNER_TEMP}/candidate/Runner.app"
+          ditto build/ios/Release-iphonesimulator/Runner.app "${app}"
           test -x "${app}/Runner"
           echo "CANDIDATE_APP=${app}" >> "${GITHUB_ENV}"
 
@@ -203,7 +206,40 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build
+
+      # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
+      # engine and the privacy blur as UIKit wires them, which only a run on a
+      # simulator shows. Built before the legs, because a simulator that has just
+      # booted takes this 3-core host 11 to 20 minutes to settle, and a launch
+      # on the busy host can take so long that XCTest gives up on it
+      # (docs/LAUNCH_GATE.md "The host settles first"). In the scheme's Debug
+      # test configuration and derived data of its own; the legs launch the
+      # copy made above, which it cannot touch.
+      # ARCHS=arm64, as for the candidate: Flutter's podhelper turns
+      # ONLY_ACTIVE_ARCH off for every pod in Debug, so cargokit would compile
+      # the Rust core a second time, for an x86_64 slice this arm64 simulator
+      # never runs. That second compile held the
+      # old build-and-test step at 1485-1869 s and took it past 35 minutes in
+      # run 47470531003, while the candidate's one-arch Rust phase took
+      # 536-703 s. 35 min keeps e2e-ios.yml's cold two-arch debug build bound
+      # (worst 1649 s with a simulator resident, run 41492770461) for one
+      # arch. Nothing is printed here: the report step below prints this
+      # transcript, filtered and scanned, also when this step was killed.
+      - name: Build the app's XCTest bundle
+        id: runner-tests-build
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
+        timeout-minutes: 35
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/runner-tests-out"
+          chmod 0700 "${RUNNER_TEMP}/runner-tests-out"
+          (cd haven/ios && xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner \
+            -destination "id=${UDID}" -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO) \
+            >"${RUNNER_TEMP}/runner-tests-out/build.out" 2>&1
 
       # One attempt is five xcodebuild runs (fresh, and two for each of the
       # upgrade and baseline legs) of at most 900 s each, their kill grace and
@@ -218,8 +254,11 @@ jobs:
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
       # a notice; the Verdict step decides from the runner's recorded verdict.
+      # Under its own if: a failed XCTest build must not keep the candidate
+      # from being launched.
       - name: Launch the candidate offline
         id: drive
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
         timeout-minutes: 193
         continue-on-error: true
         env:
@@ -267,35 +306,6 @@ jobs:
             5) echo "No iOS predecessor build to upgrade from; the fresh and relaunch legs passed." ;;
             *) echo "::error::iOS launch gate failed with rc ${rc} (1 product, 2 misuse, a malformed yanked list or a yanked baseline, 3 infrastructure, 4 upgrade source failed; the drive step's verdict line says why)"; exit 1 ;;
           esac
-
-      # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
-      # engine and the privacy blur as UIKit wires them, which only a run on a
-      # simulator shows. Built after the legs, in the scheme's Debug test
-      # configuration and derived data of its own, so it cannot touch the
-      # Release-native app they launched. ARCHS=arm64, as for the candidate:
-      # Flutter's podhelper turns ONLY_ACTIVE_ARCH off for every pod in Debug,
-      # so cargokit would compile the Rust core a second time, for an x86_64
-      # slice this arm64 simulator never runs. That second compile held the
-      # old build-and-test step at 1485-1869 s and took it past 35 minutes in
-      # run 47470531003, while the candidate's one-arch Rust phase took
-      # 536-703 s. 35 min keeps e2e-ios.yml's cold two-arch debug build bound
-      # (worst 1649 s with a simulator resident, run 41492770461) for one
-      # arch. Nothing is printed here: the report step below prints this
-      # transcript, filtered and scanned, also when this step was killed.
-      - name: Build the app's XCTest bundle
-        id: runner-tests-build
-        if: ${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}
-        timeout-minutes: 35
-        env:
-          UDID: ${{ steps.sim.outputs.udid }}
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/runner-tests-out"
-          chmod 0700 "${RUNNER_TEMP}/runner-tests-out"
-          (cd haven/ios && xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner \
-            -destination "id=${UDID}" -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO) \
-            >"${RUNNER_TEMP}/runner-tests-out/build.out" 2>&1
 
       # The legs' install and Keychain identity are removed first, so the test
       # host starts as a fresh install that no identity exists for. 10 min: a

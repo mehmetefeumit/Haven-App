@@ -155,6 +155,9 @@ jobs:
       # run-ios-sim-scenario.sh REQUIRES this env, so no default answers it.
       HAVEN_LIVE_SYNC: "false"
       FLUTTER_SUPPRESS_ANALYTICS: "true"
+      # No FLUTTER_XCODE_ARCHS, alone among the simulator lanes: this one builds
+      # x86_64 as well, and a step after the pre-build checks that it did. It is
+      # the lane a release requires (check_ci_verdict.sh).
       # The runtime log scanner is wired into this lane: run-ios-sim-scenario.sh
       # reads the flag and, after the drive, seals the run's needle manifest —
       # the host-knowable needles alone, since no recording proxy is in front
@@ -239,6 +242,22 @@ jobs:
       - name: Pre-build the iOS app
         timeout-minutes: 35
         run: bash tooling/e2e/ci/prebuild-ios-app.sh integration_test/e2e/e2e_profile_sharing.dart
+
+      # Nothing else compiles or links the app for x86_64-apple-ios. Before the
+      # drive, whose own build narrows the app to the simulator's architecture.
+      # In a debug build Runner is a stub and its code is in Runner.debug.dylib.
+      # Not `-verify_arch`: Apple's lipo refuses it with two names (job 161656485799).
+      - name: Check that both simulator architectures were built
+        run: |
+          app=haven/build/ios/iphonesimulator/Runner.app
+          for f in haven/build/ios/Debug-iphonesimulator/rust_lib_haven/librust_lib_haven.a \
+                   "${app}/Frameworks/rust_lib_haven.framework/rust_lib_haven" \
+                   "${app}/Runner" "${app}/Runner.debug.dylib"; do
+            archs=" $(lipo -archs "${f}" || true) "
+            echo "${f}:${archs}"
+            [[ "${archs}" == *" arm64 "* && "${archs}" == *" x86_64 "* ]] \
+              || { echo "::error::${f##*/} is missing, or was not built for both arm64 and x86_64"; exit 1; }
+          done
 
       # Build + start ALL host-native servers BEFORE booting the simulator, so
       # their build peaks never coincide with a resident simulator (the same

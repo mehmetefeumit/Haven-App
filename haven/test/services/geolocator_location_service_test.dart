@@ -1320,6 +1320,280 @@ void main() {
         expect(innerCancels, 0);
       });
 
+      /// Android 14+ drops every registration of a package, without telling
+      /// the client, when an update's or a restart's broadcast is handled.
+      group('a registration the platform dropped without a word', () {
+        /// One-shots in flight, in request order; the test answers them.
+        late List<Completer<geo.Position>> oneShots;
+
+        setUp(() {
+          oneShots = [];
+          when(
+            mockGeolocator.isLocationServiceEnabled(),
+          ).thenAnswer((_) async => true);
+          when(
+            mockGeolocator.checkPermission(),
+          ).thenAnswer((_) async => geo.LocationPermission.whileInUse);
+          when(
+            mockGeolocator.getLastKnownPosition(),
+          ).thenAnswer((_) async => freshFix());
+          when(
+            mockGeolocator.getCurrentPosition(
+              locationSettings: anyNamed('locationSettings'),
+            ),
+          ).thenAnswer((_) {
+            oneShots.add(Completer<geo.Position>());
+            return oneShots.last.future;
+          });
+        });
+
+        const pastTheAgeLimit = Duration(seconds: 31);
+
+        /// Listens to [service], lets [age] pass, then runs [reads]
+        /// concurrent reads, with [midFlight] between the one-shots going out
+        /// and their being served.
+        ({List<Position> seen, List<Object> ends}) readOnce(
+          FakeAsync async,
+          GeolocatorLocationService service, {
+          Duration age = pastTheAgeLimit,
+          int reads = 1,
+          AndroidStreamProfile profile =
+              const AndroidStreamProfile.foreground(),
+          void Function()? midFlight,
+          Object? oneShotError,
+        }) {
+          final seen = <Position>[];
+          final ends = <Object>[];
+          service
+              .getLocationStream(profile: profile)
+              .listen(
+                seen.add,
+                onError: ends.add,
+                onDone: () => ends.add('done'),
+              );
+          async.elapse(age);
+          for (var i = 0; i < reads; i++) {
+            unawaited(service.getCurrentLocation());
+          }
+          async.flushMicrotasks();
+          expect(oneShots, hasLength(reads), reason: 'no one-shot to serve');
+          midFlight?.call();
+          async.flushMicrotasks();
+          for (final oneShot in oneShots) {
+            if (oneShotError != null) {
+              oneShot.completeError(oneShotError);
+            } else {
+              oneShot.complete(freshFix());
+            }
+          }
+          async.flushMicrotasks();
+          return (seen: seen, ends: ends);
+        }
+
+        void expectLeftAlone() {
+          expect(inners, hasLength(1));
+          expect(innerCancels, 0);
+        }
+
+        test('is replaced once a one-shot is served, and its next fix reaches '
+            'the listener that was already there', () {
+          fakeAsync((async) {
+            final heard = readOnce(async, serviceFor());
+
+            expect(innerCancels, 1);
+            expect(inners, hasLength(2));
+            inners.last.add(freshFix());
+            async.flushMicrotasks();
+            expect(heard.seen, hasLength(1));
+            expect(heard.ends, isEmpty);
+          });
+        });
+
+        test('is replaced once for two concurrent reads', () {
+          fakeAsync((async) {
+            readOnce(async, serviceFor(), reads: 2);
+
+            expect(innerCancels, 1);
+            expect(inners, hasLength(2));
+          });
+        });
+
+        test('a subscription no older than one one-shot is left alone', () {
+          fakeAsync((async) {
+            readOnce(async, serviceFor(), age: kOneShotLocationTimeout);
+
+            expectLeftAlone();
+          });
+        });
+
+        test(
+          'a stream that delivers while the one-shot runs is left alone',
+          () {
+            fakeAsync((async) {
+              final heard = readOnce(
+                async,
+                serviceFor(),
+                midFlight: () => inners.single.add(freshFix()),
+              );
+
+              expect(heard.seen, hasLength(1));
+              expectLeftAlone();
+            });
+          },
+        );
+
+        test('a stream whose fix is fresh is left alone', () {
+          fakeAsync((async) {
+            final service = serviceFor();
+            service.getLocationStream().listen((_) {});
+            async.elapse(pastTheAgeLimit);
+            inners.single.add(freshFix());
+            async.flushMicrotasks();
+            unawaited(service.getCurrentLocation());
+            async.flushMicrotasks();
+
+            expect(oneShots, isEmpty);
+            expectLeftAlone();
+          });
+        });
+
+        test(
+          'a pause while the one-shot runs wins: nothing is re-registered',
+          () {
+            fakeAsync((async) {
+              final service = serviceFor();
+              readOnce(async, service, midFlight: service.suspendStream);
+
+              expect(innerCancels, 1);
+              expect(inners, hasLength(1));
+            });
+          },
+        );
+
+        test('a cancelled listener while the one-shot runs wins', () {
+          fakeAsync((async) {
+            final service = serviceFor();
+            final sub = service.getLocationStream().listen((_) {});
+            async.elapse(pastTheAgeLimit);
+            unawaited(service.getCurrentLocation());
+            async.flushMicrotasks();
+            unawaited(sub.cancel());
+            oneShots.single.complete(freshFix());
+            async.flushMicrotasks();
+
+            expect(inners, hasLength(1));
+          });
+        });
+
+        test('a denial seen while the one-shot runs wins', () {
+          fakeAsync((async) {
+            final service = serviceFor();
+            readOnce(
+              async,
+              service,
+              midFlight: () {
+                when(
+                  mockGeolocator.checkPermission(),
+                ).thenAnswer((_) async => geo.LocationPermission.denied);
+                unawaited(service.checkPermission());
+              },
+            );
+
+            expectLeftAlone();
+          });
+        });
+
+        test('a read made while suspended starts nothing', () {
+          fakeAsync((async) {
+            final service = serviceFor();
+            service.getLocationStream().listen((_) {});
+            async.elapse(pastTheAgeLimit);
+            service.suspendStream();
+            unawaited(service.getCurrentLocation());
+            async.flushMicrotasks();
+            oneShots.single.complete(freshFix());
+            async.flushMicrotasks();
+
+            expect(inners, hasLength(1));
+          });
+        });
+
+        test('a stream that errored is left to its own recovery', () {
+          fakeAsync((async) {
+            final service = serviceFor();
+            service.getLocationStream().listen((_) {}, onError: (_) {});
+            inners.single.addError(Exception('provider disabled'));
+            async.elapse(pastTheAgeLimit);
+            unawaited(service.getCurrentLocation());
+            async.flushMicrotasks();
+            oneShots.single.complete(freshFix());
+            async.flushMicrotasks();
+
+            expectLeftAlone();
+          });
+        });
+
+        test('denied access re-registers nothing', () {
+          fakeAsync((async) {
+            when(
+              mockGeolocator.checkPermission(),
+            ).thenAnswer((_) async => geo.LocationPermission.deniedForever);
+            final service = serviceFor();
+            service.getLocationStream().listen((_) {});
+            async.elapse(pastTheAgeLimit);
+            Object? refusal;
+            unawaited(
+              service.getCurrentLocation().then<void>(
+                (_) {},
+                onError: (Object e) => refusal = e,
+              ),
+            );
+            async.flushMicrotasks();
+
+            expect(refusal, isA<LocationServiceException>());
+            expectLeftAlone();
+          });
+        });
+
+        test('a one-shot the platform did not serve proves nothing', () {
+          fakeAsync((async) {
+            readOnce(
+              async,
+              serviceFor(),
+              oneShotError: TimeoutException('no fix'),
+            );
+
+            expectLeftAlone();
+          });
+        });
+
+        test(
+          "the foreground service's registration is left to its watchdog",
+          () {
+            fakeAsync((async) {
+              readOnce(
+                async,
+                serviceFor(),
+                profile: const AndroidStreamProfile.backgroundService(
+                  interval: Duration(seconds: 97),
+                ),
+              );
+
+              expectLeftAlone();
+            });
+          },
+        );
+
+        test('the iOS session is left alone', () {
+          fakeAsync((async) {
+            readOnce(async, serviceFor(isIOS: true));
+
+            expect(fakeIos.listenArguments, hasLength(1));
+            expect(inners, isEmpty);
+          });
+        });
+      });
+
       test('on Android a plugin stream that ends still ends the outer',
           () async {
         // The foreground service re-arms its registration on this done; only

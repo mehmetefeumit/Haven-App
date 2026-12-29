@@ -28,6 +28,10 @@ what keeps that true).
 |---|---|---|---|
 | rows `core-poll`, `core-live` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the oracle `app-egress-verdict` in `Finish the lane` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
+| `e2e-ios-batches.yml` (`ios-core`) | the lanes of `e2e-ios.yml` again, in one job on one simulator: `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path, with a proven reset between them (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` | as `e2e-ios.yml`, started and stopped per lane; none for the mirror |
+| `e2e-ios-batches.yml` (`ios-location`) | the lanes of `e2e-ios-auth-tier.yml` and `e2e-ios-real-gps.yml` again, in one job on one simulator, in that order (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives them with `run-b7-ios-auth-tier.sh` and `run-b4-ios-real-gps.sh` | the host-native relay, started and stopped per lane |
+| `e2e-ios-batches.yml` (`ios-profile`) | the iOS lane of `e2e-profile.yml` again, in a job of its own (failure mode 35), built for both simulator architectures | `ios-batch.sh`, which drives it with `run-ios-sim-scenario.sh` | host-native: the circle relay, the three profile relays (`:7778`–`:7780`) and both `local-blossom` servers, started and stopped by the lane |
+| `e2e-ios-batches.yml` (`ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync`, `ios-bgp-when-in-use-poll`) | the legs of `e2e-ios-background-publish.yml` again, one job each (failure modes 17 and 35); the system's own lines about the app are kept and scanned as well (`sim-lifecycle.log`) | `ios-batch.sh`, which drives them with `run-ios-bg-publish.sh` | the host-native relay, started and stopped by the lane |
 | row `background-catchup` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The two core lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
@@ -1016,7 +1020,8 @@ proxy and unified-log exports, both against the same manifest.
 the manifest holds depends on the lane's profile (`HAVEN_LOGSCAN_PROFILE` on
 the iOS lanes, the runner's own choice elsewhere):
 
-* **`proxy`** — the `core-poll` and `core-live` rows and `e2e-ios.yml`, the recording lanes:
+* **`proxy`** — the `core-poll` and `core-live` rows, `e2e-ios.yml` and the two core
+  lanes of `e2e-ios-batches.yml`, the recording lanes:
   sealed from the declaration sidecars the recording proxy wrote
   (`*.needles.decl`), with the host needles added. A sidecar the drive never
   wrote is rc 3 before the seal (`no needle declaration sidecar`: the drive
@@ -1027,7 +1032,8 @@ the iOS lanes, the runner's own choice elsewhere):
   (`rotate-needle-dir.sh`), so a stalled attempt's sidecar never reaches the
   next attempt's seal.
 * **`host`** — every proxy-less device lane (the other fourteen
-  Android rows, `e2e-profile.yml`, the three iOS scenario lanes): nothing was
+  Android rows, `e2e-profile.yml`, the three iOS scenario lanes, and every
+  other lane of `e2e-ios-batches.yml`): nothing was
   declared over a channel, so the seal declares what the host knows —
   `tooling/e2e/ci/host-needles.sh`: the four fixed harness seeds derived to
   pubkeys (`--host-seed`; the seed itself is never printed and never written
@@ -1989,6 +1995,23 @@ session), and a recovery edge that re-subscribes first cancels it. In a capture:
 another error means the platform refused all three re-listens and the map waits for
 the next resume.
 
+**A foreground stream dropped without an error recovers at a one-shot.** Android 14+
+(`SystemPackageResetHelper`) drops every location registration of a package when it
+handles `PACKAGE_REMOVED` (an update's included) or `PACKAGE_RESTARTED`, which can be
+seconds after the updated app was opened again, and tells the client nothing: no
+`position stream error:` line, every probe `available`, the map's own dot frozen.
+Scheduled sends go on, from the one-shot `getCurrentLocation` makes once the last
+stream fix is older than `kStreamPositionMaxAge` (168 s). When the platform serves that
+one-shot and the registration is more than 30 s old with still no fresh fix,
+`GeolocatorLocationService` replaces the registration under the same stream. In a
+capture that is `Geolocator position updates stopped` then `started` with no pause
+around them; Haven prints no line of its own. It never happens while paused, after a
+loss of access seen during the one-shot, for a stream that errored (above), for the
+foreground service's registration (its watchdog owns it) or on iOS. Until that one-shot
+the dot stays frozen: up to 168 s plus one publish interval and the one-shot's own time
+(30 s at most), or until the next resume;
+with no circle to publish to, only the recenter button makes one.
+
 **Where a lane meets this now.** B1, B3 and B5 wait for Play services'
 start-up restart before their first GPS session (failure mode 15c), so the
 reap should no longer land in one. The background stream's loss is still made
@@ -2475,8 +2498,11 @@ up"). The leg's notes say what happened to each read: `sample was still
 running after 25 s`, `sample exited <status>` or `sample wrote nothing`, and
 `the simulator's log was still being read after 25 s` or `the simulator's log
 read exited <status>`. Both reads still running at their bound point at the
-simulator host rather than the app, which is a hint and changes no class. No
-root cause is established.
+simulator host rather than the app, which is a hint and changes no class. The
+likely cause is a host still busy with the simulator's boot, so the legs start
+only after the RunnerTests build has given it time (docs/LAUNCH_GATE.md "A
+launch that never came up"); `leg <leg>: host load before <test>: …` says how
+busy it was. A failure at a load below about 100 speaks against that cause.
 
 ## Failure mode 28 — the `relay-management` row's status target is red
 
@@ -2593,10 +2619,19 @@ its install:
 
 | Line | Means | Do |
 |---|---|---|
-| `::warning::IOS-SIM-INFRA: the simulator was '<state>' at the job's first checkpoint … and was booted again` | the job's first checkpoint found it dead before any app ran, and the one re-boot a job gets succeeded (each step bounded, 300 s in all, priced into the lanes' overhead); the lane went on | nothing; the `service restarted since boot` and `host memory free` fields are the evidence if it recurs |
+| `::warning::IOS-SIM-INFRA: the simulator was '<state>' at the lane's first checkpoint … and was booted again` | the lane's first checkpoint found it dead before any app of the lane ran, and the one re-boot it gets succeeded (each step bounded, 300 s in all, priced into the lanes' overhead); the lane went on | nothing; the `service restarted since boot` and `host memory free` fields are the evidence if it recurs |
 | `::error::IOS-SIM-INFRA: … did not boot again within …` or `… one re-boot was already spent` or `… is no longer listed by CoreSimulator`, rc 3 | the re-boot failed, the one re-boot was already used, or the device is gone | infrastructure: a human re-runs the job, which gets a fresh runner. Attempt 2 is refused (the wrapper's exit trap records the failure) |
 | `::warning::IOS-SIM-UNREAD: the simulator's state could not be read …` | `simctl list` did not answer within 20 s, or answered in a shape that did not parse | nothing is judged and the lane goes on; if the device really is gone, the install fails on its own, as before this check existed |
 | `::error::IOS-SIM-LOST: the simulator is '<state>', not Booted …`, rc 1 | a later checkpoint (B7's second tier, or attempt 2) found it dead after an app may have run on it | treat it as a product failure first: an app that kills its own simulator is never re-booted into a green. Read the previous drive's transcript |
+
+In a batch (failure mode 35) a lane has its own first checkpoint, before its
+reset, and B7, B4 and the background-publish legs have another after it, for
+their own build. So the re-boot line can appear twice in one lane.
+`IOS-SIM-LOST` still means that an app may have run since a checkpoint handed
+the simulator over, but not always this lane's: if the state could not be read
+at the end of the lane before (`IOS-SIM-UNREAD`), a loss shows at this lane's
+first checkpoint, before its reset. This lane is then `infra`, and the lane
+before is the one to look at.
 
 A drive that fails also prints `iOS E2E — the simulator after the failed drive:
 <state>` (`run-ios-sim-scenario.sh`). It is evidence only and decides nothing.
@@ -3067,6 +3102,131 @@ bootstrap is a margin, not a barrier; losing it can only redden the lane.
 `flushed` and the same symptom, check whether the force-stop lines still follow
 the stream's registration; if they do not, the stream was lost some other way —
 start at `dumpsys location`.
+
+## Failure mode 35 — an iOS batch (`E2E iOS (core batch)`, `(location batch)`, `(profile batch)`, `(background publish batch, …)`) is red
+
+One job runs several lanes, one after another, and a red lane does not stop the
+next. The step `Batch verdict` says which lanes are red, as annotations and as a
+table in the run's summary. Read that first, then the lane's own three steps;
+the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its name.
+
+| Result | Means | Do |
+|---|---|---|
+| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in its old workflow (`e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`, `e2e-profile.yml`, `e2e-ios-background-publish.yml`); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
+| `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict, or the simulator was gone before any app of the lane ran and did not boot again | re-run the job |
+| `harness` | the runner refused its arguments, its environment or a step of its own preparation, such as a grant (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
+| `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |
+| `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, an oracle or the scan could not see, or the simulator's log was not read whole (below): its code is in the line | the drive's transcript, or the oracle's own message |
+| `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`); "it left no result" is a third step that was killed, at its 20-minute cap or with the job | what stopped it; then re-run the job |
+
+**`NOT_SCANNED.txt` alone in a lane's directory**: the logs could not be
+searched for identifiers and are withheld, because the scanner did not finish (its
+exit code is in the lane's third step) or its needles could not be sealed. That no
+attempt sealed any is not enough: `finish` then seals what the test declared, or
+the constants, and keeps the logs if they are clean. The build and the drive
+print to the lane's step as they run, so read that; only the simulator's log and
+the servers' are missing.
+
+**A background-publish leg.** Its runner gives one of the four P3 verdicts
+(`holds`, `leak`, `relaunched`, `unproven`) only when iOS reclaimed the app
+inside P3's settle window; an ordinary pass prints none, and an event that
+reached the relay inside the window is red either way. They are in the leg's
+first step's log. The table says `product` for every red leg of these, also where
+nothing was shown about the app: `P3 has NO verdict` after a reclaim, and `could
+not read the relay` where the app survived and the probe failed. In
+`sim-lifecycle.log`, what comes after the runner's last line is `ios-batch.sh`
+ending and removing the app.
+
+**A `reset:` line.** Each step of the reset before a lane prints exactly one:
+`done`, `refused (exit N)`, or `could not tell (…)`. For `Haven ended`,
+`Settings ended` and `Haven removed` a refusal is normal: the app was not
+running or not installed. What proves the removal is the line `Haven and its
+container gone`. Any other step that is not `done` makes the lane red without a
+drive, and the retry step's second attempt refuses as well: a lane that may have
+met the last one's keychain or grants proves nothing about its own. Seen on
+every run after an Xcode change, it is that `simctl` command's behaviour that
+changed. The next lane resets for itself and can still pass.
+
+**Location permission.** `simctl` cannot say whether an app has it, so the reset
+reads the location daemon's store. `the canary granted location` and `the
+canary's location permission seen` are about Maps, which is granted location so
+that the store is known to show a grant; `the canary's location permission
+reset` takes it back by name, because a `simctl privacy … reset all` that names
+no app exits 0 and leaves every location answer; `location permission not
+determined` then means that the store shows none, for Maps or for Haven. If the
+canary's lines are red in every lane, the store moved or changed its form, or
+Maps can no longer be granted: fix the probe (`location_permission` in
+`ios-batch.sh`), no lane is at fault. If only the last is red, Maps' reset or
+Haven's uninstall left a grant.
+
+**`… was cut off: …` / `… failed (exit N)`**: reading the simulator's log
+did not finish. What was read is scanned and kept, but it may lack the lane's
+last lines, so a clean scan of it proves nothing and the lane is `unproven`. On
+every run after an Xcode change, `simctl spawn … log collect --start` is the
+first suspect.
+
+**`… is empty or holds entries from before this lane`**: the export of the
+simulator's log did not start at the lane's start. It would be judged by one
+lane's needles while holding another's lines, so it is not kept.
+
+## Failure mode 36 — an iOS job ends in `No Xcode build settings have been found`
+
+Before it builds for a simulator, Flutter asks Xcode several things:
+`xcodebuild -list`, then `-showBuildSettings` for a device, then
+`-showBuildSettings` for the simulator. Only the last one can end the build with
+this message: Flutter allows the answer 60 s, asks once more, and gives up; both
+numbers are fixed in the tool. On a Mac that has just booted a simulator the
+answer can take longer. B7 lost both tries this way (job 161464269967) before
+any test had started: the boot ended at 04:31:42, the build command started at
+04:33:37, `-list` and the device query were done by 04:35:02, and the simulator
+query's two tries ran out at 04:37:05. So an earlier, different query is not
+enough to make the host quick.
+
+Seconds a build spends outside Xcode's own build step, in the simulator jobs of
+2026-12-20 to 28. The simulator query is part of that, and can be at most 120 of
+them:
+
+| Build | Builds | Median | Over 60 s | Longest |
+|---|---|---|---|---|
+| before the boot | 259 | 6 | 0 | 22 |
+| first after the boot | 258 | 38 | 59 | 198 |
+| second after the boot | 220 | 17 | 0 | 48 |
+
+Waiting is not what helps: a first build that started 82 to 300 s after the boot
+took 36 to 40 s at the median in every minute of that span. A build before it
+does: of those that started 300 to 420 s after the boot, 14 first ones took 18
+to 44 s and 12 second ones 5 to 12 s. A whole build lies between the two, so
+these figures cannot say whether an earlier query alone, the same one, is enough.
+
+So `boot-ios-sim.sh` ends by asking the simulator question itself
+(`ios_wait_build_settings`), in a step no test runs in and which it never fails.
+Each question may take 120 s, and it asks again until an answer takes at most
+45 s or 415 s have passed. Each line `Xcode build settings: exit 0 after N s
+(host load …)`, or `… no answer in N s …`, is one question.
+
+The words are those of `flutter build ios --simulator`, and for that command the
+wait is shown to help. It is not shown to cover `flutter test -d <udid>`, which
+names the simulator as the destination. In the first Mac run with it
+(52233607283), the first build after the wait spent these seconds outside
+Xcode's own step, counted from Flutter's notice about Swift Package Manager:
+
+| First build after the wait | Seconds |
+|---|---|
+| `flutter build ios --simulator`, six jobs | 14, 15, 16, 22, 22, 31 |
+| `flutter test -d <udid>`, three jobs | 19 (core live), 86 (core poll), 145 (profile) |
+
+The two slow ones came right after answers of 10 and 15 s. The logs do not say
+what that time went to.
+
+| Line | Means | Do |
+|---|---|---|
+| `::warning::Xcode has not answered the build settings query once in 415 s …` | not one answer; the job goes on, since Flutter's own two tries may still succeed | if the job then ends in Flutter's message: the runner was overloaded, re-run it |
+| `::warning::Xcode answers the build settings query, but not yet within 45 s …` | answers, all of them slow; the job goes on | nothing, unless Flutter then loses its two tries |
+| `::warning::Xcode refused the build settings query (exit N) …` | the query itself is wrong, so the wait shows nothing | on every run after a Flutter or Xcode change: compare the arguments with `getBuildSettings` in flutter_tools' `xcodeproj.dart` |
+| `No Xcode build settings have been found`, and no warning in the boot step | Flutter lost both tries although the wait had passed | re-run the job, and record both steps' figures here: a quick answer in the boot step was not enough |
+
+The launch gate does not wait (`no-flutter-build`): what it builds after the
+boot it builds with its own `xcodebuild`, which has no such limit.
 
 ## Known coverage gaps
 

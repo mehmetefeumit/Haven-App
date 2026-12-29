@@ -110,6 +110,13 @@
 #       `stage` does with each sink class is lane.sh --self-test's, through
 #       the real gate and wrapper.
 #
+#   (l) AN iOS BATCH SCANS EACH LANE (B.6). e2e-ios-batches.yml, read as
+#       `ios-batch.sh render` writes it, uploads the directory its lanes were
+#       staged in, which (b) cannot match with a sink; instead every drive in it
+#       is followed, before the job's next drive, by a scan-logs.sh over that
+#       lane's `ios` and `drive` sinks. The steps' conditions and the upload path
+#       are render's, which refuses any other text.
+#
 #   (h) and (i) are asked by what a job STARTS or DECLARES, not by what it
 #   captures: a proxy-starting or flag-on job whose capture this guard does
 #   not recognise still owes its profile, build, rotation and discard.
@@ -216,15 +223,16 @@ declare -A RULES_ONLY_SCRIPTS=(
 readonly RUST_TEST_SINK_RE='--sink[[:space:]]+rust-test='
 readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage' 'coverage.yml:rust-builder-coverage')
 
-# Every capturing job, counted by hand 2026-12-27, when the last Android lane
-# workflow went: 34 before, less the 14 jobs of the lanes that are rows of
-# tooling/e2e/lanes.json now, which (k) holds instead. The 20 are the five iOS
-# lanes, the three launch gates, rust-check's six cargo jobs, coverage's three
-# and soak-core's three. Ten tee'd transcripts since 2026-11-28 (rust-check's
-# six cargo jobs, haven-core-suite among them, coverage's two `cargo llvm-cov`
-# runs and its two flutter runs) — one fewer is a scan that stopped, which is a
-# decision to record here rather than to absorb.
-readonly MIN_CAPTURING_JOBS=20
+# Every capturing job, counted by hand 2026-12-28, when the last Android lane
+# workflow went: 40 before, less the 14 jobs of the lanes that are rows of
+# tooling/e2e/lanes.json now, which (k) holds instead. The 26 are the five iOS
+# lanes, the six iOS batches that run beside them, the three launch gates,
+# rust-check's six cargo jobs, coverage's three and soak-core's three. Ten
+# tee'd transcripts since 2026-11-28 (rust-check's six cargo jobs,
+# haven-core-suite among them, coverage's two `cargo llvm-cov` runs and its
+# two flutter runs) — one fewer is a scan that stopped, which is a decision to
+# record here rather than to absorb.
+readonly MIN_CAPTURING_JOBS=26
 readonly MIN_TEE_CAPTURES=10
 
 # The gated runners: every `run-*.sh` that sources logscan-gate.sh, paired
@@ -277,6 +285,7 @@ BROKEN=0
 violation() { printf 'FAIL: %s\n' "$*" >&2; VIOLATIONS=$((VIOLATIONS + 1)); }
 
 readonly LANE_TEMPLATE='e2e-android-lanes.yml'
+readonly IOS_BATCHES='e2e-ios-batches.yml'
 readonly LANE_SH='tooling/e2e/ci/lane[.]sh'
 readonly LANE_UPLOADS=('${{ runner.temp }}/lane/out/' '${{ runner.temp }}/lane/verdict.json')
 readonly STANDARD_IF="\${{ !cancelled() && steps.checkout.outcome == 'success' }}"
@@ -728,6 +737,24 @@ lane_step() {
 # fn_body <file> <function> → the function's lines, comments dropped.
 fn_body() { sed -n "/^$2() {/,/^}/p" "$1" | grep -vE '^[[:space:]]*#' || true; }
 
+# copy_workflows <from> <to> — every workflow GitHub would run, by either name.
+copy_workflows() {
+  local f
+  for f in "$1"/*.yml "$1"/*.yaml; do [[ ! -e "${f}" ]] || cp "${f}" "$2/"; done
+}
+
+check_ios_batches() { # check_ios_batches <workflow-dir>
+  local job n
+  while read -r job n; do
+    violation "(l) ${IOS_BATCHES}:${job}: ${n} of its drives are not followed by a scan-logs.sh over the lane's own \`ios\` and \`drive\` sinks before the next one, so what they staged is uploaded unscanned (or the job drives nothing at all)."
+  done < <(emit_records "$1/${IOS_BATCHES}" | awk -F'\t' '
+    !($2 in owed) { owed[$2] = drives[$2] = bad[$2] = 0 }
+    $5 != "cmd" { next }
+    $6 ~ /tooling[/]e2e[/]ci[/]run-[a-z0-9-]+[.]sh/ { bad[$2] += owed[$2]; owed[$2] = 1; drives[$2]++ }
+    $6 ~ /scan-logs[.]sh .*--sink ios=.*--sink drive=/ { owed[$2] = 0 }
+    END { for (j in owed) if (bad[j] + owed[j] || !drives[j]) print j, bad[j] + owed[j] }')
+}
+
 check_lane_template() { # check_lane_template <workflow-dir> <harness-dir>
   local wf="$1" harness="$2" records jobs job recs verb n p s last u ok
   local -A at=()
@@ -886,6 +913,7 @@ check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <
   else
     broken "(k) ${LANE_TEMPLATE} does not exist, so no Android lane was checked. If it was renamed, rename LANE_TEMPLATE with it."
   fi
+  [[ ! -f "${wf}/${IOS_BATCHES}" ]] || check_ios_batches "${wf}"
 
   for base in "${!NO_CAPTURE_WORKFLOWS[@]}"; do
     [[ -f "${wf}/${base}" ]] || violation "NO_CAPTURE_WORKFLOWS names ${base}, which does not exist under ${wf#"${REPO_ROOT}"/}. A record of a workflow that is gone is a record nobody can re-derive; delete the entry."
@@ -1235,7 +1263,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=80
+  local -r SELF_TEST_CASES=86
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1506,6 +1534,31 @@ self_test() {
   d="${tmp}/k11"; rm -rf "${d}"; cp -r "${b}" "${d}"; mv "${d}/${lt}" "${d}/wf/e2e-renamed.yml"
   _expect "(k) a lane template that is gone or renamed is BROKEN, never clean" "${d}" 2 "no Android lane was checked"
 
+  # (l) — a batch of two lanes, and each way one goes unscanned.
+  local ib="wf/${IOS_BATCHES}"
+  d="${tmp}/l0"; rm -rf "${d}"; cp -r "${b}" "${d}"
+  { printf 'name: b\non:\n  workflow_call:\njobs:\n  batch-x:\n    runs-on: xcode-27\n    steps:\n'
+    for f in one two; do
+      printf '      - name: Lane %s\n        uses: nick-fields/retry@0\n        with:\n          command: bash tooling/e2e/ci/run-ios-sim-scenario.sh %s u\n' "${f}" "${f}"
+      printf '      - name: Scan %s\n        run: |\n          bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles --sink ios=/s/u.log --sink drive=/s/%s.log\n' "${f}" "${f}"
+    done; } > "${d}/${ib}"
+  _expect "(l) a batch that scans each lane before the next passes" "${d}" 0
+  local l0="${d}"
+  d="${tmp}/l1"; mut "${l0}" "${d}" "${ib}" '/scan-logs.sh .*one[.]log/s|bash.*|true|'
+  _expect "(l) a lane whose scan is gone fails, though the next one scans" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l2"; mut "${l0}" "${d}" "${ib}" 's|--sink ios=[^ ]+ (.*two[.]log)|\1|'
+  _expect "(l) a scan that leaves out the simulator's log fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l4"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh one|run-b7-ios-auth-tier.sh|; /scan-logs.sh .*one[.]log/s|bash.*|true|'
+  _expect "(l) a lane of a runner of its own fails as well without its scan" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l3"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh|drive-ios.sh|'
+  _expect "(l) a batch with no drive this guard can see fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 0 of"
+
+  # What main judges is a copy: a workflow the copy loses is one nobody read.
+  d="${tmp}/c1"; rm -rf "${d}"; cp -r "${b}" "${d}"; mkdir "${d}/given"; mv "${d}"/wf/* "${d}/given/"
+  printf 'name: z\non: push\njobs:\n  z:\n    runs-on: ubuntu-latest\n    steps:\n      - name: T\n        run: flutter test 2>&1 | tee /tmp/z.log\n' > "${d}/given/e2e-zz.yaml"
+  copy_workflows "${d}/given" "${d}/wf"
+  _expect "an unscanned capture in a .yaml workflow survives the copy and fails" "${d}" 1 "e2e-zz.yaml"
+
   # no-capture record, extractor cross-check
   d="${tmp}/n1"; mut "${b}" "${d}" 'wf/flutter-check.yml' 's|^(\s+)run: flutter analyze.*|\1run: flutter test 2>\&1 \| tee "${RUNNER_TEMP}/t.log"|'
   _expect "a NO_CAPTURE workflow that starts capturing is a stale record" "${d}" 1 "records this workflow as capturing nothing"
@@ -1541,7 +1594,16 @@ main() {
     exit 2
   }
   log "checking that every captured log reaches the log-privacy wrapper (${wf#"${REPO_ROOT}"/}, ${harness#"${REPO_ROOT}"/})"
-  check_tree "${wf}" "${harness}" "${MIN_CAPTURING_JOBS}" "${MIN_TEE_CAPTURES}" "${REPO_ROOT}/scripts/ci"
+  # The iOS batches rendered, each a job of its own: their lanes' drives, scans
+  # and stops are then the text (a)-(i) read. The Android template stays as it
+  # is written, for (k). Not `local`: the EXIT trap outlives this function.
+  # shellcheck source=scripts/ci/lib/lane_render.sh
+  source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
+  RENDERED="$(mktemp -d)"
+  trap 'rm -rf "${RENDERED:?}"' EXIT
+  copy_workflows "${wf}" "${RENDERED}"
+  lane_render_ios "${REPO_ROOT}" "${RENDERED}" || exit 2
+  check_tree "${RENDERED}" "${harness}" "${MIN_CAPTURING_JOBS}" "${MIN_TEE_CAPTURES}" "${REPO_ROOT}/scripts/ci"
   if (( BROKEN > 0 )); then
     echo >&2
     echo "This guard could not see the repository the way it expects to. That is not" >&2
