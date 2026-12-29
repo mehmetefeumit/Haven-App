@@ -1491,7 +1491,6 @@ void _publishResolutionTests() {
       // the promise.
       final asks = <String, Future<Object?> Function(NostrCircleService)>{
         'createCircle': create,
-        'leave': (s) => s.leaveCircle(mlsGroupId: groupId),
         'removeMembers': (s) =>
             s.removeMember(mlsGroupId: groupId, memberPubkeyHex: 'aa' * 32),
         'addMembers': (s) => s.addMember(
@@ -1559,6 +1558,39 @@ void _publishResolutionTests() {
 
           expect(settles, 0);
           expect(driver.foregrounds, [false]);
+        });
+      }
+
+      // The one change asked at once: the core takes a press of Leave
+      // whatever the claim says, and one still waiting would be lost with the
+      // process.
+      for (final front in [true, false]) {
+        test('leave reaches the driver at once, handing on the lifecycle as '
+            'it reads (in front: $front), however long the session takes to '
+            'settle its claim', () async {
+          final driver = FakeChangeDriver();
+          var settles = 0;
+          final service = inFront(
+            driver,
+            front: () => front,
+            settle: () {
+              settles++;
+              return Completer<void>().future;
+            },
+          );
+
+          LeaveDelivery? answered;
+          unawaited(
+            service
+                .leaveCircle(mlsGroupId: groupId)
+                .then((delivery) => answered = delivery),
+          );
+          await pumpEventQueue();
+
+          expect(driver.calls, ['leave']);
+          expect(driver.foregrounds, [front]);
+          expect(settles, 0);
+          expect(answered, LeaveDelivery.leaving);
         });
       }
 

@@ -1120,7 +1120,9 @@ class NostrCircleService implements CircleService {
       final outcome = await _driver('Failed to leave circle').leave(
         circle: manager,
         mlsGroupId: mlsGroupId,
-        foreground: await _foreground(),
+        // Not `_foreground()`: the core takes the press whatever this says,
+        // and one still waiting for the claim is lost if the process ends.
+        foreground: _appInFront(),
       );
       final delivery = leaveDeliveryOf(outcome.status);
       debugPrint('[Leave] ${outcome.status.name}');

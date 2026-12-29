@@ -89,7 +89,8 @@ const _claimSites = <String, List<String>>{
   // live session has settled its own claim (`_foreground`, pinned below).
   'lib/src/services/nostr_circle_service.dart': [
     'createCircle(foreground: await _foreground())',
-    'leave(foreground: await _foreground())',
+    // The press of Leave waits for no claim: the core takes it regardless.
+    'leave(foreground: _appInFront())',
     'removeMembers(foreground: await _foreground())',
     'addMembers(foreground: await _foreground())',
     'updateCircleRelays(foreground: await _foreground())',
