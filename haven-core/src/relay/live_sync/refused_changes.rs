@@ -1316,6 +1316,37 @@ async fn a_change_still_owed_a_copy_hurries_no_drive_of_the_one_behind_it() {
     }
 }
 
+/// A drive that ends just before a copy is due comes back for it five seconds
+/// later, no sooner and no later (the processor's `DRIVE_TIMER_FLOOR_MS`, a
+/// promise of `SECURITY.md`), and the copy is sent once.
+#[tokio::test]
+async fn a_copy_due_just_after_a_drive_is_sent_five_seconds_after_it() {
+    const FLOOR: Duration = Duration::from_secs(5);
+    let device = Device::new(true).await;
+    device.processor.set_background_burst(false);
+    device.relays[0].answers(Answer::Takes);
+    device.relays[1].answers(Answer::Silent);
+    device.updates_itself(&device.group).await;
+    device.processor.request_drive();
+    // The first relay's answer may have ended the send to the second.
+    device.drives_within(Duration::from_mins(2), 8).await;
+    let parts = device.processor.for_test();
+    let due = parts.drive_due_in().expect("premise: a copy is owed");
+    let early = due.checked_sub(Duration::from_secs(2));
+    device.time.pass(early.expect("premise: it is not due yet"));
+    let before = device.changes().map(|sent| sent.len());
+
+    device.processor.request_drive();
+    device.drives_within(Duration::ZERO, 1).await;
+    let sent = device.changes().map(|sent| sent.len());
+    assert!(sent == before, "a copy was sent before it was due");
+    assert_eq!(parts.drive_due_in(), Some(FLOOR));
+
+    device.drives_within(FLOOR, 1).await;
+    let sent = device.changes().map(|sent| sent.len());
+    assert!(sent == [before[0], before[1] + 1], "not sent exactly once");
+}
+
 /// A relay that cannot be reached is owed the copy of a change another took on
 /// MDK's schedule for one, from five seconds to an hour and no longer.
 #[tokio::test]
