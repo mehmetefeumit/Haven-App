@@ -118,8 +118,6 @@ import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/constants/profile_refresh_tiers.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
-import 'package:haven/src/providers/live_sync_provider.dart'
-    show liveSyncEnabled;
 import 'package:haven/src/providers/member_profile_refresh_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -922,26 +920,19 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
         case SubscriptionHealthAction.awaitingForeground:
           break;
       }
-      // The re-invites MDK owes, on the same foreground cadence: each lookup
-      // keeps MDK's own schedule, so a tick re-asks nothing that is not due.
-      // The strict read again, at the call.
+      // One drive of all that is stored, on the same foreground cadence: a
+      // change no relay has taken yet is sent again and the re-invites MDK
+      // owes are made, each on MDK's own schedule, so a tick re-asks nothing
+      // that is not due. The strict read again, at the call.
       await ref
           .read(maintenanceServiceProvider)
           .reinviteOwed(foreground: appIsResumed());
-      // A logout during the re-invites: what follows would be the next
-      // identity's.
+      // A logout during the drive: what follows would be the next identity's.
       if (!_isCurrent(generation)) return;
-      // With no live plane, nothing else drives the stored records: a change
-      // a relay has not taken yet is sent again from here.
-      if (!liveSyncEnabled) {
-        await ref
-            .read(maintenanceServiceProvider)
-            .resumeDrive(foreground: appIsResumed());
-        if (!_isCurrent(generation)) return;
-        // A removal that drive made is learnt from the roster alone (the
-        // location read filters on it), and no event re-reads it here.
-        ref.invalidate(circlesProvider);
-      }
+      // A removal that drive made, or a leave it ended, is learnt from the
+      // circles alone (the location read filters on them), and no event
+      // re-reads them here.
+      ref.invalidate(circlesProvider);
       // Every leave this device asked for, on the same foreground cadence.
       await carryOnLeavesNow(inFront: appIsResumed);
     } on Object catch (e) {

@@ -10,8 +10,6 @@ import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
-import 'package:haven/src/providers/live_sync_provider.dart'
-    show liveSyncEnabled;
 import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
@@ -997,14 +995,15 @@ void main() {
         );
       });
 
-      test('with no live plane the tick drives the stored records, with the '
-          'strict claim; with one it leaves them to it', () async {
+      test('the tick drives the stored records once, in the drive that makes '
+          'the re-invites, with the strict claim', () async {
         final fake = await tickIn(AppLifecycleState.resumed);
-        expect(fake.resumeClaims, liveSyncEnabled ? isEmpty : [true]);
+        expect(fake.reinviteClaims, [true]);
+        expect(fake.resumeClaims, isEmpty);
       });
 
-      test('with no live plane the roster is read again after the drive, so '
-          'a removal it made reaches the location read', () async {
+      test('the circles are read again after the drive, so a removal it made '
+          'or a leave it ended reaches the location read', () async {
         binding
           ..resetInternalState()
           ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -1026,7 +1025,7 @@ void main() {
 
         expect(
           circles.methodCalls.where((c) => c == 'getVisibleCircles').length,
-          liveSyncEnabled ? reads : reads + 1,
+          reads + 1,
         );
       });
 

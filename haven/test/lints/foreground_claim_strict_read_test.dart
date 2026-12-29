@@ -68,7 +68,6 @@ const _claimSites = <String, List<String>>{
     'maintainRelayList(foreground: appIsResumed())',
     'maintainSubscriptionHealth(foreground: appIsResumed())',
     'reinviteOwed(foreground: appIsResumed())',
-    'resumeDrive(foreground: appIsResumed())',
   ],
   // The Android service's cycle drives its stored records claiming nothing.
   'lib/src/services/background_location_task.dart': [
