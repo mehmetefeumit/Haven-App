@@ -1868,7 +1868,8 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   `decideResume`, starting the service or posting one resume notice; every system start of the
   service passes `SystemStartGate` first; "Allow all the time" is requested after the disclosure on
   Android 11+; a UI launch no longer stops a running service (the per-build stop removed, the
-  start/stop serialized). New lane `e2e-android-resume.yml`; the Android JVM unit tests run in
+  start/stop serialized). New lane `e2e-android-resume.yml` (since 2026-12-29 the `resume` and `resume-stop` rows of
+  `tooling/e2e/lanes.json`); the Android JVM unit tests run in
   `build-check.yml`. *Consent (OD-R3):* the background disclosure is versioned
   (`kBackgroundDisclosureVersion` = 2, `INV-L-RESUME-NEEDS-CURRENT-DISCLOSURE`); a user with an older
   acceptance sees the updated text once, at a foreground, and "Not now" keeps sharing while Haven

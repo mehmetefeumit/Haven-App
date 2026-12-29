@@ -1473,7 +1473,7 @@ e2e-nightly.yml builds: core-poll integration relay-management" ]] \
   local lane_id
   while IFS= read -r lane_id; do held_to_pins "${lane_id}"; done < <(jq -r '.lanes[].id' "${MANIFEST}")
   # The tolerance no build passes: the target's own default is the lane's.
-  grep -A1 "'HAVEN_B3_GEO_TOLERANCE_DEG'" "${REPO_ROOT}/haven/integration_test/b3_real_gps_test.dart" | grep -qF "defaultValue: '1e-5'" \
+  grep -qF "defaultValue: '1e-5'" <<<"$(grep -A1 "'HAVEN_B3_GEO_TOLERANCE_DEG'" "${REPO_ROOT}/haven/integration_test/b3_real_gps_test.dart")" \
     && ok "real-gps judges a fix to 1e-5 degrees" || bad "b3_real_gps_test.dart's HAVEN_B3_GEO_TOLERANCE_DEG default is not 1e-5"
   # The belt's place: under always(), after the drive, ahead of every step that
   # needs the network or judges the lane; and the relays' teardown on every
