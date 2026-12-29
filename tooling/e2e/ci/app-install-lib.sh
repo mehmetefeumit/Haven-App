@@ -67,7 +67,21 @@
 # before it installed. Its probe can only err towards the barrier: anything but
 # a `package:` line reads as absent.
 #
-# FAIL CLOSED, never best-effort. A failed install, a barrier command this
+# ## The late kill install_fresh waits out (failure mode 11b)
+#
+# On Android 14 an uninstall can kill the app installed after it. Removing a
+# package removes its recent task, and while that task still holds the activity
+# `am force-stop` just finished — it stays attached until the closing transition
+# has played — ActivityTaskSupervisor.cleanUpRemovedTask puts the kill off by
+# KILL_TASK_PROCESSES_TIMEOUT_MS (1 s) and then kills every process of that
+# PACKAGE NAME that has no activity yet (android-14.0.0_r1,
+# killTaskProcessesIfPossible). A reinstalled app being started in that second is
+# killed before it attaches, and nothing answers its `am start -W`: 25 of 237
+# launches in run 52574482752. Neither barrier above reaches that message, so
+# install_fresh uninstalls only once no such task is left, and it is never posted.
+#
+# FAIL CLOSED, never best-effort. A task still there after INSTALL_TASK_SECS, an
+# activity dump that cannot be read, a failed install, a barrier command this
 # runner could not execute at all, a device that cannot run the barrier (the
 # commands arrived in API 34), a guest that reports no exit codes or answers 0
 # to a command it cannot have, and a queue still backed up after
@@ -87,7 +101,28 @@
 #   bash tooling/e2e/ci/app-install-lib.sh --check-installs [<root>]  # the pin
 
 readonly INSTALL_BARRIER_SECS=120
+# A closing transition usually ends within half a second; its own timeout and the
+# launcher's idle timeout, which can each hold the task, are 5 s and 10 s.
+readonly INSTALL_TASK_SECS=30
 readonly APP_INSTALL_PKG='com.oblivioustech.haven'
+
+# Run by the device's shell: wait until the activity hierarchy holds no task or
+# activity of the package. An activity still exiting is printed under its task
+# (TaskFragment.dump prints every child), and a task leaves with its last
+# activity. The task's own line counts as well as the activity's, because another
+# app's activity on top of Haven's task (the Photo Picker, say) holds the kill
+# just the same. The marker is the line dumpsys prints straight AFTER the
+# hierarchy: without it nothing is known. With it alone the hierarchy was read
+# whole and names nothing of the package. A task still there shows on both sides
+# of it, because the state it opens lists every root task a second time.
+readonly _APP_INSTALL_TASK_CMD='while :; do
+  seen="$(dumpsys activity activities | grep -E "^ActivityTaskSupervisor state:|^ *[*] (Task[{]|Hist ).*com[.]oblivioustech[.]haven")"
+  case "$seen" in
+    "ActivityTaskSupervisor state:") echo haven-task-gone; exit ;;
+    *"ActivityTaskSupervisor state:"*) sleep 0.2 ;;
+    *) echo haven-task-unread; exit ;;
+  esac
+done'
 
 # The line the barrier's round trip asks the guest to print: the handler drain's
 # exit code, the barrier's, then the two unknown-command controls'.
@@ -101,6 +136,26 @@ _app_install_present() {
   out="$(adb -s "$1" shell pm path "${APP_INSTALL_PKG}" 2>/dev/null \
     | tr -d '\r')" || true
   grep -q '^package:' <<<"${out}"
+}
+
+# _app_install_task_gone <device> — wait for _APP_INSTALL_TASK_CMD's answer.
+_app_install_task_gone() {
+  local out rc=0
+  out="$(timeout "${INSTALL_TASK_SECS}" adb -s "$1" shell "${_APP_INSTALL_TASK_CMD}")" || rc=$?
+  out="${out//$'\r'/}"
+  if (( rc == 0 )) && [[ "${out}" == haven-task-gone ]]; then
+    return 0
+  fi
+  if (( rc == 124 )); then
+    echo "ERROR: ${INSTALL_TASK_SECS} s after its force-stop, $1 still holds a" \
+         "task of ${APP_INSTALL_PKG}. Uninstalling now can make Android kill" \
+         "the app installed next (docs/E2E_TROUBLESHOOTING.md failure mode 11b)." >&2
+  else
+    echo "ERROR: cannot tell whether $1 still holds a task of" \
+         "${APP_INSTALL_PKG}: its activity dump was not read (exit ${rc}," \
+         "answer ${out:-<none>})." >&2
+  fi
+  return 1
 }
 
 # install_app <device> <apk> — install <apk> over whatever is on <device>. When
@@ -219,13 +274,15 @@ install_app() {
 # install_fresh <device> <apk> — clear any prior install, then install_app,
 # whose install is therefore fresh. What it clears is a sticky foreground
 # service from an earlier target, which `install -r` keeps and reconnects to the
-# next engine (run-single-avd-scenario.sh, Phase 2), and that target's data. A
+# next engine (run-single-avd-scenario.sh, Phase 2), and that target's data. The
+# wait between the two clearing commands is for the late kill (see the header). A
 # missing package fails both clearing commands, so their exit codes cannot tell
 # a failed clear from nothing to clear; the probe after them can.
 install_fresh() {
   local device="$1" apk="$2"
   echo "  clearing any prior ${APP_INSTALL_PKG} on ${device}..."
   adb -s "${device}" shell am force-stop "${APP_INSTALL_PKG}" || true
+  _app_install_task_gone "${device}" || return 1
   adb -s "${device}" uninstall "${APP_INSTALL_PKG}" >/dev/null 2>&1 || true
   if _app_install_present "${device}"; then
     echo "ERROR: ${APP_INSTALL_PKG} is still on ${device} after its uninstall;" \
@@ -506,12 +563,15 @@ EOF
 # floor: a floor lets a fixture be deleted and the suite stay green, which is
 # how a prose count once reported success here. Change it only in the commit
 # that adds or removes a fixture.
-readonly APP_INSTALL_SELF_TEST_FIXTURES=80
+readonly APP_INSTALL_SELF_TEST_FIXTURES=98
 
 # The calls install_fresh and install_app make on the stub device, verbatim —
 # transcribed here rather than shared with the code, so that changing either
 # reds the suite.
 readonly _AI_STOP='-s emulator-5554 shell am force-stop com.oblivioustech.haven'
+readonly _AI_TASK_BOUND='timeout 30 adb -s emulator-5554 shell while :; do'
+readonly _AI_TASK='-s emulator-5554 shell while :; do'
+readonly _AI_DUMP='dumpsys activity activities'
 readonly _AI_UNINSTALL='-s emulator-5554 uninstall com.oblivioustech.haven'
 readonly _AI_PROBE='-s emulator-5554 shell pm path com.oblivioustech.haven'
 readonly _AI_INSTALL='-s emulator-5554 install -r /tmp/fixture.apk'
@@ -523,8 +583,12 @@ _ai_write_stubs() {
   mkdir -p "${tmp}/bin"
   cat > "${tmp}/bin/adb" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "${STUB_CALLS}"
+printf '%s\n' "${*%%$'\n'*}" >> "${STUB_CALLS}"
 case "$*" in
+  *"shell while :; do"*)
+    # Run as the device's shell would run it, over the stub `dumpsys` below.
+    shift 3
+    exec bash -c "$*" ;;
   *"wait-for-broadcast-barrier"*)
     # The verdict line is this file's own protocol, so playing it is modelling,
     # not remembering: <drain> <barrier> <cmd control> <am control>, where a
@@ -608,7 +672,7 @@ STUB
 # — and only it — rewritten to 1 s. Options are passed through untouched, so
 # `-k`'s kill, the 124 on expiry and a pass-through rc are the real tool's
 # behaviour rather than this file's idea of it.
-printf 'timeout %s\n' "$*" >> "${STUB_CALLS}"
+printf 'timeout %s\n' "${*%%$'\n'*}" >> "${STUB_CALLS}"
 opts=()
 while [[ "${1:-}" == -* ]]; do
   case "$1" in
@@ -620,18 +684,59 @@ done
 shift
 exec "${STUB_REAL_TIMEOUT}" "${opts[@]}" 1 "$@"
 STUB
-  chmod +x "${tmp}/bin/adb" "${tmp}/bin/timeout"
+  # `dumpsys activity activities`, in the shape and order API 34 prints it: the
+  # header, the hierarchy, then the supervisor's state, which lists every root
+  # task again (TaskDisplayArea.dump; without that line this suite passed a wait
+  # that refused every device Haven had run on, run 52591063850). Each read after a
+  # force-stop shows what STUB_TASK says is still there.
+  cat > "${tmp}/bin/dumpsys" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "dumpsys $*" >> "${STUB_CALLS}"
+haven_task='  * Task{e88a194 #11 type=standard A=10144:com.oblivioustech.haven U=0 visible=false visibleRequested=false mode=fullscreen translucent=true sz=1}'
+exiting='    * Hist  #0: ActivityRecord{74033da u0 com.oblivioustech.haven/.MainActivity t11 f} isExiting}'
+picker='    * Hist  #1: ActivityRecord{2a0be4c u0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity t11 f}'
+other_task='  * Task{1df3cd0 #9 type=standard A=10144:haven.other.affinity U=0 sz=1}'
+again=''
+reads=0
+[[ ! -e "${STUB_STATE}.dumps" ]] || reads="$(cat "${STUB_STATE}.dumps")"
+echo $(( reads + 1 )) > "${STUB_STATE}.dumps"
+if [[ "${STUB_TASK}" == down ]]; then
+  echo "Can't find service: activity" >&2
+  exit 0
+fi
+echo 'ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)'
+echo 'Display #0 (activities from top to bottom):'
+echo '  * Task{f0fc07e #1 type=home U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}'
+echo '      * Hist  #0: ActivityRecord{8ad9493 u0 com.android.launcher3/.uioverrides.QuickstepLauncher t7}'
+case "${STUB_TASK}:${reads}" in
+  closing:0) again="${haven_task}"; printf '%s\n' "${again}" "${exiting}" ;;
+  picker:0)  again="${haven_task}"; printf '%s\n' "${again}" "${picker}" ;;
+  affinity:0) again="${other_task}"; printf '%s\n' "${again}" "${exiting}" ;;
+  stuck:*)   again="${haven_task}"; printf '%s\n' "${again}" "${exiting}" ;;
+  # dumpsys gives up on a service that does not answer in 10 s; what it printed
+  # by then can end anywhere, before Haven's task included.
+  cut:*)     printf '\n%s\n' "*** SERVICE 'activity' DUMP TIMEOUT (10000ms) EXPIRED ***"; exit 0 ;;
+  cut-late:*) printf '%s\n' "${haven_task}"; exit 0 ;;
+esac
+printf '\n%s\n' 'ActivityTaskSupervisor state:'
+echo '      * Task{f0fc07e #1 type=home U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}'
+[[ -z "${again}" ]] || echo "    ${again}"
+# Named outside the hierarchy, where a mention holds nothing up.
+echo '  mLastPausedActivity: ActivityRecord{74033da u0 com.oblivioustech.haven/.MainActivity t-1 f}}'
+STUB
+  chmod +x "${tmp}/bin/adb" "${tmp}/bin/timeout" "${tmp}/bin/dumpsys"
 }
 
 # _ai_run <function> <present|absent> <install ok|failed|silent>
 #         <barrier flushed|alt-codes|no-handler|no-barrier|lying-shell|mute|
 #                  unrunnable|offline|wedged>
 #         [<probe clean|noise|noise-once>] [<uninstall ok|stuck>]
+#         [<task none|closing|picker|affinity|stuck|cut|cut-late|down>]
 # Runs `<function> emulator-5554 /tmp/fixture.apk` on the stub device and
 # leaves its rc in ai_rc, its calls in ${tmp}/calls and its stderr in ${tmp}/err.
 _ai_run() {
   : > "${tmp}/calls"
-  rm -f "${tmp}/installed" "${tmp}/installed.probed"
+  rm -f "${tmp}/installed" "${tmp}/installed.probed" "${tmp}/installed.dumps"
   if [[ "$2" == present ]]; then
     : > "${tmp}/installed"
   fi
@@ -640,6 +745,7 @@ _ai_run() {
     export PATH="${tmp}/bin:${PATH}" STUB_CALLS="${tmp}/calls" \
       STUB_STATE="${tmp}/installed" STUB_INSTALL="$3" STUB_BARRIER="$4" \
       STUB_PROBE="${5:-clean}" STUB_UNINSTALL="${6:-ok}" \
+      STUB_TASK="${7:-none}" \
       STUB_REAL_TIMEOUT="${real_timeout}"
     "$1" emulator-5554 /tmp/fixture.apk
   ) >/dev/null 2>"${tmp}/err" || ai_rc=$?
@@ -667,6 +773,13 @@ _ai_expect_calls() { # <label> <call>...
   if [[ "$(cat "${tmp}/calls")" != "$(printf '%s\n' "${@:2}")" ]]; then
     echo "SELF-TEST FAIL ($1): the device saw:" >&2
     sed 's/^/    /' "${tmp}/calls" >&2
+    fail=1
+  fi
+}
+_ai_expect_no_uninstall() { # <label>
+  ran=$(( ran + 1 ))
+  if grep -qxF -- "${_AI_UNINSTALL}" "${tmp}/calls"; then
+    echo "SELF-TEST FAIL ($1): the package was uninstalled" >&2
     fail=1
   fi
 }
@@ -751,6 +864,7 @@ _ai_suite_timeout() {
 # run-single-avd-scenario.sh's --self-test (its fixtures 8a-8d).
 # ---------------------------------------------------------------------------
 _ai_suite_fresh() {
+  local -a clear=("${_AI_TASK_BOUND}" "${_AI_TASK}" "${_AI_DUMP}")
   # (1) THE PROMISE, from a device that already has the package: a clean slate,
   #     checked, the install — fresh, because the slate is clean — a check that
   #     it landed, and only then, under the full bound and on the same device, a
@@ -758,7 +872,7 @@ _ai_suite_fresh() {
   #     broadcasts are sent from.
   _ai_run install_fresh present ok flushed
   _ai_expect_ok 1
-  _ai_expect_calls 1b "${_AI_STOP}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
+  _ai_expect_calls 1b "${_AI_STOP}" "${clear[@]}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
     "${_AI_PROBE}" "${_AI_INSTALL}" "${_AI_PROBE}" "${_AI_BOUND}" "${_AI_BARRIER}"
 
   # (1c) THE PATH EVERY LANE TAKES FIRST: a freshly booted guest with nothing to
@@ -767,7 +881,7 @@ _ai_suite_fresh() {
   #      is the same one, barrier included.
   _ai_run install_fresh absent ok flushed
   _ai_expect_ok 1c
-  _ai_expect_calls 1d "${_AI_STOP}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
+  _ai_expect_calls 1d "${_AI_STOP}" "${clear[@]}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
     "${_AI_PROBE}" "${_AI_INSTALL}" "${_AI_PROBE}" "${_AI_BOUND}" "${_AI_BARRIER}"
 
   # (1e) An uninstall that leaves the package fails, by name, before installing:
@@ -776,7 +890,7 @@ _ai_suite_fresh() {
   _ai_run install_fresh present ok flushed clean stuck
   _ai_expect_refused 1e
   _ai_expect_named 1f 'still on emulator-5554 after its uninstall'
-  _ai_expect_calls 1g "${_AI_STOP}" "${_AI_UNINSTALL}" "${_AI_PROBE}"
+  _ai_expect_calls 1g "${_AI_STOP}" "${clear[@]}" "${_AI_UNINSTALL}" "${_AI_PROBE}"
 
   # (2) A guest whose package manager cannot drain its handler — the command
   #     arrived in API 34 — fails, never drives unflushed, and says why.
@@ -802,8 +916,43 @@ _ai_suite_fresh() {
   _ai_run install_fresh present silent flushed
   _ai_expect_refused 4c
   _ai_expect_named 4d 'reported success, but'
-  _ai_expect_calls 4e "${_AI_STOP}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
+  _ai_expect_calls 4e "${_AI_STOP}" "${clear[@]}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
     "${_AI_PROBE}" "${_AI_INSTALL}" "${_AI_PROBE}"
+}
+
+# ---------------------------------------------------------------------------
+# Suite 1b: install_fresh uninstalls only once the force-stopped app's task is
+# gone (failure mode 11b).
+# ---------------------------------------------------------------------------
+_ai_suite_task() {
+  local task
+  # (4f) A task the first read still holds — with Haven's exiting activity, with
+  #      another app's activity on top of it, or under an affinity that does not
+  #      name the package — is read again, and nothing is uninstalled between.
+  for task in closing picker affinity; do
+    _ai_run install_fresh present ok flushed clean ok "${task}"
+    _ai_expect_ok "4f ${task}"
+    _ai_expect_calls "4g ${task}" "${_AI_STOP}" "${_AI_TASK_BOUND}" "${_AI_TASK}" \
+      "${_AI_DUMP}" "${_AI_DUMP}" "${_AI_UNINSTALL}" "${_AI_PROBE}" \
+      "${_AI_PROBE}" "${_AI_INSTALL}" "${_AI_PROBE}" "${_AI_BOUND}" "${_AI_BARRIER}"
+  done
+
+  # (4h) A task that never leaves fails within the bound, by name, and the
+  #      uninstall that would arm the late kill is never sent.
+  _ai_run install_fresh present ok flushed clean ok stuck
+  _ai_expect_refused 4h
+  _ai_expect_named 4i '30 s after its force-stop, emulator-5554 still holds a task'
+  _ai_expect_no_uninstall 4j
+
+  # (4k) A dump that did not reach the end of the hierarchy names no Haven task
+  #      as well as an empty hierarchy does, and proves nothing: refused, as is
+  #      one that says nothing at all, or was cut after naming it.
+  for task in cut cut-late down; do
+    _ai_run install_fresh present ok flushed clean ok "${task}"
+    _ai_expect_refused "4k ${task}"
+    _ai_expect_named "4l ${task}" 'its activity dump was not read'
+    _ai_expect_no_uninstall "4m ${task}"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1369,7 @@ app_install_lib_self_test() {
   _ai_write_stubs
   _ai_suite_timeout
   _ai_suite_fresh
+  _ai_suite_task
   _ai_suite_app
   _ai_suite_pin
 

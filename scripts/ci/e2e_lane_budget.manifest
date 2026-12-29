@@ -65,6 +65,9 @@ root main#1/do_arm#1/become_root#1/sleep:1#1 charge ROOT_WAIT_SECS + ADB_SECS + 
 guest main#1/*/gbatch#*/timeout:GUEST_SECS#1 charge GUEST_SECS
 
 lib tooling/e2e/ci/app-install-lib.sh
+# install_fresh's wait, between its force-stop and its uninstall, until the
+# activity manager holds no task of the package.
+task */timeout:INSTALL_TASK_SECS#1 charge INSTALL_TASK_SECS
 barrier */timeout:INSTALL_BARRIER_SECS#1 charge INSTALL_BARRIER_SECS
 
 lib tooling/e2e/ci/photo-picker-lib.sh
