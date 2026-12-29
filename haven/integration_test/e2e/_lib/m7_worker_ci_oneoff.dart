@@ -70,6 +70,7 @@ library;
 import 'dart:ui' show DartPluginRegistrant;
 
 import 'package:flutter/foundation.dart' show kReleaseMode;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart';
 import 'package:haven/src/rust/api.dart' show allowWsLoopbackForTest;
 import 'package:haven/src/rust/frb_generated.dart';
@@ -106,6 +107,15 @@ const String kM7CiLoopbackFailedMarker =
     '[M7CI] ws:// loopback opt-in FAILED — cold worker cannot reach the CI '
     'relay';
 
+/// Logged with what the worker's own engine answers to
+/// `backgroundSendsPermitted`. WorkManager's engine has no plugin but what the
+/// generated registrant attaches, so an answer proves the permission is served
+/// there; Phase A, whose setup makes every choice that allows background
+/// sends, requires a yes. Pinned verbatim in
+/// `tooling/e2e/ci/run-m7-background-catchup.sh`.
+const String kM7CiSendsPermittedMarker =
+    '[M7CI] background sends permitted on the worker engine:';
+
 /// CI-only WorkManager entry-point: prepare the cold isolate the way
 /// production does, additionally arm the debug `ws://` loopback opt-in for
 /// THIS process, then run the production wake body.
@@ -132,10 +142,11 @@ void m7CiCallbackDispatcher() {
   DartPluginRegistrant.ensureInitialized();
 
   executeWakeTask((taskName, inputData) async {
-    // (2b) THE ONLY DELTA vs production. The bridge must be up before the FFI
-    // call, so init it here; the production bootstrap's own `RustLib.init()`
+    // (2b) THE ONLY DELTA vs production, beside a probe that only reads. The
+    // bridge must be up before the FFI call, so init it here; the production bootstrap's own `RustLib.init()`
     // is duplicate-init tolerant and simply logs a note when it runs second.
     await _armWsLoopbackForColdWorker();
+    await _probeBackgroundSendsPermission();
     // (3) The production wake body, verbatim.
     return runBackgroundCatchupWake();
   });
@@ -160,6 +171,19 @@ Future<void> _armWsLoopbackForColdWorker() async {
     debugPrint(kM7CiLoopbackArmedMarker);
   } on Object catch (e) {
     debugPrint('$kM7CiLoopbackFailedMarker: ${e.runtimeType}');
+  }
+}
+
+/// Raw, not through `BackgroundSendsPermission`: that one reads a channel
+/// nobody serves as a plain no.
+Future<void> _probeBackgroundSendsPermission() async {
+  try {
+    final answer = await const MethodChannel(
+      'haven.app/background_sends',
+    ).invokeMethod<Object?>('backgroundSendsPermitted');
+    debugPrint('$kM7CiSendsPermittedMarker ${answer == true}');
+  } on Object catch (e) {
+    debugPrint('[M7CI] background-sends probe failed: ${e.runtimeType}');
   }
 }
 

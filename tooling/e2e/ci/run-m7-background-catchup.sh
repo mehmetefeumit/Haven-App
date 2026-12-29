@@ -235,6 +235,8 @@ readonly MARK_WORKER_STARTED='WM-WorkerWrapper: Starting work for dev.fluttercom
 # only one of them is a delivery regression.
 readonly MARK_CI_LOOPBACK_ARMED='[M7CI] ws:// loopback opt-in armed'
 readonly MARK_CI_LOOPBACK_FAILED='[M7CI] ws:// loopback opt-in FAILED'
+# VERBATIM kM7CiSendsPermittedMarker, same file.
+readonly MARK_CI_SENDS_PERMITTED='[M7CI] background sends permitted on the worker engine:'
 # workmanager writes this file into the app's temp directory, code_cache/ on
 # Android, at every wake, with the local time; both dispatchers delete it at
 # once (executeWakeTask in background_catchup_worker.dart).
@@ -1140,6 +1142,9 @@ phase_a() {
   install_fresh "${DEVICE}" "${APK_SETUP}" \
     || fail "the fresh install of the setup APK did not complete (see the ERROR above)."
   grant_perms
+  # "Allow all the time", without which nothing may be sent in the background.
+  adb -s "${DEVICE}" shell pm grant "${PKG}" android.permission.ACCESS_BACKGROUND_LOCATION \
+    || fail "could not grant ACCESS_BACKGROUND_LOCATION."
 
   # Capture logcat for the WHOLE phase (started BEFORE the drive), so the one-off
   # worker's markers are captured whether it runs COLD (after go_cold + force-run
@@ -1196,6 +1201,12 @@ phase_a() {
     fail "worker never logged '${MARK_SWEEP_COMPLETE}' within ${MARKER_TIMEOUT}s (sweep did not run)."
   fi
   assert_wake_file_deleted
+  # Printed before the sweep, so the sweep's marker above has already flushed it.
+  if ! grep -aqF -- "${MARK_CI_SENDS_PERMITTED} true" "${LOG_DIR}/logcat.a.log" 2>/dev/null; then
+    echo_log_tail "${LOG_DIR}/logcat.a.log"
+    fail "the cold worker's engine did not answer backgroundSendsPermitted with a yes, though the setup made every choice that allows it: no '${MARK_CI_SENDS_PERMITTED}' line means BackgroundSendsPlugin is not attached to that engine, a false one that its reader refused."
+  fi
+  echo "[phase-a] background sends permitted, as the user chose, on the worker engine."
 
   local circles locations relay_errors
   circles="$(parse_counter "${LOG_DIR}/logcat.a.log" circles)"

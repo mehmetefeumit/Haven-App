@@ -17,7 +17,8 @@
 ///   3. ONE kind-445 peer location published by a `SyntheticUser` (Bob) to the
 ///      CI relay — the update the worker's receive-only sweep would decrypt;
 ///   4. `kBackgroundSharingKey = true` in the REAL (on-disk) SharedPreferences,
-///      so the worker's consent gate passes;
+///      so the worker's consent gate passes, and the background disclosure's
+///      acceptance, which background sends need too;
 ///   5. a registered ~15-min WorkManager periodic task
 ///      ([registerBackgroundCatchup]), whose persisted callback handle points
 ///      at the production `callbackDispatcher`.
@@ -84,6 +85,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'e2e/_lib/circle_creation.dart' show createCircleDelivered;
 import 'e2e/_lib/coordination.dart';
+import 'e2e/_lib/location_disclosure_seed.dart';
 import 'e2e/_lib/m7_worker_ci_oneoff.dart' show registerM7CiOneOffCatchup;
 import 'e2e/_lib/scenario_harness.dart';
 import 'e2e/_lib/synthetic_user.dart' show SyntheticUser;
@@ -214,6 +216,8 @@ void main() {
       // REAL (on-disk) prefs — the worker's separate process reads these.
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(kBackgroundSharingKey, true);
+      // Background sends also need the current disclosure.
+      await seedLocationDisclosuresAccepted(prefs);
 
       // Register the ~15-min WorkManager periodic task (production path).
       await registerBackgroundCatchup();
