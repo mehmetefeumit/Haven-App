@@ -3437,9 +3437,10 @@ void main() {
             const Duration(seconds: kBurstSettleCapSecs) +
             const Duration(seconds: kRelayLifecycleOpSecs) *
                 kPauseBoundedSteps +
+            const Duration(seconds: kBurstChangeSendSecs) +
             const Duration(seconds: kCommitLadderSecs),
       );
-      expect(kBurstStallAllowance, const Duration(seconds: 314));
+      expect(kBurstStallAllowance, const Duration(seconds: 329));
     });
   });
 }

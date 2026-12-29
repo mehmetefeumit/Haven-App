@@ -163,20 +163,19 @@ const Duration kBurstWindowBudget = kOneShotLocationTimeout;
 
 /// [kBurstPublishBudget] in seconds, so the ceilings derived from it can be
 /// compile-time sums (`Duration.inSeconds` is not a const expression).
-const int kBurstPublishSecs = 32;
+const int kBurstPublishSecs = 10;
 
 /// Worst case for ONE circle's publish: `CONNECTION_TIMEOUT` (5 s) +
-/// `LOCATION_ACK_WINDOW` (5 s) of radio, then the one authenticated resend a
-/// relay that answered `auth-required:` is given when no relay took the fix
-/// (`AUTH_RETRY_MS` in `haven-core/src/relay/manager.rs`, 22 s: the connect,
-/// two `LOCATION_ACK_WINDOW`s and `AUTH_WAIT`) — Rust's `LOCATION_SEND_MS`.
+/// `LOCATION_ACK_WINDOW` (5 s) of radio — Rust's `LOCATION_SEND_MS`.
 ///
-/// The WHOLE ladder, not one attempt of it — `LOCATION_PUBLISH_ATTEMPTS` is
-/// exactly 1 (`haven-core/src/relay/manager.rs`), because the next tick
-/// supersedes a location that missed. The 3-attempt ≈49 s ladder
-/// ([kCommitLadderSecs]) belongs to the COMMIT path, and nothing on the
-/// publish pass takes it.
+/// One attempt is the whole of it: a location is asked of each relay once,
+/// because the next tick supersedes one that missed.
 const Duration kBurstPublishBudget = Duration(seconds: kBurstPublishSecs);
+
+/// Worst case for ONE attempt of a change (a commit, a proposal, a Welcome or
+/// a `KeyPackage`), in seconds: the connect and the answer of Rust's
+/// `CHANGE_BUDGET` (`haven-core/src/relay/runtime_transport.rs`).
+const int kBurstChangeSendSecs = 15;
 
 /// Mirror of `RELAY_LIFECYCLE_OP_TIMEOUT_SECS` in
 /// `haven-core/src/relay/live_sync/config.rs` — the engine's own bound on ONE
@@ -213,7 +212,8 @@ const int kLoginPublishSettleSecs = 60;
 ///   one [kCommitLadderSecs] each for the `KeyPackage`, the relay list and one
 ///   leave;
 /// * the teardown — the settle ([kBurstSettleCapSecs]) and the pause's bounded
-///   prefix ([kPauseBoundedSteps] × [kRelayLifecycleOpSecs]); and
+///   prefix ([kPauseBoundedSteps] × [kRelayLifecycleOpSecs]), then the one
+///   change send its uncapped drain may wait out ([kBurstChangeSendSecs]); and
 /// * one adopted drive round of the drain, one more [kCommitLadderSecs].
 ///
 /// Crossing it proves nothing and cancels nothing: it only lets the next tick
@@ -225,6 +225,7 @@ const Duration kBurstStallAllowance = Duration(
       3 * kCommitLadderSecs +
       kBurstSettleCapSecs +
       kPauseBoundedSteps * kRelayLifecycleOpSecs +
+      kBurstChangeSendSecs +
       kCommitLadderSecs,
 );
 

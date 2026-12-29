@@ -291,10 +291,9 @@ enum PausedRelayOwner {
 /// Derived from the teardown a cancelled burst still owes, not chosen. Consent
 /// is re-read between links, so what remains is at most:
 ///
-///  * the single-attempt location publish it is already inside —
-///    [kBurstPublishSecs] (`LOCATION_PUBLISH_ATTEMPTS` is 1, so
-///    `CONNECTION_TIMEOUT` 5 s + `LOCATION_ACK_WINDOW` 5 s, and the one
-///    authenticated resend a relay that asked for it is given, 22 s);
+///  * the one send it is already inside: a location ([kBurstPublishSecs]) or
+///    a change ([kBurstChangeSendSecs]), whichever is longer — one session
+///    carries one at a time;
 ///  * its own `settleBeforePause`, capped at [kBurstSettleCapSecs]; and
 ///  * the BOUNDED prefix of its `pauseSubscriptions` —
 ///    [kPauseBoundedSteps] × [kRelayLifecycleOpSecs] = 40 s.
@@ -315,7 +314,9 @@ enum PausedRelayOwner {
 /// [MapShell.releaseBurstPlaneOnOptOut] and [MapShell.reanchorOnResume].
 const Duration kOptOutBurstWait = Duration(
   seconds:
-      kBurstPublishSecs +
+      (kBurstChangeSendSecs > kBurstPublishSecs
+          ? kBurstChangeSendSecs
+          : kBurstPublishSecs) +
       kBurstSettleCapSecs +
       kPauseBoundedSteps * kRelayLifecycleOpSecs,
 );

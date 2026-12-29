@@ -910,52 +910,57 @@ void main() {
     // below are the terms.
 
     test('it is the sum of the three ceilings its doc names', () {
+      final sends = [kBurstPublishSecs, kBurstChangeSendSecs]..sort();
       expect(
         kOptOutBurstWait,
-        kBurstPublishBudget + // the single-attempt publish it is inside
+        Duration(seconds: sends.last) + // the one send it is inside
             const Duration(seconds: 18) + // BURST_SETTLE_CAP_SECS
             const Duration(seconds: 4 * 10), // 4 x RELAY_LIFECYCLE_OP_TIMEOUT
-        reason: 'the wait must price what a cancelled burst still owes: its '
-            'publish, its settle, and the BOUNDED prefix of its pause',
+        reason:
+            'the wait must price what a cancelled burst still owes: its '
+            'send, its settle, and the BOUNDED prefix of its pause',
       );
-      expect(kOptOutBurstWait, const Duration(seconds: 90));
+      expect(kOptOutBurstWait, const Duration(seconds: 73));
     });
 
-    test('the burst publish budget is the whole ladder, and it is one attempt',
-        () {
-      // If `LOCATION_PUBLISH_ATTEMPTS` ever stops being 1, the first term is
-      // no longer one connect + one ack window and this derivation is wrong.
-      // The rest is the one authenticated resend (`AUTH_RETRY_MS`): the
-      // connect, two `OK` windows of `AUTH_RETRY_ACK` — the location's own —
-      // and the wait for authentication.
+    test("the location send term is the core's connect and answer, once", () {
       final manager = _rustSource('src/relay/manager.rs');
-      final identity = _rustSource('src/relay/identity.rs');
       expect(
-        manager.contains(
-          'pub const AUTH_RETRY_ACK: Duration = LOCATION_ACK_WINDOW;',
-        ),
-        isTrue,
-        reason: 'the resend no longer waits the location window for its OKs',
+        kBurstPublishSecs,
+        _rustSecs(manager, 'CONNECTION_TIMEOUT') +
+            _rustSecs(manager, 'LOCATION_ACK_WINDOW'),
       );
+      // The core's own sum, so a term it gains (a second attempt, a resend)
+      // fails here rather than leaving the mirror short.
       expect(
-        _rustConst(manager, 'LOCATION_PUBLISH_ATTEMPTS'),
-        1,
-        reason: 'the location ladder is one attempt; the 3-attempt ladder is '
-            'the COMMIT path, which no publish pass takes',
-      );
-      expect(
-        kBurstPublishBudget,
-        Duration(
-          seconds:
-              _rustSecs(manager, 'CONNECTION_TIMEOUT') +
-              _rustSecs(manager, 'LOCATION_ACK_WINDOW') +
-              _rustSecs(manager, 'CONNECTION_TIMEOUT') +
-              2 * _rustSecs(manager, 'LOCATION_ACK_WINDOW') +
-              _rustSecs(identity, 'AUTH_WAIT'),
+        manager,
+        contains(
+          'pub const LOCATION_SEND_MS: u64 =\n'
+          '    (CONNECTION_TIMEOUT.as_secs() + '
+          'LOCATION_ACK_WINDOW.as_secs()) * 1_000;',
         ),
+        reason:
+            'the core re-derived what one location send costs — re-derive '
+            'kBurstPublishSecs with it',
       );
     });
 
+    test("the change send term is the core's CHANGE_BUDGET", () {
+      final budget = _rustFnBody(
+        _rustSource('src/relay/runtime_transport.rs'),
+        'const CHANGE_BUDGET: Budget =',
+      );
+      expect(budget, contains('dial: CONNECTION_TIMEOUT,'));
+      final answer = RegExp(
+        r'answer: Duration::from_secs\((\d+)\),',
+      ).firstMatch(budget);
+      expect(answer, isNotNull, reason: "a change's answer window moved");
+      expect(
+        kBurstChangeSendSecs,
+        _rustSecs(_rustSource('src/relay/manager.rs'), 'CONNECTION_TIMEOUT') +
+            int.parse(answer!.group(1)!),
+      );
+    });
 
     test("the settle cap term is the engine's BURST_SETTLE_CAP_SECS", () {
       expect(

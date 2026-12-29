@@ -561,8 +561,7 @@ const Duration _streamFreshnessWindow = Duration(seconds: 60);
 /// returning in-process.
 ///
 /// The coordinator's budgets already price the publish itself
-/// (`kBurstPublishBudget` is `CONNECTION_TIMEOUT` + `LOCATION_ACK_WINDOW`, and
-/// the one authenticated resend a relay that asked for it is given);
+/// (`kBurstPublishBudget` is `CONNECTION_TIMEOUT` + `LOCATION_ACK_WINDOW`);
 /// what they do not price is strfry storing the event and fanning it out to a
 /// second subscriber, plus the event-loop hops on this side. Both are
 /// sub-second against a localhost relay. It is deliberately NOT sized from CI
@@ -2052,8 +2051,8 @@ void main() {
         //     the moment it publishes, so the tick can only queue, never join
         //     — and what that burst still owes once its publish has been seen
         //     is its teardown: [kOptOutBurstWait], the settle cap plus the
-        //     four bounded lifecycle ops of the pause plus the single-attempt
-        //     publish it may be inside;
+        //     four bounded lifecycle ops of the pause plus the one send it
+        //     may be inside;
         //   * then the driven burst's own links, `oneCircleBurstBound`;
         //   * plus [_relayObservationSlack] for the wire hop this drive sees
         //     it over.
