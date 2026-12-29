@@ -27,6 +27,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/services/background_location_task.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_permission.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/change_notices.dart';
 import 'package:haven/src/services/circle_health_service.dart';
@@ -132,6 +133,16 @@ final iosBackgroundSessionServiceProvider =
     Provider<IosBackgroundSessionService>((ref) {
       return createIosBackgroundSessionService();
     });
+
+/// Provides the native "may the background send?" read.
+///
+/// Refuses on every platform that sends nothing in the background. Override
+/// in tests with a fake.
+final backgroundSendsPermissionProvider = Provider<BackgroundSendsPermission>((
+  ref,
+) {
+  return createBackgroundSendsPermission();
+});
 
 /// Which indicator sentence the iOS guidance copy must use.
 enum IosIndicatorSentence {
