@@ -34,7 +34,8 @@
 #     V4  judges with `bash scripts/ci/check_all_jobs_passed.sh --judge` and
 #         `NEEDS: ${{ toJSON(needs) }}`,
 #     V5  is never `continue-on-error`,
-#     V7  and is told of a planned platform in e2e-nightly.yml alone, by its plan.
+#     V7  and is told of a planned platform in e2e-nightly.yml alone, by its plan;
+#         read over the whole file, since an `env:` above the job reaches it too.
 #   and the lane ids of tooling/e2e/lanes.json, one ci.yml job's matrix legs
 #   that `verdict.needs` cannot name, equal PINNED_LANE_IDS below (V6).
 #
@@ -126,7 +127,7 @@ judges() { # <verdict block>
 }
 
 check_workflow() { # <file>
-  local f="$1" base keys n start end block needs others
+  local f="$1" base keys n start end block needs others told
   base="$(basename "${f}")"
   keys="$(job_keys "${f}")"
   if grep -q '^!unparsed' <<<"${keys}"; then
@@ -156,8 +157,9 @@ check_workflow() { # <file>
   if grep -qE '^[[:space:]]+continue-on-error:' <<<"${block}"; then
     fail "V5 ${base}: \`${VERDICT_JOB}\` must never be continue-on-error: a verdict that cannot fail is no verdict."
   fi
-  if grep 'PLANNED_PLATFORM' <<<"${block}" | grep -vxqF -- "          ${PLATFORM_ENV}" \
-     || { [[ "${base}" != "${PLATFORM_WORKFLOW}" ]] && grep -q 'PLANNED_PLATFORM' <<<"${block}"; }; then
+  told="$(grep -v '^[[:space:]]*#' "${f}" | grep 'PLANNED_PLATFORM' || true)"
+  [[ "${base}" != "${PLATFORM_WORKFLOW}" ]] || told="$(grep -vxF -- "          ${PLATFORM_ENV}" <<<"${told}" || true)"
+  if [[ -n "${told}" ]]; then
     fail "V7 ${base}: only ${PLATFORM_WORKFLOW}'s \`${VERDICT_JOB}\` may let the jobs of a platform be skipped, and only by '${PLATFORM_ENV}', which is empty unless the plan succeeded."
   fi
 }
@@ -202,7 +204,7 @@ check_repo() { # <workflow dir>
 # Self-test: the judgement over planted needs contexts, and the static check
 # over planted workflows, each negative one property away from the positive.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=39
+readonly SELF_TEST_FIXTURES=40
 
 run_self_test() {
   local tmp ran=0 failures=0 rc
@@ -283,6 +285,7 @@ run_self_test() {
   _reset; _platform e2e-nightly.yml "${PLATFORM_ENV}"; _expect_check "the nightly's verdict is told of its plan's platform" 0 ""
   _reset; _platform ci.yml "${PLATFORM_ENV}"; _expect_check "no other workflow's is" 1 "V7 ci.yml"
   _reset; _platform e2e-nightly.yml "PLANNED_PLATFORM: ios"; _expect_check "nor the nightly's by a constant" 1 "V7 e2e-nightly.yml"
+  _reset; sed -i 's/^jobs:$/env:\n  PLANNED_PLATFORM: ios\njobs:/' "${wf}/ci.yml"; _expect_check "nor any by an env: of the whole workflow" 1 "V7 ci.yml"
 
   # Spellings that once escaped the wiring check.
   _reset; sed -i 's/^  lane:$/  lane: # a lane\n    uses: x\n  late: # added later/' "${wf}/ci.yml"

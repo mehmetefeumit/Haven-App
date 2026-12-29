@@ -50,8 +50,9 @@ rather than inheriting the compiled-in default.
 `ci.yml` runs **both paths on every commit**: `core-poll` / `e2e-ios` on the
 poll path (flag-off) and `core-live` / `e2e-ios-live-sync` on the live path (flag-on). All four gate. To re-run one
 lane on a branch without the full fleet, start `e2e-nightly.yml` by hand with
-its id as the `filter`: it calls the same reusable workflows, so it cannot drift
-from the gate.
+its id as the `filter`: it calls the reusable workflows `ci.yml` calls, so it
+cannot drift from the gate. For iOS that is `e2e-ios-batches.yml`, which `ci.yml`
+runs beside the older `e2e-ios.yml` until phase 5 of the plan deletes that one.
 
 Note which way round the two paths sit today: `liveSyncEnabled` defaults to
 **true** (M11 Phase B), so the LIVE path is what production ships. The flag-off

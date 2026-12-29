@@ -1086,7 +1086,7 @@ So it is not built. It would add 0.5 to 0.8 GB to a store that a main run fills 
 
 ### 8.16 Phase 6 as built: one lane by hand, and `e2e-live-sync.yml` (deleted) (2026-12-29)
 
-`e2e-nightly.yml` takes a `filter` when it is started by hand: `nightly`, the default, for what the schedule runs, or the id of one lane, on any branch: `gh workflow run e2e-nightly.yml --ref <branch> -f filter=ios-core-live`. That replaces the two jobs of `e2e-live-sync.yml` (deleted), now two starts, `core-live` and `ios-core-live`, and gives every other lane the same.
+`e2e-nightly.yml` takes a `filter` when it is started by hand: `nightly`, the default, for what the schedule runs, or the id of one lane, on any branch: `gh workflow run e2e-nightly.yml --ref <branch> -f filter=ios-core-live`. That replaces the two jobs of `e2e-live-sync.yml` (deleted), now three starts, `core-live`, `ios-core-live` and `ios-bg-mirror` (the old iOS job's mirror step), and gives every other lane the same.
 
 | Item | Built | Differs from the plan, and why |
 |---|---|---|
