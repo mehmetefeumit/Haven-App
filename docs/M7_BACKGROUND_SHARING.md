@@ -547,11 +547,11 @@ xmllint checks:
 
 Not pinned: `maxDurationSecs: 25` (a tuning value). Existing checks 1–13 untouched.
 
-### D6 — Runtime-proof lane: NEW workflow `e2e-background-catchup.yml` + one orchestration script + three integration targets
+### D6 — Runtime-proof lane: NEW workflow `e2e-background-catchup.yml` (deleted) + one orchestration script + three integration targets
 
 *(Since 2026-12-27 the lane is the `background-catchup` row of `tooling/e2e/lanes.json`; its workflow is gone.)*
 
-**New workflow, not new `e2e-integration.yml` targets — because the existing lane's contract breaks
+**New workflow, not new `e2e-integration.yml` (deleted) targets — because the existing lane's contract breaks
 this test:** `run-single-avd-scenario.sh` **force-stops + uninstalls** the package before every drive;
 an uninstall clears JobScheduler + app data and `am force-stop` puts the app in stopped state, which
 **removes its JobScheduler jobs until the next explicit launch**. The M7 lane's whole point is
@@ -561,7 +561,7 @@ produced with `adb shell input keyevent HOME` + `adb shell am kill com.oblivious
 kill; does NOT enter stopped state; jobs survive).
 
 **Files:**
-- `.github/workflows/e2e-background-catchup.yml` (reusable, `workflow_call`) + a `ci.yml` fan-out entry
+- `.github/workflows/e2e-background-catchup.yml` (deleted) (reusable, `workflow_call`) + a `ci.yml` fan-out entry
   `needs: [rust-check]`.
 - `tooling/e2e/ci/run-m7-background-catchup.sh` — orchestrator (`set -euo pipefail`, trap cleanup,
   per-phase timeouts, evidence → `/tmp/m7-logs/`, ends with `scan-logs-for-secrets.sh /tmp/m7-logs/`).
@@ -796,7 +796,7 @@ the flag pin), new `m7_worker_setup_test.dart` / `m7_worker_pending_wipe_test.da
 `m7_worker_disable_test.dart` (D6), new `ios_bg_mirror_test.dart` (D7).
 
 **CI:** `scripts/ci/check_m7_native_wake_guards.sh` (checks 14a–14i + header, D5),
-`.github/workflows/e2e-background-catchup.yml` (new, D6), `ci.yml` (fan-out `needs: [rust-check]`),
+`.github/workflows/e2e-background-catchup.yml` (deleted) (new, D6), `ci.yml` (fan-out `needs: [rust-check]`),
 `e2e-ios.yml` (second scenario + plist assert, D7), `tooling/e2e/ci/run-m7-background-catchup.sh`
 (new orchestrator). `build-integration-apks.sh` needs NO change.
 
@@ -838,7 +838,7 @@ D6 Phase D (`write_lock.rs:128,149`; `manager.rs:6691,9765`).
 | Lane | New/changed | Proves |
 |---|---|---|
 | `repo-guards.yml` Background-wake invariants (existing, every push) | guard checks 14a–14i | released state pinned; silent regression to inert impossible |
-| `e2e-background-catchup.yml` (new, `needs: rust-check`) | Phases A/B/C1/C2 + secret scan | worker isolate boots Rust+SQLCipher+keyring cold; sweep decrypts real peer traffic; job survives reboot; RebootReceiver resolvable; consent + wipe gates hold at runtime with zero network |
+| `e2e-background-catchup.yml` (deleted) (new, `needs: rust-check`) | Phases A/B/C1/C2 + secret scan | worker isolate boots Rust+SQLCipher+keyring cold; sweep decrypts real peer traffic; job survives reboot; RebootReceiver resolvable; consent + wipe gates hold at runtime with zero network |
 | `e2e-ios.yml` (extended) | second target + plist assert | mirror true on-device; Swift handlers registered/reachable |
 | `flutter test` / `cargo test` (existing) | §3 units | gate order, fail-modes, flag pins |
 
@@ -1868,7 +1868,7 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   `decideResume`, starting the service or posting one resume notice; every system start of the
   service passes `SystemStartGate` first; "Allow all the time" is requested after the disclosure on
   Android 11+; a UI launch no longer stops a running service (the per-build stop removed, the
-  start/stop serialized). New lane `e2e-android-resume.yml` (since 2026-12-29 the `resume` and `resume-stop` rows of
+  start/stop serialized). New lane `e2e-android-resume.yml` (deleted; since 2026-12-29 the `resume` and `resume-stop` rows of
   `tooling/e2e/lanes.json`); the Android JVM unit tests run in
   `build-check.yml`. *Consent (OD-R3):* the background disclosure is versioned
   (`kBackgroundDisclosureVersion` = 2, `INV-L-RESUME-NEEDS-CURRENT-DISCLOSURE`); a user with an older

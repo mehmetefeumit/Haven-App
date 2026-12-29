@@ -521,7 +521,7 @@ Team alike. Three ways to lift it:
   from a real failure for ever, and it takes away the pressure to remove the
   cause.
 - **Owner ruling (2026-12-26): no automatic re-run.** The one that existed,
-  `rerun-runner-losses.yml` with `rerun_runner_losses.sh` (`CI` and
+  `rerun-runner-losses.yml` (deleted) with `rerun_runner_losses.sh` (`CI` and
   `Soak Nightly`), is deleted, and a person re-runs a lost job. Making such
   losses rarer is later work, not urgent.
 
@@ -537,7 +537,7 @@ Appendix C.6.
 | 1 Guard registry | `run_guards.sh` beside the 218 steps, parity shown, then the steps and comments are deleted (each rationale first confirmed present in its script header) | M |
 | 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
-| 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches (built, §8.4–§8.11); rename at the end | L |
+| 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end (built, §8.4–§8.11) | L |
 | 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (the runner, all its batches and `ios-build` built beside the old jobs, §8.12 to §8.15) | L |
 | 6 Scheduled / manual | nightly calls the reusables with a filter (its Android half built, §8.10); delete `e2e-live-sync.yml` | S |
 | Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
@@ -589,7 +589,7 @@ red drill) has been shown. Its record follows 1a's.
 | Item | Built | Differs from C.1 |
 |---|---|---|
 | Discovery | `scripts/ci/run_guards.sh`: every `scripts/ci/check_*.sh` is an enforcing row; every `.sh`, `.py` or `.dart` directly in `scripts/ci/` or `tooling/e2e/ci/` that mentions `--self-test` is a self-test row (`static` for the scripts in `scripts/ci/`, `harness` for those in `tooling/e2e/ci/`). Today the static job runs 85 enforcing and 95 self-test rows, and the harness job 52; 17 more are recorded as run elsewhere or by hand | the launcher follows the extension (`bash`, `python3 -I`, `dart`), so there is no `interp` directive |
-| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml`, not `flutter-check.yml` (phase 3 then merged the two, §8.3); 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
+| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml` (deleted), not `flutter-check.yml` (phase 3 then merged the two, §8.3); 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
 | Completeness (rc 2) | an unknown or malformed directive, a duplicate, a path that does not exist, two run forms for one script, a check with no self-test and no `no-self-test` line (or one with that line that has a self-test), an `*-elsewhere` workflow that does not run the script, a `timeout`/`network`/`serial`/`changed` line naming no row, an output directory an earlier run used, and an empty row set | as planned |
 | A guard cannot vanish | `--baseline auto` reads the run's base commit (`PR_BASE_SHA` on a pull request, `PUSH_BEFORE` on a push; `scripts/ci/lib/ci_baseline.sh`), lists its rows from `git archive` of the two script trees, and fails on any row gone without a `retired` line, or run another way (its kind or command: an enforcing row made `local-only`, its arguments swapped) without a `changed` line. A pull request or push with no base is rc 2, and so is a base commit that does not exist; a base that has no registry yet compares with nothing and says so | C.1 compared the row set only, which a one-line manifest change could pass while turning a guard off; the plan's `retired` gains a twin, `changed` |
 | Privacy ratchet | `scripts/ci/privacy_invariants_ratchet.sh`: the old inline step, except that a pull request or push handed no base fails (rc 2) instead of running without the ratchet. `workflow_invocations` moved to `scripts/ci/lib/workflow_invocations.awk` so the registry reuses it; the privacy check's own output is byte-identical before and after | as planned |
@@ -655,7 +655,7 @@ hold them, and actionlint read the workflows.
 | Item | Built | Differs from C.2 / C.6 |
 |---|---|---|
 | One test compile for haven-core | The `haven-core` job no longer runs `cargo test --no-run`. The suite job builds the three examples (`upgrade_fixture`, `release_peer`, `mixed_version_exchange`) after its tests, with `cargo build --profile test --examples` | Not `--examples` on the suite's `cargo test`: that builds each example as a test harness, with `cfg(test)` on, where `--no-run` builds it as the plain binary it ships as. On a scratch crate, an example whose `main` calls a `#[cfg(not(test))]` function builds under `--no-run` and fails under `cargo test --tests --examples`. Cargo's unit graph (`--unit-graph`, read locally with `RUSTC_BOOTSTRAP=1`; nothing built) shows `cargo test --tests` plus `cargo build --profile test --examples` producing every one of `--no-run`'s 526 units except the doctest unit, which the `haven-core` job's `cargo test --doc` compiles and runs; the two profiles' settings are identical here, and Cargo keys an artifact by a profile's settings, not its name. The test profile is the one `mixed_version_exchange.sh` already builds two of the examples with, so its build finds them done. A test or example that does not compile still reddens the `haven-core` job, at clippy (`--all-targets` type-checks both; the drill below shows it); only a link error, which clippy does not reach, now waits for the suite job, which no device lane waits for — the run is red either way, as C.2 says |
-| Analyze and l10n in one job | `flutter-check.yml`, job "flutter analyze + l10n parity": `flutter analyze --no-fatal-infos`, then `check_l10n_parity.sh` under `if: ${{ !cancelled() }}`, so it runs whatever the analysis concluded. The analysis runs first because the parity script regenerates `lib/l10n` in the checkout. Cap 15 min. `l10n-check.yml` and ci.yml's `localization` job are deleted, ci.yml has four stages, and the registry's row for the parity script names its new workflow with a `changed` line | `check_ci_verdict.sh` is unchanged: neither job is in the release gate's workflows |
+| Analyze and l10n in one job | `flutter-check.yml`, job "flutter analyze + l10n parity": `flutter analyze --no-fatal-infos`, then `check_l10n_parity.sh` under `if: ${{ !cancelled() }}`, so it runs whatever the analysis concluded. The analysis runs first because the parity script regenerates `lib/l10n` in the checkout. Cap 15 min. `l10n-check.yml` (deleted) and ci.yml's `localization` job are deleted, ci.yml has four stages, and the registry's row for the parity script names its new workflow with a `changed` line | `check_ci_verdict.sh` is unchanged: neither job is in the release gate's workflows |
 | Fast gate | The job every device lane waits for loses the duplicate compile (below) | The iOS tier's extra needs (guards static and analyze) waited for phase 1b, which built them (§8.2). A `needs:` names a whole `ci.yml` job, and `guards` ends with the harness jobs today (17.7 and 22.1 min in run 50370889887); analyze alone would add an edge, and an infrastructure failure of the Flutter job would skip seven iOS jobs, for a gate that catches only part of a static break. Phase 1b, which renames the registry jobs, is where `ci.yml` can call the static group alone |
 | Timeouts | none left to add | phase 0 added every one C.2 lists |
 | Cache keys | measured; **no key changed** | see below |
@@ -674,7 +674,7 @@ hold them, and actionlint read the workflows.
 
 ### 8.4 Phase 4, step 1 as built: the first lane beside its old workflow (2026-12-19)
 
-One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It ran twice in every run until parity was shown: as before in `e2e-clock-skew.yml`, and as the one row of `tooling/e2e/lanes.json` through the new path. Parity is shown (below), and the old workflow and its `ci.yml` job are deleted.
+One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It ran twice in every run until parity was shown: as before in `e2e-clock-skew.yml` (deleted), and as the one row of `tooling/e2e/lanes.json` through the new path. Parity is shown (below), and the old workflow and its `ci.yml` job are deleted.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -795,7 +795,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 ### 8.8 Phase 4, batch 4 as built: resume, resume-stop, integration, relay-management (2026-12-26)
 
-`resume` and `resume-stop` (the two jobs of `e2e-android-resume.yml`), `integration` and `relay-management` ran beside their old workflows until §8.11, on the terms of §8.6.
+`resume` and `resume-stop` (the two jobs of `e2e-android-resume.yml` (deleted)), `integration` and `relay-management` ran beside their old workflows until §8.11, on the terms of §8.6.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -917,6 +917,12 @@ Every Android lane is a row and runs once per run. `ci.yml` has 31 jobs, 12 fewe
 | 52219993693 | 411600d7 | green, both paths |
 | 52340883683 | 318726d3 | green, both paths |
 | 52411703706 | 27582cbd | not finished when this was written; its result is to be confirmed here before this change merges |
+
+**The rename (2026-12-29).** The lane workflow left its temporary name for `e2e-android.yml`, and what names the file followed: its three callers, `lane_render.sh`, `lane.sh`, the guards' constants and exemptions, the 14 `#workflow=` citations with their fixtures, comments and documents. Nothing any run does changed.
+
+- *The names a run shows stay*: the file is renamed, not the job. A release reads its required jobs from the main run of the tagged commit by their display names, `E2E Android Lanes / lane (<id>)` (§8.10), so another name would refuse every commit whose run used this one. The job key `e2e-android-lanes` in the callers stays with it.
+- *Records of the old file say so.* `e2e-android.yml` names two files over time, so each record of the first is marked: here, in the hardening backlog, in the rollout plan and in the manifest's measured minutes. Where an appendix says what a lane does "today", with a job or a line number, it means the old files. `check_logscan_wired_everywhere.sh`'s self-test had an invented lane in a file of that name, which its rule for the lane workflow would now have judged; the invented file has another name.
+- *C.4's guard* is `check_workflow_names_exist.sh`, on the registry like any other. A `<name>.yml` in tracked text is a workflow, another tracked file's name, or followed by `(deleted…`; it found 33 unmarked names, all history, which are marked now. In scripts it reads comments only, since their self-tests invent names. It cannot see a name that has passed to another file, which is why the records above were read by hand.
 
 **Only CI can show** that `ci.yml` without the old callers runs through, that the iOS profile job starts from its new needs, and that a release gate over such a run reads its 18 jobs.
 
@@ -1188,7 +1194,7 @@ comments, so each row carries a `why` string. Schema (Android fields):
 | `apks[]` | `{target, defines_extra?}` — one debug APK per `IT` target |
 | `device` | `{api, image, memory_mb?}`; arch is always x86_64, profile always pixel_6 (template constants) |
 | `infra[]` | components `lane.sh` starts and tears down: `strfry`, `strfry-r2-nip77`, `strfry-gated`, `strfry-planes`, `fault-relays`, `profile-relays`, `local-blossom`, `blossom-fallback`, `wire-proxy`, `egress-guard`, `app-egress-gate` |
-| `drive[]` | one or more invocations, run in order, each `{argv, drive_env?}`: the argv of the lane's existing `run-*.sh` with `{apk:<name>}` placeholders, and the per-invocation variables that are not dart-defines (`HAVEN_DRIVE_TIMEOUT` is 28m / 12m / 20m / 27m by lane against a default of 20m; relay-management is **two** invocations with a different log directory each, `e2e-relay-management.yml:394`) |
+| `drive[]` | one or more invocations, run in order, each `{argv, drive_env?}`: the argv of the lane's existing `run-*.sh` with `{apk:<name>}` placeholders, and the per-invocation variables that are not dart-defines (`HAVEN_DRIVE_TIMEOUT` is 28m / 12m / 20m / 27m by lane against a default of 20m; relay-management is **two** invocations with a different log directory each, `e2e-relay-management.yml:394` (deleted)) |
 | `deadline_min` | the inner `run-with-deadline.sh` bound (today's literal) |
 | `uncapped_min` | today's measured `# job-uncapped-minutes:` value (C6) |
 | `logscan_profile` | `host` \| `proxy` |
@@ -1200,7 +1206,7 @@ comments, so each row carries a `why` string. Schema (Android fields):
 Step and job caps are **derived**, never typed: `step_cap = deadline_min + 1
 (kill grace) + 7 (boot timeout 420 s) + 2`, `job_cap = fixed template step caps
 + step_cap + uncapped_min` — the same arithmetic the lane headers do by hand
-today (e2e-clock-skew.yml:263, before §8.4 deleted it: "41m = 31 + 1 + 7 …").
+today (e2e-clock-skew.yml:263 (deleted, §8.4): "41m = 31 + 1 + 7 …").
 
 Worked rows:
 
@@ -2113,7 +2119,7 @@ rows prove parallel-safe.
 | Rust Checks / e2e tooling, logscan tooling | ubuntu | 2.5, 1.6 | timeouts; merge optional (C.0-3) | all incl. mutation check |
 | Rust Checks / soak tooling | ubuntu | 41.0 | none (its `check_lockfile_universe.sh`, :706, duplicates the guards row at repo-guards.yml:1557; leave it — one grep, and the header at :88 ties it to this job) | all |
 | Coverage / Rust, rust_builder, Flutter | ubuntu | 36.1, 8.9, 10.2 | Flutter: HTML rendering can no longer fail the job (C.6 P0); timeout | every gate, both suites, flag-off run |
-| Flutter Checks / analyze + Localization | ubuntu | 0.8 + 0.6 | one job in `flutter-check.yml`, two steps with the `!cancelled()` condition; delete `l10n-check.yml` | both checks, both reported |
+| Flutter Checks / analyze + Localization | ubuntu | 0.8 + 0.6 | one job in `flutter-check.yml`, two steps with the `!cancelled()` condition; delete `l10n-check.yml` (deleted 2026-12-19) | both checks, both reported |
 | Cross-Platform Compile / Windows, Android | win, ubuntu | 8.3, 2.0 | timeouts | both (Android duplicates Debug Builds arm64 but is a pinned release-gate job; 2 min; leave) |
 | Cross-Platform Compile / Apple; Debug Builds / iOS | macOS | 6.7, 11.9 | Appendix B | — |
 | Dependency Audit ×3 | ubuntu | 2.9, 0.1, 0.1 | C.3; cargo-audit prebuilt | all three checks |
@@ -2227,8 +2233,8 @@ about the pull request, and makes the release strictly better checked than it is
 | Kept, untouched | `android-gradle-deps.yml`, `soak-core.yml`, `soak-nightly.yml`, `soak-weekly.yml`, `launch-gate-android-dispatch.yml`, `dependabot-lockfile-sync.yml`, `ios-certificates.yml`, `claude.yml`, `claude-code-review.yml`, `l10n-ai-review.yml`, `privacy-invariants-ai-review.yml`, `privacy-manifest-author.yml` |
 | Merged into `e2e-android.yml` (12) | `e2e-integration`, `e2e-relay-management`, `e2e-background-catchup`, `e2e-android-resume`, `e2e-fgs-publish`, `e2e-real-gps`, `e2e-clock-skew`, `e2e-kp-rotation`, `e2e-location-provider-toggle`, `e2e-permission-revocation`, `e2e-network-reconnect`, `e2e-profile` (Android jobs; iOS job → `e2e-ios.yml`) |
 | Merged into `e2e-ios.yml` (3) | `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish` |
-| Merged into `flutter-check.yml` (1) | `l10n-check.yml` |
-| Deleted (2) | `e2e-live-sync.yml` — its two jobs are `ci.yml`'s `*-live-sync` jobs run by hand; replaced by `e2e-nightly.yml`'s dispatch `filter` (Android: a lane id; iOS: a one-lane batch, B.2); `rerun-runner-losses.yml` (D7) |
+| Merged into `flutter-check.yml` (1) | `l10n-check.yml` (deleted) |
+| Deleted (2) | `e2e-live-sync.yml` — its two jobs are `ci.yml`'s `*-live-sync` jobs run by hand; replaced by `e2e-nightly.yml`'s dispatch `filter` (Android: a lane id; iOS: a one-lane batch, B.2); `rerun-runner-losses.yml` (deleted) (D7) |
 | New (2) | `android-build.yml` (Appendix A.3); the scheduled dependency-audit workflow with its issue filer (C.3) |
 
 26 of today's 44 files remain; with the two new ones the tree holds 28.
@@ -2258,11 +2264,12 @@ Couplings to update in the same PR as each change:
   in-job pathspecs after lane files are deleted; add `scripts/ci/guards.manifest`.
 - **`check_privacy_invariants.sh`** `#workflow=` citations: C.1.
 - **Docs** (accuracy is a pillar): CLAUDE.md "CI Pipeline" and "Commands", `haven/lib/l10n/README.md`
-  (names `l10n-check.yml`), `docs/E2E_TROUBLESHOOTING.md` lanes table, `scripts/README.md` — and
+  (names `l10n-check.yml` (deleted)), `docs/E2E_TROUBLESHOOTING.md` lanes table, `scripts/README.md` — and
   many more: validation counted 228 references in 45 files outside `.github/` to workflow files
   this plan deletes (`tooling/e2e`, `scripts/ci`, `haven-core/SECURITY.md`,
   `docs/LAUNCH_GATE.md`, prose inside `privacy_invariants.json`). A list will miss some, so a
-  registered guard fails while any tracked file names a workflow file that does not exist.
+  registered guard fails while any tracked file names a workflow file that does not exist
+  (built, `check_workflow_names_exist.sh`, §8.11).
 
 ## C.5 Optional: change-scoped execution on PRs (OWNER DECISION D2) — not adopted (owner, 2026-12-19)
 

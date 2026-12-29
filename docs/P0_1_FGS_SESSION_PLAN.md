@@ -187,7 +187,7 @@ permanently, with 20s of added latency per tick.
 gh workflow run "P0-1 Session Probe (manual)"
 ```
 
-`workflow_dispatch` only — `.github/workflows/p0-1-session-probe.yml`, driving
+`workflow_dispatch` only — `.github/workflows/p0-1-session-probe.yml` (deleted), driving
 `tooling/e2e/ci/run-p0-1-session-probe.sh` +
 `haven/integration_test/p0_1_session_probe_test.dart`, with the probe itself in
 `background_location_task.dart` behind `--dart-define=HAVEN_P0_1_PROBE=true`

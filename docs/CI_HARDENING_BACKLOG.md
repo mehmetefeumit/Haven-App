@@ -1135,7 +1135,7 @@ failing-iteration branch because it preserves logs *only* there; an
 unconditional scan would hit an empty `LOG_DIR` and redden every green run.
 
 *Two conflations fixed on the back of the new exit code.* `run-b1-fgs-publish.sh`
-and the `e2e-fgs-publish.yml` diag step both deleted logs on *any* non-zero
+and the `e2e-fgs-publish.yml` (deleted) diag step both deleted logs on *any* non-zero
 scan. Under rc 3 that would have destroyed the truncated crash artefacts triage
 most needs, while labelling them "withheld: secret-leak guard tripped".
 Containment now fires on rc 1 only.
@@ -1648,7 +1648,7 @@ PID column of `logcat -v threadtime` is enough).
 | B9 | Network loss/reconnect — **IMPLEMENTED 2026-08-03**, `e2e-network-reconnect` lane. **The item's MECHANISM does not exist; the premise it stands on HELD — see below** | `cmd connectivity airplane-mode enable` (device-wide, read back through `settings get global airplane_mode_on`) + a host-side iptables REJECT of the relay port for immediacy, both applied under a backgrounded drive; the drive proves the outage with its own in-process WebSocket probe and asserts a PEER location published after the reconnect is DECRYPTED (new coordinates, not presence) | ~25m |
 
 **Lane status 2026-08-07.** All nine lanes are wired into the PR orchestrator
-(`ci.yml:168, 180, 192, 220, 234, 249, 261, 274`, plus `e2e-background-catchup.yml:157`)
+(`ci.yml:168, 180, 192, 220, 234, 249, 261, 274`, plus `e2e-background-catchup.yml:157` (deleted))
 and every one was `success` in CI run 31216078806: `e2e_fgs_publish`,
 `e2e_background_catchup`, `e2e_real_gps`, `e2e_ios_real_gps`,
 `e2e_permission_revocation`, `e2e_location_provider_toggle`, `e2e_ios_auth_tier`,
@@ -1923,7 +1923,7 @@ provider — production already sets `forceLocationManager: true`, so the two
 agree, but that flag is where to look first if the lane ever goes dark on a
 healthy emulator.
 
-*What was built.* `.github/workflows/e2e-real-gps.yml` +
+*What was built.* `.github/workflows/e2e-real-gps.yml` (deleted) +
 `tooling/e2e/ci/build-b3-real-gps-apk.sh` + `tooling/e2e/ci/run-b3-real-gps.sh`
 + `haven/integration_test/b3_real_gps_test.dart`, with the shell's parsers
 pinned by hermetic `--self-test` fixtures in repo-guards.
@@ -2534,7 +2534,7 @@ declaration is renamed such that the guard would scan nothing — that last one
 being the vacuity case. (The classifier token it also pinned is no longer read
 by Dart: the clock verdict crosses the FFI as a typed field.)
 
-*What was built.* `.github/workflows/e2e-clock-skew.yml` +
+*What was built.* `.github/workflows/e2e-clock-skew.yml` (deleted) +
 `tooling/e2e/ci/run-b8-clock-skew.sh` + `haven/integration_test/
 b8_clock_skew_test.dart`. The drive cannot set the system clock, so it ASKS
 (`[b8] REQ_CLOCK <seq> <offset>` on logcat) and the shell answers with a real
@@ -2789,7 +2789,7 @@ catches that, so it is not a duplicate of this watch and must not be retired as
 one. The bare-444
 signature scan folded into that assertion's reason string, where it was always
 purely diagnostic: it could only fire in a world where "no bare 444" had already
-failed. Net effect on every lane, including `e2e-flakiness-stress.yml`, which
+failed. Net effect on every lane, including `e2e-flakiness-stress.yml` (deleted), which
 runs this drive nightly with no recorder in path: strictly more coverage, one
 fewer duplicate, two fewer empty-result relay round-trips. C3 forbids the same
 four kinds by omission from `wire_allowlist.json` and is ungated, so both
@@ -2817,7 +2817,7 @@ lane run C5.8 against a needle set the host never received.
 but is **used by no lane**.
 
 **A Rule 4 violation this work introduced, and closed.** The announce was
-unconditional, and `e2e-flakiness-stress.yml` drives this same scenario straight
+unconditional, and `e2e-flakiness-stress.yml` (deleted) drives this same scenario straight
 at strfry (`ws://10.0.2.2:7777`, no proxy) nightly — so the real MLS group id
 would have gone to a relay, 15 s before the missing ack could be noticed. Both
 halves now fail closed: `TestRelay.announceMlsGroupId` throws before anything
@@ -2830,7 +2830,7 @@ link 4 already pins as a lane's declaration that a recorder is in path. Pinned b
 each finding fixed and mutation-proven):
 
 * **A Rule 4 violation this work introduced.** The announce was unconditional
-  and `e2e-flakiness-stress.yml` drives the same scenario at strfry with no
+  and `e2e-flakiness-stress.yml` (deleted) drives the same scenario at strfry with no
   recorder, so the real id would have gone out nightly, 15 s before the missing
   ack could reveal it. Both halves now refuse before anything reaches the
   socket, gated on the sentinel define that CI already pins as a lane's
@@ -4145,7 +4145,7 @@ person re-runs it. The script and workflow described below are deleted; the
 rest of this entry is what they did.
 
 What landed was `scripts/ci/rerun_runner_losses.sh` plus the
-`rerun-runner-losses.yml` `workflow_run` trigger: a failed job is re-run once,
+`rerun-runner-losses.yml` (deleted) `workflow_run` trigger: a failed job is re-run once,
 and only when its log carries that one runner-written line anchored to the start
 of a log line. Everything else — a genuine test failure, a job- or step-level
 timeout, a concurrency cancel, a log that could not be fetched — stays red, and
@@ -4730,7 +4730,7 @@ parsed — C4 checks a value only where a workflow declares it, so coupling the
 guard to script internals would rot on the first refactor. Verified: the guard
 passes on the current tree (37 emulator/simulator steps, 19 drives, `inner <
 step < job` in all of them), and the workflow-declared values it does read
-(`e2e-fgs-publish.yml`: 20 m drive, 28 m deadline, 38 m step) are the new ones
+(`e2e-fgs-publish.yml` (deleted): 20 m drive, 28 m deadline, 38 m step) are the new ones
 and are consistent. So this is a documentation-accuracy defect in a comment, not
 a gate failure — but it is the kind that teaches the next reader a wrong number
 about a lane whose bounds were just re-derived, which is exactly what §73's
@@ -5020,7 +5020,7 @@ users install. Revisit only if a release run actually hits a 429.
 
 ### DECLINED · Gradle cache on the flakiness-stress lane
 
-`e2e-flakiness-stress.yml` declares a C1 exemption: its job cap is already
+`e2e-flakiness-stress.yml` (deleted) declares a C1 exemption: its job cap is already
 GitHub's 360-minute ceiling with 0.8 min of headroom, less than a restore
 step's 2-minute cap, so a cache would take minutes from the stress loop — the
 one lane whose purpose is repetition. It keeps the classified retry and the
