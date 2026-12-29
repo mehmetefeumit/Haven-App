@@ -14403,8 +14403,6 @@ mod maintenance_real_ffi_tests {
         }
     }
 
-    /// The NIP-33 `d` of a kind-30443 event (public tag; used only to assert the
-    /// republished canonical reuses the stable slot). Never a secret.
     /// The tracked `KeyPackage`, as these tests read it off the lifecycle
     /// record.
     pub(super) struct TrackedRow {
@@ -14442,6 +14440,8 @@ mod maintenance_real_ffi_tests {
             .expect("plant the tracked package");
     }
 
+    /// The NIP-33 `d` of a kind-30443 event (public tag; used only to assert the
+    /// republished canonical reuses the stable slot). Never a secret.
     fn kp_d_tag(ev: &nostr::prelude::Event) -> Option<String> {
         ev.tags.iter().find_map(|t| {
             let s = t.as_slice();
@@ -17314,10 +17314,10 @@ mod maintenance_real_ffi_tests {
         world.relay.shutdown();
     }
 
-    /// A package no relay has acknowledged can already have been fetched. One invitation made
-    /// for it is accepted, then a relay takes it and it becomes current,
-    /// already used up — and the other invitation, from before the restart,
-    /// still opens.
+    /// A package no relay has acknowledged can already have been fetched. One
+    /// invitation made for it is accepted, then a relay takes it and it becomes
+    /// current, already used up — and the other invitation, from before the
+    /// restart, still opens.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc27_a_package_consumed_before_a_relay_took_it_still_opens_its_other_invitation() {
         use haven_core::relay::scripted_relay::ScriptedRelay;
