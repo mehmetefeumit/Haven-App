@@ -1243,6 +1243,53 @@ async fn a_change_still_owed_a_copy_hurries_no_drive_of_the_one_behind_it() {
     }
 }
 
+/// A relay that cannot be reached is owed the copy of a change another took on
+/// MDK's schedule for one, from five seconds to an hour and no longer.
+#[tokio::test]
+async fn a_copy_owed_to_a_relay_that_cannot_be_reached_is_read_as_mdk_sends_it() {
+    const HOUR: Duration = Duration::from_hours(1);
+    let device = Device::new(true).await;
+    // Bound and never listening: nobody else gets the port, and every dial of
+    // it is refused.
+    let unreachable = tokio::net::TcpSocket::new_v4().expect("a socket");
+    unreachable
+        .bind(([127, 0, 0, 1], 0).into())
+        .expect("a loopback port");
+    let port = unreachable.local_addr().expect("its address").port();
+    let mut relays = endpoints(&[&device.relays[0].relay]);
+    relays.push(TransportEndpoint(format!("ws://127.0.0.1:{port}")));
+    device.me.host.routing().set_circle(
+        CIRCLE.to_vec(),
+        Some(CircleRoute {
+            group: device.group.clone(),
+            relays,
+            retained_since: None,
+        }),
+    );
+    device.processor.set_background_burst(false);
+    device.relays[0].answers(Answer::Takes);
+    device.updates_itself(&device.group).await;
+    device.processor.request_drive();
+
+    let mut waits = Vec::new();
+    for _ in 0..16 {
+        let due = waits.last().copied().unwrap_or_default();
+        device.drives_within(due + Duration::from_secs(1), 2).await;
+        waits.push(device.reads_mdks_schedule().await);
+    }
+
+    assert!(
+        waits[0] < Duration::from_secs(10),
+        "premise: a prompt first"
+    );
+    assert!(waits.iter().all(|wait| *wait <= HOUR));
+    let longest = waits
+        .iter()
+        .filter(|w| **w > Duration::from_mins(58))
+        .count();
+    assert!(longest >= 2, "premise: never past the longest wait");
+}
+
 /// A relay that takes another circle's change is sent the one it had asked to
 /// have more slowly at once, not when its circle's other relay is due.
 #[tokio::test]
