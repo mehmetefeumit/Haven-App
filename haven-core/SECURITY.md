@@ -4711,8 +4711,8 @@ Security Rule 5 for this material — no init key outlives its use:
 - **Consumed ⇒ replaced.** A `last_resort` package survives the Welcome that
   uses it, so it is replaced instead: the engine records the consumption and
   the next maintenance tick mints a replacement into the same slot
-  (`a_welcome_that_consumed_our_package_owes_a_replacement`, FFI
-  `tc16_a_consumed_key_package_is_replaced_in_the_same_slot_via_real_ffi`).
+  (`a_welcome_that_consumed_our_package_owes_a_replacement`,
+  `a_package_a_welcome_used_up_is_replaced_in_its_slot_by_fresh_material`).
   The same happens when the tracked package is no longer one this device
   durably owns.
 - **…unless an invitation is being held — for at most 72 hours (a deliberate,
@@ -4787,15 +4787,18 @@ Security Rule 5 for this material — no init key outlives its use:
     a last-resort key MAY be kept after a Welcome,
     `foundation/key-packages.md:86-91`). Pinned in
     `haven/rust_builder/src/api.rs` by `tc18` (the hold), `tc18b` (a decline
-    releases it), `tc19` (it survives a restart), `tc20` and `tc21` (what is
+    releases it), `tc19` (it survives a restart), `tc21` (a lost bundle is
     never held back), `tc23` (72 hours and no longer, across a restart),
     `tc24` (a late invitation cannot extend it), `tc25` (a new consumption
     gets its own),
     `tc26` and `tc27` (the marker at an acknowledged replacement), `tc28` (a
     clock set back behind the start ends the hold); and in `haven-core` by
     `a_consumed_key_package_waits_for_a_held_invitation_for_72_hours_from_the_first_wait`,
-    `a_clock_set_back_ends_the_hold_and_nothing_resumes_or_restarts_it` and
-    `an_unreadable_hold_start_gives_exactly_one_bounded_hold`.
+    `a_clock_set_back_ends_the_hold_and_nothing_resumes_or_restarts_it`,
+    `an_unreadable_hold_start_gives_exactly_one_bounded_hold`,
+    `haven_declines_no_key_package_replacement_while_an_invitation_is_held` and
+    `a_held_invitation_does_not_keep_the_current_package_past_its_end` (rotation
+    and the `not_after` deletion are never held back).
     Decision taken by the coordinator under the owner's standing directive
     (`docs/MDK_UPSTREAM_TRACKER.md` `T-KP-RETENTION`); the owner may overrule
     it.
