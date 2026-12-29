@@ -59,7 +59,7 @@ readonly DEPS_USES='uses: ./.github/workflows/android-gradle-deps.yml'
 readonly PINNED_LANE_IDS="background-catchup clock-skew core-live core-poll fgs-publish integration kp-rotation location-provider-toggle network-reconnect permission-revocation profile-android profile-android-ui real-gps relay-management resume resume-stop"
 # The same for the iOS lanes, each a slot of its batch's one job: a job that
 # stops running one still reads as that job, green (ios-batch.sh reads this).
-readonly PINNED_IOS_LANE_IDS="ios-auth-tier ios-bg-mirror ios-core-live ios-core-poll ios-real-gps"
+readonly PINNED_IOS_LANE_IDS="ios-auth-tier ios-bg-mirror ios-bg-publish-always-live-sync ios-bg-publish-when-in-use-live-sync ios-bg-publish-when-in-use-poll ios-core-live ios-core-poll ios-profile-sharing ios-real-gps"
 
 log() { printf '[%s] %s\n' "${SCRIPT_NAME}" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "${SCRIPT_NAME}" "$*" >&2; violations=$(( violations + 1 )); }
