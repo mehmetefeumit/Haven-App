@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# The one entry point of .github/workflows/e2e-ios-batches.yml: a batch of iOS
+# The one entry point of .github/workflows/e2e-ios.yml: a batch of iOS
 # lanes, one after another, on one simulator and one warm build of the app
 # (docs/CI_RESTRUCTURE_PLAN.md Appendix B, §8.12).
 #
@@ -55,7 +55,7 @@ set -euo pipefail
 BATCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${HAVEN_LANE_REPO_ROOT:-$(cd "${BATCH_DIR}/../../.." && pwd)}"
 MANIFEST="${REPO_ROOT}/tooling/e2e/lanes.json"
-WORKFLOW_REL=.github/workflows/e2e-ios-batches.yml
+WORKFLOW_REL=.github/workflows/e2e-ios.yml
 PINNED_IDS_FILE="${REPO_ROOT}/scripts/ci/check_all_jobs_passed.sh"
 STATE="${RUNNER_TEMP:-/tmp}/ios-batch"
 # The one directory the workflow uploads: what `finish` staged, by lane.

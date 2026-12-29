@@ -125,7 +125,7 @@ jobs:
     name: E2E iOS (one lane)
     needs: [lane-plan]
     if: ${{ needs.lane-plan.outputs.platform == 'ios' }}
-    uses: ./.github/workflows/e2e-ios-batches.yml
+    uses: ./.github/workflows/e2e-ios.yml
     with:
       batch: ${{ needs.lane-plan.outputs.ios }}
       job_cap: 357

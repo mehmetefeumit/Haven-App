@@ -74,7 +74,7 @@ readonly LANE_WORKFLOW=e2e-android.yml
 readonly LANE_JOBS=$'lane\tlane (${{ matrix.id }})'
 readonly LANES_REL='tooling/e2e/lanes.json'
 # The iOS batches: one workflow, called once per batch, and those a release needs.
-readonly BATCH_WORKFLOW=e2e-ios-batches.yml
+readonly BATCH_WORKFLOW=e2e-ios.yml
 readonly GATE_BATCHES=(ios-profile)
 readonly REQUIRED_JOBS=(
   'Coverage / Flutter Coverage'

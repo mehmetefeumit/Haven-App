@@ -110,7 +110,7 @@
 #       `stage` does with each sink class is lane.sh --self-test's, through
 #       the real gate and wrapper.
 #
-#   (l) AN iOS BATCH SCANS EACH LANE (B.6). e2e-ios-batches.yml, read as
+#   (l) AN iOS BATCH SCANS EACH LANE (B.6). e2e-ios.yml, read as
 #       `ios-batch.sh render` writes it, uploads the directory its lanes were
 #       staged in, which (b) cannot match with a sink; instead every drive in it
 #       is followed, before the job's next drive, by a scan-logs.sh over that
@@ -283,7 +283,7 @@ BROKEN=0
 violation() { printf 'FAIL: %s\n' "$*" >&2; VIOLATIONS=$((VIOLATIONS + 1)); }
 
 readonly LANE_TEMPLATE='e2e-android.yml'
-readonly IOS_BATCHES='e2e-ios-batches.yml'
+readonly IOS_BATCHES='e2e-ios.yml'
 readonly LANE_SH='tooling/e2e/ci/lane[.]sh'
 readonly LANE_UPLOADS=('${{ runner.temp }}/lane/out/' '${{ runner.temp }}/lane/verdict.json')
 readonly STANDARD_IF="\${{ !cancelled() && steps.checkout.outcome == 'success' }}"
@@ -1087,7 +1087,7 @@ YAML
 }
 
 write_ios_lane() { # write_ios_lane <wf-dir> — a retry-command lane rotating through the script, joining a scalar sink
-  cat > "$1/e2e-ios.yml" <<'YAML'
+  cat > "$1/e2e-mac-lane.yml" <<'YAML'
 name: ios
 on:
   workflow_call:
@@ -1333,7 +1333,7 @@ self_test() {
   d="${tmp}/a7"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_runner "${d}/harness" 'run-extra.sh'
   _expect "(a) a runner that sources the gate but is not listed fails" "${d}" 1 "is not in RUNNER_PINS"
   d="${tmp}/a8"; rm -rf "${d}"; cp -r "${b}" "${d}"; rm "${d}/harness/run-good.sh"
-  sed -i 's|run-good.sh|run-other.sh|' "${d}/wf/e2e-lane.yml" "${d}/wf/e2e-ios.yml" "${d}/wf/repo-guards.yml"
+  sed -i 's|run-good.sh|run-other.sh|' "${d}/wf/e2e-lane.yml" "${d}/wf/e2e-mac-lane.yml" "${d}/wf/repo-guards.yml"
   _expect "(a) a pin for a runner that is gone is stale" "${d}" 1 "which does not exist"
   d="${tmp}/a9"; mut "${b}" "${d}" 'wf/repo-guards.yml' 's|run-good.sh --self-test|run-good.sh x.dart|'
   _expect "(a) a runner invocation that is not a --self-test IS a capture (a fourth capturing job appears, wired by its gated runner)" "${d}" 0 "4 capturing job(s)"
@@ -1363,7 +1363,7 @@ self_test() {
   write_runner "${d}/harness" run-plain.sh unsourced
   _expect "(b) a wrapped runner that does not source the gate credits nothing" "${d}" 1 "names /tmp/adb-logcat.log"
   unset 'RUNNER_PINS[run-wrap.sh]'
-  d="${tmp}/a10"; mut "${b}" "${d}" 'wf/e2e-ios.yml' 's|bash tooling/e2e/ci/run-good.sh|bash tooling/e2e/ci/run-other.sh|'
+  d="${tmp}/a10"; mut "${b}" "${d}" 'wf/e2e-mac-lane.yml' 's|bash tooling/e2e/ci/run-good.sh|bash tooling/e2e/ci/run-other.sh|'
   _expect "(a) \`test -f …/run-x.sh\` is not an invocation (the iOS lane still has its wrapper step, so it passes)" "${d}" 0
 
   # (b)
@@ -1389,7 +1389,7 @@ self_test() {
   swap_scan_below_upload "${d}/wf/e2e-lane.yml"
   _expect "(b) a --sink that comes AFTER the upload does not count" "${d}" 1 "which no --sink of scan-logs.sh earlier"
   _expect "(b) a scalar-joined --sink credits the assigning lines (iOS lane, base)" "${b}" 0
-  d="${tmp}/b4"; mut "${b}" "${d}" 'wf/e2e-ios.yml' '/^\s+relays=\/tmp\/relay.log$/d; s|relays="\$\{relays\},\$\{f\}"|relays="${relays:-}${relays:+,}${f}"|'
+  d="${tmp}/b4"; mut "${b}" "${d}" 'wf/e2e-mac-lane.yml' '/^\s+relays=\/tmp\/relay.log$/d; s|relays="\$\{relays\},\$\{f\}"|relays="${relays:-}${relays:+,}${f}"|'
   _expect "(b) a scalar-joined --sink does not credit a path no assigning line names" "${d}" 1 "names /tmp/relay.log"
   d="${tmp}/b5"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|summary=\(--sink diag=/tmp/wire-summary.log\)|summary=(--sink diag=/tmp/wire-digest.log)|'
   _expect "(b) an optional-sink array names the wrong file: the uploaded one is unscanned" "${d}" 1 "names /tmp/wire-summary.log"
@@ -1498,7 +1498,7 @@ self_test() {
   d="${tmp}/i3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '0,/rm -f \/tmp\/haven-soak\/needles/{s|/tmp/haven-soak/needles/\*.needles.json ||}'
   _expect "(i) a rotation missing one rm -f shape fails" "${d}" 1 "needle directory is not rotated"
   _expect "(i) rotate-needle-dir.sh inside a retry command counts (iOS lane, base)" "${b}" 0
-  d="${tmp}/i4"; mut "${b}" "${d}" 'wf/e2e-ios.yml' '/rotate-needle-dir.sh/d'
+  d="${tmp}/i4"; mut "${b}" "${d}" 'wf/e2e-mac-lane.yml' '/rotate-needle-dir.sh/d'
   _expect "(i) the iOS lane without either rotation shape fails" "${d}" 1 "needle directory is not rotated"
   d="${tmp}/i5"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|HAVEN_LOGSCAN: "true"|HAVEN_LOGSCAN: "false"|; /Build the runtime log scanner/,+1d'
   _expect "(i) is asked only of a lane with the flag on (the proxy rules still hold)" "${d}" 0

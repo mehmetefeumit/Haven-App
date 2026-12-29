@@ -4621,7 +4621,7 @@
       ],
       "guards": [
         "scripts/ci/check_publish_client_no_subscription.sh",
-        "tooling/e2e/ci/check-wire-journal.sh#workflow=e2e-ios-batches.yml"
+        "tooling/e2e/ci/check-wire-journal.sh#workflow=e2e-ios.yml"
       ]
     },
     {
@@ -4740,7 +4740,7 @@
       ],
       "guards": [
         "tooling/e2e/ci/check-wire-planes.sh#workflow=e2e-android.yml",
-        "tooling/e2e/ci/check-wire-planes.sh#workflow=e2e-ios-batches.yml",
+        "tooling/e2e/ci/check-wire-planes.sh#workflow=e2e-ios.yml",
         "scripts/ci/check_wire_oracle_lane_reachable.sh"
       ]
     },
@@ -6409,7 +6409,7 @@
       ],
       "guards": [
         "scripts/ci/check_no_key_logging.sh",
-        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios-batches.yml",
+        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios.yml",
         "tooling/e2e/ci/scan-logs.sh#workflow=e2e-android.yml"
       ]
     },
@@ -6497,7 +6497,7 @@
         "scripts/ci/check_release_log_silencer.sh",
         "scripts/ci/check_native_log_allowlist.sh",
         "scripts/ci/check_soak_test_only.sh",
-        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios-batches.yml",
+        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios.yml",
         "tooling/e2e/ci/scan-logs.sh#workflow=e2e-android.yml"
       ]
     },
@@ -6560,7 +6560,7 @@
         "scripts/ci/check_logscan_policy.sh",
         "scripts/ci/check_soak_lane_reachable.sh",
         "tooling/e2e/ci/scan-logs.sh#workflow=e2e-android.yml",
-        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios-batches.yml"
+        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios.yml"
       ]
     },
     {
@@ -6617,7 +6617,7 @@
         "scripts/ci/check_wire_proxy_test_only.sh",
         "scripts/ci/check_logscan_wired_everywhere.sh",
         "tooling/e2e/ci/scan-logs.sh#workflow=e2e-android.yml",
-        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios-batches.yml"
+        "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios.yml"
       ]
     },
     {

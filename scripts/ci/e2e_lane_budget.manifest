@@ -533,12 +533,12 @@ resume */lib:*#* charge @
 # worst case to compare. The check verifies both facts on every run.
 # ---------------------------------------------------------------------------
 
-unbudgeted e2e-ios-batches.yml::batch-ios-bgp-when-in-use-live-sync the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-batches.yml::batch-ios-bgp-always-live-sync the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-batches.yml::batch-ios-bgp-when-in-use-poll the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-batches.yml::batch-ios-core the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-batches.yml::batch-ios-location the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-batches.yml::batch-ios-profile the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-bgp-when-in-use-live-sync the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-bgp-always-live-sync the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-bgp-when-in-use-poll the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-core the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-location the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-profile the attempt timeout is the only bound on flutter test's build and run
 
 # ---------------------------------------------------------------------------
 # The iOS launch gate. macOS has no coreutils `timeout`, so the runner bounds

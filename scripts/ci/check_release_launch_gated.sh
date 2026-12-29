@@ -528,7 +528,7 @@ self_test() {
   expect "the gate runs on another image" 1 "${LAUNCH_GATE_IOS_REL}" 's/^    runs-on: xcode-27$/    runs-on: macos-26/'
   expect "the gate selects another Xcode" 1 "${LAUNCH_GATE_IOS_REL}" "s/xcode-version: latest-stable/xcode-version: '27.0'/"
   expect "TestFlight stops selecting Xcode" 1 "${RELEASE_REL}" '/xcode-version: latest-stable/d'
-  expect "an iOS lane runs on another image" 1 ".github/workflows/e2e-ios-batches.yml" 's/^    runs-on: xcode-27 /    runs-on: macos-latest /'
+  expect "an iOS lane runs on another image" 1 ".github/workflows/e2e-ios.yml" 's/^    runs-on: xcode-27 /    runs-on: macos-latest /'
   expect "an iOS compile check selects no Xcode" 1 "${IOS_BUILD_REL}" '/maxim-lobanov\/setup-xcode@/d'
   expect "an iOS compile check builds before it selects Xcode" 1 "${IOS_BUILD_REL}" 's/^(      - name: Select Xcode)$/      - run: cargo check --target aarch64-apple-ios\n\1/'
   expect "the SDK floor rises above the runner's Xcode" 1 "${SDK_CHECK_REL}" 's/^readonly IOS_SDK_FLOOR=[0-9]+$/readonly IOS_SDK_FLOOR=28/'

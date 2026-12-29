@@ -193,7 +193,7 @@ the power usage ended up looking like from the user's perspective when we are co
 later."
 
 **What is NOT lost (V, re-checked 2026-08-30).** Not Swift, and not the simulator. The iOS E2E
-lanes (rows of `tooling/e2e/lanes.json`, run by `e2e-ios-batches.yml`), `ios-build.yml` and
+lanes (rows of `tooling/e2e/lanes.json`, run by `e2e-ios.yml`), `ios-build.yml` and
 `release-build.yml` all run on a Mac (since 2026-11-28 the
 `xcode-27` image with its newest stable Xcode, joined by `launch-gate-ios.yml`), so iOS code still COMPILES
 on every PR, `check_ios_background_publish.sh` / `check_m7_native_wake_guards.sh` still run, and every simulator

@@ -203,10 +203,10 @@ readonly KNOWN_UNWIRED_LANES=(
   # their journals would carry a fraction of the kind set the closed-world
   # oracle is built to close over — and a lane whose oracle certifies a sample
   # it never had is the failure mode Workstream C exists to prevent.
-  'e2e-ios-batches.yml:batch-ios-location'
-  'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-live-sync'
-  'e2e-ios-batches.yml:batch-ios-bgp-always-live-sync'
-  'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-poll'
+  'e2e-ios.yml:batch-ios-location'
+  'e2e-ios.yml:batch-ios-bgp-when-in-use-live-sync'
+  'e2e-ios.yml:batch-ios-bgp-always-live-sync'
+  'e2e-ios.yml:batch-ios-bgp-when-in-use-poll'
   'e2e-android.yml:lane-clock-skew'
   'e2e-android.yml:lane-fgs-publish'
   'e2e-android.yml:lane-real-gps'
@@ -237,7 +237,7 @@ readonly KNOWN_UNWIRED_LANES=(
   # plane's kinds only, and the circle relay no kind 0 from anyone. Kind-0 REQ
   # containment needs a recorder and is proved by the Rust layers.
   'e2e-android.yml:lane-profile-android'
-  'e2e-ios-batches.yml:batch-ios-profile'
+  'e2e-ios.yml:batch-ios-profile'
   # The photo UI row: the same hosts, the same exemption. Its
   # subject is the device-side trip through the picker and uCrop, which no
   # wire journal can see; its kind-0 plane is asserted per edit on every

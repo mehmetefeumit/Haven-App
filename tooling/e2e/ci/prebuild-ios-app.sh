@@ -4,7 +4,7 @@
 #
 # Usage: HAVEN_LIVE_SYNC=<true|false> prebuild-ios-app.sh [--config-only | --build-only] <scenario path relative to haven/>
 #
-# A batch (e2e-ios-batches.yml) runs the two halves apart, one on each side of
+# A batch (e2e-ios.yml) runs the two halves apart, one on each side of
 # the boot: boot-ios-sim.sh asks Xcode about the configured project.
 #
 # The pod builds the Rust staticlib with thin LTO in debug too
