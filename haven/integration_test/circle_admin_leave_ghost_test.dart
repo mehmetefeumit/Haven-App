@@ -10,10 +10,10 @@
 /// app's own Leave button calls and against a real relay. That a relay holds
 /// the proposal, and that Alice's copy then shows Bob as the only admin,
 /// proves the order: a commit is applied only once a relay acknowledged it,
-/// and MDK lets no admin propose their own removal (`leave_fanout_e2e.rs`
-/// `an_admins_leave_hands_over_steps_down_and_proposes_in_one_call` counts the
-/// steps). That the remaining members then drop the leaver is
-/// `e2e_combined.dart` PHASE 5.
+/// and MDK lets no admin propose their own removal. The core holds the same end
+/// while relays refuse and members leave (`relay/live_sync/refused_changes.rs`
+/// `a_sole_admins_leave_hands_the_circle_to_a_member_who_stays`). That the
+/// remaining members then drop the leaver is `e2e_combined.dart` PHASE 5.
 library;
 
 import 'dart:io';
