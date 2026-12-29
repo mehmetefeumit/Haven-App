@@ -64,7 +64,9 @@ use super::types::{
     MessageId, MlsGroup, MlsMember,
 };
 use crate::relay::fanout::DriveMode;
-use crate::relay::runtime_transport::{BackgroundSends, HavenAdapter, HavenRouting, PublishGate};
+use crate::relay::runtime_transport::{
+    BackgroundSends, HavenAdapter, HavenRouting, Offering, PublishGate,
+};
 use crate::relay::send_pool::SendPool;
 
 /// MDK's runtime over Haven's transport.
@@ -879,6 +881,13 @@ impl SessionHost {
     #[must_use]
     pub(crate) fn send_pool(&self) -> &Arc<SendPool> {
         self.parts.send_pool()
+    }
+
+    /// The relay a pass is offering the `KeyPackage` to, for the own-relay
+    /// board.
+    #[must_use]
+    pub(crate) fn offering(&self) -> &Arc<Offering> {
+        self.parts.offering()
     }
 
     /// The session's uptime: the clock a background hold's window is

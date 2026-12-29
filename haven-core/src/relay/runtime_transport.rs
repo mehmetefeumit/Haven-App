@@ -821,6 +821,35 @@ struct RelayState {
     auth_wall: Option<AuthWall>,
 }
 
+/// The relay a `KeyPackage` is being offered to now, from before its dial
+/// until it has answered or the send is over.
+///
+/// MDK's record names a relay only once its attempt has ended (tracker
+/// `T-KP-ANSWERS`). **No `Debug`**: it holds a relay URL.
+#[derive(Default)]
+pub struct Offering(Mutex<Option<TransportEndpoint>>);
+
+impl Offering {
+    /// The relay, while there is one.
+    pub fn relay(&self) -> Option<TransportEndpoint> {
+        locked(&self.0).clone()
+    }
+
+    /// Names `relay` until the guard drops, a send dropped midway included.
+    fn to(&self, relay: &TransportEndpoint) -> OfferingTo<'_> {
+        *locked(&self.0) = Some(relay.clone());
+        OfferingTo(self)
+    }
+}
+
+struct OfferingTo<'a>(&'a Offering);
+
+impl Drop for OfferingTo<'_> {
+    fn drop(&mut self) {
+        *locked(&self.0 .0) = None;
+    }
+}
+
 /// The one bounded single-relay send, over the publish client.
 ///
 /// **No `Debug`**: the client's own names every relay.
@@ -832,6 +861,8 @@ pub struct OneRelay {
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
     relays: Mutex<HashMap<RelayUrl, RelayState>>,
+    /// Read by the own-relay board.
+    pub(crate) offering: Arc<Offering>,
 }
 
 /// Resolves `grace` after another relay acknowledged the location `send` is
@@ -860,6 +891,7 @@ impl OneRelay {
             wall,
             uptime,
             relays: Mutex::new(HashMap::new()),
+            offering: Arc::default(),
         }
     }
 
@@ -1129,6 +1161,7 @@ impl OneRelay {
             if !self.gate.key_packages_may_publish() {
                 break;
             }
+            let _offering = (event.kind != Kind::EventDeletion).then(|| self.offering.to(endpoint));
             match self.answer_of(endpoint, event).await {
                 Answer::Accepted { .. } => receipt.accepted.push(endpoint.clone()),
                 Answer::Refused { .. } | Answer::Unclear { .. } => {

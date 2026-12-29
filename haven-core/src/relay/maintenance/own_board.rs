@@ -27,6 +27,7 @@ use crate::nostr::mls::{is_conformant_slot_id, KeyPackageState};
 use crate::relay::clock_skew::DeviceClockComplaint;
 use crate::relay::nip42::Nip42Signer;
 use crate::relay::publishers::dedup_key;
+use crate::relay::runtime_transport::Offering;
 use crate::relay::{InboxRead, RelayFetchOutcome, RelayManager, SendAck};
 
 /// One of the user's own events a relay is expected to serve.
@@ -251,6 +252,10 @@ pub struct OwnRelayBoard {
     inbox_reads: Mutex<InboxReads>,
     running: AtomicUsize,
     clock: BoardClock,
+    /// The relay a pass of any plane is offering the `KeyPackage` to: its
+    /// cell reads [`OwnCell::Publishing`] for as long (tracker
+    /// `T-KP-ANSWERS`).
+    offering: Arc<Offering>,
 }
 
 impl Default for OwnRelayBoard {
@@ -268,6 +273,17 @@ impl OwnRelayBoard {
             inbox_reads: Mutex::new(InboxReads::default()),
             running: AtomicUsize::new(0),
             clock,
+            offering: Arc::default(),
+        }
+    }
+
+    /// The board of a session whose passes name the relay they are offering
+    /// the `KeyPackage` to in `offering`.
+    #[must_use]
+    pub fn of_session(offering: Arc<Offering>) -> Self {
+        Self {
+            offering,
+            ..Self::default()
         }
     }
 
@@ -290,6 +306,7 @@ impl OwnRelayBoard {
     pub fn snapshot(&self) -> OwnBoardSnapshot {
         let now = (self.clock)();
         let kinds = self.kinds();
+        let offered = self.offering.relay().map(|relay| dedup_key(&relay.0));
         let kind = |kind: OwnKind| {
             let board = &kinds[kind.index()];
             OwnKindSnapshot {
@@ -302,7 +319,13 @@ impl OwnRelayBoard {
                     .iter()
                     .map(|entry| OwnRelayCell {
                         relay_url: entry.relay_url.clone(),
-                        status: entry.status,
+                        status: if kind == OwnKind::KeyPackage
+                            && offered.as_ref() == Some(&entry.canonical)
+                        {
+                            OwnCell::Publishing
+                        } else {
+                            entry.status
+                        },
                     })
                     .collect(),
             }

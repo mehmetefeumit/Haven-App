@@ -55,7 +55,7 @@ use super::types::{EpochId, GroupId, MessageId, MlsGroup};
 use super::{changes, key_packages};
 use crate::nostr::error::NostrError;
 use crate::relay::runtime_transport::{
-    runtime_transport, HavenAdapter, HavenRouting, OneRelay, PublishGate, SendsLatch,
+    runtime_transport, HavenAdapter, HavenRouting, Offering, OneRelay, PublishGate, SendsLatch,
 };
 use crate::relay::send_pool::SendPool;
 
@@ -1056,6 +1056,11 @@ impl RuntimeParts {
     /// The pool every runtime over the store sends on.
     pub(super) fn send_pool(&self) -> &Arc<SendPool> {
         &self.relay.pool
+    }
+
+    /// The relay a pass is offering the `KeyPackage` to.
+    pub(super) fn offering(&self) -> &Arc<Offering> {
+        &self.relay.offering
     }
 }
 

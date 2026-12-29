@@ -454,6 +454,9 @@ impl CircleManager {
         Self::retire_gated_inbox_seed(&storage);
         Self::sweep_expired_directory_members(&storage);
 
+        let own_relay_board =
+            crate::relay::maintenance::OwnRelayBoard::of_session(Arc::clone(host.offering()));
+
         let manager = Self {
             host,
             receive,
@@ -472,7 +475,7 @@ impl CircleManager {
             kept_input_owed: AtomicBool::new(true),
             held_polled_back: std::sync::atomic::AtomicBool::new(held_at_open == 0),
             nip42_signer: Arc::new(crate::relay::nip42::Nip42Signer::new(keys)),
-            own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
+            own_relay_board,
             key_package_tick: tokio::sync::Mutex::new(()),
             orphans_marked: AtomicBool::new(false),
             own_endpoints_unread: AtomicBool::new(false),
@@ -16421,6 +16424,64 @@ mod receive_tests {
 
         tick_at(&bob, bob.wall.now().0 + 60).await;
         assert_eq!(key_packages_on(&own).len(), 2, "replaced again");
+    }
+
+    /// Runs `work` until `relay` has been offered `offers` events.
+    async fn until_offered<T: std::fmt::Debug>(
+        relay: &ScriptedRelay,
+        offers: usize,
+        work: &mut (impl Future<Output = T> + Unpin),
+    ) {
+        tokio::select! {
+            early = work => panic!("ended with its event unanswered: {early:?}"),
+            () = async {
+                while relay.offers() < offers {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    }
+
+    /// A relay the package was sent to reads publishing until it answers;
+    /// one that has answered and one not sent it yet do not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_reads_publishing_until_it_answers_for_the_key_package() {
+        let bob = device();
+        let (_first, holding, _last) = (own_relay(&bob), own_relay(&bob), own_relay(&bob));
+        let (release, released) = tokio::sync::watch::channel(false);
+        holding.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
+
+        let mut ticking = Box::pin(tick(&bob));
+        until_offered(&holding, 1, &mut ticking).await;
+        assert_eq!(
+            board(&bob),
+            [OwnCell::Checking, OwnCell::Publishing, OwnCell::Checking]
+        );
+        release.send(true).expect("the relay listens");
+        ticking.await;
+
+        assert_eq!(board(&bob), [OwnCell::Current; 3]);
+    }
+
+    /// The pass of a drive shows the same, and a drive that ends before the
+    /// relay answers leaves the cell as the last tick judged it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_ended_before_the_relay_answers_leaves_no_cell_publishing() {
+        let bob = device();
+        let holding = own_relay(&bob);
+        tick(&bob).await;
+        assert_eq!(board(&bob), [OwnCell::Current], "premise");
+        let (_release, released) = tokio::sync::watch::channel(false);
+        holding.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
+        let (refresh, _) = schedule(&bob).await;
+        bob.to(refresh.expect("a refresh time"));
+
+        let mut drive = Box::pin(async { drop(bob.manager.drive_foreground(NOW_MS).await) });
+        until_offered(&holding, 2, &mut drive).await;
+        assert_eq!(board(&bob), [OwnCell::Publishing]);
+        drop(drive);
+
+        assert_eq!(board(&bob), [OwnCell::Current]);
     }
 
     /// MDK's schedule is followed with an invitation held unanswered, in
