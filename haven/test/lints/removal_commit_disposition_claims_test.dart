@@ -63,7 +63,7 @@ const _requiredCorrections = <String, String>{
 const _obligationSymbol = 'DriveMode::FinishOnly';
 
 /// Where [_obligationSymbol] is defined.
-const _obligationSource = '../haven-core/src/relay/fanout.rs';
+const _obligationSource = '../haven-core/src/relay/runtime_transport.rs';
 
 /// The scan itself: every pinned claim [source] contains, labelled by [path].
 ///
@@ -180,7 +180,8 @@ void main() {
       expect(
         source.readAsStringSync(),
         allOf(contains('pub enum DriveMode'), contains('    $variant,')),
-        reason: '`$_obligationSymbol` is gone from $_obligationSource; '
+        reason:
+            '`$_obligationSymbol` is gone from $_obligationSource; '
             'the correction it backs must be re-checked against what now '
             'keeps the removal, and the pin moved with it',
       );
