@@ -1,6 +1,6 @@
 # CI restructure plan
 
-Status: **phases 0 to 4 built (§8.1–§8.11), but for the lane workflow's rename; phase 5's batches and `ios-build` built and running beside the old iOS jobs (§8.12–§8.15); the rest of phase 5, and phase 6, are PLAN.** Drafted 2026-12-17 from a full
+Status: **phases 0 to 4 built (§8.1–§8.11); phase 5's batches and `ios-build` built and running beside the old iOS jobs (§8.12–§8.15); phase 6 built (§8.16); the rest of phase 5 is PLAN.** Drafted 2026-12-17 from a full
 read of the CI tree and from GitHub Actions run history, then reviewed by
 three independent validators whose findings are folded in (§11). The
 owner's decisions, all answered, are in §7.
@@ -1100,7 +1100,7 @@ So it is not built. It would add 0.5 to 0.8 GB to a store that a main run fills 
 
 **Couplings.** `check_all_jobs_passed.sh` holds three workflows to a `verdict`, not four; `check_wire_oracle_lane_reachable.sh` loses that file's exemption; `lane.sh --self-test` its two lines. `check_relay_image_once.sh` and `check_gradle_build_hardened.sh` name no caller and needed no change. The comment of `e2e-ios.yml` that cites runs of the deleted file marks it so, and the file's pin in `check_migrating_lanes_frozen.sh` is new for that; no step changed. `gradle_deps.sh` still trusts a set only from the nightly's schedule, never from a start by hand.
 
-**Only CI can show** that GitHub skips and starts the jobs as written, on the schedule and for a filter of each kind, and that a one-lane batch passes on a Mac. C.6 asks for a green nightly through the reusables: that is the first scheduled run after the merge, or a start with the default on this change's branch.
+**Proved in CI, on f9536fe1.** Run 52435682299, started with the default, ran the jobs of the last scheduled nightly, 52441212173, compared name by name, and skipped the iOS one: the green nightly through the reusables that C.6 asks for. Run 52435709203, started with `ios-bg-mirror`, ran the plan, that lane alone on a Mac and `verdict`, and skipped the rest. Both passed at the first attempt. Not shown yet: the schedule's own start of this file, which reads the default branch.
 
 ## 9. Measures of success
 
