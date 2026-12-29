@@ -736,10 +736,9 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     };
 
     if (disposition == null ||
-        disposition == KeyPackageRetryDisposition.ordinaryCadence ||
         disposition == KeyPackageRetryDisposition.awaitUserAction) {
-      // Nothing to escalate: the account is reachable, the engine decides when
-      // it sends again, or only the user can change the answer.
+      // Nothing to escalate: either the account is reachable, or no amount of
+      // retrying substitutes for the user logging back in.
       _keyPackageFailureStreak = 0;
       return _jittered(keyPackageMaintenanceInterval);
     }

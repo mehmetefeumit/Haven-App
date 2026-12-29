@@ -304,9 +304,10 @@ void main() {
     });
 
     test('alreadyHealthy with responders but no canonical is a failure', () {
-      // The core reports this when a relay answered without this device's
-      // package and the tick sent nothing: it is proven missing, which is
-      // neither health nor a silence.
+      // Defensive: the Rust branch that produces this pairing does not exist
+      // today (a NoOp with responders implies every responder serves the
+      // slot), so if it ever appears it is a contract change, and the safe
+      // reading of "we saw no canonical" is not "the account is fine".
       final outcome = classifyKeyPackageMaintenance(
         _ffi(
           canonicalOnRelays: 0,
@@ -319,7 +320,7 @@ void main() {
       expect(outcome, isA<KeyPackageMaintenanceFailed>());
       expect(
         (outcome as KeyPackageMaintenanceFailed).kind,
-        KeyPackageFailureKind.missingOnRelays,
+        KeyPackageFailureKind.noRelayResponded,
       );
     });
 
@@ -379,13 +380,15 @@ void main() {
     });
 
     test(
-      'a responder with zero targets reads as missing, not unconfigured',
+      'a responder with zero targets reads as unreachable, not unconfigured',
       () {
         // Defensive, and deliberately fail-safe in one direction: responders
         // are a subset of the targets, so this shape cannot come out of the
         // Rust tick. If it ever does, "a relay answered" is the stronger
-        // evidence — reading it as "you have no relays" would tell the user to
-        // configure something that demonstrably exists.
+        // evidence — reading it as "you have no relays" would park the loop at
+        // the nominal cadence and tell the user to configure something that
+        // demonstrably exists, while the reverse merely retries sooner than
+        // needed.
         final outcome = classifyKeyPackageMaintenance(
           _ffi(
             canonicalOnRelays: 0,
@@ -397,7 +400,7 @@ void main() {
 
         expect(
           (outcome as KeyPackageMaintenanceFailed).kind,
-          KeyPackageFailureKind.missingOnRelays,
+          KeyPackageFailureKind.noRelayResponded,
         );
       },
     );
@@ -665,23 +668,6 @@ void main() {
           reason: 'until this lands, nobody can invite the account',
         );
       }
-    });
-
-    test('a package proven missing waits for the engine, and is asked again '
-        'promptly only once a relay blamed the clock', () {
-      expect(
-        const KeyPackageMaintenanceFailed(
-          KeyPackageFailureKind.missingOnRelays,
-        ).disposition,
-        KeyPackageRetryDisposition.ordinaryCadence,
-      );
-      expect(
-        const KeyPackageMaintenanceFailed(
-          KeyPackageFailureKind.missingOnRelays,
-          clockRefused: true,
-        ).disposition,
-        KeyPackageRetryDisposition.retryPromptly,
-      );
     });
 
     test('a local error backs off instead of looping', () {

@@ -114,8 +114,7 @@ bool _packageProvenMissing(KeyPackageMaintenanceOutcome o) => switch (o) {
   KeyPackageMaintenanceFailed(:final kind) => switch (kind) {
     // A publish goes only to relays that answered the probe.
     KeyPackageFailureKind.publishNotAcked ||
-    KeyPackageFailureKind.initKeyPurgedUnreplaced ||
-    KeyPackageFailureKind.missingOnRelays => true,
+    KeyPackageFailureKind.initKeyPurgedUnreplaced => true,
     KeyPackageFailureKind.noRelayResponded ||
     KeyPackageFailureKind.tickErrored ||
     KeyPackageFailureKind.identityUnavailable ||

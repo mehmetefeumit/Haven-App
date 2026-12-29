@@ -226,24 +226,25 @@ KeyPackageMaintenanceOutcome classifyKeyPackageMaintenance(
           expiredInitKeyPurged: true,
         );
       }
-      // Nothing was probed: no evidence either way, and absence of evidence
-      // must not be reported as evidence of health.
-      if (r.respondersProbed == 0) {
+      // Nothing was probed, or nothing was found: either way this tick has no
+      // evidence the account is reachable, and absence of evidence must not be
+      // reported as evidence of health.
+      if (r.respondersProbed == 0 || r.canonicalOnRelays == 0) {
         // WHICH failure it is comes from `relaysTargeted` — the configured
         // own-relay count, taken before any relay is contacted — and from
         // nothing else: an account with no relays and an account whose every
         // relay is down report the same action and the same zero counters.
+        // `respondersProbed == 0` is implied by `relaysTargeted == 0` on any
+        // coherent tick (responders are a subset of the targets), and is
+        // re-stated so a contradictory shape — a relay answered, yet the count
+        // says none were targeted — falls to the transient reading instead of
+        // telling the user to configure a relay that evidently exists.
+        final nothingConfigured =
+            r.relaysTargeted == 0 && r.respondersProbed == 0;
         return KeyPackageMaintenanceFailed(
-          r.relaysTargeted == 0
+          nothingConfigured
               ? KeyPackageFailureKind.noRelaysConfigured
               : KeyPackageFailureKind.noRelayResponded,
-          relayErrors: r.relayErrors,
-        );
-      }
-      // A relay answered, and none that did serves it: evidence, not silence.
-      if (r.canonicalOnRelays == 0) {
-        return KeyPackageMaintenanceFailed(
-          KeyPackageFailureKind.missingOnRelays,
           relayErrors: r.relayErrors,
         );
       }

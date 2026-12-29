@@ -21,6 +21,8 @@ import 'package:haven/src/services/circle_service.dart'
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/maintenance_service.dart';
+import 'package:haven/src/services/nostr_relay_service.dart'
+    show classifyKeyPackageMaintenance;
 import 'package:haven/src/services/pending_leave_service.dart'
     show kPendingLeaveKey;
 import 'package:haven/src/services/relay_service.dart';
@@ -1571,58 +1573,54 @@ void main() {
       });
     });
 
-    test('a package proven missing keeps the ordinary cadence and clears the '
-        'ladder', () {
+    test('relays that answered the handshake and never the read prove nothing: '
+        'a ready account stays ready, and is asked again promptly', () {
       fakeAsync((async) {
         final fake = _FakeMaintenanceService()
-          ..kpOutcome = const KeyPackageMaintenanceFailed(
-            KeyPackageFailureKind.publishNotAcked,
+          ..kpOutcome = classifyKeyPackageMaintenance(
+            const KpMaintenanceOutcomeFfi(
+              action: KpMaintenanceActionFfi.alreadyHealthy,
+              canonicalOnRelays: 0,
+              relaysTargeted: 3,
+              respondersProbed: 3,
+              relaysHealed: 0,
+              relayErrors: 3,
+              expiredInitKeyPurged: false,
+              publishedCurrent: false,
+              retiredMalformedSlot: false,
+            ),
           );
         final container = _containerWith(fake)
           ..read(maintenanceSchedulerProvider.notifier);
-
-        _timeToNextKpTick(async, fake); // scheduled first tick
-        _timeToNextKpTick(async, fake); // retry 1
-
-        fake.kpOutcome = const KeyPackageMaintenanceFailed(
-          KeyPackageFailureKind.missingOnRelays,
-        );
-        _timeToNextKpTick(async, fake); // the tick that finds it missing
-        fake.kpOutcome = const KeyPackageMaintenanceFailed(
-          KeyPackageFailureKind.publishNotAcked,
-        );
-        expect(
-          _timeToNextKpTick(async, fake),
-          _withinJitterOf(keyPackageMaintenanceInterval),
-          reason: 'the engine decides when it sends the package again',
-        );
-        expect(
-          _timeToNextKpTick(async, fake),
-          _withinJitterOf(reachabilityRetryPromptDelay),
-          reason: 'the streak was reset, so the ladder starts over',
-        );
-
-        container.dispose();
-      });
-    });
-
-    test('a package refused over the clock is asked again on the prompt '
-        'ladder', () {
-      fakeAsync((async) {
-        final fake = _FakeMaintenanceService()
-          ..kpOutcome = const KeyPackageMaintenanceFailed(
-            KeyPackageFailureKind.missingOnRelays,
-            clockRefused: true,
+        container.read(ownReachabilityProvider.notifier)
+          ..recordRelayLists(relayListsCurrent)
+          ..recordKeyPackage(
+            const KeyPackageMaintenancePublished(
+              relaysAcked: 1,
+              isFreshSlotMinted: true,
+            ),
           );
-        final container = _containerWith(fake)
-          ..read(maintenanceSchedulerProvider.notifier);
+        expect(
+          container.read(ownReachabilityProvider).status,
+          OwnReachability.ready,
+          reason: 'premise',
+        );
 
         _timeToNextKpTick(async, fake); // scheduled first tick
+        async.flushMicrotasks();
+        expect(
+          container.read(ownReachabilityProvider).keyPackage,
+          same(fake.kpOutcome),
+          reason: 'premise: the tick was heard',
+        );
+        expect(
+          container.read(ownReachabilityProvider).status,
+          OwnReachability.ready,
+        );
         for (final rung in [1, 2]) {
           expect(
             _timeToNextKpTick(async, fake),
             _withinJitterOf(reachabilityRetryPromptDelay * rung),
-            reason: 'the package goes out soon after the clock is corrected',
           );
         }
 
