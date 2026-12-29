@@ -4470,8 +4470,8 @@ impl RepairPlane {
                 continue;
             };
             // No circle routes it, or the one that does reads disbanded,
-            // unrecoverable or quarantined: no plane follows it, and nothing
-            // it brings is taken.
+            // replaced, unrecoverable or quarantined: no plane follows it, and
+            // nothing it brings is taken.
             let unrouted = match self.circle.circle_routed_by(&id) {
                 Ok(None) => true,
                 Ok(Some(circle)) => !self.circle.engine_state(&circle.mls_group_id).follows(),
@@ -5567,7 +5567,7 @@ async fn live_routes(
 }
 
 /// `specs` less each circle no receive plane follows, whatever the app
-/// listed: one that reads disbanded, unrecoverable or quarantined
+/// listed: one that reads disbanded, replaced, unrecoverable or quarantined
 /// ([`CircleManager::routable_circles`]). An id no circle routes is kept, for
 /// the follow to unlist.
 fn followed(circle: &CircleManager, specs: &[CircleSpec]) -> Vec<CircleSpec> {

@@ -210,6 +210,8 @@ fn engine_state_of(groups: &GroupReads<'_>, group: &GroupId) -> CircleEngineStat
         CircleEngineState::Quarantined
     } else if groups.disbanded(group) {
         CircleEngineState::Disbanded
+    } else if groups.reinitialized(group) {
+        CircleEngineState::Reinitialized
     } else if groups.removed(group) {
         CircleEngineState::Removed
     } else if groups.unrecoverable(group) == Some(true) {
@@ -1019,8 +1021,8 @@ impl CircleManager {
     /// The visible circles a receive plane follows and a sweep reads: those
     /// that read live or removed ([`CircleEngineState::follows`], MDK's own
     /// reads). Not a
-    /// disbanded circle, whose traffic nobody sends any more; not one MDK
-    /// holds unrecoverable, which applies nothing it receives until a
+    /// disbanded or replaced circle, whose traffic nobody sends any more; not
+    /// one MDK holds unrecoverable, which applies nothing it receives until a
     /// Welcome — which arrives on the inbox — repairs it; and not one MDK
     /// holds quarantined, which failed to load in this process. (Haven opens
     /// its session with every group hydrated at the open, so none is left
@@ -10543,7 +10545,7 @@ mod send_tests {
 
     /// The tombstone of a disbanded circle, written to the engine's record
     /// of `group` as the engine writes it at the disband.
-    fn disbanded(manager: &CircleManager, group: &GroupId) {
+    pub(super) fn disbanded(manager: &CircleManager, group: &GroupId) {
         use cgka_traits::storage::GroupStorage as _;
         let store = manager.host().store();
         let mut record = store.get_group(group).expect("the record");
@@ -12631,7 +12633,7 @@ mod send_tests {
 
     /// The tombstone of a circle a successor replaced, written to the
     /// engine's record of `group` as the engine writes it.
-    fn reinitialized(manager: &CircleManager, group: &GroupId) {
+    pub(super) fn reinitialized(manager: &CircleManager, group: &GroupId) {
         use cgka_traits::storage::GroupStorage as _;
         let store = manager.host().store();
         let mut record = store.get_group(group).expect("the record");
@@ -14924,6 +14926,115 @@ mod receive_tests {
             "premise: the circle has ended"
         );
         (alice, bob, batch)
+    }
+
+    /// `written` to the engine's record of `group` in a hold that touches the
+    /// circle, as the engine settles one.
+    async fn ends(
+        manager: &CircleManager,
+        group: &GroupId,
+        written: impl FnOnce(&CircleManager, &GroupId),
+    ) {
+        let mut rx = manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        rx.local(Some(group), |_| written(manager, group));
+    }
+
+    /// How many REQs a live session of `manager` makes for the circle at
+    /// `relay` when the app lists it.
+    async fn reqs_made(manager: &Arc<CircleManager>, relay: &ScriptedRelay) -> usize {
+        use crate::relay::live_sync::{CircleSpec, LiveSyncCore, StopOutcome};
+        let core = LiveSyncCore::new_local(Arc::clone(manager));
+        let listed = CircleSpec {
+            group_id_hex: hex::encode(ROUTING),
+            relays: vec![relay.url().to_owned()],
+        };
+        assert!(core.start(&[listed], &[]).await.is_ok(), "premise: started");
+        let made = core.pool_subscription_count().await;
+        assert_eq!(core.stop().await, StopOutcome::Drained);
+        made
+    }
+
+    /// A circle a successor replaced reads so, by the list and the single
+    /// read, before and after a restart, with no roster as a disbanded one;
+    /// no relay is asked for it, nothing is sealed for it, and what holds it
+    /// is named as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_circle_reads_so_and_no_relay_is_asked_for_it() {
+        use cgka_traits::storage::GroupStorage as _;
+        let (_alice, bob, relay, group) = pair().await;
+        let Device {
+            manager,
+            keys,
+            dir,
+            wall,
+            uptime,
+            window,
+        } = bob;
+        let mut manager = Arc::new(manager);
+        let read = |manager: &CircleManager| {
+            let mut listed = manager.get_circles().expect("the list");
+            let single = manager.get_circle(&group).expect("read").expect("a row");
+            let listed = listed.pop().expect("one circle");
+            assert_eq!(
+                (listed.engine_state, listed.members.len()),
+                (single.engine_state, single.members.len()),
+                "the list and the single read disagree"
+            );
+            (single.engine_state, single.members.len())
+        };
+        assert_eq!(read(&manager), (CircleEngineState::Live, 2), "premise");
+        assert_eq!(reqs_made(&manager, &relay).await, 1, "premise: followed");
+
+        ends(&manager, &group, super::send_tests::reinitialized).await;
+        let connections = relay.connections();
+
+        for restart in [false, true] {
+            if restart {
+                drop(manager);
+                manager = Arc::new(opened(
+                    dir.path(),
+                    &keys,
+                    wall.clone(),
+                    uptime.clone(),
+                    window.clone(),
+                ));
+            }
+            assert_eq!(read(&manager), (CircleEngineState::Reinitialized, 0));
+            assert!(manager.routable_circles().expect("the circles").is_empty());
+            assert_eq!(reqs_made(&manager, &relay).await, 0);
+            assert_eq!(relay.connections(), connections, "a relay was dialled");
+            let sent = manager
+                .seal_location_driven(
+                    &group,
+                    &LocationMessage::new(48.2, 16.3),
+                    DriveMode::Full,
+                    0,
+                )
+                .await
+                .expect("answered");
+            assert!(matches!(
+                sent.seal,
+                LocationSeal::Deferred(SendHeld::Disbanded)
+            ));
+            let cause = manager.circle_recovery(&group, DriveMode::Full).await;
+            assert_eq!(cause.expect("read"), Some(RecoveryCause::Reinitialized));
+        }
+
+        // Told before a removal, and after an admin's disband.
+        ends(&manager, &group, |manager, group| {
+            let store = manager.host().store();
+            let mut record = store.get_group(group).expect("the record");
+            record.removed = true;
+            store.put_group_keeping_roster(&record).expect("marked");
+        })
+        .await;
+        assert_eq!(read(&manager), (CircleEngineState::Reinitialized, 0));
+        ends(&manager, &group, super::send_tests::disbanded).await;
+        assert_eq!(read(&manager), (CircleEngineState::Disbanded, 0));
     }
 
     /// When a circle ends for everyone, what its members shared with this

@@ -2109,6 +2109,9 @@ impl From<haven_core::circle::CircleEngineState> for CircleEngineStateFfi {
             haven_core::circle::CircleEngineState::Live => Self::Live,
             haven_core::circle::CircleEngineState::Quarantined => Self::Quarantined,
             haven_core::circle::CircleEngineState::Disbanded => Self::Disbanded,
+            haven_core::circle::CircleEngineState::Reinitialized => {
+                interim_ffi_mapping::REINITIALIZED_STATE
+            }
             haven_core::circle::CircleEngineState::Removed => Self::Removed,
             haven_core::circle::CircleEngineState::Unrecoverable => Self::Unrecoverable,
         }
@@ -10247,8 +10250,8 @@ mod interim_ffi_mapping {
     use tokio::runtime::Runtime;
 
     use super::{
-        sends_latch, ChangeNoteFfi, ChangeNoticeFfi, CoreCircleManager, GroupId, RecoveryCauseFfi,
-        RepairKindFfi, SendHeldFfi,
+        sends_latch, ChangeNoteFfi, ChangeNoticeFfi, CircleEngineStateFfi, CoreCircleManager,
+        GroupId, RecoveryCauseFfi, RepairKindFfi, SendHeldFfi,
     };
 
     /// INTERIM-FFI-MAPPING: no relay took the circle's change, each asking
@@ -10258,6 +10261,10 @@ mod interim_ffi_mapping {
     /// INTERIM-FFI-MAPPING: replaced by a successor this device does not
     /// follow: nothing is ever sent for it again.
     pub const REINITIALIZED: RecoveryCauseFfi = RecoveryCauseFfi::Disbanded;
+
+    /// INTERIM-FFI-MAPPING: the same circle, where its state is read: nothing
+    /// is sent or received for it, and it can only be left.
+    pub const REINITIALIZED_STATE: CircleEngineStateFfi = CircleEngineStateFfi::Disbanded;
 
     /// INTERIM-FFI-MAPPING: the invitee is listed and their invitation will
     /// not be sent again. Never `WelcomeOwed`, which says it will.
@@ -22799,13 +22806,19 @@ mod circle_recovery_ffi_tests {
             (S::Live, CircleEngineStateFfi::Live),
             (S::Quarantined, CircleEngineStateFfi::Quarantined),
             (S::Disbanded, CircleEngineStateFfi::Disbanded),
+            (S::Reinitialized, CircleEngineStateFfi::Disbanded),
             (S::Removed, CircleEngineStateFfi::Removed),
             (S::Unrecoverable, CircleEngineStateFfi::Unrecoverable),
         ];
         for (core, expected) in cases {
             assert_eq!(CircleEngineStateFfi::from(core), expected);
             match core {
-                S::Live | S::Quarantined | S::Disbanded | S::Removed | S::Unrecoverable => {}
+                S::Live
+                | S::Quarantined
+                | S::Disbanded
+                | S::Reinitialized
+                | S::Removed
+                | S::Unrecoverable => {}
             }
         }
     }

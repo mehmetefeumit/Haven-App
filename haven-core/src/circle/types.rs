@@ -542,8 +542,8 @@ pub struct CircleWithMembers {
     pub circle: Circle,
     /// User's membership in this circle.
     pub membership: CircleMembership,
-    /// Members with resolved contact info. Empty for a quarantined circle,
-    /// whose roster the engine does not hold live.
+    /// Members with resolved contact info. Empty for a circle that is not
+    /// followed ([`CircleEngineState::follows`]).
     pub members: Vec<CircleMember>,
     /// Whether the engine holds this circle's MLS state live.
     pub engine_state: CircleEngineState,
@@ -565,6 +565,10 @@ pub enum CircleEngineState {
     /// it any more, and it can only be left (MDK's tombstone, read every
     /// time).
     Disbanded,
+    /// Replaced by a successor circle this device does not follow (MDK's
+    /// tombstone, read every time): as a disbanded one, nothing is sent to it
+    /// or received for it, and it can only be left (tracker `T-REINIT-STATE`).
+    Reinitialized,
     /// MDK's record marks this device's copy removed: nothing is sealed for
     /// it, but it is still received for: MDK keeps what arrives for it and
     /// replays it when an accepted invitation re-joins this device.
