@@ -12238,6 +12238,18 @@ mod send_tests {
         use crate::relay::live_sync::{Claim, LiveSyncCore};
         for sending in [false, true] {
             let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
+            // Both refuse a location: once one relay has taken it, a dial still
+            // under way to the other is given up a second later.
+            let refuses_locations = |event: &Event| {
+                if event.tags.expiration().is_some() {
+                    Verdict::Refuse("blocked: not here".to_owned())
+                } else {
+                    Verdict::Keep
+                }
+            };
+            for relay in [&one, &two] {
+                relay.on_publish(refuses_locations);
+            }
             let (alice, bob) = (device(), device());
             let request = circle_request_at(
                 ROUTING,
@@ -12290,7 +12302,7 @@ mod send_tests {
                     EvolutionStatus::Confirmed
                 ));
                 for relay in [&one, &two] {
-                    relay.on_publish(|_| Verdict::Keep);
+                    relay.on_publish(refuses_locations);
                 }
             } else {
                 changes().await;
