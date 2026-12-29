@@ -110,7 +110,7 @@ class A {
       const source = '''
 void drive() {
   Timer.periodic(d, (_) {
-    unawaited(maintenance.resumeDrive(foreground: true));
+    unawaited(maintenance.reinviteOwed(foreground: true));
   });
 }
 ''';
@@ -141,8 +141,8 @@ void _c() => service.runCatchup();
 ''';
       const prose = '''
 void drive() {
-  // Timer.periodic must never call resumeDrive.
-  Timer.periodic(d, (_) => log('resumeDrive is not called here'));
+  // Timer.periodic must never call reinviteOwed.
+  Timer.periodic(d, (_) => log('reinviteOwed is not called here'));
 }
 ''';
       expect(timerSites(threeHops, 'f.dart').single.reachesEngine, isFalse);
@@ -355,7 +355,6 @@ const _engineWakes = <String>{
 /// start, heal, resume or health tick, a seal or a publish of a location, an
 /// ingest, or a fetch for a circle.
 const _engineCalls = {
-  'resumeDrive',
   'resume',
   'carryOnLeaves',
   'carryOn',

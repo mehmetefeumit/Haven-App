@@ -81,7 +81,6 @@ const _claimSites = <String, List<String>>{
   ],
   'lib/src/services/maintenance_service.dart': [
     'reinvite(foreground: foreground)',
-    'resume(foreground: foreground)',
     'maintainRelayList(foreground: foreground)',
     'maintainSubscriptionHealth(foreground: foreground)',
   ],

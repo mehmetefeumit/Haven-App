@@ -52,7 +52,6 @@ class MaintenanceService {
                ? relayService as CircleChangeDriver
                : null),
        _onReplayed = onReplayed,
-       _clock = clock,
        _leaverBackstop = leaverBackstop ?? LeaverBackstop(clock: clock);
 
   final Future<CircleManagerFfi> Function() _circleManagerFactory;
@@ -61,7 +60,6 @@ class MaintenanceService {
   final RelayService _relayService;
   final CircleChangeDriver? _changeDriver;
   final void Function(List<LocationMessageResultFfi> replayed)? _onReplayed;
-  final DateTime Function() _clock;
 
   final LeaverBackstop _leaverBackstop;
 
@@ -93,13 +91,8 @@ class MaintenanceService {
   /// Forgets every wait this service holds: an identity's circles are not
   /// the next one's.
   void forget() {
-    _forgets++;
     _leaverBackstop.forget();
-    _resumeNotBefore = null;
   }
-
-  /// Bumped by [forget]: a drive begun before it writes no wait after it.
-  int _forgets = 0;
 
   /// Asks the fanout driver for the re-invites MDK owes whose lookup is due —
   /// only in the foreground, and nothing at all otherwise — each classified
@@ -130,39 +123,6 @@ class MaintenanceService {
       return const [];
     }
   }
-
-  /// Drives every stored record that has something due, in every circle —
-  /// for the configuration no live plane drives (the flag-off one). Not
-  /// before the wait the last drive named; what it hands back is converted
-  /// (the `onReplayed` callback). [foreground] is the caller's claim, handed
-  /// on untouched.
-  /// Never throws.
-  Future<void> resumeDrive({required bool foreground}) async {
-    final driver = _changeDriver;
-    if (driver == null) return;
-    final notBefore = _resumeNotBefore;
-    if (notBefore != null && _clock().isBefore(notBefore)) return;
-    final forgets = _forgets;
-    try {
-      final drive = await driver.resume(
-        circle: await _circleManagerFactory(),
-        foreground: foreground,
-      );
-      // Forgotten meanwhile (a logout): its wait is the previous identity's.
-      if (forgets != _forgets) return;
-      final wait = drive.retryAfterMs;
-      _resumeNotBefore = wait == null
-          ? null
-          : _clock().add(Duration(milliseconds: wait.toInt()));
-      _onReplayed?.call(drive.replayed);
-      if (drive.errored) debugPrint('[Maintenance] drive ended on an error');
-    } on Object catch (e) {
-      debugPrint('[Maintenance] drive failed: ${e.runtimeType}');
-    }
-  }
-
-  /// Not before this instant is the stored-record drive asked again.
-  DateTime? _resumeNotBefore;
 
   /// Runs a `KeyPackage` maintenance tick (kinds 30443 + 443).
   ///

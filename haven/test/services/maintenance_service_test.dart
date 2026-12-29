@@ -554,7 +554,7 @@ void main() {
   });
 
   group('MaintenanceService.forget', () {
-    test("drops every wait an identity's leaves and drives named", () async {
+    test("drops every wait an identity's leaves named", () async {
       final now = DateTime.utc(2026, 10, 17, 12);
       final driver = FakeChangeDriver()
         ..resumeLeaveOutcomes = {
@@ -562,14 +562,7 @@ void main() {
             status: LeaveStatusFfi.proposed,
             retryAfterMs: BigInt.from(60000),
           ),
-        }
-        ..resumeOutcome = ResumeOutcomeFfi(
-          withdrawn: const [],
-          requeued: const [],
-          replayed: const [],
-          retryAfterMs: BigInt.from(60000),
-          errored: false,
-        );
+        };
       final service = MaintenanceService(
         relayService: MockRelayService(),
         circleManagerFactory: () async => _FakeCircleManager(),
@@ -579,26 +572,25 @@ void main() {
       );
       Future<void> wake() async {
         await service.carryOnLeaves(inFront: () => true);
-        await service.resumeDrive(foreground: true);
       }
 
       await wake();
       await wake();
       expect(
         driver.calls,
-        ['resumeLeave', 'resume'],
-        reason: 'premise: both waits hold',
+        ['resumeLeave'],
+        reason: 'premise: the wait holds',
       );
 
       service.forget();
       await wake();
-      expect(driver.calls, ['resumeLeave', 'resume', 'resumeLeave', 'resume']);
+      expect(driver.calls, ['resumeLeave', 'resumeLeave']);
     });
   });
 
   group('MaintenanceService.forget, racing work in flight', () {
-    test('a leave carry-on or a drive that answers after the forget writes '
-        'no wait back', () async {
+    test('a leave carry-on that answers after the forget writes no wait back',
+        () async {
       final now = DateTime.utc(2026, 10, 17, 12);
       final release = Completer<void>();
       final driver = FakeChangeDriver()
@@ -608,14 +600,7 @@ void main() {
             status: LeaveStatusFfi.proposed,
             retryAfterMs: BigInt.from(60000),
           ),
-        }
-        ..resumeOutcome = ResumeOutcomeFfi(
-          withdrawn: const [],
-          requeued: const [],
-          replayed: const [],
-          retryAfterMs: BigInt.from(60000),
-          errored: false,
-        );
+        };
       final service = MaintenanceService(
         relayService: MockRelayService(),
         circleManagerFactory: () async => _FakeCircleManager(),
@@ -625,25 +610,22 @@ void main() {
       );
 
       final carry = service.carryOnLeaves(inFront: () => true);
-      final drive = service.resumeDrive(foreground: true);
       await pumpEventQueue();
       expect(
         driver.calls,
-        unorderedEquals(['resumeLeave', 'resume']),
-        reason: 'premise: both are in flight',
+        ['resumeLeave'],
+        reason: 'premise: it is in flight',
       );
       service.forget();
       release.complete();
       await carry;
-      await drive;
 
       driver.hold = null;
       await service.carryOnLeaves(inFront: () => true);
-      await service.resumeDrive(foreground: true);
       expect(
-        driver.calls.skip(2),
-        ['resumeLeave', 'resume'],
-        reason: "the previous identity's waits landed after its forget and "
+        driver.calls.skip(1),
+        ['resumeLeave'],
+        reason: "the previous identity's wait landed after its forget and "
             "held back the next identity's first wake",
       );
     });
@@ -674,54 +656,6 @@ void main() {
       retryAfterMs: retryAfterMs,
       errored: errored,
     );
-
-    test('the stored-record drive honours its own wait and hands its replay '
-        'on', () async {
-      var now = DateTime.utc(2026, 10, 16, 12);
-      final seen = <List<LocationMessageResultFfi>>[];
-      final replay = [
-        LocationMessageResultFfi(
-          kind: LocationMessageResultKindFfi.unrecoverable,
-          mlsGroupId: Uint8List.fromList(const [1]),
-          epoch: BigInt.zero,
-        ),
-      ];
-      final driver = FakeChangeDriver()
-        ..resumeOutcome = drive(
-          retryAfterMs: BigInt.from(30000),
-          replayed: replay,
-        );
-      final maintenance = service(
-        driver,
-        clock: () => now,
-        onReplayed: seen.add,
-      );
-
-      await maintenance.resumeDrive(foreground: true);
-      now = now.add(const Duration(seconds: 29));
-      await maintenance.resumeDrive(foreground: true);
-      now = now.add(const Duration(seconds: 1));
-      await maintenance.resumeDrive(foreground: false);
-
-      expect(driver.calls, ['resume', 'resume']);
-      expect(driver.foregrounds, [true, false], reason: 'handed on untouched');
-      expect(seen, [replay, replay]);
-    });
-
-    test('a failing or errored drive logs no identifier', () async {
-      final logs = LogCapture.install();
-      addTearDown(logs.restore);
-      final driver = FakeChangeDriver()
-        ..resumeOutcome = drive(errored: true);
-      await service(driver).resumeDrive(foreground: true);
-      driver.throws = StateError('circle 0xdeadbeefcafe at wss://private.x');
-      await service(driver).resumeDrive(foreground: true);
-
-      logs
-        ..assertContains('drive ended on an error')
-        ..assertContains('drive failed')
-        ..assertNoNeedles(['deadbeefcafe', 'wss://private.x']);
-    });
 
     test("the drive's wait does not hold MDK's re-invite lookups back",
         () async {

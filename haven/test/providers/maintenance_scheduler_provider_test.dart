@@ -144,14 +144,6 @@ class _FakeMaintenanceService extends MaintenanceService {
     return const [];
   }
 
-  /// The foreground word each stored-record drive carried, in call order.
-  final List<bool> resumeClaims = [];
-
-  @override
-  Future<void> resumeDrive({required bool foreground}) async {
-    resumeClaims.add(foreground);
-  }
-
   /// What each leave carry-on's lifecycle read said as it began, in call
   /// order; `null` for a carry-on handed none (a burst's).
   final List<bool?> leaveReads = [];
@@ -986,7 +978,6 @@ void main() {
         fake.reinviteGate!.complete();
         await tick;
 
-        expect(fake.resumeClaims, isEmpty);
         expect(
           fake.leaveReads,
           isEmpty,
@@ -999,7 +990,6 @@ void main() {
           'the re-invites, with the strict claim', () async {
         final fake = await tickIn(AppLifecycleState.resumed);
         expect(fake.reinviteClaims, [true]);
-        expect(fake.resumeClaims, isEmpty);
       });
 
       test('the circles are read again after the drive, so a removal it made '
