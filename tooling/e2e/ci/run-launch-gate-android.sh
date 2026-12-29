@@ -1731,6 +1731,7 @@ case "${cmd}" in
   "pm path ${PKG}") [[ -f "${S}/installed" ]] && echo "package:/data/app/~~x==/${PKG}-y==/base.apk"; exit 0 ;;
   "cmd package wait-for-handler"*) echo; echo "haven-barrier-rc 0 0 255 255" ;;
   "am force-stop ${PKG}") rm -f "${S}/pid" ;;
+  "while :; do"*"dumpsys activity activities"*) echo haven-task-gone ;;
   "pm grant "*) : ;;
   "getprop sys.boot_completed") echo 1 ;;
   "getprop persist.sys.locale") echo "" ;;
