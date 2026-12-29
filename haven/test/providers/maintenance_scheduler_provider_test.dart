@@ -21,7 +21,10 @@ import 'package:haven/src/services/circle_service.dart'
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/maintenance_service.dart';
+import 'package:haven/src/services/pending_leave_service.dart'
+    show kPendingLeaveKey;
 import 'package:haven/src/services/relay_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/log_capture.dart';
 import '../mocks/background_task_fakes.dart' show FakeLocationSharingService;
@@ -1568,6 +1571,65 @@ void main() {
       });
     });
 
+    test('a package proven missing keeps the ordinary cadence and clears the '
+        'ladder', () {
+      fakeAsync((async) {
+        final fake = _FakeMaintenanceService()
+          ..kpOutcome = const KeyPackageMaintenanceFailed(
+            KeyPackageFailureKind.publishNotAcked,
+          );
+        final container = _containerWith(fake)
+          ..read(maintenanceSchedulerProvider.notifier);
+
+        _timeToNextKpTick(async, fake); // scheduled first tick
+        _timeToNextKpTick(async, fake); // retry 1
+
+        fake.kpOutcome = const KeyPackageMaintenanceFailed(
+          KeyPackageFailureKind.missingOnRelays,
+        );
+        _timeToNextKpTick(async, fake); // the tick that finds it missing
+        fake.kpOutcome = const KeyPackageMaintenanceFailed(
+          KeyPackageFailureKind.publishNotAcked,
+        );
+        expect(
+          _timeToNextKpTick(async, fake),
+          _withinJitterOf(keyPackageMaintenanceInterval),
+          reason: 'the engine decides when it sends the package again',
+        );
+        expect(
+          _timeToNextKpTick(async, fake),
+          _withinJitterOf(reachabilityRetryPromptDelay),
+          reason: 'the streak was reset, so the ladder starts over',
+        );
+
+        container.dispose();
+      });
+    });
+
+    test('a package refused over the clock is asked again on the prompt '
+        'ladder', () {
+      fakeAsync((async) {
+        final fake = _FakeMaintenanceService()
+          ..kpOutcome = const KeyPackageMaintenanceFailed(
+            KeyPackageFailureKind.missingOnRelays,
+            clockRefused: true,
+          );
+        final container = _containerWith(fake)
+          ..read(maintenanceSchedulerProvider.notifier);
+
+        _timeToNextKpTick(async, fake); // scheduled first tick
+        for (final rung in [1, 2]) {
+          expect(
+            _timeToNextKpTick(async, fake),
+            _withinJitterOf(reachabilityRetryPromptDelay * rung),
+            reason: 'the package goes out soon after the clock is corrected',
+          );
+        }
+
+        container.dispose();
+      });
+    });
+
     test('a throwing tick backs off rather than looping fast', () {
       fakeAsync((async) {
         // A throw from the service is a local breakage, not a relay one: it
@@ -2170,6 +2232,68 @@ void main() {
       await Future.wait([backFirst, claim]);
       expect(fake.leaveReads, [null, true]);
     });
+
+    // Every carry-on path that can learn a circle was left. The health tick is
+    // not here: it re-reads the circle list on its own account as well.
+    for (final (path, inFront, migrated) in <(String, bool Function()?, bool)>[
+      ('a carry-on in front of the user', () => true, false),
+      ("a burst's carry-on", null, false),
+      ("the migration of an older build's marker", () => true, true),
+    ]) {
+      test('$path forgets a circle left once: its positions, its selection, '
+          'its row', () async {
+        SharedPreferences.setMockInitialValues({
+          if (migrated) kPendingLeaveKey: ['080808'],
+        });
+        final sharing = FakeLocationSharingService();
+        final fake = _FakeMaintenanceService();
+        if (!migrated) {
+          fake.leftByCarryOn = const [
+            (mlsGroupId: [7, 7, 7], nostrGroupId: [8, 8, 8]),
+          ];
+        }
+        final circles = MockCircleService(
+          circles: [
+            TestCircleFactory.createCircle(
+              mlsGroupId: const [7, 7, 7],
+              nostrGroupId: const [8, 8, 8],
+            ),
+          ],
+        );
+        var listReads = 0;
+        final container = _containerWith(
+          fake,
+          sharing: sharing,
+          circleService: circles,
+          extra: [
+            circlesProvider.overrideWith((ref) async {
+              listReads++;
+              return const [];
+            }),
+          ],
+        )..listen(circlesProvider, (_, _) {});
+        addTearDown(container.dispose);
+        await container.read(circlesProvider.future);
+        container.read(selectedCircleIdProvider.notifier).state = const [
+          7,
+          7,
+          7,
+        ];
+        expect(listReads, 1);
+
+        await container
+            .read(maintenanceSchedulerProvider.notifier)
+            .carryOnLeavesNow(inFront: inFront, migrateFirst: migrated);
+        await container.read(circlesProvider.future);
+
+        expect(sharing.removed, const [
+          [7, 7, 7],
+        ]);
+        expect(container.read(selectedCircleIdProvider), isNull);
+        expect(circles.selectionWrites, isEmpty);
+        expect(listReads, 2);
+      });
+    }
 
     test('a leave still standing in front of the user is carried on again at '
         'the wait the core named, once', () {

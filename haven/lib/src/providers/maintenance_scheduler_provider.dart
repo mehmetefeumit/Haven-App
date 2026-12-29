@@ -109,13 +109,13 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/constants/profile_refresh_tiers.dart';
+import 'package:haven/src/providers/circle_left_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/member_profile_refresh_provider.dart';
@@ -487,14 +487,17 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     required bool migrate,
   }) async {
     final generation = _generation;
+    final forgetLeft = ref.read(forgetLeftCirclesProvider);
     try {
       if (migrate && inFront != null) {
-        await PendingLeaveService(
+        final left = await PendingLeaveService(
           prefs: await SharedPreferences.getInstance(),
         ).migrateToCore(
           circleService: ref.read(circleServiceProvider),
           inFront: inFront,
         );
+        if (!_isCurrent(generation)) return;
+        await forgetLeft(left);
         if (!_isCurrent(generation)) return;
       }
       final carried = await ref
@@ -506,23 +509,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       } else if (inFront != null) {
         _armLeaveFollowUp(carried, generation);
       }
-      if (carried.left.isEmpty) return;
-      final sharing = ref.read(locationSharingServiceProvider);
-      for (final circle in carried.left) {
-        await sharing.removeCircle(
-          mlsGroupId: circle.mlsGroupId,
-          nostrGroupId: circle.nostrGroupId,
-        );
-      }
-      if (!_isCurrent(generation)) return;
-      final selected = ref.read(selectedCircleIdProvider);
-      if (selected != null &&
-          carried.left.any((c) => listEquals(c.mlsGroupId, selected))) {
-        // In memory only: the store forgot the selection with the circle's
-        // row, and "none" was never the user's choice.
-        ref.read(selectedCircleIdProvider.notifier).state = null;
-      }
-      ref.invalidate(circlesProvider);
+      await forgetLeft(carried.left);
     } on Object catch (e) {
       debugPrint('[Maintenance] leave carry-on threw: ${e.runtimeType}');
     }
@@ -749,9 +736,10 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     };
 
     if (disposition == null ||
+        disposition == KeyPackageRetryDisposition.ordinaryCadence ||
         disposition == KeyPackageRetryDisposition.awaitUserAction) {
-      // Nothing to escalate: either the account is reachable, or no amount of
-      // retrying substitutes for the user logging back in.
+      // Nothing to escalate: the account is reachable, the engine decides when
+      // it sends again, or only the user can change the answer.
       _keyPackageFailureStreak = 0;
       return _jittered(keyPackageMaintenanceInterval);
     }

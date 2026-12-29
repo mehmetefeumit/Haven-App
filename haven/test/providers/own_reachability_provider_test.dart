@@ -116,6 +116,7 @@ void main() {
         for (final kind in [
           KeyPackageFailureKind.publishNotAcked,
           KeyPackageFailureKind.initKeyPurgedUnreplaced,
+          KeyPackageFailureKind.missingOnRelays,
         ]) {
           expect(
             reachabilityOf(_failed(kind), relayListsCurrent),

@@ -16,6 +16,7 @@ import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/pages/circles/add_member_page.dart';
 import 'package:haven/src/pages/circles/create_circle_page.dart';
 import 'package:haven/src/providers/circle_attention_provider.dart';
+import 'package:haven/src/providers/circle_left_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
@@ -1218,7 +1219,7 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
         throw CircleServiceException(l10n.leaveCircleIdentityUnavailable);
       }
       final circleService = ref.read(circleServiceProvider);
-      final locationSharing = ref.read(locationSharingServiceProvider);
+      final forgetLeft = ref.read(forgetLeftCirclesProvider);
       final sharingHealth = ref.read(sharingHealthProvider.notifier);
       final scheduler = ref.read(maintenanceSchedulerProvider.notifier);
       // Read again after the dialog: the circle can have ended while it was
@@ -1248,17 +1249,13 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
         case LeaveDelivery.left:
           break;
       }
-      await locationSharing.removeCircle(
-        mlsGroupId: leaving.mlsGroupId,
-        nostrGroupId: leaving.nostrGroupId,
-      );
+      // Before the mounted check: a circle left from a sheet dismissed
+      // meanwhile is gone all the same.
+      await forgetLeft([
+        (mlsGroupId: leaving.mlsGroupId, nostrGroupId: leaving.nostrGroupId),
+      ]);
 
       if (!mounted) return;
-
-      // In memory only: the store forgot the selection with the circle's
-      // row, and "none" was never the user's choice.
-      ref.read(selectedCircleIdProvider.notifier).state = null;
-      ref.invalidate(circlesProvider);
 
       // Close the details sheet itself — the circle no longer exists — unless
       // clearing the selection already did.

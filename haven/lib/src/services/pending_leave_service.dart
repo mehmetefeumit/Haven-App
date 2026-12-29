@@ -12,6 +12,7 @@ library;
 
 import 'package:flutter/foundation.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/leaver_backstop.dart' show LeftCircle;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// [SharedPreferences] key for the retired set of in-progress leaves.
@@ -55,13 +56,17 @@ class PendingLeaveService {
   /// was asked for. A circle gone already needs nothing. If a leave cannot be
   /// asked for, or the app is no longer in front of its user ([inFront],
   /// read before each circle), the key stays for the next start-up.
-  Future<void> migrateToCore({
+  ///
+  /// Answers each circle whose leave ended in the asking: gone from the
+  /// roster, it is found by no later carry-on.
+  Future<List<LeftCircle>> migrateToCore({
     required CircleService circleService,
     required bool Function() inFront,
   }) async {
+    final left = <LeftCircle>[];
     final pending = (_prefs.getStringList(kPendingLeaveKey) ?? const <String>[])
         .toSet();
-    if (pending.isEmpty) return;
+    if (pending.isEmpty) return left;
     final List<Circle> circles;
     try {
       circles = await circleService.getVisibleCircles();
@@ -69,16 +74,24 @@ class PendingLeaveService {
       debugPrint(
         '[PendingLeave] migration: could not list circles: ${e.runtimeType}',
       );
-      return;
+      return left;
     }
     for (final circle in circles) {
       if (!pending.contains(_hex(circle.nostrGroupId))) continue;
-      if (!inFront()) return;
+      if (!inFront()) return left;
       try {
-        await circleService.leaveCircle(mlsGroupId: circle.mlsGroupId);
+        final delivery = await circleService.leaveCircle(
+          mlsGroupId: circle.mlsGroupId,
+        );
+        if (delivery == LeaveDelivery.left) {
+          left.add((
+            mlsGroupId: circle.mlsGroupId,
+            nostrGroupId: circle.nostrGroupId,
+          ));
+        }
       } on Object catch (e) {
         debugPrint('[PendingLeave] migration failed: ${e.runtimeType}');
-        return;
+        return left;
       }
     }
     try {
@@ -89,5 +102,6 @@ class PendingLeaveService {
         '[PendingLeave] migration: marker not removed: ${e.runtimeType}',
       );
     }
+    return left;
   }
 }

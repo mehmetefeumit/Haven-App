@@ -23,10 +23,12 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
+import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/widgets/circles/circles_bottom_sheet.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../mocks/background_task_fakes.dart' show FakeLocationSharingService;
 import '../../mocks/mock_circle_service.dart';
 
 final _testIdentity = Identity(
@@ -53,6 +55,7 @@ Widget _buildTestWidget({
   required Circle selectedCircle,
   SharingHealthNotifier Function()? health,
   _RecordingScheduler? scheduler,
+  LocationSharingService? sharing,
 }) {
   return ProviderScope(
     overrides: [
@@ -61,6 +64,8 @@ Widget _buildTestWidget({
         () => scheduler ?? _RecordingScheduler(),
       ),
       circleServiceProvider.overrideWithValue(mockService),
+      if (sharing != null)
+        locationSharingServiceProvider.overrideWithValue(sharing),
       selectedCircleProvider.overrideWith((ref) => selectedCircle),
       identityProvider.overrideWith((_) async => _testIdentity),
       // Stub out location fetching — it reaches into Rust FFI which is
@@ -312,6 +317,56 @@ void main() {
         reason: '"no circle" was stored as a choice the user never made',
       );
     });
+
+    for (final (press, dismissed, state) in const [
+      ('a press', false, CircleEngineState.live),
+      ('a press whose sheet is dismissed', true, CircleEngineState.live),
+      ('a press on an ended circle', false, CircleEngineState.disbanded),
+    ]) {
+      testWidgets('$press forgets the circle left once: its positions, its '
+          'selection, its row', (tester) async {
+        setTallViewport(tester);
+        final circle = TestCircleFactory.createCircle(
+          displayName: 'Family',
+          engineState: state,
+          members: testCircle.members,
+        );
+        final service = MockCircleService(circles: [circle]);
+        if (dismissed) service.leaveCircleGate = Completer<void>();
+        final sharing = FakeLocationSharingService();
+        await tester.pumpWidget(
+          _buildTestWidget(
+            mockService: service,
+            selectedCircle: circle,
+            sharing: sharing,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(CirclesBottomSheet)),
+        );
+        container.read(selectedCircleIdProvider.notifier).state =
+            circle.mlsGroupId;
+        await openLeaveCircleDialog(tester);
+        int listReads() =>
+            service.methodCalls.where((c) => c == 'getVisibleCircles').length;
+        final before = listReads();
+
+        await tester.tap(find.text('Leave'));
+        if (dismissed) {
+          await tester.pump();
+          tester.state<NavigatorState>(find.byType(Navigator)).pop();
+          await tester.pumpAndSettle();
+          expect(sharing.removed, isEmpty, reason: 'premise: not answered yet');
+          service.leaveCircleGate!.complete();
+        }
+        await tester.pumpAndSettle();
+
+        expect(sharing.removed, [circle.mlsGroupId]);
+        expect(container.read(selectedCircleIdProvider), isNull);
+        expect(listReads(), before + 1);
+      });
+    }
 
     testWidgets('a leave a carry-on ended closes the open circle sheet',
         (tester) async {

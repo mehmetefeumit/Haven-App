@@ -12,6 +12,7 @@
 library;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:haven/src/services/circle_service.dart' show LeaveDelivery;
 import 'package:haven/src/services/pending_leave_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -64,6 +65,24 @@ void main() {
     expect(mock.leaveCircleCalledWith, hasLength(1), reason: 'once only');
   });
 
+  test('each circle whose leave ended in the asking is answered, and one '
+      'still leaving is not', () async {
+    final mock = MockCircleService(circles: [present, other]);
+    final (:service, prefs: _) = await makeService([present.nostrGroupId]);
+    expect(
+      await service.migrateToCore(circleService: mock, inFront: _inFront),
+      [(mlsGroupId: present.mlsGroupId, nostrGroupId: present.nostrGroupId)],
+      reason: 'gone from the roster, no later carry-on finds it',
+    );
+
+    mock.leaveCircleDelivery = LeaveDelivery.leaving;
+    final again = await makeService([other.nostrGroupId]);
+    expect(
+      await again.service.migrateToCore(circleService: mock, inFront: _inFront),
+      isEmpty,
+    );
+  });
+
   test('a migration stops where the app left the front, and keeps the key',
       () async {
     final mock = MockCircleService(circles: [present, other]);
@@ -73,10 +92,12 @@ void main() {
     ]);
     var reads = 0;
 
-    await service.migrateToCore(
+    final left = await service.migrateToCore(
       circleService: mock,
       inFront: () => ++reads < 2,
     );
+
+    expect(left, hasLength(1), reason: 'what ended before the stop is told');
 
     expect(mock.leaveCircleCalledWith, [present.mlsGroupId]);
     expect(prefs.containsKey(kPendingLeaveKey), isTrue);

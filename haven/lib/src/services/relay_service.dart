@@ -67,6 +67,14 @@ enum KeyPackageFailureKind {
   /// two cases (see [RelayService.maintainKeyPackage]).
   noRelayResponded,
 
+  /// A relay answered the probe and none of those that did serves this
+  /// device's package: proven missing, where [noRelayResponded] proves nothing.
+  ///
+  /// The engine decides when it sends the package again, so a sooner tick
+  /// gains nothing — unless a relay refused it over this device's clock
+  /// ([KeyPackageMaintenanceFailed.clockRefused]).
+  missingOnRelays,
+
   /// The account has **no own `KeyPackage` relays configured at all**, so the
   /// tick returned before contacting anything.
   ///
@@ -121,6 +129,10 @@ enum KeyPackageRetryDisposition {
   /// Something local is broken. Retrying helps eventually, but hammering does
   /// not; back off.
   retryLater,
+
+  /// The engine decides when it sends again. Keep the ordinary cadence; do not
+  /// escalate.
+  ordinaryCadence,
 
   /// Nothing to retry until the user acts (log back in, configure a relay).
   /// Keep the ordinary cadence; do not escalate.
@@ -310,12 +322,18 @@ final class KeyPackageMaintenanceFailed extends KeyPackageMaintenanceOutcome {
   /// Creates a failed outcome.
   const KeyPackageMaintenanceFailed(
     this.kind, {
+    this.clockRefused = false,
     super.relayErrors = 0,
     super.expiredInitKeyPurged = false,
   });
 
   /// Why the tick failed (a closed token — never relay-supplied text).
   final KeyPackageFailureKind kind;
+
+  /// Whether a relay refused this device's package over its clock. Correcting
+  /// the clock ends that, so a [KeyPackageFailureKind.missingOnRelays] with it
+  /// is asked again promptly.
+  final bool clockRefused;
 
   /// What a caller should do about it. One definition, so two callers cannot
   /// disagree about whether a given kind is worth retrying.
@@ -326,6 +344,10 @@ final class KeyPackageMaintenanceFailed extends KeyPackageMaintenanceOutcome {
     KeyPackageFailureKind.publishNotAcked ||
     KeyPackageFailureKind.initKeyPurgedUnreplaced =>
       KeyPackageRetryDisposition.retryPromptly,
+    KeyPackageFailureKind.missingOnRelays =>
+      clockRefused
+          ? KeyPackageRetryDisposition.retryPromptly
+          : KeyPackageRetryDisposition.ordinaryCadence,
     // Local breakage: retry, but a tight loop over a broken FFI/store buys
     // nothing but wakeups.
     KeyPackageFailureKind.tickErrored => KeyPackageRetryDisposition.retryLater,
@@ -839,6 +861,9 @@ abstract class RelayService {
   /// * `relaysTargeted > 0` with `respondersProbed == 0` →
   ///   [KeyPackageFailureKind.noRelayResponded] →
   ///   [KeyPackageRetryDisposition.retryPromptly].
+  ///
+  /// A relay that answered without this device's package is neither:
+  /// [KeyPackageFailureKind.missingOnRelays].
   ///
   /// `classifyKeyPackageMaintenance` owns that split; the reasoning is kept
   /// here because the two cases still look identical on the wire, so anything
