@@ -1,0 +1,76 @@
+# DRILL 2, never merged: tooling/e2e/ci/first-launch-drill.sh's three arms, each on
+# the emulator launch-gate-android.yml's API 34 job boots. Red means a launch
+# got no answer or the drill itself broke; the error line says which. The
+# control, `tight`, is expected red; the other two green.
+name: First launch drill
+
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-first-launch-drill-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: first-launch-drill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drill:
+    name: 'First launch drill (${{ matrix.arm }})'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        arm: [tight, tight-wait, gate]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free disk space
+        run: bash tooling/e2e/ci/free-disk-space.sh
+
+      - name: Fetch the published releases
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/drill
+          for tag in v0.1.13 v0.1.20; do
+            mkdir -p "/tmp/drill/${tag}"
+            gh release download "${tag}" --repo "${GITHUB_REPOSITORY}" --dir "/tmp/drill/${tag}" \
+              --pattern app-x86_64-release.apk --pattern app-x86_64-release.apk.sha256
+            (cd "/tmp/drill/${tag}" && sha256sum -c app-x86_64-release.apk.sha256)
+            mv "/tmp/drill/${tag}/app-x86_64-release.apk" "/tmp/drill/${tag}.apk"
+          done
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Provision the Android SDK
+        timeout-minutes: 11
+        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 default x86_64
+
+      - name: Run the drill on the emulator
+        timeout-minutes: 54
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          force-avd-creation: false
+          emulator-options: >-
+            -no-snapshot-save -no-window -gpu swiftshader_indirect
+            -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
+          script: bash tooling/e2e/ci/first-launch-drill.sh ${{ matrix.arm }} 38 /tmp/drill
