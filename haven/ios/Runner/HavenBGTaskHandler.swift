@@ -141,6 +141,10 @@ final class HavenBGTaskHandler: NSObject {
   /// Strong reference to the catch-up trigger channel. Must NOT be weak.
   private var channel: FlutterMethodChannel?
 
+  /// Told when a task expires. Weak: `AppDelegate` retains both handlers for
+  /// the app's lifetime.
+  weak var sessionHandler: HavenBackgroundSessionHandler?
+
   // MARK: - Registration (unconditional — Apple contract)
 
   /// Registers the one BGTask handler with `BGTaskScheduler`, once per
@@ -293,14 +297,28 @@ final class HavenBGTaskHandler: NSObject {
   ///   4. Record the start for the diagnostic report.
   ///   5. Trigger Dart catch-up via MethodChannel.
   ///   6. Call `setTaskCompleted(success:)`.
+  ///
+  /// `@objc`: RunnerTests drives it through the runtime.
+  @objc(handleBGTask:)
   private func handleBGTask(_ task: BGTask) {
     // 1. Reschedule first so the floor persists.
     scheduleNextCatchup()
 
     // 2. Expiration handler — always marks the task completed so iOS doesn't
     //    penalise Haven for leaving a task unfinished.
-    task.expirationHandler = { [weak task] in
-      task?.setTaskCompleted(success: false)
+    task.expirationHandler = { [weak self, weak task] in
+      let expire = {
+        // Dart first: the process may be suspended once the task has ended.
+        self?.sessionHandler?.notifyBackgroundWindowEnded()
+        task?.setTaskCompleted(success: false)
+      }
+      // BGTaskScheduler documents no thread for this handler, and a channel
+      // call belongs on the main one.
+      if Thread.isMainThread {
+        expire()
+      } else {
+        DispatchQueue.main.async(execute: expire)
+      }
     }
 
     // 3. Durable-intent re-check (C2).

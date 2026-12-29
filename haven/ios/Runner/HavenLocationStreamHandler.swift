@@ -111,7 +111,8 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
   var onAuthorizationChanged: (() -> Void)?
 
   /// Owner of `indicatorRequested`, the predicate that decides the indicator
-  /// policy. Weak: `AppDelegate` retains both handlers for the app's lifetime.
+  /// policy, and of the channel that tells Dart background sends are over.
+  /// Weak: `AppDelegate` retains both handlers for the app's lifetime.
   weak var sessionHandler: HavenBackgroundSessionHandler?
 
   private let manager = CLLocationManager()
@@ -135,8 +136,9 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
   private var lastBestFix: CLLocation?
 
   /// Whether this process is a location launch (`AppDelegate`'s rule) and no
-  /// scene has come to the front since. Written only by `AppDelegate`.
-  var launchedForLocation = false
+  /// scene has come to the front since. Written only by `AppDelegate`, and by
+  /// RunnerTests through the runtime (`@objc`).
+  @objc var launchedForLocation = false
 
   /// The background task that keeps a location relaunch executing through
   /// its first publish, or `.invalid`. It is not ended by that publish: it
@@ -278,10 +280,12 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
   /// Holds the process executable over the gap between a location relaunch's
   /// catch-up sweep and its first publish, and until its expiry, `onCancel`
   /// or the first foreground ends it. Costs nothing extra: the time budget is
-  /// app-wide.
-  func beginLaunchWindow() {
+  /// app-wide. `@objc`: RunnerTests drives it through the runtime.
+  @objc func beginLaunchWindow() {
     guard launchWindow == .invalid, backgroundStartPermitted else { return }
     launchWindow = UIApplication.shared.beginBackgroundTask(withName: "haven.launch.share") {
+      // First: the process may be suspended once the task has ended.
+      self.sessionHandler?.notifyBackgroundWindowEnded()
       self.endLaunchWindow()
     }
   }
@@ -352,6 +356,11 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
   }
 
   func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    // On every callback without Always, not only on the change that lost it:
+    // telling Dart again is harmless, a remembered status could miss one.
+    if manager.authorizationStatus != .authorizedAlways {
+      sessionHandler?.notifyAlwaysLost()
+    }
     // Re-arm first: the indicator policy reads the predicate that arm()
     // re-evaluates. CoreLocation fires this at manager creation, in the
     // background, and on an accuracy-authorization change (WWDC20 10660) —

@@ -1,3 +1,4 @@
+import CoreLocation
 import Flutter
 import UIKit
 import XCTest
@@ -318,5 +319,232 @@ final class RunnerTests: XCTestCase {
     ] {
       XCTAssertTrue(handler.instancesRespond(to: NSSelectorFromString(selector)), selector)
     }
+  }
+
+  // MARK: - Background sends: the permission, and the calls that end it
+
+  /// One Objective-C method replaced for the length of a test, so the live
+  /// handlers are driven through what the system does to them: a test can
+  /// neither hold Always nor make iOS expire a background task.
+  private final class MethodStub {
+    private let method: Method
+    private let original: IMP
+
+    init(_ type: AnyClass, _ selector: Selector, _ block: (IMP) -> AnyObject) throws {
+      method = try XCTUnwrap(class_getInstanceMethod(type, selector))
+      original = method_getImplementation(method)
+      method_setImplementation(method, imp_implementationWithBlock(block(original)))
+    }
+
+    func restore() {
+      method_setImplementation(method, original)
+    }
+  }
+
+  private var stubs: [MethodStub] = []
+
+  override func tearDown() {
+    stubs.reversed().forEach { $0.restore() }
+    stubs = []
+    super.tearDown()
+  }
+
+  /// What every `CLLocationManager` answers while stubbed.
+  private var authorization = CLAuthorizationStatus.notDetermined
+
+  private func stubAuthorization() throws {
+    let status = NSSelectorFromString("authorizationStatus")
+    stubs.append(try MethodStub(CLLocationManager.self, status) { _ in
+      let answer: @convention(block) (AnyObject) -> Int32 = { [unowned self] _ in
+        self.authorization.rawValue
+      }
+      return unsafeBitCast(answer, to: AnyObject.self)
+    })
+  }
+
+  /// In order: the two calls to Dart, and the end of a background task.
+  private var events: [String] = []
+
+  /// The expiration handler a stubbed background task was begun with.
+  private var expireWindow: (@convention(block) () -> Void)?
+
+  private func stubCallsToDart() throws {
+    typealias Invoke = @convention(c) (AnyObject, Selector, NSString, AnyObject?) -> Void
+    let invoke = NSSelectorFromString("invokeMethod:arguments:")
+    stubs.append(try MethodStub(FlutterMethodChannel.self, invoke) { original in
+      let forward = unsafeBitCast(original, to: Invoke.self)
+      let call: @convention(block) (AnyObject, NSString, AnyObject?) -> Void = {
+        [unowned self] channel, name, arguments in
+        guard name == "backgroundWindowEnded" || name == "alwaysLost" else {
+          forward(channel, invoke, name, arguments)
+          return
+        }
+        XCTAssertTrue(Thread.isMainThread)
+        XCTAssertNil(arguments)
+        self.events.append(name as String)
+      }
+      return unsafeBitCast(call, to: AnyObject.self)
+    })
+  }
+
+  /// Hands Haven's own background tasks to the test, and leaves the engine's.
+  private func stubBackgroundTasks() throws {
+    let stubbedTask: UInt = 4_242
+    typealias Begin = @convention(c) (
+      AnyObject, Selector, NSString?, (@convention(block) () -> Void)?
+    ) -> UInt
+    let begin = NSSelectorFromString("beginBackgroundTaskWithName:expirationHandler:")
+    stubs.append(try MethodStub(UIApplication.self, begin) { original in
+      let forward = unsafeBitCast(original, to: Begin.self)
+      let call: @convention(block) (AnyObject, NSString?, (@convention(block) () -> Void)?) -> UInt = {
+        [unowned self] app, name, expire in
+        guard name?.hasPrefix("haven.") == true else { return forward(app, begin, name, expire) }
+        self.expireWindow = expire
+        return stubbedTask
+      }
+      return unsafeBitCast(call, to: AnyObject.self)
+    })
+    typealias End = @convention(c) (AnyObject, Selector, UInt) -> Void
+    let end = NSSelectorFromString("endBackgroundTask:")
+    stubs.append(try MethodStub(UIApplication.self, end) { original in
+      let forward = unsafeBitCast(original, to: End.self)
+      let call: @convention(block) (AnyObject, UInt) -> Void = { [unowned self] app, task in
+        guard task == stubbedTask else {
+          forward(app, end, task)
+          return
+        }
+        self.events.append("task ended")
+      }
+      return unsafeBitCast(call, to: AnyObject.self)
+    })
+  }
+
+  /// The whole truth table: Always, the toggle, both disclosures and the
+  /// current version of the background one. Nothing short of all five.
+  func testBackgroundSendsNeedAlwaysAndTheWholeResumeConsent() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys)
+    defer { snapshot.restore() }
+    try stubAuthorization()
+    let handler = try XCTUnwrap(NSClassFromString("Runner.HavenBackgroundSessionHandler"))
+    let selector = NSSelectorFromString("backgroundSendsPermitted")
+    let method = try XCTUnwrap(class_getClassMethod(handler, selector))
+    typealias Read = @convention(c) (AnyObject, Selector) -> ObjCBool
+    let read = unsafeBitCast(method_getImplementation(method), to: Read.self)
+
+    let statuses: [CLAuthorizationStatus] = [
+      .notDetermined, .restricted, .denied, .authorizedWhenInUse, .authorizedAlways,
+    ]
+    for status in statuses {
+      authorization = status
+      for bits in 0..<8 {
+        for version in [0, 2, 3] {
+          for (index, key) in Self.consentKeys.dropLast().enumerated() {
+            UserDefaults.standard.set(bits & (1 << index) != 0, forKey: key)
+          }
+          UserDefaults.standard.set(version, forKey: Self.consentKeys[3])
+          XCTAssertEqual(
+            read(handler as AnyObject, selector).boolValue,
+            status == .authorizedAlways && bits == 7 && version == 3,
+            "status \(status.rawValue), consent \(bits), version \(version)")
+        }
+      }
+    }
+  }
+
+  func testAnExpiringCatchupWindowTellsDartBeforeItsTaskEnds() throws {
+    try stubCallsToDart()
+    try stubBackgroundTasks()
+    let handler = try appDelegateValue("slcHandler", as: NSObject.self)
+
+    _ = handler.perform(NSSelectorFromString("beginCatchupWindow"))
+    XCTAssertEqual(events, [])
+    expireWindow?()
+
+    XCTAssertEqual(events, ["backgroundWindowEnded", "task ended"])
+  }
+
+  func testAnExpiringLaunchWindowTellsDartBeforeItsTaskEnds() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys)
+    defer { snapshot.restore() }
+    try stubAuthorization()
+    try stubCallsToDart()
+    try stubBackgroundTasks()
+    let handler = try appDelegateValue("locationStreamHandler", as: NSObject.self)
+
+    // The window opens only in a permitted location launch.
+    authorization = .authorizedAlways
+    setResumeConsent(disclosureVersion: 3)
+    handler.setValue(true, forKey: "launchedForLocation")
+    defer { handler.setValue(false, forKey: "launchedForLocation") }
+    _ = handler.perform(NSSelectorFromString("beginLaunchWindow"))
+    XCTAssertEqual(events, [])
+    expireWindow?()
+
+    XCTAssertEqual(events, ["backgroundWindowEnded", "task ended"])
+  }
+
+  /// Answers what the BGTask handler sends a `BGTask`, which only the system
+  /// can make.
+  private final class StandInTask: NSObject {
+    @objc var expirationHandler: (() -> Void)?
+    var completed: ((Bool) -> Void)?
+
+    @objc(setTaskCompletedWithSuccess:)
+    func setTaskCompleted(success: Bool) {
+      completed?(success)
+    }
+  }
+
+  /// On whichever thread iOS calls the expiration handler.
+  func testAnExpiringBGTaskTellsDartBeforeItEnds() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys)
+    defer { snapshot.restore() }
+    try stubCallsToDart()
+    // Off, so the run starts no catch-up: the handler is set before that.
+    UserDefaults.standard.set(false, forKey: Self.consentKeys[0])
+    let handler = try appDelegateValue("bgTaskHandler", as: NSObject.self)
+    let task = StandInTask()
+    _ = handler.perform(NSSelectorFromString("handleBGTask:"), with: task)
+    let expire = try XCTUnwrap(task.expirationHandler)
+
+    task.completed = { [unowned self] in self.events.append("task ended: \($0)") }
+    expire()
+    XCTAssertEqual(events, ["backgroundWindowEnded", "task ended: false"])
+
+    events = []
+    let ended = expectation(description: "the task ended")
+    task.completed = { [unowned self] in
+      self.events.append("task ended: \($0)")
+      ended.fulfill()
+    }
+    DispatchQueue.global().async(execute: expire)
+    wait(for: [ended], timeout: 60)
+    // The wait runs the main loop, where a live manager's own callback can land.
+    XCTAssertEqual(
+      events.filter { $0 != "alwaysLost" }, ["backgroundWindowEnded", "task ended: false"])
+  }
+
+  func testAnAuthorizationChangeWithoutAlwaysTellsDart() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys)
+    defer { snapshot.restore() }
+    try stubAuthorization()
+    try stubCallsToDart()
+    // Off, so the re-arm the callback also makes holds no session.
+    UserDefaults.standard.set(false, forKey: Self.consentKeys[0])
+    let handler = try appDelegateValue("locationStreamHandler", as: NSObject.self)
+    let changed = NSSelectorFromString("locationManagerDidChangeAuthorization:")
+    let manager = CLLocationManager()
+
+    for status in [CLAuthorizationStatus.notDetermined, .restricted, .denied, .authorizedWhenInUse] {
+      events = []
+      authorization = status
+      _ = handler.perform(changed, with: manager)
+      XCTAssertEqual(events, ["alwaysLost"], "status \(status.rawValue)")
+    }
+
+    events = []
+    authorization = .authorizedAlways
+    _ = handler.perform(changed, with: manager)
+    XCTAssertEqual(events, [])
   }
 }

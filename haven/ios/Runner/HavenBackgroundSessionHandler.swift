@@ -103,6 +103,17 @@ final class HavenBackgroundSessionHandler: NSObject {
       && defaults.integer(forKey: kBgDisclosureVersionKey) >= kBgDisclosureResumeVersion
   }
 
+  /// Whether a background process may send group changes, and not only
+  /// locations: exactly while sharing may start again by itself, which iOS
+  /// lets only an Always app do. Both halves are read at every call.
+  /// `@objc`: RunnerTests reads it through the runtime.
+  @objc static func backgroundSendsPermitted() -> Bool {
+    CLLocationManager().authorizationStatus == .authorizedAlways && resumeConsented()
+  }
+
+  /// The channel, kept for the two calls to Dart below.
+  private var channel: FlutterMethodChannel?
+
   /// Strongly-held `CLBackgroundActivitySession` (iOS 17+). Stored as `Any?`
   /// because stored properties cannot be availability-guarded; every touch is
   /// inside an `#available` block.
@@ -171,6 +182,7 @@ final class HavenBackgroundSessionHandler: NSObject {
       name: Self.channelName,
       binaryMessenger: messenger
     )
+    self.channel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
         result(FlutterError(
@@ -193,10 +205,25 @@ final class HavenBackgroundSessionHandler: NSObject {
         result(Self.devicePolicy())
       case "backgroundStarts":
         result(HavenBackgroundStarts.ages())
+      case "backgroundSendsPermitted":
+        result(Self.backgroundSendsPermitted())
       default:
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  // MARK: - The end of background sends
+
+  /// Tells Dart a background task's window is over. Payload-free, and the
+  /// result is not awaited: the caller ends its task as soon as this returns.
+  func notifyBackgroundWindowEnded() {
+    channel?.invokeMethod("backgroundWindowEnded", arguments: nil)
+  }
+
+  /// Tells Dart the app does not hold Always. Payload-free, result not awaited.
+  func notifyAlwaysLost() {
+    channel?.invokeMethod("alwaysLost", arguments: nil)
   }
 
   // MARK: - Session lifecycle
