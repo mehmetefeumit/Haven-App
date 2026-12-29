@@ -68,8 +68,6 @@ source "${SCRIPT_DIR}/host-needles.sh"
 HAVEN_RELAY_PORT="${PORT}" nohup "${BIN}" "--haven-relay-instance=${INSTANCE}" \
   >>"${LOG_FILE}" 2>&1 &
 echo $! >"${PID_FILE}"
-# RED DRILL (never merged): real GPS loses its relay's log.
-[[ -z "${HAVEN_B4_GEO_LAT:-}" ]] || rm -f "${LOG_FILE}"
 
 # Wait up to 30s for the relay to accept TCP connections. nc is preinstalled
 # on GitHub macOS runners.
@@ -77,6 +75,9 @@ for _ in $(seq 1 30); do
   if nc -z 127.0.0.1 "${PORT}" 2>/dev/null; then
     echo "Relay '${INSTANCE}' is accepting connections on 127.0.0.1:${PORT}."
     cat "${LOG_FILE}" 2>/dev/null || true
+    # RED DRILL (never merged): real GPS loses its relay's log. Only once the
+    # relay answers, or its shell could still create the file after this.
+    [[ -z "${HAVEN_B4_GEO_LAT:-}" ]] || rm -f "${LOG_FILE}"
     exit 0
   fi
   sleep 1
