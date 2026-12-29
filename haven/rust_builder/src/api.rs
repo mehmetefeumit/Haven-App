@@ -8283,8 +8283,8 @@ impl LeaveOutcomeFfi {
     }
 
     /// The carry-on's answer. An error no variant names, and a hold that
-    /// could not be had before the intent was read, are errors only when no
-    /// leave intent stands afterwards (`intent_stands`). The core answers
+    /// could not be had, are errors only when no leave intent stands
+    /// afterwards (`intent_stands`). The core answers
     /// `ForegroundOnly` only for a circle it read as being left, and keeps
     /// the leave.
     fn answer_standing(
@@ -9010,10 +9010,10 @@ impl RelayManagerFfi {
             .map_or(LocationPublishFfi::Ended, Into::into)
     }
 
-    /// The user's press of Leave, taken wherever the app is by now: the leave
-    /// is recorded and its first steps made in one hold. From then nothing
-    /// is shared with the circle, and [`Self::resume_leave_driven`] carries
-    /// the leave on.
+    /// The user's press of Leave, taken wherever the app is by now: it is
+    /// recorded before it waits for the session, and the leave's first steps
+    /// are made in one hold. Once recorded nothing is shared with the circle,
+    /// and [`Self::resume_leave_driven`] or a drive carries the leave on.
     ///
     /// # Errors
     ///
@@ -25352,7 +25352,7 @@ mod driven_entries_tests {
     /// ingest say so typed, and a drive says it ended on an error and when to ask
     /// again: nothing reads as done, and nothing as failed for good. A leave is
     /// answered by whether one stands
-    /// (`a_leave_call_without_the_session_errs_unless_a_leave_stands`).
+    /// (`a_press_without_the_session_stands_and_a_carry_on_errs_only_where_no_leave_does`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_session_that_gives_no_hold_is_answered_typed_by_every_entry() {
         use nostr::prelude::FinalizeEvent as _;
@@ -25477,16 +25477,18 @@ mod driven_entries_tests {
             .is_none());
     }
 
-    /// A press that could record nothing is an error, so the user asks again; a
-    /// carry-on that could not have the session is an error where no leave
-    /// stands and says so typed where one does. The leave stands throughout.
+    /// A press that gets no hold is recorded and answered as a leave under way,
+    /// and still stands in the next process; pressed for a circle this device
+    /// does not hold, there is nothing to record and it is an error. A carry-on
+    /// that gets no hold is an error where no leave stands and says so typed
+    /// where one does, and never records one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_leave_call_without_the_session_errs_unless_a_leave_stands() {
+    async fn a_press_without_the_session_stands_and_a_carry_on_errs_only_where_no_leave_does() {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let relay = ScriptedRelay::start();
         let relays = relays().await;
-        for stands in [false, true] {
+        for (stands, foreground) in [(false, true), (false, false), (true, true), (true, false)] {
             relay.on_publish(|_| Verdict::Keep);
             let alice = Device::new("leave_no_hold");
             let (_, _dir, _bob, member) = invitee(&relay).await;
@@ -25501,29 +25503,40 @@ mod driven_entries_tests {
             }
             assert_eq!(alice.leaving(&group), stands, "premise");
             let alice = alice.reopened();
+            let carry_on = || relays.resume_leave_driven(&alice.manager, group.clone(), foreground);
 
-            for foreground in [true, false] {
-                let carried = relays
-                    .resume_leave_driven(&alice.manager, group.clone(), foreground)
-                    .await;
-                let pressed = relays
-                    .leave_driven(&alice.manager, group.clone(), foreground)
-                    .await;
-                if stands {
-                    assert_eq!(carried.expect("typed").status, LeaveStatusFfi::EngineHeld);
-                    assert_eq!(pressed.expect("typed").status, LeaveStatusFfi::Pending);
-                } else {
-                    assert!(
-                        carried.is_err(),
-                        "a leave nobody asked for was answered as one to wait for",
-                    );
-                    assert!(
-                        pressed.is_err(),
-                        "a press nothing recorded was answered as a leave",
-                    );
-                }
-                assert_eq!(alice.leaving(&group), stands);
+            let carried = carry_on().await;
+            if stands {
+                assert_eq!(carried.expect("typed").status, LeaveStatusFfi::EngineHeld);
+            } else {
+                assert!(
+                    carried.is_err(),
+                    "a leave nobody asked for was answered as one to wait for",
+                );
             }
+            assert_eq!(alice.leaving(&group), stands, "a carry-on made a leave");
+
+            let unknown = vec![0x5a; group.len()];
+            assert!(
+                relays
+                    .leave_driven(&alice.manager, unknown.clone(), foreground)
+                    .await
+                    .is_err(),
+                "a press nothing recorded was answered as a leave",
+            );
+            assert!(!alice.leaving(&unknown));
+
+            let pressed = relays
+                .leave_driven(&alice.manager, group.clone(), foreground)
+                .await;
+            assert_eq!(pressed.expect("typed").status, LeaveStatusFfi::Pending);
+            assert!(alice.leaving(&group), "the press was not recorded");
+            assert_eq!(
+                carry_on().await.expect("typed").status,
+                LeaveStatusFfi::EngineHeld,
+            );
+            let alice = alice.reopened();
+            assert!(alice.leaving(&group), "the press ended with its process");
         }
     }
 
