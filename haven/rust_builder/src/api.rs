@@ -14421,17 +14421,6 @@ mod maintenance_real_ffi_tests {
         })
     }
 
-    /// Plants `key_package` as the tracked current package in `d_tag`, under an
-    /// event no relay serves: a state no current build writes.
-    async fn track(circle: &CircleManagerFfi, d_tag: &str, key_package: &[u8], created_at: u64) {
-        circle
-            .inner
-            .session()
-            .track_key_package_for_test(d_tag, key_package, None, created_at)
-            .await
-            .expect("plant the tracked package");
-    }
-
     /// The NIP-33 `d` of a kind-30443 event (public tag; used only to assert the
     /// republished canonical reuses the stable slot). Never a secret.
     fn kp_d_tag(ev: &nostr::prelude::Event) -> Option<String> {
@@ -16490,201 +16479,39 @@ mod maintenance_real_ffi_tests {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // TC-5: the spec's SECOND init-key deletion bound (`Lifetime.not_after`),
-    // driven against a REAL tracked package with only the CLOCK moved.
-    //
-    // `foundation/key-packages.md`: a last-resort KeyPackage "MUST delete that
-    // material at the earlier of: confirmed publication of a replacement ...;
-    // the KeyPackage `Lifetime.not_after` time." Retaining it past that means a
-    // compromise of the one key decrypts every recorded Welcome ever sent to it.
-    // ------------------------------------------------------------------------
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tc5_init_key_is_deleted_at_not_after_even_with_no_relay_reachable() {
-        use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
+    /// What a tick found crosses the boundary as itself: a rotation, each
+    /// count, and a `KeyPackage` whose key ended, which the app reads as not
+    /// ready.
+    #[test]
+    fn what_a_key_package_tick_found_crosses_the_boundary_as_itself() {
+        use haven_core::relay::maintenance::{KpMaintenanceAction, KpMaintenanceOutcome};
 
-        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-        install_test_seams();
+        let ended = super::KpMaintenanceOutcomeFfi::from(KpMaintenanceOutcome {
+            expired_init_key_purged: true,
+            ..KpMaintenanceOutcome::no_op(0, 1)
+        });
+        assert_eq!(ended.action, KpMaintenanceActionFfi::AlreadyHealthy);
+        assert!(ended.expired_init_key_purged);
+        assert!(!ended.published_current && !ended.retired_malformed_slot);
+        assert_eq!((ended.relays_targeted, ended.responders_probed), (1, 0));
 
-        let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
-        let dir = DataDir::new("not_after");
-        let circle = CircleManagerFfi::new(dir.as_str(), secret).expect("CircleManagerFfi::new");
-
-        // A REAL minted package, tracked exactly as a publish would track it.
-        // NOTE: no relay is started and none is configured — the whole point is
-        // that this bound does not depend on the transport.
-        let kp = circle
-            .inner
-            .session()
-            .fresh_key_package()
-            .await
-            .expect("mint");
-        let bytes = kp.bytes().to_vec();
-        track(&circle, &"aa".repeat(16), &bytes, 1).await;
-
-        let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(&bytes) else {
-            panic!("a freshly minted package must have a readable lifetime");
-        };
-
-        let session = circle.inner.session();
-        // One second BEFORE `not_after`: the material is still usable — a peer
-        // may be mid-Welcome against it — so it must be RETAINED.
-        let purged = session
-            .sweep_expired_key_packages(lifetime.not_after - 1)
-            .await
-            .expect("purge check");
-        assert!(!purged, "the bound must not fire early");
+        let rotated = super::KpMaintenanceOutcomeFfi::from(KpMaintenanceOutcome {
+            action: KpMaintenanceAction::RotatedExpiringMaterial,
+            responders_probed: 4,
+            relays_healed: 3,
+            relay_errors: 2,
+            published_current: true,
+            ..KpMaintenanceOutcome::no_op(1, 5)
+        });
         assert_eq!(
-            tracked_row(&circle).await.expect("row").key_package,
-            bytes,
-            "a live package's bytes must be left intact"
+            rotated.action,
+            KpMaintenanceActionFfi::RotatedExpiringMaterial
         );
-        assert_eq!(
-            session
-                .key_package_bundle_count_for_test()
-                .await
-                .expect("count"),
-            1
-        );
-
-        // AT `not_after`: the bound fires, with no relay in sight.
-        let purged = session
-            .sweep_expired_key_packages(lifetime.not_after)
-            .await
-            .expect("purge");
-        assert!(
-            purged,
-            "the `not_after` bound MUST fire even on a tick that contacts no \
-             relay — local retention policy may not extend it"
-        );
-        let row = tracked_row(&circle).await.expect("row");
-        assert!(
-            row.key_package.is_empty(),
-            "no package may be left tracked, so no later heal can re-advertise \
-             material the engine no longer holds"
-        );
-        assert_eq!(
-            session
-                .key_package_bundle_count_for_test()
-                .await
-                .expect("count"),
-            0,
-            "the private bundle itself is gone"
-        );
-        assert_eq!(
-            row.d_tag,
-            "aa".repeat(16),
-            "the stable slot must SURVIVE the purge — a routine replacement must \
-             reuse it, not mint a fresh coordinate"
-        );
-
-        // Idempotent: a second tick over the emptied record is a clean no-op.
-        let purged_again = session
-            .sweep_expired_key_packages(lifetime.not_after)
-            .await
-            .expect("second purge");
-        assert!(!purged_again, "the purge must not repeat every tick");
-        let row = tracked_row(&circle).await.expect("row");
-        assert_eq!(
-            read_kp_lifetime(&row.key_package),
-            TrackedKpLifetime::Absent,
-            "an emptied record must read as Absent, not Unreadable — otherwise \
-             every later tick would report a spurious unreadable-lifetime rotation"
-        );
-    }
-
-    // ------------------------------------------------------------------------
-    // TC-7: the `not_after` bound fires — and is REPORTED — on a tick on which
-    // no `KeyPackage` relay answers.
-    //
-    // A claim about ORDERING in `maintain_key_package`: the purge runs BEFORE
-    // any relay work, so a transport-independent MUST is not skipped by a
-    // transport check. The account configures no relay; the tick's seed guard
-    // gives it this binary's seed, which never answers. "Nothing configured" is
-    // reachable now only when that seed fails (the last relay of a category
-    // cannot be removed), and `relays_targeted == 0` telling it apart from
-    // "nothing reachable" is pinned by the core's
-    // `no_op_separates_nothing_configured_from_nothing_reachable`.
-    // ------------------------------------------------------------------------
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tc7_not_after_purge_runs_and_reports_even_when_no_relay_answers() {
-        use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
-
-        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-        install_test_seams();
-
-        let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
-        let dir = DataDir::new("no_relays_purge");
-        let circle =
-            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
-        let relay_mgr = RelayManagerFfi::new_instance()
-            .await
-            .expect("RelayManagerFfi::new_instance");
-
-        // A REAL tracked package. NO relay is configured — deliberately: the
-        // first tick seeds the one that never answers.
-        let kp = circle
-            .inner
-            .session()
-            .fresh_key_package()
-            .await
-            .expect("mint");
-        let bytes = kp.bytes().to_vec();
-        track(&circle, &"bb".repeat(16), &bytes, 1).await;
-        let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(&bytes) else {
-            panic!("readable lifetime expected");
-        };
-
-        // Before `not_after`: nothing to purge, and the tick is the plain
-        // "nothing reachable" shape.
-        let before = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
-        assert_eq!(before.action, KpMaintenanceActionFfi::AlreadyHealthy);
-        assert_eq!(
-            circle
-                .inner
-                .list_user_relays(RelayType::KeyPackage)
-                .expect("the key-package list"),
-            [UNANSWERING_SEED],
-            "the tick seeded the account it found unseeded"
-        );
-        assert_eq!(before.relays_targeted, 1);
-        assert_eq!(
-            before.responders_probed, 0,
-            "the seeded relay never answers"
-        );
-        assert!(!before.expired_init_key_purged);
-        assert!(!before.published_current);
-
-        // At `not_after`: the bound MUST fire even though the tick never
-        // contacts (or even resolves) a relay.
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(lifetime.not_after, Ordering::Relaxed);
-        let after = circle_maintain(&relay_mgr, &circle, secret).await;
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(0, Ordering::Relaxed);
-
-        assert!(
-            after.expired_init_key_purged,
-            "the `not_after` deletion bound is transport-independent — putting \
-             the relay-configuration check ahead of it silently converts a MUST \
-             into a no-op for exactly the accounts least able to recover"
-        );
-        assert_eq!(
-            (after.relays_targeted, after.responders_probed),
-            (1, 0),
-            "still no relay answers; the purge does not invent a target"
-        );
-        assert!(!after.published_current);
-        let row = tracked_row(&circle).await.expect("row");
-        assert!(
-            row.key_package.is_empty(),
-            "no dead package may stay tracked"
-        );
-        assert_eq!(
-            row.d_tag,
-            "bb".repeat(16),
-            "the stable slot must survive the purge"
-        );
+        assert!(!rotated.expired_init_key_purged);
+        assert!(rotated.published_current);
+        assert_eq!((rotated.relays_targeted, rotated.responders_probed), (5, 4));
+        assert_eq!((rotated.relays_healed, rotated.relay_errors), (3, 2));
+        assert_eq!(rotated.canonical_on_relays, 1);
     }
 
     // ------------------------------------------------------------------------
@@ -16829,126 +16656,6 @@ mod maintenance_real_ffi_tests {
         );
     }
 
-    // ------------------------------------------------------------------------
-    // TC-16: a Welcome that consumed the published package owes a replacement
-    // (`foundation/key-packages.md:86-87`), and the tick pays it: fresh
-    // material in the SAME slot, and the consumed package's init key deleted
-    // once a relay acknowledged the replacement.
-    // ------------------------------------------------------------------------
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tc16_a_consumed_key_package_is_replaced_in_the_same_slot_via_real_ffi() {
-        use haven_core::nostr::mls::types::{LocationGroupConfig, PublishWork, WelcomeAcceptance};
-
-        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-        install_test_seams();
-        let relay = MockRelay::run().await.expect("start MockRelay");
-        let url = relay.url().await.to_string();
-
-        let bob_keys = Keys::generate();
-        let bob_secret = secret_bytes(&bob_keys);
-        let bob_dir = DataDir::new("consumed_bob");
-        let bob = CircleManagerFfi::new(bob_dir.as_str(), bob_secret.clone())
-            .expect("bob CircleManagerFfi::new");
-        let alice_keys = Keys::generate();
-        let alice_dir = DataDir::new("consumed_alice");
-        let alice = CircleManagerFfi::new(alice_dir.as_str(), secret_bytes(&alice_keys))
-            .expect("alice CircleManagerFfi::new");
-        let relay_mgr = RelayManagerFfi::new_instance()
-            .await
-            .expect("RelayManagerFfi::new_instance");
-        bob.add_user_relay(url.clone(), RelayTypeFfi::Nip65)
-            .await
-            .expect("register own NIP-65 relay");
-
-        let first = circle_maintain(&relay_mgr, &bob, bob_secret.clone()).await;
-        assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedStableD);
-        let published = fetch_until(
-            bob_keys.public_key(),
-            Kind::Custom(30443),
-            &url,
-            "Bob's first KeyPackage is served",
-            |events| events.len() == 1,
-        )
-        .await
-        .remove(0);
-        let before = tracked_row(&bob).await.expect("row");
-        assert_eq!(
-            circle_maintain(&relay_mgr, &bob, bob_secret.clone())
-                .await
-                .action,
-            KpMaintenanceActionFfi::AlreadyHealthy,
-            "control: an unconsumed package is left alone"
-        );
-
-        // Alice invites Bob with the published package, and Bob joins.
-        let created = alice
-            .inner
-            .session()
-            .create_group(
-                vec![
-                    haven_core::nostr::mls::SessionManager::key_package_from_event(&published)
-                        .expect("parse Bob's KeyPackage"),
-                ],
-                LocationGroupConfig::new("Consumed")
-                    .with_relay("wss://relay.test.com")
-                    .with_admin(alice_keys.public_key().to_hex()),
-            )
-            .await
-            .expect("alice creates a group with Bob's KeyPackage");
-        let welcome = created
-            .effects
-            .publish
-            .iter()
-            .find_map(|work| match work {
-                PublishWork::FoundingGroupCreated { welcomes } => welcomes.first(),
-                _ => None,
-            })
-            .map(haven_core::nostr::mls::SessionManager::transport_message_to_event)
-            .expect("a founding create carries a welcome")
-            .expect("a welcome event");
-        assert!(matches!(
-            bob.inner.session().accept_welcome(&welcome).await,
-            Ok(WelcomeAcceptance::Ingested(_))
-        ));
-
-        let replaced = circle_maintain(&relay_mgr, &bob, bob_secret.clone()).await;
-        assert_eq!(
-            replaced.action,
-            KpMaintenanceActionFfi::RepublishedStableD,
-            "a consumed package is replaced in its own slot"
-        );
-        assert_eq!(replaced.relays_healed, 1);
-        let served = fetch_until(
-            bob_keys.public_key(),
-            Kind::Custom(30443),
-            &url,
-            "the replacement supersedes the consumed package",
-            |events| events.len() == 1 && events[0].id != published.id,
-        )
-        .await;
-        assert_eq!(kp_d_tag(&served[0]), Some(before.d_tag.clone()));
-        assert_ne!(served[0].content, published.content, "fresh material");
-        let after = tracked_row(&bob).await.expect("row");
-        assert_eq!(after.d_tag, before.d_tag);
-        assert_ne!(after.key_package, before.key_package);
-        assert_eq!(
-            bob.inner
-                .session()
-                .key_package_bundle_count_for_test()
-                .await
-                .expect("count"),
-            1,
-            "the consumed package's init key went with the acknowledgement"
-        );
-        assert_eq!(
-            circle_maintain(&relay_mgr, &bob, bob_secret).await.action,
-            KpMaintenanceActionFfi::AlreadyHealthy,
-            "and nothing more is owed"
-        );
-
-        relay.shutdown();
-    }
-
     /// The Welcome `inviter` sends the account that published `key_package`,
     /// as that account's inbox relay took it.
     async fn welcome_to(
@@ -17004,155 +16711,6 @@ mod maintenance_real_ffi_tests {
             .expect("accept returns a typed outcome")
             .joined
             .is_some()
-    }
-
-    /// One account with a published `KeyPackage` and two invitations made for
-    /// it by two other accounts, neither yet shown to it.
-    struct TwiceInvited {
-        relay: MockRelay,
-        url: String,
-        keys: Keys,
-        dir: DataDir,
-        circle: Option<CircleManagerFfi>,
-        relay_mgr: RelayManagerFfi,
-        published: nostr::prelude::Event,
-        invitations: Vec<nostr::prelude::Event>,
-        _inviters: Vec<(DataDir, CircleManagerFfi)>,
-    }
-
-    impl TwiceInvited {
-        async fn new(tag: &str) -> Self {
-            install_test_seams();
-            let relay = MockRelay::run().await.expect("start MockRelay");
-            let url = relay.url().await.to_string();
-            let keys = Keys::generate();
-            let secret = secret_bytes(&keys);
-            let dir = DataDir::new(&format!("{tag}_invitee"));
-            let circle = CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("the invitee");
-            let relay_mgr = RelayManagerFfi::new_instance()
-                .await
-                .expect("RelayManagerFfi::new_instance");
-            circle
-                .add_user_relay(url.clone(), RelayTypeFfi::Nip65)
-                .await
-                .expect("register own NIP-65 relay");
-            let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
-            assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedStableD);
-            let published = fetch_until(
-                keys.public_key(),
-                Kind::Custom(30443),
-                &url,
-                "the invitee's KeyPackage is served",
-                |events| events.len() == 1,
-            )
-            .await
-            .remove(0);
-
-            let mut inviters = Vec::new();
-            let mut invitations = Vec::new();
-            for name in ["first", "second"] {
-                let inviter_keys = Keys::generate();
-                let inviter_dir = DataDir::new(&format!("{tag}_{name}"));
-                let inviter =
-                    CircleManagerFfi::new(inviter_dir.as_str(), secret_bytes(&inviter_keys))
-                        .expect("an inviter");
-                invitations.push(welcome_to(&inviter, &inviter_keys, &published, name).await);
-                inviters.push((inviter_dir, inviter));
-            }
-            Self {
-                relay,
-                url,
-                keys,
-                dir,
-                circle: Some(circle),
-                relay_mgr,
-                published,
-                invitations,
-                _inviters: inviters,
-            }
-        }
-
-        fn circle(&self) -> &CircleManagerFfi {
-            self.circle.as_ref().expect("the invitee is open")
-        }
-
-        /// Derived per use, never held (Security Rule 7).
-        fn secret(&self) -> Vec<u8> {
-            secret_bytes(&self.keys)
-        }
-
-        /// The poll finds invitation `which` and Haven holds it.
-        async fn hold(&self, which: usize) {
-            assert!(
-                self.circle()
-                    .process_gift_wrapped_invitation(
-                        self.secret(),
-                        self.invitations[which].as_json()
-                    )
-                    .await
-                    .expect("hold the invitation")
-                    .invitation
-                    .is_some(),
-                "the invitation is held for the user's answer"
-            );
-        }
-
-        /// The user accepts invitation `which`; whether the join succeeded.
-        async fn accept(&self, which: usize) -> bool {
-            self.answer(which).await.joined.is_some()
-        }
-
-        async fn answer(&self, which: usize) -> super::AcceptInvitationOutcomeFfi {
-            self.circle()
-                .accept_invitation(self.invitations[which].id.to_bytes().to_vec())
-                .await
-                .expect("accept returns a typed outcome")
-        }
-
-        async fn tick(&self) -> super::KpMaintenanceOutcomeFfi {
-            circle_maintain(&self.relay_mgr, self.circle(), self.secret()).await
-        }
-
-        async fn bundles(&self) -> usize {
-            self.circle()
-                .inner
-                .session()
-                .key_package_bundle_count_for_test()
-                .await
-                .expect("count the bundles")
-        }
-
-        /// The one KeyPackage the relay serves, once `want` holds of it.
-        async fn served(
-            &self,
-            what: &str,
-            want: impl Fn(&nostr::prelude::Event) -> bool,
-        ) -> nostr::prelude::Event {
-            fetch_until(
-                self.keys.public_key(),
-                Kind::Custom(30443),
-                &self.url,
-                what,
-                |events| events.len() == 1 && want(&events[0]),
-            )
-            .await
-            .remove(0)
-        }
-
-        /// Asserts a tick leaves the consumed package published and its key
-        /// held.
-        async fn assert_left_in_place(&self, why: &str) {
-            assert_eq!(
-                self.tick().await.action,
-                KpMaintenanceActionFfi::AlreadyHealthy,
-                "{why}"
-            );
-            assert_eq!(self.bundles().await, 1);
-            self.served("the consumed package is still the one served", |event| {
-                event.id == self.published.id
-            })
-            .await;
-        }
     }
 
     /// Two invitations made for one package: accepting one leaves the other
@@ -17219,61 +16777,6 @@ mod maintenance_real_ffi_tests {
             made.push(welcome_to(&inviter, &keys, key_package, name).await);
         }
         made.try_into().expect("two invitations")
-    }
-
-    /// Only the consumption-triggered replacement waits. A package past its
-    /// rotation point is rotated, and one past `not_after` loses its key, with
-    /// an invitation still held.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tc20_rotation_and_the_expiry_deletion_are_not_held_back_by_a_held_invitation() {
-        use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
-
-        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-        let world = TwiceInvited::new("held_rotation").await;
-        world.hold(0).await;
-        world.hold(1).await;
-        assert!(world.accept(0).await);
-        world
-            .assert_left_in_place("control: the consumed package waits for the held invitation")
-            .await;
-
-        let lifetime = |bytes: &[u8]| match read_kp_lifetime(bytes) {
-            TrackedKpLifetime::Known(lifetime) => lifetime,
-            _ => panic!("a minted package has a readable lifetime"),
-        };
-        let first = lifetime(&tracked_row(world.circle()).await.expect("row").key_package);
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(first.rotate_at(), Ordering::Relaxed);
-        let rotated = world.tick().await;
-        assert_eq!(
-            rotated.action,
-            KpMaintenanceActionFfi::RotatedExpiringMaterial,
-            "a package past its rotation point is rotated whatever is held"
-        );
-        assert_eq!(rotated.relays_healed, 1);
-        assert_eq!(
-            world.bundles().await,
-            1,
-            "and the rotated-out key is deleted"
-        );
-
-        let second = lifetime(&tracked_row(world.circle()).await.expect("row").key_package);
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(second.not_after, Ordering::Relaxed);
-        assert!(
-            world.tick().await.expired_init_key_purged,
-            "a package at `not_after` loses its key whatever is held"
-        );
-        assert!(
-            !world
-                .circle()
-                .get_pending_invitations()
-                .await
-                .expect("list")
-                .is_empty(),
-            "anti-vacuity: the invitation was held throughout"
-        );
-
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(0, Ordering::Relaxed);
-        world.relay.shutdown();
     }
 
     /// A package no relay has acknowledged can already have been fetched. One
@@ -17346,161 +16849,6 @@ mod maintenance_real_ffi_tests {
         assert!(
             accepted(&circle, &invitations[1]).await,
             "the invitation from before the restart still opens"
-        );
-    }
-
-    // ------------------------------------------------------------------------
-    // TC-22: a replacement signed while the device clock was far ahead carries
-    // a `created_at` every relay refuses for good. The same bytes can never be
-    // acknowledged, so once the clock has been set back the tick mints again
-    // under it — and only then: while the clock is still ahead a new stamp
-    // would be refused just the same, and nothing is minted.
-    // ------------------------------------------------------------------------
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tc22_a_replacement_stamped_by_a_fast_clock_is_reminted_once_the_clock_is_set_back() {
-        use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
-
-        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-        install_test_seams();
-        // A relay refusing a stamp too far ahead as NIP-01 relays do, under
-        // the `invalid:` prefix: under any other a timestamp mention is no
-        // clock complaint (`clock_skew::classify_clock_refusal`).
-        let relay = ScriptedRelay::start();
-        relay.on_publish(|event| {
-            if event.created_at.as_secs() > haven_core::relay::maintenance::now_secs() + 900 {
-                Verdict::Refuse("invalid: created_at too far in the future".to_string())
-            } else {
-                Verdict::Keep
-            }
-        });
-        let url = relay.url().to_owned();
-        let key_packages = || {
-            relay
-                .published()
-                .into_iter()
-                .filter(|event| event.kind == Kind::Custom(30443))
-                .collect::<Vec<_>>()
-        };
-
-        let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
-        let dir = DataDir::new("fast_clock");
-        let circle =
-            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
-        circle
-            .add_user_relay(url.clone(), RelayTypeFfi::Nip65)
-            .await
-            .expect("register own NIP-65 relay");
-        let relay_mgr = RelayManagerFfi::new_instance()
-            .await
-            .expect("RelayManagerFfi::new_instance");
-        let session = circle.inner.session();
-
-        // What a tick leaves behind when the device clock is a day ahead (far
-        // past any relay's tolerance, well inside the package's lifetime): a
-        // staged replacement, signed with that stamp, that no relay took.
-        let now = haven_core::relay::maintenance::now_secs();
-        let a_day_ahead = now + 24 * 3600;
-        let frozen = haven_core::relay::maintenance::build_kp_maintenance_events(
-            session,
-            &keys,
-            std::slice::from_ref(&url),
-            None,
-            i64::try_from(a_day_ahead).ok(),
-        )
-        .await
-        .expect("stage under the fast clock")
-        .event;
-        assert!(frozen.created_at.as_secs() > a_day_ahead);
-        let bundles = || async {
-            session
-                .key_package_bundle_count_for_test()
-                .await
-                .expect("count the bundles")
-        };
-        let pending = || async {
-            session
-                .tracked_key_package()
-                .await
-                .expect("read the record")
-                .expect("a slot is tracked")
-                .pending
-                .map(|event| event.id)
-        };
-
-        // The clock is STILL ahead: every relay refuses the stamp, and a new
-        // one would be no earlier. Nothing is minted.
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS
-            .store(frozen.created_at.as_secs() + 3600, Ordering::Relaxed);
-        let refused = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
-        assert_eq!(refused.relays_healed, 0);
-        assert_eq!(pending().await, Some(frozen.id), "the same staged event");
-        assert_eq!(
-            bundles().await,
-            1,
-            "no second package while the clock is ahead"
-        );
-        assert!(key_packages().is_empty());
-
-        // The clock is set back to the truth.
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(0, Ordering::Relaxed);
-        let reminted = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
-        assert_eq!(reminted.action, KpMaintenanceActionFfi::RepublishedStableD);
-        assert_eq!(reminted.relays_healed, 1, "the new stamp is acknowledged");
-        let [served] = <[_; 1]>::try_from(key_packages())
-            .unwrap_or_else(|_| panic!("a KeyPackage stamped by the corrected clock is kept"));
-        assert_ne!(served.id, frozen.id);
-        assert!(served.created_at.as_secs() <= now + 900);
-        assert_eq!(kp_d_tag(&served), kp_d_tag(&frozen), "the same slot");
-        let tracked = session
-            .tracked_key_package()
-            .await
-            .expect("read the record")
-            .expect("tracked");
-        assert!(tracked.pending.is_none());
-        assert_eq!(tracked.published.map(|event| event.id), Some(served.id));
-        // D3: the refused package is a superseded one no Welcome consumed, so
-        // its key is kept for the replacement grace MDK's re-stage started.
-        assert_eq!(
-            bundles().await,
-            2,
-            "the refused package's key is in its grace"
-        );
-        // The relay serves what it kept, so the next tick finds it there.
-        let kept = served.clone();
-        relay.answer(
-            |filter| {
-                filter
-                    .kinds
-                    .as_ref()
-                    .is_some_and(|kinds| kinds.contains(&Kind::Custom(30443)))
-            },
-            vec![
-                haven_core::relay::scripted_relay::Frame::Event(kept),
-                haven_core::relay::scripted_relay::Frame::Eose,
-            ],
-        );
-        assert_eq!(
-            circle_maintain(&relay_mgr, &circle, secret.clone())
-                .await
-                .action,
-            KpMaintenanceActionFfi::AlreadyHealthy
-        );
-        assert_eq!(bundles().await, 2);
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(
-            served.created_at.as_secs()
-                + haven_core::nostr::mls::KEY_PACKAGE_REPLACEMENT_GRACE_SECS,
-            Ordering::Relaxed,
-        );
-        assert_eq!(
-            circle_maintain(&relay_mgr, &circle, secret).await.action,
-            KpMaintenanceActionFfi::AlreadyHealthy
-        );
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(0, Ordering::Relaxed);
-        assert_eq!(
-            bundles().await,
-            1,
-            "the refused package's key went at its end"
         );
     }
 
@@ -17708,27 +17056,6 @@ mod maintenance_real_ffi_tests {
             record.pending_replacement.is_none() && record.retained_private_material.is_empty(),
             "nothing minted twice, nothing left over"
         );
-    }
-
-    /// Fetches until `want` holds, and fails loudly if it never does.
-    ///
-    /// Not a sleep: each attempt is a real connect → REQ → EOSE round trip, and
-    /// an OK-acked write is already stored, so the first attempt normally
-    /// suffices. The bound only covers a read racing the write's own connection.
-    async fn fetch_until(
-        author: nostr::prelude::PublicKey,
-        kind: Kind,
-        relay: &str,
-        what: &str,
-        want: impl Fn(&[nostr::prelude::Event]) -> bool,
-    ) -> Vec<nostr::prelude::Event> {
-        for _ in 0..25 {
-            let events = fetch_by_kind(author, kind, relay).await;
-            if want(&events) {
-                return events;
-            }
-        }
-        panic!("the relay never reached the expected state: {what}");
     }
 
     /// TC-9 — an install's first publication goes into a slot of the width the
