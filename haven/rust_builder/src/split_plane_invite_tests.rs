@@ -25,13 +25,15 @@ use super::maintenance_real_ffi_tests::{
     UNANSWERING_SEED,
 };
 use super::{
-    AcceptFailureFfi, BacklogOutcomeFfi, CircleCreationOutcomeFfi, CircleManagerFfi, InboxReadFfi,
-    InvitationFfi, KpMaintenanceActionFfi, LiveSyncFfi, MemberKeyPackageFfi,
+    AcceptFailureFfi, BacklogOutcomeFfi, CircleCreationOutcomeFfi, CircleManagerFfi, GroupId,
+    InboxReadFfi, InvitationFfi, KpMaintenanceActionFfi, LiveSyncFfi, MemberKeyPackageFfi,
     MemberLookupVerdictFfi, PublishStatusFfi, RelayGiftWrapFetchFfi, RelayListActionFfi,
     RelayManagerFfi, RelayTypeFfi,
 };
+use haven_core::nostr::mls::types::GroupIdExt as _;
 use haven_core::relay::live_sync::{LiveEvents, LiveSyncEvent};
 use haven_core::relay::recording_front::{RecordedFrame, RecordingFront};
+use haven_core::relay::runtime_transport::DriveMode;
 use nostr::prelude::{Keys, Kind};
 use std::time::Duration;
 
@@ -341,11 +343,60 @@ async fn create(
     created
 }
 
-/// Puts the Welcomes sent to `bob` on every relay of `inbox`. MDK stops
-/// waiting at the first acknowledgement and asks the others in a later pass,
-/// spaced on its own clock: which relay a send reached is chance, and this is
-/// that later pass, byte for byte.
-async fn on_every_inbox_relay(world: &World, bob: &Account, inbox: &[&FrontedRelay]) {
+/// What the product did by itself with `bob`'s Welcome to `group`: its record
+/// counts every relay of `inbox` as one to send it to, and an inbox relay holds
+/// it by the product's own send. Read before the test sends it anywhere.
+async fn assert_the_product_sent_it(
+    alice: &Account,
+    group: &[u8],
+    bob: &Account,
+    inbox: &[&FrontedRelay],
+) {
+    let host = alice.circle.inner.host();
+    let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+    let id = GroupId::from_slice(group);
+    let invites = rx
+        .local(None, |rt| rt.welcome_delivery_outcomes(Some(&id), None))
+        .expect("the Welcome records are read");
+    drop(rx);
+    let bob = bob.keys.public_key();
+    let [record] = <[_; 1]>::try_from(
+        invites
+            .into_iter()
+            .flatten()
+            .map(|welcome| welcome.record)
+            .filter(|record| record.recipient.as_slice() == bob.as_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| panic!("one Welcome is recorded for the invitee"));
+    // Compared, never rendered: a failure must not print a count.
+    assert!(
+        usize::try_from(record.relays.total).is_ok_and(|held| held == inbox.len()),
+        "the Welcome's record does not hold every inbox relay of the invitee",
+    );
+    let welcome = hex::encode(record.welcome_id.as_slice());
+    assert!(
+        record.relays.accepted >= 1
+            && inbox
+                .iter()
+                .any(|relay| published_wraps(&relay.front, &bob.to_hex()).contains(&welcome)),
+        "no inbox relay was sent the Welcome and took it",
+    );
+}
+
+/// Puts the Welcomes sent to `bob` on every relay of `inbox`, once the product
+/// is shown to have sent the one to `group` itself. MDK stops waiting at the
+/// first acknowledgement and asks the others in a later pass, spaced on its own
+/// clock: which relay a send reached is chance, and this stands in for that
+/// later pass, byte for byte. That the pass itself delivers is not shown here.
+async fn on_every_inbox_relay(
+    world: &World,
+    alice: &Account,
+    group: &[u8],
+    bob: &Account,
+    inbox: &[&FrontedRelay],
+) {
+    assert_the_product_sent_it(alice, group, bob, inbox).await;
     let urls: Vec<String> = inbox
         .iter()
         .map(|relay| relay.front.url().to_owned())
@@ -704,7 +755,7 @@ async fn split_plane_invites_reach_an_invitee_whose_first_inbox_relay_gates_read
     a_welcome_stored_before_the_session_reaches_it(&world, &alice).await;
 }
 
-/// (a) The Welcome reaches both inbox relays: the page fetch reads it from
+/// (a) With the Welcome on both inbox relays, the page fetch reads it from
 /// the first, which gates reads, once the invitee answered its challenge, and
 /// from the second; the live engine reads it too. Returns the circle.
 async fn first_inbox_relay_gates_reads(world: &World, alice: &Account) -> Vec<u8> {
@@ -721,8 +772,8 @@ async fn first_inbox_relay_gates_reads(world: &World, alice: &Account) -> Vec<u8
         created.welcomes_sent == 1 && created.welcomes_total == 1,
         "an inbox relay acknowledged the one Welcome",
     );
-    on_every_inbox_relay(world, &bob, &[&world.gated, &world.plain]).await;
     let group = created.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(world, alice, &group, &bob, &[&world.gated, &world.plain]).await;
 
     let wrap = read_inbox_through_its_gate(world, &bob, &[]).await;
     assert!(
@@ -802,7 +853,15 @@ async fn every_inbox_relay_gates_reads(world: &World, alice: &Account) {
         created.welcomes_sent == 1 && created.welcomes_total == 1,
         "a gating relay acknowledges the Welcome it will not serve",
     );
-    on_every_inbox_relay(world, &bob, &[&world.gated, &world.gated_too]).await;
+    let group = created.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(
+        world,
+        alice,
+        &group,
+        &bob,
+        &[&world.gated, &world.gated_too],
+    )
+    .await;
     for front in [&world.gated.front, &world.gated_too.front] {
         assert!(
             published_wraps(front, &bob.hex()).len() == 1,
@@ -914,7 +973,7 @@ async fn a_fresh_invitee_hears_a_welcome_live(world: &World, alice: &Account, gr
             && added.welcomes_total == 1,
         "the invite was applied and its Welcome acknowledged",
     );
-    on_every_inbox_relay(world, &bob, &[&world.gated, &world.plain]).await;
+    on_every_inbox_relay(world, alice, &group, &bob, &[&world.gated, &world.plain]).await;
 
     let wrap = next_welcome(&mut events).await;
     stop_live(&live).await;
@@ -986,10 +1045,10 @@ async fn a_superseded_key_package_opens_while_its_key_is_held(world: &World, ali
         opens.welcomes_sent == 1,
         "an inbox relay acknowledged the Welcome",
     );
-    on_every_inbox_relay(world, &bob, &[&world.gated, &world.plain]).await;
+    let group = opens.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(world, alice, &group, &bob, &[&world.gated, &world.plain]).await;
     let held = read_inbox_through_its_gate(world, &bob, &[]).await;
     let invitation = take_in(alice, &bob, &held).await;
-    let group = opens.circle.expect("the circle").mls_group_id;
     join(alice, &bob, &invitation, &group).await;
 
     // The same account on a store that holds none of its packages' keys.
@@ -1013,7 +1072,8 @@ async fn a_superseded_key_package_opens_while_its_key_is_held(world: &World, ali
         lapsed.welcomes_sent == 1,
         "an inbox relay acknowledged the Welcome",
     );
-    on_every_inbox_relay(world, &bob, &[&world.gated, &world.plain]).await;
+    let group = lapsed.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(world, alice, &group, &bob, &[&world.gated, &world.plain]).await;
     let gone = read_inbox_through_its_gate(world, &bob, &[&held]).await;
     let invitation = take_in(alice, &bob, &gone).await;
     let accepted = bob
@@ -1057,7 +1117,8 @@ async fn a_welcome_stored_before_the_session_reaches_it(world: &World, alice: &A
         created.welcomes_sent == 1,
         "an inbox relay acknowledged the Welcome",
     );
-    on_every_inbox_relay(world, &bob, &[&world.gated, &world.plain]).await;
+    let group = created.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(world, alice, &group, &bob, &[&world.gated, &world.plain]).await;
     let stored = published_wraps(&world.plain.front, &pubkey);
     assert!(stored.len() == 1, "premise: the Welcome was stored first");
     // Read through the bridge's own cursor read, as Dart does: the FFI crate
@@ -1115,13 +1176,7 @@ async fn a_welcome_stored_before_the_session_reaches_it(world: &World, alice: &A
     );
 
     let invitation = take_in(alice, &bob, &heard_again).await;
-    join(
-        alice,
-        &bob,
-        &invitation,
-        &created.circle.expect("the circle").mls_group_id,
-    )
-    .await;
+    join(alice, &bob, &invitation, &group).await;
     assert!(
         published_wraps(&world.gated.front, &pubkey) == stored,
         "premise: the gated relay was sent the Welcome, and took it",

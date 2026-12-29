@@ -26367,8 +26367,8 @@ mod driven_entries_tests {
     use super::maintenance_real_ffi_tests::{install_test_seams, secret_bytes, DataDir};
     use super::{
         hex_to_npub, ChangeNoteFfi, CircleManagerFfi, GroupId, LeaveStatusFfi, LocationMessage,
-        LocationPublishFfi, MemberKeyPackageFfi, PublishStatusFfi, RefusalFfi, RelayManagerFfi,
-        RepairKindFfi, SendHeldFfi, SkipReasonFfi,
+        LocationPublishFfi, MemberKeyPackageFfi, PublishStatusFfi, ReceiveVerdictFfi, RefusalFfi,
+        RelayManagerFfi, RepairKindFfi, SendHeldFfi, SkipReasonFfi,
     };
     use haven_core::circle::{CircleConfig, CircleManager as CoreCircleManager, CircleStorage};
     use haven_core::nostr::mls::types::GroupIdExt as _;
@@ -26529,6 +26529,122 @@ mod driven_entries_tests {
             .expect("a relay manager")
     }
 
+    /// Every driven change, asked of `alice` for its circle `group`, which holds
+    /// `bob`: whether it was answered as not made, and why.
+    fn each_change<'a>(
+        relays: &'a RelayManagerFfi,
+        alice: &'a Device,
+        group: &'a [u8],
+        relay: &ScriptedRelay,
+        bob: &Keys,
+        carol: &MemberKeyPackageFfi,
+        foreground: bool,
+    ) -> Vec<(&'static str, Pending<'a, (bool, Option<RefusalFfi>)>)> {
+        let on = vec![relay.url().to_owned()];
+        let bob = bob.public_key().to_hex();
+        let (carol, invited) = (again(carol), again(carol));
+        let moved = on.clone();
+        vec![
+            (
+                "create",
+                Box::pin(async move {
+                    let outcome = relays
+                        .create_circle_driven(
+                            &alice.manager,
+                            secret_bytes(&alice.keys),
+                            vec![carol],
+                            "Another".to_owned(),
+                            None,
+                            "location_sharing".to_owned(),
+                            on,
+                            foreground,
+                        )
+                        .await
+                        .expect("an answer");
+                    (outcome.circle.is_none(), outcome.refusal)
+                }),
+            ),
+            (
+                "invite",
+                Box::pin(async move {
+                    let outcome = relays
+                        .add_members_driven(
+                            &alice.manager,
+                            group.to_vec(),
+                            vec![invited],
+                            foreground,
+                        )
+                        .await
+                        .expect("an answer");
+                    (outcome.status == PublishStatusFfi::Refused, outcome.refusal)
+                }),
+            ),
+            (
+                "removal",
+                Box::pin({
+                    let bob = bob.clone();
+                    async move {
+                        let outcome = relays
+                            .remove_members_driven(
+                                &alice.manager,
+                                group.to_vec(),
+                                vec![bob],
+                                foreground,
+                            )
+                            .await
+                            .expect("an answer");
+                        (outcome.status == PublishStatusFfi::Refused, outcome.refusal)
+                    }
+                }),
+            ),
+            (
+                "relay change",
+                Box::pin(async move {
+                    let outcome = relays
+                        .update_circle_relays_driven(
+                            &alice.manager,
+                            group.to_vec(),
+                            moved,
+                            foreground,
+                        )
+                        .await
+                        .expect("an answer");
+                    (outcome.status == PublishStatusFfi::Refused, outcome.refusal)
+                }),
+            ),
+            (
+                "hand-over",
+                Box::pin(async move {
+                    let outcome = relays
+                        .admin_handoff_driven(&alice.manager, group.to_vec(), bob, foreground)
+                        .await
+                        .expect("an answer");
+                    (outcome.status == PublishStatusFfi::Refused, outcome.refusal)
+                }),
+            ),
+            (
+                "step-down",
+                Box::pin(async move {
+                    let outcome = relays
+                        .self_demote_driven(&alice.manager, group.to_vec(), foreground)
+                        .await
+                        .expect("an answer");
+                    (outcome.status == PublishStatusFfi::Refused, outcome.refusal)
+                }),
+            ),
+            (
+                "repair",
+                Box::pin(async move {
+                    let outcome = relays
+                        .repair_rotation_driven(&alice.manager, group.to_vec(), foreground)
+                        .await
+                        .expect("an answer");
+                    (outcome.kind == RepairKindFfi::Refused, outcome.refusal)
+                }),
+            ),
+        ]
+    }
+
     /// How many group messages `relay` was handed.
     fn group_messages(relay: &ScriptedRelay) -> usize {
         relay
@@ -26628,120 +26744,18 @@ mod driven_entries_tests {
         let sent = relay.offers();
 
         let held = alice.manager.inner.host().drive().await.expect("a hold");
-        let changes = |foreground: bool| -> Vec<(&str, Pending<'_, Option<RefusalFfi>>)> {
-            let (relays, alice, group) = (&relays, &alice, &group);
-            let bob = bob.public_key().to_hex();
-            let (carol, invited) = (again(&carol_member), again(&carol_member));
-            let on = vec![relay.url().to_owned()];
-            let moved = on.clone();
-            vec![
-                (
-                    "create",
-                    Box::pin(async move {
-                        relays
-                            .create_circle_driven(
-                                &alice.manager,
-                                secret_bytes(&alice.keys),
-                                vec![carol],
-                                "Another".to_owned(),
-                                None,
-                                "location_sharing".to_owned(),
-                                on,
-                                foreground,
-                            )
-                            .await
-                            .expect("an answer")
-                            .refusal
-                    }),
-                ),
-                (
-                    "invite",
-                    Box::pin(async move {
-                        relays
-                            .add_members_driven(
-                                &alice.manager,
-                                group.clone(),
-                                vec![invited],
-                                foreground,
-                            )
-                            .await
-                            .expect("an answer")
-                            .refusal
-                    }),
-                ),
-                (
-                    "removal",
-                    Box::pin({
-                        let bob = bob.clone();
-                        async move {
-                            relays
-                                .remove_members_driven(
-                                    &alice.manager,
-                                    group.clone(),
-                                    vec![bob],
-                                    foreground,
-                                )
-                                .await
-                                .expect("an answer")
-                                .refusal
-                        }
-                    }),
-                ),
-                (
-                    "relay change",
-                    Box::pin(async move {
-                        relays
-                            .update_circle_relays_driven(
-                                &alice.manager,
-                                group.clone(),
-                                moved,
-                                foreground,
-                            )
-                            .await
-                            .expect("an answer")
-                            .refusal
-                    }),
-                ),
-                (
-                    "hand-over",
-                    Box::pin(async move {
-                        relays
-                            .admin_handoff_driven(&alice.manager, group.clone(), bob, foreground)
-                            .await
-                            .expect("an answer")
-                            .refusal
-                    }),
-                ),
-                (
-                    "step-down",
-                    Box::pin(async move {
-                        relays
-                            .self_demote_driven(&alice.manager, group.clone(), foreground)
-                            .await
-                            .expect("an answer")
-                            .refusal
-                    }),
-                ),
-                (
-                    "repair",
-                    Box::pin(async move {
-                        relays
-                            .repair_rotation_driven(&alice.manager, group.clone(), foreground)
-                            .await
-                            .expect("an answer")
-                            .refusal
-                    }),
-                ),
-            ]
-        };
-        for (name, mut change) in changes(false) {
+        for (name, mut change) in
+            each_change(&relays, &alice, &group, &relay, &bob, &carol_member, false)
+        {
             assert_eq!(
                 polled(&mut change),
-                Poll::Ready(Some(RefusalFfi::ForegroundOnly)),
+                Poll::Ready((true, Some(RefusalFfi::ForegroundOnly))),
                 "{name}: away from the foreground it was not refused at once",
             );
         }
-        for (name, mut change) in changes(true) {
+        for (name, mut change) in
+            each_change(&relays, &alice, &group, &relay, &bob, &carol_member, true)
+        {
             assert!(
                 polled(&mut change).is_pending(),
                 "{name}: in front, it did not wait for the session",
@@ -27018,17 +27032,22 @@ mod driven_entries_tests {
         }
     }
 
-    /// While no hold of the session is to be had, a change, a seal and an ingest
-    /// each say so typed, and a drive says it ended on an error and when to ask
-    /// again: nothing reads as done, and nothing as failed for good.
+    /// While no hold of the session is to be had, each change, a seal and an
+    /// ingest say so typed, and a drive says it ended on an error and when to ask
+    /// again: nothing reads as done, and nothing as failed for good. A leave is
+    /// answered by whether one stands
+    /// (`a_leave_call_without_the_session_errs_unless_a_leave_stands`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_session_that_gives_no_hold_is_answered_typed_by_every_entry() {
+        use nostr::prelude::FinalizeEvent as _;
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let relay = ScriptedRelay::start();
         let relays = relays().await;
         let alice = Device::new("no_hold");
-        let group = alice.circle(&relay, vec![]).await;
+        let (bob, _bob_dir, _bob, bob_member) = invitee(&relay).await;
+        let (_, _carol_dir, _carol, carol_member) = invitee(&relay).await;
+        let group = alice.circle(&relay, vec![bob_member]).await;
         leave_a_sent_record(&relays, &alice, &group).await;
         let alice = alice.reopened();
         let sent = relay.offers();
@@ -27039,14 +27058,30 @@ mod driven_entries_tests {
             .expect("typed");
         assert!(sealed.sealed.is_none());
         assert_eq!(sealed.refusal, Some(RefusalFfi::EngineHeld));
-        let demoted = relays
-            .self_demote_driven(&alice.manager, group.clone(), true)
-            .await
-            .expect("typed");
-        assert_eq!(
-            (demoted.status, demoted.refusal),
-            (PublishStatusFfi::Refused, Some(RefusalFfi::EngineHeld)),
-        );
+        let event = nostr::prelude::EventBuilder::new(Kind::Custom(445), "sealed")
+            .finalize(&Keys::generate())
+            .expect("signed");
+        for foreground in [true, false] {
+            let ingested = relays
+                .ingest_driven(&alice.manager, event.as_json(), foreground)
+                .await
+                .expect("typed");
+            assert_eq!(
+                (ingested.verdict, ingested.refusal),
+                (ReceiveVerdictFfi::Deferred, Some(RefusalFfi::EngineHeld)),
+                "an event nothing took in was answered as judged",
+            );
+            assert!(!ingested.errored && ingested.replayed.is_empty());
+        }
+        for (name, change) in
+            each_change(&relays, &alice, &group, &relay, &bob, &carol_member, true)
+        {
+            assert_eq!(
+                change.await,
+                (true, Some(RefusalFfi::EngineHeld)),
+                "{name}: not answered as held, and not made",
+            );
+        }
         for foreground in [true, false] {
             let drive = relays.resume_driven(&alice.manager, foreground).await;
             assert!(drive.errored);
