@@ -1,0 +1,389 @@
+# What each lane and batch of lanes.json's `ios_batches` does, written out:
+# `tooling/e2e/ci/ios-batch.sh --self-test` runs the lane among stubs, reads its
+# batch's rendered job, and compares (held_to_pins). First written while that
+# test also compared each lane with the workflow it replaced, and found the two
+# equal (docs/CI_RESTRUCTURE_PLAN.md §8.17). A change here changes what a lane
+# covers, so review it as one.
+#
+# A block is `[<ids, or * for every one> <kind>]` and the lines below it. The
+# kinds setup, build, stops and scripts are a batch's, the others a lane's. A
+# lane's `env` blocks add up; `none` is written where a lane does nothing.
+
+[ios-core-poll caps]
+attempt 30 min, 2 attempts, step 65 min, job 357 min
+
+[ios-bg-mirror caps]
+attempt 20 min, 2 attempts, step 45 min, job 357 min
+
+[ios-core-live caps]
+attempt 45 min, 2 attempts, step 95 min, job 357 min
+
+[ios-auth-tier caps]
+attempt 45 min, 2 attempts, step 95 min, job 322 min
+
+[ios-real-gps caps]
+attempt 35 min, 2 attempts, step 75 min, job 322 min
+
+[ios-profile-sharing caps]
+attempt 30 min, 2 attempts, step 65 min, job 237 min
+
+[ios-bg-publish-when-in-use-live-sync,ios-bg-publish-always-live-sync caps]
+attempt 70 min, 2 attempts, step 145 min, job 297 min
+
+[ios-bg-publish-when-in-use-poll caps]
+attempt 67 min, 2 attempts, step 139 min, job 291 min
+
+[* setup]
+actions/checkout
+maxim-lobanov/setup-xcode
+  xcode-version: latest-stable
+dtolnay/rust-toolchain
+  toolchain: stable
+  targets: aarch64-apple-ios-sim
+subosito/flutter-action
+  channel: stable
+  flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+  cache: true
+
+[ios-core build]
+prebuild-ios-app.sh --config-only integration_test/e2e/e2e_combined.dart
+prebuild-ios-app.sh --build-only integration_test/e2e/e2e_combined.dart
+
+[ios-location build]
+prebuild-ios-app.sh --config-only integration_test/b7_ios_auth_tier_test.dart
+prebuild-ios-app.sh --build-only integration_test/b7_ios_auth_tier_test.dart
+
+[ios-profile build]
+prebuild-ios-app.sh --config-only integration_test/e2e/e2e_profile_sharing.dart
+prebuild-ios-app.sh --build-only integration_test/e2e/e2e_profile_sharing.dart
+lipo -archs haven/build/ios/Debug-iphonesimulator/rust_lib_haven/librust_lib_haven.a
+lipo -archs haven/build/ios/iphonesimulator/Runner.app/Frameworks/rust_lib_haven.framework/rust_lib_haven
+lipo -archs haven/build/ios/iphonesimulator/Runner.app/Runner
+lipo -archs haven/build/ios/iphonesimulator/Runner.app/Runner.debug.dylib
+
+[ios-bgp-when-in-use-live-sync,ios-bgp-always-live-sync,ios-bgp-when-in-use-poll build]
+prebuild-ios-app.sh --config-only integration_test/ios_bg_publish_test.dart
+prebuild-ios-app.sh --build-only integration_test/ios_bg_publish_test.dart
+
+[* env]
+FLUTTER_SUPPRESS_ANALYTICS=true
+HAVEN_FLUTTER_VERSION=pinned
+HAVEN_LOGSCAN=true
+
+[ios-core-poll env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_E2E_DISCOVERY_RELAY=ws://localhost:7792
+HAVEN_E2E_GATED_INBOX_RELAY=ws://localhost:7790
+HAVEN_E2E_GATED_STORE_PROBE=ws://localhost:7791
+HAVEN_E2E_LOCATION_RELAY=ws://localhost:7789
+HAVEN_E2E_NO_BACKGROUND=true
+HAVEN_E2E_RELAY=ws://localhost:7788
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=proxy
+HAVEN_WIRE_SENTINEL=<sentinel>
+WIRE_GATED_UPSTREAM=ws://127.0.0.1:7778
+WIRE_UPSTREAM=ws://127.0.0.1:7777
+
+[ios-bg-mirror env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_E2E_LOCATION_RELAY=ws://localhost:7789
+HAVEN_E2E_RELAY=ws://localhost:7788
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_DRIVE_FLOOR=4
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-core-live env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_E2E_DISCOVERY_RELAY=ws://localhost:7792
+HAVEN_E2E_GATED_INBOX_RELAY=ws://localhost:7790
+HAVEN_E2E_GATED_STORE_PROBE=ws://localhost:7791
+HAVEN_E2E_LOCATION_RELAY=ws://localhost:7789
+HAVEN_E2E_NO_BACKGROUND=true
+HAVEN_E2E_RELAY=ws://localhost:7788
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=proxy
+HAVEN_WIRE_SENTINEL=<sentinel>
+WIRE_GATED_UPSTREAM=ws://127.0.0.1:7778
+WIRE_UPSTREAM=ws://127.0.0.1:7777
+
+[ios-auth-tier env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_E2E_RELAY=ws://localhost:7777
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-real-gps env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_B4_GEO_LAT=-63.076429
+HAVEN_B4_GEO_LON=-141.927821
+HAVEN_B4_GEO_TOLERANCE_DEG=1e-5
+HAVEN_E2E_RELAY=ws://localhost:7777
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-profile-sharing env]
+HAVEN_E2E_BLOSSOM_URLS=http://localhost:3000,http://localhost:3002
+HAVEN_E2E_NO_BACKGROUND=true
+HAVEN_E2E_PROFILE_RELAY=ws://localhost:7778
+HAVEN_E2E_PROFILE_RELAYS=ws://localhost:7778,ws://localhost:7779,ws://localhost:7780
+HAVEN_E2E_RELAY=ws://localhost:7777
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_DRIVE_FLOOR=4
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-bg-publish-when-in-use-live-sync env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_BGP_AUTH_TIER=when-in-use
+HAVEN_E2E_RELAY=ws://localhost:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-bg-publish-always-live-sync env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_BGP_AUTH_TIER=always
+HAVEN_E2E_RELAY=ws://localhost:7777
+HAVEN_LIVE_SYNC=true
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-bg-publish-when-in-use-poll env]
+FLUTTER_XCODE_ARCHS=arm64
+HAVEN_BGP_AUTH_TIER=when-in-use
+HAVEN_E2E_RELAY=ws://localhost:7777
+HAVEN_LIVE_SYNC=false
+HAVEN_LOGSCAN_PROFILE=host
+
+[ios-core-poll,ios-core-live drive]
+start-local-relay.sh 7777
+start-local-relay.sh 7778 gated
+rotate-needle-dir.sh
+start-wire-proxy.sh  7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777
+run-ios-sim-scenario.sh integration_test/e2e/e2e_combined.dart <udid>
+
+[ios-bg-mirror drive]
+run-ios-sim-scenario.sh integration_test/ios_bg_mirror_test.dart <udid>
+
+[ios-auth-tier drive]
+start-local-relay.sh 7777
+run-b7-ios-auth-tier.sh <udid>
+run-ios-sim-scenario.sh integration_test/b7_ios_auth_tier_test.dart <udid>
+
+[ios-real-gps drive]
+start-local-relay.sh 7777
+run-b4-ios-real-gps.sh <udid>
+run-ios-sim-scenario.sh integration_test/b4_ios_real_gps_test.dart <udid>
+
+[ios-profile-sharing drive]
+start-local-relay.sh 7777
+start-profile-relays.sh native 7778 7779 7780
+start-local-blossom.sh 3000 --profile primal --cdn-port 3001 --control
+start-local-blossom.sh 3002 --profile reference --control
+run-ios-sim-scenario.sh integration_test/e2e/e2e_profile_sharing.dart <udid>
+
+[ios-bg-publish-when-in-use-live-sync,ios-bg-publish-always-live-sync,ios-bg-publish-when-in-use-poll drive]
+start-local-relay.sh 7777
+run-ios-bg-publish.sh <udid>
+run-ios-sim-scenario.sh integration_test/ios_bg_publish_test.dart <udid>
+
+[ios-core-poll oracles]
+check-proxy-sidecar-summary.sh /tmp/haven-wire-proxy.log
+check-wire-journal.sh --journal /tmp/haven-wire-journal.ndjson --sentinel <sentinel> --min-distinct-publishers 2 --min-distinct-conns 2 --exclude-conn c-1
+check-wire-planes.sh --journal /tmp/haven-wire-journal.ndjson --sentinel <sentinel> --plane inbox=127.0.0.1:7788 --plane keypackage=127.0.0.1:7788 --plane inbox=127.0.0.1:7790 --plane keypackage=127.0.0.1:7790 --plane inbox=127.0.0.1:7791 --plane keypackage=127.0.0.1:7791 --plane location=127.0.0.1:7789 --plane discovery=127.0.0.1:7792 --exclude-conn c-1
+check-wire-correlation.sh --journal /tmp/haven-wire-journal.ndjson --sentinel <sentinel> --pool 0=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 5=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 445=ws://127.0.0.1:7777 --pool 1059=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 10002=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 10050=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 30443=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --exclude-conn c-1 --mls-group-id aa --mls-group-id bb --expect-mls-group-ids 2 --c51-precondition-not-asserted on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only
+check-wire-canaries.dart --journal /tmp/haven-wire-journal.ndjson --manifest /tmp/haven-soak/needles/*.canaries.json --sentinel <sentinel>
+
+[ios-bg-mirror,ios-auth-tier,ios-real-gps,ios-profile-sharing,ios-bg-publish-when-in-use-live-sync,ios-bg-publish-always-live-sync,ios-bg-publish-when-in-use-poll oracles]
+none
+
+[ios-core-live oracles]
+check-proxy-sidecar-summary.sh /tmp/haven-wire-proxy.log
+check-wire-journal.sh --journal /tmp/haven-wire-journal.ndjson --sentinel <sentinel> --min-distinct-publishers 2 --min-distinct-conns 2 --exclude-conn c-1
+check-wire-planes.sh --journal /tmp/haven-wire-journal.ndjson --sentinel <sentinel> --plane inbox=127.0.0.1:7788 --plane keypackage=127.0.0.1:7788 --plane inbox=127.0.0.1:7790 --plane keypackage=127.0.0.1:7790 --plane inbox=127.0.0.1:7791 --plane keypackage=127.0.0.1:7791 --plane location=127.0.0.1:7789 --plane discovery=127.0.0.1:7792 --exclude-conn c-1
+check-wire-correlation.sh --journal /tmp/haven-wire-journal.ndjson --sentinel <sentinel> --pool 0=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 5=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 445=ws://127.0.0.1:7777 --pool 1059=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 10002=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 10050=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --pool 30443=ws://127.0.0.1:7777,ws://127.0.0.1:7778 --exclude-conn c-1 --mls-group-id aa --mls-group-id bb --expect-mls-group-ids 2
+check-wire-canaries.dart --journal /tmp/haven-wire-journal.ndjson --manifest /tmp/haven-soak/needles/*.canaries.json --sentinel <sentinel>
+
+[ios-core-poll,ios-bg-mirror,ios-core-live,ios-auth-tier,ios-real-gps,ios-profile-sharing logs]
+--style syslog
+--style syslog --info --debug --predicate subsystem == "frb_user" OR process == "Runner"
+SIM_LOG_FULL_CAP_BYTES=67108864
+SIM_LOG_LIFECYCLE_CAP_BYTES=16777216
+
+[ios-bg-publish-when-in-use-live-sync,ios-bg-publish-always-live-sync,ios-bg-publish-when-in-use-poll logs]
+--style syslog
+--style syslog --info --debug --predicate subsystem == "frb_user" OR process == "Runner"
+--style syslog --info --predicate process != "Runner" AND eventMessage CONTAINS "oblivioustech"
+SIM_LOG_FULL_CAP_BYTES=67108864
+SIM_LOG_LIFECYCLE_CAP_BYTES=16777216
+
+[ios-core-poll,ios-core-live sinks]
+diag=wire-summary.log
+drive=flutter-ios-test.e2e_combined.log
+ios=sim-unified-full.log
+ios=sim-unified.log
+proxy=wire-proxy.log
+relay=relay-gated.log
+relay=relay.log
+
+[ios-bg-mirror sinks]
+drive=flutter-ios-test.ios_bg_mirror_test.log
+ios=sim-unified-full.log
+ios=sim-unified.log
+
+[ios-auth-tier sinks]
+drive=b7-ios-always.log
+drive=b7-ios-wheninuse.log
+drive=flutter-ios-test.b7_ios_auth_tier_test.log
+ios=sim-unified-full.log
+ios=sim-unified.log
+relay=relay.log
+
+[ios-real-gps sinks]
+drive=b4-ios-real-gps.log
+drive=flutter-ios-test.b4_ios_real_gps_test.log
+ios=sim-unified-full.log
+ios=sim-unified.log
+relay=relay.log
+
+[ios-profile-sharing sinks]
+diag=blossom-fallback.log
+diag=blossom-primary.log
+drive=flutter-ios-test.e2e_profile_sharing.log
+ios=sim-unified-full.log
+ios=sim-unified.log
+relay=relay-profile-7778.log
+relay=relay-profile-7779.log
+relay=relay-profile-7780.log
+relay=relay.log
+
+[ios-bg-publish-when-in-use-live-sync,ios-bg-publish-always-live-sync,ios-bg-publish-when-in-use-poll sinks]
+drive=bg-publish-ios.log
+drive=flutter-ios-test.ios_bg_publish_test.log
+ios=sim-lifecycle.log
+ios=sim-unified-full.log
+ios=sim-unified.log
+relay=relay.log
+
+[ios-core-poll,ios-core-live files]
+flutter-ios-test.e2e_combined.log
+relay-gated.log
+relay.log
+sim-unified-full.log
+sim-unified.log
+wire-proxy.log
+wire-summary.log
+
+[ios-bg-mirror files]
+flutter-ios-test.ios_bg_mirror_test.log
+sim-unified-full.log
+sim-unified.log
+
+[ios-auth-tier files]
+b7-ios-always.log
+b7-ios-wheninuse.log
+flutter-ios-test.b7_ios_auth_tier_test.log
+relay.log
+sim-unified-full.log
+sim-unified.log
+
+[ios-real-gps files]
+b4-ios-real-gps.log
+flutter-ios-test.b4_ios_real_gps_test.log
+relay.log
+sim-unified-full.log
+sim-unified.log
+
+[ios-profile-sharing files]
+blossom-fallback.log
+blossom-primary.log
+flutter-ios-test.e2e_profile_sharing.log
+relay-profile-7778.log
+relay-profile-7779.log
+relay-profile-7780.log
+relay.log
+sim-unified-full.log
+sim-unified.log
+
+[ios-bg-publish-when-in-use-live-sync,ios-bg-publish-always-live-sync,ios-bg-publish-when-in-use-poll files]
+bg-publish-ios.log
+flutter-ios-test.ios_bg_publish_test.log
+relay.log
+sim-lifecycle.log
+sim-unified-full.log
+sim-unified.log
+
+[* stops]
+bash tooling/e2e/ci/stop-wire-proxy.sh
+bash tooling/e2e/ci/stop-local-relay.sh
+bash tooling/e2e/ci/stop-local-relay.sh gated
+bash tooling/e2e/ci/stop-profile-relays.sh native 7778 7779 7780
+bash tooling/e2e/ci/stop-local-blossom.sh 3000 3002
+
+[ios-core scripts]
+scripts/ci/check_flutter_pinned.sh
+tooling/e2e/ci/boot-ios-sim.sh
+tooling/e2e/ci/check-proxy-sidecar-summary.sh
+tooling/e2e/ci/check-wire-canaries.dart
+tooling/e2e/ci/check-wire-correlation.sh
+tooling/e2e/ci/check-wire-journal.sh
+tooling/e2e/ci/check-wire-planes.sh
+tooling/e2e/ci/ios-batch.sh
+tooling/e2e/ci/prebuild-ios-app.sh
+tooling/e2e/ci/rotate-needle-dir.sh
+tooling/e2e/ci/run-ios-sim-scenario.sh
+tooling/e2e/ci/scan-logs.sh
+tooling/e2e/ci/start-local-relay.sh
+tooling/e2e/ci/start-wire-proxy.sh
+tooling/e2e/ci/stop-local-blossom.sh
+tooling/e2e/ci/stop-local-relay.sh
+tooling/e2e/ci/stop-profile-relays.sh
+tooling/e2e/ci/stop-wire-proxy.sh
+tooling/e2e/ci/summarize-wire-journal.sh
+
+[ios-location scripts]
+scripts/ci/check_flutter_pinned.sh
+tooling/e2e/ci/boot-ios-sim.sh
+tooling/e2e/ci/ios-batch.sh
+tooling/e2e/ci/prebuild-ios-app.sh
+tooling/e2e/ci/rotate-needle-dir.sh
+tooling/e2e/ci/run-b4-ios-real-gps.sh
+tooling/e2e/ci/run-b7-ios-auth-tier.sh
+tooling/e2e/ci/run-ios-sim-scenario.sh
+tooling/e2e/ci/scan-logs.sh
+tooling/e2e/ci/start-local-relay.sh
+tooling/e2e/ci/stop-local-blossom.sh
+tooling/e2e/ci/stop-local-relay.sh
+tooling/e2e/ci/stop-profile-relays.sh
+tooling/e2e/ci/stop-wire-proxy.sh
+tooling/e2e/ci/summarize-wire-journal.sh
+
+[ios-profile scripts]
+scripts/ci/check_flutter_pinned.sh
+tooling/e2e/ci/boot-ios-sim.sh
+tooling/e2e/ci/ios-batch.sh
+tooling/e2e/ci/prebuild-ios-app.sh
+tooling/e2e/ci/rotate-needle-dir.sh
+tooling/e2e/ci/run-ios-sim-scenario.sh
+tooling/e2e/ci/scan-logs.sh
+tooling/e2e/ci/start-local-blossom.sh
+tooling/e2e/ci/start-local-relay.sh
+tooling/e2e/ci/start-profile-relays.sh
+tooling/e2e/ci/stop-local-blossom.sh
+tooling/e2e/ci/stop-local-relay.sh
+tooling/e2e/ci/stop-profile-relays.sh
+tooling/e2e/ci/stop-wire-proxy.sh
+tooling/e2e/ci/summarize-wire-journal.sh
+
+[ios-bgp-when-in-use-live-sync,ios-bgp-always-live-sync,ios-bgp-when-in-use-poll scripts]
+scripts/ci/check_flutter_pinned.sh
+tooling/e2e/ci/boot-ios-sim.sh
+tooling/e2e/ci/ios-batch.sh
+tooling/e2e/ci/prebuild-ios-app.sh
+tooling/e2e/ci/rotate-needle-dir.sh
+tooling/e2e/ci/run-ios-bg-publish.sh
+tooling/e2e/ci/run-ios-sim-scenario.sh
+tooling/e2e/ci/scan-logs.sh
+tooling/e2e/ci/start-local-relay.sh
+tooling/e2e/ci/stop-local-blossom.sh
+tooling/e2e/ci/stop-local-relay.sh
+tooling/e2e/ci/stop-profile-relays.sh
+tooling/e2e/ci/stop-wire-proxy.sh
+tooling/e2e/ci/summarize-wire-journal.sh

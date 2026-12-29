@@ -1020,8 +1020,9 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=342
+  readonly SELF_TEST_CASES=439
   readonly UDID=SIM-UDID-4711
+  readonly PINS="${REPO_ROOT}/tooling/e2e/ios-lanes.pins.txt"
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
   trap 'rm -rf "${SELF_TEST_TMP:?}"' EXIT
@@ -1255,7 +1256,8 @@ SH
   ib() { # ib [VAR=value...] <verb> [args]: the script under test
     local -a v=()
     while [[ "$1" == *=* ]]; do v+=("$1"); shift; done
-    env -u HAVEN_LANE_REPO_ROOT PATH="${tmp}/bin:${PATH}" RUNNER_TEMP="${tmp}/rt" HAVEN_IOS_SIM_STATE_DIR="${tmp}/sim-state" \
+    # BARE=1 keeps out what the shell this runs in has set.
+    env ${BARE:+-i} -u HAVEN_LANE_REPO_ROOT HOME="${HOME}" PATH="${tmp}/bin:${PATH}" RUNNER_TEMP="${tmp}/rt" HAVEN_IOS_SIM_STATE_DIR="${tmp}/sim-state" \
       GITHUB_STEP_SUMMARY="${tmp}/summary" FAKE="${tmp}" FAKE_CALLS="${tmp}/calls" FAKE_UDID="${UDID}" \
       ${v[@]+"${v[@]}"} bash "${T}/tooling/e2e/ci/ios-batch.sh" "$@"
   }
@@ -1361,8 +1363,9 @@ ROWS
   is "these scripts alone set a simulated location" "$(printf '%s\n' run-b4-ios-real-gps.sh run-ios-bg-publish.sh)" \
     "$(cd "${BATCH_DIR}"; grep -lE "${SETS_LOCATION_RE}" -- *.sh | grep -vx ios-batch.sh)"
 
-  # --- 2. each lane against the workflow whose lanes these are -------------------
+  # --- 2. each lane against the workflow whose lane it was, and against its pins ----
   compare_with_old_jobs
+  held_to_pins
 
   # --- 3. a batch, green ---------------------------------------------------------
   local lane
@@ -1663,7 +1666,7 @@ ROWS
   # --- 9. what is printed, and what a Mac can run ---------------------------------------
   is "no line says which simulator it is" "" "$(grep -F "${UDID}" "${tmp}/all-output" || true)"
   # /bin/bash 3.2, and BSD tools; the self-test itself runs on Linux.
-  awk '/^self_test\(\) \{$/ || /^compare_with_old_jobs\(\) \{$/ { off = 1 } !off && !/^ *#/ { print } /^}$/ { off = 0 }' \
+  awk '/^self_test\(\) \{$/ || /^(compare_with_old_jobs|held_to_pins)\(\) \{$/ { off = 1 } !off && !/^ *#/ { print } /^}$/ { off = 0 }' \
     "${BATCH_DIR}/ios-batch.sh" > "${tmp}/script"
   is "nothing bash 3.2 or a Mac's tools lack" "" \
     "$(grep -nE 'mapfile|readarray|(declare|local|typeset) -[a-zA-Z]*[An]|\$\{[A-Za-z_]+(,|\^)|&>>|\|&|(^|[ (])(timeout|sha256sum|tac|nproc|gdate) |sed -i|date -d|grep -[a-zA-Z]*P|readlink -f|wait -n' "${tmp}/script" || true)"
@@ -1674,6 +1677,98 @@ ROWS
     return 1
   fi
   echo "ios-batch.sh: self-test passed (${cases}/${cases})."
+}
+
+# held_to_pins — what each lane and each batch's job does, by this script run
+# under the stubs and its own rendering, against ${PINS}. Reads self_test's
+# locals.
+held_to_pins() {
+  local id batch job got
+  local -a env_in
+  # step <regex>: the first step of ${job} that matches.
+  step() {
+    awk -v re="$1" '
+      function flush() { if (step ~ re && !done) { printf "%s", step; done = 1 } step = "" }
+      /^    steps:$/ { on = 1; next } !on { next }
+      /^      - / { flush() } { step = step $0 "\n" } END { flush() }' <<<"${job}"
+  }
+  run_of() { awk '/^        run: \|$/ { f = 1; next } /^        run: / { sub(/^ *run: /, ""); print; exit } f { sub(/^          /, ""); print }' <<<"$1"; }
+  number() { sed -nE "s/^ *$2: ([0-9]+)( .*)?\$/\1/p" <<<"$1" | head -n 1; }
+  # env_of <text> <indent>: its env: entries, quotes gone.
+  env_of() { awk -v i="$2" '$0 == i "env:" { f = 1; next } f && index($0, i "  ") != 1 { exit } f { sub(/^ +/, ""); sub(/: */, "="); gsub(/"/, ""); print }' <<<"$1"; }
+  # drive_env <job>: what the job gives the lanes' steps, as NAME=value lines:
+  # its env, and what every run step before them leaves in GITHUB_ENV, each of
+  # them run under the stubs. A lane's own `attempt` sets the rest.
+  drive_env() {
+    local f r
+    local -a e=()
+    rm -rf "${tmp:?}/steps"; mkdir "${tmp}/steps"; : > "${tmp}/github-env"
+    awk -v d="${tmp}/steps" '
+      function flush() { if (step ~ /id: lane1\n/) exit; if (step != "") printf "%s", step > sprintf("%s/%02d", d, ++n); step = "" }
+      /^    steps:$/ { on = 1; next } !on { next }
+      /^      - / { flush() } { step = step $0 "\n" }' <<<"$1"
+    while IFS= read -r f; do e+=("${f}"); done < <(env_of "$1" "    ")
+    for f in "${tmp}"/steps/*; do
+      r="$(run_of "$(cat "${f}")")"
+      [[ -z "${r}" ]] || ( cd "${T}"; env ${e[@]+"${e[@]}"} PATH="${tmp}/bin:${PATH}" FAKE_CALLS=/dev/null RUNNER_TEMP="${tmp}/rt" \
+        GITHUB_WORKSPACE="${T}" GITHUB_OUTPUT=/dev/null GITHUB_ENV="${tmp}/github-env" bash -c "${r//\/tmp\/haven-soak/${tmp}/host/haven-soak}" >/dev/null 2>&1 ) \
+        || bad "${batch}: a step before the lanes fails under the stubs: $(head -n 1 "${f}")"
+    done
+    { env_of "$1" "    "; cat "${tmp}/github-env"; } \
+      | awk '{ k = $0; sub(/=.*/, "", k); v[k] = $0 } END { for (k in v) print v[k] }'
+  }
+  # plain: the paths and values of this run as words that hold on any machine.
+  plain() { sed -E "s|${tmp}/host|/tmp|g; s|${tmp}/rt|<runner temp>|g; s|${T}|<repository>|g; s|${tmp}|<test>|g; s|${UDID}|<udid>|g; s/HAVEN_WIRE_SENTINEL:[0-9a-f]{32}/<sentinel>/g"; }
+  pins_of() { # pins_of <id> <kind>: its lines, the blank one between blocks dropped
+    awk -v id="$1" -v kind="$2]" '
+      /^\[/ { on = 0; blank = 0; n = split(substr($1, 2), l, ","); for (i = 1; i <= n; i++) if ($2 == kind && (l[i] == id || l[i] == "*")) on = 1; next }
+      !on { next } blank { print ""; blank = 0 } /^$/ { blank = 1; next } { print }' "${PINS}"
+  }
+  held() { # held <id> <kind> <text>: what does nothing is pinned as `none`
+    local want
+    printf '%s %s\n* %s\n' "$1" "$2" "$2" >> "${tmp}/held"
+    want="$(pins_of "$1" "$2")"
+    # A set, and a lane's lines are in more blocks than one.
+    [[ "$2" != env ]] || want="$(LC_ALL=C sort <<<"${want}")"
+    is "$1: $2: as ${PINS##*/} has it (<)" "${want:-an entry for $1 and $2}" "${3:-none}"
+  }
+
+  : > "${tmp}/held"
+  ib render "${tmp}/rendered.yml" >/dev/null
+  while IFS= read -r batch; do
+    fresh
+    job="$(awk -v j="  batch-${batch}:" '/^  [a-z]/ { on = $0 == j } on && !/^ *(#|$)/' "${tmp}/rendered.yml")"
+    drive_env "$(sed "s/\${{ inputs[.]batch }}/${batch}/g" "${tmp}/workflow.yml" | sed '1,/^jobs:$/d' | grep -vE '^ *(#|$)')" > "${tmp}/new-env"
+    # The actions before the lanes, with their inputs; any of them could set the
+    # environment too. Which release of one is check_actions_pinned.sh's to hold.
+    held "${batch}" setup "$(cat "${tmp}"/steps/* | awk '/^      - / { on = 0 } /^(      - |        )uses: / { on = 1 } /^        (env|run|id|name|if): ?/ { on = 0 } on' \
+      | sed -E 's/ *#.*//; s/^(      - |        )uses: ([^@]+)@.*/\2/; s/^        with:$//; s/^          /  /; /^$/d')"
+    fresh
+    quiet ib configure "${batch}"
+    quiet ib prebuild "${batch}"
+    held "${batch}" build "$(calls '^(prebuild-|lipo )' | plain)"
+    held "${batch}" stops "$(stop_cmds)"
+    held "${batch}" scripts "$({ echo "${job}"; declare -f collect; } | grep -oE '(tooling|scripts)/[a-z0-9/_-]+[.](sh|dart)' | LC_ALL=C sort -u)"
+
+    env_in=()
+    while IFS= read -r got; do env_in+=("${got}"); done < "${tmp}/new-env"
+    while IFS= read -r id; do
+      got="$(step "name: Lane [0-9]+ — ${id}\n")"
+      held "${id}" caps "attempt $(number "${got}" timeout_minutes) min, $(number "${got}" max_attempts) attempts, step $(number "${got}" timeout-minutes) min, job $(number "${job}" timeout-minutes) min"
+      fresh
+      BARE=1 says "${id}: one attempt, green" 0 "${id}: pass" slot "${id}" "HAVEN_LANE=${id}" "${env_in[@]}"
+      # The names a shell sets, and those of the test.
+      held "${id}" env "$(grep -vE '^(_|HOME|SHLVL|PWD|OLDPWD|PATH|RUNNER_TEMP|GITHUB_STEP_SUMMARY|FAKE[A-Z_]*|HAVEN_(BATCH|LANE|IOS_SIM_STATE_DIR|IOS_RETRY_STATE_DIR))=' "${tmp}/drive-env" | plain | LC_ALL=C sort)"
+      held "${id}" drive "$(calls '^(start|rotate|run)-' | plain)"
+      held "${id}" oracles "$(calls '^check-' | plain)"
+      held "${id}" logs "$(calls '^log show' | sed -E 's/^log show --archive [^ ]+ (--start [^ ]+ [^ ]+ )?//' | LC_ALL=C sort -u; sed -nE 's/^readonly (SIM_LOG_[A-Z]+_CAP_BYTES=)/\1/p' "${BATCH_DIR}/ios-batch.sh")"
+      held "${id}" sinks "$(calls '^scan-logs' | grep -oE '(ios|drive|relay|proxy|diag)=/[^ )]+' \
+        | awk -F= '{ n = split($2, p, ","); for (i = 1; i <= n; i++) { sub(/.*\//, "", p[i]); print $1 "=" p[i] } }' | LC_ALL=C sort -u)"
+      held "${id}" files "$(ls "${tmp}/rt/lanes/${id}")"
+    done < <(lanes_of "${batch}")
+  done < <(jq -r '.ios_batches[].id' "${MANIFEST}")
+  is "every block of ${PINS##*/} is held to a lane or a batch" "" \
+    "$(sed -nE 's/^\[([^ ]+) ([a-z]+)\]$/\1 \2/p' "${PINS}" | awk '{ n = split($1, l, ","); for (i = 1; i <= n; i++) print l[i], $2 }' | grep -vxF -f "${tmp}/held" || true)$(grep '^\[' "${PINS}" | grep -vE '^\[[^ ]+ [a-z]+\]$' || true)"
 }
 
 # compare_with_old_jobs — each lane against its step of the workflow it runs
