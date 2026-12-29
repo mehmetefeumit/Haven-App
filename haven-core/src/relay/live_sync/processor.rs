@@ -587,6 +587,10 @@ pub enum BacklogOutcome {
 /// itself: what a drive answers when a relay it wanted was not free.
 const DRIVE_TIMER_FLOOR_MS: u64 = BUSY_RETRY_MS;
 
+/// The least it sleeps before a drive it wakes for an invitation's copy: MDK's
+/// maintenance names one time for all it has to do, down to a second.
+const COPY_TIMER_FLOOR_MS: u64 = 60_000;
+
 /// One REQ's held events, each with the routing id it came under.
 pub(super) type StoredBatch = Vec<(Vec<u8>, Event)>;
 
@@ -784,8 +788,9 @@ pub struct EngineProcessor {
     /// How long after the last drive there is next something to do for a
     /// stored record, as that drive reported it. Relative, and never logged.
     drive_retry_after_ms: Mutex<Option<u64>>,
-    /// The instant, on the driver's clock, at which the last drive's hint
-    /// falls due: what the session's drive task sleeps to.
+    /// The instant, on the driver's clock, at which the last drive's hint, or
+    /// MDK's maintenance while an invitation's copy is owed, falls
+    /// due: what the session's drive task sleeps to.
     drive_due_at_ms: Mutex<Option<u64>>,
     /// When, on the driver's clock, a network return last made the relays a
     /// stored fanout still owes due again ([`Self::network_back`]).
@@ -1980,9 +1985,13 @@ impl EngineProcessor {
         woken.is_ok()
     }
 
-    /// Completes when a drive has been asked for.
+    /// Completes when a drive has been asked for, here or by a change made
+    /// outside the session that left an invitation owed to a relay.
     pub(super) async fn drive_requested(&self) {
-        self.drive_wanted.notified().await;
+        tokio::select! {
+            () = self.drive_wanted.notified() => {}
+            () = self.circle.copy_left_owed() => {}
+        }
     }
 
     /// Advances every circle the session holds, in one hold of the mode the
@@ -2028,6 +2037,7 @@ impl EngineProcessor {
         // ends the pass before its hold begins, and the wait is no call that
         // may send.
         let mut sending = None;
+        let mut copy_wait_ms = None;
         let (owed, cut, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
             self.circle.recover_open_outputs().await;
             let Ok(mut drive) = host
@@ -2054,6 +2064,11 @@ impl EngineProcessor {
                     owed.absorb_account_effects(effects);
                 }
                 self.circle.after_maintenance();
+                // The maintenance is what sends the copies, so its own time is
+                // the wake; for nothing else it owes (tracker T-SCHEDULER).
+                if self.circle.owes_invitation_copy() {
+                    copy_wait_ms = drive.maintenance_wait_ms(state);
+                }
             }
             drop(sending);
             let (retry, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
@@ -2099,15 +2114,15 @@ impl EngineProcessor {
             || owed.fanout.iter().any(|sent| sent.outstanding_targets > 0);
         let wait_ms = retry_after_ms
             .filter(|wait| *wait > 0)
-            .or_else(|| still_owed.then_some(0));
+            .or_else(|| still_owed.then_some(0))
+            .map(|wait| wait.max(DRIVE_TIMER_FLOOR_MS));
+        let copy_ms = copy_wait_ms.map(|wait| wait.max(COPY_TIMER_FLOOR_MS));
+        let wait_ms = wait_ms.into_iter().chain(copy_ms).min();
         *self
             .drive_due_at_ms
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = wait_ms.map(|wait| {
-            clock
-                .now_ms()
-                .saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))
-        });
+            .unwrap_or_else(PoisonError::into_inner) =
+            wait_ms.map(|wait| clock.now_ms().saturating_add(wait));
         // The circles the deadline kept this pass from have no hint here, and
         // MDK makes what is queued behind a commit only once it is taken. No
         // other end of a pass asks: what it held back or left unsent would
@@ -2311,7 +2326,8 @@ impl EngineProcessor {
     }
 
     /// Completes when the last drive's own hint falls due on the driver's
-    /// clock: a stored fanout it left waiting may be sent again. A hint
+    /// clock: a stored fanout, or an invitation's copy, it left waiting may
+    /// be sent again. A hint
     /// completes it once. Never completes while there is no such hint, or in
     /// a lifecycle that does not drive.
     ///

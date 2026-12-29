@@ -2,7 +2,7 @@
 //! through the live plane's own calls. The session's and the engine's clocks
 //! move only when a test moves them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,13 +19,14 @@ use marmot_session::MonotonicClock;
 use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
 
 use super::{CircleSpec, EngineProcessor, EventBus, LiveDriver, LiveSyncCore, StopOutcome};
-use crate::circle::{CircleManager, DriveHold, RepairOutcome};
+use crate::circle::{CircleConfig, CircleManager, DriveHold, MemberKeyPackage, RepairOutcome};
 use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
 use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
 use crate::nostr::mls::{accept_welcome, ready_to_publish, send_location};
 use crate::relay::fanout::{
     EvolutionStatus, FanoutClock, LeaveStatus, LocationSeal, Publishing, SendHeld,
 };
+use crate::relay::maintenance::build_kp_maintenance_events;
 use crate::relay::retick::next_receive_retick;
 use crate::relay::runtime_transport::{CircleRoute, DriveMode};
 use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
@@ -1864,4 +1865,138 @@ async fn a_joiners_refused_self_update_is_paced() {
         );
         assert!(offered[0].iter().all(|n| *n >= 5), "it is still tried");
     }
+}
+
+/// The inbox relays of someone this device invites: the first takes their
+/// Welcome, and says so only once the second was sent it.
+struct Inboxes {
+    first: ScriptedRelay,
+    second: ScriptedRelay,
+    /// Whether the second relay takes what it is sent; till then it is silent
+    /// once, then hangs up each time.
+    second_takes: Arc<AtomicBool>,
+}
+
+impl Inboxes {
+    fn new() -> Self {
+        let (first, second) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (reached, was_reached) = tokio::sync::watch::channel(false);
+        first.on_publish(move |_| Verdict::HoldThen(was_reached.clone(), Box::new(Verdict::Keep)));
+        let second_takes = Arc::new(AtomicBool::new(false));
+        let takes = Arc::clone(&second_takes);
+        second.on_publish(move |_| {
+            let asked_before = reached.send_replace(true);
+            match (takes.load(Ordering::SeqCst), asked_before) {
+                (true, _) => Verdict::Keep,
+                (false, false) => Verdict::Frames(Vec::new()),
+                (false, true) => Verdict::HangUp,
+            }
+        });
+        Self {
+            first,
+            second,
+            second_takes,
+        }
+    }
+}
+
+/// A founder's device in front of its user, with nothing of its own left to
+/// do, that has just invited someone on `inboxes` to its circle, or
+/// `founding` a new one.
+async fn has_invited(inboxes: &Inboxes, founding: bool) -> Device {
+    let device = Device::new(true).await;
+    device.manager.keep_circle_for_test(&device.group, CIRCLE);
+    device.me.host.mark_caught_up(&device.group);
+    device.relays_answer(Answer::Takes);
+    let _own = key_package(&device.me, &ScriptedRelay::start()).await;
+    device.processor.set_background_burst(false);
+    device.processor.drive_due().await;
+    device.drives().await;
+    let parts = device.processor.for_test();
+    assert_eq!(parts.drive_due_in(), None, "premise: nothing is due");
+
+    let guest = device.time.party();
+    let packages = ["wss://packages.example.com".to_owned()];
+    let minted = build_kp_maintenance_events(&guest.host, &guest.keys, &packages, None, None);
+    let guest = vec![MemberKeyPackage {
+        key_package_event: minted.await.expect("a KeyPackage").event,
+        inbox_relays: [&inboxes.first, &inboxes.second]
+            .map(|r| r.url().to_owned())
+            .to_vec(),
+        nip65_relays: vec![],
+        nip65_write_relays: vec![],
+    }];
+    // One relay, so that the invite's own commit leaves no copy to send.
+    let config = CircleConfig::new("Other").with_relays([device.relays[0].relay.url()]);
+    let manager = &device.manager;
+    let create = |members: Vec<MemberKeyPackage>| async move {
+        let made = manager.create_circle_driven(&members, &config).await;
+        made.unwrap_or_else(|_| panic!("founded"))
+    };
+    let sent = if founding {
+        create(guest).await.outcome.welcomes_sent
+    } else {
+        let group = create(vec![]).await.circle.mls_group_id;
+        let made = manager.add_members_driven(&group, &guest).await;
+        made.unwrap_or_else(|_| panic!("invited")).welcomes_sent
+    };
+    assert_eq!(sent, 1, "premise: one relay took it");
+    assert_eq!(inboxes.second.offers(), 1, "premise: the other was silent");
+    device
+}
+
+/// An invitation one inbox relay of its invitee took and another did not is
+/// sent to that other, byte for byte, by what the session does by itself: the
+/// drive it wakes for at the time MDK names, or a minute after the invite where
+/// that is later. The relay that took it is not asked again, and once both have
+/// it nothing wakes the session any more.
+#[tokio::test]
+async fn an_invitation_reaches_the_inbox_relay_that_missed_it_with_no_other_wake() {
+    const FLOOR: Duration = Duration::from_mins(1);
+    for founding in [false, true] {
+        let inboxes = Inboxes::new();
+        let device = has_invited(&inboxes, founding).await;
+        inboxes.second_takes.store(true, Ordering::SeqCst);
+
+        device.drives_within(Duration::ZERO, 2).await;
+        let parts = device.processor.for_test();
+        let named = parts.drive_due_in().expect("nothing wakes the session");
+        let mdks = device
+            .me
+            .host
+            .maintenance_wait_ms(device.manager.receive_state());
+        let mdks = Duration::from_millis(mdks.await.expect("MDK owes a copy"));
+        assert!(mdks <= Duration::from_secs(30), "premise: MDK's first wait");
+        assert_eq!(named, mdks.max(FLOOR));
+        assert_eq!(inboxes.second.offers(), 1, "premise: not before it is due");
+
+        device.drives_within(FLOOR, 2).await;
+
+        let kept = inboxes.second.published();
+        assert!(matches!(kept[..], [_]), "the second relay has no copy");
+        assert_eq!(kept, inboxes.first.published());
+        assert_eq!(inboxes.first.offers(), 1, "asked again");
+        assert_eq!(parts.drive_due_in(), None, "woken for nothing");
+    }
+}
+
+/// An inbox relay that never takes the invitation is asked as seldom as MDK
+/// asks it, and the drives made for it stay few.
+#[tokio::test]
+async fn an_inbox_relay_that_never_takes_an_invitation_wakes_the_session_seldom() {
+    let inboxes = Inboxes::new();
+    let device = has_invited(&inboxes, false).await;
+    let mut hours = Vec::new();
+    for _ in 0..3 {
+        let before = inboxes.second.offers();
+        let drives = device.drives_within(Duration::from_hours(1), 60).await;
+        hours.push((drives, inboxes.second.offers() - before));
+        let left = Duration::from_hours(u64::try_from(hours.len()).expect("small"));
+        device.time.pass(left.saturating_sub(device.time.elapsed()));
+    }
+    // Most drives are the ten-minute checks MDK's one time counts too.
+    assert!(hours[0].0 <= 20 && hours[0].1 >= 5, "it is still asked");
+    assert!(hours[1..].iter().all(|(drives, _)| *drives <= 14));
+    assert!(hours[1..].iter().all(|(_, asked)| *asked <= 2));
+    assert_eq!(inboxes.first.offers(), 1, "asked again");
 }

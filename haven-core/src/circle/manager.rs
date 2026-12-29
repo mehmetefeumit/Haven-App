@@ -255,6 +255,9 @@ pub struct CircleManager {
     /// applied the change: the live session's follow waits on it
     /// ([`Self::routing_moved`]).
     routing_moved: tokio::sync::Notify,
+    /// Fired when a change made here left an invitation owed to an inbox
+    /// relay: the live session's drive waits on it ([`Self::copy_left_owed`]).
+    copy_left_owed: tokio::sync::Notify,
     /// A test's stand-in for a process killed between a commit and its
     /// persist: the next follow at the persist is not made.
     #[cfg(any(test, feature = "test-utils"))]
@@ -464,6 +467,7 @@ impl CircleManager {
             pending_welcomes: PendingWelcomeStore::new(),
             data_dir: data_dir.to_path_buf(),
             routing_moved: tokio::sync::Notify::new(),
+            copy_left_owed: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "test-utils"))]
             skip_next_follow: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1308,6 +1312,34 @@ impl CircleManager {
     /// for a waiter not yet waiting, never a queue of them.
     pub(crate) async fn routing_moved(&self) {
         self.routing_moved.notified().await;
+    }
+
+    /// Resolves once a change made here has left an invitation owed to an
+    /// inbox relay of its invitee, held for a waiter as
+    /// [`Self::routing_moved`] is.
+    pub(crate) async fn copy_left_owed(&self) {
+        self.copy_left_owed.notified().await;
+    }
+
+    /// Wakes the live session's drive when an invitation is still owed to an
+    /// inbox relay: the hold that made it was not the session's own, so
+    /// nothing else has it read when MDK sends the copy.
+    fn wake_for_owed_copy(&self) {
+        if self.owes_invitation_copy() {
+            self.copy_left_owed.notify_one();
+        }
+    }
+
+    /// Whether MDK still has an inbox relay to send an invitation to: of what
+    /// Haven sends, only invitations stay in these records.
+    pub(crate) fn owes_invitation_copy(&self) -> bool {
+        use cgka_traits::maintenance::TransportFanoutAttemptState::{AttemptedFailed, Unattempted};
+        use cgka_traits::storage::MaintenanceStorage as _;
+        let records = self.host.store().list_transport_fanout_schedules();
+        records.unwrap_or_default().iter().any(|record| {
+            let mut targets = record.targets.iter();
+            targets.any(|target| matches!(target.state, AttemptedFailed | Unattempted))
+        })
     }
 
     /// Where `mls_group_id`'s traffic of an epoch that can still be fetched
@@ -5291,6 +5323,7 @@ impl CircleManager {
             .create_circle(&mut d, request, inboxes, &record_relays, &before_publish)
             .await?;
         drop(d);
+        self.wake_for_owed_copy();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
         // As stored, where the row can be read back: its name is sanitized.
@@ -5315,6 +5348,7 @@ impl CircleManager {
         group: &GroupId,
         made: Result<EvolutionOutcome>,
     ) -> Result<EvolutionOutcome> {
+        self.wake_for_owed_copy();
         if let Ok(outcome) = &made {
             self.resync_updated_circles(&outcome.replayed);
             if let Err(e) = self.resync_circle_relays_from_mdk(group) {
@@ -6154,6 +6188,7 @@ impl CircleManager {
             .reinvite(&lookup, now_ms)
             .await
             .unwrap_or_default();
+        self.wake_for_owed_copy();
         self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
             .await;
         Ok(ForegroundDrive {
@@ -17102,6 +17137,40 @@ mod receive_tests {
             .drive_foreground(now_ms)
             .await
             .expect("driven");
+    }
+
+    /// An invitation one inbox relay of its invitee took and another did not
+    /// is sent to that other, byte for byte, by the first drive the app makes
+    /// once it is opened again, and the relay that took it is not asked again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_reaches_the_inbox_relay_that_missed_it_after_a_restart() {
+        use futures::FutureExt as _;
+        let (alice, _bob, _relay, group) = pair().await;
+        let (first, second) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (reached, was_reached) = tokio::sync::watch::channel(false);
+        first.on_publish(move |_| Verdict::HoldThen(was_reached.clone(), Box::new(Verdict::Keep)));
+        second.on_publish(move |_| {
+            reached.send_replace(true);
+            Verdict::Frames(Vec::new())
+        });
+        let carol = device();
+        let inbox = vec![endpoint(&first), endpoint(&second)];
+        let invitee = (carol.id(), package_of(&carol).await, inbox);
+        let made = alice.manager.add_with(&group, vec![invitee]).await;
+        assert_eq!(made.expect("invited").welcomes_sent, 1, "premise");
+        assert_eq!(second.offers(), 1, "premise: it was silent");
+
+        let alice = restarted(alice);
+        driven(&alice, NOW_MS).await;
+        let woken = alice.manager.copy_left_owed().now_or_never();
+        assert!(woken.is_some(), "the live session is not told of the copy");
+        second.on_publish(|_| Verdict::Keep);
+        alice.to(now_secs() + 60);
+        driven(&alice, NOW_MS).await;
+
+        assert_eq!(wraps(&second).len(), 1, "the second relay has no copy");
+        assert_eq!(wraps(&second), wraps(&first));
+        assert_eq!(first.offers(), 1, "asked again");
     }
 
     /// An invitation accepted while a leave of its circle is pending ends
