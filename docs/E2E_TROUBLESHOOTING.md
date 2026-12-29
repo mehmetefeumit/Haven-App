@@ -3206,29 +3206,54 @@ Each question may take 120 s, and it asks again until an answer takes at most
 45 s or 415 s have passed. Each line `Xcode build settings: exit 0 after N s
 (host load …)`, or `… no answer in N s …`, is one question.
 
-The words are those of `flutter build ios --simulator`, and for that command the
-wait is shown to help. It is not shown to cover `flutter test -d <udid>`, which
-names the simulator as the destination. In the first Mac run with it
-(52233607283), the first build after the wait spent these seconds outside
-Xcode's own step, counted from Flutter's notice about Swift Package Manager:
+The wait makes the message rarer and does not rule it out. In four Mac runs with
+it (52233607283, 52411703706, 52456968957, 52458163552) the first build after it
+spent these seconds outside Xcode's own step, counted from Flutter's notice
+about Swift Package Manager:
 
 | First build after the wait | Seconds |
 |---|---|
-| `flutter build ios --simulator`, six jobs | 14, 15, 16, 22, 22, 31 |
-| `flutter test -d <udid>`, three jobs | 19 (core live), 86 (core poll), 145 (profile) |
+| `flutter build ios --simulator`, 18 jobs | 9, 14, 15, 16, 18, 18, 19, 22, 22, 22, 23, 23, 26, 31, 36, 59, 73, 112 |
+| `flutter test -d <udid>`, nine jobs | 15, 15, 19, 20, 76, 86, 94, 145, and one that lost both tries |
+| Any later build of the last three runs' jobs, 27 | 29 at most |
 
-The two slow ones came right after answers of 10 and 15 s. The logs do not say
-what that time went to.
+The one that lost both (e2e_profile_ios, job 162287550220 of run 52458163552,
+2026-12-29): in the boot step Xcode gave no answer in 120 s, then answered after
+61 s and after 14 s, at a 1-minute host load of 626, 666 and 576. The `flutter
+test` after it was at its Swift Package Manager notice at 07:29:28 and gave up at
+07:31:34, so everything before the simulator query, `-list` included, took 6 s
+and the two tries the rest. No test had started.
+
+Nothing the wait can see would have told that job from the ones that passed. The
+builds of 73, 76, 86, 94, 112 and 145 s followed answers of 10 to 15 s too; the
+load at the last answer was 422 to 753 in the 17 jobs of the last three runs that
+passed; and the build began no sooner after the boot than theirs. So no longer
+wait or stricter answer is supported by what was measured. What Xcode does in the
+time, the logs do not say. `flutter test -d` names the simulator as the
+destination where the wait's question and `flutter build` name any, and it was
+over 60 s in five jobs of nine against two of 18, but its later builds were as
+quick as any other's.
+
+**So the batches do not ask under Flutter's limit while the host is slow**
+(since 2026-12-29). `e2e-ios-batches.yml` configures the app before the boot,
+where that query took 22 s at most in 259 builds. After the boot it makes the
+cold build with `xcodebuild` itself (`prebuild-ios-app.sh --build-only`), which
+nothing cuts short but the step's cap. Flutter asks next in the first lane, with
+a whole build done since the boot: the row "second after the boot" above, and 24 s
+at most in the 11 such builds that the last three runs' batches made. The batches
+therefore boot with `no-flutter-build` and do not wait. The old jobs still do,
+and can still end in this message.
 
 | Line | Means | Do |
 |---|---|---|
 | `::warning::Xcode has not answered the build settings query once in 415 s …` | not one answer; the job goes on, since Flutter's own two tries may still succeed | if the job then ends in Flutter's message: the runner was overloaded, re-run it |
 | `::warning::Xcode answers the build settings query, but not yet within 45 s …` | answers, all of them slow; the job goes on | nothing, unless Flutter then loses its two tries |
 | `::warning::Xcode refused the build settings query (exit N) …` | the query itself is wrong, so the wait shows nothing | on every run after a Flutter or Xcode change: compare the arguments with `getBuildSettings` in flutter_tools' `xcodeproj.dart` |
-| `No Xcode build settings have been found`, and no warning in the boot step | Flutter lost both tries although the wait had passed | re-run the job, and record both steps' figures here: a quick answer in the boot step was not enough |
+| `No Xcode build settings have been found`, and no warning in the boot step, in an old job | Flutter lost both tries although the wait had passed, as above | re-run the job |
+| the same in a batch | a query after a whole build was too slow, or a lane's simulator had to be booted again just before it | re-run the job, and record both steps' figures here |
 
-The launch gate does not wait (`no-flutter-build`): what it builds after the
-boot it builds with its own `xcodebuild`, which has no such limit.
+The launch gate does not wait either: what it builds after the boot it builds
+with its own `xcodebuild`.
 
 ## Known coverage gaps
 
