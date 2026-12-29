@@ -1,7 +1,7 @@
-# RED DRILL (never merged). Runs every iOS lane on both of its paths, the old
-# workflow and the batch, over a tree broken on purpose
-# (docs/CI_RESTRUCTURE_PLAN.md, Appendix C.6). Every lane must go red on both.
-# 17 Mac jobs. Nothing they run comes from another job, so no Linux job runs.
+# RED DRILL (never merged). Runs the core lanes on both of their paths, the old
+# workflow and the batch, over a tree whose oracles' inputs are broken on purpose
+# (docs/CI_RESTRUCTURE_PLAN.md, Appendix C.6). Every drive must pass and both of
+# the flow's lanes go red after it, on both paths. 3 Mac jobs.
 name: iOS red drill
 
 on:
@@ -27,30 +27,6 @@ jobs:
     with:
       live_sync: true
 
-  e2e-ios-real-gps:
-    name: E2E Real GPS (iOS)
-    uses: ./.github/workflows/e2e-ios-real-gps.yml
-
-  e2e-ios-auth-tier:
-    name: E2E iOS Auth Tier (When In Use vs Always)
-    uses: ./.github/workflows/e2e-ios-auth-tier.yml
-
-  e2e-ios-background-publish:
-    name: E2E iOS Background Publish
-    uses: ./.github/workflows/e2e-ios-background-publish.yml
-
-  e2e-profile:
-    name: E2E Public Profile (iOS)
-    uses: ./.github/workflows/e2e-profile.yml
-
-  cross-compile:
-    name: Cross-Platform Compile
-    uses: ./.github/workflows/cross-check.yml
-
-  build:
-    name: Debug Builds
-    uses: ./.github/workflows/build-check.yml
-
   # Their replacements.
   e2e-ios-core:
     name: E2E iOS (core batch)
@@ -58,42 +34,3 @@ jobs:
     with:
       batch: ios-core
       job_cap: 357
-
-  e2e-ios-location:
-    name: E2E iOS (location batch)
-    uses: ./.github/workflows/e2e-ios-batches.yml
-    with:
-      batch: ios-location
-      job_cap: 322
-
-  e2e-ios-profile:
-    name: E2E iOS (profile batch)
-    uses: ./.github/workflows/e2e-ios-batches.yml
-    with:
-      batch: ios-profile
-      job_cap: 237
-
-  e2e-ios-bgp-when-in-use-live-sync:
-    name: E2E iOS (background publish batch, while-using, live-sync)
-    uses: ./.github/workflows/e2e-ios-batches.yml
-    with:
-      batch: ios-bgp-when-in-use-live-sync
-      job_cap: 297
-
-  e2e-ios-bgp-always-live-sync:
-    name: E2E iOS (background publish batch, always, live-sync)
-    uses: ./.github/workflows/e2e-ios-batches.yml
-    with:
-      batch: ios-bgp-always-live-sync
-      job_cap: 297
-
-  e2e-ios-bgp-when-in-use-poll:
-    name: E2E iOS (background publish batch, while-using, poll)
-    uses: ./.github/workflows/e2e-ios-batches.yml
-    with:
-      batch: ios-bgp-when-in-use-poll
-      job_cap: 291
-
-  ios-build:
-    name: iOS Build
-    uses: ./.github/workflows/ios-build.yml

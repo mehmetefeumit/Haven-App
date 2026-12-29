@@ -147,6 +147,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert' show jsonEncode;
+import 'dart:io' show WebSocket;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart'
@@ -236,6 +237,7 @@ import '_lib/test_relay.dart'
     show
         TestRelay,
         TestRelayEvent,
+        defaultStrfryUrl,
         gatedInboxConfigured,
         locationRelayUrl,
         wireRecorderDeclared;
@@ -1764,11 +1766,8 @@ void main() {
       }
     });
 
-    // RED DRILL (never merged): on the poll path the end marker names no
-    // registered scenario.
     _scenarioTestWidgets(
-      '${liveSyncEnabled ? 'INV-ui' : 'INV-drilled'} — a fresh install with no '
-      'circle is invited, sees the '
+      'INV-ui — a fresh install with no circle is invited, sees the '
       'invitation on its Invitations page and joins through it',
       (tester, generation) async {
         // seedOffset decouples this Bob from every other scenario's on the
@@ -3383,6 +3382,34 @@ void main() {
       // Skipping them cannot soften a WIRED lane: a journal with no sentinel
       // is META-FLOOR at every host oracle, never a pass.
       if (wireRecorderDeclared) {
+        // RED DRILL (never merged): a kind Haven never publishes, on a
+        // connection that is not the harness's. The recorder journals the
+        // frame before the relay refuses it, and the reply waited for here
+        // orders it before the sentinel.
+        if (!liveSyncEnabled) {
+          final drill = await WebSocket.connect(defaultStrfryUrl);
+          drill.add(
+            jsonEncode(<Object>[
+              'EVENT',
+              <String, Object>{
+                'id': '0' * 64,
+                'pubkey': '0' * 64,
+                'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                'kind': 10063,
+                'tags': <Object>[],
+                'content': '',
+                'sig': '0' * 128,
+              },
+            ]),
+          );
+          try {
+            await drill.first.timeout(const Duration(seconds: 20));
+          } on Object catch (_) {
+            // A relay that hangs up instead has read the frame too.
+          }
+          unawaited(drill.close());
+        }
+
         // The marker is INTERCEPTED by the proxy and never forwarded
         // upstream, so emitting it on the probe socket perturbs nothing on
         // the relay. Any connection will do: `wire_seq` is monotonic across

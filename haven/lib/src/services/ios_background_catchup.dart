@@ -146,8 +146,7 @@ Future<void> writeCatchupEnabledMirror() async {
   if (!Platform.isIOS) return;
   try {
     final prefs = await SharedPreferences.getInstance();
-    // RED DRILL (never merged): the mirror tells Swift the opposite.
-    await prefs.setBool(_kBgCatchupEnabledMirrorKey, !backgroundCatchupEnabled);
+    await prefs.setBool(_kBgCatchupEnabledMirrorKey, backgroundCatchupEnabled);
   } on Object catch (e) {
     // Non-fatal: the Swift side defaults to false when the key is absent,
     // so a failure here keeps the native side safely inert.

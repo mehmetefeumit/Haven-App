@@ -1740,4 +1740,16 @@ fi
 
 # Passed — leave no verdict behind for a later step or a re-run to trip over.
 ios_retry_clear "${VERDICT_FILE}"
+# RED DRILL (never merged): the drive has passed, and what its oracles read is
+# broken. On the live path the journal loses its second half, and the sentinel
+# with it; on the poll path the plane checker is gone, until the recorder's next
+# start builds it again.
+if [[ "${SCENARIO_FILE}" == */e2e_combined.dart ]]; then
+  if [[ "${LIVE_SYNC}" == true ]]; then
+    head -n "$(( $(wc -l < /tmp/haven-wire-journal.ndjson) / 2 ))" /tmp/haven-wire-journal.ndjson >/tmp/haven-wire-journal.cut
+    mv /tmp/haven-wire-journal.cut /tmp/haven-wire-journal.ndjson
+  else
+    rm -f "${SCRIPT_DIR}/../local-relay/target/release/haven-wire-planes"
+  fi
+fi
 echo "iOS E2E — PASSED"
