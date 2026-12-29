@@ -9,9 +9,9 @@
 # The wrapper (`tooling/e2e/ci/scan-logs.sh`: the key-material floor AND the
 # runtime identifier scanner, delete-on-leak, fail-closed) is only a guarantee
 # where it RUNS. Until Phase 0c it ran in one lane; the other sixteen scanned
-# with the bare floor, and two uploaded files no scanner had read
-# (`e2e-ios.yml`'s proxy log and wire summary — `logs=(…)` and `path:` were two
-# hand-kept lists that had already drifted by two entries). Nothing owned the
+# with the bare floor, and two uploaded files no scanner had read (the iOS core
+# lane's proxy log and wire summary — `logs=(…)` and `path:` were two hand-kept
+# lists that had already drifted by two entries). Nothing owned the
 # question "does every capture reach the wrapper?", so the answer decayed
 # silently. This guard owns it. The runtime scanner's own contract is the
 # crate's tests; the wrapper's is its `--self-test`; the runners' gate wiring
@@ -223,16 +223,14 @@ declare -A RULES_ONLY_SCRIPTS=(
 readonly RUST_TEST_SINK_RE='--sink[[:space:]]+rust-test='
 readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage' 'coverage.yml:rust-builder-coverage')
 
-# Every capturing job, counted by hand 2026-12-28, when the last Android lane
-# workflow went: 40 before, less the 14 jobs of the lanes that are rows of
-# tooling/e2e/lanes.json now, which (k) holds instead. The 26 are the five iOS
-# lanes, the six iOS batches that run beside them, the three launch gates,
-# rust-check's six cargo jobs, coverage's three and soak-core's three. Ten
+# Every capturing job, counted by hand 2026-12-29, when the last iOS lane
+# workflow went: 26 before, less the five old iOS lanes, whose batches are among
+# the 21. Those are the six iOS batches, the three launch gates, rust-check's six cargo jobs, coverage's three and soak-core's three. Ten
 # tee'd transcripts since 2026-11-28 (rust-check's six cargo jobs,
 # haven-core-suite among them, coverage's two `cargo llvm-cov` runs and its
 # two flutter runs) — one fewer is a scan that stopped, which is a decision to
 # record here rather than to absorb.
-readonly MIN_CAPTURING_JOBS=26
+readonly MIN_CAPTURING_JOBS=21
 readonly MIN_TEE_CAPTURES=10
 
 # The gated runners: every `run-*.sh` that sources logscan-gate.sh, paired

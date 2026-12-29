@@ -21,8 +21,7 @@
 # malformed key, or readings that disagree.
 #
 # It runs on the archive before TestFlight (release-build.yml), on the launch
-# gate's simulator app (launch-gate-ios.yml) and on the device build of
-# build-check.yml and ios-build.yml.
+# gate's simulator app (launch-gate-ios.yml) and on ios-build.yml's device build.
 #
 # Usage:
 #   check_ios_app_sdk.sh [--simulator] <Runner.app>

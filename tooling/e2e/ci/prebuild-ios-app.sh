@@ -4,14 +4,13 @@
 #
 # Usage: HAVEN_LIVE_SYNC=<true|false> prebuild-ios-app.sh [--config-only | --build-only] <scenario path relative to haven/>
 #
-# A job that builds after the boot (e2e-ios-batches.yml) runs the two halves
-# apart, one on each side of it: boot-ios-sim.sh asks Xcode about the
-# configured project.
+# A batch (e2e-ios-batches.yml) runs the two halves apart, one on each side of
+# the boot: boot-ios-sim.sh asks Xcode about the configured project.
 #
 # The pod builds the Rust staticlib with thin LTO in debug too
 # (haven/rust_builder/ios/rust_lib_haven.podspec: -force_load needs it). Since
 # then a cold simulator build inside the attempt, with the simulator resident,
-# has taken 900-1650 s; build-check.yml's cold debug build of the same crate
+# has taken 900-1650 s; ios-build.yml's cold debug build of the same crate
 # graph, for the device and with no simulator, takes 333-468 s. In CI run
 # 41492770461 a 1492 s build left e2e_profile_ios 52 s of its 30-minute attempt:
 # the timeout killed a healthy app before its first test, the retry gate rightly

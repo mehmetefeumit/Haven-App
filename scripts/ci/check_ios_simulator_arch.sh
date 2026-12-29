@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # CI guard: exactly one iOS simulator lane builds the app for x86_64 beside
-# arm64, and it proves that it did. Until the lane's old workflow is deleted
-# that lane is two jobs, the old one and its batch.
+# arm64, and it proves that it did.
 #
 # Left alone, a simulator build compiles the whole Rust core twice, the second
 # time for an x86_64 slice no runner executes: 344 s of a 925 s cold build
@@ -16,10 +15,10 @@
 #   A1  every job that builds for a simulator, or boots one, either sets
 #       `FLUTTER_XCODE_ARCHS: arm64` in its own env, or makes every build of
 #       the app with an xcodebuild that says ARCHS=arm64 (the launch gate)
-#   A2  each profile job exists and sets no such variable
+#   A2  the profile batch exists and sets no such variable
 #   A3  no workflow names a FLUTTER_XCODE_ variable anywhere else, or with
 #       another value: an empty one would reach Xcode as `ARCHS=`
-#   A4  each profile job runs the step below, word for word, after its pre-build
+#   A4  the profile batch runs the step below, word for word, after its pre-build
 #       and before its drive, whose own build narrows the app
 #
 # The iOS batches are judged as they run, one job per batch
@@ -38,8 +37,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/ci/lib/lane_render.sh
 source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
 
-readonly BOTH_ARCHS='e2e-profile.yml e2e_profile_ios
-e2e-ios-batches.yml batch-ios-profile'
+readonly BATCHES=e2e-ios-batches.yml
+readonly BOTH_ARCHS=batch-ios-profile
 readonly STEP='      - name: Check that both simulator architectures were built
         run: |
           app=haven/build/ios/iphonesimulator/Runner.app
@@ -103,26 +102,24 @@ check() {
   while read -r file job how; do
     if [[ "${how}" == stray ]]; then
       err "A3 ${file} names a FLUTTER_XCODE_ variable that is not 'FLUTTER_XCODE_ARCHS: arm64' in the env of a job that builds for a simulator"
-    elif grep -qxF "${file} ${job}" <<<"${BOTH_ARCHS}"; then
+    elif [[ "${file} ${job}" == "${BATCHES} ${BOTH_ARCHS}" ]]; then
       [[ "${how}" == both ]] || err "A2 ${job} of ${file} builds arm64 alone: it is the lane that compiles x86_64-apple-ios"
     elif [[ "${how}" == both ]]; then
       err "A1 ${job} of ${file} builds for a simulator without 'FLUTTER_XCODE_ARCHS: arm64' in its env, so it compiles the Rust core for x86_64 too"
     fi
   done <<<"${rows}"
-  while read -r file job; do
-    if ! grep -q "^${file} ${job} " <<<"${rows}"; then
-      err "A2 no simulator job '${job}' in ${file}: name the lane that compiles x86_64-apple-ios here"
-    elif ! step_held "$1/${file}" "${job}"; then
-      err "A4 ${job} of ${file} must run this step, word for word, between its pre-build and its drive:"
-      printf '%s\n' "${STEP}" >&2
-    fi
-  done <<<"${BOTH_ARCHS}"
+  if ! grep -q "^${BATCHES} ${BOTH_ARCHS} " <<<"${rows}"; then
+    err "A2 no simulator job '${BOTH_ARCHS}' in ${BATCHES}: name the lane that compiles x86_64-apple-ios here"
+  elif ! step_held "$1/${BATCHES}" "${BOTH_ARCHS}"; then
+    err "A4 ${BOTH_ARCHS} of ${BATCHES} must run this step, word for word, between its pre-build and its drive:"
+    printf '%s\n' "${STEP}" >&2
+  fi
   return "${fail}"
 }
 
 self_test() {
   local tmp="$1" cases=0 failures=0 name rule file mutation got
-  readonly CASES=30
+  readonly CASES=22
   lane_render_workflows "${REPO_ROOT}" "${tmp}/tree" || return 2
   result() { # <name> <0 when as wanted>
     cases=$(( cases + 1 ))
@@ -146,31 +143,23 @@ self_test() {
     [[ "$(grep -oE '^FAIL A[0-9]' "${tmp}/err" | sort -u)" == "FAIL ${rule}" ]] || got=1
     result "${name} breaks ${rule} alone" "${got}"
   done <<'ROWS'
-the core lanes without the variable|A1|e2e-ios.yml|!/FLUTTER_XCODE_ARCHS/
-the auth-tier lane without it|A1|e2e-ios-auth-tier.yml|!/FLUTTER_XCODE_ARCHS/
-the real-GPS lane without it|A1|e2e-ios-real-gps.yml|!/FLUTTER_XCODE_ARCHS/
-the background-publish lane without it|A1|e2e-ios-background-publish.yml|!/FLUTTER_XCODE_ARCHS/
 a batch without it|A1|e2e-ios-batches.yml|!/FLUTTER_XCODE_ARCHS/
-a variable in a comment only|A1|e2e-ios.yml|{ sub(/      FLUTTER_XCODE_ARCHS/, "      # FLUTTER_XCODE_ARCHS"); print }
+a variable in a comment only|A1|e2e-ios-batches.yml|{ sub(/      FLUTTER_XCODE_ARCHS/, "      # FLUTTER_XCODE_ARCHS"); print }
 a candidate of the launch gate built for both|A1|launch-gate-ios.yml|{ if (!n && sub(/ARCHS=arm64 /, "")) n = 1; print }
 an XCTest bundle of the launch gate built for both|A1|launch-gate-ios.yml|/ARCHS=arm64 / && n++ == 1 { sub(/ARCHS=arm64 /, "") } { print }
 a Flutter build in the launch gate|A1|launch-gate-ios.yml|{ print; if (/^    steps:/) print "      - run: flutter build ios --simulator --debug" }
-the profile lane with the variable|A2|e2e-profile.yml|{ print; if (/^  e2e_profile_ios:/) on = 1; if (on && /^    env:/) print "      FLUTTER_XCODE_ARCHS: arm64" }
-no profile job|A2|e2e-profile.yml|/^  e2e_profile_ios:/ { exit } { print }
 the profile batch with the variable|A2|e2e-ios-batches.yml|{ print; if (/HAVEN_BATCH: ios-profile$/) print "      FLUTTER_XCODE_ARCHS: arm64" }
 no profile batch|A2|e2e-ios-batches.yml|/^  batch-/ { off = /^  batch-ios-profile:/ } !off
-an empty value|A3|e2e-ios.yml|{ print; if (/^      FLUTTER_XCODE_ARCHS/) print "      FLUTTER_XCODE_ARCHS: \"\"" }
-another architecture beside arm64|A3|e2e-ios.yml|{ print; if (/^      FLUTTER_XCODE_ARCHS/) print "      FLUTTER_XCODE_ARCHS: arm64 x86_64" }
+an empty value|A3|e2e-ios-batches.yml|{ print; if (/^      FLUTTER_XCODE_ARCHS/) print "      FLUTTER_XCODE_ARCHS: \"\"" }
+another architecture beside arm64|A3|e2e-ios-batches.yml|{ print; if (/^      FLUTTER_XCODE_ARCHS/) print "      FLUTTER_XCODE_ARCHS: arm64 x86_64" }
 a step that sets it again|A3|e2e-ios-batches.yml|{ print; if (/boot-ios-sim.sh/) print "        env:\n          FLUTTER_XCODE_ARCHS: arm64" }
-a step that sets it for the rest of the profile job|A3|e2e-profile.yml|{ print; if (/^  e2e_profile_ios:/) on = 1; if (on && /^    steps:/) print "      - run: echo FLUTTER_XCODE_ARCHS=arm64 >> \"${GITHUB_ENV}\"" }
+a step that sets it for the rest of the profile job|A3|e2e-ios-batches.yml|/^  batch-/ { on = /^  batch-ios-profile:/ } { print; if (on && /^    steps:/) print "      - run: echo FLUTTER_XCODE_ARCHS=arm64 >> \"${GITHUB_ENV}\"" }
 the variable in a job that builds for no simulator|A3|audit.yml|{ print; if (/^    runs-on:/ && !n++) print "    env:\n      FLUTTER_XCODE_ARCHS: arm64" }
-no architecture check|A4|e2e-profile.yml|/name: Check that both simulator/ { off = 1; next } off && /^      - / { off = 0 } !off
-a check that is allowed to fail|A4|e2e-profile.yml|{ print; if (/name: Check that both simulator/) print "        continue-on-error: true" }
-a check for arm64 alone|A4|e2e-profile.yml|{ sub(/ && "[$][{]archs[}]" == [*]" x86_64 "[*]/, ""); print }
-a check with no build before it|A4|e2e-profile.yml|{ sub(/prebuild-ios-app[.]sh/, "boot-ios-sim.sh"); print }
-a check after the drive|A4|e2e-profile.yml|{ print; if (/^  e2e_profile_ios:/) on = 1; if (on && /prebuild-ios-app[.]sh/) print "      - run: bash tooling/e2e/ci/run-ios-sim-scenario.sh x" }
-no architecture check in the batch|A4|e2e-ios-batches.yml|/name: Check that both simulator/ { off = 1; next } off && /^      - / { off = 0 } !off
-the batch's check before its cold build|A4|e2e-ios-batches.yml|/^  batch-/ { on = /^  batch-ios-profile:/ } on && /prebuild-ios-app[.]sh/ && !/config-only/ { sub(/prebuild-ios-app[.]sh/, "boot-ios-sim.sh") } { print }
+a check that is allowed to fail|A4|e2e-ios-batches.yml|{ print; if (/name: Check that both simulator/) print "        continue-on-error: true" }
+a check for arm64 alone|A4|e2e-ios-batches.yml|{ sub(/ && "[$][{]archs[}]" == [*]" x86_64 "[*]/, ""); print }
+a check after the drive|A4|e2e-ios-batches.yml|/^  batch-/ { on = /^  batch-ios-profile:/ } { print; if (on && /prebuild-ios-app[.]sh/) print "      - run: bash tooling/e2e/ci/run-ios-sim-scenario.sh x" }
+no architecture check|A4|e2e-ios-batches.yml|/name: Check that both simulator/ { off = 1; next } off && /^      - / { off = 0 } !off
+a check with no cold build before it|A4|e2e-ios-batches.yml|/^  batch-/ { on = /^  batch-ios-profile:/ } on && /prebuild-ios-app[.]sh/ && !/config-only/ { sub(/prebuild-ios-app[.]sh/, "boot-ios-sim.sh") } { print }
 ROWS
 
   # The step itself, on a stub lipo that reads a file's architectures from it:

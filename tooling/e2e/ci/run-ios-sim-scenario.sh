@@ -30,18 +30,18 @@
 #   HAVEN_E2E_RELAY  WebSocket URL of the host relay (default
 #                    ws://localhost:7777). Compiled into the test build via
 #                    --dart-define so it must match the running relay.
-#   HAVEN_LIVE_SYNC  'true' or 'false'. MANDATORY — set per STEP by the caller
+#   HAVEN_LIVE_SYNC  'true' or 'false'. MANDATORY — set per LANE by the caller
 #                    (S1). There is deliberately no default; see below.
 #   HAVEN_E2E_BLOSSOM_URLS  The comma-separated, ordered base URLs of the
 #                    host-native Blossom servers (primary, fallback), used
-#                    ONLY by the public-profile lane (e2e-profile.yml). When
+#                    ONLY by the public-profile lane (ios-profile-sharing). When
 #                    set, it is threaded into the build as a --dart-define;
 #                    when UNSET (every other lane), no such define is added, so
 #                    those lanes' compiled builds stay byte-identical
 #                    (backward-compatible).
 #   HAVEN_E2E_LOCATION_RELAY  ws:// URL of the hermetic location relay pool's
 #                    one entry, where a circle created without named relays is
-#                    placed (e2e-ios.yml: a second proxy route to the same
+#                    placed (the core lanes: a second proxy route to the same
 #                    relay). Same opt-in shape as HAVEN_E2E_BLOSSOM_URLS.
 #   HAVEN_E2E_PROFILE_RELAY   ws:// URL of the FIRST profile-plane relay, and
 #   HAVEN_E2E_PROFILE_RELAYS  the comma-separated URL list of the whole
@@ -59,7 +59,7 @@
 #                    compiled defines change.
 #   HAVEN_WIRE_SENTINEL  The one-per-job wire-journal sentinel token, set only
 #                    by a lane that runs the recording proxy in front of its
-#                    relay (e2e-ios.yml). Threaded into the build as a
+#                    relay (the core lanes). Threaded into the build as a
 #                    --dart-define so TestRelay.emitWireJournalSentinel() emits
 #                    the SAME string the host oracle anchors on. Same opt-in
 #                    shape again: unset elsewhere, so no other lane's compiled
@@ -389,7 +389,7 @@ scan_log_or_contain() {
   # THE DRIVE SINK IS EVERY SCENARIO'S TRANSCRIPT, not just this invocation's.
   #
   # `$1` is one fixed path that this script TRUNCATES per invocation, so a lane
-  # that drives two scenarios through it (e2e-ios.yml: e2e_combined, then
+  # that drives two scenarios through it (e2e_combined, then
   # ios_bg_mirror_test) has only the last one by the time anything reads it —
   # and the mirror check is a single `testWidgets` with no prints, ~14 lines
   # against a `drive` floor calibrated to the core flow's ~394, i.e. rc 4 on
@@ -1320,7 +1320,7 @@ fi' ]]; then
     fail=1
   fi
 
-  # A SECOND scenario in the same job: e2e-ios.yml drives e2e_combined and then
+  # A SECOND scenario in the same job: a caller drives e2e_combined and then
   # ios_bg_mirror_test through this script, which truncates the one fixed
   # transcript per invocation. The mirror check is one `testWidgets` with no
   # prints — ~14 lines against a floor calibrated to the core flow — so the
@@ -1445,18 +1445,18 @@ if [[ -z "${SCENARIO_FILE}" || -z "${SIM_UDID}" ]]; then
 fi
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
-# S1: HAVEN_LIVE_SYNC is threaded per-STEP by the caller (env), never hardcoded
-# in this shared script, so the same script serves BOTH the e2e_combined step
-# (live-sync ON) and the ios_bg_mirror_test step (live-sync OFF — the M7 mirror
-# must NOT start the engine).
+# S1: HAVEN_LIVE_SYNC is threaded per LANE by the caller (env), never hardcoded
+# in this shared script, so the same script serves BOTH the live e2e_combined
+# lane (live-sync ON) and the ios_bg_mirror_test one (live-sync OFF — the M7
+# mirror must NOT start the engine).
 #
 # MANDATORY, with no default. The former `:-false` default was the last place a
-# caller could decline to answer: e2e-profile.yml's iOS job took it silently
+# caller could decline to answer: the public-profile iOS job took it silently
 # while the Android job of the same scenario took Dart's opposite default, so one
 # lane ran one scenario on two receive paths and neither half said so
-# (CI_HARDENING_BACKLOG.md A7). Both callers now set it per step, which is what
-# S1 always intended — a per-step decision, not a fallback that happens to be
-# safe today. Failing closed also means a NEW iOS step cannot inherit poll by
+# (CI_HARDENING_BACKLOG.md A7). Every lane now sets it in its row, which is what
+# S1 always intended — a per-lane decision, not a fallback that happens to be
+# safe today. Failing closed also means a NEW iOS lane cannot inherit poll by
 # accident the way a new Android build inherits live.
 if [[ -z "${HAVEN_LIVE_SYNC:-}" ]]; then
   echo "ERROR: HAVEN_LIVE_SYNC is not set." >&2
@@ -1524,7 +1524,7 @@ echo "iOS E2E — scenario=${SCENARIO_FILE} udid=${SIM_UDID} relay=${RELAY_URL} 
 
 # Optional Blossom URL passthrough (public-profile lane only). Appended to the
 # flutter-test dart-defines ONLY when HAVEN_E2E_BLOSSOM_URLS is set in the
-# environment (the e2e-profile.yml iOS job sets it), so every OTHER iOS lane's
+# environment (the ios-profile-sharing lane sets it), so every OTHER iOS lane's
 # compiled dart-defines stay byte-identical — this shared script must not
 # change behaviour for the lanes that do not use Blossom.
 EXTRA_DART_DEFINES=()
@@ -1544,11 +1544,11 @@ if [[ -n "${HAVEN_E2E_PROFILE_RELAY:-}" ]]; then
   echo "iOS E2E — profile relay=${HAVEN_E2E_PROFILE_RELAY}"
 fi
 
-# Optional location-relay passthrough (e2e-ios.yml only), same opt-in shape.
+# Optional location-relay passthrough (the core lanes only), same opt-in shape.
 if [[ -n "${HAVEN_E2E_LOCATION_RELAY:-}" ]]; then
   EXTRA_DART_DEFINES+=(--dart-define=HAVEN_E2E_LOCATION_RELAY="${HAVEN_E2E_LOCATION_RELAY}")
 fi
-# Optional gated-inbox-relay passthrough (e2e-ios.yml only), same opt-in shape;
+# Optional gated-inbox-relay passthrough (the core lanes only), same opt-in shape;
 # e2e_combined.dart refuses to run with one of the pair and not the other.
 if [[ -n "${HAVEN_E2E_GATED_INBOX_RELAY:-}" ]]; then
   EXTRA_DART_DEFINES+=(--dart-define=HAVEN_E2E_GATED_INBOX_RELAY="${HAVEN_E2E_GATED_INBOX_RELAY}")

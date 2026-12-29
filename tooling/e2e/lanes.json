@@ -524,11 +524,11 @@
   "ios_batches": [
     {
       "id": "ios-core",
-      "why": "The iOS lanes that grant the app nothing: one macOS job builds the app once and drives them in this order on one simulator, tooling/e2e/ci/ios-batch.sh (docs/CI_RESTRUCTURE_PLAN.md Appendix B). While .github/workflows/e2e-ios.yml still runs beside them, each lane equals its step there (ios-batch.sh --self-test compares them).",
+      "why": "The iOS lanes that grant the app nothing: one macOS job builds the app once and drives them in this order on one simulator, tooling/e2e/ci/ios-batch.sh (docs/CI_RESTRUCTURE_PLAN.md Appendix B).",
       "lanes": [
         {
           "id": "ios-core-poll",
-          "why": "e2e-ios.yml's e2e_combined on the poll receive path. First, because the cold build is made for its defines.",
+          "why": "The circle flow in the foreground, e2e_combined through the production UI, on the poll receive path: the app publishes through the recording proxy, whose ports are its relays (core-poll says which), and the wire oracles judge what left it. First, because the cold build is made for its defines.",
           "scenario": "integration_test/e2e/e2e_combined.dart",
           "env": {
             "HAVEN_E2E_RELAY": "ws://localhost:7788",
@@ -544,7 +544,7 @@
         },
         {
           "id": "ios-bg-mirror",
-          "why": "The background-refresh mirror and the Swift teardown channels, which e2e-ios.yml drove once per receive path although this target compiles the engine out of both. It starts no relay: its two relay defines are the old step's, and nothing dials them. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
+          "why": "The background-refresh mirror and the Swift teardown channels, driven once, not once for each receive path: its drive compiles the engine out. It starts no relay: its two relay defines are the core lanes', and nothing dials them. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
           "scenario": "integration_test/ios_bg_mirror_test.dart",
           "env": {
             "HAVEN_E2E_RELAY": "ws://localhost:7788",
@@ -557,7 +557,7 @@
         },
         {
           "id": "ios-core-live",
-          "why": "e2e-ios.yml's e2e_combined with the live-sync engine compiled in, and the live-sync scenarios on top.",
+          "why": "ios-core-poll with the live-sync engine compiled in, and the live-sync scenarios on top.",
           "scenario": "integration_test/e2e/e2e_combined.dart",
           "env": {
             "HAVEN_E2E_RELAY": "ws://localhost:7788",
@@ -575,7 +575,7 @@
     },
     {
       "id": "ios-location",
-      "why": "The iOS lanes that need a real CoreLocation authorization, on one simulator and one warm build like the batch above. The reset between them is what the second one's grant rests on, so ios-batch.sh proves that location permission is not determined before each. While .github/workflows/e2e-ios-auth-tier.yml and e2e-ios-real-gps.yml still run beside them, each lane equals its job there (ios-batch.sh --self-test compares them).",
+      "why": "The iOS lanes that need a real CoreLocation authorization, on one simulator and one warm build like the batch above. The reset between them is what the second one's grant rests on, so ios-batch.sh proves that location permission is not determined before each. HAVEN_LIVE_SYNC is false in both on purpose: what they prove is acquired and published, and received by a peer of the harness's.",
       "lanes": [
         {
           "id": "ios-auth-tier",
@@ -610,12 +610,12 @@
     },
     {
       "id": "ios-profile",
-      "why": "The public profile and its photo, alone: when the old job goes a release will require it, and no other lane may be able to hold that up. The one batch whose cold build is for both simulator architectures, which it then checks. While .github/workflows/e2e-profile.yml still runs beside it, the lane equals its iOS job (ios-batch.sh --self-test compares them).",
+      "why": "The public profile and its photo, alone: a release requires this batch (scripts/ci/check_ci_verdict.sh), and no other lane may be able to hold that up. The one batch whose cold build is for both simulator architectures, which it then checks.",
       "two_archs": true,
       "lanes": [
         {
           "id": "ios-profile-sharing",
-          "why": "Kind 0 on its own three relays and the photo over HTTP, off the Blossom server that mimics Primal and off the fallback when that one fails. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
+          "why": "Kind 0 on its own three relays and the photo over HTTP, off the Blossom server that mimics Primal and off the fallback when that one fails. HAVEN_LIVE_SYNC is false as it always was here; the Android lanes of the scenario run the production default. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
           "scenario": "integration_test/e2e/e2e_profile_sharing.dart",
           "env": {
             "HAVEN_E2E_RELAY": "ws://localhost:7777",
@@ -633,7 +633,7 @@
     },
     {
       "id": "ios-bgp-when-in-use-live-sync",
-      "why": "Background publishing, one leg to a batch: a leg holds the simulator for up to two attempts of 70 minutes, and two of them are over the 360 minutes GitHub allows a job. While .github/workflows/e2e-ios-background-publish.yml still runs beside them, each lane equals its leg there (ios-batch.sh --self-test compares them).",
+      "why": "Background publishing, one leg to a batch: a leg holds the simulator for up to two attempts of 70 minutes, and two of them are over the 360 minutes GitHub allows a job. Three legs and not four: an Always leg on the poll path would read the tier's policy a second time (run-ios-bg-publish.sh).",
       "lanes": [
         {
           "id": "ios-bg-publish-when-in-use-live-sync",

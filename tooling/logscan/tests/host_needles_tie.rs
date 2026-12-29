@@ -203,6 +203,16 @@ fn manifest_lanes() -> Vec<serde_json::Value> {
     lane_manifest()["lanes"].as_array().expect("lanes").clone()
 }
 
+/// The iOS lanes: the rows of the manifest's `ios_batches`.
+fn manifest_ios_lanes() -> Vec<serde_json::Value> {
+    lane_manifest()["ios_batches"]
+        .as_array()
+        .expect("ios_batches")
+        .iter()
+        .flat_map(|batch| batch["lanes"].as_array().expect("lanes").clone())
+        .collect()
+}
+
 #[test]
 fn every_lane_coordinate_is_the_lane_s_own_value() {
     let constants = library_constants();
@@ -220,21 +230,9 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             env["HAVEN_B3_GEO_LON"].as_str().expect("longitude")
         )
     );
-    let b4 = read(".github/workflows/e2e-ios-real-gps.yml");
-    assert_eq!(
-        constants["COORD_B4"],
-        format!(
-            "{},{}",
-            between(&b4, "HAVEN_B4_GEO_LAT: \"", "\""),
-            between(&b4, "HAVEN_B4_GEO_LON: \"", "\"")
-        )
-    );
-    let manifest = lane_manifest();
-    let env = manifest["ios_batches"]
-        .as_array()
-        .expect("ios_batches")
+    let ios_lanes = manifest_ios_lanes();
+    let env = ios_lanes
         .iter()
-        .flat_map(|batch| batch["lanes"].as_array().expect("lanes"))
         .find(|lane| lane["id"] == "ios-real-gps")
         .map(|lane| &lane["env"])
         .expect("the ios-real-gps row");
@@ -247,7 +245,7 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
         )
     );
     // …and the RUNNER's own fallback, which is a second source of truth: the
-    // workflow's value wins in CI, but the script's default is what a local
+    // row's value wins in CI, but the script's default is what a local
     // run and the runner's own --self-test use, and it is what the delegate
     // declares to the log-privacy seal. B1's tie reads its script the same way.
     let b4_script = read("tooling/e2e/ci/run-b4-ios-real-gps.sh");
@@ -258,7 +256,7 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             between(&b4_script, "GEO_LAT=\"${HAVEN_B4_GEO_LAT:-", "}\""),
             between(&b4_script, "GEO_LON=\"${HAVEN_B4_GEO_LON:-", "}\"")
         ),
-        "run-b4-ios-real-gps.sh's default must be the workflow's value"
+        "run-b4-ios-real-gps.sh's default must be the row's value"
     );
     let b1 = read("tooling/e2e/ci/run-b1-fgs-publish.sh");
     assert_eq!(
@@ -613,9 +611,15 @@ fn only_a_declaring_lane_mints_an_offset_identity() {
             proxy_lanes.push(lane["id"].as_str().expect("id").to_owned());
         }
     }
+    // ios-batch.sh seals a lane behind the recorder under the proxy profile.
+    for lane in manifest_ios_lanes() {
+        if lane["servers"] == "recorder" {
+            proxy_lanes.push(lane["id"].as_str().expect("id").to_owned());
+        }
+    }
     assert_eq!(
         proxy_lanes,
-        ["e2e-ios.yml", "core-poll", "core-live"],
+        ["core-poll", "core-live", "ios-core-poll", "ios-core-live"],
         "the recording lanes are the only ones that can declare a minted identity"
     );
 
@@ -652,8 +656,8 @@ fn only_a_declaring_lane_mints_an_offset_identity() {
     assert_eq!(
         callers,
         [
-            // Proxy profile (the core rows, e2e-ios.yml): every identity this
-            // drive mints is declared over the channel, offset included.
+            // Proxy profile (the core rows): every identity this drive mints is
+            // declared over the channel, offset included.
             "e2e/e2e_combined.dart",
             // HOST profile (the relay-management row). Its three offset
             // Bobs (`seedOffset: 1`, `2`, `3`) are derived from the canonical

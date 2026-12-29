@@ -31,7 +31,7 @@
 #   render <file>            the workflow as the batches run, for the guards
 #                            (scripts/ci/lib/lane_render.sh)
 #   --self-test              hermetic: a stubbed simulator and stubbed runners,
-#                            against the workflow whose lanes these are
+#                            and what each lane does against ios-lanes.pins.txt
 #
 # ## Results
 #
@@ -667,9 +667,10 @@ app_export() { # <archive> <start>
 full_export() { # <archive> <start>
   log show --archive "$1" --start "$2" --style syslog 2>/dev/null | tail -c "${SIM_LOG_FULL_CAP_BYTES}"
 }
-# What ends a backgrounded app is never written by the app: the daemons' lines
-# that name it, which the full export's cap can lose
-# (e2e-ios-background-publish.yml says why).
+# What ends a backgrounded app's life is never written by the app: runningboardd
+# logs the suspend and the termination, locationd the assertion it drops. These
+# are the daemons' lines that name it, which the full export's cap can lose: in CI
+# run 35397118356 its 64 MiB began 2 min 52 s after the app had died.
 lifecycle_export() { # <archive> <start>
   log show --archive "$1" --start "$2" --style syslog --info \
     --predicate 'process != "Runner" AND eventMessage CONTAINS "oblivioustech"' 2>/dev/null \
@@ -1020,7 +1021,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=439
+  readonly SELF_TEST_CASES=345
   readonly UDID=SIM-UDID-4711
   readonly PINS="${REPO_ROOT}/tooling/e2e/ios-lanes.pins.txt"
   # Not local: the EXIT trap outlives this function.
@@ -1363,9 +1364,18 @@ ROWS
   is "these scripts alone set a simulated location" "$(printf '%s\n' run-b4-ios-real-gps.sh run-ios-bg-publish.sh)" \
     "$(cd "${BATCH_DIR}"; grep -lE "${SETS_LOCATION_RE}" -- *.sh | grep -vx ios-batch.sh)"
 
-  # --- 2. each lane against the workflow whose lane it was, and against its pins ----
-  compare_with_old_jobs
+  # --- 2. each lane against its pins, and the cold build's two halves ----
   held_to_pins
+  # prebuild-ios-app.sh: each half is what it says, and together they are the whole.
+  local half
+  for half in "" --config-only --build-only; do
+    : > "${tmp}/calls"
+    HAVEN_LIVE_SYNC=false FAKE_CALLS="${tmp}/calls" PATH="${tmp}/bin:${PATH}" \
+      bash "${REPO_ROOT}/tooling/e2e/ci/prebuild-ios-app.sh" ${half} integration_test/x_test.dart > /dev/null 2>&1 || echo failed >> "${tmp}/calls"
+    calls . > "${tmp}/half${half}"
+  done
+  is "the build's two halves make the whole, configured first" "$(cat "${tmp}/half")" "$(cat "${tmp}/half--config-only" "${tmp}/half--build-only")"
+  is "and only the first is the config pass" "1 0" "$(grep -c -- --config-only "${tmp}/half--config-only") $(grep -c -- --config-only "${tmp}/half--build-only")"
 
   # --- 3. a batch, green ---------------------------------------------------------
   local lane
@@ -1641,8 +1651,8 @@ ROWS
 
   # --- 8. what finish may wait for -------------------------------------------------------
   # The app's three commands, every oracle and the journal's summary, the log's
-  # reads and a re-boot; a minute is left for the scan (36 s at most in the old
-  # jobs). A finish killed at its cap would leave a lane with no result.
+  # reads and a re-boot; a minute is left for the scan, which has taken 36 s at
+  # most. A finish killed at its cap would leave a lane with no result.
   local waits
   while IFS= read -r lane; do
     waits=$(( 3 * RESET_SECS + $(if has_recorder "$(lane_of "${lane}")"; then wc -w <<<"${WIRE_ORACLES} summary"; else echo 0; fi) * ORACLE_SECS + $(log_budget "$(lane_of "${lane}")") + SIM_CKPT_PRICE_SECS + 60 ))
@@ -1660,13 +1670,13 @@ ROWS
     while IFS= read -r lane; do waits=$(( waits + $(step_cap_of "$(lane_of "${lane}")") )); done < <(lanes_of "${batch}")
     is "${batch}: its job's cap is the sum of its steps'" "${waits}" "${cap}"
   done < <(callers | awk '$2 != "*"')
-  # The old poll leg took 448 s for the same reads once in 25 jobs.
+  # The poll leg has taken 448 s for these reads, once in 25 jobs.
   is "the lanes that read the log four times have the time for it" 1 "$(( $(log_budget "$(lane_of ios-bg-publish-when-in-use-poll)") > 448 ))"
 
   # --- 9. what is printed, and what a Mac can run ---------------------------------------
   is "no line says which simulator it is" "" "$(grep -F "${UDID}" "${tmp}/all-output" || true)"
   # /bin/bash 3.2, and BSD tools; the self-test itself runs on Linux.
-  awk '/^self_test\(\) \{$/ || /^(compare_with_old_jobs|held_to_pins)\(\) \{$/ { off = 1 } !off && !/^ *#/ { print } /^}$/ { off = 0 }' \
+  awk '/^self_test\(\) \{$/ || /^held_to_pins\(\) \{$/ { off = 1 } !off && !/^ *#/ { print } /^}$/ { off = 0 }' \
     "${BATCH_DIR}/ios-batch.sh" > "${tmp}/script"
   is "nothing bash 3.2 or a Mac's tools lack" "" \
     "$(grep -nE 'mapfile|readarray|(declare|local|typeset) -[a-zA-Z]*[An]|\$\{[A-Za-z_]+(,|\^)|&>>|\|&|(^|[ (])(timeout|sha256sum|tac|nproc|gdate) |sed -i|date -d|grep -[a-zA-Z]*P|readlink -f|wait -n' "${tmp}/script" || true)"
@@ -1771,211 +1781,6 @@ held_to_pins() {
     "$(sed -nE 's/^\[([^ ]+) ([a-z]+)\]$/\1 \2/p' "${PINS}" | awk '{ n = split($1, l, ","); for (i = 1; i <= n; i++) print l[i], $2 }' | grep -vxF -f "${tmp}/held" || true)$(grep '^\[' "${PINS}" | grep -vE '^\[[^ ]+ [a-z]+\]$' || true)"
 }
 
-# compare_with_old_jobs — each lane against its step of the workflow it runs
-# beside, by running both under the stubs: a rewording that changes nothing
-# passes, a lost line does not. Reads self_test's locals. A row goes with its
-# file, the function with the last.
-compare_with_old_jobs() {
-  local batch file lanes lane live n old new d old_cmd new_actions
-  local -a old_env new_env
-  # old_job <file>[:<job>] <live or leg>: an old workflow's jobs, or the one
-  # named, its live-sync input or its matrix resolved.
-  old_job() {
-    local tier="" live="$2" IFS=$'\t'
-    if [[ "$2" == *-* ]]; then read -r _ tier live < <(legs_of "$1" | grep "^$2	"); fi
-    awk -v j="  ${1#*:}:" '/^jobs:$/ { on = 1; print; next } /^  [a-z0-9_-]+:$/ { on = j ~ /[.]yml:$/ || $0 == j } on' "${REPO_ROOT}/.github/workflows/${1%:*}" | grep -v '^ *#' \
-      | sed -E "s/\\$\{\{ (inputs|matrix)[.]live_sync \}\}/${live}/g; s/\\$\{\{ matrix[.]tier \}\}/${tier}/g; s/\\$\{\{ matrix[.]leg \}\}/$2/g
-          s/\\$\{\{ (inputs[.]live_sync|matrix[.]live_sync == 'true') && ([0-9]+) \|\| ([0-9]+) \}\}/\\$([[ "${live}" == true ]] && echo 2 || echo 3)/g"
-  }
-  # legs_of <file>: the rows of its matrix, as leg, tier and live_sync.
-  legs_of() {
-    sed -nE 's/^ +(- leg|tier|live_sync): "?([a-z-]+)"?$/\2/p' "${REPO_ROOT}/.github/workflows/$1" | paste - - -
-  }
-  scripts_of() { grep -oE '(tooling|scripts)/[a-z0-9/_-]+[.](sh|dart)' | LC_ALL=C sort -u; }
-  # step <regex> [job]: the first step that matches, of the old job on this path.
-  step() {
-    awk -v re="$1" '
-      function flush() { if (step ~ re && !done) { printf "%s", step; done = 1 } step = "" }
-      /^ *(#|$)/ { next } /^    steps:$/ { on = 1; next } !on { next }
-      /^      - / { flush() } { step = step $0 "\n" } END { flush() }' <<<"${2:-${old}}"
-  }
-  # folded <step> <key>: a `>-` value on one line; run_of <step>: its run: text.
-  folded() { awk -v k="          $2: >-" '$0 == k { f = 1; next } f && !/^            / { exit } f { sub(/^ +/, ""); printf "%s ", $0 }' <<<"$1"; }
-  run_of() { awk '/^        run: \|$/ { f = 1; next } /^        run: / { sub(/^ *run: /, ""); print; exit } f { sub(/^          /, ""); print }' <<<"$1" | sed "s|/tmp/flutter-ios-test|${tmp}/host/flutter-ios-test|g"; }
-  # stubbed <script>: a step's text, run in the tree under the stubs.
-  stubbed() { ( cd "${T}"; PATH="${tmp}/bin:${PATH}" FAKE="${tmp}" FAKE_CALLS="${tmp}/calls" FAKE_UDID="${UDID}" bash -c "$1" ) > /dev/null 2>&1; }
-  number() { sed -nE "s/^ *$2: ([0-9]+)\$/\1/p" <<<"$1" | head -n 1; }
-  # env_of <text> <indent>: its env: entries, comments and quotes gone.
-  env_of() { awk -v i="$2" '$0 == i "env:" { f = 1; next } f && index($0, i "  ") != 1 { exit } f { sub(/^ +/, ""); sub(/: */, "="); gsub(/"/, ""); print }' <<<"$1"; }
-  # drive_env <job> <step>: what the step that matches starts with, as NAME=value
-  # lines: the job's env, what every run step before it leaves in GITHUB_ENV,
-  # each of them run under the stubs, and its own env.
-  drive_env() {
-    local f r
-    local -a e=()
-    rm -rf "${tmp:?}/steps"; mkdir "${tmp}/steps"; : > "${tmp}/github-env"
-    awk -v re="$2" -v d="${tmp}/steps" '
-      function flush() { if (step ~ re) exit; if (step != "") printf "%s", step > sprintf("%s/%02d", d, ++n); step = "" }
-      /^    steps:$/ { on = 1; next } !on { next }
-      /^      - / { flush() } { step = step $0 "\n" }' <<<"$1"
-    while IFS= read -r f; do e+=("${f}"); done < <(env_of "$1" "    ")
-    for f in "${tmp}"/steps/*; do
-      r="$(run_of "$(cat "${f}")")"
-      [[ -z "${r}" ]] || ( cd "${T}"; env ${e[@]+"${e[@]}"} PATH="${tmp}/bin:${PATH}" FAKE_CALLS=/dev/null RUNNER_TEMP="${tmp}/rt" \
-        GITHUB_WORKSPACE="${T}" GITHUB_OUTPUT=/dev/null GITHUB_ENV="${tmp}/github-env" bash -c "${r//\/tmp\/haven-soak/${tmp}/host/haven-soak}" >/dev/null 2>&1 ) \
-        || bad "a step before the drive fails under the stubs: $(head -n 1 "${f}")"
-    done
-    { env_of "$1" "    "; cat "${tmp}/github-env"; env_of "$(step "$2" "$1")" "        " | sed '/\${{ env[.]/d'; } \
-      | awk '{ k = $0; sub(/=.*/, "", k); v[k] = $0 } END { for (k in v) print v[k] }'
-  }
-  # actions: the actions among the steps drive_env has just run, with their
-  # inputs; any of them could set the environment too.
-  actions() {
-    # shellcheck disable=SC2046
-    cat $(grep -LF 'uses: Swatinem/rust-cache@' "${tmp}"/steps/*) | awk '/^      - / { on = 0 } /^        uses: / { on = 1 } /^        (env|run|id|name|if): ?/ { on = 0 } on' | sed 's/ *#.*//'
-  }
-  # whole_env: the environment the stubbed drive found, without what differs
-  # between any two shells, and with the sentinel each run mints as one word.
-  whole_env() { grep -vE '^(_|SHLVL|PWD|OLDPWD)=' "${tmp}/drive-env" | sed -E 's/SENTINEL:[0-9a-f]{32}$/minted/' | LC_ALL=C sort; }
-  # sinks: `class=file` for each sink named on stdin.
-  sinks() {
-    grep -oE '(ios|drive|relay|proxy|diag)=/[^ )]+' \
-      | awk -F= '{ n = split($2, p, ","); for (i = 1; i <= n; i++) { sub(/.*\//, "", p[i]); print $1 "=" p[i] } }' | LC_ALL=C sort -u
-  }
-
-  while IFS='|' read -r batch file lane live n; do
-    old="$(old_job "${file}" "${live}")"
-    d="$(step "${n}")"
-    fresh
-    new="$(sed -E "s/\\$\{\{ inputs[.]batch \}\}/${batch}/g; s/\\$\{\{ steps[.]plan[.]outputs[.]lane1 \}\}/${lane}/g" "${tmp}/workflow.yml" | awk '/^jobs:$/ { on = 1 } on' | grep -v '^ *#')"
-    old_env=(); new_env=()
-    drive_env "${new}" 'id: lane1' > "${tmp}/new-env"
-    new_actions="$(actions)"
-    drive_env "${old}" "${n}" > "${tmp}/old-env"
-    [[ "${lane}" == ios-core-live || "${lane}" == ios-bg-mirror ]] \
-      || is "${lane}: the actions before a lane are the old job's, but for the cargo cache" "$(actions)" "${new_actions}"
-    while IFS= read -r d; do new_env+=("${d}"); done < "${tmp}/new-env"
-    while IFS= read -r d; do old_env+=("${d}"); done < "${tmp}/old-env"
-    d="$(step "${n}")"
-    fresh
-    says "${lane}: one attempt, green" 0 - ib "${new_env[@]}" attempt "${lane}" "${UDID}"
-    whole_env | grep -vE '^HAVEN_(BATCH|LANE|IOS_RETRY_STATE_DIR)=' > "${tmp}/new-env"
-    want="$(calls '^(start|rotate|run)-|^simctl location [^ ]+ set ')"
-    : > "${tmp}/calls"
-    old_cmd="$(folded "${d}" command)"
-    ( cd "${T}"; env -u HAVEN_LANE_REPO_ROOT "${old_env[@]}" PATH="${tmp}/bin:${PATH}" RUNNER_TEMP="${tmp}/rt" HAVEN_IOS_SIM_STATE_DIR="${tmp}/sim-state" \
-        GITHUB_STEP_SUMMARY="${tmp}/summary" FAKE="${tmp}" FAKE_CALLS="${tmp}/calls" FAKE_UDID="${UDID}" \
-        bash -c "${old_cmd//'${{ steps.sim.outputs.udid }}'/${UDID}}" ) || true
-    # The mirror's differences, each a line of the plan's §8.12: it is no
-    # recorder's lane, so its profile is `host` and nothing of a recorder or a
-    # drive before it reaches it; its transcript stands alone, so it carries a
-    # floor of its own.
-    is "${lane}: the whole environment the drive starts with" \
-      "$(whole_env | if [[ "${lane}" == ios-bg-mirror ]]; then
-           sed -E '/^(HAVEN_WIRE_SENTINEL|WIRE_UPSTREAM|WIRE_GATED_UPSTREAM|HARNESS_CONN|ANNOUNCED_MLS_GROUP_IDS)=/d; s/PROFILE=proxy/PROFILE=host/'; echo HAVEN_LOGSCAN_DRIVE_FLOOR=4
-         else cat; fi | LC_ALL=C sort)" "$(cat "${tmp}/new-env")"
-    # The runner's own look at the simulator is no part of either.
-    is "${lane}: the servers and the drive" "$(calls . | grep -v '^simctl list ')" "${want}"
-    is "${lane}: attempt, step cap and attempts" "$(number "${d}" timeout_minutes) $(number "${d}" timeout-minutes) $(number "${d}" max_attempts)" \
-      "$(ib plan "${batch}" | awk -F= -v l="${lane}" '$2 == l { k = $1; next } k && $1 == k "_attempt" { a = $2 } k && $1 == k "_step_cap" { print a, $2, 2; exit }')"
-
-    # The oracles of a passed drive, and the arguments the run itself supplies.
-    if [[ "${lane}" == ios-core-* ]]; then
-      quiet ib finish "${lane}" success
-      want="$(calls '^check-' | sed "s|${tmp}/host|/tmp|g")"
-      fresh
-      quiet ib attempt "${lane}" "${UDID}"
-      : > "${tmp}/calls"
-      ( cd "${T}"; export FAKE_CALLS="${tmp}/calls" PATH="${tmp}/bin:${PATH}" GITHUB_ENV="${tmp}/github-env" HAVEN_WIRE_PROXY_RUN_DIR="${tmp}/host" "${old_env[@]}"
-        : > "${GITHUB_ENV}"
-        bash -c "$(run_of "$(step 'drive-log evidence')")"
-        while IFS= read -r d; do export "${d?}"; done < "${GITHUB_ENV}"
-        bash -c "$(run_of "$(step 'check-proxy-sidecar-summary')")"
-        bash -c "$(run_of "$(step 'name: Assert wire privacy')")" ) > /dev/null 2>&1 || true
-      # A sentinel is minted for each run.
-      is "${lane}: the oracles and their arguments" "$(calls . | sed -E 's/SENTINEL:[0-9a-f]+/minted/')" "$(sed -E 's/SENTINEL:[0-9a-f]+/minted/' <<<"${want}")"
-    fi
-  done <<'ROWS'
-ios-core|e2e-ios.yml|ios-core-poll|false|name: Run e2e_combined on
-ios-core|e2e-ios.yml|ios-core-live|true|name: Run e2e_combined on
-ios-core|e2e-ios.yml|ios-bg-mirror|false|name: Run iOS background-mirror
-ios-location|e2e-ios-auth-tier.yml|ios-auth-tier|false|name: Run the iOS auth-tier lane
-ios-location|e2e-ios-real-gps.yml|ios-real-gps|false|name: Run the iOS real-GPS lane
-ios-profile|e2e-profile.yml:e2e_profile_ios|ios-profile-sharing|false|name: Run e2e_profile_sharing on
-ios-bgp-when-in-use-live-sync|e2e-ios-background-publish.yml|ios-bg-publish-when-in-use-live-sync|when-in-use-live-sync|name: Run the iOS background-publish
-ios-bgp-always-live-sync|e2e-ios-background-publish.yml|ios-bg-publish-always-live-sync|always-live-sync|name: Run the iOS background-publish
-ios-bgp-when-in-use-poll|e2e-ios-background-publish.yml|ios-bg-publish-when-in-use-poll|when-in-use-poll|name: Run the iOS background-publish
-ROWS
-  is "every leg of the old background-publish job has its lane" "$(legs_of e2e-ios-background-publish.yml | cut -f1 | LC_ALL=C sort)" \
-    "$(jq -r '.ios_batches[].lanes[].id' "${MANIFEST}" | sed -n 's/^ios-bg-publish-//p' | LC_ALL=C sort)"
-
-  # What is around the drives of each old job, against the lanes that share it.
-  ib render "${tmp}/rendered.yml" >/dev/null
-  while IFS='|' read -r batch file live lanes; do
-    old="$(old_job "${file}" "${live}")"
-    fresh
-    for lane in ${lanes}; do quiet slot "${lane}"; done
-    want="$(for lane in ${lanes}; do ls "${tmp}/rt/lanes/${lane}"; done | LC_ALL=C sort -u)"
-    queries() { calls '^log show' | sed -E 's/^log show --archive [^ ]+ (--start [^ ]+ [^ ]+ )?//' | LC_ALL=C sort -u; }
-    d="$(queries)"; new="$(calls '^scan-logs' | sinks)"
-    # The old job's own two steps, on what the same drives leave with no reset
-    # between them.
-    fresh
-    rm -rf "${tmp:?}/kept"
-    for lane in ${lanes}; do quiet ib attempt "${lane}" "${UDID}"; cp -R "${tmp}/host/." "${tmp}/kept"; done
-    cp -R "${tmp}/kept/." "${tmp}/host"
-    : > "${tmp}/calls"
-    old_cmd="$(env_of "$(step 'name: Collect simulator')" "        ")"
-    for n in 'name: Collect simulator' 'name: Scan captured'; do
-      stubbed "${old_cmd//$'\n'/;};$(run_of "$(step "${n}")" | sed "s|${tmp}/host/|/tmp/|g; s|/tmp/|${tmp}/host/|g")" || bad "${file}: '${n}' fails under the stubs"
-    done
-    is "${file}: the simulator's log is exported by the same queries" "$(queries)" "${d}"
-    is "${file}: and cut to the same sizes" "${old_cmd}" \
-      "$(sed -nE 's/^readonly (SIM_LOG_[A-Z]+_CAP_BYTES=)/\1/p' "${BATCH_DIR}/ios-batch.sh" | grep -xF "${old_cmd}")"
-    # The fixed-name transcript is a copy of the last drive's own.
-    n="$(for lane in ${lanes}; do transcript_of "$(lane_of "${lane}")"; done | tail -n 1)"
-    is "${file}: every sink its scan names is scanned, under its class" \
-      "$(calls '^scan-logs' | sinks | sed "s/flutter-ios-test[.]log\$/${n}/" | LC_ALL=C sort -u)" "${new}"
-    is "${file}: every file it uploads is staged" \
-      "$(cd "${tmp}/host"; for d in $(step 'uses: actions/upload-artifact' | sed -nE 's|^ +/tmp/([^ ]+)$|\1|p'); do echo ${d}; done | tr ' ' '\n' \
-         | sed "s/^flutter-ios-test[.]log\$/${n}/" | LC_ALL=C sort -u)" "${want}"
-    is "${file}: what it stops, its lanes stop" "" \
-      "$(grep -oE 'bash tooling/e2e/ci/stop-.*' <<<"${old}" | grep -vxF "$(stop_cmds)" || true)"
-    # Its uploads, sinks and drives are above; this is for a step beside them.
-    is "${file}: no script it runs is missing from the batch's job" "" \
-      "$(LC_ALL=C comm -23 <(scripts_of <<<"${old}") <({ awk -v j="  batch-${batch}:" '/^  [a-z]/ { on = $0 == j } on' "${tmp}/rendered.yml"; declare -f collect; } | scripts_of))"
-    # The cold build is made for the batch's first lane; the others' targets are
-    # built warm by their own drives, which built after it in the old job too.
-    [[ "$(lanes_of "${batch}" | head -n 1)" == "${lanes%% *}" ]] || continue
-    : > "${tmp}/calls"
-    quiet ib configure "${batch}"
-    quiet ib prebuild "${batch}"
-    new="$(calls '^(prebuild-|lipo )')"
-    : > "${tmp}/calls"
-    stubbed "$(run_of "$(step 'name: Check that both')")" || bad "${file}: its architecture check fails under the stubs"
-    want="$(run_of "$(step 'prebuild-ios-app[.]sh')" | sed -E 's/^bash .*ci.//')"
-    is "${file}: the cold build is its own, in two halves, and checked alike" \
-      "$(sed 's/ / --config-only /p; s/ --config-only / --build-only /' <<<"${want}"; calls '^lipo ')" "${new}"
-  done <<'ROWS'
-ios-core|e2e-ios.yml|false|ios-core-poll ios-bg-mirror
-ios-location|e2e-ios-auth-tier.yml|false|ios-auth-tier
-ios-location|e2e-ios-real-gps.yml|false|ios-real-gps
-ios-profile|e2e-profile.yml:e2e_profile_ios|false|ios-profile-sharing
-ios-bgp-when-in-use-live-sync|e2e-ios-background-publish.yml|when-in-use-live-sync|ios-bg-publish-when-in-use-live-sync
-ios-bgp-always-live-sync|e2e-ios-background-publish.yml|always-live-sync|ios-bg-publish-always-live-sync
-ios-bgp-when-in-use-poll|e2e-ios-background-publish.yml|when-in-use-poll|ios-bg-publish-when-in-use-poll
-ROWS
-
-  # The script itself: each half is what it says, and together they are the whole.
-  for d in "" --config-only --build-only; do
-    : > "${tmp}/calls"
-    HAVEN_LIVE_SYNC=false FAKE_CALLS="${tmp}/calls" PATH="${tmp}/bin:${PATH}" \
-      bash "${REPO_ROOT}/tooling/e2e/ci/prebuild-ios-app.sh" ${d} integration_test/x_test.dart > /dev/null 2>&1 || echo failed >> "${tmp}/calls"
-    calls . > "${tmp}/half${d}"
-  done
-  is "the build's two halves make the whole, configured first" "$(cat "${tmp}/half")" "$(cat "${tmp}/half--config-only" "${tmp}/half--build-only")"
-  is "and only the first is the config pass" "1 0" "$(grep -c -- --config-only "${tmp}/half--config-only") $(grep -c -- --config-only "${tmp}/half--build-only")"
-}
 
 main() {
   local verb="${1:-}"

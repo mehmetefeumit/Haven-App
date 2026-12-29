@@ -26,9 +26,9 @@
 #      refused because a second job attached it after the first had published.
 #   G9 the TestFlight job runs check_ios_app_sdk.sh before uploading,
 #      launch-gate-ios.yml runs it on the candidate before launching it, and
-#      every job of build-check.yml and ios-build.yml that builds the iOS app
-#      runs it on that build: from April 2027 App Store Connect refuses a
-#      build below the iOS 27 SDK.
+#      every job of ios-build.yml that builds the iOS app runs it on that
+#      build: from April 2027 App Store Connect refuses a build below the iOS
+#      27 SDK.
 #   G10 every job that builds for iOS or boots a simulator runs on the
 #      TestFlight job's runner and selects its Xcode before building, and that
 #      runner is an `xcode-NN` image with NN at least check_ios_app_sdk.sh's
@@ -110,7 +110,6 @@ readonly CI_REL='.github/workflows/ci.yml'
 readonly VERDICT_REL='scripts/ci/check_ci_verdict.sh'
 readonly LAUNCH_GATE_IOS_REL='.github/workflows/launch-gate-ios.yml'
 readonly SDK_CHECK_REL='scripts/ci/check_ios_app_sdk.sh'
-readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
 readonly IOS_BUILD_REL='.github/workflows/ios-build.yml'
 readonly RUST_CHECK_REL='.github/workflows/rust-check.yml'
 readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
@@ -118,7 +117,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=125
+readonly SELF_TEST_MUTATIONS=122
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -222,7 +221,7 @@ check() { # <root>
   local f errs=0 key publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
-  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${root}/${BUILD_CHECK_REL}" "${root}/${IOS_BUILD_REL}" "${rc}" "${ios_runner}"; do
+  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${root}/${IOS_BUILD_REL}" "${rc}" "${ios_runner}"; do
     [[ -r "${f}" ]] || { echo "ERROR: ${f#"${root}"/} not found" >&2; return 2; }
   done
   err() { echo "FAIL $1" >&2; errs=$((errs + 1)); }
@@ -264,13 +263,11 @@ check() { # <root>
     || err "G16: every xcodebuild of launch-gate-ios.yml's candidate step (the one setting CANDIDATE_APP) must clone into haven/build/ios/SourcePackages (-clonedSourcePackagesDirPath), where the pin check reads"
   gated_step "$(run_line 'scripts/ci/check_ios_app_sdk\.sh' '--simulator "\$\{CANDIDATE_APP\}"[[:space:]]*$')" "${drive}" <"${lg}" \
     || err "G9: launch-gate-ios.yml must run check_ios_app_sdk.sh --simulator on the candidate before launching it, unconditionally and as its step's whole command"
-  for f in "${BUILD_CHECK_REL}" "${IOS_BUILD_REL}"; do
-    builders="$(jobs_matching "${root}/${f}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
-    [[ -n "${builders}" ]] || err "G9: no ${f##*/} job builds the iOS app"
-    for key in ${builders}; do
-      job_block "${root}/${f}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
-        || err "G9: ${f##*/} ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
-    done
+  builders="$(jobs_matching "${root}/${IOS_BUILD_REL}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
+  [[ -n "${builders}" ]] || err "G9: no ${IOS_BUILD_REL##*/} job builds the iOS app"
+  for key in ${builders}; do
+    job_block "${root}/${IOS_BUILD_REL}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
+      || err "G9: ${IOS_BUILD_REL##*/} ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
   done
 
   local tf tf_runs tf_xc floor wf runs xc sel
@@ -531,9 +528,9 @@ self_test() {
   expect "the gate runs on another image" 1 "${LAUNCH_GATE_IOS_REL}" 's/^    runs-on: xcode-27$/    runs-on: macos-26/'
   expect "the gate selects another Xcode" 1 "${LAUNCH_GATE_IOS_REL}" "s/xcode-version: latest-stable/xcode-version: '27.0'/"
   expect "TestFlight stops selecting Xcode" 1 "${RELEASE_REL}" '/xcode-version: latest-stable/d'
-  expect "an iOS lane runs on another image" 1 ".github/workflows/e2e-ios.yml" 's/^    runs-on: xcode-27 /    runs-on: macos-latest /'
-  expect "an iOS compile check selects no Xcode" 1 ".github/workflows/cross-check.yml" '/maxim-lobanov\/setup-xcode@/d'
-  expect "an iOS compile check builds before it selects Xcode" 1 ".github/workflows/cross-check.yml" 's/^(      - name: Select Xcode)$/      - run: cargo check --target aarch64-apple-ios\n\1/'
+  expect "an iOS lane runs on another image" 1 ".github/workflows/e2e-ios-batches.yml" 's/^    runs-on: xcode-27 /    runs-on: macos-latest /'
+  expect "an iOS compile check selects no Xcode" 1 "${IOS_BUILD_REL}" '/maxim-lobanov\/setup-xcode@/d'
+  expect "an iOS compile check builds before it selects Xcode" 1 "${IOS_BUILD_REL}" 's/^(      - name: Select Xcode)$/      - run: cargo check --target aarch64-apple-ios\n\1/'
   expect "the SDK floor rises above the runner's Xcode" 1 "${SDK_CHECK_REL}" 's/^readonly IOS_SDK_FLOOR=[0-9]+$/readonly IOS_SDK_FLOOR=28/'
   expect "the gate drops the app's XCTest bundle" 1 "${LAUNCH_GATE_IOS_REL}" '/-only-testing:RunnerTests/d'
   expect "an XCTest run with no test case passes" 1 "${LAUNCH_GATE_IOS_REL}" '/RunnerTests ran no test case/d'
@@ -576,9 +573,6 @@ self_test() {
   expect "the IPA SDK check is skipped" 1 "${RELEASE_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
   expect "the gate's SDK check's failure is ignored" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: bash scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
   expect "the gate's SDK check is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: bash scripts\/ci\/check_ios_app_sdk\.sh .*)$/        continue-on-error: true\n\1/'
-  expect "build-check drops its SDK check" 1 "${BUILD_CHECK_REL}" '/check_ios_app_sdk\.sh/d'
-  expect "build-check's SDK check's failure is ignored" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
-  expect "build-check's SDK check is skipped" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
   expect "ios-build drops its SDK check" 1 "${IOS_BUILD_REL}" '/check_ios_app_sdk\.sh/d'
   expect "ios-build's SDK check's failure is ignored" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
   expect "ios-build's SDK check is skipped" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'

@@ -9,13 +9,13 @@ unhealthy emulator/simulator routinely masquerades as a functional failure.**
 
 These are the lanes this guide has failure modes for — the core-flow pair, the
 two that share their harness, and the integration lane. They are **not** the
-full E2E fleet: the iOS scenario lanes (`e2e-ios-background-publish`,
-`e2e-profile`, the real-GPS and auth-tier lanes) and the Android ones are
-inventoried in CLAUDE.md's "CI Pipeline" section. Every Android E2E lane is a
+full E2E fleet, which CLAUDE.md's "CI Pipeline" section inventories. Every iOS
+E2E lane is a row of an `ios_batches` entry of `tooling/e2e/lanes.json`, run by
+its batch's job (failure mode 35), and every Android one a
 row of `tooling/e2e/lanes.json`, run as the job `E2E Android Lanes / lane
 (<row id>)` with the same steps for all: `Drive` is the test, `Finish the lane`
-its oracles and the log scan, `Judge the lane` prints the class word. An iOS
-lane carries its own header, a row's is in its runner
+its oracles and the log scan, `Judge the lane` prints the class word. A
+row's own header is in its runner
 (failure mode 28 is the relay-management lane's status target). A
 symptom below is worth reading against any of them; a lane-specific
 oracle is not. One thing is uniform across the whole fleet, these lanes and
@@ -27,11 +27,10 @@ what keeps that true).
 | Workflow | What it runs | How | Relay |
 |---|---|---|---|
 | rows `core-poll`, `core-live` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the oracle `app-egress-verdict` in `Finish the lane` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
-| `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
-| `e2e-ios-batches.yml` (`ios-core`) | the lanes of `e2e-ios.yml` again, in one job on one simulator: `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path, with a proven reset between them (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` | as `e2e-ios.yml`, started and stopped per lane; none for the mirror |
-| `e2e-ios-batches.yml` (`ios-location`) | the lanes of `e2e-ios-auth-tier.yml` and `e2e-ios-real-gps.yml` again, in one job on one simulator, in that order (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives them with `run-b7-ios-auth-tier.sh` and `run-b4-ios-real-gps.sh` | the host-native relay, started and stopped per lane |
-| `e2e-ios-batches.yml` (`ios-profile`) | the iOS lane of `e2e-profile.yml` again, in a job of its own (failure mode 35), built for both simulator architectures | `ios-batch.sh`, which drives it with `run-ios-sim-scenario.sh` | host-native: the circle relay, the three profile relays (`:7778`–`:7780`) and both `local-blossom` servers, started and stopped by the lane |
-| `e2e-ios-batches.yml` (`ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync`, `ios-bgp-when-in-use-poll`) | the legs of `e2e-ios-background-publish.yml` again, one job each (failure modes 17 and 35); the system's own lines about the app are kept and scanned as well (`sim-lifecycle.log`) | `ios-batch.sh`, which drives them with `run-ios-bg-publish.sh` | the host-native relay, started and stopped by the lane |
+| `e2e-ios-batches.yml` (`ios-core`) | in one job on one simulator, with a proven reset between them (failure mode 35): `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path; each lane's captures — the transcript, both unified-log exports, the relay, proxy and summary logs — are scanned on their own, a core lane's against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` (`flutter test -d <udid>` on a booted simulator), the core ones behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777`, started and stopped per lane; none for the mirror |
+| `e2e-ios-batches.yml` (`ios-location`) | the two location tiers (`b7_ios_auth_tier_test.dart`), then a real CoreLocation fix (`b4_ios_real_gps_test.dart`), in one job on one simulator, in that order (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives them with `run-b7-ios-auth-tier.sh` and `run-b4-ios-real-gps.sh` | the host-native relay, started and stopped per lane |
+| `e2e-ios-batches.yml` (`ios-profile`) | `e2e_profile_sharing.dart`, in a job of its own (failure mode 35), a release gate (failure mode 28), built for both simulator architectures | `ios-batch.sh`, which drives it with `run-ios-sim-scenario.sh` | host-native: the circle relay, the three profile relays (`:7778`–`:7780`) and both `local-blossom` servers, started and stopped by the lane |
+| `e2e-ios-batches.yml` (`ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync`, `ios-bgp-when-in-use-poll`) | the three legs of `ios_bg_publish_test.dart`, one job each (failure modes 17 and 35); the system's own lines about the app are kept and scanned as well (`sim-lifecycle.log`) | `ios-batch.sh`, which drives them with `run-ios-bg-publish.sh` | the host-native relay, started and stopped by the lane |
 | row `background-catchup` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-nightly.yml` | The rows marked `nightly`, every night; by hand, those or the one lane its `filter` names, on any branch: `gh workflow run e2e-nightly.yml --ref <branch> -f filter=core-live` (or `ios-core-live`, any id of `tooling/e2e/lanes.json`) | schedule and `workflow_dispatch` | as the lane |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
@@ -42,17 +41,14 @@ what keeps that true).
 | row `profile-android-ui` | `e2e_profile_ui_photo.dart`: the Identity-page photo trip through the REAL Photo Picker and uCrop with background sharing on (cancel, pick, rename, replace, remove, re-add), each edit asserted as one kind-0 on every profile relay, Bob downloading through the Primal mimic's 302; a release gate job (failure mode 28) | `run-photo-ui-scenario.sh`: seeds the gallery, runs the host sidecar beside `run-single-avd-scenario.sh` | strfry containers (circle + three profile relays), the Primal-mimicking `local-blossom` (primary, `:3000` + CDN `:3001`) and the hzrd149 container (fallback, `:3002`) |
 | row `integration` | nine component targets (`smoke_test`, `app_test`, `keyring_test`, …, `onboarding_online_test`), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777`; `onboarding_online_test` also gets five more, `:7778`–`:7782`: three for the profile pool, one each for discovery and location |
 
-Every row names `HAVEN_LIVE_SYNC` in its `env`, and `e2e-ios.yml` takes a
-`live_sync` boolean input (default **false**) and always passes
-`--dart-define=HAVEN_LIVE_SYNC=<input>`, so a lane forces its receive path
-rather than inheriting the compiled-in default.
+Every row names `HAVEN_LIVE_SYNC` in its `env`, so a lane forces its receive
+path rather than inheriting the compiled-in default.
 
-`ci.yml` runs **both paths on every commit**: `core-poll` / `e2e-ios` on the
-poll path (flag-off) and `core-live` / `e2e-ios-live-sync` on the live path (flag-on). All four gate. To re-run one
+`ci.yml` runs **both paths on every commit**: `core-poll` / `ios-core-poll` on the
+poll path (flag-off) and `core-live` / `ios-core-live` on the live path (flag-on). All four gate. To re-run one
 lane on a branch without the full fleet, start `e2e-nightly.yml` by hand with
 its id as the `filter`: it calls the reusable workflows `ci.yml` calls, so it
-cannot drift from the gate. For iOS that is `e2e-ios-batches.yml`, which `ci.yml`
-runs beside the older `e2e-ios.yml` until phase 5 of the plan deletes that one.
+cannot drift from the gate.
 
 Note which way round the two paths sit today: `liveSyncEnabled` defaults to
 **true** (M11 Phase B), so the LIVE path is what production ships. The flag-off
@@ -106,8 +102,8 @@ if (!const bool.fromEnvironment('HAVEN_E2E_NO_BACKGROUND')) {
 ```
 
 `HAVEN_E2E_NO_BACKGROUND=true` is set **only** on the `e2e_combined` builds
-(rows `core-poll` and `core-live` in their `env`; `e2e-ios.yml` per-step `env` threaded
-through `run-ios-sim-scenario.sh`, mirroring the `HAVEN_LIVE_SYNC` "S1" pattern).
+(rows `core-poll`, `core-live`, `ios-core-poll` and `ios-core-live` in their `env`, the
+iOS ones threaded through `run-ios-sim-scenario.sh`, mirroring the `HAVEN_LIVE_SYNC` "S1" pattern).
 It is **never** set on the `background-catchup` row (which exists to test that system)
 or in production. `e2e_combined` does not exercise the foreground service, so
 opting it out is free.
@@ -324,9 +320,8 @@ use `flutter drive` (Android) which leaves the app installed.
 
 **Symptom.** In ci.yml (or e2e-nightly.yml,
 launch-gate-android-dispatch.yml) the job `Android Gradle Dependencies /
-Resolve and verify offline` is red; every Android lane, `Debug Builds`, the
-Android launch gate and the iOS job that shares
-build-check.yml with them are SKIPPED; `verdict` (All jobs passed) is red and
+Resolve and verify offline` is red; every Android lane, `Debug Builds` and
+the Android launch gate are SKIPPED; `verdict` (All jobs passed) is red and
 lists each of them. No test ran anywhere on Android.
 
 **Why it is built this way.** Until 2026-11-26 every Android lane resolved its
@@ -1022,20 +1017,19 @@ proxy and unified-log exports, both against the same manifest.
 the manifest holds depends on the lane's profile (`HAVEN_LOGSCAN_PROFILE` on
 the iOS lanes, the runner's own choice elsewhere):
 
-* **`proxy`** — the `core-poll` and `core-live` rows, `e2e-ios.yml` and the two core
-  lanes of `e2e-ios-batches.yml`, the recording lanes:
+* **`proxy`** — the `core-poll`, `core-live`, `ios-core-poll` and `ios-core-live`
+  rows, the recording lanes:
   sealed from the declaration sidecars the recording proxy wrote
   (`*.needles.decl`), with the host needles added. A sidecar the drive never
   wrote is rc 3 before the seal (`no needle declaration sidecar`: the drive
   never reached the proxy's declaration channel — the proxy not running, not
   the recording one, or started before the needle directory was rotated), and
   `check-proxy-sidecar-summary.sh` must have read a healthy recorder summary
-  first. On `e2e-ios.yml` the retry command rotates the directory per attempt
+  first. On the iOS lanes the retry command rotates the directory per attempt
   (`rotate-needle-dir.sh`), so a stalled attempt's sidecar never reaches the
   next attempt's seal.
 * **`host`** — every proxy-less device lane (the other fourteen
-  Android rows, `e2e-profile.yml`, the three iOS scenario lanes, and every
-  other lane of `e2e-ios-batches.yml`): nothing was
+  Android rows, and every other iOS lane): nothing was
   declared over a channel, so the seal declares what the host knows —
   `tooling/e2e/ci/host-needles.sh`: the four fixed harness seeds derived to
   pubkeys (`--host-seed`; the seed itself is never printed and never written
@@ -1045,9 +1039,9 @@ the iOS lanes, the runner's own choice elsewhere):
   `--declared-plants none`: no channel could hand the app a token to print, so
   no Dart plant is reconciled, while the `rust`/`kotlin`/`swift` shape plants
   still are. A multi-target lane seals its one manifest before the first
-  target (with its `--floor drive=…`) and every later gate reuses it (so does
-  `e2e-ios.yml`'s second drive, under `proxy`: the seal writes `create_new`,
-  and reuse is right only because the mirror drive declares nothing new). The
+  target (with its `--floor drive=…`) and every later gate reuses it (the
+  seal writes `create_new`; under `proxy`, reuse would be right only for a drive
+  that declares nothing new). The
   directory gate types each `*.log` by name — `*logcat*`, `*drive*`, the
   exact relay-producer names listed in `logscan-gate.sh`
   (`LOGSCAN_RELAY_LOG_NAMES`: `strfry*.log`, `relay.log`,
@@ -1750,7 +1744,7 @@ before anything reaches the socket;
 scenario's `if (wireRecorderDeclared)` no longer covers EVERY emit; and the
 "recorder gate" group in `haven/test/e2e/test_relay_transport_test.dart` pins
 that an undeclared build writes no frame at all. On the WIRED lanes
-(`core-poll`, `core-live`, `e2e-ios.yml`) the same message means the app was pointed
+(`core-poll`, `core-live`, `ios-core-poll`, `ios-core-live`) the same message means the app was pointed
 past the proxy or the proxy stopped recording, and a missing sentinel there is
 a META-FLOOR at every host oracle, never a pass.
 
@@ -2337,17 +2331,17 @@ that is not `<vMAJOR.MINOR.PATCH> <android|ios|all> <reason>`).
 
 Three release gate jobs (`scripts/ci/check_ci_verdict.sh`): the API-level
 scenario on Android (`E2E Android Lanes / lane (profile-android)`) and on iOS
-(`e2e-profile.yml`'s one job), and the Android photo UI trip (`lane
+(`E2E iOS (profile batch) / batch`), and the Android photo UI trip (`lane
 (profile-android-ui)`). One re-run policy holds for all three: re-run a job only
 when its logs attribute the failure to infrastructure — the photo UI job's verdict rc 3;
 for the two API-level jobs, which print no verdict class, a red step outside
 the drive (an image pull, a host server that never started, Gradle
 resolution, the emulator or simulator boot) or a device lost mid-drive
-(`emulator-5554 went offline`, the iOS runner's infrastructure verdict). A
+(`emulator-5554 went offline`, the iOS batch's result `infra`, failure mode 35). A
 harness red (rc 2) is fixed in the harness, never re-run to green. Any other
 red is product and blocks the tag.
 
-**`profile-android` / `e2e_profile_ios`** (the API-level scenario). The
+**`profile-android` / `ios-profile-sharing`** (the API-level scenario). The
 primary is the Primal mimic (`tooling/e2e/local-blossom --profile primal`):
 its log (`blossom-primary.log`) holds fixed phrases only — `upload: ok` and
 `refused: <reason>` (`bad_b64` = a token not in padded standard base64,
@@ -3114,7 +3108,7 @@ the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its nam
 
 | Result | Means | Do |
 |---|---|---|
-| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as for the same lane in its old workflow (`e2e-ios.yml`, `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml`, `e2e-profile.yml`, `e2e-ios-background-publish.yml`); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
+| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as the failure mode of that lane says (28 for the profile lane, 17 for the background-publish legs); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
 | `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict, or the simulator was gone before any app of the lane ran and did not boot again | re-run the job |
 | `harness` | the runner refused its arguments, its environment or a step of its own preparation, such as a grant (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
 | `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |

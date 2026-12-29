@@ -80,16 +80,16 @@ jobs:
   # start because nothing ever launched a release build, so this workflow
   # launches the exact APKs before anything is published, and launches a
   # simulator build of the tag's tree before TestFlight (a signed device IPA
-  # cannot run on a simulator); ci.yml's iOS launch gate and its public-profile
-  # E2E jobs, Android and iOS, are also among the gate jobs check_ci_verdict.sh requires.
+  # cannot run on a simulator); ci.yml's iOS device build, iOS launch gate and
+  # public-profile E2E jobs, Android and iOS, are also among the gate jobs check_ci_verdict.sh requires.
   # ---------------------------------------------------------------------------
   gate:
     name: CI passed on this commit
     runs-on: ubuntu-latest
-    # The script's own deadline is 180 minutes (the slowest gate jobs are the
-    # photo UI lane, capped at 143 behind its APK's build, and e2e-profile.yml's
-    # iOS job, capped at 135 behind the rust stage).
-    timeout-minutes: 190
+    # The script's own deadline is 330 minutes (the slowest gate job is the iOS
+    # profile batch, capped at 237 behind the rust stage and a free Mac), and the
+    # two capped steps before it take 15 at most.
+    timeout-minutes: 350
     permissions:
       actions: read
       contents: read

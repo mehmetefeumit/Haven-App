@@ -1,7 +1,7 @@
 #!/usr/bin/env dart
 // bgp-wire-probe.dart — the HOST's wire oracle for P3's settle window.
 //
-// P3 of the e2e-ios-background-publish lane promises that disabling background
+// P3 of the ios-bg-publish-* lanes promises that disabling background
 // sharing while the app is still OS-backgrounded stops publishing. The drive
 // target proves that from INSIDE the app: it snapshots the relay's kind-445
 // set, disables, waits out one full max-jitter interval and diffs. That proof

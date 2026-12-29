@@ -16,10 +16,13 @@ name: E2E iOS batches
 # and everything after them are exactly the text it knows, so a change here is
 # a change there.
 #
-# The name is temporary: e2e-ios.yml, e2e-ios-auth-tier.yml,
-# e2e-ios-real-gps.yml, e2e-ios-background-publish.yml and the iOS job of
-# e2e-profile.yml run beside it until the parity runs are in, and then this file
-# takes the first one's name.
+# What no lane here can show. A simulator keeps a backgrounded app alive, so a
+# bug of a device's suspension, of a relaunch or of BGTaskScheduler stays on the
+# physical checklist (docs/M7_BACKGROUND_SHARING.md §6). The relay is
+# tooling/e2e/local-relay, not strfry: it does not implement NIP-40, so an
+# expired event stays readable. And macOS has no iptables, so there is no egress
+# guard (tooling/e2e/ci/setup-network-guard.sh): the recorder sees what is sent
+# through it, and does not bound what is sent elsewhere.
 
 on:
   workflow_call:
@@ -39,8 +42,8 @@ jobs:
   batch:
     name: batch
     runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
-    # The capless steps are e2e-ios.yml's own, so its measurement stands for them.
-    # job-uncapped-minutes: 5.4 (210 runs of e2e-ios.yml, worst 29548776682)
+    # Measured on the core flow's own job, whose capless steps these are.
+    # job-uncapped-minutes: 5.4 (210 runs, worst 29548776682)
     timeout-minutes: ${{ inputs.job_cap }}
     env:
       FLUTTER_SUPPRESS_ANALYTICS: "true"
@@ -68,8 +71,7 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-ios-sim
 
-      # No cargo cache: e2e-ios.yml's is keyed by its job and cannot be read
-      # here, a hit saves 90 s, and the store is already over its size.
+      # No cargo cache: a hit saves 90 s, and the store is already over its size.
       - name: Build the runtime log scanner
         timeout-minutes: 10
         run: cargo build --release --manifest-path tooling/logscan/Cargo.toml

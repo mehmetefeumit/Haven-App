@@ -188,8 +188,9 @@ readonly DEFAULT_LISTEN_PORT='7788'
 # ---------------------------------------------------------------------------
 readonly KNOWN_UNWIRED_LANES=(
   # The Android lanes are rows of tooling/e2e/lanes.json, read as `lane.sh
-  # render` writes them, one job per row (main), so the core rows meet the
-  # chain below and a new row is excused by name or meets it too.
+  # render` writes them, one job per row (main), and the iOS ones as
+  # `ios-batch.sh render` does, one per batch, so the core rows and batch meet
+  # the chain below and a new one is excused by name or meets it too.
 
   # Component integration tests. They exercise the FFI and service layer
   # against a relay, not the product's own publish path, so a send-side wire
@@ -202,10 +203,6 @@ readonly KNOWN_UNWIRED_LANES=(
   # their journals would carry a fraction of the kind set the closed-world
   # oracle is built to close over — and a lane whose oracle certifies a sample
   # it never had is the failure mode Workstream C exists to prevent.
-  'e2e-ios-real-gps.yml:e2e_ios_real_gps'
-  'e2e-ios-auth-tier.yml:e2e_ios_auth_tier'
-  'e2e-ios-background-publish.yml:e2e_ios_bg_publish'
-  # Those three again, as `ios-batch.sh render` writes them.
   'e2e-ios-batches.yml:batch-ios-location'
   'e2e-ios-batches.yml:batch-ios-bgp-when-in-use-live-sync'
   'e2e-ios-batches.yml:batch-ios-bgp-always-live-sync'
@@ -240,7 +237,6 @@ readonly KNOWN_UNWIRED_LANES=(
   # plane's kinds only, and the circle relay no kind 0 from anyone. Kind-0 REQ
   # containment needs a recorder and is proved by the Rust layers.
   'e2e-android.yml:lane-profile-android'
-  'e2e-profile.yml:e2e_profile_ios'
   'e2e-ios-batches.yml:batch-ios-profile'
   # The photo UI row: the same hosts, the same exemption. Its
   # subject is the device-side trip through the picker and uCrop, which no
@@ -395,10 +391,10 @@ token_is_bound() { # token_is_bound <normalised-token> <job-text>
   #
   # The binding must carry a NON-EMPTY value. `NAME: ""` is a binding in the
   # grammatical sense and none at all in the sense this check exists for: it
-  # is exactly the "both halves expand to empty" hole described above, and
-  # e2e-ios.yml really does carry `HAVEN_WIRE_SENTINEL: ""` on its
-  # deliberately-uninstrumented background-mirror step. Accepting it let the
-  # guard bless a lane whose mint step had been deleted.
+  # is exactly the "both halves expand to empty" hole described above. The old
+  # iOS core lane carried `HAVEN_WIRE_SENTINEL: ""` on its uninstrumented
+  # background-mirror step, and accepting it let the guard bless a lane whose
+  # mint step had been deleted.
   grep -qE "(^|[^[:alnum:]_.])${t}[[:space:]]*[:=][[:space:]]*(\"[^\"]+\"|'[^']+'|[^[:space:]\"'][^[:space:]]*)" \
     <<<"$(sed 's/--dart-define=[^[:space:]]*//g' <<<"${txt}")"
 }
@@ -1266,9 +1262,9 @@ self_test() {
   # --- E5b. The same hole with a binding PRESENT but EMPTY. `NAME: ""` is a
   #          binding grammatically and none at all in the sense this check
   #          exists for -- both halves still expand to empty. It is not a
-  #          hypothetical shape: e2e-ios.yml carries `HAVEN_WIRE_SENTINEL: ""`
-  #          on its deliberately-uninstrumented background-mirror step, so a
-  #          lane whose mint step was deleted would still have looked bound.
+  #          hypothetical shape: the old iOS core lane carried it on its
+  #          uninstrumented background-mirror step, so a lane whose mint step
+  #          was deleted would still have looked bound.
   local e5b="${tmp}/e5b"; write_wired_lane "${e5b}"
   write_plain_lane "${e5b}" 'e2e-integration.yml' 'e2e_integration'
   sed -i 's|      HAVEN_WIRE_SENTINEL: HAVEN_WIRE_SENTINEL:.*|      HAVEN_WIRE_SENTINEL: ""|' \
