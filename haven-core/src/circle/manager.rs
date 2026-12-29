@@ -16426,9 +16426,11 @@ mod receive_tests {
             let alice = device();
             let (bob, _own, first) = publishing_a_key_package().await;
             let package = key_package_from_event(&first).expect("a package");
+            let lifetime = marmot_session::key_package_metadata(&package).expect("it decodes");
             let wrap = invitation_with(&alice, &bob, package, ROUTING).await;
             handed(&bob, &wrap).await;
             let end = current_end(&bob).await.expect("an end");
+            assert_eq!(lifetime.not_after, end, "the package's own end");
 
             bob.to(if at_the_end { end } else { end - HOUR });
             // A hold that sends nothing.
@@ -16564,6 +16566,46 @@ mod receive_tests {
         ticking.await;
 
         assert_eq!(board(&bob), [OwnCell::Current; 3]);
+    }
+
+    /// A kind 30443 of `device`'s account in `first`'s slot that the device
+    /// did not make, stamped a month after `first`.
+    fn a_later_one_in_the_slot(device: &Device, first: &Event) -> Event {
+        use nostr::prelude::{EventBuilder, FinalizeEvent as _};
+        let slot = first.tags.iter().find(|tag| tag_named(tag, "d"));
+        let stamp = first.created_at.as_secs() + 30 * DAY;
+        EventBuilder::new(first.kind, first.content.clone())
+            .tag(slot.expect("a slot").clone())
+            .custom_created_at(nostr::prelude::Timestamp::from_secs(stamp))
+            .finalize(&device.keys)
+            .expect("signed")
+    }
+
+    /// A relay being asked to delete an event is not being sent the package:
+    /// its cell reads checking.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_asked_for_a_deletion_does_not_read_publishing() {
+        let (bob, own, first) = publishing_a_key_package().await;
+        let other = a_later_one_in_the_slot(&bob, &first);
+        own.answer(|_| true, vec![Frame::Event(other), Frame::Eose]);
+        let (release, released) = tokio::sync::watch::channel(false);
+        let asked = Arc::new(AtomicBool::new(false));
+        own.on_publish({
+            let asked = Arc::clone(&asked);
+            move |event| {
+                asked.store(event.kind == Kind::EventDeletion, Ordering::Release);
+                Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep))
+            }
+        });
+
+        let mut ticking = Box::pin(tick(&bob));
+        until_offered(&own, 2, &mut ticking).await;
+        while !asked.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(board(&bob), [OwnCell::Checking]);
+        release.send(true).expect("the relay listens");
+        ticking.await;
     }
 
     /// The pass of a drive shows the same, and a drive that ends before the

@@ -453,7 +453,7 @@ pub struct KpMaintenanceOutcome {
     /// Reads a reachable relay did not finish.
     pub relay_errors: usize,
     /// Whether the last package a relay took has ended and no relay has
-    /// taken another: MDK's record names its publication and holds neither
+    /// acknowledged another: MDK's record names its publication and holds neither
     /// it nor its key (tracker `T-KP-ENDED`). So at every tick while that
     /// lasts, whichever hold deleted the key; never where nothing was ever
     /// published.
