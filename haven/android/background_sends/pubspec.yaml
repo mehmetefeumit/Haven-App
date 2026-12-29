@@ -1,0 +1,24 @@
+name: haven_background_sends
+description: Answers "may the background send?" on every Android engine.
+publish_to: none
+version: 1.0.0
+
+# A plugin and not app code: the generated registrant is the only code of
+# Haven's that runs on the engine workmanager builds for its worker. No Dart
+# here; the read is lib/src/services/background_sends_permission.dart. Kept
+# under haven/android so every guard over the app's Kotlin and Gradle files
+# covers it.
+environment:
+  sdk: ^3.10.7
+  flutter: ">=3.38.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.oblivioustech.haven.background_sends
+        pluginClass: BackgroundSendsPlugin

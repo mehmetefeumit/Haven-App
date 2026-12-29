@@ -236,6 +236,24 @@ object UserStop {
     }
 }
 
+/** [backgroundSendsPermitted] over the inputs [BootResume] reads, live at every call. */
+object BackgroundSends {
+    /** Writes nothing: [UserStop.read], never `enforce`. A read that throws is a no. */
+    fun permitted(context: Context): Boolean = try {
+        val prefs = HavenPrefs.open(context)
+        backgroundSendsPermitted(
+            stop = UserStop.read(context).verdict,
+            sharingOn = HavenPrefs.sharingOn(prefs),
+            disclosureCurrent = HavenPrefs.resumeDisclosureAccepted(prefs),
+            locationGranted = LocationGrants.foreground(context),
+            backgroundRequired = LocationGrants.backgroundRequired,
+            backgroundGranted = LocationGrants.background(context),
+        )
+    } catch (_: Exception) {
+        false
+    }
+}
+
 /**
  * Whether any Haven activity is started (visible). Counted on the main looper,
  * where the boot receiver and the watchdog's decision also run, so the count

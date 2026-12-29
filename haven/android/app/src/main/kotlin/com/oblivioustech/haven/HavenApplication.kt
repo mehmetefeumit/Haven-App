@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
 import androidx.work.Configuration
+import com.oblivioustech.haven.background_sends.BackgroundSendsPlugin
 import com.pravera.flutter_foreground_task.FlutterForegroundTaskPlugin
 import io.crates.keyring.Keyring
 
@@ -64,6 +65,7 @@ class HavenApplication : Application(), Configuration.Provider {
         FlutterForegroundTaskPlugin.addTaskLifecycleListener(PublishWakeLock)
         BackgroundLocation.ServiceEngine.attach(applicationContext)
         FlutterForegroundTaskPlugin.addTaskLifecycleListener(BackgroundLocation.ServiceEngine)
+        BackgroundSendsPlugin.permitted = { BackgroundSends.permitted(this) }
         try {
             Keyring.initializeNdkContext(applicationContext)
         } catch (t: Throwable) {

@@ -510,6 +510,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.2.8"
+  haven_background_sends:
+    dependency: "direct main"
+    description:
+      path: "android/background_sends"
+      relative: true
+    source: path
+    version: "1.0.0"
   hooks:
     dependency: transitive
     description:

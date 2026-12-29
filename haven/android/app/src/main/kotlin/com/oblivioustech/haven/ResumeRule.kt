@@ -52,6 +52,21 @@ fun decideResume(
     else -> ResumeDecision.START
 }
 
+/**
+ * Whether a background process may send group changes, and not only locations:
+ * exactly while sharing may start again by itself. "Cannot tell" is a no, as
+ * for a start.
+ */
+fun backgroundSendsPermitted(
+    stop: StopVerdict,
+    sharingOn: Boolean,
+    disclosureCurrent: Boolean,
+    locationGranted: Boolean,
+    backgroundRequired: Boolean,
+    backgroundGranted: Boolean,
+): Boolean = stop == StopVerdict.NONE && sharingOn &&
+    resumeCauses(disclosureCurrent, locationGranted, backgroundRequired, backgroundGranted) == 0
+
 /** What one resume run does with [decideResume]'s answer. */
 enum class ResumeAction { START, NOTIFY, NOTHING, DISARM }
 
