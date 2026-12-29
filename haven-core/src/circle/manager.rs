@@ -16380,6 +16380,49 @@ mod receive_tests {
         }
     }
 
+    /// A package a Welcome used up is replaced within the minute, once, in
+    /// its own slot, by one of fresh material that outranks it there; one
+    /// nothing used is left alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_a_welcome_used_up_is_replaced_in_its_slot_by_fresh_material() {
+        let tag = |event: &Event, name: &str| {
+            let tag = event.tags.iter().find(|tag| tag_named(tag, name));
+            tag.expect("the tag").clone().to_vec()[1].clone()
+        };
+        let alice = device();
+        let (bob, own, first) = publishing_a_key_package().await;
+        tick_at(&bob, bob.wall.now().0 + 60).await;
+        assert_eq!(key_packages_on(&own).len(), 1, "an unused one was replaced");
+
+        let package = key_package_from_event(&first).expect("a package");
+        let wrap = invitation_with(&alice, &bob, package, ROUTING).await;
+        handed(&bob, &wrap).await;
+        let _joined = bob
+            .manager
+            .accept_invitation(&wrap.id)
+            .await
+            .expect("joined");
+        tick_at(&bob, bob.wall.now().0 + 60).await;
+
+        let packages = key_packages_on(&own);
+        assert_eq!(packages.len(), 2, "not replaced once");
+        let fresh = &packages[1];
+        assert!(tag(fresh, "d") == tag(&first, "d"), "another slot");
+        assert!(
+            fresh.created_at > first.created_at,
+            "it does not outrank it"
+        );
+        assert!(fresh.content != first.content, "the same package");
+        assert!(tag(fresh, "i") != tag(&first, "i"), "the same package");
+        // Compared, never printed: the record holds private material.
+        let current = record_of(&bob).await.current_key_package_ref;
+        let made = Some(tag(fresh, "i"));
+        assert!(current.map(hex::encode) == made, "not the current one");
+
+        tick_at(&bob, bob.wall.now().0 + 60).await;
+        assert_eq!(key_packages_on(&own).len(), 2, "replaced again");
+    }
+
     /// MDK's schedule is followed with an invitation held unanswered, in
     /// this process or from before a restart: the package is replaced at
     /// its refresh time, and one a Welcome used up within the minute.
