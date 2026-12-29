@@ -87,8 +87,12 @@
 #      calls it. Inside a leg the source's data must survive, so a Haven build
 #      is installed there; what an opening proves first is the runner's
 #      --self-test.
+#   G18 ios-build.yml's job that builds the iOS app also probes that build for
+#      SQLCipher's logger and runs `cargo check` for the macOS and the iOS
+#      target, which may run after a failed step but under no other condition:
+#      a step that is gone is no failed job.
 #
-# G4, G9 and G16 read a script only from a step's `run:` line whose whole
+# G4, G9, G16 and G18 read a script only from a step's `run:` line whose whole
 # command is `bash <script> <args>` (`python3 -I` for a .py; no prefix, and no
 # `||`, `&&`, `;`, pipe, subshell or comment after it) in a step that is
 # neither conditional nor continue-on-error and names no `shell:` (a shell
@@ -117,7 +121,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=122
+readonly SELF_TEST_MUTATIONS=130
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -218,7 +222,7 @@ check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
   local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}"
   local rc="$1/${RUST_CHECK_REL}" ios_runner="$1/${IOS_RUNNER_REL}"
-  local f errs=0 key publishers ios_jobs writers builders roots
+  local f errs=0 key target publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
   for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${root}/${IOS_BUILD_REL}" "${rc}" "${ios_runner}"; do
@@ -268,6 +272,14 @@ check() { # <root>
   for key in ${builders}; do
     job_block "${root}/${IOS_BUILD_REL}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
       || err "G9: ${IOS_BUILD_REL##*/} ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
+    job_block "${root}/${IOS_BUILD_REL}" "${key}" \
+      | gated_step "$(run_line '\.\./scripts/ci/check_sqlcipher_logger_omitted\.sh' 'build/ios/iphoneos/Runner\.app[[:space:]]*$')" '' \
+      || err "G18: ${IOS_BUILD_REL##*/} ${key} must run check_sqlcipher_logger_omitted.sh on its iOS build, unconditionally and as its step's whole command"
+    for target in aarch64-apple-darwin aarch64-apple-ios; do
+      job_block "${root}/${IOS_BUILD_REL}" "${key}" | grep -vxF '        if: ${{ !cancelled() }}' \
+        | gated_step "^        run: cargo check --target ${target}[[:space:]]*\$" '' \
+        || err "G18: ${IOS_BUILD_REL##*/} ${key} must run cargo check --target ${target} as its step's whole command, under no condition but !cancelled()"
+    done
   done
 
   local tf tf_runs tf_xc floor wf runs xc sel
@@ -484,7 +496,7 @@ check() { # <root>
     || err "G17: run-launch-gate-ios.sh main() must run reopen_egress_between_legs || return 3 directly before each leg_upgrade, and nothing else may call it"
 
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G17)"
+  echo "release launch gates wired (G1-G18)"
 }
 
 self_test() {
@@ -578,6 +590,14 @@ self_test() {
   expect "ios-build's SDK check is skipped" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
   expect "ios-build moves off the TestFlight runner" 1 "${IOS_BUILD_REL}" 's/^    runs-on: .*/    runs-on: macos-latest/'
   expect "ios-build builds no iOS app" 1 "${IOS_BUILD_REL}" 's/^(        run: )flutter build ios .*$/\1true/'
+  expect "ios-build drops its SQLCipher probe" 1 "${IOS_BUILD_REL}" '/check_sqlcipher_logger_omitted\.sh/d'
+  expect "ios-build's SQLCipher probe reads no build" 1 "${IOS_BUILD_REL}" 's/(check_sqlcipher_logger_omitted\.sh) build.*$/\1/'
+  expect "ios-build's SQLCipher probe is skipped" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_sqlcipher_logger_omitted\.sh .*)$/        if: false\n\1/'
+  expect "the macOS compile check is dropped" 1 "${IOS_BUILD_REL}" '/^        run: cargo check --target aarch64-apple-darwin$/d'
+  expect "the iOS compile check is dropped" 1 "${IOS_BUILD_REL}" '/^        run: cargo check --target aarch64-apple-ios$/d'
+  expect "the iOS compile check checks macOS again" 1 "${IOS_BUILD_REL}" 's/(cargo check --target aarch64-apple-)ios$/\1darwin/'
+  expect "the macOS compile check runs on main only" 1 "${IOS_BUILD_REL}" '/^      - name: Check macOS /,/run:/s/!cancelled\(\)/github.ref == "refs\/heads\/main"/'
+  expect "the iOS compile check continues on error" 1 "${IOS_BUILD_REL}" 's/^(        run: cargo check --target aarch64-apple-ios)$/        continue-on-error: true\n\1/'
   expect "the upgrade-fixture step is dropped" 1 "${RELEASE_REL}" '/- name: Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present\.sh/d'
   expect "the upgrade-fixture step runs on a dispatch too" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{/if: github\.ref_type/d}'
   expect "the upgrade-fixture step is handed a fixed tag" 1 "${RELEASE_REL}" 's/--previous-of "\$\{GITHUB_REF_NAME\}"/--previous-of v0.1.19/'
