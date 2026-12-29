@@ -2524,7 +2524,6 @@ fn end_replaced_copy(
         }
     }
     if welcomes_ended {
-        // Upgrade-only (`T-UPGRADE-ONLY`): only an earlier version wrote it.
         host.notes().clear(group, ChangeNote::WelcomeOwed);
     }
 }

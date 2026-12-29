@@ -1273,10 +1273,10 @@ impl CircleStorage {
                 PRIMARY KEY (mls_group_id, asked)
             ) WITHOUT ROWID;
 
-            -- A Welcome every inbox relay refused as too large, by its id:
-            -- what says the refusal was already told. Dropped with the
-            -- circle.
-            CREATE TABLE IF NOT EXISTS welcomes_too_large (
+            -- A Welcome whose end its circle was already told, by its id:
+            -- every inbox relay refused it as too large, or its time to be
+            -- sent passed. Dropped with the circle.
+            CREATE TABLE IF NOT EXISTS welcomes_told (
                 mls_group_id BLOB NOT NULL,
                 message_id BLOB NOT NULL,
                 PRIMARY KEY (mls_group_id, message_id)
@@ -2196,7 +2196,7 @@ impl CircleStorage {
             "epoch_stall_evidence",
             "dropped_removals",
             "asked_changes",
-            "welcomes_too_large",
+            "welcomes_told",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE mls_group_id = ?1"),

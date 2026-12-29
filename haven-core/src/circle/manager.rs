@@ -1074,7 +1074,6 @@ impl CircleManager {
     /// the tombstone when a session opens.
     pub(crate) fn reconcile_disbanded(&self, mls_group_id: &GroupId) {
         let notes = self.host.notes();
-        // Upgrade-only (`T-UPGRADE-ONLY`): only an earlier version wrote it.
         notes.clear(mls_group_id, ChangeNote::WelcomeOwed);
         notes.clear(mls_group_id, ChangeNote::ReinviteOwed);
     }
@@ -16239,6 +16238,254 @@ mod receive_tests {
         assert!(matches!(offered, Err(CircleError::EngineHeld)));
         assert!(matches!(confirmed, Err(CircleError::EngineHeld)));
         assert_eq!(held_invitations(&bob.manager), 1);
+    }
+
+    // ---------- An invitation no longer sent ----------
+
+    /// How long after it was made an invitation is still sent.
+    const WELCOME_LIFE_SECS: u64 = 95 * 3_600;
+
+    /// Alice's circle, founded with Bob while his `inbox` relays answer as they
+    /// were told to, the circle's relay, and the stamp his invitation's life is
+    /// counted from: now, for one no longer owed.
+    async fn unsent_invitation(
+        inbox: &[&ScriptedRelay],
+    ) -> (Device, Device, ScriptedRelay, GroupId, u64) {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        alice.manager.host().routing().set_inbox(
+            bob.id(),
+            inbox.iter().map(|relay| endpoint(relay)).collect(),
+        );
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let mut rx = alice
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let owed = rx
+            .local(None, |rt| rt.outstanding_welcome_deliveries())
+            .unwrap_or_else(|_| panic!("what is owed is read"));
+        drop(rx);
+        let made_at = owed
+            .first()
+            .map_or_else(|| alice.wall.now().0, |(_, wrap)| wrap.timestamp.0);
+        (alice, bob, relay, group, made_at)
+    }
+
+    /// Whether `device` still tells `group` that an invitation was not sent.
+    fn told_unsent(device: &Device, group: &GroupId) -> bool {
+        device
+            .manager
+            .host()
+            .notes()
+            .stands(group, ChangeNote::WelcomeOwed)
+            .expect("read")
+    }
+
+    /// A background hold that may send nothing.
+    async fn driven_unseen(device: &Device) {
+        let _drive = device
+            .manager
+            .drive_background(crate::relay::runtime_transport::BackgroundSends {
+                permitted: false,
+                window: None,
+                epoch: 0,
+            })
+            .await
+            .expect("driven");
+    }
+
+    /// An invitation no inbox relay acknowledged is told once, when it is no
+    /// longer sent, whatever its relays answered: not again by a later drive
+    /// or after a restart, once the user has been shown it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_no_relay_took_is_told_once_when_it_is_no_longer_sent() {
+        for (answer, foreground) in [
+            (None, true),
+            (Some("blocked: not now"), false),
+            // For its size, in words Haven does not read as such.
+            (Some("invalid: 70000 bytes is over my limit"), true),
+        ] {
+            let case = format!("{answer:?}, foreground {foreground}");
+            let inbox = ScriptedRelay::start();
+            inbox.on_publish(move |_| {
+                answer.map_or(Verdict::HangUp, |answer| Verdict::Refuse(answer.to_owned()))
+            });
+            let (alice, _bob, _relay, group, made_at) = unsent_invitation(&[&inbox]).await;
+            let drives = async |device: &Device| {
+                if foreground {
+                    driven(device, NOW_MS).await;
+                } else {
+                    driven_unseen(device).await;
+                }
+            };
+            // The clock runs on under the test: ten minutes before the end.
+            alice.to(made_at + WELCOME_LIFE_SECS - 600);
+            drives(&alice).await;
+            assert!(!told_unsent(&alice, &group), "{case}: told while sent");
+
+            alice.to(made_at + WELCOME_LIFE_SECS + 1);
+            drives(&alice).await;
+            assert!(told_unsent(&alice, &group), "{case}: not told");
+
+            let notes = alice.manager.host().notes();
+            let notice = notes.notice(&group);
+            assert!(notes.acknowledge(&group, &notice), "premise: shown");
+            assert!(!told_unsent(&alice, &group), "premise: shown");
+            alice.to(made_at + WELCOME_LIFE_SECS + 3_600);
+            drives(&alice).await;
+            assert!(!told_unsent(&alice, &group), "{case}: told again");
+            let alice = restarted(alice);
+            // Past MDK's own deadline too, which it reports otherwise.
+            for later in [2 * 3_600, 8 * 24 * 3_600] {
+                alice.to(made_at + WELCOME_LIFE_SECS + later);
+                drives(&alice).await;
+                assert!(
+                    !told_unsent(&alice, &group),
+                    "{case}: told again after a restart"
+                );
+            }
+        }
+    }
+
+    /// What a circle is told of its invitation is not lost to a restart that
+    /// comes before the user has been shown it, nor to an app closed until
+    /// MDK's own deadline has passed too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_told_invitation_stands_after_a_restart() {
+        // MDK's is seven days from the making, up to two after the stamp.
+        for after in [WELCOME_LIFE_SECS + 1, 10 * 24 * 3_600] {
+            let inbox = ScriptedRelay::start();
+            inbox.on_publish(|_| Verdict::HangUp);
+            let (alice, _bob, _relay, group, made_at) = unsent_invitation(&[&inbox]).await;
+            alice.to(made_at + after);
+            driven_unseen(&alice).await;
+
+            assert!(told_unsent(&restarted(alice), &group), "after {after} s");
+        }
+    }
+
+    /// An invitation the circle was told is too large is not also told as
+    /// one that was not sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_told_as_too_large_is_not_told_again_at_its_end() {
+        let inbox = ScriptedRelay::start();
+        inbox.on_publish(|_| Verdict::Refuse("invalid: event too large: 65536".to_owned()));
+        let (alice, bob, relay) = (device(), device(), ScriptedRelay::start());
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let invitee = (bob.id(), package_of(&bob).await, vec![endpoint(&inbox)]);
+        let _made = alice
+            .manager
+            .add_with(&group, vec![invitee])
+            .await
+            .expect("invited");
+        assert_eq!(
+            alice
+                .manager
+                .host()
+                .notes()
+                .stands(&group, ChangeNote::WelcomeTooLarge),
+            Some(true),
+            "premise: told as too large"
+        );
+
+        alice.to(alice.wall.now().0 + WELCOME_LIFE_SECS + 1);
+        driven(&alice, NOW_MS).await;
+
+        assert!(!told_unsent(&alice, &group));
+    }
+
+    /// One relay of the invitee's inbox that took the invitation is enough:
+    /// nothing is told at its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_one_relay_took_is_not_told_at_its_end() {
+        let (took, refused) = (ScriptedRelay::start(), ScriptedRelay::start());
+        refused.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let (alice, _bob, _relay, group, made_at) = unsent_invitation(&[&took, &refused]).await;
+        assert_eq!(wraps(&took).len(), 1, "premise: taken");
+
+        alice.to(made_at + WELCOME_LIFE_SECS + 1);
+        driven(&alice, NOW_MS).await;
+
+        assert!(!told_unsent(&alice, &group));
+    }
+
+    /// An invitee who joined on an invitation whose acknowledgement was lost
+    /// answered it: nothing is told at its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_its_invitee_answered_is_not_told_at_its_end() {
+        let inbox = ScriptedRelay::start();
+        let kept = Arc::new(std::sync::Mutex::new(None));
+        let keep = kept.clone();
+        inbox.on_publish(move |event| {
+            *keep.lock().expect("the wrap") = Some(event.clone());
+            Verdict::HangUp
+        });
+        let (alice, bob, relay, group, made_at) = unsent_invitation(&[&inbox]).await;
+        let wrap = kept.lock().expect("the wrap").clone().expect("offered");
+        let _circle = joins(&bob, &wrap).await;
+        settles_a_commit_of(&alice, &bob, &relay, &group).await;
+        alice.window.advance_ms(60_000);
+        let mut rx = alice
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let applied = alice
+            .manager
+            .receive_state()
+            .advance(
+                &mut rx,
+                alice.manager.host(),
+                &group,
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(matches!(applied, Ok(Ok(_))), "premise: advanced");
+        drop(rx);
+
+        alice.to(made_at + WELCOME_LIFE_SECS + 1);
+        driven(&alice, NOW_MS).await;
+
+        assert!(!told_unsent(&alice, &group));
+    }
+
+    /// Nothing is told of an invitation to a circle that is over: disbanded,
+    /// or gone from this device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_to_a_circle_that_is_over_is_not_told() {
+        use cgka_traits::storage::GroupStorage as _;
+        for disbanded in [true, false] {
+            let inbox = ScriptedRelay::start();
+            inbox.on_publish(|_| Verdict::HangUp);
+            let (alice, _bob, _relay, group, made_at) = unsent_invitation(&[&inbox]).await;
+            if disbanded {
+                let store = alice.manager.host().store();
+                let mut record = store.get_group(&group).expect("the record");
+                record.disbanded = Some(cgka_traits::group::DisbandTombstone {
+                    epoch: record.epoch,
+                    actor: alice.id(),
+                    origin_commit_id: None,
+                    commit_digest: [0; 32],
+                    local_was_committer_leaf: true,
+                    former_members: Vec::new(),
+                    announced: true,
+                });
+                store
+                    .put_group_keeping_roster(&record)
+                    .expect("the tombstone is kept");
+            } else {
+                assert!(alice.manager.storage.delete_circle(&group).expect("gone"));
+            }
+
+            alice.to(made_at + WELCOME_LIFE_SECS + 1);
+            driven_unseen(&alice).await;
+
+            assert!(!told_unsent(&alice, &group), "disbanded {disbanded}");
+        }
     }
 
     // ---------- KeyPackage retention (K2) ----------

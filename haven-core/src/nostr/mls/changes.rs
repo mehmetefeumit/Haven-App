@@ -718,7 +718,7 @@ pub fn fold_effects(
 
     for failure in &effects.welcome_failures {
         if let (Some(_), Some(group_id)) = (failure.size_class, failure.group_id.as_ref()) {
-            if notes.mark_welcome_too_large(group_id, &failure.message_id) == Some(true)
+            if notes.mark_welcome_told(group_id, &failure.message_id) == Some(true)
                 && notes.note(group_id, ChangeNote::WelcomeTooLarge)
             {
                 folded
@@ -3071,12 +3071,12 @@ pub mod tests {
             self.notes.forget_asked_change(group, asked);
         }
 
-        fn mark_welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
-            self.notes.mark_welcome_too_large(group, welcome)
+        fn mark_welcome_told(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.mark_welcome_told(group, welcome)
         }
 
-        fn welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
-            self.notes.welcome_too_large(group, welcome)
+        fn welcome_told(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.welcome_told(group, welcome)
         }
     }
 

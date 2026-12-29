@@ -533,25 +533,25 @@ impl CircleStorage {
     }
 
     /// Whether the row was new.
-    fn write_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Result<bool> {
+    fn write_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Result<bool> {
         let conn = self
             .conn()
             .lock()
             .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
         let written = conn.execute(
-            "INSERT OR IGNORE INTO welcomes_too_large (mls_group_id, message_id) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO welcomes_told (mls_group_id, message_id) VALUES (?1, ?2)",
             params![group_id.as_slice(), welcome.as_slice()],
         )?;
         Ok(written > 0)
     }
 
-    fn read_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Result<bool> {
+    fn read_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Result<bool> {
         let conn = self
             .conn()
             .lock()
             .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
         Ok(conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM welcomes_too_large
+            "SELECT EXISTS (SELECT 1 FROM welcomes_told
              WHERE mls_group_id = ?1 AND message_id = ?2)",
             params![group_id.as_slice(), welcome.as_slice()],
             |row| row.get(0),
@@ -976,15 +976,15 @@ impl CommitNotes for CircleStorage {
         }
     }
 
-    fn mark_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
-        self.write_welcome_too_large(group_id, welcome)
-            .inspect_err(|e| log::warn!("a Welcome too large was not recorded: {}", e.code()))
+    fn mark_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+        self.write_welcome_told(group_id, welcome)
+            .inspect_err(|e| log::warn!("a Welcome's end was not recorded as told: {}", e.code()))
             .ok()
     }
 
-    fn welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
-        self.read_welcome_too_large(group_id, welcome)
-            .inspect_err(|e| log::warn!("a Welcome too large was not read: {}", e.code()))
+    fn welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+        self.read_welcome_told(group_id, welcome)
+            .inspect_err(|e| log::warn!("a Welcome's told end was not read: {}", e.code()))
             .ok()
     }
 
@@ -1441,7 +1441,7 @@ mod spine_tests {
         assert_eq!(kept[0].asked, change);
         assert!(kept[0].removes.is_empty());
         assert_eq!(
-            reopened.welcome_too_large(&circle, &MessageId::new(vec![9; 32])),
+            reopened.welcome_told(&circle, &MessageId::new(vec![9; 32])),
             Some(true)
         );
     }
@@ -1454,7 +1454,7 @@ mod spine_tests {
         let member = MemberId::new(vec![3; 32]);
         for circle in [&leaving, &staying] {
             assert!(storage.keep_asked_change(circle, &asked, std::slice::from_ref(&member)));
-            assert_eq!(storage.mark_welcome_too_large(circle, &welcome), Some(true));
+            assert_eq!(storage.mark_welcome_told(circle, &welcome), Some(true));
         }
 
         storage.delete_circle(&leaving).unwrap();
@@ -1463,12 +1463,12 @@ mod spine_tests {
             storage.asked_changes(&leaving).map(|kept| kept.len()),
             Some(0)
         );
-        assert_eq!(storage.welcome_too_large(&leaving, &welcome), Some(false));
+        assert_eq!(storage.welcome_told(&leaving, &welcome), Some(false));
         assert_eq!(
             storage.asked_changes(&staying).map(|kept| kept.len()),
             Some(1)
         );
-        assert_eq!(storage.welcome_too_large(&staying, &welcome), Some(true));
+        assert_eq!(storage.welcome_told(&staying, &welcome), Some(true));
     }
 
     /// A store that cannot say answers "unknown" to every read and "not
@@ -1495,13 +1495,13 @@ mod spine_tests {
         assert!(storage.asked_changes(&circle).is_none());
 
         drop_table(&storage, "asked_changes");
-        drop_table(&storage, "welcomes_too_large");
+        drop_table(&storage, "welcomes_told");
         let lines = crate::test_log::capture_log_lines(async {
             assert!(!storage.keep_asked_change(&circle, &asked, std::slice::from_ref(&member)));
             assert!(storage.asked_changes(&circle).is_none());
             storage.forget_asked_change(&circle, &asked);
-            assert_eq!(storage.mark_welcome_too_large(&circle, &asked), None);
-            assert_eq!(storage.welcome_too_large(&circle, &asked), None);
+            assert_eq!(storage.mark_welcome_told(&circle, &asked), None);
+            assert_eq!(storage.welcome_told(&circle, &asked), None);
         })
         .await;
         assert_eq!(lines.len(), 5, "premise: every failure is logged");

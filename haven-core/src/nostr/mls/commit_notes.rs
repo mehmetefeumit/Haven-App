@@ -16,8 +16,8 @@
 //!   queued change that carries each, with whom each removes
 //!   ([`CommitNotes::keep_asked_change`]): MDK forgets whom a removal named
 //!   when it undoes it, and the circle is held for them all the same;
-//! * which Welcomes of the circle every relay of their invitee refused as too
-//!   large, so that is told once for each ([`ChangeNote::WelcomeTooLarge`]).
+//! * the Welcomes of the circle whose end it was told, so that each is told
+//!   once ([`ChangeNote::WelcomeTooLarge`], [`ChangeNote::WelcomeOwed`]).
 //!
 //! And one thing more that names somebody: who a removal the user asked for
 //! named, when it was set aside unmade
@@ -116,13 +116,13 @@ pub enum ChangeNote {
     /// lost more races than the engine retries. The winner's state stands;
     /// the user has to ask again. Kept until the user has been shown it.
     ChangeWithdrawn,
-    /// An invitee of the circle is on its roster and their Welcome was not
-    /// yet acknowledged by a relay of their inbox when this was written.
-    ///
-    /// Upgrade-only (`T-UPGRADE-ONLY`): an earlier version wrote it, nothing
-    /// does now. It stands until the user has been shown it, the circle is
-    /// disbanded, or a join over this device's copy withdraws the Welcomes
-    /// that copy owed.
+    /// An invitee of the circle is on its roster and no relay of their inbox
+    /// has acknowledged their Welcome, which is not sent any more
+    /// (`T-WELCOME-LIFE`). Said once for each Welcome, and never for one the
+    /// circle was told is too large. An earlier version wrote it while the
+    /// Welcome was still being sent. It stands until the user has been shown
+    /// it, the circle is disbanded, or a join over this device's copy
+    /// withdraws the Welcomes that copy owed.
     WelcomeOwed,
     /// The circle's routing id is also another circle's on this device: a
     /// rotation, or a Welcome, named one this device already held — routed,
@@ -498,14 +498,14 @@ pub trait CommitNotes: Send + Sync {
     /// Forgets the change kept as `asked`: it was made, undone or dropped.
     fn forget_asked_change(&self, group_id: &GroupId, asked: &MessageId);
 
-    /// Records that every inbox relay refused the circle's Welcome `welcome`
-    /// as too large. `Some(true)` the first time, `Some(false)` once it is
-    /// recorded, `None` when the write did not land.
-    fn mark_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
+    /// Records that the circle was told of the end of its Welcome `welcome`.
+    /// `Some(true)` the first time, `Some(false)` once it is recorded,
+    /// `None` when the write did not land.
+    fn mark_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
 
-    /// Whether [`Self::mark_welcome_too_large`] recorded `welcome`; `None`
+    /// Whether [`Self::mark_welcome_told`] recorded `welcome`; `None`
     /// when that cannot be read.
-    fn welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
+    fn welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
 }
 
 /// A change the user asked for that is not yet made
@@ -541,7 +541,7 @@ struct Kept {
     untold: u16,
     removal_targets: Vec<(KeptTarget, TakenOut)>,
     asked: Vec<AskedChange>,
-    welcomes_too_large: Vec<MessageId>,
+    welcomes_told: Vec<MessageId>,
     /// Writes that raised a note or held a member ([`ChangeNotice`]).
     writes: u64,
 }
@@ -631,22 +631,22 @@ impl CommitNotes for InMemoryCommitNotes {
         }
     }
 
-    fn mark_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+    fn mark_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
         let mut held = self.held();
         let kept = held.entry(group_id.clone()).or_default();
-        let first = !kept.welcomes_too_large.contains(welcome);
+        let first = !kept.welcomes_told.contains(welcome);
         if first {
-            kept.welcomes_too_large.push(welcome.clone());
+            kept.welcomes_told.push(welcome.clone());
         }
         drop(held);
         Some(first)
     }
 
-    fn welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+    fn welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
         Some(
             self.held()
                 .get(group_id)
-                .is_some_and(|kept| kept.welcomes_too_large.contains(welcome)),
+                .is_some_and(|kept| kept.welcomes_told.contains(welcome)),
         )
     }
 
@@ -991,11 +991,11 @@ pub fn asked_changes_and_oversized_welcomes_are_kept_per_circle(notes: &dyn Comm
     );
 
     let welcome = MessageId::new(vec![9; 32]);
-    assert_eq!(notes.welcome_too_large(&circle, &welcome), Some(false));
-    assert_eq!(notes.mark_welcome_too_large(&circle, &welcome), Some(true));
-    assert_eq!(notes.mark_welcome_too_large(&circle, &welcome), Some(false));
-    assert_eq!(notes.welcome_too_large(&circle, &welcome), Some(true));
-    assert_eq!(notes.welcome_too_large(&other, &welcome), Some(false));
+    assert_eq!(notes.welcome_told(&circle, &welcome), Some(false));
+    assert_eq!(notes.mark_welcome_told(&circle, &welcome), Some(true));
+    assert_eq!(notes.mark_welcome_told(&circle, &welcome), Some(false));
+    assert_eq!(notes.welcome_told(&circle, &welcome), Some(true));
+    assert_eq!(notes.welcome_told(&other, &welcome), Some(false));
 }
 
 #[cfg(test)]

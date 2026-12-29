@@ -39,7 +39,9 @@ use cgka_traits::storage::{
 };
 use cgka_traits::transport::TransportEnvelope;
 use cgka_traits::{TransportDeliveryPlane, TransportEndpoint};
-use marmot_session::{AccountError, SessionError, TransportRoutingPolicy, WelcomeRouteLookup};
+use marmot_session::{
+    AccountError, SessionError, TransportRoutingPolicy, WelcomeDeliveryOutcome, WelcomeRouteLookup,
+};
 use nostr::prelude::RelayUrl;
 
 use crate::circle::CircleError;
@@ -58,7 +60,7 @@ use crate::relay::manager::foreign_relay_dialable;
 use crate::relay::retick::{next_receive_retick, owe_unfinished, plane_hold};
 pub use crate::relay::runtime_transport::DriveMode;
 use crate::relay::runtime_transport::{
-    CircleRoute, HavenRouting, MaintenanceStopped, FIRST_SEND_ROOM,
+    welcome_life_ended, CircleRoute, HavenRouting, MaintenanceStopped, FIRST_SEND_ROOM,
 };
 use crate::relay::VerifiedEvent;
 
@@ -2491,6 +2493,8 @@ impl Publishing<'_> {
     /// row names, nor while the open's recovery is owed: either reads as
     /// failed. The maintenance delivers every
     /// Welcome owed; an advance delivers only those of a commit it confirms.
+    /// A Welcome no longer sent is told in any hold not cut short
+    /// ([`Self::tell_ended_welcomes`]).
     /// MDK's own resume of every fanout is never called: each circle's
     /// advance resumes its own.
     pub async fn resume(&self, d: &mut Drive<'_>) -> ResumeOutcome {
@@ -2579,6 +2583,7 @@ impl Publishing<'_> {
         } else if pass.roster_changed {
             self.withdraw_unwanted_welcomes(d);
         }
+        self.tell_ended_welcomes(d);
         // Only of a pass that ran: one the Welcomes refused is no run, and
         // what it left owed would read as due now at every drive.
         let maintenance_after_ms = may_maintain
@@ -2677,6 +2682,63 @@ impl Publishing<'_> {
             all_named &= withdrawn || named == Some(true);
         }
         all_named
+    }
+
+    /// Tells each circle, once, of a Welcome that is not sent any more and
+    /// that no inbox relay ever acknowledged ([`ChangeNote::WelcomeOwed`]).
+    ///
+    /// Not of one its circle was told is too large; of one still not wanted,
+    /// or that cannot be judged now ([`welcome_still_wanted`]); nor of one
+    /// its invitee has answered: a joiner's first commit replaces the leaf
+    /// their invitation added. Every read that fails is made again at the
+    /// next drive. Haven's own, as its cut is (tracker `T-WELCOME-LIFE`).
+    fn tell_ended_welcomes(&self, rx: &mut Receive<'_>) {
+        if self.host.gate().cut_short() {
+            return;
+        }
+        let now = rx.wall_clock_now().0;
+        let Ok(invites) = rx.local(None, |rt| rt.welcome_delivery_outcomes(None, None)) else {
+            return;
+        };
+        if invites.is_empty() {
+            return;
+        }
+        // Each wrap's own stamp, which is what the cut is made from: up to
+        // two days before the Welcome's record was made (NIP-59).
+        let Ok(owed) = rx.local(None, |rt| rt.outstanding_welcome_deliveries()) else {
+            return;
+        };
+        let notes = self.host.notes();
+        for WelcomeDeliveryOutcome { record, state, .. } in invites.into_iter().flatten() {
+            let ended = match state {
+                WelcomeDeliveryState::Undeliverable { .. } => true,
+                WelcomeDeliveryState::Sending { .. } => owed.iter().any(|(_, wrap)| {
+                    wrap.id == record.welcome_id && welcome_life_ended(wrap.timestamp.0, now)
+                }),
+                _ => false,
+            };
+            let (group, welcome) = (&record.group_id, &record.welcome_id);
+            if !ended
+                || record.accepted_at.is_some()
+                || notes.welcome_told(group, welcome) != Some(false)
+                || welcome_still_wanted(
+                    self.circles.names(group).ok(),
+                    &rx.group_record(group),
+                    rx.epoch_state(group).as_ref(),
+                    &record.recipient,
+                ) != Some(true)
+            {
+                continue;
+            }
+            let unanswered = rx
+                .local(Some(group), |rt| rt.member_add_leaf_not_afters(group))
+                .is_ok_and(|added| added.contains_key(&record.recipient));
+            // The note first: a crash between the two tells again, never not
+            // at all.
+            if unanswered && notes.note(group, ChangeNote::WelcomeOwed) {
+                notes.mark_welcome_told(group, welcome);
+            }
+        }
     }
 
     // ── Re-invites and Welcome routes ────────────────────────────────────────

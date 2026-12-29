@@ -4569,12 +4569,12 @@ pub mod tests {
             self.notes.forget_asked_change(group, asked);
         }
 
-        fn mark_welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
-            self.notes.mark_welcome_too_large(group, welcome)
+        fn mark_welcome_told(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.mark_welcome_told(group, welcome)
         }
 
-        fn welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
-            self.notes.welcome_too_large(group, welcome)
+        fn welcome_told(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.welcome_told(group, welcome)
         }
     }
 

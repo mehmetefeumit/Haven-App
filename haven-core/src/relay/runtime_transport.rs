@@ -1411,7 +1411,15 @@ enum Class {
 /// How long after its wrap's `created_at` a Welcome is still sent: an hour
 /// less than the window its recipient's inbox is read over, so one sent is one
 /// that can still be fetched.
+///
+/// Haven's own cut, ahead of MDK's (tracker `T-WELCOME-LIFE`).
 const WELCOME_LIFE_SECS: u64 = 95 * 3_600;
+
+/// Whether a Welcome made at `created_at` is not sent any more at `now`, both
+/// unix seconds.
+pub(crate) const fn welcome_life_ended(created_at: u64, now: u64) -> bool {
+    now >= created_at.saturating_add(WELCOME_LIFE_SECS)
+}
 
 /// The transport the runtime publishes through.
 ///
@@ -1458,7 +1466,7 @@ impl HavenAdapter {
             // Its expiry is read by the send, once it holds the relay.
             Class::Location { .. } => mode.is_none().then_some(Unsent::Declined),
             Class::Welcome => {
-                if self.now_secs() >= event.created_at.as_secs().saturating_add(WELCOME_LIFE_SECS) {
+                if welcome_life_ended(event.created_at.as_secs(), self.now_secs()) {
                     Some(Unsent::Expired)
                 } else {
                     (!full).then_some(Unsent::Held)
