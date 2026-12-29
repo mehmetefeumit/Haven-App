@@ -14408,7 +14408,6 @@ mod maintenance_real_ffi_tests {
     pub(super) struct TrackedRow {
         pub(super) d_tag: String,
         pub(super) key_package: Vec<u8>,
-        created_at: u64,
     }
 
     pub(super) async fn tracked_row(circle: &CircleManagerFfi) -> Option<TrackedRow> {
@@ -14425,7 +14424,6 @@ mod maintenance_real_ffi_tests {
             key_package: tracked
                 .current_key_package
                 .map_or_else(Vec::new, |current| current.bytes().to_vec()),
-            created_at: tracked.authored_event_created_at.map_or(0, |at| at.0),
         })
     }
 
@@ -25925,6 +25923,16 @@ mod driven_entries_tests {
             .await
             .expect("the removal");
         assert_eq!(removed.status, PublishStatusFfi::RolledBack);
+        assert_eq!(
+            alice
+                .manager
+                .inner
+                .circle_recovery(&GroupId::from_slice(&group), super::drive_mode(true))
+                .await
+                .expect("the cause"),
+            Some(haven_core::relay::fanout::RecoveryCause::RelaysRequireAuth),
+            "premise: the core names the authentication",
+        );
         assert_eq!(
             relays
                 .circle_recovery(&alice.manager, group.clone(), true)
