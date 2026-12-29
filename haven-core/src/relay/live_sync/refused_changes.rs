@@ -786,6 +786,15 @@ fn each_was_offered_one_more(device: &Device, before: &[Vec<EventId>; 2]) {
     }
 }
 
+/// Each relay was offered exactly one more change than `before`: the last one
+/// again.
+fn each_was_offered_it_again(device: &Device, before: &[Vec<EventId>; 2]) {
+    for (now, before) in device.changes().iter().zip(before) {
+        assert!(now.len() == before.len() + 1, "a relay was not asked once");
+        assert!(now.last() == before.last(), "another change was sent");
+    }
+}
+
 /// An invite the user asks for is offered to every relay at once, in the wait
 /// that follows a refused removal the engine made by itself.
 #[tokio::test]
@@ -1900,11 +1909,10 @@ impl Inboxes {
     }
 }
 
-/// A founder's device in front of its user, with nothing of its own left to
-/// do, that has just invited someone on `inboxes` to its circle, or
-/// `founding` a new one.
-async fn has_invited(inboxes: &Inboxes, founding: bool) -> Device {
-    let device = Device::new(true).await;
+/// The founder's device, or one invited to the circle, in front of its user
+/// with nothing of its own left to do.
+async fn in_front_with_nothing_due(founder: bool) -> Device {
+    let device = Device::new(founder).await;
     device.manager.keep_circle_for_test(&device.group, CIRCLE);
     device.me.host.mark_caught_up(&device.group);
     device.relays_answer(Answer::Takes);
@@ -1914,7 +1922,21 @@ async fn has_invited(inboxes: &Inboxes, founding: bool) -> Device {
     device.drives().await;
     let parts = device.processor.for_test();
     assert_eq!(parts.drive_due_in(), None, "premise: nothing is due");
+    device
+}
 
+/// A founder's device in front of its user, with nothing of its own left to
+/// do, that has just invited someone on `inboxes` to its circle, or
+/// `founding` a new one.
+async fn has_invited(inboxes: &Inboxes, founding: bool) -> Device {
+    let device = in_front_with_nothing_due(true).await;
+    invites(&device, inboxes, founding).await;
+    device
+}
+
+/// Invites someone on `inboxes` to a circle of the device's own, or `founding`
+/// a new one.
+async fn invites(device: &Device, inboxes: &Inboxes, founding: bool) {
     let guest = device.time.party();
     let packages = ["wss://packages.example.com".to_owned()];
     let minted = build_kp_maintenance_events(&guest.host, &guest.keys, &packages, None, None);
@@ -1942,7 +1964,6 @@ async fn has_invited(inboxes: &Inboxes, founding: bool) -> Device {
     };
     assert_eq!(sent, 1, "premise: one relay took it");
     assert_eq!(inboxes.second.offers(), 1, "premise: the other was silent");
-    device
 }
 
 /// An invitation one inbox relay of its invitee took and another did not is
@@ -1999,4 +2020,64 @@ async fn an_inbox_relay_that_never_takes_an_invitation_wakes_the_session_seldom(
     assert!(hours[1..].iter().all(|(drives, _)| *drives <= 14));
     assert!(hours[1..].iter().all(|(_, asked)| *asked <= 2));
     assert_eq!(inboxes.first.offers(), 1, "asked again");
+}
+
+/// An invitation whose sending was cut before an inbox relay answered for it
+/// is still owed there.
+#[tokio::test]
+async fn an_invitation_cut_while_it_is_sent_is_still_owed() {
+    let device = in_front_with_nothing_due(true).await;
+    let inbox = ScriptedRelay::start();
+    let (reached, mut was_reached) = tokio::sync::watch::channel(false);
+    let (_answers, answered) = tokio::sync::watch::channel(false);
+    inbox.on_publish(move |_| {
+        reached.send_replace(true);
+        Verdict::HoldThen(answered.clone(), Box::new(Verdict::Keep))
+    });
+    let guest = device.time.party();
+    let named = vec![(
+        guest.id(),
+        key_package(&guest, &inbox).await,
+        endpoints(&[&inbox]),
+    )];
+    let mut drive = device.me.host.drive().await.expect("a hold");
+    let publishing = device.publishing();
+    {
+        let made = publishing.add_members(&mut drive, &device.group, named);
+        tokio::pin!(made);
+        tokio::select! {
+            _ = &mut made => panic!("premise: the invite ended"),
+            _ = was_reached.wait_for(|reached| *reached) => {}
+        }
+    }
+    drop(drive);
+
+    assert!(device.manager.owes_invitation_copy());
+}
+
+/// With a removal and an invitation's copy both owed, the session wakes for
+/// whichever is due first.
+#[tokio::test]
+async fn a_change_and_an_invitations_copy_owed_together_each_wake_the_session() {
+    const REMOVALS_WAIT: Duration = Duration::from_secs(30);
+    const COPYS_FLOOR: Duration = Duration::from_mins(1);
+    let inboxes = Inboxes::new();
+    let device = has_invited(&inboxes, true).await;
+    device.relays_answer(Answer::Silent);
+    let removed = device.removes_a_member().await;
+    assert!(removed == EvolutionStatus::Unresolved, "premise");
+    device.processor.request_drive();
+    device.drives_within(Duration::ZERO, 2).await;
+    let offered = device.changes();
+    device.drives_within(REMOVALS_WAIT, 2).await;
+    each_was_offered_it_again(&device, &offered);
+
+    // Offered in vain for ten minutes, the removal waits longer than a copy.
+    device.drives_within(Duration::from_mins(10), 20).await;
+    let inboxes = Inboxes::new();
+    invites(&device, &inboxes, true).await;
+    let offered = device.changes();
+    device.drives_within(COPYS_FLOOR, 3).await;
+    assert_eq!(inboxes.second.offers(), 2, "the copy was not sent");
+    assert!(device.changes() == offered, "premise: the removal waits");
 }
