@@ -244,7 +244,7 @@ spawn_ios_test() {
 # as a stall.
 #
 # It deliberately does NOT bound the BUILD. The cold build is made before the
-# boot, under its own step cap, by prebuild-ios-app.sh (it took up to 27 min
+# attempt, under its own step cap, by prebuild-ios-app.sh (it took up to 27 min
 # inside an attempt, CI run 41492770461); the one here is incremental, and a
 # hung or failed build is deterministic — retrying it hides it. So a build that
 # never completes runs into the caller's attempt timeout with the verdict still

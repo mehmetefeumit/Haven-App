@@ -88,9 +88,10 @@
 #      is installed there; what an opening proves first is the runner's
 #      --self-test.
 #   G18 ios-build.yml's job that builds the iOS app also probes that build for
-#      SQLCipher's logger and runs `cargo check` for the macOS and the iOS
-#      target, which may run after a failed step but under no other condition:
-#      a step that is gone is no failed job.
+#      SQLCipher's logger and runs `cargo check` in haven/rust_builder, whose
+#      platform code it is for, for the macOS and the iOS target; those two may
+#      run after a failed step but under no other condition. A step that is
+#      gone is no failed job.
 #
 # G4, G9, G16 and G18 read a script only from a step's `run:` line whose whole
 # command is `bash <script> <args>` (`python3 -I` for a .py; no prefix, and no
@@ -121,7 +122,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=130
+readonly SELF_TEST_MUTATIONS=134
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -159,13 +160,17 @@ run_line() { # <script path ERE> [<args ERE>] [<launcher>]
 
 # Whether a step whose line matches <run ERE> is neither conditional nor
 # continue-on-error and comes before the first line matching <later ERE>, which
-# must exist ('' for no such line). Reads a job block or one-job workflow.
+# must exist ('' for no such line). Reads a job block or one-job workflow. YAML
+# folds a deeper-indented line after `run:` into its command, so such a step
+# does not run the matched line alone.
 gated_step() { # <run ERE> <later ERE>
   E="$1" B="$2" awk '
     function flush() { if (hit && !soft && !late) ok = 1; hit = 0; soft = 0; late = 0 }
     /^      - / { flush() }
     /^      (- |  )(if|continue-on-error|shell):/ { soft = 1 }
-    $0 ~ ENVIRON["E"] { hit = 1; late = later }
+    folds && /^         [[:space:]]*[^[:space:]#]/ { soft = 1 }
+    /[^[:space:]]/ { folds = 0 }
+    $0 ~ ENVIRON["E"] { hit = 1; late = later; folds = 1 }
     ENVIRON["B"] != "" && $0 ~ ENVIRON["B"] { later = 1 }
     END { flush(); exit !(ok && (ENVIRON["B"] == "" || later)) }'
 }
@@ -222,7 +227,7 @@ check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
   local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}"
   local rc="$1/${RUST_CHECK_REL}" ios_runner="$1/${IOS_RUNNER_REL}"
-  local f errs=0 key target publishers ios_jobs writers builders roots
+  local f errs=0 key target line step publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
   for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${root}/${IOS_BUILD_REL}" "${rc}" "${ios_runner}"; do
@@ -276,9 +281,10 @@ check() { # <root>
       | gated_step "$(run_line '\.\./scripts/ci/check_sqlcipher_logger_omitted\.sh' 'build/ios/iphoneos/Runner\.app[[:space:]]*$')" '' \
       || err "G18: ${IOS_BUILD_REL##*/} ${key} must run check_sqlcipher_logger_omitted.sh on its iOS build, unconditionally and as its step's whole command"
     for target in aarch64-apple-darwin aarch64-apple-ios; do
-      job_block "${root}/${IOS_BUILD_REL}" "${key}" | grep -vxF '        if: ${{ !cancelled() }}' \
-        | gated_step "^        run: cargo check --target ${target}[[:space:]]*\$" '' \
-        || err "G18: ${IOS_BUILD_REL##*/} ${key} must run cargo check --target ${target} as its step's whole command, under no condition but !cancelled()"
+      line="^        run: cargo check --target ${target}[[:space:]]*\$"
+      step="$(job_block "${root}/${IOS_BUILD_REL}" "${key}" | grep -vxF '        if: ${{ !cancelled() }}' | steps_with "${line}")"
+      gated_step "${line}" '' <<<"${step}" && grep -qxF '        working-directory: haven/rust_builder' <<<"${step}" \
+        || err "G18: ${IOS_BUILD_REL##*/} ${key} must run cargo check --target ${target} in haven/rust_builder as its step's whole command, under no condition but !cancelled()"
     done
   done
 
@@ -440,13 +446,7 @@ check() { # <root>
   ! grep -Eq '^    if:.*(always|failure|cancelled)\(\)' "${rel}" \
     || err "G12: a job's if: runs it past a failed need, so past the fixture check"
   for key in ${roots}; do
-    job_block "${rel}" "${key}" | awk '
-      function done_step() { if (audit && !cond && !lenient) ok = 1; audit = cond = lenient = 0 }
-      /^      - / { done_step() }
-      /^        if:/ { cond = 1 }
-      /^        continue-on-error:/ { lenient = 1 }
-      /^        run: python3 -I scripts\/ci\/dependency_audit\.py full$/ { audit = 1 }
-      END { done_step(); exit !ok }' \
+    job_block "${rel}" "${key}" | gated_step '^        run: python3 -I scripts/ci/dependency_audit\.py full$' '' \
       || err "G15: ${key} needs no job, so it must run python3 -I scripts/ci/dependency_audit.py full as a whole step, with no if: and never continuing on error"
   done
 
@@ -597,6 +597,9 @@ self_test() {
   expect "the iOS compile check is dropped" 1 "${IOS_BUILD_REL}" '/^        run: cargo check --target aarch64-apple-ios$/d'
   expect "the iOS compile check checks macOS again" 1 "${IOS_BUILD_REL}" 's/(cargo check --target aarch64-apple-)ios$/\1darwin/'
   expect "the macOS compile check runs on main only" 1 "${IOS_BUILD_REL}" '/^      - name: Check macOS /,/run:/s/!cancelled\(\)/github.ref == "refs\/heads\/main"/'
+  expect "the iOS compile check compiles haven-core" 1 "${IOS_BUILD_REL}" '/^      - name: Check iOS /,/run:/s/haven\/rust_builder/haven-core/'
+  expect "ios-build's SDK check's failure is ignored on a folded line" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1\n\n          || true/'
+  expect "the macOS compile check's failure is ignored on a folded line" 1 "${IOS_BUILD_REL}" 's/^(        run: cargo check --target aarch64-apple-darwin)$/\1\n         || true/'
   expect "the iOS compile check continues on error" 1 "${IOS_BUILD_REL}" 's/^(        run: cargo check --target aarch64-apple-ios)$/        continue-on-error: true\n\1/'
   expect "the upgrade-fixture step is dropped" 1 "${RELEASE_REL}" '/- name: Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present\.sh/d'
   expect "the upgrade-fixture step runs on a dispatch too" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{/if: github\.ref_type/d}'
@@ -628,6 +631,7 @@ self_test() {
   expect "the release's dependency audit runs on a tag only" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        if: github.ref_type != .tag./'
   expect "the release's dependency audit continues on error" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        continue-on-error: true/'
   expect "the release's dependency audit's failure is swallowed" 1 "${RELEASE_REL}" 's/^(        run: python3 -I scripts\/ci\/dependency_audit\.py full)$/\1 || true/'
+  expect "the release's dependency audit's failure is swallowed on a folded line" 1 "${RELEASE_REL}" 's/^(        run: python3 -I scripts\/ci\/dependency_audit\.py full)$/\1\n          || true/'
   expect "the release's dependency audit judges a change only" 1 "${RELEASE_REL}" 's/dependency_audit\.py full$/dependency_audit.py change HEAD~1/'
   expect "the archive's native-pin check is dropped" 1 "${RELEASE_REL}" '/check_ios_native_pinned\.py/d'
   expect "the archive's native-pin check is commented out" 1 "${RELEASE_REL}" 's/^        run: (python3 -I \.\.\/scripts\/ci\/check_ios_native_pinned\.py .*)$/        # run: \1/'
