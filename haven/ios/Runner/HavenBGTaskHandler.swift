@@ -307,18 +307,16 @@ final class HavenBGTaskHandler: NSObject {
     // 2. Expiration handler — always marks the task completed so iOS doesn't
     //    penalise Haven for leaving a task unfinished.
     task.expirationHandler = { [weak self, weak task] in
-      let expire = {
-        // Dart first: the process may be suspended once the task has ended.
-        self?.sessionHandler?.notifyBackgroundWindowEnded()
-        task?.setTaskCompleted(success: false)
-      }
-      // BGTaskScheduler documents no thread for this handler, and a channel
-      // call belongs on the main one.
+      // Dart first: the process may be suspended once the task has ended. A
+      // channel call belongs on the main thread, and BGTaskScheduler documents
+      // none for this handler; off it the call is only queued, because the end
+      // must wait for nothing.
       if Thread.isMainThread {
-        expire()
+        self?.sessionHandler?.notifyBackgroundWindowEnded()
       } else {
-        DispatchQueue.main.async(execute: expire)
+        DispatchQueue.main.async { self?.sessionHandler?.notifyBackgroundWindowEnded() }
       }
+      task?.setTaskCompleted(success: false)
     }
 
     // 3. Durable-intent re-check (C2).

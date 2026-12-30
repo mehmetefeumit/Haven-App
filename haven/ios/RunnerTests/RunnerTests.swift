@@ -495,33 +495,52 @@ final class RunnerTests: XCTestCase {
     }
   }
 
-  /// On whichever thread iOS calls the expiration handler.
-  func testAnExpiringBGTaskTellsDartBeforeItEnds() throws {
-    let snapshot = DefaultsSnapshot(Self.consentKeys)
-    defer { snapshot.restore() }
-    try stubCallsToDart()
+  /// The expiration handler of a `StandInTask` the live handler was given.
+  private func expiringBGTask() throws -> (task: StandInTask, expire: () -> Void) {
     // Off, so the run starts no catch-up: the handler is set before that.
     UserDefaults.standard.set(false, forKey: Self.consentKeys[0])
     let handler = try appDelegateValue("bgTaskHandler", as: NSObject.self)
     let task = StandInTask()
     _ = handler.perform(NSSelectorFromString("handleBGTask:"), with: task)
-    let expire = try XCTUnwrap(task.expirationHandler)
+    return (task, try XCTUnwrap(task.expirationHandler))
+  }
+
+  func testAnExpiringBGTaskTellsDartBeforeItEnds() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys)
+    defer { snapshot.restore() }
+    try stubCallsToDart()
+    let (task, expire) = try expiringBGTask()
 
     task.completed = { [unowned self] in self.events.append("task ended: \($0)") }
     expire()
     XCTAssertEqual(events, ["backgroundWindowEnded", "task ended: false"])
+  }
 
-    events = []
-    let ended = expectation(description: "the task ended")
-    task.completed = { [unowned self] in
-      self.events.append("task ended: \($0)")
-      ended.fulfill()
+  /// Off the main thread the task ends without waiting for it, which is held
+  /// here, and the call to Dart is queued.
+  func testABGTaskExpiringOffTheMainThreadEndsAtOnce() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys)
+    defer { snapshot.restore() }
+    try stubCallsToDart()
+    let (task, expire) = try expiringBGTask()
+
+    var success: Bool?
+    let ended = DispatchSemaphore(value: 0)
+    task.completed = {
+      success = $0
+      ended.signal()
     }
     DispatchQueue.global().async(execute: expire)
-    wait(for: [ended], timeout: 60)
+    XCTAssertEqual(ended.wait(timeout: .now() + 60), .success)
+    XCTAssertEqual(success, false)
+    XCTAssertEqual(events, [])
+
+    // Behind the queued call on the same serial queue.
+    let drained = expectation(description: "the main queue ran")
+    DispatchQueue.main.async { drained.fulfill() }
+    wait(for: [drained], timeout: 60)
     // The wait runs the main loop, where a live manager's own callback can land.
-    XCTAssertEqual(
-      events.filter { $0 != "alwaysLost" }, ["backgroundWindowEnded", "task ended: false"])
+    XCTAssertEqual(events.filter { $0 != "alwaysLost" }, ["backgroundWindowEnded"])
   }
 
   func testAnAuthorizationChangeWithoutAlwaysTellsDart() throws {
