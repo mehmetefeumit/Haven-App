@@ -1177,7 +1177,8 @@ evaluate() {
     # cannot decode the package; it holds the values to what a Haven package
     # decodes to (Marmot `transports/nostr.md` "KeyPackage publication",
     # `foundation/registries.md`): the Rust half is
-    # `build_key_package_event_has_marmot_tag_set_and_no_encoding_or_relays`.
+    # `a_minted_key_package_lists_the_pinned_proposals_and_every_required_component`
+    # (haven-core/src/relay/maintenance/key_package.rs).
     | [ $uSent[] | select(.kind == 30443) ] as $s30443
     | [ (if (($s30443 | length) == 0) then
           "C5.11 precondition: no kind-30443 was PUBLISHED below the sentinel, so no KeyPackage tag value was on the wire to be read."
@@ -1828,9 +1829,9 @@ readonly RELAY_B="ws://127.0.0.1:7779"
 readonly DISCOVERY="ws://127.0.0.1:7999"
 
 # The kind-30443 tag set a Haven package really publishes: the id-list values
-# are what `build_key_package_event` emits for a package minted by this build
-# (the Rust half pins the same values in
-# `build_key_package_event_has_marmot_tag_set_and_no_encoding_or_relays`), so
+# are what MDK builds from a package minted by this build (the Rust half holds
+# a minted one's to them in haven-core/src/relay/maintenance/key_package.rs,
+# `a_minted_key_package_lists_the_pinned_proposals_and_every_required_component`), so
 # C5.11 is exercised against the production shape and not an invented one.
 readonly KP_TAGS='[["d","0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d"],["mls_protocol_version","1.0"],["i","1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"],["mls_ciphersuite","0x0001"],["mls_extensions","0x0006"],["mls_proposals","0x0008","0x000a"],["app_components","0x8001","0x8003","0x8004","0x8005","0x8009","0x800c"]]'
 
