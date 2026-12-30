@@ -2025,6 +2025,10 @@ mod mls_dependent_tests {
             "Charlie must converge to Alice's post-removal epoch"
         );
 
+        // Bob takes it in too: what stops him below is the eviction, not a
+        // commit he never saw.
+        live_plane_takes_in(&c.bob_manager, &c.group_id, &removal).await;
+
         // Alice encrypts a FRESH location at the new epoch.
         let post = encrypt_location_event(&c.alice_manager, &c.group_id, 41.0, -71.0).await;
 
