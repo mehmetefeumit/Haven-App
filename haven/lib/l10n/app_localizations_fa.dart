@@ -138,6 +138,10 @@ class AppLocalizationsFa extends AppLocalizations {
       'نتوانستیم راه‌اندازی حسابت را کامل کنیم. اتصالت را بررسی کن و دوباره تلاش کن.';
 
   @override
+  String get onboardingFinishSetupClockError =>
+      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+
+  @override
   String get onboardingCreateIdentityImportPrompt => 'از قبل کلید داری؟';
 
   @override
@@ -478,6 +482,10 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get relaySettingsLegendNotOnRelay =>
       'هنوز روی این رله نیست: یا موجود نیست، یا نسخهٔ قدیمی است، یا رله آن را نپذیرفت، یا رله تأییدش نکرد. برای اینکه ببینی کدام است، روی نماد ضربه بزن. Haven در بررسی بعدی‌اش دوباره تلاش می‌کند: تا وقتی Haven باز است، تقریباً هر ۱۰ دقیقه یک بار برای KeyPackage تو و هر ۳۰ دقیقه یک بار برای فهرست‌هایت، و نیز هر بار که Haven اجرا می‌شود. اگر یکی از رله‌هایت مدام این را نشان می‌دهد، می‌توانی آن را با رلهٔ دیگری عوض کنی.';
+
+  @override
+  String get relaySettingsLegendKeyPackageClock =>
+      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you until the real time catches up, even where the KeyPackage shows as published.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -1426,6 +1434,10 @@ class AppLocalizationsFa extends AppLocalizations {
   }
 
   @override
+  String get invitationOwnChangeUnresolvedError =>
+      'Haven can’t add this circle yet. A change this phone made to it is still waiting for a relay to confirm it. Your invitation is kept.';
+
+  @override
   String get invitationDeclineError =>
       'رد کردن دعوت ناموفق بود. لطفاً دوباره تلاش کن.';
 
@@ -2281,6 +2293,14 @@ class AppLocalizationsFa extends AppLocalizations {
       'تغییری در این حلقه منتظر تأیید یک رله است. تا آن موقع، Haven موقعیت مکانی‌ات را برای این حلقه نمی‌فرستد و موقعیت‌های تازه را هم از آن نشان نمی‌دهد. Haven تا وقتی برنامه باز است، به تلاش ادامه می‌دهد.';
 
   @override
+  String get sharingHealthTitleRelaysRequireAuth =>
+      'This circle’s relays won’t take Haven’s messages';
+
+  @override
+  String get sharingHealthBodyRelaysRequireAuth =>
+      'The relays this circle uses only accept messages from apps that sign in to them. To keep who sends what private, Haven doesn’t sign in to send circle messages, so your location and changes can’t reach this circle. To keep sharing with these people, create a new circle.';
+
+  @override
   String get sharingHealthBodyAcknowledged =>
       'یک رله تغییری در این حلقه را پذیرفته و Haven در حال نهایی کردن آن است. تا آن موقع، به‌روزرسانی‌های این حلقه در انتظار می‌مانند.';
 
@@ -2359,6 +2379,10 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'دعوتی به این حلقه هنوز به نتیجه نرسیده است. Haven تا وقتی برنامه باز است به فرستادن آن ادامه می‌دهد، حداکثر تا یک روز پس از آنکه دعوتش کردی. اگر آن شخص تا آن موقع نپیوسته باشد، او را حذف کن و دوباره اضافه کن.';
+
+  @override
+  String get changeNoteWelcomeTooLarge =>
+      'An invitation to this circle is too large for the relays the invited person receives invitations on, so it couldn’t be sent. Adding them again won’t help on its own. They first need to add a relay that accepts larger messages to the relays they receive invitations on. Then you can remove them and add them again.';
 
   @override
   String get changeNoteCircleFull =>

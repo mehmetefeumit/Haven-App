@@ -12,9 +12,11 @@
 //      before. See `haven-core/src/circle/rotation.rs`.
 //   2. The Repair hint may not name the circle's creator, nor any role: any
 //      member can run the repair.
-//   3. The success string may not say sharing is working again. The repair is
-//      published here; every other member applies it when they next RECEIVE
-//      it, which can be minutes away and longer if a phone is asleep.
+//   3. The answer to a repair may not say sharing is working again. At the tap
+//      it is only scheduled (`CircleManager::repair_epoch_rotation`); every
+//      other member applies it when they next RECEIVE it, which can be minutes
+//      away and longer if a phone is asleep. The English may not say it was
+//      sent either.
 //   4. The halted circle's body may not invite a retry: no retry helps it.
 //   5. The Repair hint keeps its modal "may": several checks decline the key
 //      step silently, so a flat promise would be wrong most of the time.
@@ -25,6 +27,7 @@
 @TestOn('vm')
 library;
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
 
@@ -44,7 +47,7 @@ class _Forbidden {
   /// Words naming the circle's creator. Forbidden in the Repair hint.
   final List<String> creator;
 
-  /// Words claiming sharing is working again. Forbidden in the success string.
+  /// Words claiming sharing is working again. Forbidden in the repair answer.
   final List<String> restored;
 
   /// Words inviting another attempt. Forbidden in the terminal string.
@@ -328,6 +331,16 @@ void main() {
       });
     });
   }
+
+  test('the English repair answer does not say the repair was sent', () {
+    // Nothing leaves the phone at the tap: MDK makes the repair in a later
+    // pass. English only: the translations still carry the older sentence.
+    final sent = RegExp(r'\b(sent|made|done)\b', caseSensitive: false);
+    final l = lookupAppLocalizations(const Locale('en'));
+    expect(l.sharingHealthRepairSent, isNot(matches(sent)));
+    expect(l.sharingHealthRepairSent, startsWith('Haven will repair'));
+    expect('Repair sent. The others will catch up', matches(sent));
+  });
 
   test('the scanner actually catches a violation', () {
     // Anti-vacuity: without this, an empty term list or a broken `contains`

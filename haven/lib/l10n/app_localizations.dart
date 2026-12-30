@@ -321,6 +321,12 @@ abstract class AppLocalizations {
   /// **'Couldn\'t finish setting up your account. Check your connection and try again.'**
   String get onboardingFinishSetupError;
 
+  /// Error on the last onboarding step, instead of onboardingFinishSetupError, when a relay refused the new account's details because of this phone's clock and no relay accepted them. The button below reads 'Retry' (commonRetry) and tries again without creating a new account. Do not write 'all relays'. 'Automatic date and time' uses the same words as clockSkewBodyRejected. Must not blame the user, and states no number.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.'**
+  String get onboardingFinishSetupClockError;
+
   /// Secondary affordance text inviting the user to import an existing key instead of creating one.
   ///
   /// In en, this message translates to:
@@ -885,11 +891,17 @@ abstract class AppLocalizations {
   /// **'Checking, or not checked yet: Haven is asking the relay what it has, or has not asked it yet.'**
   String get relaySettingsLegendChecking;
 
-  /// Legend line beside the red cross, which stands for four states (relaySettingsPresenceMissing, relaySettingsPresenceOutdated, relaySettingsPresenceRefused, relaySettingsPresenceUnconfirmed). The retry times are promises the code keeps: keep 'about', the two intervals, 'while Haven is open' and 'each time Haven starts'. Never add that the user does not need to do anything: a relay that always refuses stays this way until it is replaced.
+  /// Legend line beside the red cross, which stands for four states (relaySettingsPresenceMissing, relaySettingsPresenceOutdated, relaySettingsPresenceRefused, relaySettingsPresenceUnconfirmed). The times are promises the code keeps: keep 'about', the two intervals with the KeyPackage's 10 minutes before the lists' 30, 'while Haven is open' and 'each time Haven starts'. The background sentence is about the KeyPackage only, never the lists. 'Allowed to restart sharing on its own' is one fixed term, worded the same in every text that uses it: background sharing is on, the current background-sharing notice is accepted, Haven has the location permission it needs to work while closed ('Allow all the time' on Android 11 or newer, any location access on older Android, 'Always' on iPhone), and on Android the user has not stopped Haven from the system. 'May wait longer': the wait grows with each refusal or missing answer; state no number. Never add that the user does not need to do anything: a relay that always refuses stays this way until it is replaced.
   ///
   /// In en, this message translates to:
-  /// **'Not on this relay yet: it is missing, it is an old version, the relay refused it, or the relay didn\'t confirm. Tap a symbol to see which. Haven tries again at its next check: about every 10 minutes for your KeyPackage and every 30 minutes for your lists while Haven is open, and each time Haven starts. If one of your relays keeps showing this, you can replace it.'**
+  /// **'Not on this relay yet: it is missing, it is an old version, the relay refused it, or the relay didn\'t confirm. Tap a symbol to see which. Haven checks again, and sends it again if needed, about every 10 minutes for your KeyPackage and every 30 minutes for your lists while Haven is open, and each time Haven starts. It can also send your KeyPackage again in the background when it\'s allowed to restart sharing on its own. It may wait longer before sending your KeyPackage again to a relay that refused it or didn\'t confirm. If one of your relays keeps showing this, you can replace it.'**
   String get relaySettingsLegendNotOnRelay;
+
+  /// Line of the KeyPackage legend with no symbol of its own. Always shown, whatever the state: it does not say this phone's clock is or was wrong, so keep it conditional ('if') and keep 'may'. 'Ahead' is a clock showing a later time than the real one; a slow clock does not cause this, so do not write 'wrong'. 'Until the real time catches up' means until the real time reaches the time the phone showed; state no number. 'Published' is the word relaySettingsPresencePublished uses.
+  ///
+  /// In en, this message translates to:
+  /// **'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you until the real time catches up, even where the KeyPackage shows as published.'**
+  String get relaySettingsLegendKeyPackageClock;
 
   /// Legend line beside the amber question mark. Start with the same words as relaySettingsPresenceNoAnswer. Not an error: nothing is known to be wrong.
   ///
@@ -1227,10 +1239,10 @@ abstract class AppLocalizations {
   /// **'Next, on the screen Android opens, set Haven\'s location permission to \'{optionLabel}\' so sharing can start again by itself after your phone restarts, and on Android 14 or newer after Haven updates. If you don\'t, sharing keeps working until your phone restarts or Haven updates, and then it stays stopped until you open Haven.'**
   String locationBackgroundAllTimeStep(String optionLabel);
 
-  /// Text of the Android ongoing foreground-service notification while background sharing is on and Haven is in the background. This is the ONE surface a user sees for as long as Haven runs behind other apps, so it must state exactly what Haven is doing and nothing more. Both halves are load-bearing and both are literally true on this path: Haven is sending this device's location to its circles AND receiving the circles' locations. Do not shorten it to 'sharing your location' (that hides the receiving half), and do not add a promise about what happens if the system closes Haven. It is a statement about the app's activity, not an instruction to the user. Paired with the notification title 'Haven', which stays the untranslated product name.
+  /// Text of the Android ongoing foreground-service notification while background sharing is on and Haven is in the background. This is the ONE surface a user sees for as long as Haven runs behind other apps, so it must state exactly what Haven is doing and nothing more: it sends this device's location and receives the circles' locations, and it also sends and receives the circles' own changes (someone added or removed, new relays, new keys, invitations). Keep sending AND receiving, and location AND circle updates. Do not shorten it to 'sharing your location', and do not add a promise about what happens if the system closes Haven. It is a statement about the app's activity, not an instruction to the user. Paired with the notification title 'Haven', which stays the untranslated product name. The same text is kept by hand in haven/android/app/src/main/res/values[-<language>]/strings.xml (fgs_notification_sharing): change both together.
   ///
   /// In en, this message translates to:
-  /// **'Haven is sending and receiving location information'**
+  /// **'Haven is sending and receiving location and circle updates'**
   String get fgsNotificationSharing;
 
   /// Title of the Android notification posted when sharing does not start again by itself after a reboot or an app update, or after Android ended the sharing service and Haven may not start it again: Haven lacks what it needs ('all the time' location, location access, or acceptance of the updated background notice), Android refused the start, or Haven cannot tell whether the user stopped it (a restart with no proper shutdown, such as a sudden power loss or a crash, or an update on Android 11-13). Posted once for each reason, not at every reboot or update (owner decision 2026-12-12), and, once Android has recorded it, not after the user's own Stop or Force stop. States the state, not blame. Mirrored verbatim into the Android string resources values*/strings.xml (android_resume_notice_title), which a test holds equal to this entry per locale. No identifiers of any kind.
@@ -1623,10 +1635,10 @@ abstract class AppLocalizations {
   /// **'{percent} percent complete'**
   String nameCirclePercentComplete(int percent);
 
-  /// Snackbar after creating a circle when not every invitation was sent yet, including when none was. The circle IS created. {sent} is how many invitations a relay accepted, always less than {total}, the number invited. Haven sends the rest again while the app is open, for up to a day. Say 'sent' (a relay accepted it), never 'delivered'. {sent} must not govern inflection: restructure as TRANSLATION_GUIDE.md says (placeholders never govern inflection). {name} is the user-entered circle name. Replaces nameCircleCreatedSentCountSnack.
+  /// Snackbar, and spoken announcement, after creating a circle when not every invitation was sent yet, including when none was. The circle IS created. {sent} is how many invitations a relay accepted, always less than {total}, the number invited. Haven sends the ones no relay has accepted again for up to four days from the invite, while Haven is open and, with the permission below, in the background; after that it stops, and only removing the person and adding them again sends a new one. 'Allowed to restart sharing on its own' is one fixed term, worded the same in every text that uses it: background sharing is on, the current background-sharing notice is accepted, Haven has the location permission it needs to work while closed ('Allow all the time' on Android 11 or newer, any location access on older Android, 'Always' on iPhone), and on Android the user has not stopped Haven from the system. 'Up to four days' is a limit, never a promise that it takes that long. Say 'sent' (a relay accepted it), never 'delivered'. {sent} must not govern inflection: restructure as TRANSLATION_GUIDE.md says. 'They', 'them' and 'someone' are one person of unknown gender. {name} is the user-entered circle name.
   ///
   /// In en, this message translates to:
-  /// **'{total, plural, =1{Circle \"{name}\" created. {sent} of 1 invitation sent so far. Haven keeps sending it while the app is open, for up to a day.} other{Circle \"{name}\" created. {sent} of {total} invitations sent so far. Haven keeps sending the rest while the app is open, for up to a day.}}'**
+  /// **'{total, plural, =1{Circle \"{name}\" created. {sent} of 1 invitation sent so far. Haven keeps sending it for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If they haven’t joined by then, remove them and add them again.} other{Circle \"{name}\" created. {sent} of {total} invitations sent so far. Haven keeps sending the rest for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If someone hasn’t joined by then, remove them and add them again.}}'**
   String nameCircleCreatedSentSoFarSnack(String name, int sent, int total);
 
   /// Success snackbar after creating a circle, naming it and how many invitations were sent. {name} is the user-entered circle name.
@@ -1707,10 +1719,10 @@ abstract class AppLocalizations {
   /// **'{count, plural, =1{Invitation sent to {circleName}} other{Invitations sent to {circleName}}}'**
   String addMemberSentToCircle(int count, String circleName);
 
-  /// Snackbar (and spoken announcement) on the add-member page when not every invitation was sent yet. {sent} is how many a relay accepted, always less than {total}. Haven sends the rest again while the app is open, for up to a day. Say 'sent' (a relay accepted it), never 'delivered'. {sent} must not govern inflection. The shown text isolates {circleName}; the announcement is built from the raw name. Replaces addMemberSentCount.
+  /// Snackbar (and spoken announcement) on the add-member page when not every invitation was sent yet. {sent} is how many a relay accepted, always less than {total}. Haven sends the ones no relay has accepted again for up to four days from the invite, while Haven is open and, with the permission below, in the background; after that it stops, and only removing the person and adding them again sends a new one. 'Allowed to restart sharing on its own' is one fixed term, worded the same in every text that uses it: background sharing is on, the current background-sharing notice is accepted, Haven has the location permission it needs to work while closed ('Allow all the time' on Android 11 or newer, any location access on older Android, 'Always' on iPhone), and on Android the user has not stopped Haven from the system. 'Up to four days' is a limit, never a promise that it takes that long. Say 'sent' (a relay accepted it), never 'delivered'. {sent} must not govern inflection: restructure as TRANSLATION_GUIDE.md says. 'They', 'them' and 'someone' are one person of unknown gender. The shown text isolates {circleName}; the announcement is built from the raw name.
   ///
   /// In en, this message translates to:
-  /// **'{total, plural, =1{{sent} of 1 invitation to {circleName} sent so far. Haven keeps sending it while the app is open, for up to a day.} other{{sent} of {total} invitations to {circleName} sent so far. Haven keeps sending the rest while the app is open, for up to a day.}}'**
+  /// **'{total, plural, =1{{sent} of 1 invitation to {circleName} sent so far. Haven keeps sending it for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If they haven’t joined by then, remove them and add them again.} other{{sent} of {total} invitations to {circleName} sent so far. Haven keeps sending the rest for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If someone hasn’t joined by then, remove them and add them again.}}'**
   String addMemberSentSoFar(int sent, int total, String circleName);
 
   /// Snackbar (and spoken announcement) when an added person is on the member list but no invitation is left to send them; only removing and re-adding them helps. The shown text isolates {circleName}; the announcement uses the raw name. 'That person' / 'them' are gender-neutral. Say 'sent' (a relay accepted it), never 'delivered'.
@@ -1725,16 +1737,16 @@ abstract class AppLocalizations {
   /// **'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.'**
   String get memberCannotReceiveInvitations;
 
-  /// Error snackbar when adding exactly one person to an existing circle is refused because the invitation would be too large to be carried. Haven undid the change before anything left the phone. The cause can be the circle's size or this person's unusually large invitation, so never say the circle is full and never claim it can take nobody else. It is not a failure and not anyone's fault: keep it calm and definitive; give no advice and never suggest trying again (the only advice is the one in the English text: none). 'This person' is gender-neutral. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  /// Error snackbar when adding exactly one person to an existing circle is refused because the change that adds them would be too large for the circle's relays to carry. The change was undone and nobody was added; do not say that nothing was sent. The cause can be the circle's size or this person's unusually large key package, so never say the circle is full and never claim it can take nobody else. It is not a failure and not anyone's fault: keep it calm and definitive, give no advice and never suggest trying again. 'This person' is gender-neutral. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
   ///
   /// In en, this message translates to:
-  /// **'This circle has no room for this person. Nothing was sent, and nobody was added.'**
+  /// **'This circle has no room for this person, so nobody was added.'**
   String get addMemberCircleFull;
 
-  /// Error snackbar when adding two or more people to an existing circle at once is refused because the one invitation they share would be too large to be carried. Haven undid the change before anything left the phone. Fewer people usually fit, but not always (the circle may have no room for even one more), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim the circle can take none of them, and never promise that adding them one by one works. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  /// Error snackbar when adding two or more people to an existing circle at once is refused because the one change that adds them all would be too large for the circle's relays to carry. The change was undone and nobody was added; do not say that nothing was sent. Fewer people usually fit, but not always (the circle may have no room for even one more), so the advice is a possibility, never a promise. Never claim the circle can take none of them, and never promise that adding them one by one works. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
   ///
   /// In en, this message translates to:
-  /// **'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.'**
+  /// **'This circle can’t take everyone you chose, so nobody was added. Fewer people may fit.'**
   String get addMemberCircleFullSeveral;
 
   /// Action button on the snackbar that reports how many invitations were sent so far when some were not yet (nameCircleCreatedSentSoFarSnack). It opens a list of the people whose invitation is still being sent. Keep it short: it sits under the snackbar text.
@@ -2186,6 +2198,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'You can be in up to {limit} circles at a time. Leave a circle, then accept this invitation.'**
   String invitationRosterFullError(int limit);
+
+  /// Error snackbar when the user accepts an invitation back into a circle this phone still holds, while a change this phone made to that circle has no relay's confirmation. The change may be one the user asked for or one Haven made by itself, so say 'this phone', never 'you'. The invitation stays in the list. Do not say 'soon' or 'in a moment': the confirmation may never come.
+  ///
+  /// In en, this message translates to:
+  /// **'Haven can’t add this circle yet. A change this phone made to it is still waiting for a relay to confirm it. Your invitation is kept.'**
+  String get invitationOwnChangeUnresolvedError;
 
   /// Error snackbar shown when declining an invitation fails.
   ///
@@ -3171,10 +3189,10 @@ abstract class AppLocalizations {
   /// **'This phone\'s clock is wrong'**
   String get clockSkewTitle;
 
-  /// Banner body when no relay accepted this device's location and at least one refused it on timestamp grounds (typically a clock running fast). Sharing is failing outright right now. 'Relays' are the Nostr servers Haven publishes to; keep the term if your locale's Haven UI already uses it, otherwise 'servers' is acceptable. The second sentence is the remedy and must stay actionable: on iOS this is Settings > General > Date & Time > Set Automatically, on Android Settings > System > Date & time > Set time automatically — use whatever wording your locale's OS actually shows. MUST NOT imply the send partially worked. No placeholders and no numbers: the measured magnitude is deliberately never rendered.
+  /// Banner body when a relay refused something this phone sent because of its time (typically a clock running fast) and no relay accepted that same thing: a location, a change to a circle, the user's KeyPackage or one of their relay lists. Which of them it was is not said, so both consequences stay possibilities: keep 'may' twice. 'Relays' are the Nostr servers Haven publishes to; keep the term your locale's Haven UI already uses. The last sentence is the remedy and must stay actionable: on iOS this is Settings > General > Date & Time > Set Automatically, on Android Settings > System > Date & time > Set time automatically — use whatever wording your locale's OS actually shows. No placeholders and no numbers: the measured magnitude is deliberately never rendered.
   ///
   /// In en, this message translates to:
-  /// **'Your circles are not receiving your location, because the relays reject the time this phone stamps on it. Turn on automatic date and time in system settings to fix it.'**
+  /// **'Relays reject the time this phone stamps on what Haven sends, so your location may not reach your circles and others may not be able to invite you. Turn on automatic date and time in system settings to fix it.'**
   String get clockSkewBodyRejected;
 
   /// Banner body when TWO OR MORE independent circle members consistently report times ahead of this device (a clock running slow). The one-member case is a DIFFERENT string (clockSkewBodyDisagreement) because a single peer cannot tell us whose clock is wrong; this one may accuse this phone precisely because several members agree. Crucially this fault is INVISIBLE: the send succeeds and the data then expires early, so the wording must convey 'sent but partly or wholly wasted', and MUST NEVER imply the send failed — that is the distinction from clockSkewBodyRejected, and the two bodies must not be merged. 'Expire' refers to the short time-to-live (just under four minutes) carried on each location update; a slow clock shortens it by the amount the clock is behind. 'Some or all' is exact and must keep both halves: at a smaller lag a member who is online still sees each location but one who checks in later can find it already expired, and once the lag reaches the whole time-to-live nobody sees any of them. Same remedy sentence as clockSkewBodyRejected; keep it identical in your locale so the fix reads the same in both faults.
@@ -3183,10 +3201,10 @@ abstract class AppLocalizations {
   /// **'This phone is running behind the rest of your circles, so the locations it sends expire early, and your circles can miss some or all of them. Turn on automatic date and time in system settings to fix it.'**
   String get clockSkewBodyBehind;
 
-  /// Screen-reader announcement spoken once when the clock warning clears. A live region announces its appearance but never its removal, so this is the only signal a screen-reader user gets that sharing recovered. 'Haven' is the app name and is never translated.
+  /// Screen-reader announcement spoken once when the clock warning (clockSkewBodyRejected or clockSkewBodyBehind) clears. A live region announces its appearance but never its removal, so this is the only signal a screen-reader user gets. Say only that the clock problem is gone: do not add that sharing works again or that others can invite the user, which this does not prove.
   ///
   /// In en, this message translates to:
-  /// **'The clock problem is gone. Haven is sharing your location again.'**
+  /// **'The clock problem is gone.'**
   String get clockSkewResolvedAnnouncement;
 
   /// Title of the clock banner in the ONE-OTHER-MEMBER case, where Haven has heard from exactly one other member and therefore CANNOT tell whose clock is wrong — this phone's or theirs. It MUST NOT accuse this phone: that is what the other title (clockSkewTitle) is for, and it is used only when two or more members independently agree. Say 'one of your circles', NEVER 'this circle': the verdict is app-global (it is fed by every circle at once), so the banner can be on screen while the map is showing a different circle than the one the disagreement came from. Short headline (fits one or two lines beside an icon). 'Circle' is Haven's word for a sharing group and is already translated elsewhere in this file — reuse that term, in the plural.
@@ -3249,10 +3267,10 @@ abstract class AppLocalizations {
   /// **'Repair'**
   String get sharingHealthRepairAction;
 
-  /// Shown in the sharing status card AND spoken by the screen reader (folded into its live label), Circle details. The repair is a key update this phone makes for itself; every other member applies it only when they next RECEIVE it, so their locations start arriving again minutes later, longer if a phone is asleep. Must not promise instant recovery — do not translate as 'fixed' or 'sharing restored'. Promise nothing about what was sent before, and never 'secure again', 'locked out' or anything implying past traffic becomes unreadable to anyone. 'Repair' must match sharingHealthRepairAction.
+  /// Shown in the sharing status card AND spoken by the screen reader (folded into its live label), Circle details, right after the user presses sharingHealthRepairAction. Nothing has been sent yet: the phone makes the repair, a key update for itself, once no change has reached the circle for about a minute, so never say it was sent or made. 'It’s quiet' is the circle, with no changes arriving; it is not about sound or notifications. Every other member applies the repair only when they next RECEIVE it, minutes later or longer if a phone is asleep. Must not promise instant recovery — do not translate as 'fixed' or 'sharing restored'. Promise nothing about what was sent before, and never 'secure again', 'locked out' or anything implying past traffic becomes unreadable to anyone. 'Repair' must match sharingHealthRepairAction.
   ///
   /// In en, this message translates to:
-  /// **'Repair sent. The others will catch up once their phones have picked it up.'**
+  /// **'Haven will repair this circle once it’s quiet. The others will catch up when their phones have picked it up.'**
   String get sharingHealthRepairSent;
 
   /// Shown in the sharing status card AND spoken (folded into its live label), Circle details. Displayed when the repair ran but the key-change step declined for a reason that will clear on its own — the circle changed too recently, it is busy, or it was already repaired recently. It exists so a tap is never SILENT. Must not sound like a failure and must not invite an immediate retry; the second sentence carries that. Keep it short: it is read aloud after the fault line.
@@ -3393,23 +3411,35 @@ abstract class AppLocalizations {
   /// **'Someone left this circle and their departure hasn’t been completed. Until it is, Haven doesn’t share your location with this circle.'**
   String get sharingHealthBodyDepartureDue;
 
-  /// Title of the sharing status card when the circle's relays changed while Haven was in the background: until Haven finishes switching while it is open, nothing is sent for this circle in the background. Say 'background' explicitly; sharing while the app is open is not affected.
+  /// Title of the sharing status card when the circle's relays changed while Haven was in the background: until Haven finishes switching (sharingHealthBodyAwaitsForeground says when), nothing is sent for this circle in the background. Say 'background' explicitly; sharing while the app is open is not affected.
   ///
   /// In en, this message translates to:
   /// **'Background sharing is paused for this circle'**
   String get sharingHealthTitleBackgroundPaused;
 
-  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleBackgroundPaused. 'Its' is the circle. True because the hold ends at the end of the next full refresh made while the app is open.
+  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleBackgroundPaused. 'Its' is the circle. True because the hold ends at the end of the next full pass, which runs while the app is open or, with the permission below, in the background. 'Allowed to restart sharing on its own' is one fixed term, worded the same in every text that uses it: background sharing is on, the current background-sharing notice is accepted, Haven has the location permission it needs to work while closed ('Allow all the time' on Android 11 or newer, any location access on older Android, 'Always' on iPhone), and on Android the user has not stopped Haven from the system. Say 'can send changes', not that a change is waiting to be sent.
   ///
   /// In en, this message translates to:
-  /// **'Its relays changed while Haven was in the background. Haven finishes switching while it’s open; until then this circle isn’t shared in the background.'**
+  /// **'Its relays changed while Haven was in the background. Haven finishes switching the next time it can send changes: when you open it, or in the background when it’s allowed to restart sharing on its own. Until then this circle isn’t shared in the background.'**
   String get sharingHealthBodyAwaitsForeground;
 
-  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleStopped: a change to the circle (an invite, a removal, a relay change, a repair, or this phone's routine key update after joining) is waiting for a relay's confirmation, and until then the circle is held in BOTH directions. Do not say 'yet', 'soon' or that it will be confirmed: it may never be. 'While the app is open' under-claims on purpose.
+  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleStopped: a change to the circle (an invite, a removal, a relay change, a repair, or this phone's routine key update after joining) is waiting for a relay's confirmation, and until then the circle is held in BOTH directions. Do not say 'yet', 'soon' or that it will be confirmed: it may never be. 'Allowed to restart sharing on its own' is one fixed term, worded the same in every text that uses it: background sharing is on, the current background-sharing notice is accepted, Haven has the location permission it needs to work while closed ('Allow all the time' on Android 11 or newer, any location access on older Android, 'Always' on iPhone), and on Android the user has not stopped Haven from the system. Never write that Haven tries 'only' then.
   ///
   /// In en, this message translates to:
-  /// **'A change to this circle is waiting for a relay to confirm it. Until then, Haven isn’t sending your location to this circle or showing new locations from it. It keeps trying while the app is open.'**
+  /// **'A change to this circle is waiting for a relay to confirm it. Until then, Haven isn’t sending your location to this circle or showing new locations from it. It keeps trying while Haven is open, and in the background when Haven is allowed to restart sharing on its own.'**
   String get sharingHealthBodyAwaitingRelays;
+
+  /// Headline of the sharing status card when every relay of the circle refused this phone's last send unless Haven signs in to it. Haven doesn't sign in for circle messages, so waiting does not help. Not a fault of the user, the circle or the phone. Say 'relays' as the relay page does.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle’s relays won’t take Haven’s messages'**
+  String get sharingHealthTitleRelaysRequireAuth;
+
+  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleRelaysRequireAuth. 'Sign in' is the app proving to a relay which account it belongs to: there is no password, no account to create and nothing the user can do about it, so avoid a term that suggests a login screen. Not signing in is Haven's choice, made for privacy; do not write that it cannot. Do not say that nothing arrives from the circle: locations may still come in. The last sentence is the only remedy (the card's button is legacyCircleRecreateCta).
+  ///
+  /// In en, this message translates to:
+  /// **'The relays this circle uses only accept messages from apps that sign in to them. To keep who sends what private, Haven doesn’t sign in to send circle messages, so your location and changes can’t reach this circle. To keep sharing with these people, create a new circle.'**
+  String get sharingHealthBodyRelaysRequireAuth;
 
   /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleStopped: a relay accepted the change and Haven is applying it. 'Updates wait' covers both directions. Say 'sent' (a relay accepted it), never 'delivered'.
   ///
@@ -3525,16 +3555,22 @@ abstract class AppLocalizations {
   /// **'Another member’s change to this circle replaced one of yours, so yours wasn’t made. Make it again if you still want it.'**
   String get changeNoteChangeWithdrawn;
 
-  /// One line of the change card. An invitation no inbox relay of the invitee has accepted yet: it is sent again while the app is open, for up to a day from the invite; after that it stops, and only removing and re-adding the person helps. True both while it is still being sent and after it stopped. 'Them' / 'the person' are gender-neutral. Say 'sent' (a relay accepted it), never 'delivered'.
+  /// One line of the change card. No relay the invited person receives invitations on ever confirmed the invitation, and Haven no longer sends it: only removing and adding the person again makes a new one. A relay may still hold it (an answer can be lost), so never say it was not sent, and never that it was lost. 'The person', 'them' and 'they' are one person of unknown gender, not named. The relays are theirs, not the user's: only they can change them. Say 'sent' (a relay accepted it), never 'delivered'.
   ///
   /// In en, this message translates to:
-  /// **'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.'**
+  /// **'Haven couldn’t confirm that an invitation to this circle was sent. If the person hasn’t joined, remove them and add them again to send a new one. If that doesn’t help, they may need to change the relays they receive invitations on.'**
   String get changeNoteWelcomeOwed;
 
-  /// One line of the change card. An invitation that had been waiting its turn was cancelled before it was sent, because the circle cannot take everyone it would add (the invitation would be too large to be carried). Nobody was added. Never state a number of people or members (the limit is a size, not a count), never mention relays or servers, never suggest removing and adding anyone again, and never say 'delivered'.
+  /// One line of the change card. Every relay the invited person receives invitations on refused the invitation for its size, so Haven stopped sending it. The person is listed in the circle but has not joined. The order matters: first they change their own relays, then the user removes them and adds them again. 'The invited person', 'them' and 'they' are one person of unknown gender, not named. Do not say the circle is full. Say 'sent' (a relay accepted it), never 'delivered'. State no size.
   ///
   /// In en, this message translates to:
-  /// **'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.'**
+  /// **'An invitation to this circle is too large for the relays the invited person receives invitations on, so it couldn’t be sent. Adding them again won’t help on its own. They first need to add a relay that accepts larger messages to the relays they receive invitations on. Then you can remove them and add them again.'**
+  String get changeNoteWelcomeTooLarge;
+
+  /// One line of the change card. An invitation was cancelled because the change that adds everyone on it would be too large for the circle's relays to carry. Nobody was added; do not say that nothing was sent. Never state a number of people or members (the limit is a size, not a count), never mention relays or servers, never suggest removing and adding anyone again, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'An invitation waiting to be sent from this circle was cancelled because the circle can’t take everyone it would add. Nobody was added.'**
   String get changeNoteCircleFull;
 
   /// Information line in the change card (no button; it clears by itself). Some updates sent to the circle could not be opened on this phone. Do not say whose they were.

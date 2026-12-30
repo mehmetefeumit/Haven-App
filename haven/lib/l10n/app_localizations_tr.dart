@@ -138,6 +138,10 @@ class AppLocalizationsTr extends AppLocalizations {
       'Hesabınızın kurulumu tamamlanamadı. Bağlantınızı kontrol edip tekrar deneyin.';
 
   @override
+  String get onboardingFinishSetupClockError =>
+      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+
+  @override
   String get onboardingCreateIdentityImportPrompt =>
       'Zaten bir anahtarınız var mı?';
 
@@ -480,6 +484,10 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get relaySettingsLegendNotOnRelay =>
       'Bu aktarıcıda henüz yok: Eksik, eski sürüm, aktarıcı reddetti ya da aktarıcı onaylamadı durumlarından biri. Hangisi olduğunu görmek için bir simgeye dokunun. Haven bir sonraki denetiminde yeniden dener. Denetim, Haven açıkken KeyPackage için yaklaşık 10 dakikada bir, listeleriniz için 30 dakikada bir ve Haven her açıldığında yapılır. Aktarıcılarınızdan biri bunu göstermeyi sürdürürse onu başka bir aktarıcıyla değiştirebilirsiniz.';
+
+  @override
+  String get relaySettingsLegendKeyPackageClock =>
+      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you until the real time catches up, even where the KeyPackage shows as published.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -1428,6 +1436,10 @@ class AppLocalizationsTr extends AppLocalizations {
   }
 
   @override
+  String get invitationOwnChangeUnresolvedError =>
+      'Haven can’t add this circle yet. A change this phone made to it is still waiting for a relay to confirm it. Your invitation is kept.';
+
+  @override
   String get invitationDeclineError =>
       'Davet reddedilemedi. Lütfen tekrar deneyin.';
 
@@ -2286,6 +2298,14 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bu çevredeki bir değişiklik, bir aktarıcının onaylamasını bekliyor. O zamana kadar Haven konumunuzu bu çevreye göndermiyor ve bu çevreden gelen yeni konumları göstermiyor. Haven, uygulama açıkken denemeye devam eder.';
 
   @override
+  String get sharingHealthTitleRelaysRequireAuth =>
+      'This circle’s relays won’t take Haven’s messages';
+
+  @override
+  String get sharingHealthBodyRelaysRequireAuth =>
+      'The relays this circle uses only accept messages from apps that sign in to them. To keep who sends what private, Haven doesn’t sign in to send circle messages, so your location and changes can’t reach this circle. To keep sharing with these people, create a new circle.';
+
+  @override
   String get sharingHealthBodyAcknowledged =>
       'Bir aktarıcı bu çevredeki bir değişikliği kabul etti ve Haven değişikliği tamamlıyor. Tamamlanana kadar bu çevrenin güncellemeleri bekler.';
 
@@ -2365,6 +2385,10 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Bu çevre için bir davet henüz gönderilemedi. Haven, davet ettiğiniz andan itibaren en fazla bir gün boyunca, uygulama açıkken bu daveti göndermeye devam eder. Kişi o zamana kadar katılmadıysa onu çıkarıp yeniden ekleyin.';
+
+  @override
+  String get changeNoteWelcomeTooLarge =>
+      'An invitation to this circle is too large for the relays the invited person receives invitations on, so it couldn’t be sent. Adding them again won’t help on its own. They first need to add a relay that accepts larger messages to the relays they receive invitations on. Then you can remove them and add them again.';
 
   @override
   String get changeNoteCircleFull =>

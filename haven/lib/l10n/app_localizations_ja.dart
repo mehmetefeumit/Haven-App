@@ -135,6 +135,10 @@ class AppLocalizationsJa extends AppLocalizations {
       'アカウントの設定を完了できませんでした。接続を確認して、もう一度お試しください。';
 
   @override
+  String get onboardingFinishSetupClockError =>
+      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+
+  @override
   String get onboardingCreateIdentityImportPrompt => 'すでに鍵をお持ちですか？';
 
   @override
@@ -462,6 +466,10 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get relaySettingsLegendNotOnRelay =>
       'このリレーにはまだありません: リレーにない、古いバージョンしかない、リレーが保存を拒否した、リレーが保存を確認しなかった、のいずれかです。どれに当たるかは、記号をタップすると表示されます。Haven は次の確認のときに再試行します。Haven を開いている間は、KeyPackage は約10分ごと、リストは約30分ごとに確認し、Haven を起動するたびにも確認します。あなたのリレーのどれかにこの表示が続く場合は、そのリレーを置き換えることができます。';
+
+  @override
+  String get relaySettingsLegendKeyPackageClock =>
+      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you until the real time catches up, even where the KeyPackage shows as published.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -1375,6 +1383,10 @@ class AppLocalizationsJa extends AppLocalizations {
   }
 
   @override
+  String get invitationOwnChangeUnresolvedError =>
+      'Haven can’t add this circle yet. A change this phone made to it is still waiting for a relay to confirm it. Your invitation is kept.';
+
+  @override
   String get invitationDeclineError => '招待を辞退できませんでした。もう一度お試しください。';
 
   @override
@@ -2194,6 +2206,14 @@ class AppLocalizationsJa extends AppLocalizations {
       'このサークルへの変更が、リレーによる確認を待っています。それまでの間、Haven はこのサークルにあなたの位置情報を送信せず、このサークルからの新しい位置情報も表示しません。アプリを開いている間、Haven は試み続けます。';
 
   @override
+  String get sharingHealthTitleRelaysRequireAuth =>
+      'This circle’s relays won’t take Haven’s messages';
+
+  @override
+  String get sharingHealthBodyRelaysRequireAuth =>
+      'The relays this circle uses only accept messages from apps that sign in to them. To keep who sends what private, Haven doesn’t sign in to send circle messages, so your location and changes can’t reach this circle. To keep sharing with these people, create a new circle.';
+
+  @override
   String get sharingHealthBodyAcknowledged =>
       'このサークルへの変更をリレーが受け付け、Haven がその反映を仕上げているところです。それまで、このサークルの更新は保留されます。';
 
@@ -2270,6 +2290,10 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'このサークルへの招待を送信できていません。Haven は、招待してから最長で一日、アプリを開いている間は送信を続けます。それまでに相手が参加しなければ、その人を削除してから、もう一度追加してください。';
+
+  @override
+  String get changeNoteWelcomeTooLarge =>
+      'An invitation to this circle is too large for the relays the invited person receives invitations on, so it couldn’t be sent. Adding them again won’t help on its own. They first need to add a relay that accepts larger messages to the relays they receive invitations on. Then you can remove them and add them again.';
 
   @override
   String get changeNoteCircleFull =>

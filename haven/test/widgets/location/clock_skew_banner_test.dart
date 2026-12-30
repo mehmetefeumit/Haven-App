@@ -237,7 +237,7 @@ void main() {
     ) async {
       // `clockSkewResolvedAnnouncement` exists because a live region announces
       // its APPEARANCE and never its removal: without this a screen-reader
-      // user is told their sharing is broken and never told it was fixed.
+      // user is told of the clock problem and never told it is gone.
       // Untested until now, i.e. the key was one refactor away from being as
       // dead as `clockSkewAnnouncement` already is.
       final announcements = <String>[];
@@ -276,8 +276,9 @@ void main() {
 
     testWidgets('announces the SOLE-SOURCE recovery without claiming sharing '
         'resumed', (tester) async {
-      // The general announcement says Haven "is sharing your location again".
-      // For the one-member fault that is an over-claim in the same direction
+      // Neither announcement may say Haven is sharing again (the copy itself
+      // is held by `english_copy_facts_test.dart`). For the one-member
+      // fault that is an over-claim in the same direction
       // the banner body avoids: sharing may never have stopped, because an
       // online member receives every location until the gap reaches 228 s
       // (kClockSkewTotalLossThreshold). The announcement is

@@ -35,7 +35,7 @@ const _openKey = 'fgsNotificationOpen';
 /// scan is only a guard while these strings are the ones a regression would
 /// reintroduce, so the copy moving without this map moving is itself a failure.
 const _englishTexts = <String, String>{
-  _sharingKey: 'Haven is sending and receiving location information',
+  _sharingKey: 'Haven is sending and receiving location and circle updates',
   _pausedKey: 'Haven is paused — open the app to resume sharing',
   _openKey: 'Haven is open',
 };

@@ -139,6 +139,10 @@ class AppLocalizationsEs extends AppLocalizations {
       'No se pudo terminar de configurar tu cuenta. Comprueba tu conexión e inténtalo de nuevo.';
 
   @override
+  String get onboardingFinishSetupClockError =>
+      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+
+  @override
   String get onboardingCreateIdentityImportPrompt => '¿Ya tienes una clave?';
 
   @override
@@ -487,6 +491,10 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get relaySettingsLegendNotOnRelay =>
       'Aún no está en este relé: falta, es una versión antigua, el relé se negó o el relé no confirmó. Toca un símbolo para ver cuál de estos casos es. Haven vuelve a intentarlo en su próxima comprobación: aproximadamente cada 10 minutos para tu KeyPackage y cada 30 minutos para tus listas mientras la app está abierta, y cada vez que Haven se inicia. Si uno de tus relés sigue mostrando esto, puedes reemplazarlo.';
+
+  @override
+  String get relaySettingsLegendKeyPackageClock =>
+      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you until the real time catches up, even where the KeyPackage shows as published.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -1460,6 +1468,10 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
+  String get invitationOwnChangeUnresolvedError =>
+      'Haven can’t add this circle yet. A change this phone made to it is still waiting for a relay to confirm it. Your invitation is kept.';
+
+  @override
   String get invitationDeclineError =>
       'No se pudo rechazar la invitación. Inténtalo de nuevo.';
 
@@ -2343,6 +2355,14 @@ class AppLocalizationsEs extends AppLocalizations {
       'Un cambio en este círculo está esperando a que un relé lo confirme. Mientras tanto, Haven no envía tu ubicación a este círculo ni muestra las ubicaciones nuevas que lleguen de él. Haven sigue intentándolo mientras la app está abierta.';
 
   @override
+  String get sharingHealthTitleRelaysRequireAuth =>
+      'This circle’s relays won’t take Haven’s messages';
+
+  @override
+  String get sharingHealthBodyRelaysRequireAuth =>
+      'The relays this circle uses only accept messages from apps that sign in to them. To keep who sends what private, Haven doesn’t sign in to send circle messages, so your location and changes can’t reach this circle. To keep sharing with these people, create a new circle.';
+
+  @override
   String get sharingHealthBodyAcknowledged =>
       'Un relé ha aceptado un cambio en este círculo y Haven lo está terminando. Hasta que termine, las actualizaciones de este círculo quedan en espera.';
 
@@ -2422,6 +2442,10 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Una invitación a este círculo aún no se ha enviado. Haven sigue intentando enviarla mientras la app está abierta, durante un día como máximo desde que hiciste la invitación. Si para entonces la persona invitada no se ha unido, quítala y vuelve a añadirla.';
+
+  @override
+  String get changeNoteWelcomeTooLarge =>
+      'An invitation to this circle is too large for the relays the invited person receives invitations on, so it couldn’t be sent. Adding them again won’t help on its own. They first need to add a relay that accepts larger messages to the relays they receive invitations on. Then you can remove them and add them again.';
 
   @override
   String get changeNoteCircleFull =>

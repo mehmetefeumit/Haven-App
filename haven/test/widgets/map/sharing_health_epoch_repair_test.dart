@@ -188,7 +188,7 @@ void main() {
       expect(find.byKey(WidgetKeys.sharingHealthRepairButton), findsNothing);
     });
 
-    testWidgets('a successful repair says it was sent, not that it worked', (
+    testWidgets('an accepted repair shows the repair answer and not another one', (
       tester,
     ) async {
       await pumpWith(tester, const EpochRepairApplied());

@@ -270,9 +270,9 @@ void main() {
       // The notification is the ONLY thing a backgrounded user can see, and the
       // decline path above is a state this code now creates on purpose: the
       // service will not publish or receive at all until the app is reopened.
-      // Leaving "Haven is sending and receiving location information" up there
-      // would make the one visible surface assert exactly what is not
-      // happening.
+      // Leaving "Haven is sending and receiving location and circle updates"
+      // up there would make the one visible surface assert exactly what is
+      // not happening.
       //
       // Source-asserted: which text each result picks is decided where the
       // strings are, in the paused `MapShell` this harness cannot produce.
@@ -319,9 +319,10 @@ void main() {
 
       expect(
         arb['fgsNotificationSharing'],
-        'Haven is sending and receiving location information',
-        reason: 'a backgrounded user is told BOTH halves are happening; '
-            'shortening this to "sharing" would hide the receive side',
+        'Haven is sending and receiving location and circle updates',
+        reason: 'a backgrounded user is told BOTH halves are happening, for '
+            'locations and for circle changes; shortening this to "sharing" '
+            'would hide the receive side',
       );
       expect(
         arb['fgsNotificationPaused'],

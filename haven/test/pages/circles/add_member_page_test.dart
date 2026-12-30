@@ -652,8 +652,8 @@ void main() {
       'were sent so far and that the rest are sent again, a screen reader '
       'hears it, and the page hands back a partial outcome',
       (tester) async {
-        // The rest are sent again by the driver, while the app is open, for
-        // up to a day: "sent so far", never "sent", and no re-invite asked.
+        // The driver sends the rest again, for up to four days: "sent so
+        // far", never "sent", and a new invite only if that ends unjoined.
         final announcements = captureAccessibilityAnnouncements(tester);
         final results = <AddMemberPageResult?>[];
         final mockCircle = MockCircleService()
@@ -697,11 +697,20 @@ void main() {
           contains(l10n.addMemberSentSoFar(1, 3, 'Test Circle')),
         );
         expect(
-          find.textContaining(
-            RegExp('remove (them|that person)', caseSensitive: false),
-          ),
+          find.text(l10n.addMemberReinviteNeeded('\u2068Test Circle\u2069')),
           findsNothing,
           reason: 'the rest are still being sent: no re-invite is owed yet',
+        );
+        // The one place a removal is advised is what follows the four days.
+        expect(
+          find.textContaining(
+            RegExp(
+              "(?<!hasn’t joined by then, )remove (them|that person)",
+              caseSensitive: false,
+            ),
+          ),
+          findsNothing,
+          reason: 'removing them is advised only once the sending has ended',
         );
         expect(observer.popped, isTrue);
         expect(results, [AddMemberPageResult.partial]);

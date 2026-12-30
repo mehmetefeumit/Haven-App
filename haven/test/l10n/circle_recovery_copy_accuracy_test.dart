@@ -7,8 +7,8 @@
 //      identifier: a store that did not answer reads exactly like a
 //      collision, so such a claim can be false (`commit_notes.rs`
 //      RoutingCollision).
-//   2. The Stalled and Unrecoverable bodies, and the circle-full refusals,
-//      invite no retry: no retry helps any of them, and none offers a button
+//   2. The Stalled, Unrecoverable and relays-require-sign-in bodies, and the
+//      circle-full refusals, invite no retry: no retry helps any of them, and none offers a button
 //      (a refusal of several people advises fewer, never the same again).
 //   3. The invitation strings never say "delivered" for a relay's acceptance:
 //      a relay took it, which is "sent".
@@ -286,6 +286,10 @@ void main() {
         for (final (key, value) in [
           ('sharingHealthBodyStalled', l.sharingHealthBodyStalled),
           ('sharingHealthBodyUnrecoverable', l.sharingHealthBodyUnrecoverable),
+          (
+            'sharingHealthBodyRelaysRequireAuth',
+            l.sharingHealthBodyRelaysRequireAuth,
+          ),
           ('addMemberCircleFull', l.addMemberCircleFull),
           ('addMemberCircleFullSeveral', l.addMemberCircleFullSeveral),
           (
@@ -322,6 +326,7 @@ void main() {
             ),
           ],
           ('changeNoteWelcomeOwed', l.changeNoteWelcomeOwed),
+          ('changeNoteWelcomeTooLarge', l.changeNoteWelcomeTooLarge),
           ('memberCannotReceiveInvitations', l.memberCannotReceiveInvitations),
           ('addMemberCircleFull', l.addMemberCircleFull),
           ('addMemberCircleFullSeveral', l.addMemberCircleFullSeveral),
