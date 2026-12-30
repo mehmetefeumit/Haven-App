@@ -287,11 +287,13 @@ stop_cmds() {
 }
 
 # build_cmd <batch> <--config-only|--build-only> — half of the batch's cold
-# build, which is its first lane's.
+# build, which is its first lane's: the first half says so, and the second
+# builds what that one configured.
 build_cmd() {
   local row
+  if [[ "$2" == --build-only ]]; then echo "bash tooling/e2e/ci/prebuild-ios-app.sh --build-only"; return; fi
   row="$(lane_of "$(lanes_of "$1" | head -n 1)")"
-  echo "HAVEN_LIVE_SYNC=$(jq -r '.env.HAVEN_LIVE_SYNC' <<<"${row}") bash tooling/e2e/ci/prebuild-ios-app.sh $2 $(field "${row}" scenario)"
+  echo "HAVEN_LIVE_SYNC=$(jq -r '.env.HAVEN_LIVE_SYNC' <<<"${row}") bash tooling/e2e/ci/prebuild-ios-app.sh --config-only $(field "${row}" scenario)"
 }
 
 # servers_cmd <batch> — builds what its lanes' servers run, before the attempts.
@@ -912,7 +914,7 @@ YAML
 readonly PLAN_LINE='        run: bash tooling/e2e/ci/ios-batch.sh plan "${HAVEN_BATCH}" >> "${GITHUB_OUTPUT}"'
 readonly SERVERS_LINE='        run: bash tooling/e2e/ci/ios-batch.sh servers "${HAVEN_BATCH}"'
 readonly CONFIGURE_LINE='        run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"'
-readonly BOOT_LINE='        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"'
+readonly BOOT_LINE='        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build'
 readonly PREBUILD_CAP_LINE='        timeout-minutes: ${{ fromJSON(steps.plan.outputs.prebuild_cap) }}'
 readonly PREBUILD_LINE='        run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"'
 
@@ -995,8 +997,9 @@ cmd_render() { # <file>
   for n in '  batch:' '    timeout-minutes: ${{ inputs.job_cap }}' '      HAVEN_BATCH: ${{ inputs.batch }}' "${PLAN_LINE}" "${SERVERS_LINE}" "${CONFIGURE_LINE}" "${BOOT_LINE}" "${PREBUILD_CAP_LINE}" "${PREBUILD_LINE}"; do
     [[ "$(grep -cxF -- "${n}" <<<"${code}")" == 1 ]] || die "${WORKFLOW_REL} must hold this line once: ${n}"
   done
-  # The plan says which architectures the rest builds, and the boot ends by
-  # asking Xcode about the configured project.
+  # The plan says which architectures the rest builds. Flutter asks Xcode for
+  # the build settings when it configures, under a limit that a host which has
+  # just booted a simulator can miss (docs/E2E_TROUBLESHOOTING.md mode 36).
   [[ "$(grep -xF -e "${PLAN_LINE}" -e "${CONFIGURE_LINE}" -e "${BOOT_LINE}" -e "${PREBUILD_LINE}" <<<"${code}")" == "$(printf '%s\n' "${PLAN_LINE}" "${CONFIGURE_LINE}" "${BOOT_LINE}" "${PREBUILD_LINE}")" ]] \
     || die "${WORKFLOW_REL} must plan, then configure the app, then boot, then build"
   ! grep -q 'continue-on-error' <<<"${code}" || die "${WORKFLOW_REL}: a step before the lanes is continue-on-error"
@@ -1020,7 +1023,7 @@ cmd_render() { # <file>
 # server and runner it calls is a stub that notes the call in `calls`.
 self_test() {
   local tmp T failures=0 cases=0
-  readonly SELF_TEST_CASES=342
+  readonly SELF_TEST_CASES=344
   readonly UDID=SIM-UDID-4711
   # Not local: the EXIT trap outlives this function.
   SELF_TEST_TMP="$(mktemp -d)"
@@ -1341,8 +1344,8 @@ ROWS
   is "stays one for both" "" "$(cat "${tmp}/env-profile" 2>/dev/null || true)"
   is "each has its own servers, no other lane's" "$(printf 'cargo build --release --manifest-path tooling/e2e/%s/Cargo.toml\n' local-relay local-relay local-blossom)" \
     "$(: > "${tmp}/calls"; ib servers ios-core-live; ib servers ios-profile-sharing; calls .)"
-  is "its cold build is for its own defines" "HAVEN_LIVE_SYNC=true bash tooling/e2e/ci/prebuild-ios-app.sh --build-only integration_test/e2e/e2e_combined.dart" \
-    "$(build_cmd ios-core-live --build-only)"
+  is "its cold build is for its own defines" "HAVEN_LIVE_SYNC=true bash tooling/e2e/ci/prebuild-ios-app.sh --config-only integration_test/e2e/e2e_combined.dart" \
+    "$(build_cmd ios-core-live --config-only)"
   quiet slot ios-core-live
   says "and its verdict asks for that lane alone" 0 "| ios-core-live | pass |" ib verdict ios-core-live
   is "in a table of one" 1 "$(grep -c '^| ios-' "${tmp}/out")"
@@ -1627,7 +1630,7 @@ a job cap of its own|must hold this line once|{ if (/^    timeout-minutes:/) $0 
 an app configured after the boot|must plan, then configure the app|/ios-batch.sh configure/ { c = $0; next } { print } /boot-ios-sim.sh/ { print c }
 a cold build with a cap of its own|must hold this line once|{ sub(/[$][{][{] fromJSON.steps.plan.outputs.prebuild_cap. }}/, "35"); print }
 a plan that is not made before the build|must plan, then configure the app|/ios-batch.sh plan/ { c = $0; next } { print } /ios-batch.sh prebuild/ { print c }
-a boot that does not wait for Xcode|must hold this line once|{ sub(/"iPhone 17"/, "& no-flutter-build"); print }
+a boot that waits for an answer no build here needs|must hold this line once|{ sub(/ no-flutter-build/, ""); print }
 a second job|must hold one job|{ if (/^  batch:$/) print "  other:"; print }
 a workflow with no slot|holds no lane slot|/name: Lane 1/ { exit } { print }
 ROWS
@@ -1860,7 +1863,7 @@ ROWS
     stubbed "$(run_of "$(step 'name: Check that both')")" || bad "${file}: its architecture check fails under the stubs"
     want="$(run_of "$(step 'prebuild-ios-app[.]sh')" | sed -E 's/^bash .*ci.//')"
     is "${file}: the cold build is its own, in two halves, and checked alike" \
-      "$(sed 's/ / --config-only /p; s/ --config-only / --build-only /' <<<"${want}"; calls '^lipo ')" "${new}"
+      "$(sed 's/ / --config-only /p; s/ .*/ --build-only/' <<<"${want}"; calls '^lipo ')" "${new}"
   done <<'ROWS'
 ios-core|e2e-ios.yml|false|ios-core-poll ios-bg-mirror
 ios-location|e2e-ios-auth-tier.yml|false|ios-auth-tier
@@ -1871,15 +1874,28 @@ ios-bgp-always-live-sync|e2e-ios-background-publish.yml|always-live-sync|ios-bg-
 ios-bgp-when-in-use-poll|e2e-ios-background-publish.yml|when-in-use-poll|ios-bg-publish-when-in-use-poll
 ROWS
 
-  # The script itself: each half is what it says, and together they are the whole.
-  for d in "" --config-only --build-only; do
+  # The script itself: the whole, which the old jobs make, and its two halves.
+  mkdir -p "${tmp}/mac"
+  printf '%s\n' "${stub}" | tee "${tmp}/mac/ditto" > "${tmp}/mac/xcrun"
+  chmod +x "${tmp}"/mac/*
+  prebuilt() { # [VAR=value...] <arguments>: what it calls
+    local -a v=()
+    while [[ "$1" == *=* ]]; do v+=("$1"); shift; done
     : > "${tmp}/calls"
-    HAVEN_LIVE_SYNC=false FAKE_CALLS="${tmp}/calls" PATH="${tmp}/bin:${PATH}" \
-      bash "${REPO_ROOT}/tooling/e2e/ci/prebuild-ios-app.sh" ${d} integration_test/x_test.dart > /dev/null 2>&1 || echo failed >> "${tmp}/calls"
-    calls . > "${tmp}/half${d}"
-  done
-  is "the build's two halves make the whole, configured first" "$(cat "${tmp}/half")" "$(cat "${tmp}/half--config-only" "${tmp}/half--build-only")"
-  is "and only the first is the config pass" "1 0" "$(grep -c -- --config-only "${tmp}/half--config-only") $(grep -c -- --config-only "${tmp}/half--build-only")"
+    env FAKE_CALLS="${tmp}/calls" PATH="${tmp}/mac:${tmp}/bin:${PATH}" ${v[@]+"${v[@]}"} \
+      bash "${REPO_ROOT}/tooling/e2e/ci/prebuild-ios-app.sh" "$@" > /dev/null 2>&1 || echo failed >> "${tmp}/calls"
+    calls .
+  }
+  want="$(printf 'flutter build ios --simulator --debug%s --target integration_test/x_test.dart --dart-define=HAVEN_LIVE_SYNC=false\n' " --config-only" "")"
+  is "the whole configures, then builds" "${want}" "$(prebuilt HAVEN_LIVE_SYNC=false integration_test/x_test.dart)"
+  is "its first half configures alone" "$(head -n 1 <<<"${want}")" "$(prebuilt HAVEN_LIVE_SYNC=false --config-only integration_test/x_test.dart)"
+  # Nothing of Flutter's, whose query of the build settings is cut short.
+  d="${REPO_ROOT}/haven/build/ios"
+  want="xcrun xcodebuild -quiet -clonedSourcePackagesDirPath ${d}/SourcePackages -workspace Runner.xcworkspace -scheme Runner -configuration Debug -sdk iphonesimulator -destination generic/platform=iOS Simulator BUILD_DIR=${d} FLUTTER_SUPPRESS_ANALYTICS=true COMPILER_INDEX_STORE_ENABLE=NO"
+  is "the second builds with Xcode alone, for the one architecture" "${want} ARCHS=arm64
+ditto ../build/ios/Debug-iphonesimulator/Runner.app ../build/ios/iphonesimulator/Runner.app" "$(prebuilt FLUTTER_XCODE_ARCHS=arm64 --build-only)"
+  is "or for both where none is named, and is red when Xcode is" "${want}
+failed" "$(prebuilt FAKE_RC=xcrun=65 --build-only)"
 }
 
 main() {

@@ -20,8 +20,8 @@
 # whether CoreSimulatorService was restarted since this boot. Then it waits
 # until the host answers the query a Flutter build needs first
 # (ios_wait_build_settings), so the project must be configured before the boot;
-# `no-flutter-build` leaves that out, for a job whose builds after the boot are
-# its own `xcodebuild`, which nothing cuts short. Uses python3 (preinstalled on
+# `no-flutter-build` leaves that out, for a job whose first build after the boot
+# is its own `xcodebuild`, which nothing cuts short. Uses python3 (preinstalled on
 # GitHub macOS runners) to parse `simctl ... --json`, which is far less brittle
 # than scraping the text table. Written for bash 3.2, macOS's /bin/bash.
 #
