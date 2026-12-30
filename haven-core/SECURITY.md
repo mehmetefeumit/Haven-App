@@ -2285,9 +2285,10 @@ live-sync engine, LIVE by default since M11) keeps its socket up in the
 longer holds one through the backgrounded period either — since the P4 power
 phase it is PAUSED between publishes and each publish tick opens one bounded
 burst, so between bursts it holds no standing REQ and no socket it asked for
-(no relay of it retries, so only a dial already in flight at the pause can
-bring one up, and that socket closes itself — see "iOS background sharing:
-presence only at publish instants (P4)" below); with
+(no relay of it retries and the pause ends a dial already in flight, so only a
+dial asked for as the pause begins can bring one up, and the pause or the
+radio-off watch cuts it — see "iOS background sharing: presence only at publish
+instants (P4)" below); with
 background sharing off the pause STOPS it, as Android's does. On **Android** it
 holds none while backgrounded, in either toggle state: with
 background sharing **ON** pausing the app stops the engine before handing the
