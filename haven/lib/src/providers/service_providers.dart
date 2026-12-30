@@ -581,7 +581,7 @@ const Duration kRefetchMinInterval = Duration(minutes: 1);
 /// subscription inputs.
 ///
 /// The engine now EMITS these (Unit C's Rust half): `relayError` is raised when
-/// a relay ends one of our REQs with `CLOSED` — which nostr-relay-pool then
+/// a relay ends one of our REQs with `CLOSED` — which the relay pool then
 /// deletes and never re-issues — or when the ingest worker dies, and those are
 /// exactly the two ways the receive plane goes dead while every flag in the app
 /// still reads healthy. `connected` / `backgroundResumed` are the engine

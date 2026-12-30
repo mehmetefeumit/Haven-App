@@ -7,7 +7,7 @@
 /// that call plus the one thing a harness must not let slide: a Welcome no
 /// relay acknowledged during the call.
 ///
-/// A founded circle is canonical the moment the create returns (MDK v0.10.4
+/// A founded circle is canonical the moment the create returns (MDK's
 /// `PublishWork::FoundingGroupCreated`): there is no staged state to confirm
 /// or roll back, and nothing here may try to.
 library;

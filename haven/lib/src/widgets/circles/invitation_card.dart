@@ -175,9 +175,7 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
           .startJoinerWatch(acceptedCircle.mlsGroupId);
 
       // The post-join self-update MDK owes is not issued here: haven-core
-      // makes it from a full drive once the circle is caught up and quiet
-      // (`SessionManager::post_join_due`), through the fanout driver like
-      // every commit.
+      // has MDK make it from a full drive once the circle is caught up.
 
       messenger.showSnackBar(
         SnackBar(content: Text(l10n.invitationAcceptedSnack)),

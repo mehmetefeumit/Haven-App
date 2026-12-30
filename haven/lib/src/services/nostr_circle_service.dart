@@ -851,7 +851,7 @@ class NostrCircleService implements CircleService {
         throw const CircleServiceException('Failed to create circle');
       }
 
-      // Founded is canonical on return (MDK v0.10.4 `FoundingGroupCreated`).
+      // Founded is canonical on return (MDK's `FoundingGroupCreated`).
       // Each founding Welcome has its own delivery record: one no relay took
       // during the call is sent again from it by later foreground drives.
       final circle = Circle(

@@ -1989,9 +1989,8 @@ void main() {
       },
     );
 
-    // The core's promises once an admin removes this device: MDK's own rule
-    // is that a removed copy never publishes (`location_may_be_sent`,
-    // haven-core `nostr/mls/manager.rs`), and nothing the circle seals after
+    // The core's promises once an admin removes this device: a removed copy
+    // never publishes, by MDK's own rule, and nothing the circle seals after
     // the removal can be opened by it (`removed_member_cannot_decrypt_post_`
     // `removal_location`, `tests/circle_integration_test.rs`). What the user
     // is told is the core's read of the circle (`circle_recovery`, Removed),

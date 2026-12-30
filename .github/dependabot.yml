@@ -167,7 +167,7 @@ updates:
       - dependency-name: "cgka-*"
       - dependency-name: "storage-sqlite"
       - dependency-name: "transport-nostr-*"
-      # async-wsocket, under nostr-relay-pool (haven-core) and
+      # async-wsocket, under nostr-sdk (haven-core) and
       # nostr-relay-builder (tooling/e2e/local-relay), resolves
       # tokio-tungstenite 0.26; both roots declare it only because that adds no
       # crate, so it moves with the nostr stack. Alone, a bump puts a second

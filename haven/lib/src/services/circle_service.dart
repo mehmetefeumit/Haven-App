@@ -1176,10 +1176,6 @@ abstract class CircleService {
   /// Wired into the identity-deletion path.
   Future<void> wipeAllLastKnownLocations();
 
-  // NOTE: `wipeAllStagedCommits` was removed. The Dark Matter engine owns
-  // pending-commit state internally (`EpochState::PendingPublish` +
-  // `PendingStateRef`) — there is no Haven-owned staged-commit marker to wipe.
-
   /// Resets every sync cursor (bulk).
   ///
   /// Wired into the identity-deletion path so a returning identity re-seeds

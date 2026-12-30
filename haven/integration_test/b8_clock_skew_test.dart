@@ -19,10 +19,10 @@
 ///     outer NIP-40 `expiration` as `inner_created_at + retention` for
 ///     APPLICATION messages. So the TTL rides the same skewed clock as
 ///     `created_at` — a backdated event is born already expired.
-///   * **The receiver's relay pool** — `nostr-relay-pool` drops any event
+///   * **The receiver's relay pool** — `nostr-sdk` drops any event
 ///     whose NIP-40 expiration is behind the RECEIVING device's clock, on
 ///     receipt and with no grace
-///     (`nostr-relay-pool-0.44.3/src/relay/inner.rs:1193`), before any Haven
+///     (`nostr-sdk/src/relay/inner.rs:1637`), before any Haven
 ///     code sees it. Haven itself judges no expiration (Marmot
 ///     `transports/nostr.md:190-192`). So once two clocks disagree by the
 ///     228 s retention (`kClockSkewTotalLossThreshold`) nothing crosses

@@ -734,7 +734,7 @@ const String kBatteryOptimizationDeniedKey =
 
 /// Clock disagreement past which every location sent across it is lost.
 ///
-/// The relay pool (`nostr-relay-pool`) drops an event whose NIP-40 expiration
+/// The relay pool (`nostr-sdk`) drops an event whose NIP-40 expiration
 /// is behind the receiving device's own clock, on receipt and with no grace,
 /// and the expiration is `created_at + LOCATION_MESSAGE_RETENTION_SECS`
 /// (228 s) by the sender's clock. At this disagreement a location's residency

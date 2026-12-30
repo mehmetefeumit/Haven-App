@@ -2,7 +2,7 @@
 ///
 /// Unit C's Rust half made `SyncStatusReason::RelayError` a real, emitted
 /// signal — a relay ending one of our REQs with `CLOSED` (which
-/// nostr-relay-pool then DELETES and never re-issues), or the ingest worker
+/// the relay pool then DELETES and never re-issues), or the ingest worker
 /// dying. Those are the two ways the receive plane goes dead while every flag
 /// in the app still reads healthy, and until this wiring existed nothing
 /// consumed them: `syncStatusProvider` recorded a `lastIssue` nobody rendered.

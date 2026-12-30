@@ -11,9 +11,8 @@
 /// that device actually loaded; `scripts/ci/check_sqlcipher_logger_omitted.sh`
 /// pins the call's presence and the lanes that scan it.
 ///
-/// It discriminates from SQLCipher 4.17 (MDK v0.10.4), whose default is WARN to
-/// the device log. At 4.5.7 the default level is NONE, so until that bump the
-/// stimulus is logged by nothing even with the flag missing.
+/// It discriminates because the SQLCipher Haven builds logs at WARN to the
+/// device log by default.
 library;
 
 import 'dart:io';
