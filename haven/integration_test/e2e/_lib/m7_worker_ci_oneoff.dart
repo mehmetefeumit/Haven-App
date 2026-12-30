@@ -111,8 +111,8 @@ const String kM7CiLoopbackFailedMarker =
 /// `backgroundSendsPermitted`. WorkManager's engine has no plugin but what the
 /// generated registrant attaches, so an answer proves the permission is served
 /// there; Phase A, whose setup makes every choice that allows background
-/// sends, requires a yes, and Phase C2, with only the toggle off, a no. Pinned verbatim in
-/// `tooling/e2e/ci/run-m7-background-catchup.sh`.
+/// sends, requires a yes, and Phase C2, with only the toggle off, a no.
+/// Pinned verbatim in `tooling/e2e/ci/run-m7-background-catchup.sh`.
 const String kM7CiSendsPermittedMarker =
     '[M7CI] background sends permitted on the worker engine:';
 
