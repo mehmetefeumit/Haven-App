@@ -35,11 +35,11 @@ use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{
     EventSizeClass, EventSizeLimits, FanoutMlsState, FanoutTargetStatus, GroupId, MemberId,
     MessageId, MonotonicClock, OutboundFanout, OutboundFanoutStorage, OutboundIntentStorage,
-    QueuedOutboundIntent, StorageResult, SystemWallClock, Timestamp, TransportAccountActivation,
-    TransportAdapter, TransportAdapterError, TransportDelivery, TransportEndpoint,
-    TransportEndpointAckKind, TransportEndpointFailure, TransportEndpointFailureKind,
-    TransportEndpointReceipt, TransportEndpointRejectionCategory, TransportGroupSubscription,
-    TransportGroupSync, TransportPublishFailure, TransportPublishReport, TransportPublishRequest,
+    QueuedOutboundIntent, StorageResult, Timestamp, TransportAccountActivation, TransportAdapter,
+    TransportAdapterError, TransportDelivery, TransportEndpoint, TransportEndpointAckKind,
+    TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointReceipt,
+    TransportEndpointRejectionCategory, TransportGroupSubscription, TransportGroupSync,
+    TransportPublishFailure, TransportPublishReport, TransportPublishRequest,
     TransportPublishTarget, TransportReadBack, WallClock,
 };
 use futures::future::{join_all, FusedFuture};
@@ -2168,22 +2168,18 @@ pub struct RuntimeTransport {
 ///
 /// The client is used as it is: no relay client is built here and none is
 /// given a signer. `store` is the host's handle on the session's store,
-/// `uptime` the clock the session measures a background window on, and
-/// `latch` the process's one [`SendsLatch`].
+/// `wall` and `uptime` the session's own clocks — a location's expiration is
+/// judged on the wall that stamped it, a background window on the uptime —
+/// and `latch` the process's one [`SendsLatch`].
 #[must_use]
 pub fn runtime_transport(
     client: Client,
     store: SqliteAccountStorage,
+    wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
     latch: Arc<SendsLatch>,
 ) -> RuntimeTransport {
-    assemble(
-        client,
-        Arc::new(store),
-        Arc::new(SystemWallClock),
-        uptime,
-        latch,
-    )
+    assemble(client, Arc::new(store), wall, uptime, latch)
 }
 
 fn assemble(
@@ -2217,7 +2213,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use cgka_traits::engine_state::PendingStateRef;
-    use cgka_traits::{StorageError, TransportSource};
+    use cgka_traits::{StorageError, SystemWallClock, TransportSource};
     use futures::{SinkExt, StreamExt};
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
     use tokio::sync::mpsc;

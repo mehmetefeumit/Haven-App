@@ -1006,7 +1006,13 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
         Arc::clone(&keys) as _,
         Arc::clone(&o.wall),
     ));
-    let transport = runtime_transport(o.client, storage.clone(), Arc::clone(&o.uptime), o.latch);
+    let transport = runtime_transport(
+        o.client,
+        storage.clone(),
+        Arc::clone(&o.wall),
+        Arc::clone(&o.uptime),
+        o.latch,
+    );
     let parts = RuntimeParts {
         keys,
         sealer: Arc::clone(&sealer),

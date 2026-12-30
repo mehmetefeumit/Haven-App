@@ -13300,6 +13300,46 @@ mod receive_tests {
         ));
     }
 
+    /// The send is judged on the clock that stamped the location: with the
+    /// member's clock stepped past the expiration between the seal and the
+    /// send it is not sent, and unstepped it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_is_not_sent_past_its_expiration_on_the_sessions_own_clock() {
+        use crate::relay::fanout::{LocationPublish, LocationSeal};
+        let (alice, _bob, relay, group) = pair().await;
+        let before = messages(&relay).len();
+        for (stepped_secs, sent) in [(0, true), (3_600, false)] {
+            let place = LocationMessage::new(48.2, 16.3);
+            let epoch = alice.manager.host().gate().sends_epoch();
+            let sealing =
+                alice
+                    .manager
+                    .seal_location_driven(&group, &place, DriveMode::Full, epoch);
+            let mut sealing = Box::pin(sealing);
+            // Stamped before the call waits for the session, sent after it.
+            let lock = alice.manager.host().locked().await;
+            assert!(
+                futures::poll!(sealing.as_mut()).is_pending(),
+                "the call did not wait for the session"
+            );
+            alice.to(alice.wall.now().0 + stepped_secs);
+            drop(lock);
+            let LocationSeal::Sealed { publish, .. } = sealing.await.expect("sealed").seal else {
+                panic!("the location was not sealed");
+            };
+            if sent {
+                assert!(matches!(publish, LocationPublish::Accepted), "not sent");
+            } else {
+                assert!(matches!(publish, LocationPublish::Expired), "not expired");
+            }
+            assert_eq!(
+                messages(&relay).len(),
+                before + 1,
+                "what the relay was sent"
+            );
+        }
+    }
+
     /// The wait before a refused event is asked for again passes on the clock
     /// the session was opened on.
     #[tokio::test(flavor = "multi_thread")]
