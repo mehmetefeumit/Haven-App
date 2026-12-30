@@ -468,7 +468,7 @@ pub struct KpMaintenanceOutcome {
     /// tick read a relay serving it or saw one take it.
     pub published_current: bool,
     /// What the relays that refused a publication this tick said about this
-    /// device's clock, where no relay has accepted that publication
+    /// device's clock, where no relay has ever accepted that publication
     /// ([`Self::with_clocks`]).
     pub clock_rejected: Option<DeviceClockComplaint>,
 }
@@ -496,20 +496,21 @@ impl KpMaintenanceOutcome {
     }
 
     /// This, with what refusals of the tick's publications said about this
-    /// device's clock (`clocks`), but for one a relay had accepted by `after`:
-    /// one acceptance says the stamp is good.
+    /// device's clock (`clocks`), but for one a relay has accepted, at this
+    /// tick or an earlier one: the acceptance says the stamp is good.
     pub(crate) fn with_clocks(
         self,
         clocks: HashMap<EventId, DeviceClockComplaint>,
+        before: &KeyPackageState,
         after: &KeyPackageState,
     ) -> Self {
-        let accepted = after
-            .current
-            .filter(|_| !after.accepted.is_empty())
-            .map(|(current, _)| current);
+        // MDK makes a publication current only once a relay took it.
+        // `accepted` cannot say so: MDK takes a relay's acceptance back when
+        // that relay no longer serves the event, which leaves its stamp good.
+        let taken = [before.current, after.current];
         let clock_rejected = clocks
             .into_iter()
-            .filter(|(publication, _)| Some(*publication) != accepted)
+            .filter(|(publication, _)| !taken.iter().flatten().any(|(id, _)| id == publication))
             .map(|(_, complaint)| complaint)
             .reduce(DeviceClockComplaint::merge);
         Self {

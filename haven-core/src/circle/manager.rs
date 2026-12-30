@@ -6480,7 +6480,7 @@ impl CircleManager {
             ran.map_err(CircleError::from_session)?;
         }
         let outcome = KpMaintenanceOutcome::of_tick(&answers, &before, &after);
-        Ok(outcome.with_clocks(clocks, &after))
+        Ok(outcome.with_clocks(clocks, &before, &after))
     }
 }
 
@@ -16725,6 +16725,53 @@ mod receive_tests {
             "premise: only the relay that refused it was asked again"
         );
         assert_eq!(healed.clock_rejected, None);
+    }
+
+    /// A package a relay once took is not blamed on the clock by a relay that
+    /// refuses its stamp later: not when the one that took it serves an older
+    /// one and refuses to take it again, nor at the tick that replaces it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_package_a_relay_once_took_is_never_blamed_on_the_clock() {
+        let (bob, own, first) = publishing_a_key_package().await;
+        let replaced = replaced_at_its_refresh(&bob, &own).await;
+        own.answer(|_| true, vec![Frame::Event(first), Frame::Eose]);
+        all_from_the_future(&own);
+        let offers = own.offers();
+        bob.to(replaced + HOUR);
+        let again = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(own.offers(), offers + 1, "premise: it was sent again");
+        assert_eq!(again.clock_rejected, None, "served an older one");
+
+        let bob = device();
+        let (strict, other) = (own_relay(&bob), own_relay(&bob));
+        all_from_the_future(&strict);
+        tick(&bob).await;
+        let (refresh, _) = schedule(&bob).await;
+        bob.to(refresh.expect("a refresh time"));
+        let offers = (strict.offers(), other.offers());
+        let replaced = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(
+            (strict.offers(), other.offers()),
+            (offers.0 + 2, offers.1 + 1),
+            "premise: one was refused the package and then its replacement"
+        );
+        assert_eq!(replaced.clock_rejected, None, "replaced at that tick");
+    }
+
+    /// A replacement every relay refuses for its stamp is blamed on the
+    /// clock, though they took and still serve the package before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_no_relay_took_is_blamed_on_the_clock() {
+        let (bob, own, _first) = publishing_a_key_package().await;
+        all_from_the_future(&own);
+        let (refresh, _) = schedule(&bob).await;
+        bob.to(refresh.expect("a refresh time"));
+
+        let refused = bob.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(own.offers(), 2, "premise: the replacement was offered");
+        assert!(refused.published_current, "the one before it is served");
+        assert_eq!(refused.clock_rejected, Some(DeviceClockComplaint::Ahead));
     }
 
     /// `device` owes the circle a self-update that is due now.
