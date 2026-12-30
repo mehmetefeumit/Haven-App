@@ -608,7 +608,7 @@ void main() {
 
     test('a logout closes the publish connection after the stops and the '
         "wipe, so the next identity's first publish opens its own", () async {
-      // Left open, the pool's sockets live 60-70 s past their last send, and
+      // Left open, the pool's sockets live 10-70 s past their last send, and
       // the next identity's publishes inside that window would ride them —
       // one connection carrying both identities links the two at that relay.
       final identity = _MockIdentityService(

@@ -175,7 +175,7 @@
 # ENGINE's client keeps the ping on with the pool's reconnect off
 # (`live_relay_options`; recovery path (1) above re-dials it), while the PUBLISH
 # pool is built with `.ping(false).reconnect(false).sleep_when_idle(true)`
-# and closes ~60-70 s after its last send. Nothing else in this lane touches
+# and closes 10-70 s after its last send. Nothing else in this lane touches
 # it, so an outage leaves its socket `Terminated` with no retry loop behind
 # it, and `LOCATION_PUBLISH_ATTEMPTS == 1` means the wake gets exactly one
 # bounded attempt. A green receive verdict with a dead publish plane is

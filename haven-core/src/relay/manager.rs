@@ -5460,9 +5460,9 @@ mod tests {
     /// The socket a burst leaves behind must close itself, and the next burst
     /// must bring it back.
     ///
-    /// ~60–70 s of wall clock by construction: the pool's idle poll is a
-    /// one-minute crate constant evaluated inside the live connection task, so
-    /// no clock trick reaches it against a real socket. The wait is bounded and
+    /// About 60 s of wall clock by construction: the pool's idle poll is a
+    /// one-minute crate constant counted from the connect, which the one send
+    /// here follows at once, so no clock trick reaches it against a real socket. The wait is bounded and
     /// event-driven, so a build whose socket never sleeps fails at the budget
     /// rather than hanging.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6025,7 +6025,7 @@ mod tests {
     /// The burst pool's own idle sleep: a relay that slept after a burst is
     /// shut down at the pause and must take the next burst's send.
     ///
-    /// ~60–70 s of wall clock, for the reason
+    /// About 60 s of wall clock, for the reason
     /// `the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next` gives.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_sleeping_publish_socket_is_reachable_after_shutdown() {

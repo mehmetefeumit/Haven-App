@@ -75,7 +75,7 @@
 /// re-dialled by the session instead. The PUBLISH pool
 /// (`RelayManager`, `publish_relay_options()`) does not: keepalives off,
 /// `reconnect(false)`, `sleep_when_idle(true)` with a 10 s idle timeout, so
-/// its socket closes ~60–70 s after the last send and an outage leaves it
+/// its socket closes 10–70 s after the last send and an outage leaves it
 /// `Terminated` with no retry loop to bring it back. Nothing recovers it
 /// except the next publish re-driving `add_relays_and_connect`, and a
 /// LOCATION gets exactly ONE bounded attempt to do that
@@ -370,7 +370,7 @@ const String kBacklogMissedMarker = '[b9] BACKLOG_MISSED';
 ///
 /// This is the liveness half of the receive verdict above, and it exists
 /// because the publish pool is the thing the power work changed: it sends no
-/// keepalive, sleeps ~60–70 s after its last send, and never reconnects on
+/// keepalive, sleeps 10–70 s after its last send, and never reconnects on
 /// its own (`reconnect(false)`). Alice's app has held that pool since the
 /// startup KeyPackage publish and has not used it since, so this publish is
 /// the first thing to ask a socket the blackout left `Terminated` to come

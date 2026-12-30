@@ -584,7 +584,7 @@ class IdentityNotifier extends AsyncNotifier<Identity?> {
     // own already-scrubbed secret buffer and fails closed via the null-secret
     // guard in `MaintenanceService` once the identity is gone.)
     await service.deleteIdentity();
-    // The publish pool is process-lifetime, and its sockets live 60-70 s past
+    // The publish pool is process-lifetime, and its sockets live 10-70 s past
     // their last send: left open, the next identity's first publishes would
     // ride them, linking the two identities at those relays. Every stop has
     // returned or been given up on, and the latch refuses every MLS operation,
