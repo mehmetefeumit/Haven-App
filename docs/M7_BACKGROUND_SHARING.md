@@ -1,5 +1,10 @@
 # M7 — Background Location Sharing (self-owned background catch-up)
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status:** M7 + M7-E **DONE** (2026-07-05); flags **LIVE on both platforms**
 (`backgroundCatchupEnabled=true`, iOS mirror true-by-default). Since 2026-11-26 (owner-directed,
 OD-R2) Android's boot/update restart of the sharing service is Haven's own `BootResumeReceiver`
@@ -316,7 +321,7 @@ registered) so `flutter analyze` / `flutter test` / `android-build` / `ios-build
 ## §E. Rust / FFI changes (MDK stays PRISTINE — pin superseded, see below)
 
 > **The PIN this heading carried is history (noted 2026-09-09):** it read "at v0.7.1, rev 93ae324"; the Dark Matter
-> migration of 2026-07-18 moved the tree to MDK v0.9.4, rev `e391adc133a9…`, and it now pins v0.10.4, rev `fcc85edd…`
+> migration of 2026-07-18 moved the tree to MDK v0.9.4, rev `e391adc133a9…`, and it now pins v0.24.0, rev `17ed8861…`
 > (`haven-core/Cargo.toml`).
 > "Pristine" — no fork, no patch — is still the rule, and Part III's note carries the rest.
 
@@ -1459,7 +1464,7 @@ here as current truth.*
 
 > **The PIN in this heading is history, and so is the marker (noted 2026-09-09, corrected at the v0.10.4
 > migration).** Haven left v0.7.1 on 2026-07-18 for MDK v0.9.4, rev `e391adc133a9…`
-> (`docs/MDK_DARKMATTER_MIGRATION_PLAN.md`), and now pins v0.10.4, rev `fcc85edd…` (`haven-core/Cargo.toml`); §E's
+> (`docs/MDK_DARKMATTER_MIGRATION_PLAN.md`), and now pins v0.24.0, rev `17ed8861…` (`haven-core/Cargo.toml`); §E's
 > heading in Part II carries the same stale pin for the same reason. The Haven-owned staged-commit marker this
 > section argues for went at the Dark Matter cutover: the engine owns convergence and publish-before-apply, so the
 > catch-up sweep needs no marker (`haven-core/src/relay/catchup.rs`). What survives is the no-fork rule. Read the

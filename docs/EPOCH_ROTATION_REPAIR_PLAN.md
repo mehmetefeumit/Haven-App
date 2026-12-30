@@ -1,5 +1,10 @@
 # Unit E — Epoch-rotation repair for sender-ratchet exhaustion (C4)
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status:** IMPLEMENTED + REVIEWED (all phases; both final re-checks APPROVED; minors applied).
 Plan confirmed 2026-08-28 (drafted by a marmot-expert agent, independently confirmed
 APPROVE-WITH-FIXES by a security-reviewer agent; every fix is folded in below). Line

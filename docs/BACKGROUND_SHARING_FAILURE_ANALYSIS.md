@@ -1,5 +1,10 @@
 # Background Location Sharing — Field Failure Analysis and Fix Plan
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status:** analysis COMPLETE (2026-08-28); fix units A–F ALL IMPLEMENTED + REVIEWED
 (2026-08-29; each carries its own status line and review record; committed in `f786356`).
 **AMENDED 2026-09-09: a SIXTH silent wedge was added — C5b, the durable variant of C5 that a process

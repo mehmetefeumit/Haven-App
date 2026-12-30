@@ -1,5 +1,10 @@
 # Haven Persistent-Sync Migration (WN relay+epoch sync) — Master Plan & Milestone Index
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status (2026-07-14):** M1–M8 + M7-E + M10 **DONE**; M9 **DEFERRED**; M11 **DONE** — Phase-A engine wiring + REV-1 committed (`main@b2c82ab`); the flag-on e2e lanes are green on both platforms and promoted into per-commit CI (`b8ee978`); the **Phase-B flip has landed** — `liveSyncEnabled` now defaults **true**, so production ships the persistent live-sync engine. Two non-code residuals remain before tagging a release: one clean per-commit CI run (the first was infra-cancelled mid-emulator-boot, not a scenario failure) and an owner/physical-device foreground↔background socket sanity check (the iOS simulator cannot reproduce real-device suspension). **Amended P4 (power efficiency):** on iOS there is no longer a background socket to sanity-check — the engine is PAUSED between publishes and each publish tick opens one bounded burst — so that owner item is now "does the CoreLocation keep-alive keep the process executable long enough for the next burst to run", tracked in `docs/M7_BACKGROUND_SHARING.md` §6. Self-commit was **REMOVED** in M5 (kill-switch + lint guard); the concurrent-self-update fork this migration targets is CLOSED by M5 (remove the cause) + M3/M4 (converge the rest). The retained short-poll receive path stays behind the `false` branch ≥1 release as the one-line rollback.
 
 This is the **master index** for the whole migration. Full design detail for **every** milestone now lives in THIS document: M1/M2/M4/M5/M9/M10 inline in the index below; **M3, M6, and M8 in the appendices at the end** (folded in from their former standalone `docs/M3_STREAMSINK_ENGINE.md` / `M6_SEND_PATH_CONVERGENCE.md` / `M8_SCHEDULED_RESILIENCE.md`, which have been retired). Only **M7** and **M11** retain their own dedicated docs.

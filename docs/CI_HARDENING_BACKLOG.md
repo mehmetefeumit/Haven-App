@@ -1,5 +1,10 @@
 # CI Hardening Backlog
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 Tracking document for the CI/privacy-verification audit of 2026-08-01.
 **Last updated 2026-10-26.** Items are open unless marked DONE, FIXED,
 IMPLEMENTED or RESOLVED. Each carries evidence so it can be picked up cold.
