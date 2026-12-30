@@ -47,6 +47,8 @@ use crate::nostr::mls::types::{
     WelcomeAcceptance,
 };
 use crate::nostr::mls::KeptAnswer;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::nostr::mls::TestOpenOptions;
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
 use crate::nostr::mls::{
     ChangeNote, ChangeNotice, GroupReads, OpenError, ReceiveState, SessionHost, Standing,
@@ -658,6 +660,24 @@ impl CircleManager {
         relays: Arc<RelayManager>,
         latch: Arc<SendsLatch>,
     ) -> Result<Self> {
+        Self::new_on_clocks_for_test(data_dir, keys, relays, latch, TestOpenOptions::default())
+    }
+
+    /// [`Self::new_with_relays_for_test`] whose session is opened with the
+    /// caller's `options`: how a test passes a wait of MDK's or of Haven's
+    /// instead of sleeping through it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if initialization fails.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_on_clocks_for_test(
+        data_dir: &Path,
+        keys: &Keys,
+        relays: Arc<RelayManager>,
+        latch: Arc<SendsLatch>,
+        options: TestOpenOptions,
+    ) -> Result<Self> {
         use crate::nostr::mls::{StorageConfig, TestOpening};
         std::fs::create_dir_all(data_dir)
             .map_err(|e| CircleError::Storage(format!("Failed to create data directory: {e}")))?;
@@ -672,11 +692,8 @@ impl CircleManager {
             latch,
             notes: storage.clone(),
             marker: storage.clone(),
-            wall: Arc::new(marmot_session::SystemWallClock),
-            uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
             entropy: Arc::new(marmot_session::OsEntropy),
-            #[cfg(test)]
-            convergence: None,
+            options,
         })
         .map_err(open_refused)?;
         Ok(Self::over(data_dir, keys, storage, relays, Arc::new(host)))
@@ -7887,10 +7904,8 @@ mod spine_tests {
             latch: Arc::default(),
             notes: storage.clone(),
             marker: Arc::new(Unmarked),
-            wall: Arc::new(marmot_session::SystemWallClock),
-            uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
             entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: None,
+            options: TestOpenOptions::default(),
         })
         .unwrap_or_else(|_| panic!("a pass that did not finish does not fail the open"));
         let manager = CircleManager::over(dir.path(), &keys, storage, relays, Arc::new(host));
@@ -10221,25 +10236,18 @@ mod send_tests {
         wall: Arc<dyn WallClock>,
         window: Option<Arc<ManualConvergenceClock>>,
     ) -> CircleManager {
-        use crate::nostr::mls::{StorageConfig, TestOpening};
-        let storage =
-            Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).expect("the rows"));
-        let relays = Arc::new(RelayManager::new());
-        let host = SessionHost::open_for_test(TestOpening {
-            db_path: StorageConfig::new(dir).database_path(),
-            key: StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+        CircleManager::new_on_clocks_for_test(
+            dir,
             keys,
-            client: relays.publish_client().clone(),
-            latch: Arc::default(),
-            notes: storage.clone(),
-            marker: storage.clone(),
-            wall,
-            uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
-            entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: window.map(|window| window as Arc<dyn cgka_engine::ConvergenceClock>),
-        })
-        .unwrap_or_else(|_| panic!("a session"));
-        CircleManager::over(dir, keys, storage, relays, Arc::new(host))
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            TestOpenOptions {
+                wall,
+                convergence: window.map(|window| window as Arc<dyn cgka_engine::ConvergenceClock>),
+                ..TestOpenOptions::default()
+            },
+        )
+        .expect("a manager")
     }
 
     /// [`device`], its session reading `wall`.
@@ -12954,25 +12962,19 @@ mod receive_tests {
         uptime: Arc<HandUptime>,
         window: Arc<ManualConvergenceClock>,
     ) -> CircleManager {
-        use crate::nostr::mls::{StorageConfig, TestOpening};
-        let storage =
-            Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).expect("the rows"));
-        let relays = Arc::new(RelayManager::new());
-        let host = SessionHost::open_for_test(TestOpening {
-            db_path: StorageConfig::new(dir).database_path(),
-            key: StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+        CircleManager::new_on_clocks_for_test(
+            dir,
             keys,
-            client: relays.publish_client().clone(),
-            latch: Arc::default(),
-            notes: storage.clone(),
-            marker: storage.clone(),
-            wall,
-            uptime,
-            entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: Some(window),
-        })
-        .unwrap_or_else(|_| panic!("a session"));
-        CircleManager::over(dir, keys, storage, relays, Arc::new(host))
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            TestOpenOptions {
+                wall,
+                uptime,
+                convergence: Some(window),
+                ..TestOpenOptions::default()
+            },
+        )
+        .expect("a manager")
     }
 
     fn device() -> Device {
@@ -21930,25 +21932,17 @@ mod tests {
     /// clocks: a test passes MDK's convergence window and every relay's
     /// retry wait instead of sleeping through them.
     fn manager_on(dir: &Path, keys: &Keys, moved: &Hands) -> CircleManager {
-        use crate::nostr::mls::{StorageConfig, TestOpening};
-        let clocks = moved.moved.clocks();
-        let storage = Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).unwrap());
-        let relays = Arc::new(RelayManager::new());
-        let host = SessionHost::open_for_test(TestOpening {
-            db_path: StorageConfig::new(dir).database_path(),
-            key: StorageConfig::test_sqlcipher_key().unwrap(),
+        CircleManager::new_on_clocks_for_test(
+            dir,
             keys,
-            client: relays.publish_client().clone(),
-            latch: Arc::default(),
-            notes: storage.clone(),
-            marker: storage.clone(),
-            wall: clocks.wall,
-            uptime: moved.uptime.clone(),
-            entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: clocks.convergence,
-        })
-        .unwrap_or_else(|_| panic!("the session opens"));
-        CircleManager::over(dir, keys, storage, relays, Arc::new(host))
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            TestOpenOptions {
+                uptime: moved.uptime.clone(),
+                ..moved.moved.clocks()
+            },
+        )
+        .expect("a manager")
     }
 
     /// `event` taken in by `manager` as a receive plane takes it, and its

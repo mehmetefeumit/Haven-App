@@ -759,7 +759,7 @@ struct Opening<'a> {
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
     entropy: Arc<dyn EntropySource>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,
     progress: &'a dyn Fn(OpenProgress),
 }
@@ -782,15 +782,38 @@ pub struct TestOpening<'a> {
     pub notes: Arc<dyn CommitNotes>,
     /// The upgrade marker.
     pub marker: Arc<dyn UpgradeMarker>,
+    /// The entropy source.
+    pub entropy: Arc<dyn EntropySource>,
+    /// What a test may set besides: its clocks.
+    pub options: TestOpenOptions,
+}
+
+/// What a test sets of the session it opens, each the system's by default.
+///
+/// Its clocks today, and the place to add a further one: a caller names only
+/// what it sets, over [`Self::default`], so a new field changes no call site.
+/// (The attribute holds the integration tests and the other crates to that.)
+#[non_exhaustive]
+#[cfg(any(test, feature = "test-utils"))]
+pub struct TestOpenOptions {
     /// The wall clock.
     pub wall: Arc<dyn WallClock>,
     /// The monotonic clock.
     pub uptime: Arc<dyn MonotonicClock>,
-    /// The entropy source.
-    pub entropy: Arc<dyn EntropySource>,
-    /// MDK's convergence clock, where a test moves it.
-    #[cfg(test)]
+    /// MDK's convergence clock; `None` for the system's.
     pub convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,
+}
+
+/// The system's.
+#[cfg(any(test, feature = "test-utils"))]
+impl Default for TestOpenOptions {
+    fn default() -> Self {
+        Self {
+            wall: Arc::new(SystemWallClock),
+            uptime: Arc::new(SystemMonotonicClock::default()),
+            convergence: None,
+        }
+    }
 }
 
 impl SessionHost {
@@ -835,7 +858,7 @@ impl SessionHost {
             // The operating system's, and no parameter of this function can
             // name another.
             entropy: Arc::new(OsEntropy),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             convergence: None,
             progress,
         })
@@ -874,11 +897,8 @@ impl SessionHost {
             latch: Arc::default(),
             notes: Arc::new(super::commit_notes::InMemoryCommitNotes::default()),
             marker: Arc::new(AtomicBool::new(false)),
-            wall: Arc::new(SystemWallClock),
-            uptime: Arc::new(SystemMonotonicClock::default()),
             entropy: Arc::new(OsEntropy),
-            #[cfg(test)]
-            convergence: None,
+            options: TestOpenOptions::default(),
         })
     }
 
@@ -937,11 +957,10 @@ impl SessionHost {
             notes: opening.notes,
             marker: opening.marker,
             passes,
-            wall: opening.wall,
-            uptime: opening.uptime,
+            wall: opening.options.wall,
+            uptime: opening.options.uptime,
             entropy: opening.entropy,
-            #[cfg(test)]
-            convergence: opening.convergence,
+            convergence: opening.options.convergence,
             progress: &|_| {},
         })
     }
@@ -1003,7 +1022,7 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
     let config = session_config(&parts, &storage);
     // Where a test moves MDK's convergence clock; a session opened anew in
     // place runs on MDK's own.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let config = match o.convergence {
         Some(clock) => config.convergence_clock_for_test(clock),
         None => config,
@@ -1223,10 +1242,8 @@ mod tests {
             latch: Arc::default(),
             notes: Arc::new(InMemoryCommitNotes::default()),
             marker,
-            wall: Arc::new(SystemWallClock),
-            uptime: Arc::new(SystemMonotonicClock::default()),
             entropy: Arc::new(OsEntropy),
-            convergence: None,
+            options: TestOpenOptions::default(),
         }
     }
 
@@ -2622,6 +2639,10 @@ mod tests {
 
         for test_only in [
             "pub struct TestOpening<'a>",
+            "pub struct TestOpenOptions {",
+            "impl Default for TestOpenOptions",
+            "convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,\n    progress",
+            "let config = match o.convergence {",
             "pub fn open_for_test(",
             "pub fn open_unencrypted(",
             "pub fn open_keyed_for_test(",
@@ -2806,10 +2827,11 @@ mod tests {
                 latch: Arc::default(),
                 notes: notes.clone(),
                 marker: marker.clone(),
-                wall,
-                uptime: Arc::new(SystemMonotonicClock::default()),
                 entropy: Arc::new(OsEntropy),
-                convergence: None,
+                options: TestOpenOptions {
+                    wall,
+                    ..TestOpenOptions::default()
+                },
             },
             passes,
         )

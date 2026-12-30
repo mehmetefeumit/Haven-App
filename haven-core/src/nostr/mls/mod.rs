@@ -81,12 +81,12 @@ pub use key_packages::{
 pub use maintenance::Replacement;
 #[cfg(any(test, feature = "test-utils"))]
 pub use maintenance::{build_kp_maintenance_events, MintedKeyPackage};
-#[cfg(any(test, feature = "test-utils"))]
-pub use open::TestOpening;
 pub use open::{
     app_message_past_epoch_limit, max_rewind_commits, OpenError, OpenProgress, UpgradeMarker,
     DEFAULT_EXPORTER_LABEL, DEFAULT_MAX_PAST_EPOCHS,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use open::{TestOpenOptions, TestOpening};
 pub use open_timings::{
     MigrationBuckets, MigrationCountBucket, OpenDurationBucket, SessionOpenBuckets,
     SessionOpenPhase,

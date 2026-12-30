@@ -1687,7 +1687,7 @@ mod tests {
     /// stays open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_that_hands_out_no_hold_takes_nothing_in_and_leaves_the_window_open() {
-        use crate::nostr::mls::{StorageConfig, TestOpening};
+        use crate::nostr::mls::{StorageConfig, TestOpenOptions, TestOpening};
 
         let one = group_event("one", &[ROUTING]);
         let relay = Liar::start(Lies {
@@ -1712,10 +1712,12 @@ mod tests {
             latch: Arc::default(),
             notes: Arc::new(notes),
             marker: Arc::new(Unread),
-            wall: Arc::clone(&wall),
-            uptime: Arc::clone(&uptime),
             entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: None,
+            options: TestOpenOptions {
+                wall: Arc::clone(&wall),
+                uptime: Arc::clone(&uptime),
+                ..TestOpenOptions::default()
+            },
         })
         .expect("the session opens");
         assert!(

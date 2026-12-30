@@ -1968,6 +1968,7 @@ pub mod tests {
     use crate::nostr::mls::commit_notes::{
         AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget,
     };
+    pub use crate::nostr::mls::open::TestOpenOptions as Clocks;
     use crate::nostr::mls::open::TestOpening;
     use crate::nostr::mls::reads::{CommitStanding, EngineRecovery};
     use crate::nostr::mls::storage::{
@@ -1995,24 +1996,6 @@ pub mod tests {
         /// The latch the session was opened with.
         pub latch: Arc<SendsLatch>,
         dir: tempfile::TempDir,
-    }
-
-    /// The clocks a session reads.
-    pub struct Clocks {
-        pub wall: Arc<dyn WallClock>,
-        pub uptime: Arc<dyn MonotonicClock>,
-        /// MDK's convergence clock; `None` for the system's.
-        pub convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,
-    }
-
-    impl Default for Clocks {
-        fn default() -> Self {
-            Self {
-                wall: Arc::new(SystemWallClock),
-                uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
-                convergence: None,
-            }
-        }
     }
 
     /// What a session keeps beside the store: its notes and its upgrade
@@ -2048,10 +2031,8 @@ pub mod tests {
             latch: Arc::clone(latch),
             notes: beside.notes,
             marker: beside.marker,
-            wall: clocks.wall,
-            uptime: clocks.uptime,
             entropy: Arc::new(marmot_session::OsEntropy),
-            convergence: clocks.convergence,
+            options: clocks,
         })
         .expect("the session opens")
     }
@@ -4248,10 +4229,11 @@ pub mod tests {
                 latch: Arc::default(),
                 notes: notes.clone(),
                 marker: marker.clone(),
-                wall,
-                uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
                 entropy: Arc::new(marmot_session::OsEntropy),
-                convergence: None,
+                options: Clocks {
+                    wall,
+                    ..Clocks::default()
+                },
             })
             .expect("the session opens")
         };
