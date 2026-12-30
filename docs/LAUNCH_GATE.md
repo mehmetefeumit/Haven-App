@@ -371,9 +371,15 @@ decides nothing, because a Haven that starves the device can lose it. The eviden
 so no earlier launch's screen is shown as this one's. CI job 160567173976
 (2026-12-26, API 34) is why: `am` never answered v0.1.20's first launch, and
 the verdict showed the fresh leg's last screen as "fresh, taken after it" and
-advised yanking a release nothing had been seen of; its cause is unproven. A
-read of the crash evidence that adb did not answer is said to be unread, never
-taken as "no crash".
+advised yanking a release nothing had been seen of. A read of the crash evidence
+that adb did not answer is said to be unread, never taken as "no crash".
+
+The most likely cause of that job and of 162636170251 is Android 14 killing the
+app just installed for the task of the one just uninstalled. Neither job kept
+the system log that would prove it; a drill reproduced it and the jobs' times
+fit. `install_fresh` now waits until it cannot happen
+(`docs/E2E_TROUBLESHOOTING.md` failure mode 11b), so read a new unanswered first
+launch afresh, not as this one again.
 
 The step prints one `::error::` line naming the leg, the state reached, the
 last observation (visible label keys, foreground package, EditText count), the
@@ -476,21 +482,22 @@ debug logging.
 ### Bounds
 
 Every wait polls a condition under a readonly bound in the runner (boot 60 s,
-offline 30 s, `am start -W` 60 s, each screen 60 s, the finish wait 120 s, the
-settle watch 30 s, a dump 15 s, a definite process read after a launch or a
-stop 20 s, an adb read 10 s) or in `photo-picker-lib.sh` (the gallery: 60 s
-for the shared storage to attach, then 60 s for both photos to be listed;
-tap → picker, picker → thumbnail, thumbnail → uCrop, uCrop → crop, crop →
-MainActivity 60 s each); nothing sleeps. After the crop the photo has
-`APPLY_SECS` = 45 s: the product's worst case, not its usual one — a crop that
-outlasts the 20 s excursion grace hands the session over, and the save then
-waits up to `kHandoffEndWait` (10 s) and the open up to `sessionYieldTimeout`
-(5 s) for the foreground service to give the session back and then up to
-`handoverTimeout` (20 s) for its stop — plus 10 s; the self-test pins the sum
-to `mls_session_handover.dart`. A shorter bound would race a correct build's slow
+offline 30 s, the task of the app about to be uninstalled 30 s, `am start -W`
+60 s, each screen 60 s, the finish wait 120 s, the settle watch 30 s, a dump 15
+s, a definite process read after a launch or a stop 20 s, an adb read 10 s) or
+in `photo-picker-lib.sh` (the gallery: 60 s for the shared storage to attach,
+then 60 s for both photos to be listed; tap → picker, picker → thumbnail,
+thumbnail → uCrop, uCrop → crop, crop → MainActivity 60 s each); nothing sleeps
+for a fixed time. After the crop the photo has `APPLY_SECS` = 45 s: the
+product's worst case, not its usual one — a crop that outlasts the 20 s
+excursion grace hands the session over, and the save then waits up to
+`kHandoffEndWait` (10 s) and the open up to `sessionYieldTimeout` (5 s) for the
+foreground service to give the session back and then up to `handoverTimeout`
+(20 s) for its stop — plus 10 s; the self-test pins the sum to
+`mls_session_handover.dart`. A shorter bound would race a correct build's slow
 path; the no-stall promise inside the grace is the Flutter fake_async tests'.
 `scripts/ci/check_e2e_lane_budget.sh --explain` sums them with the install
-barriers into each emulator step's 104-minute deadline (6239 s with the
+barriers into each emulator step's 106-minute deadline (6329 s with the
 allowance). A healthy run spends a few minutes in the emulator step.
 
 ### Running the pieces locally
@@ -956,7 +963,9 @@ used to start at once. That gives the host the build's length, usually about 17
 minutes and 7.6 at the shortest of 177 builds; nothing waits for the load
 itself, which every leg notes. That the failure is the slowness's far end is
 likely, not proven: job 161348729179 ended so again on 27 December 2026, before
-this order.
+this order. A simulator that died during the build is booted again before the
+legs, once and with a warning (`docs/E2E_TROUBLESHOOTING.md` failure mode 30);
+the legs then start on a host that has not settled.
 
 When such a leg has no crash report and the app's process is still there, the
 runner asks the simulator once, for at most 25 s and a 2 s kill grace, to launch

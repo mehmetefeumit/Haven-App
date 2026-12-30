@@ -46,7 +46,9 @@
 #      did not succeed, a failed case and a run in which no case passed each
 #      echo an ::error:: and `exit 1`; and the summary it prints is
 #      scan-logs.sh's sink, the one thing printed, scanned before it is
-#      printed and not written after.
+#      printed and not written after. Between the build and the legs, under
+#      the build's `if:`, ios_sim_checkpoint boots a simulator that died in the
+#      build again.
 #   G12 no release is built before its predecessors' upgrade fixtures are
 #      found: every job of release-build.yml that needs no other runs, on a
 #      tag, check_upgrade_fixture_present.sh on the tags
@@ -118,7 +120,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=125
+readonly SELF_TEST_MUTATIONS=128
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -302,6 +304,7 @@ check() { # <root>
   local pinned="${after_boot% \}\}} && steps.drive.outcome != 'skipped' }}"
   local build_ere='xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner'
   local run_ere='-only-testing:RunnerTests'
+  local checkpoint='^[[:space:]]*ios_sim_checkpoint "\$\{UDID\}"$'
   local report_ere='--report /tmp/ios-logscan/runner-tests\.ndjson'
   local step bstep rstep pstep body
   # Sets step to the one launch-gate-ios.yml step holding <ERE>.
@@ -326,15 +329,17 @@ check() { # <root>
   one_step "${build_ere}" 'build RunnerTests (xcodebuild build-for-testing of the Runner scheme)' && bstep="${step}"
   one_step "${run_ere}" 'run RunnerTests (xcodebuild test-without-building -only-testing:RunnerTests)' && rstep="${step}"
   one_step "${report_ere}" "scan the RunnerTests summary (scan-logs.sh --report /tmp/ios-logscan/runner-tests.ndjson)" && pstep="${step}"
-  D="${drive}" A="${build_ere}" B="${run_ere}" C="${report_ere}" awk '
+  one_step "${checkpoint}" 'boot a dead simulator again (ios_sim_checkpoint) before the drive' && hard_step "${step}" "${after_boot}" checkpoint
+  D="${drive}" A="${build_ere}" P="${checkpoint}" B="${run_ere}" C="${report_ere}" awk '
     /^[[:space:]]*#/ { next }
     $0 ~ ENVIRON["D"] && !d { d = NR }
     /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+actions\/upload-artifact@/ && !up { up = NR }
     $0 ~ ENVIRON["A"] && !a { a = NR }
+    $0 ~ ENVIRON["P"] && !p { p = NR }
     $0 ~ ENVIRON["B"] && !b { b = NR }
     $0 ~ ENVIRON["C"] && !c { c = NR }
-    END { exit !(a && d > a && b > d && c > b && (!up || c < up)) }' "${lg}" \
-    || err "G11: the RunnerTests build must come before the drive, so the simulator settles meanwhile, and its run and report after it, in that order and before every upload"
+    END { exit !(a && p > a && d > p && b > d && c > b && (!up || c < up)) }' "${lg}" \
+    || err "G11: the RunnerTests build must come before the drive, so the simulator settles meanwhile, the checkpoint between them, and its run and report after it, in that order and before every upload"
   one_step "${drive}" 'launch the candidate' && { grep -Fxq -- "${after_boot}" <<<"${step}" || err "G11: the drive must run under its pinned if:, whatever the RunnerTests build did (${after_boot})"; }
   if [[ -n "${bstep}" ]]; then
     hard_step "${bstep}" "${after_boot}" build
@@ -555,6 +560,9 @@ self_test() {
   expect "the XCTest build prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1\n          cat "${RUNNER_TEMP}\/runner-tests-out\/build.out"/'
   expect "the XCTest run prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1\n          tail -n 50 "${RUNNER_TEMP}\/runner-tests-out\/test.out"/'
   expect "the XCTest build comes after the drive" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Build the app.s XCTest bundle$/,/build\.out" 2>&1$/{H;d}; /^          command: bash tooling\/e2e\/ci\/run-launch-gate-ios\.sh /G'
+  expect "no checkpoint after the XCTest build" 1 "${LAUNCH_GATE_IOS_REL}" '/ios_sim_checkpoint "/d'
+  expect "the checkpoint comes before the XCTest build" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Boot the simulator again if it died$/,/ios_sim_checkpoint "/d; s/^(      - name: Build the app.s XCTest bundle)$/      - name: Boot the simulator again if it died\n        if: ${{ !cancelled() \&\& steps.sim.outcome == '"'success'"' }}\n        run: |\n          set -euo pipefail\n          ios_sim_checkpoint "${UDID}"\n\1/'
+  expect "the checkpoint is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Boot the simulator again if it died$/s/$/\n        continue-on-error: true/'
   expect "a failed XCTest build skips the drive" 1 "${LAUNCH_GATE_IOS_REL}" '/^        id: drive$/{n;d}'
   expect "the XCTest run tests a build of its own" 1 "${LAUNCH_GATE_IOS_REL}" 's/xcodebuild test-without-building -workspace/xcodebuild test -workspace/'
   expect "a run with no passed case is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/if \(\( passed == 0 \)\); then/if false; then/'

@@ -927,19 +927,19 @@ drive's force-stop and replace broadcasts that reset LocationManagerService's
 registrations, and neither barrier covers the other's broadcast.
 
 Two repo-guards steps keep it that way. `app-install-lib.sh --self-test` runs
-80 fixtures (the count is pinned by equality) against a stub device: the order,
-the handler drain and the loopers flag, the bound, the check that a fresh
-install landed, the verdict line and every way it can be missing or wrong, the
-two unknown-command controls including the guest that answers 0 to everything,
-each fail-closed path, and the no-barrier-on-a-replace rule. Its first suite
-runs the stub `timeout` and coreutils' real one side by side on the same
-inputs, because `install_app` reads 124 (a queue that never drained), the
-command's own rc, and 125-127 (this runner) as three different verdicts that a
-fake could silently flatten into one. `app-install-lib.sh --check-installs`
-fails if any lane installs the app another way, redefines those functions, or
-talks to adb and launches the app with `flutter drive`, `flutter test` or
-`flutter run` without also installing through them — so a new lane written the
-ordinary way cannot miss the barrier.
+98 fixtures (the count is pinned by equality) against a stub device: the wait
+of failure mode 11b, the order, the handler drain and the loopers flag, the
+bound, the check that a fresh install landed, the verdict line and every way it
+can be missing or wrong, the two unknown-command controls including the guest
+that answers 0 to everything, each fail-closed path, and the
+no-barrier-on-a-replace rule. Its first suite runs the stub `timeout` and
+coreutils' real one side by side on the same inputs, because `install_app`
+reads 124 (a queue that never drained), the command's own rc, and 125-127 (this
+runner) as three different verdicts that a fake could silently flatten into
+one. `app-install-lib.sh --check-installs` fails if any lane installs the app
+another way, redefines those functions, or talks to adb and launches the app
+with `flutter drive`, `flutter test` or `flutter run` without also installing
+through them — so a new lane written the ordinary way cannot miss the barrier.
 
 **Not covered.**
 
@@ -955,6 +955,60 @@ ordinary way cannot miss the barrier.
   and is not a broadcast at all. Run 34511084722 switched the navigation-mode
   overlay at 18:23:44 and relaunched the launcher, 23 s before its first target
   launched; a faster first target would have been exposed.
+
+## Failure mode 11b — `am start -W` never answers the first launch after an uninstall and a fresh install
+
+**Symptom.** `launch-gate-android` on API 34: `am start -W gave no answer within
+60 s; its process: not running`, on the first launch of an app installed moments
+after the previous one was uninstalled, with no crash and no ANR. Jobs
+160567173976 and 162636170251, on commits that touched nothing of it.
+
+**Root cause.** Android 14 kills the new app for the old one's task. The parts,
+all in `android-14.0.0_r1`:
+
+1. `am force-stop` finishes the app's activity, but the activity stays attached
+   to its task until the closing transition has played (about 0.4 s).
+2. The uninstall's `PACKAGE_REMOVED` removes the package's recent task. When its
+   top activity is finishing but was never stopped,
+   `ActivityTaskSupervisor.cleanUpRemovedTask` posts the kill of the task's
+   processes for `KILL_TASK_PROCESSES_TIMEOUT_MS` (1 s) later instead of killing
+   at once.
+3. `killTaskProcessesIfPossible` then kills every process of that PACKAGE NAME,
+   whatever its install — or none, if one of them has an activity that is not
+   stopped or runs a foreground service.
+
+A reinstalled app whose process exists by then but has no activity yet is
+killed. An app that dies before it attaches leaves its activity record behind
+with no process, and `am start -W` waits on that for ever. The system log says
+`Destroy timeout of remove-task, attempt to kill Task{…}`, then either an exit
+record `REMOVE TASK` or `start not valid`.
+
+A drill that launched as soon as the install returned had 25 of 237 launches
+unanswered (run 52574482752); every one whose log it kept shows that line. The
+two jobs kept no system log, so for them it is an inference from their times: a
+launch about a second after the uninstall.
+
+Android 15 is not affected: `android-15.0.0_r1` posts the kill only for an
+activity that still has a process, and drops it when that process dies, which
+the force-stop has already done.
+
+**Fix.** `install_fresh` (`tooling/e2e/ci/app-install-lib.sh`) asks the device,
+between its force-stop and its uninstall, to wait until `dumpsys activity
+activities` shows no task and no activity of the package. A task leaves with its
+last activity, so the uninstall then finds nothing finishing and posts nothing.
+With that wait the same drill had 0 of 734 launches unanswered (run 52595299512;
+without it 45 of 684, runs 52574482752 and 52591063850), and the wait took 0.5 s
+at the median and 0.7 s at most.
+It fails closed, before the uninstall, in two ways: `30 s after its force-stop,
+… still holds a task of …` (`INSTALL_TASK_SECS`: something keeps the closing
+transition from ending), and `its activity dump was not read` (the dump ended
+before the line that follows the hierarchy: the activity manager is not
+answering). Do not answer either with a sleep or a second launch.
+
+**Not covered.** An app that something other than `install_fresh` uninstalled,
+such as `flutter drive`'s teardown before a retry's `install_app`. The kill comes
+at most 1 s after that uninstall, and the drive's exit, the install and its
+barrier come before the next launch.
 
 ## Failure mode 12 — red on `secret-leak guard tripped`, and the artifact has no drive log
 
@@ -2617,7 +2671,10 @@ died during that first build, before any app had run on it (jobs 148051403237
 and 141021681153): the install failed with CoreSimulator error 405, "current
 state: Shutdown", and both attempts were spent on a device that was gone.
 `tooling/e2e/ci/ios-sim-lib.sh`'s checkpoint now runs between each build and
-its install:
+its install. The iOS launch gate makes the same checkpoint between its
+RunnerTests build and its legs, since job 162649235472 (2026-12-29) found its
+simulator dead after that build and spent both attempts on "the simulator is not
+booted":
 
 | Line | Means | Do |
 |---|---|---|

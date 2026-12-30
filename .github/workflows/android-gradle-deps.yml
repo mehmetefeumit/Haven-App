@@ -131,10 +131,11 @@ jobs:
       - name: Upload this run's Gradle dependencies
         timeout-minutes: 10
         # Every Android-building job downloads this (~2.4 GB) in its "Fetch
-        # this run's Gradle dependencies" step, capped at 7 minutes: 206
-        # downloads in CI runs of 2026-11-26..28 took 19-209 s (p50 44, p95
-        # 161; 11.2 MB/s the slowest), and one ran past the old 5-minute cap
-        # (run 46074271482), a cap 1.4x the slowest that finished. 7 is 2x.
+        # this run's Gradle dependencies" step, capped at 11 minutes, 2x the
+        # slowest that finished: 458 downloads in the 30 CI runs to
+        # 2026-12-29 took up to 326 s (p50 55, p95 205), and one ran past the
+        # old 7-minute cap (job 162637636686). A lane's APK set is as large and
+        # has the same cap: 346 took up to 305 s.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gradle-deps

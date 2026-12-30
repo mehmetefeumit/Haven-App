@@ -57,10 +57,10 @@ jobs:
     # passes no define (scripts/ci/check_live_sync_define_declared.sh).
     runs-on: xcode-27
     # The job cap clears every step cap it can run plus the uncapped work:
-    #   scanner 10 + app 34 + native pins 1 + UI tests 15 + load check 5
-    #   + SDK check 5 + SQLCipher probe 5 + package 5 + boot 15 + drive 193
-    #   + egress release 5 + cancel cause 1 + verdict 5 + XCTest build 35
-    #   + XCTest run 10 + XCTest report 5 + scan 5 = 354 + uncapped 5.4
+    #   scanner 10 + app 34 + native pins 1 + UI tests 15 + load check 3
+    #   + SDK check 1 + SQLCipher probe 5 + package 5 + boot 15 + XCTest build 35
+    #   + checkpoint 6 + drive 193 + egress release 5 + cancel cause 1
+    #   + verdict 5 + XCTest run 10 + XCTest report 5 + scan 5 = 354 + uncapped 5.4
     #   = 359.4 -> 360,
     #   GitHub's limit for a job on a hosted runner, so a further leg needs a
     #   job of its own.
@@ -172,13 +172,13 @@ jobs:
 
       # The load failures a simulator start would also show, named before it.
       - name: Check the candidate can load
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: bash scripts/ci/check_ios_app_loadable.sh "${CANDIDATE_APP}"
 
       # The gate launches what TestFlight receives: the same iOS SDK floor,
       # read from the simulator build's own Info.plist.
       - name: Check the candidate's iOS SDK
-        timeout-minutes: 5
+        timeout-minutes: 1
         run: bash scripts/ci/check_ios_app_sdk.sh --simulator "${CANDIDATE_APP}"
 
       # Security Rule 15: this build becomes a public release asset.
@@ -240,6 +240,21 @@ jobs:
             -destination "id=${UDID}" -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO) \
             >"${RUNNER_TEMP}/runner-tests-out/build.out" 2>&1
+
+      # The simulator can die during the build above, before any app has run on
+      # it (job 162649235472). The checkpoint the other iOS lanes make between
+      # their build and their install boots it again, once, and says so. After
+      # the legs began, a dead simulator is the runner's to judge. The cap is
+      # ios-sim-lib.sh's SIM_CKPT_PRICE_SECS (300 s) and its state read.
+      - name: Boot the simulator again if it died
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          source tooling/e2e/ci/ios-sim-lib.sh
+          ios_sim_checkpoint "${UDID}"
 
       # One attempt is five xcodebuild runs (fresh, and two for each of the
       # upgrade and baseline legs) of at most 900 s each, their kill grace and
