@@ -3,9 +3,9 @@
 #
 # ## Why this exists
 #
-# MDK v0.10.4's `KeyPackage::new` and `KeyPackage::with_source_event_id` stamp
+# MDK's `KeyPackage::new` and `KeyPackage::with_source_event_id` stamp
 # the package with the LEGACY protocol profile (cgka-traits
-# `src/engine.rs:60-95`, `protocol_profile: ProtocolProfile::Legacy`). Every
+# `src/engine.rs`, `protocol_profile: ProtocolProfile::Legacy`). Every
 # create, invite and metadata read on a Current session then refuses it — a
 # failure that compiles cleanly and surfaces only at run time, as a circle that
 # cannot be founded or a KeyPackage that cannot be read back. Haven publishes
@@ -25,12 +25,13 @@
 #       (a `"0x"` + four hex digits string). Receivers reject a KeyPackage
 #       whose `mls_ciphersuite` / `mls_extensions` / `mls_proposals` /
 #       `app_components` tags differ from what its bytes decode to (MDK
-#       `marmot-app/src/key_package_records.rs:376-394,836-857`), so the values
-#       are read off `key_package_metadata`, never written down.
-#   K1c. A production file that builds the `app_components` tag derives it the
-#       way MDK's publisher does (`marmot-app/src/lib.rs:6560-6578`): from
-#       `key_package_metadata`, restricted to
-#       `PRIVATE_USE_APP_COMPONENT_ID_START` and above.
+#       `nostr-directory/src/published_records.rs`,
+#       `require_multi_value_key_package_tag_matches`), so the values are read
+#       off `key_package_metadata`, never written down.
+#   K1c. A production file that fills MDK's `NostrKeyPackagePublication`, or
+#       names the `app_components` tag, derives that list the way MDK's
+#       publisher does: from `key_package_metadata(`, filtered at
+#       `>= PRIVATE_USE_APP_COMPONENT_ID_START`.
 #
 #   K2. The kind-30443 event is MDK's own template, not a hand-built tag list:
 #       (a) no production `const MLS_EXTENSIONS`, `MLS_PROPOSALS` or
@@ -79,7 +80,7 @@ readonly PROD_DIRS=("haven-core/src" "haven/rust_builder/src")
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=40
+readonly SELF_TEST_FIXTURES=42
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -184,7 +185,7 @@ nothing to scan, K1 would pass vacuously."
       sites=$(( sites + 1 ))
       if [[ "${verdict}" != ok ]]; then
         fail_msg "[K1] ${f#"${root}/"}:${line} constructs a KeyPackage without \
-\`.with_protocol_profile(...)\` in the same expression. MDK v0.10.4 defaults it to the Legacy \
+\`.with_protocol_profile(...)\` in the same expression. MDK defaults it to the Legacy \
 profile, which every Current create, invite and metadata read refuses."
         fail=1
       fi
@@ -199,10 +200,11 @@ Read it off \`key_package_metadata\`: a tag that differs from the decoded packag
     done < <(prod_view "${f}" | grep -E '"0x[0-9a-fA-F]{4}"' || true)
     local view
     view="$(prod_view "${f}")"
-    if grep -q '"app_components"' <<<"${view}"; then
-      if ! grep -q 'key_package_metadata' <<<"${view}" \
-        || ! grep -q 'PRIVATE_USE_APP_COMPONENT_ID_START' <<<"${view}"; then
-        fail_msg "[K1c] ${f#"${root}/"} builds the app_components tag without deriving it from \
+    if grep -qE '"app_components"|NostrKeyPackagePublication \{' \
+      <<<"$(sed 's/fn .*NostrKeyPackagePublication {$//' <<<"${view}")"; then
+      if ! grep -q 'key_package_metadata(' <<<"${view}" \
+        || ! grep -q '>= PRIVATE_USE_APP_COMPONENT_ID_START' <<<"${view}"; then
+        fail_msg "[K1c] ${f#"${root}/"} builds the app_components list without deriving it from \
 \`key_package_metadata\` filtered at \`PRIVATE_USE_APP_COMPONENT_ID_START\`."
         fail=1
       fi
@@ -359,6 +361,23 @@ fn a(b: Vec<u8>) -> KeyPackage { KeyPackage::new(b).with_protocol_profile(Protoc
     let k = KeyPackage::new(b).with_protocol_profile(ProtocolProfile::Current);
     "app_components"
 }'
+  _case "a publication filled with an unfiltered component list FAILS (K1c)" 1 \
+'use x::PRIVATE_USE_APP_COMPONENT_ID_START;
+fn a(b: Vec<u8>) -> NostrKeyPackagePublication {
+    let m = key_package_metadata(&KeyPackage::new(b).with_protocol_profile(ProtocolProfile::Current));
+    NostrKeyPackagePublication {
+        client_name: None,
+        app_components: m.app_components,
+    }
+}'
+  _case "a publication filled from the filtered metadata passes (K1c)" 0 \
+'fn a(b: Vec<u8>) -> NostrKeyPackagePublication {
+    let m = key_package_metadata(&KeyPackage::new(b).with_protocol_profile(ProtocolProfile::Current));
+    NostrKeyPackagePublication {
+        client_name: None,
+        app_components: m.app_components.into_iter().filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START).collect(),
+    }
+}'
   _case "a literal inside #[cfg(test)] is not production (K1b)" 0 \
 'fn a(b: Vec<u8>) -> KeyPackage { KeyPackage::new(b).with_protocol_profile(ProtocolProfile::Current) }
 #[cfg(test)]
@@ -424,6 +443,7 @@ fn is_key_package(e: &Event) -> bool { e.kind == Kind::Custom(KIND_MARMOT_KEY_PA
 fn note(keys: &Keys) -> Event { EventBuilder::new(Kind::TextNote, String::new()).finalize(keys).unwrap() }"
   _case "a client label FAILS (K2c)" 1 \
 "${ok}
+fn c(k: &KeyPackage) -> Vec<u16> { key_package_metadata(k).app_components.into_iter().filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START).collect() }
 fn p() -> NostrKeyPackagePublication { NostrKeyPackagePublication { client_name: Some(\"haven\".into()), ..d() } }"
   _case "MDK's re-signing publisher FAILS (K2d)" 1 \
 "${ok}
