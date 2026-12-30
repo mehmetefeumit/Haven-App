@@ -1980,12 +1980,13 @@ impl CircleManager {
 
         for circle in self.storage.get_all_circles()? {
             let group_id = &circle.mls_group_id;
-            // A quarantined circle answers nothing. A disbanded circle is
-            // neither a live roster nor a removal: its former members age
-            // out as after a leave. An unrecoverable circle answers roster
-            // reads with the roster frozen at its last stable epoch:
-            // trusting it would re-stamp those people present on every pass,
-            // and no removal there could ever be observed.
+            // A quarantined circle answers nothing. A disbanded circle, or
+            // one a successor replaced, is neither a live roster nor a
+            // removal: its former members age out as after a leave. An
+            // unrecoverable circle answers roster reads with the roster
+            // frozen at its last stable epoch: trusting it would re-stamp
+            // those people present on every pass, and no removal there could
+            // ever be observed.
             let Some(view) = self.host.view(group_id) else {
                 continue;
             };
@@ -1996,7 +1997,7 @@ impl CircleManager {
             else {
                 continue;
             };
-            if view.disbanded || record.unrecoverable {
+            if view.disbanded || record.reinitialized.is_some() || record.unrecoverable {
                 continue;
             }
             let Some(membership) = self.storage.get_membership(group_id)? else {
@@ -3319,7 +3320,10 @@ impl CircleManager {
         }
         // A group since left or lost is no circle to show: the join is spent.
         let live = rx.group_record(group_id).is_ok_and(|record| {
-            !record.removed && !record.unrecoverable && record.disbanded.is_none()
+            !record.removed
+                && !record.unrecoverable
+                && record.disbanded.is_none()
+                && record.reinitialized.is_none()
         });
         if !live {
             return true;
@@ -15481,6 +15485,39 @@ mod receive_tests {
         );
     }
 
+    /// A circle a successor replaced lists nobody any more: who was only in
+    /// it ages out as after a leave, and who a live circle still has stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_circle_stops_re_stamping_its_members() {
+        let (alice, bob, carol) = (device(), device(), device());
+        let relay = ScriptedRelay::start();
+        let (replaced, _welcomes) = invited(&alice, &relay, &[&bob, &carol]).await;
+        let _wrap = another_invitation(&alice, &bob).await;
+        let reconciled = || {
+            alice
+                .manager
+                .reconcile_member_directory(DirectoryReconcile::Rewrite, now())
+        };
+        assert!(reconciled().await.expect("reconciled"));
+        assert_eq!(
+            directory_tier(&alice.manager, &carol.hex()),
+            Some(DirectoryTier::Current),
+            "premise"
+        );
+
+        ends(&alice.manager, &replaced, super::send_tests::reinitialized).await;
+        assert!(reconciled().await.expect("reconciled"));
+
+        assert_eq!(
+            directory_tier(&alice.manager, &carol.hex()),
+            Some(DirectoryTier::Recent)
+        );
+        assert_eq!(
+            directory_tier(&alice.manager, &bob.hex()),
+            Some(DirectoryTier::Current)
+        );
+    }
+
     /// A removal deletes its member's directory row before it is staged. One
     /// its relay refuses leaves the member in the circle, and the directory
     /// pass lists them again.
@@ -17783,6 +17820,30 @@ mod receive_tests {
         assert_eq!(wraps(&second).len(), 1, "the second relay has no copy");
         assert_eq!(wraps(&second), wraps(&first));
         assert_eq!(first.offers(), 1, "asked again");
+    }
+
+    /// A join whose accept wrote no row, of a circle that ended for everyone
+    /// before the next open, is spent: the open's recovery gives it none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recovered_join_of_an_ended_circle_is_given_no_row() {
+        for ending in [
+            super::send_tests::disbanded as fn(&CircleManager, &GroupId),
+            super::send_tests::reinitialized,
+        ] {
+            let (alice, bob) = (device(), device());
+            let relay = ScriptedRelay::start();
+            let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+            handed(&bob, &welcomes[0]).await;
+            accepts_unrecorded(&bob, &welcomes[0]).await;
+            assert!(owed_outputs(&bob) > 0, "premise: the join is owed");
+            ends(&bob.manager, &group, ending).await;
+            let bob = restarted(bob);
+
+            bob.manager.recover_owed_outputs().await;
+
+            assert!(gone(&bob.manager, &group));
+            assert_eq!(owed_outputs(&bob), 0);
+        }
     }
 
     /// An invitation accepted while a leave of its circle is pending ends
