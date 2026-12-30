@@ -4720,7 +4720,7 @@
         }
       ],
       "guards": [],
-      "residual": "NIP-59 dates a wrap up to two days back, so what remains of the 95 hours when a Welcome is made is between about 47 and 95. Haven sets no bound at the end of the invited KeyPackage's lifetime: a Welcome for one that expired is bounded by the 95 hours alone. An invitation whose only acknowledgement was lost, taken by an invitee whose first message has not arrived yet, is told of as one no relay took. That a Welcome is wrapped anew for a relay that asks for proof of work is read from MDK's source and not yet pinned by a Haven test: the new wrap goes to that relay in the same call, at most three times in one, is what the invitee's other relays are sent from then on, and has a `created_at` of its own, from which its 95 hours count.",
+      "residual": "NIP-59 dates a wrap up to two days back, so what remains of the 95 hours when a Welcome is made is between about 47 and 95. MDK ends a Welcome seven days after it was made, or at the end of the invited KeyPackage's lifetime if that is sooner, whichever wrap carries it; Haven sets no bound of its own at the package's end. An invitation whose only acknowledgement was lost, taken by an invitee whose first message has not arrived yet, is told of as one no relay took. That a Welcome is wrapped anew for a relay that asks for proof of work is read from MDK's source and not yet pinned by a Haven test: the new wrap goes to that relay in the same call, at most three times in one, is what the invitee's other relays are sent from then on, and has a `created_at` of its own, from which its 95 hours count.",
       "doc_anchors": [
         "haven-core/SECURITY.md#circle-changes-and-locations-recorded-by-the-runtime-resolved-on-proof"
       ]

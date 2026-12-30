@@ -1238,8 +1238,9 @@ after each of the first three calls that could not reach it, then 30 seconds dou
 doubling after no answer or a refusal, a minute doubling after a rate limit; an hour at most); the
 first acknowledgement delivers the invitation, and the invitee's other inbox relays are still
 offered it for a day after it was recorded. A Welcome is never sent once 95 hours have passed since
-the wrap's `created_at`, which NIP-59 dates up to two days back, so its real life is between about
-47 and 95 hours (tracker `T-WELCOME-LIFE`). The app invites and creates only through the driven
+the wrap's `created_at`, which NIP-59 dates up to two days back, so a wrap's real life is between about
+47 and 95 hours; one made anew for proof of work counts from its own `created_at`, and MDK ends the
+Welcome itself after seven days, or at its KeyPackage's end if sooner (tracker `T-WELCOME-LIFE`). The app invites and creates only through the driven
 entries (`add_members_driven`, `create_circle_driven`), and the plain publish entry refuses every
 kind 1059.
 

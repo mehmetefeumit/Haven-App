@@ -901,7 +901,9 @@ invitee's other inbox relays are still offered it for a day after it was
 recorded. A relay that acknowledged it is not sent it again. It is never sent
 once 95 hours have passed since the wrap's `created_at`, an hour inside the
 window a Haven invitee's inbox is read over; NIP-59 dates a wrap up to two days
-back, so its real life is between about 47 and 95 hours. It is not sent once
+back, so a wrap's real life is between about 47 and 95 hours; one made anew for
+proof of work counts from its own `created_at`, and MDK ends the Welcome itself
+after seven days, or at its KeyPackage's end if sooner. It is not sent once
 the invitee is off the roster, and a Welcome of a circle no row names is
 withdrawn and never sent. An invitation no relay ever took is told of, once,
 when it ends. No Welcome is refused for its size here; a relay may refuse one.
