@@ -1306,7 +1306,8 @@ impl LiveSyncCore {
     #[must_use]
     pub fn new_local(circle: Arc<CircleManager>) -> Self {
         let drive_pool = circle.drive_pool();
-        Self::assemble(circle, LiveDriver::default(), Some(drive_pool))
+        let driver = LiveDriver::of(&circle);
+        Self::assemble(circle, driver, Some(drive_pool))
     }
 
     /// [`Self::new_local`] with the driver a test scripts in the drive
@@ -5866,6 +5867,46 @@ mod tests {
         let keys = Keys::generate();
         let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
         (LiveSyncCore::new_local(circle), dir)
+    }
+
+    /// The live drive reads the clock the circles' session was opened on: a
+    /// burst's end is told on it.
+    #[test]
+    fn the_live_drive_reads_the_sessions_own_clock() {
+        use cgka_traits::{SystemWallClock, Timestamp, WallClock};
+        const A_DAY_MS: u64 = 86_400_000;
+        struct Ahead;
+        impl WallClock for Ahead {
+            fn now(&self) -> Timestamp {
+                Timestamp(self.now_ms() / 1_000)
+            }
+            fn now_ms(&self) -> u64 {
+                SystemWallClock.now_ms() + A_DAY_MS
+            }
+        }
+        /// Later than any end, so an end is told as it was set.
+        struct Late;
+        impl crate::relay::fanout::FanoutClock for Late {
+            fn now_ms(&self) -> u64 {
+                u64::MAX
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        let circle = CircleManager::new_on_clocks_for_test(
+            dir.path(),
+            &Keys::generate(),
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            crate::nostr::mls::TestOpenOptions {
+                wall: Arc::new(Ahead),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let core = LiveSyncCore::new_local(Arc::new(circle));
+        let from = Ahead.now_ms();
+        let ends = core.processor.burst_end(Some(0)).unwrap().on(&Late);
+        assert!((from..=Ahead.now_ms()).contains(&ends));
     }
 
     /// A session without a drive pool has no socket count to give, so the

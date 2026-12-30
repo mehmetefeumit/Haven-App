@@ -890,6 +890,13 @@ impl SessionHost {
         self.parts.offering()
     }
 
+    /// The clocks the session was opened on, which whatever stands beside it
+    /// reads the time from: a stamp of another clock is judged wrongly
+    /// against the session's own.
+    pub(crate) fn clocks(&self) -> (Arc<dyn cgka_traits::WallClock>, Arc<dyn MonotonicClock>) {
+        (Arc::clone(self.parts.wall()), Arc::clone(&self.uptime))
+    }
+
     /// The session's uptime: the clock a background hold's window is
     /// measured on.
     pub(crate) fn uptime(&self) -> std::time::Duration {

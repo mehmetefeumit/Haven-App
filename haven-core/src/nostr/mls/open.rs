@@ -1073,6 +1073,11 @@ pub(super) struct RuntimeParts {
 }
 
 impl RuntimeParts {
+    /// The wall clock every runtime over the store reads.
+    pub(super) fn wall(&self) -> &Arc<dyn WallClock> {
+        &self.wall
+    }
+
     /// The pool every runtime over the store sends on.
     pub(super) fn send_pool(&self) -> &Arc<SendPool> {
         &self.relay.pool

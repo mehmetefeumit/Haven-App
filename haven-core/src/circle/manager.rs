@@ -465,10 +465,8 @@ impl CircleManager {
             log::debug!("the kept Welcome routes were not purged: {}", e.code());
         }
         let held_at_open = storage.held_invitation_count().unwrap_or(usize::MAX);
-        let mut receive = ReceiveState::new(
-            Arc::new(marmot_session::SystemWallClock),
-            Arc::new(marmot_session::SystemMonotonicClock::default()),
-        );
+        let (wall, uptime) = host.clocks();
+        let mut receive = ReceiveState::new(wall, uptime);
         receive.install_refused_ledger(storage.clone());
         receive.install_stall_evidence(storage.clone());
         Self::backfill_contamination_ledger(&storage);
@@ -6058,9 +6056,12 @@ impl CircleManager {
         let content = location
             .to_string()
             .map_err(|_| CircleError::Mls("Failed to serialize location".to_owned()))?;
+        // The session's own clock: the transport judges the expiration that
+        // follows from this stamp on it.
+        let (wall, _) = self.host.clocks();
         let payload = MarmotAppEvent::new(
             self.host.identity_pubkey().to_hex(),
-            now_secs(),
+            wall.now().0,
             u64::from(KIND_LOCATION_UPDATE),
             vec![],
             content,
@@ -12873,7 +12874,7 @@ mod send_tests {
 // A module of its own, outside `mod tests` below.
 #[cfg(test)]
 mod receive_tests {
-    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::{AtomicI64, AtomicU64};
     use std::time::Duration;
 
     use cgka_engine::ManualConvergenceClock;
@@ -13266,6 +13267,155 @@ mod receive_tests {
             .await
             .expect("sealed")
             .0
+    }
+
+    // ---------- One clock ----------
+
+    /// A location is dated by the clock the session was opened on, which its
+    /// expiration is judged on: with every device a day ahead it is sent, and
+    /// read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_is_dated_by_the_sessions_own_clock() {
+        const A_DAY: u64 = 86_400;
+        let (alice, bob, relay, group) = pair().await;
+        let ahead = SystemWallClock.now().0 + A_DAY;
+        alice.to(ahead);
+        bob.to(ahead);
+        let before = messages(&relay).len();
+
+        let fix = fix_from(&alice, &group).await;
+        let dated = fix.created_at.as_secs();
+        assert!(
+            (ahead..=alice.wall.now().0).contains(&dated),
+            "the location is dated by another clock"
+        );
+        assert!(
+            messages(&relay).split_off(before) == [fix.clone()],
+            "the relay did not take the one location"
+        );
+        let read = bob.manager.ingest_for_test(&fix).await.expect("taken in");
+        assert!(matches!(
+            read.as_slice(),
+            [LocationMessageResult::Location { .. }]
+        ));
+    }
+
+    /// The wait before a refused event is asked for again passes on the clock
+    /// the session was opened on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refetchs_wait_passes_on_the_sessions_own_clock() {
+        let (alice, _bob, _relay, group) = pair().await;
+        let owed = [EventId::from_byte_array([7; 32])];
+        let state = alice.manager.receive_state();
+        assert!(state.owe_refetch(&group, owed[0]));
+        state.refused_redeliveries_tried(&group, &owed, false);
+        assert!(state.refused_redeliveries(&group, 1).is_empty());
+
+        alice.to(SystemWallClock.now().0 + 86_400);
+        assert!(
+            state.refused_redeliveries(&group, 1) == owed,
+            "the wait did not pass"
+        );
+    }
+
+    /// An uptime that moves by as many seconds at every read as a test says.
+    #[derive(Default)]
+    struct MovesWhenRead {
+        at: AtomicU64,
+        by: AtomicU64,
+    }
+
+    impl marmot_session::MonotonicClock for MovesWhenRead {
+        fn elapsed(&self) -> Duration {
+            let by = self.by.load(Ordering::Acquire);
+            Duration::from_secs(self.at.fetch_add(by, Ordering::AcqRel) + by)
+        }
+    }
+
+    /// A drain's budget is counted on the uptime the session was opened on.
+    /// One row more than MDK retries in one advance waits for a commit: only
+    /// a second advance reads the last, and it is made while the budget
+    /// lasts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drains_budget_is_counted_on_the_sessions_own_uptime() {
+        const ONE_ADVANCES_ROWS: usize = 64;
+        for (step, read_all) in [(0, true), (2, false)] {
+            let (alice, bob) = (device(), device());
+            let Device {
+                manager,
+                keys,
+                dir,
+                wall,
+                window,
+                ..
+            } = bob;
+            drop(manager);
+            let uptime = Arc::new(MovesWhenRead::default());
+            let bob = Device {
+                manager: CircleManager::new_on_clocks_for_test(
+                    dir.path(),
+                    &keys,
+                    Arc::new(RelayManager::new()),
+                    Arc::default(),
+                    TestOpenOptions {
+                        wall: wall.clone(),
+                        uptime: uptime.clone(),
+                        convergence: Some(window.clone()),
+                        ..TestOpenOptions::default()
+                    },
+                )
+                .expect("a manager"),
+                keys,
+                dir,
+                wall,
+                uptime: Arc::default(),
+                window,
+            };
+            let relay = ScriptedRelay::start();
+            let (group, welcomes) = invited(&alice, &relay, &[&bob]).await;
+            let _circle = joins(&bob, &welcomes[0]).await;
+            let before = messages(&relay).len();
+            let made = alice
+                .manager
+                .admin_handoff_driven(&group, &bob.keys.public_key())
+                .await
+                .expect("asked for");
+            assert!(matches!(made.status, EvolutionStatus::Confirmed));
+            let commit = messages(&relay).split_off(before).remove(0);
+            let mut rows = Vec::new();
+            for _ in 0..=ONE_ADVANCES_ROWS {
+                rows.push(fix_from(&alice, &group).await);
+            }
+
+            let mut rx = bob
+                .manager
+                .host()
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            for event in rows.iter().chain([&commit]) {
+                let _batch = drained(&bob, &mut rx, event).await;
+            }
+            bob.window.advance_ms(10_000);
+            uptime.by.store(step, Ordering::Release);
+            let drained = bob
+                .manager
+                .receive_state()
+                .advance(&mut rx, bob.manager.host(), &group, Duration::from_secs(1))
+                .await;
+            uptime.by.store(0, Ordering::Release);
+            drop(rx);
+            let Ok(Ok(effects)) = drained else {
+                panic!("the drain is made");
+            };
+            let read = effects
+                .events
+                .iter()
+                .filter(|event| matches!(event, GroupEvent::MessageReceived { .. }))
+                .count();
+            assert!(read > 0, "premise: the first advance reads rows");
+            assert_eq!(read == rows.len(), read_all, "with {step} s at every read");
+        }
     }
 
     /// Alice's removal of `member`: the commit as the circle's relay was

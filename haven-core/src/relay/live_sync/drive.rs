@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
+use crate::circle::CircleManager;
 use crate::relay::fanout::{DriveMode, FanoutClock, ModeSource, WallClock};
 
 /// What the caller of a session entry says of the app at the moment it
@@ -171,6 +172,25 @@ impl Default for LiveDriver {
     fn default() -> Self {
         Self {
             clock: Arc::new(WallClock),
+        }
+    }
+}
+
+/// A session's wall clock, as a pass reads it.
+struct SessionWall(Arc<dyn cgka_traits::WallClock>);
+
+impl FanoutClock for SessionWall {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+}
+
+impl LiveDriver {
+    /// On the clock `circle`'s session was opened on: the device's, in a
+    /// shipped build.
+    pub(super) fn of(circle: &CircleManager) -> Self {
+        Self {
+            clock: Arc::new(SessionWall(circle.host().clocks().0)),
         }
     }
 }
