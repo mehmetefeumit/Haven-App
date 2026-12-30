@@ -55,16 +55,20 @@ fun decideResume(
 /**
  * Whether a background process may send group changes, and not only locations:
  * exactly while sharing may start again by itself. "Cannot tell" is a no, as
- * for a start.
+ * for a start, and so is a service Haven itself stopped ([decideResume]'s
+ * `serviceStopped`), until the user opens Haven. Its `uiVisible` and
+ * `serviceRunning` are not inputs: they mean "not now", no refusal, and a
+ * background process asks precisely while the service runs.
  */
 fun backgroundSendsPermitted(
     stop: StopVerdict,
+    serviceStopped: Boolean,
     sharingOn: Boolean,
     disclosureCurrent: Boolean,
     locationGranted: Boolean,
     backgroundRequired: Boolean,
     backgroundGranted: Boolean,
-): Boolean = stop == StopVerdict.NONE && sharingOn &&
+): Boolean = stop == StopVerdict.NONE && !serviceStopped && sharingOn &&
     resumeCauses(disclosureCurrent, locationGranted, backgroundRequired, backgroundGranted) == 0
 
 /** What one resume run does with [decideResume]'s answer. */
