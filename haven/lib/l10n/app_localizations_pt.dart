@@ -140,7 +140,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get onboardingFinishSetupClockError =>
-      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+      'Não foi possível concluir a configuração da sua conta, porque há relays que rejeitam o horário deste telefone. Ative a data e hora automáticas nas configurações do sistema e tente de novo.';
 
   @override
   String get onboardingCreateIdentityImportPrompt => 'Já tem uma chave?';
@@ -487,11 +487,11 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get relaySettingsLegendNotOnRelay =>
-      'Ainda não está neste relay: está ausente, é uma versão antiga, o relay recusou ou o relay não confirmou. Toque em um símbolo para ver qual é o caso. O Haven tenta de novo na próxima verificação: aproximadamente a cada 10 minutos para seu KeyPackage e a cada 30 minutos para suas listas enquanto o Haven está aberto, e sempre que o Haven é iniciado. Se um dos seus relays continuar mostrando isto, você pode substituí-lo.';
+      'Ainda não está neste relay: está ausente, é uma versão antiga, o relay recusou ou o relay não confirmou. Toque em um símbolo para ver qual é o caso. O Haven verifica sempre que é iniciado. Enquanto está aberto, ele também verifica seu KeyPackage aproximadamente a cada 10 minutos e suas listas aproximadamente a cada 30 minutos. Se o relay ainda não tiver a versão atual, o Haven a envia de novo. Se um relay tiver recusado seu KeyPackage ou não o tiver confirmado, o Haven pode esperar mais antes de enviá-lo de novo. O Haven também pode enviar seu KeyPackage em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se um dos seus relays continuar mostrando isto, você pode trocá-lo por outro.';
 
   @override
   String get relaySettingsLegendKeyPackageClock =>
-      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you at first, even where your KeyPackage shows as published. They may have to wait until the real time reaches the time this phone showed then.';
+      'Se o relógio deste telefone estava adiantado quando seu KeyPackage foi criado, talvez outras pessoas não consigam convidar você no início, mesmo onde seu KeyPackage aparece como disponível. Pode ser que elas precisem esperar até que o horário real alcance o horário que este telefone marcava naquele momento.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -727,7 +727,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get fgsNotificationSharing =>
-      'O Haven está enviando e recebendo informações de localização';
+      'O Haven está enviando e recebendo atualizações de localização e dos círculos';
 
   @override
   String get androidResumeNoticeTitle =>
@@ -1007,11 +1007,11 @@ class AppLocalizationsPt extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'Círculo \"$name\" criado. Convites enviados até agora: $sentString de $totalString. O Haven continua tentando enviar os demais enquanto o app estiver aberto, por até um dia.',
+          'Círculo \"$name\" criado. Convites enviados até agora: $sentString de $totalString. O Haven continua tentando enviar os que faltam por até quatro dias, enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se alguém ainda não tiver entrado até lá, remova essa pessoa e adicione-a de novo.',
       many:
-          'Círculo \"$name\" criado. Convites enviados até agora: $sentString de $totalString. O Haven continua tentando enviar os demais enquanto o app estiver aberto, por até um dia.',
+          'Círculo \"$name\" criado. Convites enviados até agora: $sentString de $totalString. O Haven continua tentando enviar os que faltam por até quatro dias, enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se alguém ainda não tiver entrado até lá, remova essa pessoa e adicione-a de novo.',
       one:
-          'Círculo \"$name\" criado. Convite enviado até agora: $sentString de $totalString. O Haven continua tentando enviá-lo enquanto o app estiver aberto, por até um dia.',
+          'Círculo \"$name\" criado. Convite enviado até agora: $sentString de $totalString. O Haven continua tentando enviá-lo por até quatro dias, enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se a pessoa ainda não tiver entrado até lá, remova-a e adicione-a de novo.',
     );
     return '$_temp0';
   }
@@ -1123,11 +1123,11 @@ class AppLocalizationsPt extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'Convites enviados para $circleName até agora: $sentString de $totalString. O Haven continua tentando enviar os demais enquanto o app estiver aberto, por até um dia.',
+          'Convites enviados para $circleName até agora: $sentString de $totalString. O Haven continua tentando enviar os que faltam por até quatro dias, enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se alguém ainda não tiver entrado até lá, remova essa pessoa e adicione-a de novo.',
       many:
-          'Convites enviados para $circleName até agora: $sentString de $totalString. O Haven continua tentando enviar os demais enquanto o app estiver aberto, por até um dia.',
+          'Convites enviados para $circleName até agora: $sentString de $totalString. O Haven continua tentando enviar os que faltam por até quatro dias, enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se alguém ainda não tiver entrado até lá, remova essa pessoa e adicione-a de novo.',
       one:
-          'Convite enviado para $circleName até agora: $sentString de $totalString. O Haven continua tentando enviá-lo enquanto o app estiver aberto, por até um dia.',
+          'Convite enviado para $circleName até agora: $sentString de $totalString. O Haven continua tentando enviá-lo por até quatro dias, enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Se a pessoa ainda não tiver entrado até lá, remova-a e adicione-a de novo.',
     );
     return '$_temp0';
   }
@@ -1143,11 +1143,11 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'Este círculo não tem espaço para esta pessoa. Nada foi enviado e ninguém foi adicionado.';
+      'Este círculo não tem espaço para esta pessoa, então ninguém foi adicionado.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'Este círculo não comporta todas as pessoas que você escolheu. Nada foi enviado e ninguém foi adicionado. Talvez seja possível com menos pessoas.';
+      'Este círculo não comporta todas as pessoas que você escolheu, então ninguém foi adicionado. Talvez seja possível com menos pessoas.';
 
   @override
   String get missedInvitationsShowWho => 'Ver quem';
@@ -1459,7 +1459,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get invitationOwnChangeUnresolvedError =>
-      'This invitation can’t be accepted yet. A change this phone made to the circle is still waiting for a relay to confirm it. Your invitation is kept. You can accept it later.';
+      'Ainda não é possível aceitar este convite. Uma alteração que este telefone fez no círculo ainda está aguardando a confirmação de um relay. Seu convite continua guardado. Você pode aceitá-lo mais tarde.';
 
   @override
   String get invitationDeclineError =>
@@ -2155,7 +2155,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get clockSkewBodyRejected =>
-      'Seus círculos não estão recebendo sua posição, porque os relays rejeitam o horário que este telefone marca nela. Ative a data e hora automáticas nas configurações do sistema para corrigir isso.';
+      'Há relays que rejeitam o horário que este telefone marca no que o Haven envia, então sua localização pode não chegar aos seus círculos e talvez outras pessoas não consigam convidar você. Ative a data e hora automáticas nas configurações do sistema para corrigir isso.';
 
   @override
   String get clockSkewBodyBehind =>
@@ -2163,7 +2163,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get clockSkewResolvedAnnouncement =>
-      'O relógio deste telefone já está certo. O Haven está compartilhando sua posição de novo.';
+      'O problema com o relógio desapareceu.';
 
   @override
   String get clockSkewTitleDisagreement =>
@@ -2242,7 +2242,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get sharingHealthRepairSent =>
-      'Correção enviada. Os outros vão se atualizar assim que ela chegar no telefone deles.';
+      'O Haven vai corrigir este círculo quando não estiver chegando nenhuma outra alteração no círculo. Os outros vão se atualizar quando os telefones deles tiverem recebido a correção.';
 
   @override
   String get sharingHealthRepairNothingToDo =>
@@ -2338,19 +2338,19 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get sharingHealthBodyAwaitsForeground =>
-      'Os relays do círculo mudaram enquanto o Haven estava em segundo plano. O Haven termina a troca enquanto estiver aberto; até lá, nada é compartilhado com este círculo em segundo plano.';
+      'Os relays do círculo mudaram enquanto o Haven estava em segundo plano. O Haven termina a troca de relays com o app aberto, ou em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho. Até lá, nada é compartilhado com este círculo em segundo plano.';
 
   @override
   String get sharingHealthBodyAwaitingRelays =>
-      'Uma alteração neste círculo está aguardando a confirmação de um relay. Até lá, o Haven não envia sua localização para este círculo nem mostra novas localizações vindas dele. O Haven continua tentando enquanto o app estiver aberto.';
+      'Uma alteração neste círculo está aguardando a confirmação de um relay. Até lá, o Haven não envia sua localização para este círculo nem mostra novas localizações vindas dele. O Haven continua tentando enquanto o app estiver aberto e também em segundo plano quando o Haven tiver permissão para voltar a compartilhar sozinho.';
 
   @override
   String get sharingHealthTitleRelaysRequireAuth =>
-      'This circle’s relays won’t take Haven’s messages';
+      'Os relays deste círculo não aceitam as mensagens do Haven';
 
   @override
   String get sharingHealthBodyRelaysRequireAuth =>
-      'This circle’s relays accept messages only from apps that sign in to them. Haven doesn’t sign in to send circle messages, because that would show the relays who sends them. So your location and changes can’t reach this circle. To keep sharing with these people, make a new circle.';
+      'Os relays deste círculo só aceitam mensagens de apps que se identificam para eles. O Haven não se identifica para enviar mensagens dos círculos, porque isso mostraria aos relays quem as envia. Por isso, sua localização e suas alterações não conseguem chegar a este círculo. Para continuar compartilhando com essas pessoas, crie um novo círculo.';
 
   @override
   String get sharingHealthBodyAcknowledged =>
@@ -2431,15 +2431,15 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get changeNoteWelcomeOwed =>
-      'Um convite para este círculo ainda não foi enviado. O Haven continua tentando enviá-lo enquanto o app estiver aberto, por até um dia depois do convite. Se a pessoa não tiver entrado até lá, remova-a e adicione-a de novo.';
+      'O Haven não conseguiu confirmar que um convite para este círculo foi enviado. Se a pessoa não tiver entrado, remova-a e adicione-a de novo para enviar um novo convite. Se isso não ajudar, talvez ela precise mudar os relays em que recebe convites.';
 
   @override
   String get changeNoteWelcomeTooLarge =>
-      'An invitation to this circle couldn’t be sent, because it is too large for every relay the invited person receives invitations on. Adding them again won’t help on its own. First, they need to receive invitations on a relay that accepts larger messages. Then you can remove them and add them again.';
+      'Não foi possível enviar um convite para este círculo, porque o convite é grande demais para qualquer um dos relays em que a pessoa convidada recebe convites. Só adicionar essa pessoa de novo não vai resolver. Primeiro, ela precisa receber convites em um relay que aceite mensagens maiores. Depois, você pode removê-la e adicioná-la de novo.';
 
   @override
   String get changeNoteCircleFull =>
-      'Um convite que estava aguardando envio neste círculo foi cancelado: o círculo não comporta todas as pessoas que o convite adicionaria. Nada foi enviado e ninguém foi adicionado.';
+      'Um convite deste círculo que estava aguardando envio foi cancelado, porque o círculo não comporta todas as pessoas que o convite adicionaria. Ninguém foi adicionado.';
 
   @override
   String get changeNoteUnreadLocation =>

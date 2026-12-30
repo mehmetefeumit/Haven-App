@@ -141,7 +141,7 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get onboardingFinishSetupClockError =>
-      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+      'तपाईंको खाता सेटअप पूरा गर्न सकिएन, किनभने यो फोनको समय रिलेहरूले अस्वीकार गर्छन्। सिस्टम सेटिङमा मिति र समय स्वतः सेट गर्ने सुविधा सक्रिय गर्नुहोस्, त्यसपछि फेरि प्रयास गर्नुहोस्।';
 
   @override
   String get onboardingCreateIdentityImportPrompt => 'पहिल्यै कुञ्जी छ?';
@@ -486,11 +486,11 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get relaySettingsLegendNotOnRelay =>
-      'यो रिलेमा अहिलेसम्म छैन: यो रिलेमा यो छैन, यसको पुरानो संस्करण छ, रिलेले यसलाई अस्वीकार गर्‍यो, वा रिलेले पुष्टि गरेन। कुन कारण हो हेर्न चिन्हमा ट्याप गर्नुहोस्। Haven ले अर्को जाँचमा फेरि प्रयास गर्छ: Haven खुला रहेको बेला तपाईंको KeyPackage का लागि करिब हरेक १० मिनेटमा र तपाईंका सूचीहरूका लागि हरेक ३० मिनेटमा, र Haven सुरु हुँदा हरेक पटक। तपाईंका कुनै रिलेमा यो चिन्ह देखिइरहन्छ भने, तपाईं त्यो रिले बदल्न सक्नुहुन्छ।';
+      'यो रिलेमा अहिलेसम्म छैन: यो छँदै छैन, यसको पुरानो संस्करण छ, रिलेले यसलाई अस्वीकार गर्‍यो, वा रिलेले पुष्टि गरेन। कुन कारण हो हेर्न चिन्हमा ट्याप गर्नुहोस्। Haven ले सुरु हुँदा हरेक पटक जाँच गर्छ। Haven खुला रहेको बेला, यसले तपाईंको KeyPackage का लागि करिब हरेक १० मिनेटमा र तपाईंका सूचीहरूका लागि करिब हरेक ३० मिनेटमा पनि जाँच गर्छ। त्यो रिलेलाई अझै चाहिन्छ भने, Haven ले फेरि पठाउँछ। कुनै रिलेले तपाईंको KeyPackage अस्वीकार गर्‍यो वा पुष्टि गरेन भने, Haven ले त्यो फेरि पठाउनुअघि अझ लामो समय पर्खन सक्छ। Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने, Haven ले तपाईंको KeyPackage पृष्ठभूमिमा पनि पठाउन सक्छ। तपाईंका कुनै रिलेमा यो चिन्ह देखिइरहन्छ भने, तपाईं त्यसको सट्टा अर्को रिले राख्न सक्नुहुन्छ।';
 
   @override
   String get relaySettingsLegendKeyPackageClock =>
-      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you at first, even where your KeyPackage shows as published. They may have to wait until the real time reaches the time this phone showed then.';
+      'तपाईंको KeyPackage बन्दा यो फोनको घडी वास्तविक समयभन्दा अगाडि थियो भने, सुरुमा अरूले तपाईंलाई निमन्त्रणा गर्न नसक्न पनि सक्छन्। तपाईंको KeyPackage प्रकाशित देखिएको ठाउँमा पनि यस्तो हुन सक्छ। KeyPackage बन्दा यो फोनले जुन समय देखाएको थियो, वास्तविक समय त्यहाँ नपुगुन्जेल तिनीहरूले पर्खनुपर्ने हुन सक्छ।';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -721,7 +721,7 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get fgsNotificationSharing =>
-      'Haven ले स्थान अपडेट पठाउँदै र प्राप्त गर्दै छ';
+      'Haven ले स्थान र सर्कलका अपडेट पठाउँदै र प्राप्त गर्दै छ';
 
   @override
   String get androidResumeNoticeTitle => 'स्थान साझेदारी रोकिएको छ';
@@ -995,9 +995,9 @@ class AppLocalizationsNe extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'सर्कल \"$name\" बनाइयो। $totalString निमन्त्रणामध्ये $sentString अहिलेसम्म पठाइयो। एप खुला रहेको बेला Haven ले बाँकी निमन्त्रणा बढीमा एक दिनसम्म पठाइरहन्छ।',
+          'सर्कल \"$name\" बनाइयो। अहिलेसम्म $totalString मध्ये $sentString निमन्त्रणा पठाइएको छ। Haven ले बाँकी निमन्त्रणा बढीमा चार दिनसम्म पठाइरहन्छ। यो काम Haven खुला रहेको बेला हुन्छ, र Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने पृष्ठभूमिमा पनि हुन्छ। त्यो अवधि सकिँदा पनि सामेल नहुनुभएको कोही हुनुहुन्छ भने, उहाँलाई हटाएर फेरि थप्नुहोस्।',
       one:
-          'सर्कल \"$name\" बनाइयो। $totalString निमन्त्रणामध्ये $sentString अहिलेसम्म पठाइयो। एप खुला रहेको बेला Haven ले यसलाई बढीमा एक दिनसम्म पठाइरहन्छ।',
+          'सर्कल \"$name\" बनाइयो। अहिलेसम्म $totalString मध्ये $sentString निमन्त्रणा पठाइएको छ। Haven ले यसलाई बढीमा चार दिनसम्म पठाइरहन्छ। यो काम Haven खुला रहेको बेला हुन्छ, र Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने पृष्ठभूमिमा पनि हुन्छ। त्यो अवधि सकिँदा पनि ती व्यक्ति सामेल हुनुभएको छैन भने, उहाँलाई हटाएर फेरि थप्नुहोस्।',
     );
     return '$_temp0';
   }
@@ -1105,9 +1105,9 @@ class AppLocalizationsNe extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          '$circleName सर्कलका लागि $totalString निमन्त्रणामध्ये $sentString अहिलेसम्म पठाइयो। एप खुला रहेको बेला Haven ले बाँकी निमन्त्रणा बढीमा एक दिनसम्म पठाइरहन्छ।',
+          '$circleName सर्कलका लागि अहिलेसम्म $totalString मध्ये $sentString निमन्त्रणा पठाइएको छ। Haven ले बाँकी निमन्त्रणा बढीमा चार दिनसम्म पठाइरहन्छ। यो काम Haven खुला रहेको बेला हुन्छ, र Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने पृष्ठभूमिमा पनि हुन्छ। त्यो अवधि सकिँदा पनि सामेल नहुनुभएको कोही हुनुहुन्छ भने, उहाँलाई हटाएर फेरि थप्नुहोस्।',
       one:
-          '$circleName सर्कलका लागि $totalString निमन्त्रणामध्ये $sentString अहिलेसम्म पठाइयो। एप खुला रहेको बेला Haven ले यसलाई बढीमा एक दिनसम्म पठाइरहन्छ।',
+          '$circleName सर्कलका लागि अहिलेसम्म $totalString मध्ये $sentString निमन्त्रणा पठाइएको छ। Haven ले यसलाई बढीमा चार दिनसम्म पठाइरहन्छ। यो काम Haven खुला रहेको बेला हुन्छ, र Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने पृष्ठभूमिमा पनि हुन्छ। त्यो अवधि सकिँदा पनि ती व्यक्ति सामेल हुनुभएको छैन भने, उहाँलाई हटाएर फेरि थप्नुहोस्।',
     );
     return '$_temp0';
   }
@@ -1123,11 +1123,11 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'यो सर्कलमा यस व्यक्तिका लागि ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन।';
+      'यो सर्कलमा यस व्यक्तिका लागि ठाउँ छैन, त्यसैले कसैलाई पनि थपिएन।';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'यो सर्कलमा तपाईंले छान्नुभएका सबैका लागि ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन। यसभन्दा कम व्यक्ति भने अटाउन सक्छन्।';
+      'यो सर्कलमा तपाईंले छान्नुभएका सबैका लागि ठाउँ छैन, त्यसैले कसैलाई पनि थपिएन। यसभन्दा कम व्यक्ति भने अटाउन सक्छन्।';
 
   @override
   String get missedInvitationsShowWho => 'व्यक्तिहरू हेर्नुहोस्';
@@ -1436,7 +1436,7 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get invitationOwnChangeUnresolvedError =>
-      'This invitation can’t be accepted yet. A change this phone made to the circle is still waiting for a relay to confirm it. Your invitation is kept. You can accept it later.';
+      'यो निमन्त्रणा अहिले स्वीकार गर्न सकिँदैन। यो फोनले सर्कलमा गरेको एउटा परिवर्तन अझै कुनै रिलेले पुष्टि गर्ने प्रतीक्षामा छ। तपाईंको निमन्त्रणा कायमै छ। तपाईं यसलाई पछि स्वीकार गर्न सक्नुहुन्छ।';
 
   @override
   String get invitationDeclineError =>
@@ -2123,15 +2123,14 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get clockSkewBodyRejected =>
-      'यो फोनले तपाईंको स्थानमा राख्ने समय रिलेहरूले अस्वीकार गर्छन्, त्यसैले तपाईंका सर्कलहरूले त्यो पाइरहेका छैनन्। यो मिलाउन सिस्टम सेटिङमा मिति र समय स्वतः सेट गर्ने सुविधा सक्रिय गर्नुहोस्।';
+      'Haven ले पठाउने कुरामा यो फोनले राख्ने समय रिलेहरूले अस्वीकार गर्छन्। त्यसैले तपाईंको स्थान तपाईंका सर्कलहरूसम्म नपुग्न सक्छ, र अरूले तपाईंलाई निमन्त्रणा गर्न नसक्न पनि सक्छन्। यो मिलाउन सिस्टम सेटिङमा मिति र समय स्वतः सेट गर्ने सुविधा सक्रिय गर्नुहोस्।';
 
   @override
   String get clockSkewBodyBehind =>
       'यो फोनको समय तपाईंका सर्कलका अरू सदस्यहरूको भन्दा पछाडि छ। यसले तपाईंको स्थान पठाउँछ त, तर त्यसको समयसीमा चाँडै सकिन्छ, त्यसैले तपाईंका सर्कलहरूले केही वा सबै स्थान नदेख्न सक्छन्। यो मिलाउन सिस्टम सेटिङमा मिति र समय स्वतः सेट गर्ने सुविधा सक्रिय गर्नुहोस्।';
 
   @override
-  String get clockSkewResolvedAnnouncement =>
-      'घडीको समस्या हटेको छ। Haven ले फेरि तपाईंको स्थान साझा गर्दै छ।';
+  String get clockSkewResolvedAnnouncement => 'घडीको समस्या हटेको छ।';
 
   @override
   String get clockSkewTitleDisagreement =>
@@ -2205,7 +2204,7 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get sharingHealthRepairSent =>
-      'मिलाउने परिवर्तन पठाइयो। अरूका फोनले यो प्राप्त गरेपछि तिनीहरूको स्थान फेरि आउन थाल्नेछ।';
+      'यो सर्कलका अरू कुनै परिवर्तन नआइरहेको बेला Haven ले यो सर्कल मिलाउनेछ। अरूका फोनले त्यो मिलाउने परिवर्तन पाएपछि, ती फोनमा पनि यो सर्कल अद्यावधिक हुनेछ।';
 
   @override
   String get sharingHealthRepairNothingToDo =>
@@ -2301,19 +2300,19 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get sharingHealthBodyAwaitsForeground =>
-      'Haven पृष्ठभूमिमा हुँदा यस सर्कलका रिलेहरू बदलिए। Haven खुला रहेको बेला नयाँ रिलेमा सर्ने काम पूरा गर्छ; त्यतिन्जेलसम्म यो सर्कलसँग पृष्ठभूमिमा साझेदारी हुँदैन।';
+      'Haven पृष्ठभूमिमा हुँदा यस सर्कलका रिलेहरू बदलिए। नयाँ रिलेमा सर्ने काम Haven खुला रहेको बेला पूरा हुन्छ, वा Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने पृष्ठभूमिमा पनि पूरा हुन्छ। त्यतिन्जेलसम्म यो सर्कलसँग पृष्ठभूमिमा साझेदारी हुँदैन।';
 
   @override
   String get sharingHealthBodyAwaitingRelays =>
-      'यो सर्कलको एउटा परिवर्तन कुनै रिलेले पुष्टि गर्ने प्रतीक्षामा छ। त्यतिन्जेलसम्म Haven ले यो सर्कलमा तपाईंको स्थान पठाउँदैन, र यसबाट आएका नयाँ स्थान पनि देखाउँदैन। एप खुला रहेको बेला Haven ले प्रयास गरिरहन्छ।';
+      'यो सर्कलको एउटा परिवर्तन कुनै रिलेले पुष्टि गर्ने प्रतीक्षामा छ। त्यतिन्जेलसम्म Haven ले यो सर्कलमा तपाईंको स्थान पठाउँदैन, र यसबाट आएका नयाँ स्थान पनि देखाउँदैन। एप खुला रहेको बेला Haven ले प्रयास गरिरहन्छ, र Haven लाई साझेदारी आफैँ फेरि सुरु गर्ने अनुमति छ भने पृष्ठभूमिमा पनि प्रयास गरिरहन्छ।';
 
   @override
   String get sharingHealthTitleRelaysRequireAuth =>
-      'This circle’s relays won’t take Haven’s messages';
+      'यो सर्कलका रिलेहरूले Haven का सन्देश स्वीकार गर्दैनन्';
 
   @override
   String get sharingHealthBodyRelaysRequireAuth =>
-      'This circle’s relays accept messages only from apps that sign in to them. Haven doesn’t sign in to send circle messages, because that would show the relays who sends them. So your location and changes can’t reach this circle. To keep sharing with these people, make a new circle.';
+      'यो सर्कलका रिलेहरूले प्रयोगकर्ताको परिचय दिने एपहरूका सन्देश मात्र स्वीकार गर्छन्। सर्कलका सन्देश पठाउँदा Haven ले तपाईंको परिचय दिँदैन, किनभने त्यसो गर्दा ती सन्देश कसले पठाउँछ भन्ने रिलेहरूलाई थाहा हुन्छ। त्यसैले तपाईंको स्थान र तपाईंका परिवर्तन यो सर्कलसम्म पुग्न सक्दैनन्। यी व्यक्तिहरूसँग साझेदारी जारी राख्न नयाँ सर्कल बनाउनुहोस्।';
 
   @override
   String get sharingHealthBodyAcknowledged =>
@@ -2393,15 +2392,15 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get changeNoteWelcomeOwed =>
-      'यो सर्कलको एउटा निमन्त्रणा अझै पठाउन सकिएको छैन। तपाईंले निमन्त्रणा गर्नुभएको बेलादेखि बढीमा एक दिनसम्म, एप खुला रहेको बेला Haven ले यसलाई पठाइरहन्छ। त्यतिन्जेलसम्म ती व्यक्ति सामेल हुनुभएन भने, उहाँलाई हटाएर फेरि थप्नुहोस्।';
+      'Haven ले यो सर्कलको एउटा निमन्त्रणा पठाइयो भन्ने पुष्टि गर्न सकेन। ती व्यक्ति सामेल हुनुभएको छैन भने, नयाँ निमन्त्रणा पठाउन उहाँलाई हटाएर फेरि थप्नुहोस्। त्यसले पनि काम गरेन भने, उहाँले निमन्त्रणा प्राप्त गर्न प्रयोग गर्ने रिलेहरू बदल्नुपर्ने हुन सक्छ।';
 
   @override
   String get changeNoteWelcomeTooLarge =>
-      'An invitation to this circle couldn’t be sent, because it is too large for every relay the invited person receives invitations on. Adding them again won’t help on its own. First, they need to receive invitations on a relay that accepts larger messages. Then you can remove them and add them again.';
+      'यो सर्कलको एउटा निमन्त्रणा पठाउन सकिएन, किनभने निमन्त्रणा गरिएको व्यक्तिले निमन्त्रणा प्राप्त गर्ने हरेक रिलेका लागि यसको आकार धेरै ठूलो छ। उहाँलाई फेरि थपेर मात्र यो समस्या हल हुँदैन। पहिले, अझ ठूलो आकारका सन्देश स्वीकार गर्ने कुनै रिलेमा उहाँले निमन्त्रणा प्राप्त गर्न थाल्नुपर्छ। त्यसपछि तपाईं उहाँलाई हटाएर फेरि थप्न सक्नुहुन्छ।';
 
   @override
   String get changeNoteCircleFull =>
-      'यो सर्कलबाट पठाउन बाँकी रहेको एउटा निमन्त्रणा रद्द गरियो: त्यो निमन्त्रणाले थप्ने सबैका लागि सर्कलमा ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन।';
+      'यो सर्कलबाट पठाउन बाँकी रहेको एउटा निमन्त्रणा रद्द गरियो, किनभने त्यसले थप्ने सबैका लागि सर्कलमा ठाउँ छैन। कसैलाई पनि थपिएन।';
 
   @override
   String get changeNoteUnreadLocation =>

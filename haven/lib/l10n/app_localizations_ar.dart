@@ -141,7 +141,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get onboardingFinishSetupClockError =>
-      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+      'تعذّر إكمال إعداد حسابك، لأنّ هناك مُرحِّلات ترفض الوقت المضبوط على هذا الهاتف. يُرجى تفعيل ضبط التاريخ والوقت تلقائيًا في إعدادات النظام، ثم إعادة المحاولة.';
 
   @override
   String get onboardingCreateIdentityImportPrompt => 'لديك مفتاح بالفعل؟';
@@ -492,11 +492,11 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get relaySettingsLegendNotOnRelay =>
-      'ليس على هذا المُرحِّل بعد: إما أنه غير موجود، أو أنه إصدار قديم، أو أن المُرحِّل رفضه، أو أن المُرحِّل لم يؤكّده. ويمكنك الضغط على الرمز لمعرفة أيّها. ويعاود Haven المحاولة في فحصه التالي: نحو كل 10 دقائق بالنسبة إلى KeyPackage الخاص بك، وكل 30 دقيقة بالنسبة إلى قوائمك، ما دام Haven مفتوحًا، وكذلك في كل مرة يبدأ فيها Haven. وإذا ظل أحد مُرحِّلاتك يُظهر هذا الرمز، فيمكنك وضع مُرحِّل آخر مكانه.';
+      'ليس على هذا المُرحِّل بعد: إما أنه غير موجود، أو أنه إصدار قديم، أو أن المُرحِّل رفضه، أو أن المُرحِّل لم يؤكّده. ويمكنك الضغط على أي رمز لمعرفة السبب. ويُجري Haven الفحص في كل مرة يبدأ فيها. وما دام مفتوحًا، يفحص أيضًا KeyPackage الخاص بك كل 10 دقائق تقريبًا، وقوائمك كل 30 دقيقة تقريبًا. وإذا كان المُرحِّل لا يزال بحاجة إلى العنصر، يرسله Haven من جديد. وإذا رفض أحد المُرحِّلات KeyPackage الخاص بك أو لم يؤكّده، فقد ينتظر Haven مدة أطول قبل إرساله من جديد. ويستطيع Haven أيضًا إرسال KeyPackage الخاص بك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. وإذا ظل أحد مُرحِّلاتك يُظهر هذا الرمز، فيمكنك وضع مُرحِّل آخر مكانه.';
 
   @override
   String get relaySettingsLegendKeyPackageClock =>
-      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you at first, even where your KeyPackage shows as published. They may have to wait until the real time reaches the time this phone showed then.';
+      'إذا كانت ساعة هذا الهاتف متقدّمة عن الوقت الفعلي عند إنشاء KeyPackage الخاص بك، فقد لا يتمكّن الآخرون من دعوتك في البداية، حتى لو ظهر أنه تم نشر KeyPackage الخاص بك. وقد يحتاجون إلى الانتظار إلى أن يبلغ الوقت الفعلي ما كانت تشير إليه ساعة هذا الهاتف حينها.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -730,7 +730,8 @@ class AppLocalizationsAr extends AppLocalizations {
   }
 
   @override
-  String get fgsNotificationSharing => 'يُرسل Haven معلومات الموقع ويستقبلها';
+  String get fgsNotificationSharing =>
+      'يُرسل Haven تحديثات الموقع والدوائر ويستقبلها';
 
   @override
   String get androidResumeNoticeTitle => 'توقّفت مشاركة الموقع';
@@ -1010,17 +1011,17 @@ class AppLocalizationsAr extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       many:
-          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       few:
-          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       two:
-          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       one:
-          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسالها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال الدعوة لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. وإن لم ينضمّ الشخص المدعوّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       zero:
-          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'تم إنشاء الدائرة \"$name\". عدد الدعوات المُرسَلة حتى الآن: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
     );
     return '$_temp0';
   }
@@ -1144,17 +1145,17 @@ class AppLocalizationsAr extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       many:
-          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       few:
-          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       two:
-          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       one:
-          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسالها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال الدعوة لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. وإن لم ينضمّ الشخص المدعوّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
       zero:
-          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم.',
+          'عدد الدعوات المُرسَلة حتى الآن للانضمام إلى $circleName: $sentString من $totalString. ويواصل Haven إرسال ما تبقّى منها لمدة تصل إلى أربعة أيام، ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. ومَن لم ينضمّ خلال هذه المدة، فيُرجى إزالته ثم إضافته من جديد.',
     );
     return '$_temp0';
   }
@@ -1170,11 +1171,11 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'لا تتّسع هذه الدائرة لهذا الشخص. لم يُرسَل أي شيء، ولم يُضَف أحد.';
+      'لا تتّسع هذه الدائرة لهذا الشخص، لذا لم يُضَف أحد.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'لا تتّسع هذه الدائرة لكل من اخترتهم. لم يُرسَل أي شيء، ولم يُضَف أحد. وقد تتّسع لعدد أقل من الأشخاص.';
+      'لا تتّسع هذه الدائرة لكل من اخترتهم، لذا لم يُضَف أحد. وقد تتّسع لعدد أقل من الأشخاص.';
 
   @override
   String get missedInvitationsShowWho => 'عرض الأشخاص';
@@ -1486,7 +1487,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get invitationOwnChangeUnresolvedError =>
-      'This invitation can’t be accepted yet. A change this phone made to the circle is still waiting for a relay to confirm it. Your invitation is kept. You can accept it later.';
+      'لا يمكن قبول هذه الدعوة بعد. فهناك تغييرٌ أجراه هذا الهاتف في الدائرة، وما زال بانتظار أن يؤكّده أحد المُرحِّلات. وتبقى هذه الدعوة في انتظارك، ويمكنك قبولها لاحقًا.';
 
   @override
   String get invitationDeclineError =>
@@ -2194,15 +2195,14 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get clockSkewBodyRejected =>
-      'لا يصل موقعك إلى دوائرك، لأنّ المُرحِّلات ترفض وقت الإرسال الذي يسجّله هذا الهاتف. فعّل ضبط التاريخ والوقت تلقائيًا في إعدادات النظام لحلّ المشكلة.';
+      'هناك مُرحِّلات ترفض الوقت الذي يسجّله هذا الهاتف على ما يرسله Haven، لذا قد لا يصل موقعك إلى دوائرك، وقد لا يتمكّن الآخرون من دعوتك. ولحلّ المشكلة، يُرجى تفعيل ضبط التاريخ والوقت تلقائيًا في إعدادات النظام.';
 
   @override
   String get clockSkewBodyBehind =>
       'هذا الهاتف متأخّر في التوقيت عن بقية أعضاء دوائرك، فهو يرسل تحديثات موقعك، لكن تنتهي صلاحيتها مبكرًا، فقد لا يرى أعضاء دوائرك بعضها أو كلها. فعّل ضبط التاريخ والوقت تلقائيًا في إعدادات النظام لحلّ المشكلة.';
 
   @override
-  String get clockSkewResolvedAnnouncement =>
-      'انتهت مشكلة الساعة. يشارك Haven موقعك من جديد.';
+  String get clockSkewResolvedAnnouncement => 'انتهت مشكلة الساعة.';
 
   @override
   String get clockSkewTitleDisagreement => 'ساعة في إحدى دوائرك غير مضبوطة';
@@ -2285,7 +2285,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get sharingHealthRepairSent =>
-      'تم إرسال الإصلاح. وسيلحق الآخرون بهذا التغيير بمجرّد أن تستقبله هواتفهم.';
+      'سيُصلح Haven هذه الدائرة بعد أن ينتهي هذا الهاتف من استقبال أي تغييرات أخرى فيها. وسيلحق الآخرون بذلك بعد أن تستقبل هواتفهم الإصلاح.';
 
   @override
   String get sharingHealthRepairNothingToDo =>
@@ -2380,19 +2380,19 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get sharingHealthBodyAwaitsForeground =>
-      'تغيّرت مُرحِّلات هذه الدائرة بينما كان Haven يعمل في الخلفية. ويُكمل Haven الانتقال إلى المُرحِّلات الجديدة حين يكون مفتوحًا، وحتى ذلك الحين لا تتم المشاركة مع هذه الدائرة في الخلفية.';
+      'تغيّرت مُرحِّلات هذه الدائرة بينما كان Haven في الخلفية. ويُكمل Haven الانتقال إلى المُرحِّلات الجديدة ما دام مفتوحًا، أو في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه. وإلى أن يكتمل ذلك، لا تتم المشاركة مع هذه الدائرة في الخلفية.';
 
   @override
   String get sharingHealthBodyAwaitingRelays =>
-      'تغييرٌ في هذه الدائرة بانتظار أن يؤكّده أحد المُرحِّلات. وحتى ذلك الحين، لا يرسل Haven موقعك إلى هذه الدائرة ولا يعرض مواقع جديدة منها. ويواصل Haven المحاولة ما دام التطبيق مفتوحًا.';
+      'تغييرٌ في هذه الدائرة بانتظار أن يؤكّده أحد المُرحِّلات. وحتى ذلك الحين، لا يرسل Haven موقعك إلى هذه الدائرة ولا يعرض مواقع جديدة منها. ويواصل Haven المحاولة ما دام مفتوحًا، وكذلك في الخلفية إذا كان مسموحًا لتطبيق Haven باستئناف المشاركة من تلقاء نفسه.';
 
   @override
   String get sharingHealthTitleRelaysRequireAuth =>
-      'This circle’s relays won’t take Haven’s messages';
+      'لا تقبل مُرحِّلات هذه الدائرة رسائل Haven';
 
   @override
   String get sharingHealthBodyRelaysRequireAuth =>
-      'This circle’s relays accept messages only from apps that sign in to them. Haven doesn’t sign in to send circle messages, because that would show the relays who sends them. So your location and changes can’t reach this circle. To keep sharing with these people, make a new circle.';
+      'لا تقبل مُرحِّلات هذه الدائرة الرسائل إلا من تطبيق يُثبت لها هوية حسابه. ولا يفعل Haven ذلك عند إرسال رسائل الدائرة، لأنّ ذلك يكشف للمُرحِّلات مَن يرسلها. لذا لا يمكن أن يصل موقعك ولا تغييراتك إلى هذه الدائرة. ولمواصلة المشاركة مع هؤلاء الأشخاص، يُرجى إنشاء دائرة جديدة.';
 
   @override
   String get sharingHealthBodyAcknowledged =>
@@ -2473,15 +2473,15 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get changeNoteWelcomeOwed =>
-      'لم تُرسَل بعدُ دعوةٌ للانضمام إلى هذه الدائرة. ويواصل Haven إرسالها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم من وقت الدعوة. وإن لم ينضمّ الشخص بحلول ذلك الوقت، فيُرجى إزالته ثم إضافته من جديد.';
+      'تعذّر على Haven التأكّد من إرسال دعوةٍ للانضمام إلى هذه الدائرة. وإن لم ينضمّ الشخص المدعوّ، فيُرجى إزالته ثم إضافته من جديد لإرسال دعوة جديدة. وإن لم يُفِد ذلك، فقد يحتاج هذا الشخص إلى تغيير المُرحِّلات التي يستقبل الدعوات عليها.';
 
   @override
   String get changeNoteWelcomeTooLarge =>
-      'An invitation to this circle couldn’t be sent, because it is too large for every relay the invited person receives invitations on. Adding them again won’t help on its own. First, they need to receive invitations on a relay that accepts larger messages. Then you can remove them and add them again.';
+      'تعذّر إرسال دعوةٍ للانضمام إلى هذه الدائرة، لأنّ حجم الدعوة أكبر مما يقبله أيّ مُرحِّل من المُرحِّلات التي يستقبل الشخص المدعوّ الدعوات عليها. ولن تفيد إعادة إضافته وحدها. فهو يحتاج أولًا إلى استقبال الدعوات على مُرحِّل يقبل رسائل أكبر حجمًا. وبعد ذلك، يمكنك إزالة هذا الشخص ثم إضافته من جديد.';
 
   @override
   String get changeNoteCircleFull =>
-      'أُلغيت دعوةٌ كانت تنتظر إرسالها من هذه الدائرة، لأنّ الدائرة لا تتّسع لكل من كانت ستضيفهم. لم يُرسَل أي شيء، ولم يُضَف أحد.';
+      'أُلغيت دعوةٌ كانت تنتظر إرسالها من هذه الدائرة، لأنّ الدائرة لا تتّسع لكل من كانت الدعوة ستضيفهم. ولم يُضَف أحد.';
 
   @override
   String get changeNoteUnreadLocation =>

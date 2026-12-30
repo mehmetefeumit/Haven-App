@@ -136,7 +136,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get onboardingFinishSetupClockError =>
-      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+      'リレーがこの端末の時刻を受け付けないため、アカウントの設定を完了できませんでした。端末の設定で日付と時刻の自動設定をオンにしてから、もう一度お試しください。';
 
   @override
   String get onboardingCreateIdentityImportPrompt => 'すでに鍵をお持ちですか？';
@@ -465,11 +465,11 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get relaySettingsLegendNotOnRelay =>
-      'このリレーにはまだありません: リレーにない、古いバージョンしかない、リレーが保存を拒否した、リレーが保存を確認しなかった、のいずれかです。どれに当たるかは、記号をタップすると表示されます。Haven は次の確認のときに再試行します。Haven を開いている間は、KeyPackage は約10分ごと、リストは約30分ごとに確認し、Haven を起動するたびにも確認します。あなたのリレーのどれかにこの表示が続く場合は、そのリレーを置き換えることができます。';
+      'このリレーにはまだありません: リレーにない、古いバージョンである、リレーが保存を拒否した、リレーが保存を確認しなかった、のいずれかです。どれに当たるかは、記号をタップすると表示されます。Haven は、起動するたびに確認します。Haven を開いている間は、さらに、KeyPackage を約10分ごとに、リストを約30分ごとに確認します。リレーにまだ最新のバージョンがなければ、Haven はもう一度送信します。リレーが KeyPackage の保存を拒否した場合や、保存を確認しなかった場合、Haven はもう一度送信するまで、通常より長く間を空けることがあります。Haven に共有の自動再開が許可されている場合は、バックグラウンドでも KeyPackage を送信できます。あなたのリレーのどれかにこの表示が続く場合は、そのリレーを別のリレーに置き換えることができます。';
 
   @override
   String get relaySettingsLegendKeyPackageClock =>
-      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you at first, even where your KeyPackage shows as published. They may have to wait until the real time reaches the time this phone showed then.';
+      'あなたの KeyPackage が作成されたときに、この端末の時刻が実際より進んでいた場合、KeyPackage が公開済みと表示されていても、はじめのうちは、ほかの人があなたを招待できないことがあります。そのときは、KeyPackage の作成時にこの端末が示していた時刻に、実際の時刻が追いつくまで、待つ必要があるかもしれません。';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -693,7 +693,7 @@ class AppLocalizationsJa extends AppLocalizations {
   }
 
   @override
-  String get fgsNotificationSharing => 'Haven が位置情報を送受信しています';
+  String get fgsNotificationSharing => 'Haven が位置情報とサークルの更新を送受信しています';
 
   @override
   String get androidResumeNoticeTitle => '位置情報の共有が停止しました';
@@ -957,9 +957,9 @@ class AppLocalizationsJa extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'サークル「$name」を作成しました。招待$totalString件のうち、これまでに$sentString件を送信しました。Haven はアプリを開いている間、最長で一日、残りの招待の送信を続けます。',
+          'サークル「$name」を作成しました。招待のうち、これまでに送信したのは$totalString件中$sentString件です。Haven は、最長で四日間、残りの招待の送信を続けます。Haven を開いている間に加え、Haven に共有の自動再開が許可されている場合は、バックグラウンドでも送信します。その期間が過ぎても参加していない人がいれば、その人を削除してから、もう一度追加してください。',
       one:
-          'サークル「$name」を作成しました。招待$totalString件のうち、これまでに$sentString件を送信しました。Haven はアプリを開いている間、最長で一日、その招待の送信を続けます。',
+          'サークル「$name」を作成しました。招待のうち、これまでに送信したのは$totalString件中$sentString件です。Haven は、最長で四日間、その招待の送信を続けます。Haven を開いている間に加え、Haven に共有の自動再開が許可されている場合は、バックグラウンドでも送信します。その期間が過ぎても相手が参加していなければ、その人を削除してから、もう一度追加してください。',
     );
     return '$_temp0';
   }
@@ -1061,9 +1061,9 @@ class AppLocalizationsJa extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          '$circleName への招待$totalString件のうち、これまでに$sentString件を送信しました。Haven はアプリを開いている間、最長で一日、残りの招待の送信を続けます。',
+          '$circleName への招待のうち、これまでに送信したのは$totalString件中$sentString件です。Haven は、最長で四日間、残りの招待の送信を続けます。Haven を開いている間に加え、Haven に共有の自動再開が許可されている場合は、バックグラウンドでも送信します。その期間が過ぎても参加していない人がいれば、その人を削除してから、もう一度追加してください。',
       one:
-          '$circleName への招待$totalString件のうち、これまでに$sentString件を送信しました。Haven はアプリを開いている間、最長で一日、その招待の送信を続けます。',
+          '$circleName への招待のうち、これまでに送信したのは$totalString件中$sentString件です。Haven は、最長で四日間、その招待の送信を続けます。Haven を開いている間に加え、Haven に共有の自動再開が許可されている場合は、バックグラウンドでも送信します。その期間が過ぎても相手が参加していなければ、その人を削除してから、もう一度追加してください。',
     );
     return '$_temp0';
   }
@@ -1078,12 +1078,11 @@ class AppLocalizationsJa extends AppLocalizations {
       '選んだ人の中に招待の送信先が見つからない人がいたため、Haven は全員を招待できません。招待を受け取れる状態になっているか、選んだ人たちにアプリを確認してもらってから、もう一度お試しください。';
 
   @override
-  String get addMemberCircleFull =>
-      'このサークルには、この人が入る余裕がありません。何も送信されず、誰も追加されませんでした。';
+  String get addMemberCircleFull => 'このサークルには、この人が入る余裕がないため、誰も追加されませんでした。';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'このサークルには、選んだ全員が入る余裕はありません。何も送信されず、誰も追加されませんでした。選ぶ人を減らせば、入るかもしれません。';
+      'このサークルには、選んだ人全員が入るだけの余裕がないため、誰も追加されませんでした。選ぶ人を減らせば、入れるかもしれません。';
 
   @override
   String get missedInvitationsShowWho => '相手を表示';
@@ -1384,7 +1383,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get invitationOwnChangeUnresolvedError =>
-      'This invitation can’t be accepted yet. A change this phone made to the circle is still waiting for a relay to confirm it. Your invitation is kept. You can accept it later.';
+      'この招待はまだ承認できません。この端末がサークルに加えた変更が、まだリレーによる確認を待っています。招待はそのまま残ります。あとで承認できます。';
 
   @override
   String get invitationDeclineError => '招待を辞退できませんでした。もう一度お試しください。';
@@ -2034,15 +2033,14 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get clockSkewBodyRejected =>
-      'この端末が付ける時刻をリレーが受け付けないため、サークルに位置情報が届いていません。端末の設定で日付と時刻の自動設定をオンにしてください。';
+      'Haven が送信するデータにはこの端末の時刻が付きますが、リレーがその時刻を受け付けていません。そのため、あなたの位置情報がサークルに届かなかったり、ほかの人があなたを招待できなかったりする可能性があります。解決するには、端末の設定で日付と時刻の自動設定をオンにしてください。';
 
   @override
   String get clockSkewBodyBehind =>
       'この端末の時刻がサークルのほかのメンバーより遅れているため、送信した位置情報の有効期限が早く切れ、サークルのメンバーがその一部またはすべてを見逃すことがあります。端末の設定で日付と時刻の自動設定をオンにしてください。';
 
   @override
-  String get clockSkewResolvedAnnouncement =>
-      '時刻の問題が解消しました。Haven が位置情報の共有を再開しました';
+  String get clockSkewResolvedAnnouncement => '時刻の問題は解消しました。';
 
   @override
   String get clockSkewTitleDisagreement => 'いずれかのサークルに時刻が正しくない端末があります';
@@ -2110,7 +2108,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get sharingHealthRepairSent =>
-      '修復を送信しました。ほかのメンバーには、それぞれの端末が受け取ってから反映されます。';
+      'このサークルへのほかの変更が届き終わるのを待ってから、Haven がこのサークルを修復します。ほかのメンバーには、それぞれの端末が修復を受け取ってから反映されます。';
 
   @override
   String get sharingHealthRepairNothingToDo =>
@@ -2199,19 +2197,19 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get sharingHealthBodyAwaitsForeground =>
-      'Haven がバックグラウンドにある間に、このサークルのリレーが変わりました。切り替えは Haven を開いている間に完了します。それまでは、このサークルとの共有はバックグラウンドでは行われません。';
+      'Haven がバックグラウンドにある間に、このサークルのリレーが変わりました。Haven は、アプリを開いている間に切り替えを完了します。Haven に共有の自動再開が許可されている場合は、バックグラウンドでも完了します。それまでは、このサークルとの共有はバックグラウンドでは行われません。';
 
   @override
   String get sharingHealthBodyAwaitingRelays =>
-      'このサークルへの変更が、リレーによる確認を待っています。それまでの間、Haven はこのサークルにあなたの位置情報を送信せず、このサークルからの新しい位置情報も表示しません。アプリを開いている間、Haven は試み続けます。';
+      'このサークルへの変更が、リレーによる確認を待っています。確認されるまでの間、Haven はこのサークルにあなたの位置情報を送信せず、このサークルからの新しい位置情報も表示しません。Haven は、アプリを開いている間、試み続けます。Haven に共有の自動再開が許可されている場合は、バックグラウンドでも試み続けます。';
 
   @override
   String get sharingHealthTitleRelaysRequireAuth =>
-      'This circle’s relays won’t take Haven’s messages';
+      'このサークルのリレーは、Haven のメッセージを受け付けません';
 
   @override
   String get sharingHealthBodyRelaysRequireAuth =>
-      'This circle’s relays accept messages only from apps that sign in to them. Haven doesn’t sign in to send circle messages, because that would show the relays who sends them. So your location and changes can’t reach this circle. To keep sharing with these people, make a new circle.';
+      'このサークルのリレーは、リレーに対して認証を行うアプリからのメッセージしか受け付けません。Haven は、サークルのメッセージを送信するときに認証を行いません。認証を行うと、誰が送信しているのかがリレーに知られてしまうからです。そのため、あなたの位置情報や変更は、このサークルに届きません。同じメンバーとの共有を続けるには、新しいサークルを作成してください。';
 
   @override
   String get sharingHealthBodyAcknowledged =>
@@ -2289,15 +2287,15 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get changeNoteWelcomeOwed =>
-      'このサークルへの招待を送信できていません。Haven は、招待してから最長で一日、アプリを開いている間は送信を続けます。それまでに相手が参加しなければ、その人を削除してから、もう一度追加してください。';
+      'このサークルへの招待が送信されたことを、Haven は確認できませんでした。招待された人が参加していない場合は、その人を削除してから、もう一度追加して、新しい招待を送信してください。それでもうまくいかない場合は、その人自身が、招待の受信に使うリレーを変更する必要があるかもしれません。';
 
   @override
   String get changeNoteWelcomeTooLarge =>
-      'An invitation to this circle couldn’t be sent, because it is too large for every relay the invited person receives invitations on. Adding them again won’t help on its own. First, they need to receive invitations on a relay that accepts larger messages. Then you can remove them and add them again.';
+      'このサークルへの招待を送信できませんでした。招待された人が招待の受信に使うどのリレーにとっても、招待のサイズが大きすぎるためです。その人をもう一度追加するだけでは解決しません。まず、その人が、より大きなサイズのメッセージを受け付けるリレーで招待を受信できるようにする必要があります。そのあとで、その人を削除してから、もう一度追加してください。';
 
   @override
   String get changeNoteCircleFull =>
-      'このサークルで送信待ちだった招待が取り消されました。このサークルには、その招待で追加される予定だった全員が入る余裕はありません。何も送信されず、誰も追加されませんでした。';
+      'このサークルで送信待ちだった招待が取り消されました。その招待で追加される予定だった人全員が入るだけの余裕が、このサークルにはないためです。誰も追加されませんでした。';
 
   @override
   String get changeNoteUnreadLocation => 'このサークルに最近送られた更新の一部を、この端末で開けませんでした。';
