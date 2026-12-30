@@ -1897,7 +1897,7 @@ ids). It shuts the publish pool — after every stop has returned or been given
 up on, after the wipe and after the key is deleted — so the next identity's
 first publish opens sockets of its own (`NostrRelayService.shutdown`, which
 also shuts a pool still being opened). Before this, the pool's sockets lived
-60–70 s past their last send, and the next identity's publishes inside that
+10 to 70 s past their last send, and the next identity's publishes inside that
 window rode them — the Dart side's location, commit, KeyPackage and
 relay-list publishes all ride that pool (`RelayManagerFfi`'s own manager) —
 which linked the two identities at that relay. No publish of the deleted
@@ -3518,7 +3518,7 @@ realized-gap term recorded under "The no-gap invariant" below). Which socket car
   the circles published *after* it and, over the CSPRNG burst permutation,
   reaches the whole pass length. That one is a **bound rather than a structural
   invariant**, and the difference is worth keeping: the publish pool DOES sleep
-  when idle, so a relay left silent for `PUBLISH_POOL_IDLE_TIMEOUT` (10 s) past
+  when idle, so a relay silent for `PUBLISH_POOL_IDLE_TIMEOUT` (10 s) at
   its own next idle poll can sleep mid-pass and end its own observation early —
   only reachable on a long cycle whose fetch phase touches other relays, since
   the publish pass itself sits well inside one poll period. The next send
@@ -3528,10 +3528,10 @@ realized-gap term recorded under "The no-gap invariant" below). Which socket car
   `publish_relay_options()` is `ping(false).reconnect(false)
   .sleep_when_idle(true).idle_timeout(10 s)`, and the idle poll is a one-minute
   crate constant evaluated inside each relay's own connection task, so each
-  relay's socket sleeps independently in **(60 s, 70 s]** measured from the
-  connect that opened it — the same thing as "after its own last send" for a
-  single-circle publish, where connect and send share one wake, and sooner than
-  that for a relay published to early in a multi-circle pass. The span a
+  relay's socket sleeps independently, at the first whole minute after its own
+  connect that finds it idle for 10 s: **10 to 70 s after its own last send**,
+  and about 60 s for a single-circle publish, where connect and send share one
+  wake. The span a
   foreground relay measures is its own, not the pass's.
 
 Stated sharply: **the old scheme leaked N only as a *rate*, to shared relays
@@ -3926,13 +3926,12 @@ threat model is honest:
   only traffic on a socket that holds standing REQs, and without it a
   dead-but-open relay would go unnoticed until the 15-minute health tick (which
   is itself foreground-only, see the P4 subsection). Since P1 the **publish**
-  pool sends no keepalives at all and closes within roughly a minute of the
-  last publish
+  pool sends no keepalives at all and closes within 70 s of the last publish
   (the module-level `publish_relay_options` in `relay/manager.rs`:
   `ping(false).reconnect(false).sleep_when_idle(true)` with a 10 s idle timeout
-  polled once a minute inside each relay's own connection task, so the real
-  socket lifetime is (60 s, 70 s] from that connect — the same as "from the last
-  send" whenever a publish is a single event), and every fetch primitive leaves
+  polled once a minute inside each relay's own connection task, so a
+  socket closes 10 to 70 s after its last send, and about 60 s after it when
+  the publish is a single event), and every fetch primitive leaves
   no subscription registered
   behind it, so nothing holds that socket awake between bursts. A relay in the
   publish set therefore sees a device present at the publish instants and
@@ -4235,8 +4234,8 @@ Twelve residuals, none of them optional:
    sentence above survives it. Two things it does change. Its socket is the
    publish pool's, which the burst plane does not own: it is closed by the next
    burst's teardown, or failing that by the pool's own idle sleep, which is
-   **(60 s, 70 s]** by construction — a 10 s idle timeout polled once a minute
-   from inside the connection task — not "within seconds". And while the user is
+   **10 to 70 s after the last send** by construction — a 10 s idle timeout
+   polled once a minute from inside the connection task — not "within seconds". And while the user is
    moving, the floor between publishes is `kLocationPublishOverlapGuard` (60 s),
    so 72–168 s describes a stationary device and never bounds how often a
    backgrounded one connects.
