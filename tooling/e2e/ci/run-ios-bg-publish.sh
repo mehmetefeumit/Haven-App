@@ -632,8 +632,8 @@ readonly BGP_DRIVE_FLOOR=4
 #           APP at cutoff + 10 + 228 s (the kind-445 NIP-40 expiration) =
 #           238 s. Not because the relay drops it — this one never does, see
 #           `bgp_wait_until` — but because the app's own client does:
-#           nostr-relay-pool 0.44 rejects an expired event on receipt
-#           (`Error::EventExpired`, relay/inner.rs), before any Haven code
+#           nostr-sdk 0.45.6 rejects an expired event on receipt
+#           ("event expired", relay/inner.rs), before any Haven code
 #           sees it. A later wake-up re-fetches silence whether or not the
 #           disable worked.
 # 200 + 10 = 210 s clears the window by the in-flight grace and leaves the

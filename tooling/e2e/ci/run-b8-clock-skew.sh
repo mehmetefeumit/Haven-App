@@ -45,17 +45,18 @@
 # inner/outer timestamp binding with it, and is deferred to its own security
 # analysis:
 #
-#   * the MDK peeler stamps the inner app event with `now_unix_seconds()`
-#     (transport-nostr-peeler/src/event.rs:180,217) and BINDS the outer
-#     kind-445 `created_at` to it (peeler.rs:169);
+#   * Haven stamps the inner app event with the device clock
+#     (`seal_location_driven`, haven-core/src/circle/manager.rs) and the MDK
+#     peeler BINDS the outer kind-445 `created_at` to it
+#     (transport-nostr-peeler/src/peeler.rs:158-166);
 #   * the engine derives the outer NIP-40 `expiration` as
 #     `inner_created_at + message-retention.v1`, and Haven stamps every circle
 #     with `LOCATION_MESSAGE_RETENTION_SECS = 228`
-#     (haven-core/src/location/ttl.rs:80) — so the TTL rides the SAME skewed
+#     (haven-core/src/location/ttl.rs:184) — so the TTL rides the SAME skewed
 #     clock as `created_at`, and a backdated event is born already expired;
 #   * the receiver's relay pool drops any event whose expiration is behind the
 #     receiving device's clock, on receipt and with no grace
-#     (nostr-relay-pool-0.44.3/src/relay/inner.rs:1193), before Haven sees it;
+#     (nostr-sdk 0.45.6 relay/inner.rs:1637-1639), before Haven sees it;
 #     Haven itself judges no expiration (Marmot transports/nostr.md:190-192).
 #     So a device running 228 s or more FAST hears no peer, and Haven raises
 #     no verdict for it while the relay still accepts its publishes
