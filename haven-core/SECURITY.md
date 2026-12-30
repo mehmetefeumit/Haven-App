@@ -1891,12 +1891,15 @@ value while it is built fails `haven/test/providers/identity_scope_test.dart`.
 The end of the logout also clears two process-lifetime accumulators outside
 that set: the clock-skew detector's evidence (the deleted identity's peers'
 pubkeys and clock offsets), which nothing of that identity refills behind the
-reset because a wiped location service records no sample, and the event
-router's wedge verdicts awaiting confirmation (keyed by its circles' group
-ids). It shuts the publish pool — after every stop has returned or been given
-up on, after the wipe and after the key is deleted — so the next identity's
-first publish opens sockets of its own (`NostrRelayService.shutdown`, which
-also shuts a pool still being opened). Before this, the pool's sockets lived
+reset because a wiped location service records no sample, and the waits
+before each of its circles' leaves may be asked about again
+(`MaintenanceService.forget`; keyed by those circles' group ids). A location
+of that identity the event router still has in a handler is dropped
+(`forgetIdentity`). The logout also shuts the publish pool — after every stop
+has returned or been given up on, after the wipe and after the key is deleted —
+so the next identity's first publish opens sockets of its own
+(`NostrRelayService.shutdown`, which also shuts a pool still being opened).
+Before this, the pool's sockets lived
 10 to 70 s past their last send, and the next identity's publishes inside that
 window rode them — the Dart side's location, commit, KeyPackage and
 relay-list publishes all ride that pool (`RelayManagerFfi`'s own manager) —
