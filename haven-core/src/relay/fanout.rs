@@ -1380,6 +1380,19 @@ impl Publishing<'_> {
         false
     }
 
+    /// Advances `group` once in the hold `d`, everything folded; what that
+    /// handed on, its locations already stored.
+    pub(crate) async fn settle(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+    ) -> Vec<LocationMessageResult> {
+        let mut pass = Pass::default();
+        self.begin(d, &mut pass);
+        self.advance(d, group, &mut pass).await;
+        pass.replayed
+    }
+
     /// When MDK next has something to send for `group`.
     fn retry_after_ms(rx: &mut Receive<'_>, group: &GroupId) -> Option<u64> {
         rx.local(None, |rt| rt.outbound_fanout_retry_delay_ms(group))
