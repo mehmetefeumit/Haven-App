@@ -203,7 +203,7 @@ readonly MIN_DART_WRAPDEFS=5
 # The vocabulary. Whole decamelled identifiers and every `_`-part of them.
 # STRONG words identify on their own; WEAK words are magnitudes and instants,
 # which a delta/bucket/duration part may relativise.
-readonly STRONG_WORDS='nostr_group_id group_hex group_id gid group circle circle_id h_tag npub nsec pubkey pub_key public_key pk author sender recipient inviter event_id evt evt_id evt_tag evt_prefix d_tag slot sub_id subscription_id relay relays relay_url url urls host domain endpoint uri ip ssid display_name petname nickname circle_name name title label about notes blossom picture avatar sha256 digest hash hex bech32 hash_code lat latitude lon longitude geohash altitude speed heading accuracy device_id locale tz timezone id ids peer peers member members contact contacts owner admin admins index idx ordinal seq sequence serial fanout targets transport_id into_mdk_failure'
+readonly STRONG_WORDS='nostr_group_id group_hex group_id gid group circle circle_id h_tag npub nsec pubkey pub_key public_key pk author sender recipient inviter event_id evt evt_id evt_tag evt_prefix d_tag slot sub_id subscription_id relay relays relay_url url urls host domain endpoint uri ip ssid display_name petname nickname circle_name name title label about notes blossom picture avatar sha256 digest hash hex bech32 hash_code lat latitude lon longitude geohash altitude speed heading accuracy device_id locale tz timezone id ids peer peers member members contact contacts owner admin admins index idx ordinal seq sequence serial fanout targets transport_id'
 readonly WEAK_WORDS='epoch since until created_at timestamp at_ms instant count size total len responders canonical acked inputs sources'
 # The INSTANT subset of WEAK_WORDS. A unit part says how a magnitude is
 # measured, so `totalMs` is a span rather than a count — but it says nothing
@@ -252,6 +252,49 @@ readonly SHAPES_RUST SHAPES_DART
 # The scanner reads its vocabulary from the environment: nothing passes through
 # `awk -v` escape processing, and a readonly cannot be prefix-assigned anyway.
 export STRONG_WORDS WEAK_WORDS INSTANT_WORDS UNIT_PARTS PROSE_WORDS BOOL_PREFIXES BOOL_SUFFIXES CLASS_PARTS RELATIVE_PARTS SHAPES_RUST SHAPES_DART
+
+# ---------------------------------------------------------------------------
+# What both readers skip in Rust: a test-gated item (`#[cfg(test)]`,
+# `#[cfg(any(test, …))]`) — a `mod tests {`, a `macro_rules!`, a helper `fn`, a
+# `static`, a statement, a struct field or a field initialiser. An item that
+# opens a bracket ends at the closer on its OWN indentation (rustfmt is
+# CI-enforced, and counting braces is defeated by the raw-string JSON a test
+# module carries); one that opens none ends at its `;` or `,`, at most one
+# indentation step in, or where the block around it closes. skip_test_gated
+# returns 1 while the line belongs to a skipped item.
+# ---------------------------------------------------------------------------
+read -r -d '' SKIP_AWK <<'AWK' || true
+function skip_reset() { CFGTEST = 0; SKIPATTR = 0; SKIPPING = 0; SKIPIND = "" }
+function net_open(s,   o, c) { o = gsub(/[({[]/, "", s); c = gsub(/[])}]/, "", s); return o - c }
+function indent_of(s) { match(s, /^[ \t]*/); return RLENGTH }
+function skip_test_gated(code,   ind, net) {
+  if (!SKIPPING && !CFGTEST && !SKIPATTR && code !~ /#\[cfg\((any\(|all\()?test[,)]/) return 0
+  if (code ~ /^[ \t]*$/) return 1
+  ind = indent_of(code); net = net_open(code)
+  if (SKIPPING) {
+    if (SKIPPING == "block") {
+      if (ind == SKIPIND && substr(code, ind + 1) ~ /^[]})]/) {
+        if (code ~ /[;,}][ \t]*$/) SKIPPING = 0
+        else if (code !~ /[({[][ \t]*$/) SKIPPING = "open"
+      }
+      return 1
+    }
+    if (ind < SKIPIND) { SKIPPING = 0; return 0 }
+    if (ind == SKIPIND && net > 0) SKIPPING = "block"
+    else if (ind <= SKIPIND + 4 && net <= 0 && (code ~ /;[ \t]*$/ || (SKIPCOMMA && code ~ /,[ \t]*$/))) SKIPPING = 0
+    return 1
+  }
+  if (SKIPATTR) { if (ind == SKIPIND) SKIPATTR = 0; return 1 }
+  if (code ~ /^[ \t]*#\[/) { CFGTEST = 1; SKIPIND = ind; if (net > 0) SKIPATTR = 1; return 1 }
+  if (!CFGTEST) { CFGTEST = 1; return 1 }
+  CFGTEST = 0; SKIPIND = ind
+  SKIPCOMMA = (code !~ /(^|[ \t])(fn|impl|struct|enum|union|trait)[ \t<]/)
+  if (net > 0) SKIPPING = "block"
+  else if (code !~ /[;,}][ \t]*$/) SKIPPING = "open"
+  return 1
+}
+AWK
+readonly SKIP_AWK
 
 # ---------------------------------------------------------------------------
 # The scanner. One program for both languages; `lang` selects delimiters,
@@ -582,30 +625,6 @@ function unknown_macros(code,   rest, m, pre) {
   }
 }
 
-# A test-gated item (`#[cfg(test)]`, `#[cfg(any(test, …))]`) is skipped: a
-# `mod tests {`, a `macro_rules!`, a helper `fn`, a `static`. The block ends at
-# a `}` on the item's OWN indentation — rustfmt is CI-enforced, and counting
-# braces is defeated by the raw-string JSON a test module carries. Returns 1
-# while the line belongs to a skipped item.
-function skip_test_gated(code,   ind) {
-  if (SKIPPING) {
-    if (code ~ ("^" SKIPIND "\\}")) SKIPPING = 0
-    return 1
-  }
-  if (code ~ /#\[cfg\((any\(|all\()?test[,)]/) { CFGTEST = 1; return 1 }
-  if (!CFGTEST) return 0
-  if (code ~ /^[ \t]*(#\[|$)/) return 1          # further attributes, blank
-  CFGTEST = 0
-  if (index(code, "{")) {
-    match(code, /^[ \t]*/); SKIPIND = substr(code, 1, RLENGTH)
-    if (code !~ ("^" SKIPIND "[^ \t].*\\}[ \t]*;?[ \t]*$") || index(code, "{") > index(code, "}")) SKIPPING = 1
-    return 1
-  }
-  if (code ~ /;[ \t]*$/) return 1                # a one-line item or statement
-  SKIPPING = 1; match(code, /^[ \t]*/); SKIPIND = substr(code, 1, RLENGTH)
-  return 1
-}
-
 # A file that ends mid-literal means the lexer lost the thread somewhere above,
 # and every verdict after that point was reached on a guess. Report it as a
 # violation instead of carrying the depth into the next file.
@@ -614,7 +633,7 @@ function check_terminated(f, l) {
   NDEPTH = 0
 }
 FNR == 1 { if (PREVFILE != "") check_terminated(PREVFILE, PREVNR); PREVFILE = FILENAME
-           INMAC = 0; ESC = 0; prev_supp = 0; CFGTEST = 0; SKIPPING = 0; SKIPIND = ""; CLASSNAME = "" }
+           INMAC = 0; ESC = 0; prev_supp = 0; skip_reset(); CLASSNAME = "" }
 { PREVNR = FNR }
 {
   split_line($0)
@@ -720,22 +739,7 @@ function verdict(   why, ret) {
   if (why != "") printf "%s:%d: wrapper `%s` is not a wrapper: %s | %s\n", FILENAME, START, NAME, why, SRC
   defs++
 }
-function skip_test_gated(code) {
-  if (SKIPPING) { if (code ~ ("^" SKIPIND "\\}")) SKIPPING = 0; return 1 }
-  if (code ~ /#\[cfg\((any\(|all\()?test[,)]/) { CFGTEST = 1; return 1 }
-  if (!CFGTEST) return 0
-  if (code ~ /^[ \t]*(#\[|$)/) return 1
-  CFGTEST = 0
-  if (index(code, "{")) {
-    match(code, /^[ \t]*/); SKIPIND = substr(code, 1, RLENGTH)
-    if (code !~ ("^" SKIPIND "[^ \t].*\\}[ \t]*;?[ \t]*$") || index(code, "{") > index(code, "}")) SKIPPING = 1
-    return 1
-  }
-  if (code ~ /;[ \t]*$/) return 1
-  SKIPPING = 1; match(code, /^[ \t]*/); SKIPIND = substr(code, 1, RLENGTH)
-  return 1
-}
-FNR == 1 { INQ = 0; ESC = 0; STATE = 0; CFGTEST = 0; SKIPPING = 0; SKIPIND = "" }
+FNR == 1 { INQ = 0; ESC = 0; STATE = 0; skip_reset() }
 FILENAME ~ CANON { next }
 {
   code = code_of($0)
@@ -770,7 +774,7 @@ END { printf "#defs %d\n", defs }
 AWK
 readonly WRAPDEF_AWK
 
-run_wrapdef() { awk -v lang="$1" "${WRAPDEF_AWK}" "${@:2}"; }
+run_wrapdef() { awk -v lang="$1" "${SKIP_AWK}"$'\n'"${WRAPDEF_AWK}" "${@:2}"; }
 
 # wrappers <lang> <min-defs> <label> <file...>
 wrappers() {
@@ -797,7 +801,7 @@ wrappers() {
 # under haven/integration_test (SCAN_MARKERS set by the caller).
 run_awk() { # run_awk <lang> <file...>
   local lang="$1"; shift
-  awk -v lang="${lang}" -v markers="${SCAN_MARKERS:-log-scan-ok}" "${SCAN_AWK}" "$@"
+  awk -v lang="${lang}" -v markers="${SCAN_MARKERS:-log-scan-ok}" "${SKIP_AWK}"$'\n'"${SCAN_AWK}" "$@"
 }
 
 # scan <lang> <min-sites> <label> <file...>
@@ -846,7 +850,7 @@ camelize() { awk -F_ '{ out = $1; for (i = 2; i <= NF; i++) out = out toupper(su
 # pair and the `relaysAcked`/`wasAcked` pair. An equality pin: a fixture
 # added or lost without this line changing is a self-test that no longer
 # says what it runs.
-readonly DECLARED_CASES=418
+readonly DECLARED_CASES=423
 
 self_test() {
   local tmp fails=0 checked=0
@@ -898,11 +902,10 @@ self_test() {
   _case "Rust base64 FAILS" rust 1 rs 'fn f() { log::info!("{}", base64::encode(v)); }' 'shape(base64)'
   _case "Rust typed PublicKey:: value FAILS" rust 1 rs 'fn f() { log::info!("{}", PublicKey::from_hex(v)?); }' 'shape(typed identifier value)'
   _case "Rust serde_json::to_string FAILS" rust 1 rs 'fn f() { log::info!("{}", serde_json::to_string(&v)?); }' 'shape(serialised object)'
-  # MDK's transport values print a relay URL and free text. Their one way out
-  # of Haven's wrapper is `into_mdk_failure()`, a vocabulary word; a `{:?}` on
-  # any value is a hit whatever it is called.
-  _case "Rust {:?} on an MDK endpoint failure FAILS" rust 1 rs 'fn f() { log::warn!("{:?}", outcome.into_mdk_failure()); }' 'debug-format'
-  _case "Rust a field of an MDK endpoint failure FAILS" rust 1 rs 'fn f() { log::warn!("{}", outcome.into_mdk_failure().endpoint); }' 'identifier('
+  # MDK's `TransportEndpointFailure` prints a relay URL and free text: a `{:?}`
+  # on any value is a hit whatever it is called, and so is its `endpoint`.
+  _case "Rust {:?} on an MDK endpoint failure FAILS" rust 1 rs 'fn f(v: TransportEndpointFailure) { log::warn!("{:?}", v); }' 'debug-format'
+  _case "Rust a field of an MDK endpoint failure FAILS" rust 1 rs 'fn f(v: TransportEndpointFailure) { log::warn!("{}", v.endpoint); }' 'identifier('
   _case "Dart toRadixString( FAILS" dart 1 dart "void f() { debugPrint('\${v.toRadixString(16)}'); }" 'shape(toRadixString()'
   _case "Dart substring( FAILS" dart 1 dart "void f() { debugPrint('\${v.substring(0, 8)}'); }" 'shape(substring()'
   _case "Dart .take( FAILS" dart 1 dart "void f() { debugPrint('\${v.characters.take(4)}'); }" 'shape(.take()'
@@ -1150,6 +1153,72 @@ mod tests {
 }
 fn f() { log::info!("{}", relay_url); }
 ' 'identifier(relay_url)'
+  _case "a call after a #[cfg(test)] struct field is still scanned" rust 1 rs 'struct Host {
+    #[cfg(test)]
+    outrun: std::cell::Cell<bool>,
+    name: u8,
+}
+fn f() { log::info!("{}", relay_url); }
+' 'identifier(relay_url)'
+  _case "a call after a #[cfg(test)] field initialiser is still scanned" rust 1 rs 'fn open() -> Host {
+    let host = Host {
+        #[cfg(test)]
+        outrun: std::cell::Cell::new(false),
+        name: 1,
+    };
+    log::info!("{}", relay_url);
+    host
+}
+' 'identifier(relay_url)'
+  _case "a last #[cfg(test)] field with no comma ends with the struct around it" rust 1 rs 'fn open() -> Host {
+    Host {
+        #[cfg(test)]
+        seen: seen
+    }
+}
+fn f() { log::info!("{}", relay_url); }
+' 'identifier(relay_url)'
+  _case "a call after a #[cfg(test)] statement over lines is still scanned" rust 1 rs 'fn f() {
+    #[cfg(test)]
+    tests::note(
+        one,
+        two,
+    );
+    log::info!("{}", relay_url);
+}
+' 'identifier(relay_url)'
+  _case "a call after a chained #[cfg(test)] let is still scanned" rust 1 rs 'fn f() {
+    #[cfg(test)]
+    let seen = tests::seen()
+        .first();
+    log::info!("{}", relay_url);
+}
+' 'identifier(relay_url)'
+  _case "a #[cfg(test)] fn whose signature runs over lines is skipped whole" rust 0 rs '#[cfg(test)]
+#[allow(
+    clippy::too_many_arguments,
+)]
+fn helper<T>(
+    url: &str,
+    needle: T,
+) -> u8
+where
+    T: Copy,
+{
+    let n = 1;
+    panic!("{needle:?} at {url}");
+}
+fn f() { log::info!("ok"); }
+'
+  _case "a #[cfg(test)] fn whose signature closes on its body is skipped whole" rust 0 rs '#[cfg(test)]
+fn helper(
+    url: &str,
+) {
+    let n = 1;
+    panic!("at {url}");
+}
+fn f() { log::info!("ok"); }
+'
   _case "a Rust char literal does not desync the lexer" rust 0 rs "fn f() { let q = '\"'; log::info!(\"n={n}\"); }"
   _case "Dart apostrophe in prose does not desync the lexer" dart 0 dart 'void f() {
   debugPrint("couldn'"'"'t reach the relay");
