@@ -397,7 +397,7 @@ proptest! {
         tamper_byte in 0usize..32,
         tamper_mask in 1u8..=255u8,
     ) {
-        use nostr::secp256k1::{schnorr::Signature, Message, Secp256k1, XOnlyPublicKey};
+        use secp256k1::{schnorr::Signature, Secp256k1, XOnlyPublicKey};
 
         let keypair = EphemeralKeypair::from_bytes(secret);
         prop_assume!(keypair.is_ok());
@@ -415,9 +415,8 @@ proptest! {
         let secp = Secp256k1::verification_only();
 
         // Correct message: signature MUST verify.
-        let signed_msg = Message::from_digest(message_hash);
         prop_assert!(
-            secp.verify_schnorr(&signature, &signed_msg, &pubkey).is_ok(),
+            secp.verify_schnorr(&signature, &message_hash, &pubkey).is_ok(),
             "a genuine Schnorr signature must verify against its own public key"
         );
 
@@ -425,9 +424,8 @@ proptest! {
         // signature binds to the specific message hash.
         let mut tampered_hash = message_hash;
         tampered_hash[tamper_byte] ^= tamper_mask;
-        let tampered_msg = Message::from_digest(tampered_hash);
         prop_assert!(
-            secp.verify_schnorr(&signature, &tampered_msg, &pubkey).is_err(),
+            secp.verify_schnorr(&signature, &tampered_hash, &pubkey).is_err(),
             "signature must not verify against a tampered message hash"
         );
     }
