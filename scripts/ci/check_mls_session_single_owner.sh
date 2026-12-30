@@ -48,6 +48,22 @@
 #      file that stops releasing altogether should not have to wait for the
 #      Flutter lane to say so.
 #
+#   4. ONE DOOR IN RUST. A session is opened through `SessionHost`, whose open
+#      claims the database in `LIVE_SESSIONS` before anything is read. In
+#      haven-core, haven/rust_builder and tooling/soak, tests and examples
+#      included, `SessionHost::open…` is named only in the files of RUST_DOORS,
+#      and each of them still names it; `AccountDeviceSession::` is named
+#      nowhere, and MDK's runtime is built once, in `build_runtime`
+#      (haven-core/src/nostr/mls/open.rs). The names are matched as spelled:
+#      renaming either type on import is refused too.
+#
+#   5. WHAT THE OPENED SESSION IS NEVER ASKED. Zero uses in shipped Rust of
+#      `defer_group_hydration`: Haven reads and sends for a circle on the word
+#      of an open that hydrated every one of them; and of MDK's group recovery
+#      (`advance_group_recovery`, `prepare_group_recovery`, with their
+#      `_holding` endings, and `retry_group_rejoin`), whose first advance would
+#      send other accounts a rumor (kind 1159) Haven never sends.
+#
 # Pure-grep gate (no toolchain) so it runs in seconds alongside the other repo
 # guards. Behavioural coverage lives in
 # `haven/test/services/nostr_circle_service_test.dart` ("handoff durability");
@@ -55,21 +71,39 @@
 #
 # Usage:
 #   check_mls_session_single_owner.sh              # check the tree
-#   check_mls_session_single_owner.sh --self-test  # hermetic fixtures for (3)
+#   check_mls_session_single_owner.sh --self-test  # hermetic fixtures for (3)-(5)
 #
 # Exit codes:
 #   0  all checks pass
 #   1  an invariant is violated
-#   2  the guard itself is broken (an opener that no longer opens; a failed
-#      self-test)
+#   2  the guard itself is broken (an opener that no longer opens; Rust it
+#      cannot read; a failed self-test)
 
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+LITERAL_FREE="$(cat scripts/ci/lib/literal_free.awk)"
+readonly LITERAL_FREE
+# shellcheck source=scripts/ci/lib/rust_view.sh
+. scripts/ci/lib/rust_view.sh
 
 readonly UI_OWNER='haven/lib/src/services/nostr_circle_service.dart'
 readonly FGS_OWNER='haven/lib/src/services/background_location_task.dart'
 readonly WORKER_OWNER='haven/lib/src/services/background_catchup_worker.dart'
+readonly RUST_ROOTS=(haven-core haven/rust_builder tooling/soak)
+readonly RUST_BUILD_RUNTIME='haven-core/src/nostr/mls/open.rs:build_runtime'
+readonly RUST_DOORS=(
+  haven-core/src/circle/manager.rs
+  haven-core/src/nostr/mls/context.rs
+  haven-core/src/nostr/mls/host.rs
+  haven-core/src/nostr/mls/open.rs
+  haven-core/src/relay/catchup.rs
+  haven-core/src/relay/manager.rs
+  haven-core/src/relay/negentropy.rs
+  haven-core/tests/shipped_open_reports_progress.rs
+  haven-core/tests/sqlcipher_first_use_gate.rs
+)
+readonly SELF_TEST_FIXTURES=22
 status=0
 broken=0
 
@@ -125,11 +159,64 @@ check_releases() {
   return 0
 }
 
-# Fixtures for check 3. Both directions, because the interesting failure is a
+# --- checks 4 and 5 -----------------------------------------------------------
+# Every line of a root's Rust, tests included, comments and literals dropped:
+# `<file><TAB><code>`.
+all_rust_code() { # <root>
+  local dir f
+  for dir in "${RUST_ROOTS[@]}"; do
+    [[ -d "$1/${dir}" ]] || continue
+    while IFS= read -r f; do
+      awk -v rel="${f}" "${LITERAL_FREE}"'
+        !/^[[:space:]]*(\/\/|\*|\/\*)/ { print rel "\t" literal_free($0) }' "$1/${f}"
+    done < <(cd "$1" && find "${dir}" -name '*.rs' ! -name 'frb_generated*.rs' \
+      -not -path '*/target/*' | sort)
+  done
+}
+
+check_rust_door() { # <root>
+  local root="$1" code view doors rest name rc=0
+  code="$(all_rust_code "${root}")"
+  view="$(rust_tree_view "${root}" haven-core/src haven/rust_builder/src tooling/soak/src)" \
+    || return 2
+
+  doors="$(awk -F'\t' '$2 ~ /(^|[^A-Za-z0-9_])SessionHost::open/ { print $1 }' <<<"${code}" | sort -u)"
+  if [[ "${doors}" != "$(printf '%s\n' "${RUST_DOORS[@]}" | sort)" ]]; then
+    echo "ERROR: SessionHost::open… is named in a file not listed (>), or a listed one"
+    echo "no longer names it (<):"
+    diff <(printf '%s\n' "${RUST_DOORS[@]}" | sort) <(printf '%s\n' "${doors}") | grep '^[<>]' || true
+    echo "Everything else reads and sends through the holds of the session that is"
+    echo "open (Security Rule 14)."
+    rc=1
+  fi
+  rest="$(awk -F'\t' '$2 ~ /AccountDeviceSession::|(SessionHost|AccountDeviceRuntime|AccountDeviceSession) as / \
+      { print "    " $1 }' <<<"${code}" | sort -u)"
+  if [[ -n "${rest}" ]]; then
+    echo "ERROR: MDK's session is opened past SessionHost, or a session type is renamed on import, in:"
+    echo "${rest}"
+    rc=1
+  fi
+  rest="$(view_sites "${view}" 'AccountDeviceRuntime(::<.*>)?::|(^|[^A-Za-z0-9_:])Runtime::(new|open)')"
+  if [[ "${rest}" != "${RUST_BUILD_RUNTIME}" ]]; then
+    echo "ERROR: MDK's runtime is built at [${rest//$'\n'/; }], expected exactly once, in"
+    echo "${RUST_BUILD_RUNTIME}."
+    rc=1
+  fi
+  for name in defer_group_hydration advance_group_recovery prepare_group_recovery retry_group_rejoin; do
+    rest="$(view_sites "${view}" "(^|[^A-Za-z0-9_])${name}")"
+    if [[ -n "${rest}" ]]; then
+      echo "ERROR: ${name} is named in shipped Rust, at [${rest//$'\n'/; }] (check 5)."
+      rc=1
+    fi
+  done
+  return "${rc}"
+}
+
+# Fixtures for checks 3 to 5. Both directions, because the interesting failure is a
 # guard that reports a clean tree: the first case is the regression the receiver
 # restriction closes, and it passed before it.
 self_test() {
-  local tmp failures=0
+  local tmp failures=0 checked=0
   tmp=$(mktemp -d)
   trap 'rm -rf "${tmp}"' RETURN
 
@@ -140,6 +227,7 @@ self_test() {
     check_releases "${tmp}/case.dart" >/dev/null 2>&1
     got=$?
     set -e
+    checked=$((checked + 1))
     if (( got != want )); then
       echo "self-test FAILED [${name}]: expected exit ${want}, got ${got}" >&2
       failures=$((failures + 1))
@@ -173,11 +261,61 @@ void e() { circleManager.dispose(); }'
   case_is 2 'a file that no longer opens is a guard drift, not a pass' \
 'void a() { manager.dispose(); }'
 
-  if (( failures )); then
-    echo "check 3 cannot be trusted until the ${failures} case(s) above are fixed." >&2
+  # rust_is <want> <name> [<file> <line appended>] : the listed doors, plus one.
+  rust_is() {
+    local want="$1" name="$2" got=0 root="${tmp}/rust${checked}" f
+    for f in "${RUST_DOORS[@]}"; do
+      [[ "${f}" == "${WITHOUT:-}" ]] && continue
+      mkdir -p "${root}/$(dirname "${f}")"
+      printf 'fn door() { SessionHost::open_for_test(o); }\n' >>"${root}/${f}"
+    done
+    printf 'fn build_runtime() { let r: Runtime = AccountDeviceRuntime::open(c, f); }\n' \
+      >>"${root}/${RUST_BUILD_RUNTIME%%:*}"
+    if [[ -n "${3:-}" ]]; then
+      mkdir -p "${root}/$(dirname "$3")"
+      printf '%s\n' "$4" >>"${root}/$3"
+    fi
+    check_rust_door "${root}" >/dev/null 2>&1 || got=$?
+    checked=$((checked + 1))
+    if (( got != want )); then
+      echo "self-test FAILED [${name}]: expected exit ${want}, got ${got}" >&2
+      failures=$((failures + 1))
+    fi
+  }
+  local bridge='haven/rust_builder/src/api.rs'
+  rust_is 0 'the listed doors'
+  rust_is 1 'a tenth door in shipped code' "${bridge}" 'fn f() { SessionHost::open(o); }'
+  rust_is 1 'a tenth door in a test' haven-core/tests/new_e2e.rs 'fn f() { SessionHost::open_unencrypted(d); }'
+  rust_is 1 'a tenth door in the rig' tooling/soak/src/rig.rs 'fn f() { SessionHost::open_for_test(o); }'
+  WITHOUT="${RUST_DOORS[4]}" rust_is 1 'a listed file that opens nothing'
+  rust_is 1 'the host renamed on import' "${bridge}" 'use haven_core::SessionHost as H;'
+  rust_is 1 "MDK's session opened directly, in a test" haven-core/tests/new_e2e.rs \
+    'fn f() { AccountDeviceSession::open(c); }'
+  rust_is 1 'a second runtime' "${bridge}" 'fn f() { AccountDeviceRuntime::new(s, a, r, k); }'
+  rust_is 1 'a second runtime through the alias' haven-core/src/nostr/mls/host.rs \
+    'fn f() { Runtime::open(c, f); }'
+  rust_is 0 'a comment, a string and a tokio runtime are no door' "${bridge}" \
+    '// SessionHost::open( is the host'"'"'s.
+fn f() { let s = "SessionHost::open("; tokio::runtime::Runtime::new(); }'
+  rust_is 0 'a test naming a banned call' "${bridge}" '#[cfg(test)]
+mod tests { fn t() { c.defer_group_hydration(); } }'
+  rust_is 1 'hydration deferred' "${bridge}" 'fn f() { c.defer_group_hydration(); }'
+  rust_is 1 'recovery advanced' "${bridge}" 'fn f() { rt.advance_group_recovery(&[]); }'
+  rust_is 1 'recovery prepared' "${bridge}" 'fn f() { rt.prepare_group_recovery(); }'
+  rust_is 1 'recovery prepared, holding' "${bridge}" 'fn f() { rt.prepare_group_recovery_holding(&[]); }'
+  rust_is 1 'a rejoin retried' "${bridge}" 'fn f() { AccountDeviceRuntime::retry_group_rejoin(rt, g); }'
+  rust_is 2 'Rust that cannot be read' "${bridge}" 'const A: &str = "{
+";'
+
+  if (( checked != SELF_TEST_FIXTURES )); then
+    echo "self-test: ran ${checked} fixture(s), expected exactly ${SELF_TEST_FIXTURES}." >&2
     return 2
   fi
-  echo "MLS session single-owner guard: self-test OK (5 fixtures)."
+  if (( failures )); then
+    echo "checks 3-5 cannot be trusted until the ${failures} case(s) above are fixed." >&2
+    return 2
+  fi
+  echo "MLS session single-owner guard: self-test OK (${checked} fixtures)."
   return 0
 }
 
@@ -253,10 +391,15 @@ for owner in "${UI_OWNER}" "${FGS_OWNER}" "${WORKER_OWNER}"; do
   if (( rc == 2 )); then broken=1; elif (( rc != 0 )); then status=1; fi
 done
 
+# --- 4 and 5. One door in Rust, and what is never asked through it ------------
+rc=0
+check_rust_door . || rc=$?
+if (( rc == 2 )); then broken=1; elif (( rc != 0 )); then status=1; fi
+
 if (( broken )); then
   exit 2
 fi
 if (( status == 0 )); then
-  echo "MLS session single-owner guard: OK (3 sanctioned openers, none release-starved, handoff latch intact)."
+  echo "MLS session single-owner guard: OK (3 sanctioned openers, none release-starved, handoff latch intact, ${#RUST_DOORS[@]} Rust doors)."
 fi
 exit "${status}"
