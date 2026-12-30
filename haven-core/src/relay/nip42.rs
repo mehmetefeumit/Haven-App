@@ -1,15 +1,15 @@
 //! The identity key's one relay-facing use: answering a NIP-42 challenge.
 //!
-//! Owner-directed (2026-11-16): Haven authenticates where White Noise does —
-//! its own inbox reads, and a Welcome or kind-445 send a relay refused with
-//! `auth-required:`. The pool hands a relay's challenge to the authenticator
-//! its client holds and sends back the event that returns, so the
-//! authenticator IS the scope: this one builds the answer itself — kind
-//! 22242, empty content, exactly the `challenge` and `relay` tags of
-//! `ClientAuthentication` — signs it under the identity key, and implements
-//! none of the signing or encryption traits. A client holding it cannot be
-//! made to sign a profile, a relay list, a gift wrap or a commit, whatever
-//! code reaches it.
+//! Owner-directed (2026-11-16, narrowed 2026-12-19): Haven authenticates for
+//! its own inbox reads and for nothing else; `auth-required:` is a relay's
+//! final refusal of an event Haven sends. The pool hands a relay's challenge
+//! to the authenticator its client holds and sends back the event that
+//! returns, so the authenticator IS the scope: this one builds the answer
+//! itself — kind 22242, empty content, exactly the `challenge` and `relay`
+//! tags of `ClientAuthentication` — signs it under the identity key, and
+//! implements none of the signing or encryption traits. A client holding it
+//! cannot be made to sign a profile, a relay list, a gift wrap or a commit,
+//! whatever code reaches it.
 //!
 //! Like `HavenIdentityProofSigner`, it keeps the 32 secret bytes in a
 //! [`Zeroizing`] buffer and rebuilds the [`Keys`] for each signature only.

@@ -8,7 +8,7 @@
 //! makes a commit. A background burst makes none and finishes what a relay
 //! has already been sent ([`DriveMode::FinishOnly`]); a pause drives nothing;
 //! a session that has only been started takes in and finishes as a burst
-//! does (privacy invariant `INV-L-WEDGED-CIRCLE-IS-DETECTED-AND-NAMED`).
+//! does (privacy invariant `INV-R-THE-FOREGROUND-IS-CLAIMED-NEVER-INFERRED`).
 //!
 //! The foreground is never inferred from which call arrived. Each entry that
 //! can begin it takes its caller's [`Claim`], and begins it on
