@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use haven_core::circle::{Circle, CircleStorage, CircleType, LastKnownLocation};
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::nostr::mls::{ChangeNote, CommitNotes as _, GroupIdExt as _, RestageWait};
+use haven_core::nostr::mls::{ChangeNote, CommitNotes as _, GroupIdExt as _};
 use nostr::prelude::{EventId, Keys};
 
 /// Long, high-entropy ASCII sentinel written into a TEXT column. Unlikely to
@@ -83,7 +83,7 @@ fn assert_no_plaintext_at_rest(db_path: &std::path::Path, phase: &str) {
     assert!(scanned_any, "no db files were scanned ({phase})");
 }
 
-/// Writes one row into each of the six tables (with the module's sentinels /
+/// Writes one row into each of the five tables (with the module's sentinels /
 /// needles) and reads each back THROUGH the cipher, proving the row landed.
 fn seed_and_verify_roundtrip(storage: &CircleStorage, now: i64) {
     // --- 1. sync_cursors (stream TEXT sentinel) ---
@@ -134,17 +134,6 @@ fn seed_and_verify_roundtrip(storage: &CircleStorage, now: i64) {
     assert!(
         storage.removes_nobody(&noted) && storage.peek(&noted) == [ChangeNote::RemovalUndone],
         "a circle's commit notes must round-trip through the cipher"
-    );
-    // The same circle's re-staging wait (`restage_waits`, the same needle).
-    let wait = RestageWait {
-        rollbacks: 2,
-        not_before_ms: 1_700_000_120_000,
-    };
-    storage.set_restage_wait(&noted, Some(wait));
-    assert_eq!(
-        storage.restage_wait(&noted),
-        Some(wait),
-        "a circle's re-staging wait must round-trip through the cipher"
     );
 
     // DELETED-WITH-SUBJECT: the former table #4 (published_key_packages). The
@@ -237,7 +226,7 @@ fn delete_db_and_sidecars(db_path: &std::path::Path) {
 }
 
 /// R10 (MUST, N4): after the wipe-on-logout teardown NOTHING that was seeded
-/// into the six sync/relay-state tables remains decryptable at rest.
+/// into the five sync/relay-state tables remains decryptable at rest.
 ///
 /// Exercises BOTH halves of the real logout wipe against a REAL `SQLCipher`
 /// `circles.db`:
@@ -265,7 +254,7 @@ fn wiped_sync_state_leaves_nothing_decryptable_at_rest() {
 
     let wrapper_id = EventId::from_byte_array(NEEDLE_WRAPPER_ID);
 
-    // --- Seed all six tables (verified round-trip), then apply the storage reset. ---
+    // --- Seed all five tables (verified round-trip), then apply the storage reset. ---
     {
         let storage = CircleStorage::new(&db_path, Some(hex_key)).expect("open encrypted db");
         seed_and_verify_roundtrip(&storage, now);
@@ -312,7 +301,7 @@ fn wiped_sync_state_leaves_nothing_decryptable_at_rest() {
 
     // (ii) Re-open at the SAME path with the RETAINED key. The delete left a clean
     // slate, so a fresh (empty) DB is minted and NONE of the previously seeded,
-    // once-decryptable rows survive — spanning ALL six tables.
+    // once-decryptable rows survive — spanning ALL five tables.
     let reopened =
         CircleStorage::new(&db_path, Some(hex_key)).expect("re-open mints a fresh empty db");
     assert_eq!(
