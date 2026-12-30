@@ -3,13 +3,9 @@
 //!
 //! Most are reasoned defaults. A few carry LATENCY figures from M11's P-15
 //! propagation probe (2026-07-11), and those are **HISTORICAL**: the two suites
-//! that produced them — `tests/settle_window_tuning_test.rs` and
-//! `tests/settle_window_real_relay_test.rs` — are `DELETED-WITH-SUBJECT`
-//! tombstones under Dark Matter (DM-5a), so nothing in this tree reproduces
-//! them and no CI lane re-measures them. This header said "not yet empirically
-//! measured" while the body below said "measured 2026-07-11"; both readings
-//! were wrong, and the honest one is that the numbers were real when taken and
-//! have had no instrument behind them since.
+//! that produced them are DELETED, so nothing in this tree reproduces them and
+//! no CI lane re-measures them. The numbers were real when taken and have had
+//! no instrument behind them since.
 
 /// Capacity of the internal `LiveSyncEvent` broadcast bus.
 ///
@@ -73,12 +69,9 @@ pub const POOL_NOTIF_CAP: usize = 8192;
 ///
 /// # HISTORICAL propagation figures (P-15 / A6) — why `8` was defensible
 ///
-/// **Both instruments below are gone.** `tests/settle_window_tuning_test.rs` and
-/// `tests/settle_window_real_relay_test.rs` are `DELETED-WITH-SUBJECT`
-/// tombstones (Dark Matter, DM-5a) — 13- and 23-line headers, no probe, no
-/// assertions. Nothing in this tree reproduces the percentiles below and no CI
-/// lane re-measures them, so they are a record of a run on 2026-07-11 and not a
-/// property this repo still checks. They are kept because they are the only
+/// **Both instruments below are DELETED.** Nothing in this tree reproduces the
+/// percentiles below and no CI lane re-measures them, so they are a record of a
+/// run on 2026-07-11 and not a property this repo still checks. They are kept because they are the only
 /// evidence the value was ever sized against a relay; do not restate them
 /// anywhere as current.
 ///
@@ -316,10 +309,9 @@ pub const SUB_ID_PREFIX_BYTES: usize = 8;
 ///
 /// HISTORICAL context (I-P4-1): a host-local `strfry` answered a group REQ's
 /// `EOSE` in ~100 ms when the P-15 probe was run on 2026-07-11, so this bound is
-/// expected never to bind on a healthy relay. That probe lived in
-/// `tests/settle_window_real_relay_test.rs`, which is now a
-/// `DELETED-WITH-SUBJECT` tombstone (Dark Matter, DM-5a) — the figure is a
-/// record, not something the tree re-checks, and it is the SAME sample the
+/// expected never to bind on a healthy relay. That probe is DELETED — the
+/// figure is a record, not something the tree re-checks, and it is the SAME
+/// sample the
 /// [`COMMIT_SETTLE_WINDOW_SECS`] doc quotes rather than a second observation.
 pub const BURST_BACKLOG_WAIT_SECS: u64 = 5;
 
