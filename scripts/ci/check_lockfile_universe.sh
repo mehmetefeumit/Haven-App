@@ -21,7 +21,8 @@
 #      async-utility HAVEN_ASYNC_UTILITY_SOURCE;
 #   4. libsqlite3-sys is present in all three with HAVEN_LIBSQLITE3_VERSION and
 #      HAVEN_LIBSQLITE3_SOURCE;
-#   5. no root resolves anything from a git source other than those five.
+#   5. no root resolves anything from a git source other than those five and
+#      HAVEN_HAX_SOURCE, the hax commit the `hax-lib-macros` patch names.
 # The pins live in scripts/ci/mdk_pins.env. A path dependency has no `source`
 # line and is recorded as `path`. Which crates must be PRESENT is
 # check_mdk_supply_chain.sh's question, not this one's.
@@ -55,7 +56,7 @@ readonly MDK_REPO_PREFIX='git+https://github.com/marmot-protocol/mdk'
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=23
+readonly SELF_TEST_FIXTURES=24
 
 log() {
   printf '\033[1;34m[check_lockfile_universe]\033[0m %s\n' "$*"
@@ -147,7 +148,7 @@ run_check() {
     done <<<"$(entries "${f}" async-utility)"
     while IFS=$'\t' read -r crate _ want; do
       case "${want}" in
-        "${HAVEN_MDK_SOURCE}"|"${HAVEN_OPENMLS_SOURCE}"|"${HAVEN_NOSTR_SOURCE}"|"${HAVEN_ASYNC_UTILITY_SOURCE}"|"${HAVEN_LIBSQLITE3_SOURCE}") ;;
+        "${HAVEN_MDK_SOURCE}"|"${HAVEN_OPENMLS_SOURCE}"|"${HAVEN_NOSTR_SOURCE}"|"${HAVEN_ASYNC_UTILITY_SOURCE}"|"${HAVEN_LIBSQLITE3_SOURCE}"|"${HAVEN_HAX_SOURCE}") ;;
         *) violations+=("${root}: ${crate} resolves from git source '${want}', which scripts/ci/mdk_pins.env does not pin") ;;
       esac
     done < <(awk -F'\t' 'index($3, "git+") == 1' "${f}")
@@ -182,6 +183,7 @@ self_test() {
   local SQLC='git+https://github.com/rusqlite/rusqlite.git?rev=0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58#0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58'
   local NOSTR='git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8'
   local ASYNC='git+https://github.com/yukibtc/async-utility?rev=b323ae0c1c1424b78bf8bb8832b95e86771f1dee#b323ae0c1c1424b78bf8bb8832b95e86771f1dee'
+  local HAX='git+https://github.com/cryspen/hax.git?rev=8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7#8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7'
   mdk() { printf '%s?rev=%s#%s' "${MDK_REPO_PREFIX}" "$1" "$1"; }
 
   # _lock <file> <name|version|source>... — `path` writes no source line.
@@ -197,8 +199,8 @@ self_test() {
   }
   _pins() { # <tree> <mdk-rev> <openmls-source> <sqlite-source> <sqlite-version> <nostr-source> <async-utility-source>
     mkdir -p "$1/scripts/ci"
-    printf 'HAVEN_MDK_REV=%s\nHAVEN_MDK_SOURCE="%s?rev=${HAVEN_MDK_REV}#${HAVEN_MDK_REV}"\nHAVEN_OPENMLS_SOURCE="%s"\nHAVEN_LIBSQLITE3_SOURCE="%s"\nHAVEN_LIBSQLITE3_VERSION=%s\nHAVEN_NOSTR_SOURCE="%s"\nHAVEN_ASYNC_UTILITY_SOURCE="%s"\n' \
-      "$2" "${MDK_REPO_PREFIX}" "$3" "$4" "$5" "$6" "$7" >"$1/scripts/ci/mdk_pins.env"
+    printf 'HAVEN_MDK_REV=%s\nHAVEN_MDK_SOURCE="%s?rev=${HAVEN_MDK_REV}#${HAVEN_MDK_REV}"\nHAVEN_OPENMLS_SOURCE="%s"\nHAVEN_LIBSQLITE3_SOURCE="%s"\nHAVEN_LIBSQLITE3_VERSION=%s\nHAVEN_NOSTR_SOURCE="%s"\nHAVEN_ASYNC_UTILITY_SOURCE="%s"\nHAVEN_HAX_SOURCE="%s"\n' \
+      "$2" "${MDK_REPO_PREFIX}" "$3" "$4" "$5" "$6" "$7" "${HAX}" >"$1/scripts/ci/mdk_pins.env"
   }
   # A tree whose three roots all resolve <specs>, pinned to <pins...>.
   _tree() { # <tree> <mdk-rev> <openmls-source> <sqlite-source> <sqlite-version> <nostr-source> <async-utility-source> -- <spec>...
@@ -213,7 +215,8 @@ self_test() {
                   "libsqlite3-sys|0.30.1|${REG}" "nostr|0.44.7|${REG}" "serde|1.0.228|${REG}")
   local -a GIT=("haven-core|0.1.0|path" "marmot-session|0.24.0|$(mdk "${R1}")" "cgka-engine|0.24.0|$(mdk "${R1}")"
                 "marmot-forensics|0.24.0|$(mdk "${R1}")" "openmls|0.10.0-rc.1|${OMLS}" "openmls_traits|0.7.0-rc.1|${OMLS}"
-                "libsqlite3-sys|0.39.1|${SQLC}" "nostr|0.45.7|${NOSTR}" "async-utility|0.3.2|${ASYNC}")
+                "libsqlite3-sys|0.39.1|${SQLC}" "nostr|0.45.7|${NOSTR}" "async-utility|0.3.2|${ASYNC}"
+                "hax-lib-macros|0.3.7|${HAX}")
   local -a PLAIN_PINS=("${R0}" "${REG}" "${REG}" 0.30.1 "${REG}" "${REG}") GIT_PINS=("${R1}" "${OMLS}" "${SQLC}" 0.39.1 "${NOSTR}" "${ASYNC}")
 
   _case() { # _case <label> <want-rc> <tree>
@@ -237,7 +240,7 @@ self_test() {
   _case "a registry-pinned shape passes under its pins" 0 "${t}"
 
   t="${tmp}/bump"; _tree "${t}" "${GIT_PINS[@]}" -- "${GIT[@]}"
-  _case "the v0.24.0 shape (git openmls, nostr and async-utility, patched libsqlite3-sys) passes under its pins" 0 "${t}"
+  _case "the v0.24.0 shape (git openmls, nostr and async-utility, patched libsqlite3-sys and hax-lib-macros) passes under its pins" 0 "${t}"
 
   t="${tmp}/a"; _tree "${t}" "${GIT_PINS[@]}" -- "${GIT[@]}"
   _swap "${t}" tooling/soak openmls "${REG}"
@@ -311,9 +314,15 @@ self_test() {
 
   t="${tmp}/unpinned-git"; _tree "${t}" "${GIT_PINS[@]}" -- "${GIT[@]}"
   for r in "${CORE}" "${DEPENDENT_ROOTS[@]}"; do
-    _lock "${t}/${r}/Cargo.lock" "${GIT[@]}" "hax-lib-macros|0.3.7|git+https://github.com/cryspen/hax.git?rev=8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7#8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7"
+    _lock "${t}/${r}/Cargo.lock" "${GIT[@]}" "unpinned|1.0.0|git+https://github.com/someone/unpinned?rev=0000000#0000000"
   done
   _case "a crate from a git source no pin names fails in every root alike" 1 "${t}"
+
+  t="${tmp}/hax-rev"; _tree "${t}" "${GIT_PINS[@]}" -- "${GIT[@]}"
+  for r in "${CORE}" "${DEPENDENT_ROOTS[@]}"; do
+    _swap "${t}" "${r}" hax-lib-macros 'git+https://github.com/cryspen/hax.git?rev=0000000#0000000'
+  done
+  _case "hax-lib-macros from the hax repository off the pinned commit fails in every root alike" 1 "${t}"
 
   t="${tmp}/outside-u"; _tree "${t}" "${PLAIN_PINS[@]}" -- "${PLAIN[@]}"
   _lock "${t}/tooling/soak/Cargo.lock" "${PLAIN[@]:0:8}" "serde|1.0.219|${REG}"
