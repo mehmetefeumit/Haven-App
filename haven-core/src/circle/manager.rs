@@ -27411,10 +27411,7 @@ mod tests {
             ),
             (
                 "braces in literals do not end a test module early",
-                format!(
-                    "#[cfg(test)]\nmod tests {{\n    const A: &str = \"}}\";\n    const B: char = '}}';\n    \
-                     const C: &str = r#\"say \"}}\" here\"#;\n    fn t() {{ {open} }}\n}}\nfn a() {{ {open} }}"
-                ),
+                format!("#[cfg(test)]\nmod tests {{\n    const A: &str = \"}}\";\n    const B: char = '}}';\n    const C: &str = r#\"say \"}}\" here\"#;\n    fn t() {{ {open} }}\n}}\nfn a() {{ {open} }}"),
                 1,
             ),
             ("a commented-out open", format!("// {open}\n/* {open} */"), 0),
