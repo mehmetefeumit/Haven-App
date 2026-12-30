@@ -42,8 +42,7 @@
 
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LITERAL_FREE="$(cat "${HERE}/lib/literal_free.awk")"
-readonly HERE LITERAL_FREE
+readonly HERE
 # shellcheck source=scripts/ci/lib/rust_view.sh
 . "${HERE}/lib/rust_view.sh"
 
@@ -68,7 +67,7 @@ readonly PLANE_CALLERS=(
   "haven-core/src/relay/live_sync/processor.rs:drain_convergence"
   "haven-core/src/relay/live_sync/processor.rs:drive_circles"
 )
-readonly SELF_TEST_FIXTURES=30
+readonly SELF_TEST_FIXTURES=46
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -239,6 +238,15 @@ mod tests {
     'async fn tick() { ReceiveState::advance(&state, rx).await; }'
   UNCALLED="${PLANE_CALLERS[4]}" \
     _case "a listed function that no longer advances FAILS" "1:[4]" "${host}" "${receive}"
+  local shape text
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "an advance ${shape%%|*} FAILS" "1:[4]" "${host}" "${receive}" "${catchup}" "${text//@/"state.advance(rx)"}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "an advance ${shape%%|*} passes" 0 "${host}" "${receive}" "${catchup}" "${text//@/"state.advance(rx)"}"
+  done
   # The view: each source, and how many calls a guard must see in it.
   _view() { # _view <label> <want count or rc:2> <source> [root text]
     local t="${tmp}/view${checked}" got view rc=0
@@ -291,10 +299,12 @@ mod x;'
   _view "another cfg leaves an item in" 1 \
     '#[cfg(not(test))]
 fn a() { x.go(); }'
-  _view "a string left open over lines, a brace in it, cannot be judged" rc:2 \
-    'const A: &str = "{
-    ";
-fn a() { x.go(); }'
+  _view "a file declared for tests on the attribute's line is left out alone" 1 \
+    'fn a() { x.go(); }' '#[cfg(test)] mod t;
+mod x;'
+  _view "a brace left open cannot be judged" rc:2 'fn a() { x.go();'
+  _view "a comment left open cannot be judged" rc:2 'fn a() { x.go(); }
+/* why'
   local rc=0
   rust_tree_view "${tmp}/none" src >/dev/null 2>&1 || rc=$?
   _verdict "view: a tree with no Rust cannot be judged" 2 "${rc}"

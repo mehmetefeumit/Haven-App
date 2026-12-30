@@ -76,7 +76,8 @@
 #   3. `MarmotAppEvent`, the one type an inner rumor is built as, is built once
 #      in the shipped Rust of the three source trees, by `::new` in
 #      `seal_location_driven` (haven-core/src/circle/manager.rs), at
-#      `u64::from(KIND_LOCATION_UPDATE)` and with an empty tag vector. A tag
+#      `u64::from(KIND_LOCATION_UPDATE)` and with an empty tag vector, and is
+#      never given another name (`as`, a `type`). A tag
 #      would be a second discriminator every other member's client could render.
 #      The receive gate, `inner_location_content`
 #      (haven-core/src/nostr/mls/receive.rs), returns nothing for a payload
@@ -105,9 +106,8 @@
 # built.
 #
 # Production Rust means, for checks 1, 2 and 4-6, `haven-core/src` + `haven/rust_builder/src` with
-# `#[cfg(test)]` module bodies brace-walked out and `frb_generated` excluded —
-# deliberately the same view `check_privacy_invariants.sh` rule 13 takes, so the
-# two guards cannot disagree about what ships. Test fixtures build decoy kinds
+# `#[cfg(test)]` module bodies brace-walked out, by the walk
+# `check_privacy_invariants.sh` rule 13 takes, and `frb_generated` excluded. Test fixtures build decoy kinds
 # on purpose and are not findings. Check 3 reads the stricter view of
 # scripts/ci/lib/rust_view.sh, which leaves out `test-utils` items as well.
 #
@@ -124,8 +124,6 @@
 #   2  the guard itself is broken or misconfigured
 
 set -Eeuo pipefail
-LITERAL_FREE="$(cat "$(dirname "${BASH_SOURCE[0]}")/lib/literal_free.awk")"
-readonly LITERAL_FREE
 # shellcheck source=scripts/ci/lib/rust_view.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/rust_view.sh"
 
@@ -181,22 +179,21 @@ reserved_alternation() {
 
 # ---------------------------------------------------------------------------
 # Production Rust, one file at a time: `#[cfg(test)]` module bodies removed and
-# whole-line comments dropped, printed as `<line-no>:<text>`.
+# comments and literals dropped, printed as `<line-no>:<text>`.
 #
-# The brace walk is lifted from `check_privacy_invariants.sh`'s kind extractor
-# on purpose — a second, subtly different notion of "production" is a second
-# guard that can be argued with.
+# The brace walk is `check_privacy_invariants.sh`'s kind extractor's; what is
+# code on a line is lib/rust_view.sh's `rust_code`.
 # ---------------------------------------------------------------------------
 prod_view() { # prod_view <file>
-  awk "${LITERAL_FREE}"'
+  awk "${RUST_CODE}"'
     { L[NR] = $0 }
     END {
       depth = 0; intest = 0; pending = 0; testdepth = 0
       for (j = 1; j <= NR; j++) {
         t = L[j]
         if (!intest && t ~ /#\[[[:space:]]*cfg\(test\)/) pending = 1
-        lfree = literal_free(t); tmp = lfree; o = gsub(/[{]/, "", tmp)
-        tmp = lfree; c = gsub(/[}]/, "", tmp)
+        code = rust_code(t); tmp = code; o = gsub(/[{]/, "", tmp)
+        tmp = code; c = gsub(/[}]/, "", tmp)
         if (!intest && pending && o > 0 && t ~ /(^|[^A-Za-z0-9_])mod([^A-Za-z0-9_]|$)/) {
           intest = 1; testdepth = depth; pending = 0
         }
@@ -204,8 +201,8 @@ prod_view() { # prod_view <file>
         depth += o - c
         if (intest && depth <= testdepth) intest = 0
         if (skipline) continue
-        if (t ~ /^[[:space:]]*(\/\/|\*|\/\*)/) continue
-        printf "%d:%s\n", j, t
+        if (code ~ /^[[:space:]]*$/) continue
+        printf "%d:%s\n", j, code
       }
     }
   ' "$1"
@@ -379,10 +376,16 @@ circle: at kind 9, MDK's chat message, as a chat bubble full of coordinates."
     fail_msg "[3] the shipped Rust could not be read, so neither the rumor nor its gate was found."
     fail=1
   else
-    sites="$(view_sites "${view}" '(^|[^A-Za-z0-9_])MarmotAppEvent(::|[[:space:]]*[{])')"
+    sites="$(view_sites "${view}" '(^|[^A-Za-z0-9_])MarmotAppEvent(>?::|[[:space:]]*[{])')"
     if [[ "${sites}" != "${SEND_RS}:seal_location_driven" ]]; then
       fail_msg "[3] an inner rumor is built at [${sites//$'\n'/; }], expected exactly once, in \
 \`seal_location_driven\` (${SEND_RS}): what another builds is pinned by nothing."
+      fail=1
+    fi
+    sites="$(view_sites "${view}" '(^|[^A-Za-z0-9_])(MarmotAppEvent[[:space:]]+as|type .*=.*[^A-Za-z0-9_]MarmotAppEvent)([^A-Za-z0-9_]|$)' | cut -d: -f1)"
+    if [[ -n "${sites}" ]]; then
+      fail_msg "[3] \`MarmotAppEvent\` is given another name in [${sites//$'\n'/; }]: a rumor built \
+under it is seen by nothing here."
       fail=1
     fi
     body="$(shipped_fn "${view}" "${root}" "${SEND_RS}" seal_location_driven)"
@@ -400,9 +403,9 @@ payload whose kind is not ${KIND_CONST} before it reads the content: another cli
 would be read as a location."
       fail=1
     fi
-    sites="$(awk -F'\t' '$4 ~ /[.]get[(][)]/ { print $1 "\t" $2 "\t" $3 }' <<<"${view}" \
+    sites="$(awk -F'\t' '$4 ~ /[.]get[(][)]|[A-Za-z0-9_)\]?]\[\]/ { print $1 "\t" $2 "\t" $3 }' <<<"${view}" \
       | while IFS=$'\t' read -r f line fn; do
-          sed -n "${line}p" "${root}/${f}" | grep -F '.get("content")' >/dev/null && printf '%s:%s\n' "${f}" "${fn}"
+          sed -n "${line}p" "${root}/${f}" | grep -E '(\.get\(|\[)"content"[])]' >/dev/null && printf '%s:%s\n' "${f}" "${fn}"
         done || true)"
     if [[ "${sites}" != "${RECEIVE_RS}:inner_location_content" ]]; then
       fail_msg "[3] a payload's \`content\` is read at [${sites//$'\n'/; }], expected only behind \
@@ -629,9 +632,33 @@ pub const KIND_LOCATION_UPDATE: u16 = 25442;' "${good_send}"
   _case "a payload read past the gate FAILS" 1 "[3]" "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub fn peek(v: &Value) -> Option<&Value> { v.get("content") }'
+  _case "a payload indexed past the gate FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    'haven/rust_builder/src/api.rs' 'pub fn peek(v: &Value) -> &Value { &v["content"] }'
+  local other
+  for other in 'use cgka_traits::app_event::MarmotAppEvent as Rumor;' \
+    'use cgka_traits::app_event::{MarmotAppEvent as Rumor, MARMOT_APP_EVENT_KIND_CHAT};' \
+    'pub use cgka_traits::app_event::MarmotAppEvent as Rumor;' \
+    'type Rumor = cgka_traits::app_event::MarmotAppEvent;'; do
+    _case "${other} FAILS" 1 "another name" "${good_event}" "${good_send}" \
+      'haven/rust_builder/src/api.rs' "${other}
+pub fn ping() { Rumor::new(pk, now, 9, vec![], content); }"
+  done
+  _case "a second rumor under a glob import FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    'haven/rust_builder/src/api.rs' 'use cgka_traits::app_event::*;
+pub fn ping() { MarmotAppEvent::new(pk, now, 9, vec![], content); }'
+  local shape text
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a second rumor ${shape%%|*} FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+      'haven/rust_builder/src/api.rs' "${text//@/"MarmotAppEvent::new(k, 0, 9, vec![], c)"}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a second rumor ${shape%%|*} passes" 0 "" "${good_event}" "${good_send}" \
+      'haven/rust_builder/src/api.rs' "${text//@/"MarmotAppEvent::new(k, 0, 9, vec![], c)"}"
+  done
   _case "Rust that cannot be read FAILS" 1 "[3]" "${good_event}" "${good_send}" \
-    'haven/rust_builder/src/api.rs' 'const A: &str = "{
-";'
+    'haven/rust_builder/src/api.rs' 'const A: &str = "{;'
 
   # Check 4 over the WHOLE production tree, not just the send path:
   #           a reserved literal in either construction shape, in a file this
@@ -640,6 +667,16 @@ pub const KIND_LOCATION_UPDATE: u16 = 25442;' "${good_send}"
     "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub fn probe() -> Filter { Filter::new().kind(Kind::Custom(1200)) }'
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a reserved literal ${shape%%|*} FAILS" 1 "[4]" "${good_event}" "${good_send}" \
+      'haven/rust_builder/src/api.rs' "${text//@/"Kind::Custom(9)"}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a reserved literal ${shape%%|*} passes" 0 "" "${good_event}" "${good_send}" \
+      'haven/rust_builder/src/api.rs' "${text//@/"Kind::Custom(9)"}"
+  done
   _case "a reserved kind via .into() elsewhere in production FAILS" 1 "[4]" \
     "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \

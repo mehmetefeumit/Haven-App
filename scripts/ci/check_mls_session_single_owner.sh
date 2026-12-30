@@ -52,7 +52,8 @@
 #      claims the database in `LIVE_SESSIONS` before anything is read. In
 #      haven-core, haven/rust_builder and tooling/soak, tests and examples
 #      included, `SessionHost::open…` is named only in the files of RUST_DOORS,
-#      and each of them still names it; `AccountDeviceSession::` is named
+#      and each of them still names it; in shipped Rust it is named once, in
+#      `CircleManager::new` (RUST_SHIPPED_DOOR); `AccountDeviceSession::` is named
 #      nowhere, and MDK's runtime is built once, in `build_runtime`
 #      (haven-core/src/nostr/mls/open.rs). The names are matched as spelled:
 #      renaming either type on import is refused too.
@@ -82,8 +83,6 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
-LITERAL_FREE="$(cat scripts/ci/lib/literal_free.awk)"
-readonly LITERAL_FREE
 # shellcheck source=scripts/ci/lib/rust_view.sh
 . scripts/ci/lib/rust_view.sh
 
@@ -92,6 +91,8 @@ readonly FGS_OWNER='haven/lib/src/services/background_location_task.dart'
 readonly WORKER_OWNER='haven/lib/src/services/background_catchup_worker.dart'
 readonly RUST_ROOTS=(haven-core haven/rust_builder tooling/soak)
 readonly RUST_BUILD_RUNTIME='haven-core/src/nostr/mls/open.rs:build_runtime'
+# The one open the app ships; the other listed files open in test code.
+readonly RUST_SHIPPED_DOOR='haven-core/src/circle/manager.rs:new'
 readonly RUST_DOORS=(
   haven-core/src/circle/manager.rs
   haven-core/src/nostr/mls/context.rs
@@ -103,7 +104,7 @@ readonly RUST_DOORS=(
   haven-core/tests/shipped_open_reports_progress.rs
   haven-core/tests/sqlcipher_first_use_gate.rs
 )
-readonly SELF_TEST_FIXTURES=22
+readonly SELF_TEST_FIXTURES=41
 status=0
 broken=0
 
@@ -167,8 +168,8 @@ all_rust_code() { # <root>
   for dir in "${RUST_ROOTS[@]}"; do
     [[ -d "$1/${dir}" ]] || continue
     while IFS= read -r f; do
-      awk -v rel="${f}" "${LITERAL_FREE}"'
-        !/^[[:space:]]*(\/\/|\*|\/\*)/ { print rel "\t" literal_free($0) }' "$1/${f}"
+      awk -v rel="${f}" "${RUST_CODE}"' { print rel "\t" rust_code($0) }
+        END { if (closer != "" || blocks) exit 2 }' "$1/${f}" || return 2
     done < <(cd "$1" && find "${dir}" -name '*.rs' ! -name 'frb_generated*.rs' \
       -not -path '*/target/*' | sort)
   done
@@ -176,7 +177,7 @@ all_rust_code() { # <root>
 
 check_rust_door() { # <root>
   local root="$1" code view doors rest name rc=0
-  code="$(all_rust_code "${root}")"
+  code="$(all_rust_code "${root}")" || return 2
   view="$(rust_tree_view "${root}" haven-core/src haven/rust_builder/src tooling/soak/src)" \
     || return 2
 
@@ -189,6 +190,12 @@ check_rust_door() { # <root>
     echo "open (Security Rule 14)."
     rc=1
   fi
+  rest="$(view_sites "${view}" '(^|[^A-Za-z0-9_])SessionHost::open')"
+  if [[ "${rest}" != "${RUST_SHIPPED_DOOR}" ]]; then
+    echo "ERROR: shipped Rust opens a session at [${rest//$'\n'/; }], expected exactly once, in"
+    echo "${RUST_SHIPPED_DOOR}."
+    rc=1
+  fi
   rest="$(awk -F'\t' '$2 ~ /AccountDeviceSession::|(SessionHost|AccountDeviceRuntime|AccountDeviceSession) as / \
       { print "    " $1 }' <<<"${code}" | sort -u)"
   if [[ -n "${rest}" ]]; then
@@ -196,7 +203,7 @@ check_rust_door() { # <root>
     echo "${rest}"
     rc=1
   fi
-  rest="$(view_sites "${view}" 'AccountDeviceRuntime(::<.*>)?::|(^|[^A-Za-z0-9_:])Runtime::(new|open)')"
+  rest="$(view_sites "${view}" 'AccountDeviceRuntime((::)?<.*>)?>?::|(^|[^A-Za-z0-9_])Runtime::open|(^|[^A-Za-z0-9_:])Runtime::new')"
   if [[ "${rest}" != "${RUST_BUILD_RUNTIME}" ]]; then
     echo "ERROR: MDK's runtime is built at [${rest//$'\n'/; }], expected exactly once, in"
     echo "${RUST_BUILD_RUNTIME}."
@@ -267,7 +274,11 @@ void e() { circleManager.dispose(); }'
     for f in "${RUST_DOORS[@]}"; do
       [[ "${f}" == "${WITHOUT:-}" ]] && continue
       mkdir -p "${root}/$(dirname "${f}")"
-      printf 'fn door() { SessionHost::open_for_test(o); }\n' >>"${root}/${f}"
+      if [[ "${f}" == "${RUST_SHIPPED_DOOR%%:*}" ]]; then
+        printf 'fn new() { SessionHost::open(o); }\n' >>"${root}/${f}"
+      else
+        printf '#[cfg(test)]\nfn door() { SessionHost::open_for_test(o); }\n' >>"${root}/${f}"
+      fi
     done
     printf 'fn build_runtime() { let r: Runtime = AccountDeviceRuntime::open(c, f); }\n' \
       >>"${root}/${RUST_BUILD_RUNTIME%%:*}"
@@ -288,12 +299,20 @@ void e() { circleManager.dispose(); }'
   rust_is 1 'a tenth door in a test' haven-core/tests/new_e2e.rs 'fn f() { SessionHost::open_unencrypted(d); }'
   rust_is 1 'a tenth door in the rig' tooling/soak/src/rig.rs 'fn f() { SessionHost::open_for_test(o); }'
   WITHOUT="${RUST_DOORS[4]}" rust_is 1 'a listed file that opens nothing'
+  rust_is 1 'a second shipped open in a listed file' haven-core/src/relay/catchup.rs \
+    'fn f() { SessionHost::open(o); }'
+  rust_is 1 'a second shipped open beside the first' "${RUST_SHIPPED_DOOR%%:*}" \
+    'fn f() { SessionHost::open(o); }'
   rust_is 1 'the host renamed on import' "${bridge}" 'use haven_core::SessionHost as H;'
   rust_is 1 "MDK's session opened directly, in a test" haven-core/tests/new_e2e.rs \
     'fn f() { AccountDeviceSession::open(c); }'
   rust_is 1 'a second runtime' "${bridge}" 'fn f() { AccountDeviceRuntime::new(s, a, r, k); }'
   rust_is 1 'a second runtime through the alias' haven-core/src/nostr/mls/host.rs \
     'fn f() { Runtime::open(c, f); }'
+  rust_is 1 'a second runtime through a path to the alias' "${bridge}" \
+    'fn f() { super::host::Runtime::open(c, f); }'
+  rust_is 1 'a second runtime in angle brackets' "${bridge}" \
+    'fn f() { <AccountDeviceRuntime<A, B, C>>::open(c, f); }'
   rust_is 0 'a comment, a string and a tokio runtime are no door' "${bridge}" \
     '// SessionHost::open( is the host'"'"'s.
 fn f() { let s = "SessionHost::open("; tokio::runtime::Runtime::new(); }'
@@ -304,8 +323,20 @@ mod tests { fn t() { c.defer_group_hydration(); } }'
   rust_is 1 'recovery prepared' "${bridge}" 'fn f() { rt.prepare_group_recovery(); }'
   rust_is 1 'recovery prepared, holding' "${bridge}" 'fn f() { rt.prepare_group_recovery_holding(&[]); }'
   rust_is 1 'a rejoin retried' "${bridge}" 'fn f() { AccountDeviceRuntime::retry_group_rejoin(rt, g); }'
-  rust_is 2 'Rust that cannot be read' "${bridge}" 'const A: &str = "{
-";'
+  local shape text
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    text="${shape#*|}"
+    rust_is 1 "recovery advanced ${shape%%|*}" "${bridge}" "${text//@/"rt.advance_group_recovery(&[])"}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    text="${shape#*|}"
+    rust_is 0 "recovery advanced ${shape%%|*}" "${bridge}" "${text//@/"rt.advance_group_recovery(&[])"}"
+  done
+  rust_is 1 'a door in a test, assigned through a reference' haven-core/tests/new_e2e.rs \
+    'fn f() {
+    *out = SessionHost::open_for_test(o);
+}'
+  rust_is 2 'Rust that cannot be read' "${bridge}" 'const A: &str = "{;'
 
   if (( checked != SELF_TEST_FIXTURES )); then
     echo "self-test: ran ${checked} fixture(s), expected exactly ${SELF_TEST_FIXTURES}." >&2

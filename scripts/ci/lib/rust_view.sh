@@ -1,5 +1,5 @@
 # The shipped Rust of the source trees, as lines a guard can match a symbol in.
-# Sourced, never run; needs LITERAL_FREE (lib/literal_free.awk) read first.
+# Sourced, never run.
 #
 #   rust_tree_view <root> <dir>...   prints
 #       <file><TAB><line><TAB><enclosing fn><TAB><code>
@@ -9,48 +9,157 @@
 #     whole file of a `mod x;` so gated; `frb_generated*.rs` excluded.
 #     Returns 2, naming the file, when a file's braces do not balance: the
 #     walk lost its place there, and what follows could be read as either.
+#     So too when a file ends inside a literal or a block comment.
 #
 #   view_sites <view> <regex>        prints `<file>:<fn>`, one line per match;
 #     a function's own name in its signature is not one.
+#
+#   RUST_CODE                        awk: `rust_code(line)`, called on every
+#     line of one file in order, is the line without its comments and the
+#     contents of its literals, those that began on an earlier line included.
+#     `closer` or `blocks` still set after the last line: the file was misread.
+#     Nothing else is dropped, whatever the line starts with.
+#
+#   SHIPPED_SHAPES, NO_CODE_SHAPES   `<label>|<Rust>` with `@` where a call
+#     goes, for the self-tests of the guards that read this view: the call is
+#     code in every one of the first, in none of the second.
+RUST_CODE="$(cat <<'AWK'
+function rust_code(t,    out, n, i, c, two) {
+  out = ""; n = length(t)
+  for (i = 1; i <= n; i++) {
+    c = substr(t, i, 1); two = substr(t, i, 2)
+    if (blocks) {
+      if (two == "*/") { blocks--; i++; if (!blocks) out = out " " }
+      else if (two == "/*") { blocks++; i++ }
+    } else if (closer != "") {
+      if (!raw && c == "\\") i++
+      else if (substr(t, i, length(closer)) == closer) { i += length(closer) - 1; closer = "" }
+    } else if (two == "//") {
+      break
+    } else if (two == "/*") {
+      blocks = 1; i++
+    } else if (c == "\"") {
+      closer = "\""
+      raw = match(out, /(^|[^A-Za-z0-9_])[bc]?r#*$/)
+      if (raw && match(out, /#+$/)) closer = "\"" substr(out, RSTART)
+    } else if (c == "'" && match(substr(t, i), /^'([^\\']|\\(x..|u[{][^}]*[}]|.))'/)) {
+      i += RLENGTH - 1
+    } else {
+      out = out c
+    }
+  }
+  return out
+}
+AWK
+)"
+readonly RUST_CODE
+# shellcheck disable=SC2034
+readonly SHIPPED_SHAPES=(
+  'assigned through a reference|fn undo(out: &mut R) {
+    *out = @;
+}'
+  'added through a reference|fn undo(out: &mut R) {
+    *out += @;
+}'
+  'assigned through two references|fn undo(out: &mut &mut R) {
+    **out = @;
+}'
+  'assigned into a guard|fn undo(&self) {
+    *self.f.lock() = @;
+}'
+  'multiplied|fn undo() -> u64 {
+    2
+        * @
+}'
+  'behind a comment on its line|fn undo() {
+    /* why */ @;
+}'
+  'behind the end of a comment|fn undo() {
+    /* why
+     */ @;
+}'
+  'between the end of a long string and another|fn undo() {
+    log("one
+        two", @, "three");
+}'
+  'behind a brace in a long string|const A: &str = "{
+";
+fn undo() {
+    @;
+}'
+  'behind a test-only last parameter|fn undo(
+    a: A,
+    #[cfg(test)]
+    b: B
+) {
+    @;
+}'
+  'behind a test-only item with an attribute on its line|#[cfg(test)]
+#[inline] fn t() {}
+fn undo() {
+    @;
+}'
+)
+# shellcheck disable=SC2034
+readonly NO_CODE_SHAPES=(
+  'in a block comment of every style|/* @
+ * @
+ *
+   @
+ @ */
+/** @
+*/
+fn undo() {}'
+  'in a comment inside a comment|/* /* why */
+ * @
+ */
+fn undo() {}'
+  'in a string over several lines|const A: &str = "one
+    @
+    * @";
+const B: &str = r#"one "
+    @"#;'
+)
 
 # _rust_view_file <path> <file, as printed>
 _rust_view_file() {
-  awk -v rel="$2" "${LITERAL_FREE}"'
+  awk -v rel="$2" "${RUST_CODE}"'
     { L[NR] = $0 }
     END {
       depth = 0; pending = 0; skipping = 0; itemdepth = 0; opened = 0; fn_name = ""
       for (j = 1; j <= NR; j++) {
         t = L[j]
-        lfree = literal_free(t); tmp = lfree; o = gsub(/[{]/, "", tmp)
-        tmp = lfree; c = gsub(/[}]/, "", tmp)
-        attr = (t ~ /^[[:space:]]*#\[cfg\(test\)\]/ \
+        code = rust_code(t); tmp = code; o = gsub(/[{]/, "", tmp)
+        tmp = code; c = gsub(/[}]/, "", tmp)
+        attr = code ~ /^[[:space:]]*#/ && (t ~ /^[[:space:]]*#\[cfg\(test\)\]/ \
           || t ~ /^[[:space:]]*#\[cfg\(any\(test, feature = "test-utils"\)\)\]/)
-        rest = t
-        # What stands on the attribute line itself is the gated item.
-        if (!skipping && attr) { pending = 1; sub(/^[[:space:]]*#\[cfg\([^\]]*\]/, "", rest) }
+        if (!skipping && attr) pending = 1
         if (pending && !skipping) {
-          if (rest ~ /^[[:space:]]*(#\[|\/\/|$)/) { depth += o - c; continue }
+          # What stands behind an attribute on its own line is the gated item.
+          rest = code
+          while (sub(/^[[:space:]]*#\[[^\]]*\]/, "", rest)) { }
+          if (rest ~ /^[[:space:]]*$/) { depth += o - c; continue }
           skipping = 1; itemdepth = depth; opened = 0; pending = 0; parens = 0
         }
         if (skipping) {
           depth += o - c
-          tmp = lfree; parens += gsub(/[(]/, "", tmp); tmp = lfree; parens -= gsub(/[)]/, "", tmp)
+          tmp = code; parens += gsub(/[(]/, "", tmp); tmp = code; parens -= gsub(/[)]/, "", tmp)
           if (o) opened = 1
           # An item with no body (a field, a `use`, a statement) ends at its
           # own `;` or `,`, not at one inside a signature still open; the
-          # last one of a block, at the brace that closes the block.
-          if (depth < itemdepth || (opened && depth <= itemdepth) \
-              || (!opened && parens <= 0 && lfree ~ /[;,][[:space:]]*$/)) skipping = 0
+          # last one of a block or of a parameter list, at what closes that.
+          if (depth < itemdepth || parens < 0 || (opened && depth <= itemdepth) \
+              || (!opened && parens <= 0 && code ~ /[;,][[:space:]]*$/)) skipping = 0
           continue
         }
         depth += o - c
-        if (t ~ /^[[:space:]]*(\/\/|\*|\/\*)/) continue
-        if (match(lfree, /(^|[^A-Za-z0-9_])fn [a-z_0-9]+/)) {
-          f = substr(lfree, RSTART, RLENGTH); sub(/^.*fn /, "", f); fn_name = f
+        if (code ~ /^[[:space:]]*$/) continue
+        if (match(code, /(^|[^A-Za-z0-9_])fn [a-z_0-9]+/)) {
+          f = substr(code, RSTART, RLENGTH); sub(/^.*fn /, "", f); fn_name = f
         }
-        printf "%s\t%d\t%s\t%s\n", rel, j, fn_name, lfree
+        printf "%s\t%d\t%s\t%s\n", rel, j, fn_name, code
       }
-      if (depth != 0 || skipping) exit 2
+      if (depth != 0 || skipping || closer != "" || blocks) exit 2
     }
   ' "$1"
 }
@@ -70,7 +179,9 @@ _rust_test_only_files() { # <root> <file>...
       if [[ "${kind}" == path ]]; then printf '%s\n' "${dir}/${name}"
       else printf '%s\n' "${kids}/${name}.rs" "${kids}/${name}/"; fi
     done < <(awk '
-      /^[[:space:]]*#\[cfg\((test|any\(test, feature = "test-utils"\))\)\]/ { gated = 1; path = ""; next }
+      /^[[:space:]]*#\[cfg\((test|any\(test, feature = "test-utils"\))\)\]/ {
+        gated = 1; path = ""; sub(/^[[:space:]]*#\[cfg\([^]]*\]/, "")
+      }
       gated && /^[[:space:]]*#\[path = "/ { split($0, q, "\""); path = q[2]; next }
       gated && /^[[:space:]]*(#\[|\/\/|$)/ { next }
       gated && /(^|[[:space:]])mod [a-z_0-9]+;/ {
@@ -102,7 +213,7 @@ rust_tree_view() { # <root> <dir>...
       [[ "${f}" == "${g}" || ( "${g}" == */ && "${f}" == "${g}"* ) ]] && continue 2
     done
     if ! _rust_view_file "${root}/${f}" "${f}"; then
-      echo "rust_view: the braces of ${f} do not balance as read, so what ships in it cannot be told" >&2
+      echo "rust_view: the braces of ${f} do not balance as read, or it ends inside a literal or a comment, so what ships in it cannot be told" >&2
       bad=2
     fi
   done

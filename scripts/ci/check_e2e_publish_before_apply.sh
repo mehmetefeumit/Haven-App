@@ -86,7 +86,8 @@
 #   3. In the shipped Rust of haven-core/src, haven/rust_builder/src and
 #      tooling/soak/src (scripts/ci/lib/rust_view.sh), in any spelling:
 #      - `session_mut`, `publish_not_delivered`, and every name that begins
-#        `confirm_published` or `publish_failed` appear nowhere;
+#        `confirm_published`, `publish_failed` or
+#        `confirm_host_change_without_publish` appear nowhere;
 #      - `confirm_commit_without_publish_with_audit_context` and
 #        `rollback_prepared_session_commit` are named once each, in
 #        `abandon_staged_removal` (haven-core/src/nostr/mls/host.rs);
@@ -120,14 +121,12 @@ readonly RECORD_WRITERS=(
   'haven-core/src/relay/fanout.rs:owe_now'
   'haven-core/src/relay/live_sync/processor.rs:wake_retained_sends'
 )
-LITERAL_FREE="$(cat "${REPO_ROOT}/scripts/ci/lib/literal_free.awk")"
-readonly LITERAL_FREE
 # shellcheck source=scripts/ci/lib/rust_view.sh
 . "${REPO_ROOT}/scripts/ci/lib/rust_view.sh"
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=37
+readonly SELF_TEST_FIXTURES=53
 
 log() {
   printf '\033[1;34m[check_e2e_publish_before_apply]\033[0m %s\n' "$*"
@@ -227,6 +226,7 @@ check_no_door_past_the_runtime() { # <root>
   for name in session_mut confirm_published publish_failed publish_not_delivered; do
     _doors "${name}" "" "the session behind MDK's runtime applies or rolls back what no relay answered for"
   done
+  _doors confirm_host_change_without_publish "" "it stages a commit no record holds"
   for name in confirm_commit_without_publish_with_audit_context rollback_prepared_session_commit; do
     _doors "${name}" "${ABANDON_REL}:abandon_staged_removal" \
       "a commit staged past every record is rolled back where it is staged"
@@ -318,11 +318,25 @@ self_test() {
   for call in 'rt.session_mut()' 's.confirm_published(p)' 's.confirm_published_fanout(p, f)' \
     's.confirm_published_fanout_and_retire(p, f)' 's.publish_failed(p)' 's.publish_failed_fanout(p, f)' \
     's.publish_not_delivered(p)' 'AccountDeviceSession::confirm_published(&mut s, p)' \
+    'rt.confirm_host_change_without_publish_with_audit_context(i, c)' \
+    'rt.confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(i, m, c)' \
     'rt.confirm_commit_without_publish_with_audit_context(i)' 'rt.rollback_prepared_session_commit(c)' \
     'rt.put_outbound_fanout(&row)' 'store.put_observed_outbound_fanout(&row)' 'store.put_transport_fanout(&row)'; do
     door="${tmp}/door${checked}"; _mk "${door}"
     printf 'async fn undo() { %s; }\n' "${call}" >> "${door}/${api}"
     _case "${call} in a new place fails" 1 check_no_door_past_the_runtime "${door}"
+  done
+
+  local shape text
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    door="${tmp}/door${checked}"; _mk "${door}"; text="${shape#*|}"
+    printf '%s\n' "${text//@/"s.publish_failed_fanout(p, f)"}" >> "${door}/${api}"
+    _case "a rollback ${shape%%|*} fails" 1 check_no_door_past_the_runtime "${door}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    door="${tmp}/door${checked}"; _mk "${door}"; text="${shape#*|}"
+    printf '%s\n' "${text//@/"s.publish_failed_fanout(p, f)"}" >> "${door}/${api}"
+    _case "a rollback ${shape%%|*} passes" 0 check_no_door_past_the_runtime "${door}"
   done
 
   local moved_site="${tmp}/moved-site"; _mk "${moved_site}"
@@ -336,7 +350,7 @@ self_test() {
   _case "a comment, a string and a test naming a door pass" 0 check_no_door_past_the_runtime "${quiet}"
 
   local unreadable="${tmp}/unreadable"; _mk "${unreadable}"
-  printf 'const A: &str = "{\n";\n' >> "${unreadable}/${api}"
+  printf 'const A: &str = "{;\n' >> "${unreadable}/${api}"
   _case "Rust that cannot be read fails" 1 check_no_door_past_the_runtime "${unreadable}"
 
   # The regressions, one per check.

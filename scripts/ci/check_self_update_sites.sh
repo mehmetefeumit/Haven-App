@@ -55,8 +55,7 @@
 
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LITERAL_FREE="$(cat "${HERE}/lib/literal_free.awk")"
-readonly HERE LITERAL_FREE
+readonly HERE
 # shellcheck source=scripts/ci/lib/rust_view.sh
 . "${HERE}/lib/rust_view.sh"
 
@@ -82,7 +81,7 @@ readonly UNTIMED=(
   "${MAINTENANCE}:run_spaced" "${MAINTENANCE}:start_post_join_grace"
   "${CIRCLE}:repair_epoch_rotation" "${BRIDGE}:repair_rotation_driven"
 )
-readonly SELF_TEST_FIXTURES=29
+readonly SELF_TEST_FIXTURES=43
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -345,8 +344,16 @@ mod tests {
   UNCALLED="${PASS_CALLERS[2]}" _case "a listed caller that runs no pass FAILS" "1:[8]"
   _case "a timer in the repair FAILS" "1:[9]" circle \
     'let decision =' 'tokio::time::sleep(day).await; let decision ='
-  _case "a string left open over lines cannot be judged" 2 circle "" 'const A: &str = "{
-";'
+  local shape text
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a repair ${shape%%|*} FAILS" "1:[7]" circle "" "${text//@/"c.repair_epoch_rotation(g, 0)"}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a repair ${shape%%|*} passes" 0 circle "" "${text//@/"c.repair_epoch_rotation(g, 0)"}"
+  done
+  _case "a string left open cannot be judged" 2 circle "" 'const A: &str = "{;'
   if (( fails )); then echo "self-test: FAILED" >&2; return 1; fi
   if (( checked != SELF_TEST_FIXTURES )); then
     echo "self-test: ran ${checked} fixture(s), expected exactly ${SELF_TEST_FIXTURES}." >&2
