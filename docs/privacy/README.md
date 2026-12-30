@@ -297,8 +297,12 @@ the pinned source and never from the manifest as it stands:
    off. In `transport-nostr-peeler/src/lib.rs`: 445, 1059, 444, 442 and 1159. In
    `transport-nostr-adapter/src/`: 30443, 5, 10002 and 10050. In `cgka-engine`:
    450 (the leaf proof's signing template) and the kinds Haven has no use for,
-   459 to 461 (private KeyPackages), 462 and 463 (a replacement group's
-   KeyPackages) and 490 (the newer identity proof). In `marmot-pairing`, which
+   459 to 461 (private KeyPackages) and 462 and 463 (a replacement group's
+   KeyPackages). In `cgka-traits`: 490 (the newer identity proof), and the kinds
+   of the events carried inside a group message, 5, 7, 9, 1009, 1200, 1210,
+   1984, 1985 and 4891 (`app_event.rs`), none of which Haven builds; it reads the
+   content of no inner kind but its own location update
+   (`inner_location_content`). In `marmot-pairing`, which
    comes in with the adapter: 452 to 456 (device pairing), which Haven never
    calls. What holds 442, 462, 463 and 490 off is that every open keeps MDK's
    post-quantum hold and turns both of its upgrade tiers off
