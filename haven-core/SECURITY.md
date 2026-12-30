@@ -692,7 +692,7 @@ nothing.**
 | `OK false` with a reason that will not change | refused — but for a removal the user asked for only `auth-required:` is; any other refusal of one is reported as possibly exposed |
 | `OK false rate-limited:` | not now, try again |
 | no `OK`, a connection lost after the write, or an `OK false` whose reason is none Haven knows | possibly exposed |
-| not dialled: not a relay Haven may ask, bytes that do not verify, declined by this hold, or expired | never exposed |
+| not dialled: not a relay Haven may ask, bytes that do not verify, expired, or declined: by this hold, or, for a commit the engine made and never sent, because the relay demands authentication or the circle waits after a refusal | never exposed |
 | not reached, asked too early, or the hold ended before the write | not sent, try again |
 
 The runtime undoes a commit when every relay's answer is "refused" or "never
@@ -809,16 +809,16 @@ Proof: `a_location_behind_a_pending_commit_is_refused_and_never_queued`
 **4. How often a relay is asked.** One wait per relay, across every record: 5
 seconds after each of the first three calls that could not reach it, then 30
 seconds doubling; 30 seconds doubling after no answer or a refusal; a minute
-doubling, plus up to a quarter at random, after `rate-limited:`; an hour at
-most. An acknowledgement ends it, and a new event's first send waits for
-nothing. The waits are in memory, so a restart asks once more at once. When
+doubling, plus up to a quarter fixed by the event's id, after `rate-limited:`;
+an hour at most. An acknowledgement ends it, and a new event's first send waits
+for nothing. The waits are in memory, so a restart asks once more at once. When
 every relay of the pool was lost and the network is back, every relay a stored
 event is still owed to and may still take is made due at once — in the
 foreground or a burst only, at most once a minute. A live session in the
 foreground or a burst, and in no other state, wakes itself when a relay is next
 due for a change or an invitation, never sooner than five seconds, however old
-the change is; each such call shows that relay the device's address. A confirmed
-commit's copies also keep MDK's own wait for each relay.
+the change is; each such call shows that relay the device's address. A
+confirmed commit's copies also keep MDK's own wait for each relay.
 
 Proof: `a_failing_relay_is_called_ten_times_in_its_first_hour_and_once_an_hour_after`,
 `a_refused_event_is_not_offered_again_before_its_relays_wait_has_passed`,
@@ -833,8 +833,10 @@ Proof: `a_failing_relay_is_called_ten_times_in_its_first_hour_and_once_an_hour_a
 **5. What the engine makes again.** A commit of the engine's own that every
 relay refused is made again after one minute, doubling to an hour, per circle
 and never per relay; an acknowledged commit ends the wait, and a press by the
-user is honoured at once. In memory, per process. The circle's locations stay
-held while a removal is owed, whatever the wait says.
+user is honoured at once. In memory, per process. Any other commit the engine
+makes for the circle by itself inside the wait is undone with no frame written.
+The circle's locations stay held while a removal is owed, whatever the wait
+says.
 
 Proof: `a_refused_removal_is_paced_while_nothing_arrives`,
 `a_refused_removal_is_paced_while_unread_events_arrive_often`,
