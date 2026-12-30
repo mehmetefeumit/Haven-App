@@ -5122,7 +5122,7 @@ fn welcome_reached_a_relay(rx: &mut Receive<'_>, group: &GroupId) -> Option<bool
 /// gates, an application message only while an earlier source epoch holds
 /// two or more distinct commits. Only an application message is ever
 /// disposed of: it changes no group state, and a queued fix is older than
-/// the next one sent.
+/// the next one sent (tracker T-UNRESOLVABLE-INPUTS).
 fn retire_unresolvable_inputs(
     store: &SqliteAccountStorage,
     group: &GroupId,
