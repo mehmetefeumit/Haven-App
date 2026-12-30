@@ -11,12 +11,15 @@
 //! * `published_kind0_carries_no_group_identifier`: a built+published kind-0
 //!   carries no `h` tag / group id.
 //! * `fetch_never_answers_nip42_auth`: against an AUTH-required (NIP-42 Read)
-//!   relay, the signer-less fetch resolves nothing — it cannot (and must not)
-//!   authenticate, so it can never be attributed to the local user.
+//!   relay, the signer-less fetch resolves nothing and writes no `AUTH` frame,
+//!   so it can never be attributed to the local user.
+
+use std::time::Duration;
 
 use haven_core::profile::{
     build_metadata_event, fetch_profiles_assigned, AssignedFetch, ProfileMetadata, ProfileRelaySalt,
 };
+use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use nostr::prelude::{Keys, Metadata, PublicKey};
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42, MockRelay};
@@ -153,20 +156,40 @@ async fn fetch_never_answers_nip42_auth() {
     // The RelayManager is built with NO signer, so it cannot satisfy the AUTH
     // challenge. The read therefore yields nothing (the relay refuses to serve
     // an unauthenticated REQ) — the fetch is never attributable to a signer.
+    // A read ends at the relay's refusal, before an answer could go out, so the
+    // proof is what the fetch wrote on its connection; the second read gives an
+    // answer to the first refusal time to be written.
+    let front = RecordingFront::start(&url);
     let manager = RelayManager::new();
-    let fetched = fetch_from(&manager, &[author.public_key()], &url).await;
-    assert!(
-        fetched.resolved.is_empty(),
-        "an AUTH-required read must resolve nothing — the fetch path never answers NIP-42 AUTH"
-    );
-    // The `REQ` was issued and the relay answered it (with an auth-required
-    // refusal the SDK absorbs into an empty result), so the author is a MISS.
-    // Without this the test would pass just as happily on a dead socket and
-    // would prove nothing about AUTH.
-    assert_eq!(
-        fetched.missed,
-        vec![author.public_key()],
-        "the refusal must land as a miss — proof the REQ reached the relay",
-    );
-    assert!(fetched.unattempted.is_empty());
+    for _ in 0..2 {
+        let fetched = fetch_from(&manager, &[author.public_key()], front.url()).await;
+        assert!(
+            fetched.resolved.is_empty(),
+            "an AUTH-required read must resolve nothing — the fetch path never answers NIP-42 AUTH"
+        );
+        // The `REQ` was issued and the relay answered it (with an auth-required
+        // refusal the SDK absorbs into an empty result), so the author is a MISS.
+        // Without this the test would pass just as happily on a dead socket and
+        // would prove nothing about AUTH.
+        assert_eq!(
+            fetched.missed,
+            vec![author.public_key()],
+            "the refusal must land as a miss — proof the REQ reached the relay",
+        );
+        assert!(fetched.unattempted.is_empty());
+    }
+    manager.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(30), front.wait_closed(1))
+        .await
+        .expect("the connection ends at the shutdown");
+    let wrote = |verb: &str| {
+        let head = format!("[\"{verb}\"");
+        front
+            .frames()
+            .iter()
+            .filter(|frame| frame.text.starts_with(&head))
+            .count()
+    };
+    assert_eq!(wrote("REQ"), 2, "the relay was asked by each read");
+    assert_eq!(wrote("AUTH"), 0, "the fetch answered a relay's challenge");
 }
