@@ -484,7 +484,7 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get relaySettingsLegendKeyPackageClock =>
-      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you until the real time catches up, even where the KeyPackage shows as published.';
+      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you at first, even where your KeyPackage shows as published. They may have to wait until the real time reaches the time this phone showed then.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -1436,7 +1436,7 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get invitationOwnChangeUnresolvedError =>
-      'Haven can’t add this circle yet. A change this phone made to it is still waiting for a relay to confirm it. Your invitation is kept.';
+      'This invitation can’t be accepted yet. A change this phone made to the circle is still waiting for a relay to confirm it. Your invitation is kept. You can accept it later.';
 
   @override
   String get invitationDeclineError =>
@@ -2303,7 +2303,7 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get sharingHealthBodyRelaysRequireAuth =>
-      'The relays this circle uses only accept messages from apps that sign in to them. To keep who sends what private, Haven doesn’t sign in to send circle messages, so your location and changes can’t reach this circle. To keep sharing with these people, create a new circle.';
+      'This circle’s relays accept messages only from apps that sign in to them. Haven doesn’t sign in to send circle messages, because that would show the relays who sends them. So your location and changes can’t reach this circle. To keep sharing with these people, make a new circle.';
 
   @override
   String get sharingHealthBodyAcknowledged =>
@@ -2388,7 +2388,7 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get changeNoteWelcomeTooLarge =>
-      'An invitation to this circle is too large for the relays the invited person receives invitations on, so it couldn’t be sent. Adding them again won’t help on its own. They first need to add a relay that accepts larger messages to the relays they receive invitations on. Then you can remove them and add them again.';
+      'An invitation to this circle couldn’t be sent, because it is too large for every relay the invited person receives invitations on. Adding them again won’t help on its own. First, they need to receive invitations on a relay that accepts larger messages. Then you can remove them and add them again.';
 
   @override
   String get changeNoteCircleFull =>
