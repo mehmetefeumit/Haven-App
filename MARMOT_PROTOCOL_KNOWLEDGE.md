@@ -221,7 +221,7 @@ MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519   // 0x0001
 The old MIP-01 `NostrGroupDataExtension` (`0xF2EE`) is **gone**: group metadata now lives in MLS
 **app components** inside the `app_data_dictionary` extension (see [App Components](#app-components)).
 The wire-format policy is `PURE_PLAINTEXT_WIRE_FORMAT_POLICY` — see the
-[confidentiality caveat](#pure-plaintext-wire-format-the-confidentiality-caveat).
+[confidentiality caveat](#pure_plaintext-wire-format-the-confidentiality-caveat).
 
 ### Data Flow Architecture (Haven's stack)
 
