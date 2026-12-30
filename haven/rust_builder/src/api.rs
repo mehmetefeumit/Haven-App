@@ -3804,7 +3804,11 @@ impl CircleManagerFfi {
                 joined: None,
                 failure: Some(AcceptFailureFfi::NeedsNewInvite),
             }),
-            Err(CoreCircleError::RejoinConfirmationRequired) => Ok(AcceptInvitationOutcomeFfi {
+            // INTERIM-FFI-MAPPING: the core tells the second apart; the surface
+            // has no word for it yet, so it answers as it did.
+            Err(
+                CoreCircleError::RejoinConfirmationRequired | CoreCircleError::OwnChangeUnresolved,
+            ) => Ok(AcceptInvitationOutcomeFfi {
                 joined: None,
                 failure: Some(AcceptFailureFfi::RejoinConfirmationRequired),
             }),
