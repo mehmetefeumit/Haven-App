@@ -688,11 +688,11 @@ deadlocked.
 
 **Fix / check.** Both APIs are retired; no Dart code publishes or confirms a
 commit. Every receive path — both production polls and the synthetic peer's
-drain (`driven_location.dart`'s `ingestDriven`) — ingests through the fanout
-driver (`RelayManagerFfi::ingest_driven`), which records the eviction the engine
-owes, sends it to the circle's relays and applies it only on an acknowledgement,
-all in Rust. A plane that makes no commit (a background wake, for one) leaves
-the eviction due rather than discarding it.
+drain (`driven_location.dart`'s `ingestDriven`) — ingests through
+`RelayManagerFfi::ingest_driven`: MDK's runtime makes the eviction the engine
+owes, records it, sends it to the circle's relays and applies it only on an
+acknowledgement, all in Rust. A plane that makes no commit (a background wake,
+for one) leaves the eviction due rather than discarding it.
 
 Two guards keep this from recurring without an emulator lane:
 `haven/test/lints/receive_side_auto_commit_test.dart` (fails if the synthetic
