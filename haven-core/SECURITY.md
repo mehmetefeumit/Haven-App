@@ -892,16 +892,19 @@ Proof: `a_location_is_not_sent_when_a_send_could_outlive_its_own_expiration`,
 in the create that founds the circle, and leaves only once that commit is
 applied. It goes to the invitee's kind-10050 relays that pass the foreign-relay
 filter and to nothing else; an invitee who lists none is not invited. It is
-sent as the same stored bytes, no sooner than the relay's wait allows. An
-invite counts as delivered at the first acknowledgement; the invitee's other
-inbox relays are still offered it for a day after it was recorded. A relay that
-acknowledged it is not sent it again. It is never sent once 95 hours have
-passed since the wrap's `created_at`, an hour inside the window a Haven
-invitee's inbox is read over; NIP-59 dates a wrap up to two days back, so its
-real life is between about 47 and 95 hours. It is not sent once the invitee is
-off the roster, and a Welcome of a circle no row names is withdrawn and never
-sent. An invitation no relay ever took is told of, once, when it ends. No
-Welcome is refused for its size here; a relay may refuse one.
+sent as the same stored bytes, no sooner than the relay's wait allows, except
+that for a relay that asks for proof of work it is wrapped anew. That wrap is
+sent in the same call and to every relay still owed after it, and the work is
+bounded: at most three steps in a call (16, 20, then 22 bits), and never more
+than 22 bits. An invite counts as delivered at the first acknowledgement; the
+invitee's other inbox relays are still offered it for a day after it was
+recorded. A relay that acknowledged it is not sent it again. It is never sent
+once 95 hours have passed since the wrap's `created_at`, an hour inside the
+window a Haven invitee's inbox is read over; NIP-59 dates a wrap up to two days
+back, so its real life is between about 47 and 95 hours. It is not sent once
+the invitee is off the roster, and a Welcome of a circle no row names is
+withdrawn and never sent. An invitation no relay ever took is told of, once,
+when it ends. No Welcome is refused for its size here; a relay may refuse one.
 
 Haven looks for a fresh KeyPackage of an invitee whose invitation was lost to
 another branch, or whose package turned out spent, on MDK's schedule and from
@@ -919,7 +922,10 @@ Proof: `a_welcome_is_not_sent_once_95_hours_have_passed_since_its_wrap_was_made`
 `welcome_delivery_drops_an_inbox_relay_haven_may_not_dial`,
 `an_invitation_no_relay_took_is_told_once_when_it_is_no_longer_sent`,
 `an_invitation_reaches_the_inbox_relay_that_missed_it_after_a_restart`
-(`circle/manager.rs`).
+(`circle/manager.rs`). The proof of work is MDK's:
+`welcome_pow_reactive_retry_climbs_ladder_when_relay_omits_difficulty`,
+`welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap`
+(`marmot-session/tests/session/runtime/welcome_delivery_record.rs`).
 
 **9. Size.** A commit above 128 KiB that was never sent to a relay is undone
 before any relay is dialled, and the user is told the circle cannot take the
@@ -3056,9 +3062,11 @@ only: the repair the user asks for (`repair_epoch_rotation`, through MDK's
 `schedule_manual_self_update`), and the staged-and-rolled-back pair that
 abandons a removal set aside unmade, which sends nothing
 (`abandon_staged_removal`). Every other is MDK's post-join obligation, made by
-the one maintenance pass Haven runs. A self-update a kill left staged with no
-record has its durable evolution deleted before the runtime opens
-(`clear_unrecorded_self_updates`); a repair cleared that way is told as undone.
+the one maintenance pass Haven runs. A self-update an earlier version left
+staged with no record has its durable evolution deleted once, at the upgrade,
+before the runtime opens (`clear_unrecorded_self_updates`); a repair cleared
+that way is told as undone. One a kill leaves later is cleared by the engine at
+the open, and its circle is told.
 Guarded by `scripts/ci/check_self_update_sites.sh`; proved by
 `self_update_e2e::no_wake_or_elapsed_time_ever_authors_a_self_update`.
 
