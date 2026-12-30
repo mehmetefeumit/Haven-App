@@ -1,19 +1,9 @@
-//! Reusable test helpers for the Dark Matter MLS integration tests.
+//! Shared support for the integration tests.
 //!
-//! These helpers drive REAL MLS crypto over `SessionManager::new_unencrypted()`
-//! storage. Each `SessionManager` instance simulates a separate device with its
-//! own hydrated `AccountDeviceSession`. No mocking is needed.
-//!
-//! # Dark Matter port (DM-5a)
-//!
-//! The pre-migration helpers built on the deleted `MdkManager` (sync, interior
-//! mutable). The engine is now `async` + `&mut`, so every group op is `async`.
-//! The two-party fixture is two in-memory-ish `SessionManager`s: Bob mints a
-//! kind-30443 `KeyPackage` event, Alice creates the group with it and confirms
-//! the pending create (publish-before-apply), and Bob ingests the engine-produced
-//! gift-wrapped (1059) welcome to join. `create_key_package` /
-//! `merge_pending_commit` / `process_welcome` / `accept_welcome` /
-//! `get_pending_welcomes` are gone; the flow below is their re-expression.
+//! Everything here drives real MLS over a store of its own per member: no
+//! mock, and no helper sleeps. A wait of MDK's or of a relay's is passed by
+//! stepping the member's own clocks ([`drive::MemberClocks`]); a relay is a
+//! `ScriptedRelay` on loopback.
 //!
 //! Each integration test binary compiles this module independently and only uses
 //! a subset of the helpers, so `dead_code` is silenced at the module level.
@@ -23,24 +13,29 @@
 pub mod drive;
 pub mod neg_wire;
 pub mod removals;
+pub mod signals;
 pub mod stranded;
 pub mod twin_key_packages;
 
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use haven_core::nostr::mls::types::{
-    GroupEvent, GroupId, LocationGroupConfig, PublishWork, SessionEffects, TransportMessage,
-    WelcomeAcceptance,
+use haven_core::circle::{
+    CircleConfig, CircleManager, CircleStorage, MemberKeyPackage, CIRCLES_DB_FILENAME,
 };
-use haven_core::nostr::mls::SessionManager;
-use haven_core::nostr::NostrError;
-use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::nostr::mls::types::{GroupEvent, GroupId, MemberId, MessageId};
+use haven_core::nostr::mls::{
+    build_kp_maintenance_events, AskedChange, ChangeNote, ChangeNotice, CommitNotes, KeptTarget,
+    OpenError, SessionHost, TestOpening,
+};
+use haven_core::relay::RelayManager;
 use nostr::prelude::{Event, Keys, PublicKey, ToBech32 as _};
+
+use drive::MemberClocks;
 
 /// Atomic counter for unique test directory names.
 static HELPER_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -66,277 +61,21 @@ pub fn cleanup_dir(dir: &PathBuf) {
 pub fn nip42_signer_of(
     keys: &Keys,
 ) -> (
-    std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
+    Arc<haven_core::relay::nip42::Nip42Signer>,
     tempfile::TempDir,
 ) {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let circle = haven_core::circle::CircleManager::new_unencrypted(dir.path(), keys)
-        .expect("a circle manager");
+    let circle = CircleManager::new_unencrypted(dir.path(), keys).expect("a circle manager");
     (circle.nip42_signer(), dir)
 }
 
-/// Mints a signed kind-30443 `KeyPackage` event for a device.
-///
-/// Uses the DM-2b maintenance builder — the real publish path — so a party's
-/// `KeyPackage` is produced exactly as in production. The event `content` is
-/// base64 of the TLS-serialized MLS `KeyPackage`; `SessionManager` parses it back
-/// via [`SessionManager::key_package_from_event`].
-pub async fn create_key_package_event(
-    session: &SessionManager,
-    keys: &Keys,
-    relays: &[String],
-) -> Event {
-    build_kp_maintenance_events(session, keys, relays, None, None)
+/// Mints a signed kind-30443 `KeyPackage` event of `host`'s account, naming
+/// `relays` as its `KeyPackage` relays. No relay is sent it.
+pub async fn create_key_package_event(host: &SessionHost, keys: &Keys, relays: &[String]) -> Event {
+    build_kp_maintenance_events(host, keys, relays, None, None)
         .await
         .expect("build key package event")
         .event
-}
-
-/// Extracts the sole `FoundingGroupCreated { welcomes }` from create effects: a
-/// founding create is canonical on return, with no pending ref to confirm.
-fn take_group_created(effects: &SessionEffects) -> Vec<TransportMessage> {
-    for work in &effects.publish {
-        if let PublishWork::FoundingGroupCreated { welcomes } = work {
-            return welcomes.clone();
-        }
-    }
-    panic!("create_group produced no FoundingGroupCreated publish work");
-}
-
-/// The first gift-wrapped (1059) Welcome a founding create produced.
-pub fn first_welcome_event(effects: &SessionEffects) -> Event {
-    SessionManager::transport_message_to_event(&take_group_created(effects)[0])
-        .expect("welcome to event")
-}
-
-/// Result of setting up a two-party MLS group.
-pub struct TwoPartyGroup {
-    pub alice: SessionManager,
-    pub alice_keys: Keys,
-    pub alice_dir: PathBuf,
-    pub bob: SessionManager,
-    pub bob_keys: Keys,
-    pub bob_dir: PathBuf,
-    pub group_id: GroupId,
-    pub nostr_group_id: [u8; 32],
-}
-
-impl TwoPartyGroup {
-    /// Cleans up all temporary directories.
-    pub fn cleanup(&self) {
-        cleanup_dir(&self.alice_dir);
-        cleanup_dir(&self.bob_dir);
-    }
-}
-
-/// Sets up a complete two-party MLS group (Alice creates, Bob joins).
-///
-/// 1. Creates separate `SessionManager`s for Alice and Bob.
-/// 2. Bob mints a kind-30443 `KeyPackage` event.
-/// 3. Alice creates the group with Bob's `KeyPackage` (canonical on return).
-/// 4. Bob ingests the engine-produced gift-wrapped (1059) welcome to join.
-pub async fn setup_two_party_group(prefix: &str) -> TwoPartyGroup {
-    let relays = vec!["wss://relay.test.com".to_string()];
-
-    let alice_dir = unique_temp_dir(&format!("{prefix}_alice"));
-    let alice_keys = Keys::generate();
-    let alice = SessionManager::new_unencrypted(&alice_dir, &alice_keys)
-        .expect("should create alice session");
-
-    let bob_dir = unique_temp_dir(&format!("{prefix}_bob"));
-    let bob_keys = Keys::generate();
-    let bob =
-        SessionManager::new_unencrypted(&bob_dir, &bob_keys).expect("should create bob session");
-
-    let bob_kp_event = create_key_package_event(&bob, &bob_keys, &relays).await;
-    let bob_kp = SessionManager::key_package_from_event(&bob_kp_event).expect("parse bob kp");
-
-    let config = LocationGroupConfig::new("Test Group")
-        .with_description("Integration test group")
-        .with_relay("wss://relay.test.com")
-        .with_admin(alice_keys.public_key().to_hex());
-
-    let created = alice
-        .create_group(vec![bob_kp], config)
-        .await
-        .expect("should create group");
-    let group_id = created.group_id.clone();
-    let (nostr_group_id, _) = alice.group_routing(&group_id).await.expect("routing");
-
-    let welcomes = take_group_created(&created.effects);
-
-    // Bob joins by ingesting the (still-encrypted) gift-wrapped welcome.
-    let welcome_event =
-        SessionManager::transport_message_to_event(&welcomes[0]).expect("welcome to event");
-    assert!(
-        matches!(
-            bob.accept_welcome(&welcome_event)
-                .await
-                .expect("bob accepts welcome"),
-            WelcomeAcceptance::Ingested(_)
-        ),
-        "a fresh welcome is ingested"
-    );
-
-    TwoPartyGroup {
-        alice,
-        alice_keys,
-        alice_dir,
-        bob,
-        bob_keys,
-        bob_dir,
-        group_id,
-        nostr_group_id,
-    }
-}
-
-/// A two-party group plus the gift-wrapped (1059) welcome Bob ingested to join.
-///
-/// Used by tests that need to inspect the welcome delivery itself. Under the DM
-/// stack Haven only ever sees the outer 1059 gift wrap; the inner unsigned
-/// kind-444 rumor is peeled inside the engine (the MIP-02 unsigned-444 invariant
-/// is re-expressed as a black-box gate in `mls_e2e_security_tests`).
-pub struct TwoPartyGroupWithWelcome {
-    pub group: TwoPartyGroup,
-    /// The kind-1059 gift wrap the engine produced for Bob during creation.
-    pub bob_welcome_gift_wrap: Event,
-}
-
-impl TwoPartyGroupWithWelcome {
-    pub fn cleanup(&self) {
-        self.group.cleanup();
-    }
-}
-
-/// Like [`setup_two_party_group`] but also returns the 1059 gift wrap Bob joined
-/// through, so tests can assert protocol properties of the welcome delivery.
-pub async fn setup_two_party_group_capturing_welcome(prefix: &str) -> TwoPartyGroupWithWelcome {
-    let relays = vec!["wss://relay.test.com".to_string()];
-
-    let alice_dir = unique_temp_dir(&format!("{prefix}_alice"));
-    let alice_keys = Keys::generate();
-    let alice = SessionManager::new_unencrypted(&alice_dir, &alice_keys)
-        .expect("should create alice session");
-
-    let bob_dir = unique_temp_dir(&format!("{prefix}_bob"));
-    let bob_keys = Keys::generate();
-    let bob =
-        SessionManager::new_unencrypted(&bob_dir, &bob_keys).expect("should create bob session");
-
-    let bob_kp_event = create_key_package_event(&bob, &bob_keys, &relays).await;
-    let bob_kp = SessionManager::key_package_from_event(&bob_kp_event).expect("parse bob kp");
-
-    let config = LocationGroupConfig::new("Test Group")
-        .with_description("Integration test group")
-        .with_relay("wss://relay.test.com")
-        .with_admin(alice_keys.public_key().to_hex());
-
-    let created = alice
-        .create_group(vec![bob_kp], config)
-        .await
-        .expect("should create group");
-    let group_id = created.group_id.clone();
-    let (nostr_group_id, _) = alice.group_routing(&group_id).await.expect("routing");
-
-    let welcomes = take_group_created(&created.effects);
-
-    let welcome_event =
-        SessionManager::transport_message_to_event(&welcomes[0]).expect("welcome to event");
-    assert!(
-        matches!(
-            bob.accept_welcome(&welcome_event)
-                .await
-                .expect("bob accepts welcome"),
-            WelcomeAcceptance::Ingested(_)
-        ),
-        "a fresh welcome is ingested"
-    );
-
-    TwoPartyGroupWithWelcome {
-        group: TwoPartyGroup {
-            alice,
-            alice_keys,
-            alice_dir,
-            bob,
-            bob_keys,
-            bob_dir,
-            group_id,
-            nostr_group_id,
-        },
-        bob_welcome_gift_wrap: welcome_event,
-    }
-}
-
-/// Drives `session`'s view of `group_id` forward to at least `target_epoch`.
-///
-/// DM re-expression of the deleted `self_update` ritual: the engine has no
-/// `self_update`, so the epoch is advanced with real admin `update_relays`
-/// (`UpdateAppComponents(nostr-routing.v1)`) commits — each is a genuine commit
-/// that advances the epoch by one on confirm, WITHOUT changing membership. The
-/// caller MUST be an admin of `group_id`. Alternates the relay set each round so
-/// no commit is a no-op. Returns the epoch reached.
-pub async fn advance_epoch_to_at_least(
-    session: &SessionManager,
-    group_id: &GroupId,
-    target_epoch: u64,
-    max_iters: usize,
-) -> u64 {
-    let mut epoch = session.epoch(group_id).await.expect("epoch");
-    for i in 0..max_iters {
-        if epoch >= target_epoch {
-            break;
-        }
-        // Two distinct valid relay sets, alternated, so each update is a real
-        // routing change (never a rejected no-op).
-        let relays = if i % 2 == 0 {
-            vec!["wss://relay-a.test.com".to_string()]
-        } else {
-            vec!["wss://relay-b.test.com".to_string()]
-        };
-        let effects = session
-            .update_relays(group_id, relays)
-            .await
-            .expect("update_relays should advance the epoch");
-        for work in &effects.publish {
-            if let PublishWork::GroupEvolution { pending, .. } = work {
-                session
-                    .confirm_published(*pending)
-                    .await
-                    .expect("confirm relay-update commit");
-            }
-        }
-        epoch = session.epoch(group_id).await.expect("epoch");
-    }
-    assert!(
-        epoch >= target_epoch,
-        "epoch did not advance to target within the safety cap (reached={epoch}, \
-         target={target_epoch})"
-    );
-    epoch
-}
-
-/// Asserts a `NostrError` is a genuine MLS decryption/processing failure and NOT
-/// a "group not found" error.
-///
-/// DM note: the engine redacts hex sequences in error strings (Rule 6/8) and its
-/// decrypt-failure taxonomy differs from old MDK, so this checks the surviving
-/// distinction — a `MdkError` that is not a group-not-found — rather than the old
-/// substring set.
-pub fn assert_is_decryption_failure(err: &NostrError, context: &str) {
-    match err {
-        NostrError::MdkError(msg) => {
-            let lower = msg.to_lowercase();
-            assert!(
-                !lower.contains("group not found") && !lower.contains("unknown group"),
-                "{context}: failure must be a decryption/processing error, not \
-                 group-not-found (got MdkError: {msg:?})"
-            );
-        }
-        NostrError::Decryption(_) | NostrError::InvalidEvent(_) => {}
-        other => {
-            panic!("{context}: expected a decryption/processing error, got {other:?}")
-        }
-    }
 }
 
 /// Asserts a published kind:445 `event` leaks NO raw MLS group ID — not in any
@@ -349,8 +88,8 @@ pub fn assert_no_raw_mls_group_id_leak(
 ) {
     let raw_mls_hex = hex::encode(raw_mls_group_id);
     let nostr_hex = hex::encode(expected_nostr_group_id);
-    assert_ne!(
-        nostr_hex, raw_mls_hex,
+    assert!(
+        nostr_hex != raw_mls_hex,
         "nostr_group_id must differ from the raw MLS group ID for the scan to be meaningful"
     );
 
@@ -398,7 +137,7 @@ pub fn location_senders(events: &[GroupEvent]) -> Vec<String> {
 pub struct LogLine {
     /// The record's level, retained so a test can assert WHICH level said it.
     pub level: log::Level,
-    /// The emitting target (`haven_core::relay::live_sync`, `nostr_relay_pool`, …).
+    /// The emitting target (`haven_core::relay::live_sync`, `nostr_sdk::relay`, …).
     pub target: String,
     /// The rendered message.
     pub message: String,
@@ -603,71 +342,140 @@ pub fn assert_some_line_from(lines: &[LogLine], target_prefix: &str) {
         lines.len()
     );
 }
+
 // ── A circle built through the public circle API ─────────────────────────────
 
-/// One member of a [`CircleFixture`]: a circle manager over its own stores.
+/// One member of a [`CircleFixture`]: a circle manager over its own stores,
+/// on its own clocks.
 pub struct CircleMember {
-    pub circle: std::sync::Arc<haven_core::circle::CircleManager>,
+    pub circle: Arc<CircleManager>,
     pub keys: Keys,
     pub dir: tempfile::TempDir,
+    pub clocks: Arc<MemberClocks>,
 }
 
 impl CircleMember {
+    /// A member on real time plus what the test steps [`Self::clocks`] by,
+    /// MDK's convergence window held until stepped.
     pub fn new() -> Self {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let keys = Keys::generate();
-        let circle = std::sync::Arc::new(
-            haven_core::circle::CircleManager::new_unencrypted(dir.path(), &keys)
-                .expect("circle manager"),
-        );
-        Self { circle, keys, dir }
+        Self::on(MemberClocks::held())
     }
 
-    pub fn session(&self) -> &SessionManager {
-        self.circle.session()
+    /// A member whose convergence window also ends by itself: for a live
+    /// plane that waits in place.
+    pub fn running() -> Self {
+        Self::on(MemberClocks::running())
+    }
+
+    fn on(clocks: Arc<MemberClocks>) -> Self {
+        ClosedMember {
+            keys: Keys::generate(),
+            dir: tempfile::TempDir::new().expect("temp dir"),
+            clocks,
+        }
+        .opened()
+    }
+
+    pub fn host(&self) -> &SessionHost {
+        self.circle.host()
     }
 
     pub fn pubkey_hex(&self) -> String {
         self.keys.public_key().to_hex()
     }
 
-    /// Ends this member's process and starts another over the same stores.
-    pub fn reopen(self) -> Self {
-        let Self { circle, keys, dir } = self;
+    /// Ends this member's process. Its stores and clocks stay.
+    ///
+    /// # Panics
+    ///
+    /// While something else still holds the member's manager.
+    pub fn closed(self) -> ClosedMember {
+        let Self {
+            circle,
+            keys,
+            dir,
+            clocks,
+        } = self;
         drop(
-            std::sync::Arc::try_unwrap(circle)
+            Arc::try_unwrap(circle)
                 .unwrap_or_else(|_| panic!("the member's manager is still shared")),
         );
-        let circle = std::sync::Arc::new(
-            haven_core::circle::CircleManager::new_unencrypted(dir.path(), &keys)
-                .expect("the stores reopen"),
-        );
-        Self { circle, keys, dir }
+        ClosedMember { keys, dir, clocks }
     }
-}
 
-impl CircleMember {
+    /// Ends this member's process and starts another over the same stores.
+    pub fn reopen(self) -> Self {
+        self.closed().opened()
+    }
+
     /// Ends this member's process, marks `group` unrecoverable in its MLS
     /// store as MDK's convergence persists a halt, and starts another over
     /// the same stores, which re-seeds the halt at the open.
     pub fn halted(self, group: &GroupId) -> Self {
-        let Self { circle, keys, dir } = self;
-        drop(
-            std::sync::Arc::try_unwrap(circle)
-                .unwrap_or_else(|_| panic!("the member's manager is still shared")),
-        );
-        haven_core::nostr::mls::storage::set_group_unrecoverable_for_test(
-            &haven_core::nostr::mls::StorageConfig::new(dir.path()).database_path(),
-            &haven_core::nostr::mls::StorageConfig::test_sqlcipher_key().expect("test key"),
-            group,
-            true,
+        let member = self.closed();
+        let (db, key) = stranded::mls_db(member.dir.path());
+        haven_core::nostr::mls::storage::set_group_unrecoverable_for_test(&db, &key, group, true)
+            .expect("the halt is persisted");
+        member.opened()
+    }
+}
+
+/// A member whose process ended: its stores, and no session over them.
+pub struct ClosedMember {
+    pub keys: Keys,
+    pub dir: tempfile::TempDir,
+    pub clocks: Arc<MemberClocks>,
+}
+
+impl ClosedMember {
+    /// Starts a process over the member's stores.
+    pub fn opened(self) -> CircleMember {
+        let Self { keys, dir, clocks } = self;
+        let circle = CircleManager::new_on_clocks_for_test(
+            dir.path(),
+            &keys,
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            clocks.options(),
         )
-        .expect("the halt is persisted");
-        let circle = std::sync::Arc::new(
-            haven_core::circle::CircleManager::new_unencrypted(dir.path(), &keys)
-                .expect("the stores reopen"),
-        );
-        Self { circle, keys, dir }
+        .expect("the member's stores open");
+        CircleMember {
+            circle: Arc::new(circle),
+            keys,
+            dir,
+            clocks,
+        }
+    }
+
+    /// Opens the member's session alone, as [`Self::opened`] does but over
+    /// `notes`. The caller drops the host before it opens the member again:
+    /// one store has one session (Security Rule 14).
+    pub fn session_over(&self, notes: &Arc<BalkyNotes>) -> Result<SessionHost, OpenError> {
+        let (db_path, key) = stranded::mls_db(self.dir.path());
+        SessionHost::open_for_test(TestOpening {
+            db_path,
+            key,
+            keys: &self.keys,
+            // Never dialled: the session is given no relay.
+            client: nostr_sdk::prelude::Client::default(),
+            latch: Arc::default(),
+            notes: Arc::clone(notes) as Arc<dyn CommitNotes>,
+            marker: Arc::clone(&notes.kept) as Arc<dyn haven_core::nostr::mls::UpgradeMarker>,
+            entropy: Arc::new(marmot_session::OsEntropy),
+            options: self.clocks.options(),
+        })
+    }
+
+    /// The notes the member's own circle store keeps.
+    pub fn balky_notes(&self) -> Arc<BalkyNotes> {
+        Arc::new(BalkyNotes {
+            unreadable: AtomicBool::new(false),
+            refusing: AtomicBool::new(false),
+            kept: Arc::new(
+                CircleStorage::new(&self.dir.path().join(CIRCLES_DB_FILENAME), None)
+                    .expect("the circle store opens"),
+            ),
+        })
     }
 }
 
@@ -684,7 +492,10 @@ impl CircleFixture {
 }
 
 /// Builds a circle of `size` members whose routing component names `relays`.
-/// Nothing is dialled: every member joins from its Welcome in process.
+///
+/// Nothing is dialled while it is built, but every send a member makes later
+/// dials what the circle names: pass the url of a `ScriptedRelay` for a
+/// circle whose members send.
 pub async fn setup_circle(size: usize, relays: &[&str]) -> CircleFixture {
     setup_circle_of((0..size).map(|_| CircleMember::new()).collect(), relays).await
 }
@@ -697,465 +508,321 @@ pub async fn setup_circle_of(members: Vec<CircleMember>, relays: &[&str]) -> Cir
 }
 
 /// A circle `founder` creates with `invitees`, each joining from its Welcome
-/// in process. A member may found, or be invited to, more than one. The
-/// create is the driven one the app makes, its founding Welcomes sent from
-/// their records and acknowledged at once, so none is left owed.
+/// in process. A member may found, or be invited to, more than one.
 pub async fn found_circle(
     founder: &CircleMember,
     invitees: &[&CircleMember],
     relays: &[&str],
 ) -> GroupId {
-    let relays: Vec<String> = relays.iter().map(ToString::to_string).collect();
-    let inbox = vec!["wss://member-inbox.example.com".to_string()];
+    founded(founder, invitees, relays).await.0
+}
+
+/// [`found_circle`], and each invitee's Welcome as an inbox relay was sent
+/// it, in the invitees' order.
+async fn founded(
+    founder: &CircleMember,
+    invitees: &[&CircleMember],
+    relays: &[&str],
+) -> (GroupId, Vec<Event>) {
     let mut invited = Vec::new();
     for member in invitees {
-        invited.push(haven_core::circle::MemberKeyPackage {
-            key_package_event: create_key_package_event(member.session(), &member.keys, &inbox)
-                .await,
-            inbox_relays: inbox.clone(),
-            nip65_relays: Vec::new(),
-            nip65_write_relays: Vec::new(),
-        });
+        invited.push(invitable(member).await);
     }
-    let transport = haven_core::relay::fanout::scripted::ScriptedFanout::default();
-    let publisher = drive::Recorder::acking(true);
-    let clock = drive::ManualClock::at(0);
-    let created = haven_core::relay::fanout::Publishing {
-        fanout: &transport,
-        publisher: &publisher,
-        clock: &*clock,
-        deadline_ms: None,
-        mode: &haven_core::relay::fanout::DriveMode::Full,
-    }
-    .create_circle(
-        &founder.circle,
-        &founder.keys,
-        invited,
-        &haven_core::circle::CircleConfig::new("Fixture").with_relays(relays.clone()),
-    )
-    .await
-    .expect("the circle is created");
-    assert_eq!(
-        created.welcomes_sent,
-        invitees.len(),
-        "a founding Welcome was left owed"
-    );
-    let handed = publisher.handed();
+    let created = founder
+        .circle
+        .create_circle(
+            &founder.keys,
+            invited,
+            &CircleConfig::new("Fixture").with_relays(relays.iter().map(ToString::to_string)),
+        )
+        .await
+        .expect("the circle is created");
+    let mut welcomes = Vec::new();
     for member in invitees {
-        let (welcome, _) = handed
+        let welcome = created
+            .welcome_events
             .iter()
-            .find(|(event, _)| {
-                event.tags.iter().any(|tag| {
-                    tag.as_slice().first().is_some_and(|name| name == "p")
-                        && tag.as_slice().get(1) == Some(&member.pubkey_hex())
-                })
-            })
-            .expect("a welcome for each member");
-        member
-            .circle
-            .process_gift_wrapped_invitation(&member.keys, welcome)
-            .await
-            .expect("the invitation is held");
-        member
-            .circle
-            .accept_invitation(&welcome.id)
-            .await
-            .expect("the member joins");
+            .find(|welcome| welcome.recipient_pubkey == member.pubkey_hex())
+            .expect("a welcome for each member")
+            .event
+            .clone();
+        joins(member, &welcome).await;
+        welcomes.push(welcome);
     }
-    created.circle.mls_group_id
+    (created.circle.mls_group_id, welcomes)
 }
 
-/// A store of notes that refuses to write on demand.
-#[derive(Default)]
+/// What an inviter fetches of `member`: a `KeyPackage` it minted, and its
+/// inbox relay.
+pub async fn invitable(member: &CircleMember) -> MemberKeyPackage {
+    let inbox = vec!["wss://member-inbox.example.com".to_string()];
+    MemberKeyPackage {
+        key_package_event: create_key_package_event(member.host(), &member.keys, &inbox).await,
+        inbox_relays: inbox,
+        nip65_relays: Vec::new(),
+        nip65_write_relays: Vec::new(),
+    }
+}
+
+/// `member` holds the invitation `welcome` carries, and accepts it.
+pub async fn joins(member: &CircleMember, welcome: &Event) {
+    member
+        .circle
+        .process_gift_wrapped_invitation(&member.keys, welcome)
+        .await
+        .expect("the invitation is held");
+    member
+        .circle
+        .accept_invitation(&welcome.id)
+        .await
+        .expect("the member joins");
+}
+
+/// A circle of two, by name.
+pub struct TwoPartyGroup {
+    /// The founder, and the circle's admin.
+    pub alice: CircleMember,
+    pub bob: CircleMember,
+    pub group_id: GroupId,
+    pub nostr_group_id: [u8; 32],
+    /// The kind-1059 gift wrap Bob joined from, as a relay was sent it.
+    pub bob_welcome_gift_wrap: Event,
+}
+
+/// Alice founds a circle on `relays` with Bob, who joins from his Welcome.
+/// As for [`setup_circle`], what either sends later dials `relays`.
+pub async fn setup_two_party_group(relays: &[&str]) -> TwoPartyGroup {
+    let (alice, bob) = (CircleMember::new(), CircleMember::new());
+    let (group_id, mut welcomes) = founded(&alice, &[&bob], relays).await;
+    TwoPartyGroup {
+        nostr_group_id: drive::ngid(&alice, &group_id),
+        bob_welcome_gift_wrap: welcomes.remove(0),
+        alice,
+        bob,
+        group_id,
+    }
+}
+
+/// Drives `admin`'s view of `group` forward to at least `target_epoch`, and
+/// returns the epoch reached. Each step is a confirmed change of the circle's
+/// relays, which touches no membership; the two sets alternate, so none is a
+/// no-op. The circle is left on one of them.
+pub async fn advance_epoch_to_at_least(
+    admin: &CircleMember,
+    group: &GroupId,
+    target_epoch: u64,
+    max_iters: usize,
+) -> u64 {
+    for i in 0..max_iters {
+        if drive::epoch(admin, group) >= target_epoch {
+            break;
+        }
+        let relay = ["wss://relay-a.test.com", "wss://relay-b.test.com"][i % 2];
+        admin
+            .circle
+            .update_relays_for_test(group, &[relay.to_string()])
+            .await
+            .expect("the circle's relays change");
+    }
+    let reached = drive::epoch(admin, group);
+    assert!(
+        reached >= target_epoch,
+        "the epoch did not reach the target within the cap"
+    );
+    reached
+}
+
+/// The notes of a member's circle store, which refuse to be written or
+/// cannot be read on demand, as a store that failed answers.
 pub struct BalkyNotes {
-    /// While set, what stands cannot be read: [`Self::peek`] answers as a
-    /// store that failed does, with nothing.
-    pub unreadable: std::sync::atomic::AtomicBool,
-    pub refusing: std::sync::atomic::AtomicBool,
-    pub untold: std::sync::Mutex<Vec<haven_core::nostr::mls::ChangeNote>>,
-    pub removal_targets: std::sync::Mutex<Vec<haven_core::nostr::mls::types::MemberId>>,
+    /// While set, every read answers that it cannot say.
+    pub unreadable: AtomicBool,
+    /// While set, nothing is written and every write says so.
+    pub refusing: AtomicBool,
+    /// The store behind them, which a test reads whatever is set.
+    pub kept: Arc<CircleStorage>,
 }
 
-impl haven_core::nostr::mls::CommitNotes for BalkyNotes {
-    fn set_removes_nobody(&self, _: &GroupId, _: bool) -> bool {
-        true
+impl BalkyNotes {
+    fn read<T>(&self, read: impl FnOnce(&CircleStorage) -> T) -> Option<T> {
+        (!self.unreadable.load(Ordering::SeqCst)).then(|| read(&self.kept))
     }
 
-    fn removes_nobody(&self, _: &GroupId) -> bool {
-        false
+    fn write<T>(&self, write: impl FnOnce(&CircleStorage) -> T) -> Option<T> {
+        (!self.refusing.load(Ordering::SeqCst)).then(|| write(&self.kept))
+    }
+}
+
+impl CommitNotes for BalkyNotes {
+    fn keeps_input(&self, group: &GroupId) -> bool {
+        self.read(|kept| kept.keeps_input(group)).unwrap_or(true)
     }
 
-    fn mark_repair(&self, _: &GroupId, _: bool) -> bool {
-        !self.refusing.load(Ordering::SeqCst)
+    fn set_removes_nobody(&self, group: &GroupId, known: bool) -> bool {
+        self.write(|kept| kept.set_removes_nobody(group, known))
+            .unwrap_or(false)
     }
 
-    fn repair_marked(&self, _: &GroupId) -> Option<bool> {
-        (!self.unreadable.load(Ordering::SeqCst)).then_some(false)
+    fn removes_nobody(&self, group: &GroupId) -> bool {
+        self.read(|kept| kept.removes_nobody(group))
+            .unwrap_or(false)
     }
 
-    fn keep_dropped_removal(
-        &self,
-        _: &GroupId,
-        _: &haven_core::nostr::mls::types::MessageId,
-    ) -> bool {
-        !self.refusing.load(Ordering::SeqCst)
+    fn note(&self, group: &GroupId, note: ChangeNote) -> bool {
+        self.write(|kept| kept.note(group, note)).unwrap_or(false)
     }
 
-    fn take_dropped_removal(
-        &self,
-        _: &GroupId,
-        _: &haven_core::nostr::mls::types::MessageId,
-    ) -> Option<bool> {
-        (!self.unreadable.load(Ordering::SeqCst)).then_some(false)
+    fn note_all(&self, groups: &[&GroupId], note: ChangeNote) -> bool {
+        self.write(|kept| kept.note_all(groups, note))
+            .unwrap_or(false)
     }
 
-    fn note(&self, _: &GroupId, note: haven_core::nostr::mls::ChangeNote) -> bool {
-        if self.refusing.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.untold.lock().expect("notes").push(note);
-        true
+    fn peek(&self, group: &GroupId) -> Vec<ChangeNote> {
+        self.read(|kept| kept.peek(group)).unwrap_or_default()
     }
 
-    fn note_all(&self, groups: &[&GroupId], note: haven_core::nostr::mls::ChangeNote) -> bool {
-        if self.refusing.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.untold
-            .lock()
-            .expect("notes")
-            .extend(groups.iter().map(|_| note));
-        true
+    fn notice(&self, group: &GroupId) -> ChangeNotice {
+        self.read(|kept| kept.notice(group))
+            .unwrap_or_else(|| ChangeNotice::read(0, None))
     }
 
-    fn peek(&self, _: &GroupId) -> Vec<haven_core::nostr::mls::ChangeNote> {
-        if self.unreadable.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
-        self.untold.lock().expect("notes").clone()
+    fn acknowledge(&self, group: &GroupId, notice: &ChangeNotice) -> bool {
+        self.write(|kept| kept.acknowledge(group, notice))
+            .unwrap_or(false)
     }
 
-    fn stands(&self, group_id: &GroupId, note: haven_core::nostr::mls::ChangeNote) -> Option<bool> {
-        (!self.unreadable.load(Ordering::SeqCst)).then(|| self.peek(group_id).contains(&note))
+    fn stands(&self, group: &GroupId, note: ChangeNote) -> Option<bool> {
+        self.read(|kept| kept.stands(group, note)).flatten()
     }
 
-    fn notice(&self, group_id: &GroupId) -> haven_core::nostr::mls::ChangeNotice {
-        let readable = !self.unreadable.load(Ordering::SeqCst);
-        let bits = self
-            .peek(group_id)
-            .iter()
-            .fold(0, |bits, note| bits | note.bit());
-        haven_core::nostr::mls::ChangeNotice::read(bits, readable.then_some(0))
-    }
-
-    fn acknowledge(
-        &self,
-        group_id: &GroupId,
-        notice: &haven_core::nostr::mls::ChangeNotice,
-    ) -> bool {
-        if notice.seen().is_none() {
-            return false;
-        }
-        for note in haven_core::nostr::mls::ChangeNote::of(notice.dropped_bits()) {
-            self.clear(group_id, note);
-        }
-        true
-    }
-
-    fn clear(&self, _: &GroupId, note: haven_core::nostr::mls::ChangeNote) {
-        self.untold
-            .lock()
-            .expect("notes")
-            .retain(|told| *told != note);
-        if note == haven_core::nostr::mls::ChangeNote::QueuedRemovalDropped {
-            self.removal_targets.lock().expect("targets").clear();
-        }
+    fn clear(&self, group: &GroupId, note: ChangeNote) {
+        self.write(|kept| kept.clear(group, note));
     }
 
     fn keep_removal_targets(
         &self,
-        _: &GroupId,
-        targets: &[haven_core::nostr::mls::types::MemberId],
-        _set_aside_epoch: u64,
-        _asks: u32,
+        group: &GroupId,
+        targets: &[MemberId],
+        set_aside_epoch: u64,
+        asks: u32,
     ) -> bool {
-        if self.refusing.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.removal_targets
-            .lock()
-            .expect("targets")
-            .extend_from_slice(targets);
-        true
+        self.write(|kept| kept.keep_removal_targets(group, targets, set_aside_epoch, asks))
+            .unwrap_or(false)
     }
 
-    fn leaving(&self, _: &GroupId) -> Option<bool> {
-        (!self.unreadable.load(Ordering::SeqCst)).then_some(false)
+    fn removal_targets(&self, group: &GroupId) -> Option<Vec<MemberId>> {
+        self.read(|kept| kept.removal_targets(group)).flatten()
     }
 
-    fn circle_stands(&self, _: &GroupId) -> Option<bool> {
-        (!self.unreadable.load(Ordering::SeqCst)).then_some(true)
-    }
-
-    /// This store keeps no route.
-    fn keep_welcome_route(&self, _: &GroupId, _: &str, _: &[String], _: Option<u64>) -> bool {
-        false
-    }
-
-    fn welcome_route(
-        &self,
-        _: &GroupId,
-        _: &str,
-    ) -> Result<Option<haven_core::nostr::mls::KeptWelcomeRoute>, haven_core::nostr::mls::RouteUnread>
-    {
-        Ok(None)
-    }
-
-    fn forget_welcome_route(&self, _: &GroupId, _: &str) {}
-
-    fn removal_targets(&self, _: &GroupId) -> Option<Vec<haven_core::nostr::mls::types::MemberId>> {
-        (!self.unreadable.load(Ordering::SeqCst))
-            .then(|| self.removal_targets.lock().expect("targets").clone())
-    }
-
-    /// Every target counts as asked for as often as it may be: this store
-    /// keeps no count.
-    fn kept_removals(&self, group_id: &GroupId) -> Option<Vec<haven_core::nostr::mls::KeptTarget>> {
-        self.removal_targets(group_id).map(|targets| {
-            targets
-                .into_iter()
-                .map(|member| haven_core::nostr::mls::KeptTarget {
-                    member,
-                    set_aside_epoch: 0,
-                    asks: haven_core::nostr::mls::MAX_REQUEUE_ATTEMPTS,
-                })
-                .collect()
-        })
+    fn kept_removals(&self, group: &GroupId) -> Option<Vec<KeptTarget>> {
+        self.read(|kept| kept.kept_removals(group)).flatten()
     }
 
     fn take_out_removal_targets(
         &self,
-        _: &GroupId,
-        members: &[haven_core::nostr::mls::types::MemberId],
-        _epoch: u64,
-        _by: Option<&haven_core::nostr::mls::types::MessageId>,
+        group: &GroupId,
+        members: &[MemberId],
+        epoch: u64,
+        by: Option<&MessageId>,
     ) -> bool {
-        let mut targets = self.removal_targets.lock().expect("targets");
-        let before = targets.len();
-        targets.retain(|target| !members.contains(target));
-        targets.len() != before
+        self.write(|kept| kept.take_out_removal_targets(group, members, epoch, by))
+            .unwrap_or(false)
     }
 
-    /// This store forgets who was taken out: nothing comes back.
     fn bring_back_removal_targets(
         &self,
-        _: &GroupId,
-        _: &haven_core::nostr::mls::types::MessageId,
-        _: u32,
+        group: &GroupId,
+        by: &MessageId,
+        unkeyed_asks: u32,
     ) -> bool {
-        false
+        self.write(|kept| kept.bring_back_removal_targets(group, by, unkeyed_asks))
+            .unwrap_or(false)
     }
 
-    /// Every target of this store counts as asked for as often as it may be.
-    fn spend_removal_asks(&self, _: &GroupId, _: u32) -> bool {
-        true
+    fn spend_removal_asks(&self, group: &GroupId, asks: u32) -> bool {
+        self.write(|kept| kept.spend_removal_asks(group, asks))
+            .unwrap_or(false)
     }
 
-    fn spend_target_asks(
-        &self,
-        _: &GroupId,
-        _: &[haven_core::nostr::mls::types::MemberId],
-        _: u32,
-    ) -> bool {
-        true
+    fn spend_target_asks(&self, group: &GroupId, members: &[MemberId], asks: u32) -> bool {
+        self.write(|kept| kept.spend_target_asks(group, members, asks))
+            .unwrap_or(false)
     }
 
-    fn taken_out_by(
-        &self,
-        _: &GroupId,
-        _: &haven_core::nostr::mls::types::MemberId,
-    ) -> Option<haven_core::nostr::mls::types::MessageId> {
-        None
+    fn taken_out_by(&self, group: &GroupId, member: &MemberId) -> Option<MessageId> {
+        self.read(|kept| kept.taken_out_by(group, member)).flatten()
     }
 
-    fn forget_gone_removal_targets(&self, _: &GroupId, _before_epoch: u64) {}
+    fn forget_gone_removal_targets(&self, group: &GroupId, before_epoch: u64) {
+        self.write(|kept| kept.forget_gone_removal_targets(group, before_epoch));
+    }
 
     fn count_removal_asks(
         &self,
-        _: &GroupId,
-        _: &[haven_core::nostr::mls::types::MemberId],
-    ) -> Option<Vec<(haven_core::nostr::mls::types::MemberId, u32)>> {
-        None
+        group: &GroupId,
+        members: &[MemberId],
+    ) -> Option<Vec<(MemberId, u32)>> {
+        self.write(|kept| kept.count_removal_asks(group, members))
+            .flatten()
     }
 
-    fn refund_removal_asks(
-        &self,
-        _: &GroupId,
-        _: &[(haven_core::nostr::mls::types::MemberId, u32)],
-    ) {
+    fn refund_removal_asks(&self, group: &GroupId, counted: &[(MemberId, u32)]) {
+        self.write(|kept| kept.refund_removal_asks(group, counted));
     }
 
-    fn settle_removal(&self, _: &GroupId) {
-        if !self.refusing.load(Ordering::SeqCst) {
-            self.untold
-                .lock()
-                .expect("notes")
-                .retain(|told| *told != haven_core::nostr::mls::ChangeNote::QueuedRemovalDropped);
-        }
+    fn settle_removal(&self, group: &GroupId) {
+        self.write(|kept| kept.settle_removal(group));
     }
 
-    fn restage_wait(&self, _: &GroupId) -> Option<haven_core::nostr::mls::RestageWait> {
-        None
+    fn leaving(&self, group: &GroupId) -> Option<bool> {
+        self.read(|kept| kept.leaving(group)).flatten()
     }
 
-    fn set_restage_wait(&self, _: &GroupId, _: Option<haven_core::nostr::mls::RestageWait>) {}
-}
-
-// ── Self-tests for the log-anonymity capture helpers above ──────────────────
-//
-// `LogSink`/`capture_haven_log` back every `assert_no_needles` call across the
-// `log_anonymity_*` suite; a defect here would silently weaken all of them.
-// These exercise the pure assertion logic directly over hand-built `LogLine`s
-// (no real logger install), so they are safe to compile into every binary
-// that pulls in `mod helpers;` without racing anyone's `capture_haven_log`
-// call for the process-wide `log` slot — see `log_anonymity_live_sync.rs` for
-// the one probe (`OWNS_LOGGER` under a competing logger) that genuinely needs
-// an isolated process and lives there instead.
-#[cfg(test)]
-mod log_capture_self_tests {
-    use base64::Engine as _;
-    use nostr::prelude::ToBech32 as _;
-
-    use super::{assert_no_needles, assert_some_line_from, LogLine};
-
-    fn line(target: &str, message: &str) -> LogLine {
-        LogLine {
-            level: log::Level::Debug,
-            target: target.to_owned(),
-            message: message.to_owned(),
-            thread: std::thread::current().id(),
-        }
+    fn circle_stands(&self, group: &GroupId) -> Option<bool> {
+        self.read(|kept| kept.circle_stands(group)).flatten()
     }
 
-    const NEEDLE_HEX: &str = "e1d9e8e1e35d8a5a1a1dbe6d3e0aa1b9f5f0f2a3b4c5d6e7f8091a2b3c4d5e6f";
-
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_the_literal_value() {
-        assert_no_needles(
-            &[line("haven_core::x", &format!("leaked {NEEDLE_HEX}"))],
-            &[NEEDLE_HEX],
-        );
+    fn mark_repair(&self, group: &GroupId, staging: bool) -> bool {
+        self.write(|kept| kept.mark_repair(group, staging))
+            .unwrap_or(false)
     }
 
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_an_upper_case_recasing() {
-        assert_no_needles(
-            &[line(
-                "haven_core::x",
-                &format!("leaked {}", NEEDLE_HEX.to_uppercase()),
-            )],
-            &[NEEDLE_HEX],
-        );
+    fn repair_marked(&self, group: &GroupId) -> Option<bool> {
+        self.read(|kept| kept.repair_marked(group)).flatten()
     }
 
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_an_eight_char_prefix() {
-        assert_no_needles(
-            &[line("haven_core::x", &format!("evt={}", &NEEDLE_HEX[..8]))],
-            &[NEEDLE_HEX],
-        );
+    fn keep_dropped_removal(&self, group: &GroupId, commit: &MessageId) -> bool {
+        self.write(|kept| kept.keep_dropped_removal(group, commit))
+            .unwrap_or(false)
     }
 
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_a_sixteen_char_prefix() {
-        assert_no_needles(
-            &[line(
-                "haven_core::x",
-                &format!("group={}", &NEEDLE_HEX[..16]),
-            )],
-            &[NEEDLE_HEX],
-        );
+    fn take_dropped_removal(&self, group: &GroupId, commit: &MessageId) -> Option<bool> {
+        self.read(|_| ())?;
+        self.write(|kept| kept.take_dropped_removal(group, commit))
+            .flatten()
     }
 
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_a_base64_encoding_of_a_hex_needle() {
-        // Computed with the SAME encoder `needle_forms` uses internally, not
-        // hand-derived, so this proves the conversion is wired in rather than
-        // asserting a string this test happened to get right by hand.
-        let bytes = hex::decode(NEEDLE_HEX).expect("test vector is hex");
-        let leaked = super::BASE64.encode(&bytes);
-        assert_no_needles(
-            &[line("haven_core::x", &format!("leaked: {leaked}"))],
-            &[NEEDLE_HEX],
-        );
+    fn keep_asked_change(&self, group: &GroupId, asked: &MessageId, removes: &[MemberId]) -> bool {
+        self.write(|kept| kept.keep_asked_change(group, asked, removes))
+            .unwrap_or(false)
     }
 
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_an_npub_encoding_of_a_hex_needle() {
-        let npub = super::PublicKey::parse(NEEDLE_HEX)
-            .expect("test vector is a valid pubkey")
-            .to_bech32()
-            .expect("encodes as npub");
-        assert_no_needles(
-            &[line("haven_core::x", &format!("peer {npub} connected"))],
-            &[NEEDLE_HEX],
-        );
+    fn asked_changes(&self, group: &GroupId) -> Option<Vec<AskedChange>> {
+        self.read(|kept| kept.asked_changes(group)).flatten()
     }
 
-    #[test]
-    #[should_panic(expected = "carries")]
-    fn catches_a_debug_byte_slice_rendering_of_a_hex_needle() {
-        // The shape `{:?}` on a `[u8; 32]`, a `GroupId` or a `Vec<u8>` prints —
-        // which is what a group id, an event id and a key all are in this crate
-        // before anyone hex-encodes them. Built with the same `{:?}` the leak
-        // would use rather than hand-written, so it proves the form is wired in.
-        let bytes = hex::decode(NEEDLE_HEX).expect("test vector is hex");
-        assert_no_needles(
-            &[line("haven_core::x", &format!("group {bytes:?} advanced"))],
-            &[NEEDLE_HEX],
-        );
+    fn forget_asked_change(&self, group: &GroupId, asked: &MessageId) {
+        self.write(|kept| kept.forget_asked_change(group, asked));
     }
 
-    #[test]
-    fn passes_when_the_needle_never_appears() {
-        // Must not panic — the anti-vacuity half of these tests: a helper that
-        // flagged everything would "catch" every case above for the wrong
-        // reason.
-        assert_no_needles(
-            &[line("haven_core::x", "nothing sensitive here")],
-            &[NEEDLE_HEX],
-        );
+    fn mark_welcome_told(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+        self.read(|_| ())?;
+        self.write(|kept| kept.mark_welcome_told(group, welcome))
+            .flatten()
     }
 
-    #[test]
-    #[should_panic(expected = "asserts nothing")]
-    fn rejects_an_empty_needle_list() {
-        assert_no_needles(&[line("haven_core::x", "anything")], &[]);
-    }
-
-    #[test]
-    #[should_panic(expected = "too short")]
-    fn rejects_a_needle_shorter_than_four_chars() {
-        assert_no_needles(&[line("haven_core::x", "abc")], &["abc"]);
-    }
-
-    #[test]
-    #[should_panic(expected = "no captured line came from")]
-    fn assert_some_line_from_fails_on_an_empty_capture() {
-        assert_some_line_from(&[], "haven_core::relay");
-    }
-
-    #[test]
-    fn assert_some_line_from_passes_when_a_matching_target_exists() {
-        assert_some_line_from(
-            &[line("haven_core::relay::live_sync", "ok")],
-            "haven_core::relay",
-        );
+    fn welcome_told(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+        self.read(|kept| kept.welcome_told(group, welcome))
+            .flatten()
     }
 }

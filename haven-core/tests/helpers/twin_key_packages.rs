@@ -20,9 +20,9 @@ use cgka_traits::app_components::{
 use nostr::prelude::Keys;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
-    AppDataDictionaryExtension, BasicCredential, Capabilities, Ciphersuite, CredentialWithKey,
-    Extension, ExtensionType, Extensions, KeyPackage, Lifetime, MlsMessageBodyIn, MlsMessageIn,
-    MlsMessageOut, OpenMlsProvider, ProtocolVersion,
+    AppDataDictionaryExtension, BasicCredential, Capabilities, Ciphersuite, CredentialType,
+    CredentialWithKey, Extension, ExtensionType, Extensions, KeyPackage, Lifetime,
+    MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider, ProtocolVersion,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -169,7 +169,7 @@ pub fn pre_migration(keys: &Keys) -> Vec<u8> {
             Some(&[ciphersuite]),
             Some(&[ExtensionType::Unknown(0xF2F1)]),
             None,
-            None,
+            Some(&[CredentialType::Basic]),
         ))
         .leaf_node_extensions(Extensions::single(proof).expect("one extension"))
         .build(

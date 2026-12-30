@@ -1,9 +1,11 @@
-//! A removal's members as the circle store keeps them, and the commits the
-//! removal tests make: shared by the re-queue and the re-issue tests.
+//! A removal's members as the circle store keeps them, and the change of the
+//! admins the removal tests make: shared by the re-queue and re-issue tests.
 
-use haven_core::nostr::mls::types::{GroupId, SessionEffects};
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::EvolutionStatus;
+use haven_core::relay::scripted_relay::ScriptedRelay;
 
-use super::stranded::staged;
+use super::drive::{group_messages, takes_in};
 use super::CircleMember;
 
 /// `member`'s circle store, opened beside its own handle.
@@ -34,43 +36,29 @@ pub fn held(member: &CircleMember) -> Vec<String> {
     held
 }
 
-/// `admins` become the circle's admins, by `by`'s commit, which each of
-/// `others` applies.
+/// `by` makes each of `heirs` an admin beside the admins there are, one
+/// commit each, which each of `others` applies. `relay` is the circle's one.
 pub async fn make_admins(
     by: &CircleMember,
     others: &[&CircleMember],
     group: &GroupId,
-    admins: &[&CircleMember],
+    relay: &ScriptedRelay,
+    heirs: &[&CircleMember],
 ) {
-    let keys: Vec<[u8; 32]> = admins
-        .iter()
-        .map(|admin| admin.keys.public_key().to_bytes())
-        .collect();
-    let (event, pending) = staged(
-        &by.session()
-            .update_admin_policy(group, &keys)
+    for heir in heirs {
+        let before = group_messages(relay).len();
+        let made = by
+            .circle
+            .admin_handoff_driven(group, &heir.keys.public_key())
             .await
-            .expect("the admins change"),
-    );
-    by.session()
-        .confirm_published(pending)
-        .await
-        .expect("applied");
-    for other in others {
-        other
-            .session()
-            .process_event_settled_for_test(&event)
-            .await
-            .expect("applied");
+            .expect("the change is asked for");
+        assert!(
+            made.status == EvolutionStatus::Confirmed,
+            "the change of the admins was not confirmed"
+        );
+        let commit = group_messages(relay).split_off(before);
+        for other in others {
+            let _ = takes_in(other, group, &commit).await;
+        }
     }
-}
-
-/// `by`'s commit of `effects`, confirmed: its event.
-pub async fn confirmed(by: &CircleMember, effects: &SessionEffects) -> nostr::prelude::Event {
-    let (event, pending) = staged(effects);
-    by.session()
-        .confirm_published(pending)
-        .await
-        .expect("applied");
-    event
 }
