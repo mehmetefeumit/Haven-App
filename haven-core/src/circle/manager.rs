@@ -1065,13 +1065,14 @@ impl CircleManager {
         Some(hex::encode(tombstone.actor.as_slice()))
     }
 
-    /// Clears what Haven keeps for a disbanded circle that nothing can use
-    /// any more: the notes that a Welcome or a re-invite is owed. MDK's
-    /// settle deleted its own (records, queued changes, offers,
-    /// `cgka-engine/src/disband.rs` 557-604), and a location's record never
-    /// outlives its send. Idempotent, and it reads nothing of the event: run
-    /// at each disband seen and for every circle whose stored record carries
-    /// the tombstone when a session opens.
+    /// Clears what Haven keeps for a circle disbanded, or replaced by a
+    /// successor, that nothing can use any more: the notes that a Welcome or
+    /// a re-invite is owed. MDK's settle deleted its own (records, queued
+    /// changes, offers, `cgka-engine/src/disband.rs` 557-604, `reinit.rs`
+    /// 3091-3141), and a location's record never outlives its send.
+    /// Idempotent, and it reads nothing of the event: run at each such
+    /// ending seen and for every circle whose stored record carries a
+    /// tombstone when a session opens.
     pub(crate) fn reconcile_disbanded(&self, mls_group_id: &GroupId) {
         let notes = self.host.notes();
         notes.clear(mls_group_id, ChangeNote::WelcomeOwed);
@@ -3594,11 +3595,9 @@ impl CircleManager {
             let Ok(record) = rx.group_record(group) else {
                 continue;
             };
-            if record.disbanded.is_some() {
-                self.reconcile_disbanded(group);
-            }
             // One that ended before this open, whatever was folded then.
             if record.disbanded.is_some() || record.reinitialized.is_some() {
+                self.reconcile_disbanded(group);
                 self.purge(group, Ending::ForEveryone);
             }
             // A removal folded by a process that ended before its rows were,
@@ -6939,13 +6938,10 @@ impl CircleManager {
                 GroupEvent::GroupStateChanged {
                     group_id,
                     change:
-                        change @ (GroupStateChange::GroupDisbanded
-                        | GroupStateChange::GroupReinitialized { .. }),
+                        GroupStateChange::GroupDisbanded | GroupStateChange::GroupReinitialized { .. },
                     ..
                 } => {
-                    if matches!(change, GroupStateChange::GroupDisbanded) {
-                        self.reconcile_disbanded(group_id);
-                    }
+                    self.reconcile_disbanded(group_id);
                     self.purge(group_id, Ending::ForEveryone);
                 }
                 // The row of a member this device's own commit removed is
@@ -9231,24 +9227,6 @@ mod send_tests {
 
         poison(&alice.manager.storage);
         assert!(alice.manager.names(&active).is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_disbanded_circles_owed_notes_are_cleared_each_time_it_is_reconciled() {
-        let alice = device();
-        let relay = ScriptedRelay::start();
-        let group = founded(&alice.manager, &relay, vec![]).await;
-        let notes = alice.manager.host().notes();
-        assert!(notes.note(&group, ChangeNote::WelcomeOwed));
-        assert!(notes.note(&group, ChangeNote::ReinviteOwed));
-        assert!(notes.note(&group, ChangeNote::ChangeUndone));
-
-        for _ in 0..2 {
-            alice.manager.reconcile_disbanded(&group);
-            assert_eq!(notes.stands(&group, ChangeNote::WelcomeOwed), Some(false));
-            assert_eq!(notes.stands(&group, ChangeNote::ReinviteOwed), Some(false));
-            assert_eq!(notes.stands(&group, ChangeNote::ChangeUndone), Some(true));
-        }
     }
 
     // ---------- Repair ----------
@@ -15210,6 +15188,48 @@ mod receive_tests {
                 Vec::<String>::new(),
                 "{ending:?}"
             );
+        }
+    }
+
+    /// The notes that a Welcome or a re-invite is owed go with a circle that
+    /// ended for everyone, whichever ending: with the batch that says so,
+    /// each time, and at the next open's recovery. What a change of it did
+    /// is still told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_circles_owed_notes_are_cleared_with_its_batch_and_at_an_open() {
+        for ending in [EndedAs::Disbanded, EndedAs::Reinitialized] {
+            for restart in [false, true] {
+                let (_alice, bob, batch) = about_to_end(ending).await;
+                let group = bob.manager.get_circles().expect("the list")[0]
+                    .circle
+                    .mls_group_id
+                    .clone();
+                let notes = bob.manager.host().notes();
+                assert!(notes.note(&group, ChangeNote::WelcomeOwed));
+                assert!(notes.note(&group, ChangeNote::ReinviteOwed));
+                assert!(notes.note(&group, ChangeNote::ChangeUndone));
+                let bob = if restart { restarted(bob) } else { bob };
+
+                for _ in 0..2 {
+                    if restart {
+                        bob.manager.recover_owed_outputs().await;
+                    } else {
+                        let _handed = bob.manager.persist_for_routing(&batch).await;
+                    }
+                    let notes = bob.manager.host().notes();
+                    let stands = [
+                        ChangeNote::WelcomeOwed,
+                        ChangeNote::ReinviteOwed,
+                        ChangeNote::ChangeUndone,
+                    ]
+                    .map(|note| notes.stands(&group, note));
+                    assert_eq!(
+                        stands,
+                        [Some(false), Some(false), Some(true)],
+                        "{ending:?}, restart: {restart}"
+                    );
+                }
+            }
         }
     }
 

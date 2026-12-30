@@ -1128,6 +1128,7 @@ mod tests {
     use std::rc::Rc;
 
     use cgka_engine::canonicalization::V1_APP_MESSAGE_PAST_EPOCH_LIMIT;
+    use cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID;
     use cgka_traits::maintenance::{DurableGroupEvolution, MaintenanceTrigger};
     use cgka_traits::TransportEndpoint;
 
@@ -2740,6 +2741,9 @@ mod tests {
         assert!(components.contains(&NOSTR_ROUTING_COMPONENT_ID));
         assert!(components.contains(&GROUP_MESSAGE_RETENTION_COMPONENT_ID));
         assert_eq!(components.len(), default_group_components().len() + 2);
+        // While a leaf does not list it, MDK refuses a commit that would
+        // replace its circle by a successor (T-REINIT-STATE).
+        assert!(!components.contains(&GROUP_REINIT_COMPONENT_ID));
     }
 
     /// The stores an earlier release's engine wrote, one circle each.
