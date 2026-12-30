@@ -8382,14 +8382,14 @@ mod tests {
 
     #[test]
     fn recording_queries_debug_redacts_the_recorded_filters() {
-        let author = nostr::Keys::generate().public_key();
+        let author = nostr::prelude::Keys::generate().public_key();
         let policy = RecordingQueries::default();
         policy
             .handle()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Filter::new().author(author).custom_tag(
-                nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+                nostr::prelude::SingleLetterTag::LOWERCASE_H,
                 "c0ffee11c0ffee11c0ffee11c0ffee11",
             ));
         crate::assert_debug_redacted!(

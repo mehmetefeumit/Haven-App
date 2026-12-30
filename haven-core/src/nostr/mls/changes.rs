@@ -604,7 +604,9 @@ fn rekey_unstaged(
 // ── The fold ────────────────────────────────────────────────────────────────
 
 /// What [`fold_effects`] read of a batch for its caller.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+///
+/// No `Debug`: it names circles by their MLS group id (Rule 15).
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Folded {
     /// A relay acknowledged a location of the batch.
     pub location_accepted: bool,

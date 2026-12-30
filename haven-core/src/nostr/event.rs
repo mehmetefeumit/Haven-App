@@ -648,10 +648,8 @@ mod tests {
 
     #[test]
     fn a_signature_by_another_key_over_the_same_id_is_refused() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
                 .unwrap();
@@ -667,10 +665,8 @@ mod tests {
 
     #[test]
     fn a_signature_with_one_bit_flipped_is_refused() {
-        use chrono::Duration;
-
         let keypair = EphemeralKeypair::generate();
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
         let mut event =
             SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
                 .unwrap();

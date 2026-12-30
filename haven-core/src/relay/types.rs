@@ -220,10 +220,10 @@ mod tests {
 
     #[test]
     fn relay_fetch_outcome_debug_redacts_the_relay_and_the_events() {
-        use nostr::{EventBuilder, Keys};
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
         let keys = Keys::generate();
-        let event = EventBuilder::text_note("canary note 7f3a")
-            .sign_with_keys(&keys)
+        let event = EventBuilder::new(Kind::TextNote, "canary note 7f3a")
+            .finalize(&keys)
             .expect("sign");
         let outcome = RelayFetchOutcome {
             relay_url: RELAY.to_owned(),

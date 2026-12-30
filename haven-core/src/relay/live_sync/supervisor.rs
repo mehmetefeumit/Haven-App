@@ -2625,7 +2625,7 @@ mod supervisor_isolation_tests {
         }
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let (processor, _dir) = bare_processor();
-        processor.note_subscription_opened("aa00", chrono::Utc::now().timestamp() - 10);
+        processor.note_subscription_opened("aa00", crate::util::unix_now_secs() - 10);
         assert!(
             !processor.all_advances_consumed(),
             "precondition: an open generation owes its advance"
@@ -2723,7 +2723,7 @@ mod supervisor_isolation_tests {
         let processor = Arc::new(EngineProcessor::new(Arc::clone(&circle), EventBus::new()));
         // In the recent past: the EOSE's advance is capped at the wall
         // clock, which a window opened before now never reaches.
-        let opened_at = chrono::Utc::now().timestamp() - 10;
+        let opened_at = crate::util::unix_now_secs() - 10;
         let cursor = |group_hex: &str| {
             circle
                 .read_sync_cursor(&group_cursor_stream(group_hex))

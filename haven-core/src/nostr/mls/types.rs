@@ -47,6 +47,7 @@ pub use cgka_traits::error::EngineError;
 #[cfg(any(test, feature = "test-utils"))]
 pub use marmot_session::SessionError;
 
+use crate::log_alias;
 use crate::nostr::NostrError;
 
 // ── MDK errors: a fixed code, never their own text ───────────────────────────

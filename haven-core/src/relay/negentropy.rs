@@ -185,7 +185,7 @@ impl NegMemo {
         if let Some(set) = self.pass_clock_ms {
             return set;
         }
-        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+        u64::try_from(crate::util::unix_now_millis()).unwrap_or(0)
     }
 
     /// The routes of one pass: `routes`, sorted by routing id, rotated to

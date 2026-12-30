@@ -4952,7 +4952,7 @@ impl<L: ?Sized> LedgeredLookup<'_, L> {
             .record_contaminated_relays(
                 &urls(inbox),
                 ContaminationSource::Welcome,
-                chrono::Utc::now().timestamp(),
+                crate::util::unix_now_secs(),
             )
             .is_ok()
     }
@@ -5325,7 +5325,7 @@ impl CircleManager {
             };
         let written = Mutex::new(None);
         let before_publish = |group: &GroupId| -> Result<()> {
-            let now = chrono::Utc::now().timestamp();
+            let now = crate::util::unix_now_secs();
             let circle = Circle {
                 mls_group_id: group.clone(),
                 nostr_group_id: routing_id,
@@ -6166,7 +6166,7 @@ impl CircleManager {
                             circle.map_or(Ok(()), |circle| {
                                 self.storage.note_rotation_confirmed(
                                     &circle.nostr_group_id,
-                                    chrono::Utc::now().timestamp_millis(),
+                                    crate::util::unix_now_millis(),
                                 )
                             })
                         })
@@ -6865,10 +6865,10 @@ impl CircleManager {
             longitude: msg.longitude,
             geohash: msg.geohash,
             display_name: msg.display_name,
-            timestamp: msg.timestamp.timestamp(),
-            expires_at: msg.expires_at.timestamp(),
+            timestamp: msg.timestamp.as_second(),
+            expires_at: msg.expires_at.as_second(),
             purge_after: 0, // recomputed authoritatively by upsert
-            updated_at: chrono::Utc::now().timestamp(),
+            updated_at: crate::util::unix_now_secs(),
         };
         match self.upsert_last_known_location(&row) {
             Ok(()) => Persisted::Stored,
@@ -7281,7 +7281,7 @@ mod spine_tests {
     /// The senders whose fix is stored under `routing_id`.
     fn stored_senders(manager: &CircleManager, routing_id: &[u8; 32]) -> Vec<String> {
         let mut senders: Vec<String> = manager
-            .snapshot_last_known_for_circle(routing_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(routing_id, crate::util::unix_now_secs())
             .expect("the rows are read")
             .into_iter()
             .map(|row| row.sender_pubkey)
@@ -8875,7 +8875,7 @@ mod send_tests {
         let relay = ScriptedRelay::start();
         let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
         let bob_hex = bob.keys.public_key().to_hex();
-        let today = chrono::Utc::now().timestamp();
+        let today = crate::util::unix_now_secs();
         alice
             .manager
             .storage
@@ -9342,13 +9342,13 @@ mod send_tests {
         relay.on_publish(|_| Verdict::Keep);
         due(&alice.manager, &group);
         let before = epoch(&alice.manager, &group);
-        let from_ms = chrono::Utc::now().timestamp_millis();
+        let from_ms = crate::util::unix_now_millis();
         let _drive = alice
             .manager
             .drive_foreground(NOW_MS)
             .await
             .expect("driven");
-        let until_ms = chrono::Utc::now().timestamp_millis();
+        let until_ms = crate::util::unix_now_millis();
         assert_eq!(
             commits_on(&relay),
             1,
@@ -9895,7 +9895,7 @@ mod send_tests {
         let (dialled, offered) = (own.connections(), own.offers());
         let emptied = alice.manager.maintain_key_package().await.expect("ticked");
 
-        assert_eq!(emptied, KpMaintenanceOutcome::no_op(0, 0));
+        assert!(emptied == KpMaintenanceOutcome::no_op(0, 0));
         assert_eq!(
             alice
                 .manager
@@ -10673,10 +10673,7 @@ mod send_tests {
         alice
             .manager
             .storage
-            .sync_co_members(
-                std::slice::from_ref(&bob_hex),
-                chrono::Utc::now().timestamp(),
-            )
+            .sync_co_members(std::slice::from_ref(&bob_hex), crate::util::unix_now_secs())
             .expect("a directory row");
         fail_deletes_from(&alice.manager, "member_directory");
 
@@ -12703,7 +12700,7 @@ mod send_tests {
     }
 
     fn now_secs_i64() -> i64 {
-        chrono::Utc::now().timestamp()
+        crate::util::unix_now_secs()
     }
 
     fn a_kept_fix(manager: &CircleManager, sender: &PublicKey) {
@@ -13120,7 +13117,7 @@ mod receive_tests {
     fn stored_senders(manager: &CircleManager, routing_id: &[u8; 32]) -> Vec<String> {
         let mut senders: Vec<String> = manager
             .storage
-            .snapshot_last_known_for_circle(routing_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(routing_id, crate::util::unix_now_secs())
             .expect("the rows are read")
             .into_iter()
             .map(|row| row.sender_pubkey)
@@ -14298,7 +14295,7 @@ mod receive_tests {
     /// How many fixes the app would be shown for the circle.
     fn shown(manager: &CircleManager) -> usize {
         manager
-            .snapshot_last_known_for_circle(&ROUTING, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&ROUTING, crate::util::unix_now_secs())
             .expect("the fixes")
             .len()
     }
@@ -15236,7 +15233,7 @@ mod receive_tests {
     // ---------- The member directory ----------
 
     fn now() -> i64 {
-        chrono::Utc::now().timestamp()
+        crate::util::unix_now_secs()
     }
 
     /// Where `pubkey_hex` stands in the member directory now.
@@ -17053,7 +17050,9 @@ mod receive_tests {
         let (ticked, list) = told.expect("told");
         assert!(ticked.clock_rejected.is_some() && list.is_some(), "premise");
         assert!(!lines.is_empty(), "nothing was captured");
-        let said = format!("{ticked:?} {list:?} {}", lines.join("\n"));
+        // The outcome's one field read off a relay's answer; the rest are
+        // counts and flags.
+        let said = format!("{:?} {list:?} {}", ticked.clock_rejected, lines.join("\n"));
         for planted in ["planted", own.url()] {
             assert!(!said.contains(planted), "a relay's own words were kept");
         }
@@ -22713,7 +22712,7 @@ mod tests {
         // the never-purge sentinel and are offered as current for good.
         let circle = setup_two_party_circle().await;
         let alice_hex = circle.alice_keys.public_key().to_hex();
-        let today = chrono::Utc::now().timestamp();
+        let today = crate::util::unix_now_secs();
         let row = |now| {
             circle
                 .bob
@@ -22736,7 +22735,7 @@ mod tests {
         left_for_good(&circle.bob, &circle.mls_group_id).await;
 
         // Read with no further reconcile: the leave itself has to have done it.
-        let after = chrono::Utc::now().timestamp();
+        let after = crate::util::unix_now_secs();
         let midnight = |secs: i64| secs - secs % 86_400;
         let kept = row(today).expect("kept as a recent contact");
         assert_eq!(
