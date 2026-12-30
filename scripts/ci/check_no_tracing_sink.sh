@@ -2,11 +2,12 @@
 # CI guard: no Rust log sink the app does not control (Security Rule 15).
 #
 # MDK logs through `tracing`, and its events carry values Rule 15 forbids in a
-# log — exact counts among them (v0.10.4 `cgka-session/src/lib.rs:382-389`
-# reports how many KeyPackages it retired and kept). Today those events reach
+# log — exact counts among them (v0.24.0 `marmot-session/src/session.rs:718-725`
+# reports how many KeyPackages it retired and kept) — as nostr-sdk's carry the
+# relay's URL (0.45.6 `relay/inner.rs:464-471`). Today those events reach
 # nothing: `tracing` is resolved without its `log` dependency and Haven installs
 # no subscriber. That protection is an accident of the graph. One crate that
-# turns on `tracing/log` forwards every MDK event into Haven's `log` pipeline,
+# turns on `tracing/log` forwards every such event into Haven's `log` pipeline,
 # and one subscriber crate hands them a sink of their own. So:
 #
 #   L1  in every Cargo root's lockfile, no `tracing` package lists `log` among

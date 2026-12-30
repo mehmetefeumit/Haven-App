@@ -205,10 +205,10 @@ rust|src/directory/|97                       # measured 99.66% (292/293)
 # limit-clamping relay, a poisoned paging boundary, an unserved chase page and
 # an unfinishable window, and the pager's termination rule has pure unit tests.
 #
-# Rule 13's receive side had a file of its own, auto_commit.rs, pinned at 100
-# until W9q deleted it: a receive plane now records what it stages in the hold
-# that staged it, and the fanout driver alone sends it, confirms it on an ack
-# and rolls it back only on proof (`src/relay/fanout.rs`). Proofs:
+# Rule 13's mechanism is MDK's session runtime over
+# `src/relay/runtime_transport.rs`, for what a receive plane stages as for what
+# the user asks: the runtime records it, sends it, confirms it on an ack and
+# rolls it back only on proof. Proofs: that file's own tests,
 # tests/fanout_driver_e2e.rs, tests/selfremove_autopublish_e2e.rs and
 # security_rule_gates.rs `a_fanout_is_the_only_way_a_commit_leaves_the_device`.
 rust|src/relay/live_sync/|95                 # measured 97.24% (2921/3004)

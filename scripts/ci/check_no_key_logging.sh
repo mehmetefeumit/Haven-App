@@ -69,8 +69,9 @@
 #      ALLOWLIST of Haven's own targets (`haven_core`, `rust_lib_haven`) with
 #      `keyring_core` named Off and everything else Off. keyring-core logs
 #      `created entry {:?}` at DEBUG with the STORE's credential `Debug`;
-#      `tungstenite` logs the `Host:` header and `nostr-relay-pool` logs relay
-#      URLs — through the same `log` facade Haven uses. A denylist names the
+#      `tungstenite` logs the `Host:` header — through the same `log` facade
+#      Haven uses, as nostr-sdk's relay URLs would be if `tracing` were ever
+#      bridged into it (check_no_tracing_sink.sh). A denylist names the
 #      dependencies somebody has already caught; an allowlist makes the next
 #      one silent by default. The allowlist is the `HavenTargetFilter`
 #      wrapper (oslog matches a category EXACTLY, so it cannot express one
@@ -357,7 +358,7 @@ check_keyring_filter() { # <api.rs path>
     if ! grep -qF 'HavenTargetFilter(' <<<"${stmt}"; then
       fail "a logger backend is installed OUTSIDE the HavenTargetFilter allowlist:"
       printf '    %s\n' "${stmt}" >&2
-      echo "  tungstenite and nostr-relay-pool log relay hosts through the same facade; wrap it." >&2
+      echo "  tungstenite logs relay hosts through the same facade; wrap it." >&2
       rc=1
     fi
     # (c) the backend's OWN default: Off, with Haven's targets re-enabled (an

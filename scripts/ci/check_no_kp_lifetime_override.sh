@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # CI guard: shipped code must never set a KeyPackage's lifetime.
 #
-# openmls's `KeyPackageBuilder` exposes a lifetime setter (`pub` at
-# openmls-0.8.1/src/key_packages/mod.rs:467). Haven's KeyPackages take the
-# library default (84 days, lifetime.rs:11) and rotate on that clock
-# (`haven-core/src/relay/maintenance/kp_lifetime.rs`). A call to the setter in
-# a shipped path could LENGTHEN `not_after` — a published KeyPackage, and the
-# init key a Welcome is sealed to, outliving the rotation it is supposed to
-# obey. That is the weakening the soak plan's OD-8 refused as a test seam, and
+# openmls's `KeyPackageBuilder` exposes a lifetime setter. MDK calls it for
+# every package it builds, with 30 days (`KEY_PACKAGE_LIFETIME_SECS`,
+# `cgka-engine/src/key_package.rs`), and its session runtime replaces a package
+# 6 to 7 days after publication. A call in a shipped path could LENGTHEN
+# `not_after` — a published KeyPackage, and the init key a Welcome is sealed
+# to, outliving the replacement it is supposed to obey. That is the weakening the soak plan's OD-8 refused as a test seam, and
 # it must not arrive as a product line either.
 #
 # The Tier-1 soak rig calls the setter on purpose (S12 `kp-expired-rejected`
