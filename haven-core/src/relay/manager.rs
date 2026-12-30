@@ -6098,6 +6098,124 @@ mod tests {
         );
     }
 
+    /// Every way Haven itself hands the publish pool an event.
+    #[derive(Clone, Copy, Debug)]
+    enum SendPath {
+        Ladder,
+        ProfileLadder,
+        ProfileOffer,
+        Offer,
+        Background,
+    }
+
+    impl SendPath {
+        const ALL: [Self; 5] = [
+            Self::Ladder,
+            Self::ProfileLadder,
+            Self::ProfileOffer,
+            Self::Offer,
+            Self::Background,
+        ];
+
+        /// Sends `event` and returns once the send has ended: whether the
+        /// relay took it, which the background path does not say.
+        async fn send(self, manager: &RelayManager, event: &Event, relays: &[String]) -> bool {
+            let sent = match self {
+                Self::Ladder => manager.publish_event(event, relays).await,
+                Self::ProfileLadder => manager.publish_profile_event(event, relays).await,
+                Self::ProfileOffer => manager.offer_profile_event(event, relays).await,
+                Self::Offer => {
+                    return manager
+                        .offer_event_to(event, &relays[0], wait_budget(30))
+                        .await
+                        .expect("a loopback relay may be dialled")
+                        == SendAck::Accepted;
+                }
+                Self::Background => {
+                    // Its send runs in a task nothing hands back, so the task
+                    // is spawned on a runtime that holds no other: the send
+                    // has ended when that runtime holds none.
+                    let own = sending_runtime();
+                    let begun = {
+                        let _on = own.enter();
+                        manager.publish_event_background(event.clone(), relays)
+                    };
+                    while own.metrics().num_alive_tasks() > 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    own.shutdown_background();
+                    return begun.is_ok();
+                }
+            };
+            sent.is_ok_and(|result| result.is_success())
+        }
+    }
+
+    /// A read under way on a relay's socket as that relay acknowledges a
+    /// publish gets its whole answer there: an acknowledged publish ends
+    /// neither the relay object nor its connection, on any send path.
+    ///
+    /// The relay sets the order, so none of it is the scheduler's: it
+    /// acknowledges the event only in answer to the read's REQ, which it is
+    /// sent once it holds the event, and serves the read only once the
+    /// publish has ended.
+    #[tokio::test]
+    async fn a_publish_never_cuts_a_read_that_starts_as_it_ends() {
+        for path in SendPath::ALL {
+            let relay = ScriptedRelay::start();
+            let relays = [relay.url().to_string()];
+            let url = RelayUrl::parse(relay.url()).expect("loopback url");
+            let manager = RelayManager::new();
+            // Dialled here: a connection is served on the runtime that
+            // dialled it, and the background path sends from one of its own.
+            assert!(RelayManager::connect_one(&manager.client, &url, CONNECTION_TIMEOUT).await);
+            let socket = pool_relay(&manager, relay.url()).await;
+            let event = throwaway_note("acknowledged");
+            let (offered, mut reached) = tokio::sync::watch::channel(false);
+            relay.on_publish(move |_| {
+                offered.send_replace(true);
+                Verdict::KeepSilently
+            });
+            let (ended, publish_ended) = tokio::sync::watch::channel(false);
+            relay.answer(
+                |_| true,
+                vec![
+                    Frame::Text(serde_json::json!(["OK", event.id, true, ""]).to_string()),
+                    Frame::Hold(publish_ended),
+                    Frame::Event(event.clone()),
+                    Frame::Eose,
+                ],
+            );
+
+            let read = async {
+                reached.wait_for(|offered| *offered).await.expect("it runs");
+                manager
+                    .fetch_events_per_relay(Filter::new().id(event.id).limit(1), &relays)
+                    .await
+                    .expect("never errs")
+                    .remove(0)
+            };
+            let publish = async {
+                let accepted = path.send(&manager, &event, &relays).await;
+                ended.send_replace(true);
+                accepted
+            };
+            let (answer, accepted) = futures::future::join(read, publish).await;
+
+            assert!(accepted, "{path:?}: the relay acknowledged the event");
+            assert!(
+                answer.drained && answer.events == [event],
+                "{path:?}: the read under way as the publish ended did not get \
+                 its whole answer",
+            );
+            assert_eq!(
+                (socket.status(), relay.connections()),
+                (PoolRelayStatus::Connected, 1),
+                "{path:?}: the publish ended the relay object the read was on",
+            );
+        }
+    }
+
     // ---- NIP-77 ---------------------------------------------------------------
 
     /// A NIP-77 session advertises nothing the device holds and asks for

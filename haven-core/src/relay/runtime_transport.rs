@@ -2222,8 +2222,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
-    use crate::relay::manager::{has_ended, publish_relay_options, LOCATION_SEND_MS};
-    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::manager::{has_ended, publish_relay_options, RelayManager, LOCATION_SEND_MS};
+    use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
     use crate::relay::verified::{verified_client, VerifiedOptions};
 
     // ── Fixtures ─────────────────────────────────────────────────────────────
@@ -2356,6 +2356,11 @@ mod tests {
 
     /// [`rig`], cut by `latch`.
     fn rig_on(latch: Arc<SendsLatch>) -> Rig {
+        rig_over(verified_client(VerifiedOptions::default(), None), latch)
+    }
+
+    /// [`rig_on`], over `client`.
+    fn rig_over(client: Client, latch: Arc<SendsLatch>) -> Rig {
         let clock = manual();
         let rows = Arc::new(Rows::default());
         let RuntimeTransport {
@@ -2364,7 +2369,7 @@ mod tests {
             gate,
             relay,
         } = assemble(
-            verified_client(VerifiedOptions::default(), None),
+            client,
             Arc::clone(&rows) as Arc<dyn FanoutRows>,
             Arc::clone(&clock) as Arc<dyn WallClock>,
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
@@ -5165,6 +5170,83 @@ mod tests {
         assert_eq!(accepted(&taken), 1);
         assert_eq!(held.status(), RelayStatus::Connected);
         assert_eq!(relay.connections(), 1);
+    }
+
+    /// A read under way on the publish pool as a relay acknowledges a commit
+    /// or a location gets its whole answer on that relay's socket: an
+    /// acknowledged send ends neither the relay object nor its connection.
+    /// With no close asked of the pool: one asked for is made as the last
+    /// attempt ends (`relay::send_pool`).
+    ///
+    /// The relay sets the order: it acknowledges the event only in answer to
+    /// the read's REQ, which it is sent once it holds the event, and serves
+    /// the read only once the send has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fanout_publish_never_cuts_a_read_that_starts_as_it_ends() {
+        for commit in [true, false] {
+            let what = if commit { "a commit" } else { "a location" };
+            let relay = ScriptedRelay::start();
+            // The transport rides the manager's publish client, as a
+            // session's does, so the manager's fetch shares its pool.
+            let manager = RelayManager::new();
+            let rig = rig_over(manager.publish_client().clone(), Arc::default());
+            let url = RelayUrl::parse(relay.url()).expect("a relay url");
+            let socket = fresh_publish_target(&rig.relay.client, &url).await;
+            let socket = socket.expect("the pool registers it");
+            let event = if commit {
+                change_event(&rig)
+            } else {
+                location_event(&rig, rig.clock.secs() + 228)
+            };
+            let _permit = (!commit).then(|| rig.gate.location_send(CIRCLE.to_vec(), 0));
+            let (offered, mut reached) = watch::channel(false);
+            relay.on_publish(move |_| {
+                offered.send_replace(true);
+                Verdict::KeepSilently
+            });
+            let (ended, send_ended) = watch::channel(false);
+            relay.answer(
+                |_| true,
+                vec![
+                    Frame::Text(serde_json::json!(["OK", event.id, true, ""]).to_string()),
+                    Frame::Hold(send_ended),
+                    Frame::Event(event.clone()),
+                    Frame::Eose,
+                ],
+            );
+
+            let read = async {
+                reached.wait_for(|offered| *offered).await.expect("it runs");
+                let asked = nostr::prelude::Filter::new().id(event.id).limit(1);
+                let answers = manager
+                    .fetch_events_per_relay(asked, &[relay.url().to_owned()])
+                    .await;
+                answers.expect("never errs").remove(0)
+            };
+            let send = async {
+                let request = to_circle(&event, &[relay.url()]);
+                let result = if commit {
+                    rig.adapter.publish_commit(request).await
+                } else {
+                    rig.adapter.publish(request).await
+                };
+                ended.send_replace(true);
+                result
+            };
+            let (answer, result) = tokio::join!(read, send);
+
+            assert_eq!(accepted(&result), 1, "{what}: the relay acknowledged it");
+            assert!(
+                answer.drained && answer.events == [event],
+                "{what}: the read under way as the send ended did not get its \
+                 whole answer",
+            );
+            assert_eq!(
+                (socket.status(), relay.connections()),
+                (RelayStatus::Connected, 1),
+                "{what}: the send ended the relay object the read was on",
+            );
+        }
     }
 
     /// A relay that never answers keeps its socket for the attempt's own
