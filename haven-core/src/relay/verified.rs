@@ -9,7 +9,7 @@
 //! refuses therefore reaches no consumer and cannot displace the genuine event
 //! whose id it borrows. The pool's check is the pool's; this one is Haven's
 //! (Security Rule 16), so what a relay event must pass does not move with the
-//! pool's. Tracker `T-POOL-VERIFY-CACHE`; guarded by
+//! pool's. Trackers `T-POOL-VERIFY-CACHE` and `T-FORGED-COPY-SEEN`; guarded by
 //! `scripts/ci/check_engine_client_options.sh`.
 
 use std::future::Future;
