@@ -149,7 +149,7 @@ pub enum RawSignal {
     ///
     /// Carries the CLASSIFICATION, never the relay's free-text reason: the text
     /// is attacker-chosen and has exactly one use here — the NIP-01
-    /// machine-readable prefix that says whether nostr-relay-pool deleted the
+    /// machine-readable prefix that says whether the pool deleted the
     /// subscription (see [`ClosedKind`]) — so it is resolved at the edge and
     /// never travels further.
     SubscriptionClosed {
@@ -268,7 +268,8 @@ pub enum NotifDisposition {
 /// session — including the one a held cursor exists to obtain, for an object the
 /// engine refused and kept nothing of (Security Rule 12; Marmot
 /// `transports/nostr.md`, `resource_refused`). The engine is the one dedupe: it
-/// answers a repeat of an object it did keep as a duplicate.
+/// answers a repeat of an object it did keep as a duplicate (tracker
+/// T-POOL-SEEN).
 ///
 /// `EndOfStoredEvents` is the only one the live plane trusts for anything: it is
 /// the relay stating that it has handed over everything it stored for a REQ,

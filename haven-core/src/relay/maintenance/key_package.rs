@@ -112,7 +112,7 @@ pub(crate) struct KeyPackageCandidate {
 
 impl KeyPackageCandidate {
     /// Validates a fetched kind-30443 of `account` the way MDK's receive side
-    /// does (`marmot-app/src/key_package_records.rs:367-455`, which Haven
+    /// does (`nostr-directory/src/published_records.rs:843`, which Haven
     /// cannot call — `docs/MDK_UPSTREAM_TRACKER.md` T-30443-VALIDATE): the
     /// package decodes as a current, unexpired Current-profile `KeyPackage`
     /// whose credential is its author, `i` is its decoded ref, and each
@@ -176,8 +176,8 @@ impl KeyPackageCandidate {
     /// so a tagged package belongs to another app on the same account, and a
     /// Welcome built on it reaches that app: Haven shows the invitation and
     /// can never open it. This tier is Haven's own, ahead of the spec's order;
-    /// MDK ranks by the same self-asserted label, also ahead of freshness
-    /// (`marmot-app/src/key_package_records.rs:125-156,214-237`). It only
+    /// MDK has none and invites every fresh device of the account
+    /// (`nostr-directory/src/published_records.rs:1514`). It only
     /// orders packages that already passed admission and never revives an
     /// inadmissible one (`docs/MDK_UPSTREAM_TRACKER.md` T-KP-CLIENT-RANK).
     ///

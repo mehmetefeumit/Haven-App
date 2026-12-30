@@ -283,7 +283,7 @@ pub const CATCHUP_MAX_EVENTS_PER_PAGE: usize = 500;
 /// A wake budget is 20–25 s while one page's fetch is bounded by the relay
 /// timeout, so the DEADLINE, not this constant, is what usually stops a long
 /// chase. One badly backlogged circle can spend the whole wake where it
-/// previously cost a single round, after which `run_catchup_all_circles` breaks
+/// previously cost a single round, after which the sweep breaks
 /// before the remaining circles are swept at all — they simply wait for the next
 /// wake, cursors untouched. What it no longer costs is the ingest: pages are
 /// applied as they arrive, so a deadline landing mid-chase leaves everything
@@ -1842,8 +1842,7 @@ const fn refetch_plane(relay_mgr: &RelayManager, deadline: Instant) -> Plane<'_>
 /// Refused ids asked for in one REQ, each REQ capped at as many events as it
 /// names, so no answer can exceed what was asked for.
 ///
-/// MDK's own by-id batch (`transport-nostr-adapter/src/sdk_client.rs:66`):
-/// half the number whose REQ outgrows the 16 384 bytes NIP-11 gives as an
+/// Half the number whose REQ outgrows the 16 384 bytes NIP-11 gives as an
 /// example `max_message_length`.
 pub const REFETCH_IDS_PER_REQ: usize = 128;
 
@@ -2370,7 +2369,8 @@ async fn sweep_one_circle(
 /// the refused ledger owes, everything that came back ([`negentropy::NegCoverage::whole`]). Both bounds of the band are local
 /// clock readings, so nothing remote enters the comparison, and what the pass
 /// took in joins `classified`, whose hold-backs still bound the advance. A
-/// routing with a relay that does not speak NIP-77 keeps the pager's rule.
+/// routing with a relay that does not speak NIP-77 keeps the pager's rule
+/// (tracker T-NIP77-FALLBACK).
 async fn reconciled_window(
     sweep: &CircleSweep<'_>,
     neg: Option<&NegRoute>,

@@ -195,7 +195,7 @@ fn canonical_session_key(db_path: &Path) -> Result<PathBuf> {
 ///
 /// [`Self::acquire`] fails closed if the path is already registered; the guard
 /// releases the path on `Drop`, so a legitimately-closed session can be reopened
-/// with no false lockout.
+/// with no false lockout (tracker T-SESSION-GUARD).
 ///
 /// # Cross-process scope (documented decision)
 ///
@@ -787,8 +787,8 @@ pub fn set_stored_message_write_fault_sparing_for_test(
 ///
 /// How the engine is made to fail at the first thing it stores of a message
 /// it opens — the row keyed by what the message carries, which it writes in
-/// the transaction that processes the message (v0.10.4
-/// `cgka-engine/src/message_processor/ingest.rs` 1207-1213) — while what it
+/// the transaction that processes the message
+/// (`cgka-engine/src/message_processor/ingest.rs:1688`) — while what it
 /// had already stored is re-stated freely. Armed across a rollback it fails
 /// the replay that follows the rollback's own transaction at the first
 /// parked event, with nothing of that event stored; armed across the sweep
@@ -864,9 +864,8 @@ pub fn set_new_stored_message_fault_naming_for_test(
 /// How the engine's replay of what it parked behind a commit is made to fail
 /// at one row AFTER it has opened that row's message and stored what it
 /// held: the last thing the replay does with a parked row is re-state it
-/// (v0.10.4 `cgka-engine/src/message_processor/mod.rs` 3661-3663), and when
-/// that write fails the loop ends there with every row behind it still
-/// parked (3698-3706).
+/// (`cgka-engine/src/message_processor/mod.rs:4984-4986`), and when that
+/// write fails the loop ends there with every row behind it still parked.
 ///
 /// # Errors
 ///
@@ -897,8 +896,8 @@ pub fn set_stored_message_write_fault_naming_for_test(
 /// Arms or disarms an abort on the deletion of every stored message row.
 ///
 /// How MDK's `release_message_for_replay` is made to fail as it does when
-/// its receipt journal is full or the store errs (v0.10.4
-/// `storage-sqlite/src/storage/messages.rs` 267-312): the release is one
+/// its receipt journal is full or the store errs
+/// (`storage-sqlite/src/protocol/storage/messages.rs:282`): the release is one
 /// transaction that ends in the row's deletion, so the row stands.
 ///
 /// # Errors
@@ -1031,7 +1030,7 @@ pub fn forge_stored_event_signature_for_test(
 /// the engine may still give that row any other state.
 ///
 /// `3` is `MessageState::Failed` as `storage-sqlite` stores it
-/// (v0.10.4 `storage-sqlite/src/codec.rs` 264). Were MDK to renumber it, the
+/// (`storage-sqlite/src/base/codec.rs:279`). Were MDK to renumber it, the
 /// retirement would simply succeed and the test that armed this would say so.
 ///
 /// # Errors
@@ -1171,11 +1170,11 @@ pub fn set_welcome_record_write_fault_for_test(
 /// Arms or disarms an abort on the write of one epoch's retained anchor: the
 /// snapshot the engine takes of a group as it stands at `epoch`.
 ///
-/// How a confirm is made to fail AFTER its durable transaction: the engine
-/// retains the anchor of the epoch a commit leaves before it merges, and the
-/// anchor of the epoch it reaches once the merge has committed and before it
-/// leaves `PendingPublish` (v0.10.4 `cgka-engine/src/publish.rs` 105-107,
-/// 260-272). Arm it for the epoch the commit reaches.
+/// How a confirm is made to fail at the end of its durable transaction: the
+/// engine retains the anchor of the epoch a commit leaves before it merges,
+/// and the anchor of the epoch it reaches after the merge, both in that one
+/// transaction (`cgka-engine/src/publish.rs:273`, `:441`). Arm it for the
+/// epoch the commit reaches.
 ///
 /// The name is MDK's (`cgka-engine/src/openmls_projection.rs`
 /// `retained_anchor_snapshot_name`); were it to change, the confirm would
@@ -1244,8 +1243,8 @@ pub fn set_fanout_write_fault_naming_for_test(
 /// How many outer transport ids the engine holds as processed for `group`.
 ///
 /// Test-only read. The engine keeps one `cgka_processed_transport_ids` row per
-/// peeled wrapper for the life of its group (MDK v0.10.4
-/// `storage-sqlite/src/migrations/0058_processed_transport_ids.rs`), prunes
+/// peeled wrapper for the life of its group
+/// (`storage-sqlite/src/base/migrations/0058_processed_transport_ids.rs`), prunes
 /// none and exposes no count, so this is the only instrument that can watch
 /// the table grow (`docs/MDK_UPSTREAM_TRACKER.md` T-DEDUPE-GROWTH). It only
 /// reads, so a live database is fine. The count is compared in process, never
@@ -1278,7 +1277,7 @@ pub fn processed_transport_id_count_for_test(
 /// Test-only read. `MessageStorage::release_message_for_replay` journals a
 /// receipt for each row it releases only where the account projection has a
 /// row — a host of MDK's own — and fails once that journal holds 8 192 of
-/// them (v0.10.4 `storage-sqlite/src/storage/messages.rs` 267-303). Haven
+/// them (`storage-sqlite/src/protocol/storage/messages.rs:282-321`). Haven
 /// has no such host and consumes no receipt, so both must read zero.
 ///
 /// # Errors

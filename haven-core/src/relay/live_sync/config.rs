@@ -28,7 +28,7 @@ pub const BUS_CAP: usize = 8192;
 /// Sized to absorb a burst while a slow `SQLCipher` decrypt runs; on overflow
 /// the receiver's `try_send` drops the DELIVERY (never blocking the pool) and
 /// holds the dropped `kind:445`'s circle at its `created_at`, so the next REQ
-/// asks for it again.
+/// asks for it again (tracker T-757).
 ///
 /// That hold-back is what makes the cap a THROTTLE rather than a discard, and
 /// it is not optional. A cursor advance is anchored on the subscription's own

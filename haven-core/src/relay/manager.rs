@@ -306,7 +306,8 @@ const fn connection_over(status: PoolRelayStatus) -> bool {
 /// Drops `relay` from the publish pool, whatever it is doing.
 ///
 /// Shut down first: a clone of the object another call still holds can then
-/// never dial it again, so nothing queued on it can leave later. The pool's
+/// never dial it again, so nothing queued on it can leave later (tracker
+/// T-SDK-RESIDUALS). The pool's
 /// entry for its URL goes only if it has ended too, which `relay` now has:
 /// a fresh object another caller registered there since normally stays in
 /// use.
@@ -1606,11 +1607,12 @@ impl RelayManager {
     /// it is invalid: an older one may name material its owner has deleted.
     /// Each slot's event is then validated ([`KeyPackageCandidate::validate`]:
     /// the Welcome goes to the event's author and the leaf joins under the
-    /// package's credential, so both must be the account asked for), the
+    /// package's credential, so both must be the account asked for; tracker
+    /// T-KP-AUTHOR), the
     /// valid ones are filtered by the target's admission rule `admit`, and
     /// only then ranked ([`KeyPackageCandidate::rank`]) — the order
     /// `foundation/key-packages.md:65-66,72-75` requires, and MDK's own
-    /// (`marmot-app/src/key_package_records.rs`). Freshness therefore
+    /// (`nostr-directory/src/published_records.rs`). Freshness therefore
     /// never puts a package the target cannot admit ahead of one it can.
     ///
     /// When nothing is admissible the best valid candidate is handed back, and
@@ -2012,7 +2014,8 @@ impl RelayManager {
     /// clean `EOSE`, on the subscription timeout, on the idle timeout and on a
     /// mid-delivery disconnect alike — the reason is dropped before it reaches
     /// the caller. The relay's raw notification stream still carries it, and
-    /// `EOSE` is the only member of that set which says the page is whole.
+    /// `EOSE` is the only member of that set which says the page is whole
+    /// (tracker T-POOL-EOSE).
     ///
     /// # Ordering, and the two races that are closed by construction
     ///
@@ -2352,7 +2355,7 @@ impl Default for RelayManager {
 ///
 /// Entries are dropped, never the list: rejecting all of it over one bad entry
 /// would let an account make itself unresolvable (MDK draws the same line,
-/// `transport-nostr` `retain_safe_endpoints`).
+/// `transport-nostr` `retain_safe_endpoints`; tracker T-FOREIGN-RELAYS).
 pub fn retain_dialable_foreign_relays<'a>(
     candidates: impl Iterator<Item = &'a str>,
 ) -> Vec<String> {

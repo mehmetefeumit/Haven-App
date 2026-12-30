@@ -2,8 +2,8 @@
 //!
 //! # Why hold, not decrypt
 //!
-//! In the Dark Matter stack, feeding a gift-wrapped welcome (kind 1059) into
-//! `AccountDeviceSession::ingest` **auto-joins** the group and emits
+//! Feeding a gift-wrapped welcome (kind 1059) into MDK's runtime
+//! **auto-joins** the group and emits
 //! `GroupEvent::GroupJoined`. There is no "pending / declined" MLS state — the
 //! act of ingesting is the act of accepting. To preserve Haven's accept /
 //! decline UX (and Rule 10: a decline must leave no on-wire trace), Haven holds

@@ -31,18 +31,19 @@ use crate::nostr::mls::{GroupReads, Standing};
 
 /// Planned exit strategy for a single user leaving a single circle.
 pub enum LeavePlan {
-    /// Caller is a non-admin member — issue `leave_group` directly.
+    /// Caller is a non-admin member — MDK's leave directly
+    /// (`SendIntent::Leave`).
     NonAdmin,
     /// Caller is the sole admin and at least one non-self member exists —
-    /// promote `successor`, self-demote, then `leave_group` (two-commit
-    /// handoff per MIP-03).
+    /// promote `successor`, then MDK's step-down-and-leave
+    /// (`SendIntent::StepDownAndLeave`).
     AdminHandoff {
         /// Deterministically chosen member to receive admin rights.
         successor: PublicKey,
     },
     /// Caller is one of multiple admins — skip the promotion step and go
-    /// straight to self-demote + `leave_group`. Also the resume path after
-    /// a successful promote whose demote failed.
+    /// straight to MDK's step-down-and-leave. Also the resume path after a
+    /// successful promote whose step-down failed.
     AdminDemote,
     /// Caller is the sole remaining member — no one to hand off to. The
     /// group is abandoned: local state is cleaned up with no relay commit.

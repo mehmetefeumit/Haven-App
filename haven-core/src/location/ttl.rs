@@ -40,7 +40,7 @@ pub const MAX_UPDATE_INTERVAL_SECS: u64 = 60 * 60;
 ///
 /// Nothing inbound is dropped on it, and nothing inbound is spared by it:
 /// Haven does not judge a message's validity by its `expiration` (Marmot
-/// `transports/nostr.md:190-192`), while `nostr-relay-pool` drops an expired
+/// `transports/nostr.md:190-192`), while the relay pool drops an expired
 /// event on receipt with no grace at all
 /// ([`crate::relay::clock_skew::TOTAL_LOSS_SKEW_SECS`]).
 pub const RECEIVER_EXPIRATION_GRACE_SECS: u64 = 60;

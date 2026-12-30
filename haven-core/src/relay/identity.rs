@@ -2,7 +2,7 @@
 //!
 //! One relay, one client that answers one NIP-42 challenge, registered to read
 //! only, shut down on every path. Nothing Haven publishes is ever sent on one
-//! (owner-directed 2026-12-19).
+//! (owner-directed 2026-12-19; tracker T-INBOX-READ-GATE).
 //!
 //! Authentication is a property of a whole client in `nostr-sdk` 0.45.6 (the
 //! authenticator lives in the pool's shared state, `shared.rs:79`), so "only
@@ -21,8 +21,7 @@
 //! which ends the relay's connection task (`relay/inner.rs:1717-1751`). A call
 //! dropped mid-await (a wake's budget ending) needs nothing of its own: the
 //! pool shuts down when it is dropped (`pool/mod.rs:46-58`), and a relay when
-//! its last handle is (`relay/mod.rs:82-89`) — pinned by
-//! `nip42_identity_e2e::a_read_dropped_mid_wait_still_closes_its_identity_socket`.
+//! its last handle is (`relay/mod.rs:82-89`).
 //!
 //! Nothing here logs: everything it handles names a relay, a key or an event
 //! (Security Rule 15).

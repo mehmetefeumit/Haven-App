@@ -13,7 +13,7 @@
 //!                   Event (kind 445, ready for relay)
 //! ```
 //!
-//! The single send path is the fanout driver's
+//! The single send path is
 //! [`Publishing::seal_location`] → [`mls::send_location_read`]: it
 //! stamps the inner `pubkey` with
 //! the session's own identity (W9) rather than accepting one from the caller,

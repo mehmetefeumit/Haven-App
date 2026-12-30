@@ -106,7 +106,7 @@ pub enum RelayError {
     #[error("No events found for filter")]
     NoEventsFound,
 
-    /// The event has a durable fanout row: only the fanout driver sends it.
+    /// The event has a durable fanout row: only MDK's runtime sends it.
     ///
     /// Nothing was sent. A second sender of a fanout's event would have its
     /// relay answers counted as the fanout's own.

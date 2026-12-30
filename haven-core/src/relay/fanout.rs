@@ -237,7 +237,8 @@ pub enum SendHeld {
     /// The removal of a member who left is due and was not made: every relay
     /// refused the last one and the wait that earned is still running, or
     /// no hold that may send has made it yet. Nothing is sealed for the
-    /// circle meanwhile, so that member reads nothing new.
+    /// circle meanwhile, so that member reads nothing new (tracker
+    /// T-STALE-DEPARTURE-TIMER).
     DepartureDue,
     /// A change of the circle's relays was applied while the app was away,
     /// and the call is not a claimed foreground's. Nothing is sealed for the
@@ -1259,7 +1260,8 @@ const fn epoch_unsettled(error: &AccountError) -> bool {
 
 /// The admin policy component's bytes for `admins`: a QUIC varint byte
 /// length, then the 32-byte keys ascending with no repeat — MDK's decoder
-/// refuses anything else. `None` for an empty set, which MDK refuses too.
+/// refuses anything else. `None` for an empty set, which MDK refuses too
+/// (tracker T-ADMIN-CODEC).
 fn admin_policy(admins: &[[u8; 32]]) -> Option<Vec<u8>> {
     let mut admins = admins.to_vec();
     admins.sort_unstable();
@@ -1772,7 +1774,7 @@ impl Publishing<'_> {
     /// # Errors
     ///
     /// As [`Self::remove_members`]; [`CircleError::CircleFull`] when its
-    /// Welcomes fit none of its relays and MDK undid it;
+    /// commit is too large for the circle's relays and MDK undid it;
     /// [`CircleError::EngineHeld`] while a Welcome owed is not known to be
     /// of a circle a row names ([`Self::withdraw_unwanted_welcomes`]).
     pub async fn add_members(
@@ -2622,7 +2624,8 @@ impl Publishing<'_> {
     /// gate until the next one ([`PublishGate::maintenance_stopped`]).
     ///
     /// Haven's own screen: MDK sends every Welcome it owes, and has no hook
-    /// for a host that knows the circle was refused (T-WELCOME-NO-ROW).
+    /// for a host that knows the circle was refused (T-WELCOME-NO-ROW,
+    /// T-WELCOME-WITHDRAW).
     ///
     /// [`PublishGate::maintenance_stopped`]: crate::relay::runtime_transport::PublishGate::maintenance_stopped
     pub fn withdraw_unwanted_welcomes(&self, rx: &mut Receive<'_>) -> bool {
@@ -2806,7 +2809,7 @@ impl Publishing<'_> {
     /// looked up for the invitees no longer on the roster, with the hold
     /// released while the relays are asked, and MDK queues the invite again;
     /// the circle's advance in the same call stages it. A circle whose
-    /// routing collides is left owing.
+    /// routing collides is left owing (tracker T-REINVITE-DRIVER).
     ///
     /// # Errors
     ///
@@ -3120,7 +3123,7 @@ impl Publishing<'_> {
     /// nothing is kept. Otherwise the location is
     /// pinned to the circle's epoch, so MDK refuses rather than queues it
     /// when the circle cannot take it now; its record is deleted when the
-    /// send returns, so nothing sends it again.
+    /// send returns, so nothing sends it again (tracker T-APP-TRANSPORT).
     ///
     /// Sends ended since `sends_epoch` was read
     /// ([`SendsLatch::end`](super::runtime_transport::SendsLatch::end)) stop

@@ -126,9 +126,9 @@ pub fn verified_client(opts: VerifiedOptions, monitor: Option<Monitor>) -> Clien
 /// nothing else ([`Nip42Signer`]), with the same event check as
 /// [`verified_client`].
 ///
-/// Owner-directed (2026-11-16, matching White Noise): Haven authenticates for
-/// its own inbox reads and, only after a relay answered `auth-required:`, for a
-/// Welcome or kind-445 resend. Every other client stays anonymous, so a
+/// Owner-directed (2026-11-16, matching White Noise; narrowed 2026-12-19):
+/// Haven authenticates for its own inbox reads and for nothing else. Every
+/// other client stays anonymous, so a
 /// circle's `#h` REQ never rides an authenticated socket. Its callers are held
 /// to a short list (`check_engine_client_options.sh` check 12).
 pub fn identity_client(

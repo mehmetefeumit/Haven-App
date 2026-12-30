@@ -139,7 +139,8 @@ pub enum ChangeNote {
     /// again only to the relays it was staged for. A change asked for is
     /// refused, and what the engine owes outside the leave waits, owed. It
     /// stands until the circle itself is left, whatever becomes of the
-    /// other: nothing in Haven can tell when the engine routes both again.
+    /// other: nothing in Haven can tell when the engine routes both again
+    /// (tracker T-ROUTING-COLLISION-END).
     RoutingCollision,
     /// A change was undone before anything of it was sent: an event it
     /// carries is larger than its relays take, so the circle has no room for

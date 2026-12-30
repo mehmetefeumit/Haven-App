@@ -99,8 +99,8 @@ pub enum NostrError {
     #[error("the circle's group state cannot be repaired on this device")]
     EpochUnrecoverable,
 
-    /// The commit is under a durable fanout row: only the fanout driver may
-    /// confirm it or roll it back. Nothing was changed.
+    /// The commit is under a durable fanout row: only MDK's runtime confirms
+    /// it or rolls it back. Nothing was changed.
     #[error("the commit is resolved by its durable fanout only")]
     FanoutOwned,
 

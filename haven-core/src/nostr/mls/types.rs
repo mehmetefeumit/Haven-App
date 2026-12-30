@@ -341,7 +341,7 @@ pub enum ConvergedRoster {
         /// `Member.credential`, which is the MLS leaf SIGNATURE key: upstream's
         /// own field doc calls `id` the "signature public key", but
         /// `marmot_members` fills `id` from `basic.identity()` and `credential`
-        /// from `m.signature_key` (`cgka-engine/src/group_lifecycle.rs:946-951`).
+        /// from `m.signature_key` (`cgka-engine/src/group_lifecycle.rs:4998-5010`).
         member_pubkeys_hex: Vec<String>,
         /// Whether THIS device has been removed from the group and the removal
         /// is still canonical. The listed people are then former co-members, not
@@ -571,7 +571,7 @@ impl std::fmt::Debug for LocationMessageResult {
 ///
 /// A kind-445 application message published by a current Haven build carries a
 /// NIP-40 `expiration` of `created_at + LOCATION_MESSAGE_RETENTION_SECS`, so a
-/// conformant relay has deleted the event by then, and `nostr-relay-pool` drops
+/// conformant relay has deleted the event by then, and the relay pool drops
 /// a copy that is still served before any subscriber sees it; both judge by
 /// their own clock, and [`RECEIVER_EXPIRATION_GRACE_SECS`] is the slack Haven
 /// adds on top for a relay whose clock runs behind (the pool itself allows

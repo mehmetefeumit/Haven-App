@@ -215,9 +215,8 @@ pub enum CircleError {
     #[error("This invitation would replace a circle already on this device")]
     RejoinConfirmationRequired,
 
-    /// The commit is under a durable fanout: only the fanout driver may
-    /// confirm it or roll it back. Nothing was changed. Payload-free
-    /// (Security Rule 15).
+    /// The commit is under a durable fanout: only MDK's runtime confirms it
+    /// or rolls it back. Nothing was changed. Payload-free (Security Rule 15).
     #[error("Commit is resolved by its durable fanout only")]
     FanoutOwned,
 
@@ -278,11 +277,11 @@ pub enum CircleError {
     #[error("This circle shares a routing id with another circle on this device")]
     RoutingCollision,
 
-    /// The invite or the create was not made: a Welcome it carries is larger
-    /// than a relay takes ([`crate::relay::RELAY_EVENT_CAP`]), so the circle
-    /// has no room for everyone it would add. Undone before anything left the
-    /// device; nobody was added. Payload-free: the limit is a size, never a
-    /// count (Security Rule 15).
+    /// The change was not made: its commit is larger than MDK's floor for a
+    /// relay whose limit is unknown, or every relay refused it as too large,
+    /// so the circle has no room for everyone it would add. Undone; nobody
+    /// was added. Payload-free: the limit is a size, never a count (Security
+    /// Rule 15; tracker T-EVENT-SIZE-LIMITS).
     #[error("This circle cannot take everyone this change would add")]
     CircleFull,
 }

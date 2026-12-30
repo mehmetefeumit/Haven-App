@@ -180,7 +180,7 @@ struct Entry {
     authenticated: bool,
 }
 
-/// Per-`(relay, sub)` re-issue schedule.
+/// Per-`(relay, sub)` re-issue schedule (tracker T-POOL-CLOSED-REPAIR).
 ///
 /// Pure over an injected `now`, so the whole backoff policy is unit-testable
 /// without a runtime, a clock, or a sleep.

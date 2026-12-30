@@ -194,7 +194,8 @@ impl NegMemo {
     /// a pass cut short cannot pin the routes behind it. A process's first
     /// pass starts at the position `drawn` gives among them ([`position`]):
     /// were it always the lowest routing id, a process that lives for one
-    /// pass would never reach a fifth routing.
+    /// pass would never reach a fifth routing (tracker
+    /// T-NIP77-ROTATION-MEMORY).
     fn take_routes(
         &mut self,
         mut routes: Vec<NegRoute>,

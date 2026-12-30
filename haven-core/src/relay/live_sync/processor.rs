@@ -217,7 +217,7 @@ const fn ingest_verdict(
 
 /// When each live REQ last delivered ANYTHING — an event, or the relay's `EOSE`.
 ///
-/// The liveness signal relay connection state cannot give. nostr-relay-pool
+/// The liveness signal relay connection state cannot give. The pool
 /// deletes a subscription on most `CLOSED` reasons and never re-issues it, so a
 /// relay can keep the socket open — reading `Connected` to every connectivity
 /// check — while the REQ that carried this device's circles no longer exists.

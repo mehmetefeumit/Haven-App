@@ -79,7 +79,7 @@ pub enum LiveSyncEvent {
     },
     /// A group membership / epoch update — the roster changed and the change is
     /// already applied locally. A UI-only signal: the consumer just refreshes;
-    /// it owes no publish (every commit is the fanout driver's to send).
+    /// it owes no publish (every commit is the runtime's to send).
     GroupUpdate {
         /// The circle's pseudonymous `nostr_group_id`.
         nostr_group_id: Vec<u8>,

@@ -552,7 +552,7 @@ pub struct CircleWithMembers {
 /// Whether the engine holds a circle's MLS state live.
 ///
 /// `Quarantined`: the stored group failed validation when the session opened
-/// (MDK `AccountDeviceSession::quarantined_groups`), so the circle can neither
+/// (MDK `AccountDeviceRuntime::quarantined_groups`), so the circle can neither
 /// send nor receive until a retry re-hydrates it. Nothing about the circle is
 /// lost — which is why it is never offered a destructive remedy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

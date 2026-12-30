@@ -151,7 +151,8 @@ fn build_inbox_client(signer: Arc<Nip42Signer>) -> Client {
 /// `reconnect(false)`. A connection then makes one dial and goes `Idle` when
 /// it ends, so none can sleep on a retry across a pause or a stop and dial
 /// again behind it; the repair task re-dials instead
-/// ([`RepairPlane::redial`]). Ping stays on: it is how a dead path is noticed.
+/// ([`RepairPlane::redial`]; tracker T-POOL-RETRY-ORPHAN). Ping stays on: it is
+/// how a dead path is noticed.
 fn live_relay_options() -> RelayOptions {
     RelayOptions::new().reconnect(false)
 }
@@ -498,8 +499,9 @@ pub struct LiveSyncCore {
     /// up while the radio was off.
     ///
     /// Presence-only (a count, never a url — Rules 4/6). Non-zero means a
-    /// dial already in flight when the pause cut the radio won its race with
-    /// the termination and opened a socket this session no longer wanted.
+    /// dial was asked for after the pause cut the radio (see
+    /// [`Self::terminate_all_relays`]) and opened a socket this session no
+    /// longer wanted.
     unrequested_connections: Arc<AtomicUsize>,
     /// How many BACKGROUND bursts this session has opened, so the inbox REQ can
     /// be folded onto every [`INBOX_BURSTS_PER_REQ`]-th one.
@@ -2515,12 +2517,11 @@ impl LiveSyncCore {
         }
         log::debug!("[live_sync] stop_inner: unsubscribe_all returned");
         // Terminate BEFORE `shutdown`, and prove it. `shutdown` clears the pool
-        // map, but a connection task holds its own full clone of the relay: a
-        // dial in flight here (see [`Self::terminate_all_relays`]) brings its
-        // socket up for a relay the pool no longer holds, invisible to
-        // `relay_health` — which can only report relays the pool still has —
-        // until its task closes it. Proving every relay terminated while they
-        // are all still IN the pool is where that is seen.
+        // map, and `relay_health` can only report relays the pool still has: a
+        // relay left up by then, by a dial asked for after the termination (see
+        // [`Self::terminate_all_relays`]), would be invisible to it. Proving
+        // every relay terminated while they are all still IN the pool is where
+        // that is seen.
         if bounded(RELAY_LIFECYCLE_OP_TIMEOUT, self.terminate_all_relays())
             .await
             .is_err()
@@ -2617,10 +2618,11 @@ impl LiveSyncCore {
     /// unanswered, up to two ping intervals later, and an open connects only
     /// what is not: the open rebuilds only a relay whose connection ended
     /// ([`Self::rebuild_ended_relays`]), and the pause ends every one. A
-    /// session already paused needs only the open. The pause forgets a network return the repair task had not
-    /// acted on, so it is said again once the open has succeeded: a relay a
-    /// stored record could not reach on the old network is called on this
-    /// one at once, at most once a minute (`NETWORK_BACK_FLOOR_MS`).
+    /// session already paused needs only the open (tracker
+    /// T-POOL-PING-BLIND). The pause forgets a network return the repair task
+    /// had not acted on, so it is said again once the open has succeeded: a
+    /// relay a stored record could not reach on the old network is called on
+    /// this one at once, at most once a minute (`NETWORK_BACK_FLOOR_MS`).
     ///
     /// On [`Claim::Nothing`] it is refused before it touches the session.
     ///
@@ -3145,13 +3147,12 @@ impl LiveSyncCore {
     ///
     /// Presence-only (a count, never a url — Rules 4/6), and cumulative for the
     /// life of the session. No relay of these pools retries
-    /// ([`live_relay_options`]), so non-zero means a dial already in flight
-    /// when the pause cut the radio got its socket up first — the thing P4 is
-    /// about. The engine cannot make that impossible (the race is inside the
-    /// pinned crate, in the gap between two of its adjacent statements, see
-    /// [`Self::terminate_all_relays`]), so what it promises instead is that no
-    /// such socket SURVIVES: its own task closes it, the radio-off watch cuts
-    /// every one it finds in the pool, and this is how many those were.
+    /// ([`live_relay_options`]), and a disconnect ends the dial in flight, so
+    /// non-zero means a dial was asked for after the termination: a re-dial
+    /// that read the session live just before the pause
+    /// ([`Self::terminate_all_relays`]). What is promised is that no such
+    /// socket SURVIVES: the radio-off watch cuts every one it finds in the
+    /// pool, and this is how many those were.
     ///
     /// Counts only transitions the pool still held up when they were HANDLED, so
     /// a burst's own `Connected` arriving behind the failure that cut the radio
@@ -5668,10 +5669,10 @@ impl RadioOffWatch {
 /// alone — it is honest, and harmless while backgrounded.
 ///
 /// It is also the RADIO-OFF WATCH: once a pause has cut every socket, a relay
-/// that reports itself `Connecting`/`Connected` again is a dial that was in
-/// flight when the pause cut it, and this task terminates it and counts it
-/// instead of reporting it (see [`RadioOffWatch`]); so does a lagged stream
-/// that finds any relay of the pool up.
+/// that reports itself `Connecting`/`Connected` again is a dial asked for
+/// after the cut, and this task terminates it and counts it instead of
+/// reporting it (see [`RadioOffWatch`]); so does a lagged stream that finds any
+/// relay of the pool up.
 ///
 /// While live, each status change wakes the repair task to read the pools as
 /// they stand ([`RepairQueue::note_pools_changed`]): it re-dials a relay
@@ -5700,7 +5701,7 @@ async fn run_monitor(
         match notification {
             Ok(MonitorNotification::StatusChanged { relay_url, status }) => {
                 // A relay coming UP while the radio is off is a socket this
-                // session no longer wants: a dial in flight when the pause cut
+                // session no longer wants: a dial asked for after the pause cut
                 // it (see `LiveSyncCore::terminate_all_relays`). Two things
                 // follow, and neither is "suppress it":
                 //

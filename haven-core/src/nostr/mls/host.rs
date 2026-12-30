@@ -862,7 +862,7 @@ impl SessionHost {
     /// The host's handle on the session's store: the runtime's own
     /// connection, which serialises every statement itself. Read through it
     /// freely; write through it only with a hold, so no write lands between
-    /// two runtime calls of another hold.
+    /// two runtime calls of another hold (tracker T-SECOND-HANDLE).
     pub(crate) const fn store(&self) -> &SqliteAccountStorage {
         &self.store
     }
@@ -956,7 +956,8 @@ impl SessionHost {
     }
 
     /// Whether a hold was dropped with a runtime call of its own unfinished,
-    /// read once: the next hold drains before it does anything else.
+    /// read once: the next hold drains before it does anything else (tracker
+    /// T-DROPPED-EFFECTS).
     pub fn take_redrain_owed(&self) -> bool {
         self.redrain_owed.swap(false, Ordering::AcqRel)
     }
@@ -1307,7 +1308,7 @@ impl Receive<'_> {
 
     /// Advances one circle's convergence. `yield_requested` asks the runtime
     /// to stop waiting on a circle's remaining relays; it is latched and
-    /// cancels nothing.
+    /// cancels nothing. Haven says when a circle is advanced (tracker C7).
     ///
     /// # Errors
     ///
@@ -1452,7 +1453,8 @@ impl Receive<'_> {
     /// removal reads no differently from a member's leave MDK keeps staged,
     /// which must stand. Killed between the two calls, the self-update is
     /// MDK's from the next open: a hold that may not send undoes it, one that
-    /// may sends it under its record. It removes nobody.
+    /// may sends it under its record. It removes nobody (tracker
+    /// T-REMOVAL-DISMISS).
     async fn abandon_staged_removal(&mut self, group: &GroupId) {
         self.touch(None);
         self.in_flight = true;

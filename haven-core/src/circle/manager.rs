@@ -120,7 +120,8 @@ fn routing_retained_epochs() -> u64 {
 /// the list, and never the component: every publish validates its whole target
 /// list and the live-sync engine its whole session, so one plaintext entry
 /// would otherwise stop every publish to the circle, the relay update that
-/// repairs it, and receiving for every other circle on the device.
+/// repairs it, and receiving for every other circle on the device (tracker
+/// T-GROUP-RELAY-HOSTS).
 fn usable_relays(named: Vec<String>) -> Vec<String> {
     named
         .into_iter()
@@ -301,7 +302,7 @@ pub struct CircleManager {
     /// circle's epoch only advances on a membership commit. Collapsing a storm
     /// into one walk (carrying the strongest verdict asked for while it ran) is
     /// what keeps that off the latency of Add / Remove / Create Member, whose
-    /// drive Dart awaits inline through the fanout driver's confirm.
+    /// drive Dart awaits inline through the runtime's confirm.
     directory_flight: Mutex<DirectoryFlight>,
     /// How many invitations were held unanswered when this process opened
     /// (`usize::MAX` when that could not be read): until as many are held
@@ -1138,7 +1139,8 @@ impl CircleManager {
     /// on this device holds, now or as a prior routing: MDK has then given
     /// that id's route to this group, so the other circle no longer hears
     /// its traffic, and both circles' sends are held
-    /// ([`ChangeNote::RoutingCollision`](crate::nostr::mls::ChangeNote::RoutingCollision)).
+    /// ([`ChangeNote::RoutingCollision`](crate::nostr::mls::ChangeNote::RoutingCollision);
+    /// tracker T-ROUTING-ROTATION).
     ///
     /// Run after every commit a plane applies and, so that a follow a kill
     /// or an error missed is made later, for every circle at each start,
@@ -2974,7 +2976,8 @@ impl CircleManager {
     /// Forgets a group a Welcome the user did not consent to joined: the
     /// previewed inviter is not who wrote it, or the user has declined it
     /// since. Its invitation is resolved,
-    /// and a row a replaced copy left goes with what it kept.
+    /// and a row a replaced copy left goes with what it kept (tracker
+    /// T-WELCOME-CONSENT).
     fn undo_unconsented_join(
         &self,
         rx: &mut Receive<'_>,
@@ -3287,10 +3290,9 @@ impl CircleManager {
     /// The group relays a `kind:445` routes to, resolved from its `#h`
     /// (`nostr_group_id`) tag against the local circle rows.
     ///
-    /// Used by the fanout driver to send a proposal no record could be
-    /// written for to its circle's relays. Returns `None` (fail closed — the
-    /// proposal is then sent nowhere) when the `#h` tag is absent/malformed
-    /// or no local circle matches.
+    /// No shipped code calls it: MDK's runtime sends by the route it holds.
+    /// Returns `None` when the `#h` tag is absent/malformed or no local
+    /// circle matches.
     #[must_use]
     pub fn relays_for_commit_event(&self, event: &Event) -> Option<Vec<String>> {
         let ngid = nostr_group_id_from_commit_event(event)?;
@@ -4784,8 +4786,8 @@ impl std::fmt::Debug for CircleCreationResult {
 pub struct DecryptedIngest {
     /// The folded location-facing results (locations, joins, updates, …).
     pub results: Vec<LocationMessageResult>,
-    /// Bare proposals to publish — no pending ref, nothing to confirm. At MDK
-    /// `fcc85edd` this is the local user's own re-proposed leave, re-minted for
+    /// Bare proposals to publish — no pending ref, nothing to confirm.
+    /// This is the local user's own re-proposed leave, re-minted for
     /// the epoch a peer's commit just accepted; dropping it leaves the device
     /// behind the engine's leave send gate with no proposal in flight.
     ///
@@ -5058,7 +5060,7 @@ fn not_held(error: &AccountError) -> bool {
 /// Whether the engine keeps a proposal of `group` a commit could still
 /// carry: one stored unresolved whose epoch is the circle's own or within
 /// the rewind window above it. One whose epoch cannot be read counts: it
-/// cannot be shown to be superseded.
+/// cannot be shown to be superseded (tracker T-REPAIR-OVER-PROPOSAL).
 fn pending_proposal_in_window(
     store: &SqliteAccountStorage,
     group: &GroupId,
@@ -5213,7 +5215,8 @@ fn retire_unresolvable_inputs(
 /// `group` at or after `from_epoch`. `None` when it keeps nothing, and when
 /// any payload does not decode: the oldest of the rest could be later than
 /// the one unread, and no floor is the stream's cold start. A payload that
-/// carries no transport message has no instant and is passed over.
+/// carries no transport message has no instant and is passed over (tracker
+/// T-RETAINED-TIMESTAMPS).
 fn oldest_kept_transport_secs(
     store: &SqliteAccountStorage,
     group: &GroupId,
@@ -5889,7 +5892,9 @@ impl CircleManager {
     fn forget_left_group(&self, d: &mut Receive<'_>, group: &GroupId) {
         let members: Vec<MemberId> = match d.group_record(group) {
             // The engine deleted the live state at the disband and keeps
-            // the tombstone; a group it holds no record of is forgotten.
+            // the tombstone, which its forget would delete (tracker
+            // T-FORGET-TOMBSTONE); a group it holds no record of is
+            // forgotten.
             Ok(record) if record.disbanded.is_some() => {
                 let _ = self.storage.clear_left_group(group);
                 return;
@@ -23095,7 +23100,7 @@ mod tests {
         // message at epoch ≥ tip−5 — a circle's whole location history, because
         // a circle's epoch only advances on a membership commit — per circle,
         // per pass, under the session mutex. A peer leaving a circle of M
-        // produces up to M−1 competing auto-commits, and the fanout driver's
+        // produces up to M−1 competing auto-commits, and the runtime's
         // confirm is awaited inline from Dart, so an un-coalesced walk lands on
         // the visible latency of Add / Remove / Create Member.
         let dir = TempDir::new().unwrap();

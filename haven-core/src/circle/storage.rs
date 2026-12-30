@@ -2527,10 +2527,9 @@ impl CircleStorage {
     ///
     /// The engine cannot answer the question this marker exists for. A peer's
     /// commit of our own `SelfRemove` and an admin evicting us produce the
-    /// identical `Group.removed` flag — it is set from a pure roster diff
-    /// (`cgka-engine/src/message_processor/ingest.rs:928-934`), and the
-    /// `self_removed` set the same function computes is used only to attribute
-    /// the notification, never to gate the flag. Without a local record of the
+    /// identical `Group.removed` flag, which says only that this device's
+    /// leaf is gone (`cgka-engine/src/message_processor/mod.rs:125-142`), not
+    /// whose commit removed it. Without a local record of the
     /// intent, "I left" is indistinguishable from "they removed me", and the
     /// member directory would delete the co-members of the circle the user just
     /// walked out of — the exact relationship requirement R5 exists to keep.

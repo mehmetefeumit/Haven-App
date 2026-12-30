@@ -82,9 +82,11 @@ pub enum DriveMode {
     /// has claimed the foreground for.
     ///
     /// A location is sent. A commit or a proposal a relay has been sent before
-    /// is sent again, the same bytes. A commit never sent is undone before any
-    /// relay is asked, and a proposal or a Welcome never sent waits for a
-    /// [`Full`](Self::Full) hold.
+    /// is sent again, the same bytes. A commit the ENGINE made and never sent
+    /// is undone before any relay is asked, and the engine makes it again at a
+    /// later advance. A change the user asked for, a proposal or a Welcome
+    /// never sent waits, unsent, for a [`Full`](Self::Full) hold, and so does
+    /// a commit whose record cannot be read.
     FinishOnly,
 }
 
@@ -748,7 +750,7 @@ const RETRY_MAX: Duration = Duration::from_hours(1);
 /// How long a relay is left alone after its `calls`-th unresolved call in a
 /// row, the last of which ended as `backoff`. `seed` spreads a rate-limited
 /// wait: devices a relay limited at one moment must not all return at one
-/// moment.
+/// moment (tracker T-RELAY-PACING).
 fn retry_delay(backoff: Backoff, calls: u32, seed: u64) -> Duration {
     match backoff {
         Backoff::Ambiguous => doubling(AMBIGUOUS_RETRY_BASE, calls.saturating_sub(1)),
@@ -1234,7 +1236,7 @@ impl SingleRelayPublish for OneRelay {
 // ── Classification ───────────────────────────────────────────────────────────
 
 /// A relay's `OK` for the event: the only place relay text is read, and it
-/// goes no further.
+/// goes no further (tracker T-CLOCK-SKEW).
 fn read_ok(accepted: bool, message: &str) -> Answer {
     let prefix = MachineReadablePrefix::parse(message);
     // A relay that already holds the event has acknowledged it, however it
@@ -1490,7 +1492,8 @@ impl HavenAdapter {
     }
 
     /// Whether the commit `id` removes a member, as far as the store says; a
-    /// store that does not answer is read as "it does".
+    /// store that does not answer is read as "it does" (tracker
+    /// T-A3-REMOVAL).
     fn removes_a_member(&self, id: &MessageId) -> bool {
         let Ok(Some(row)) = self.rows.fanout(id) else {
             return true;

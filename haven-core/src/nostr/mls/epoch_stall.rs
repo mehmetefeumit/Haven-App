@@ -3,6 +3,12 @@
 //! that missed a commit has fallen behind its group, and when the history
 //! walks meant to bring it back are not working.
 //!
+//! Compared on 2026-12-30 with MDK v0.24.0's
+//! (`marmot-app/src/client/history_recovery/epoch_stall.rs`): the five
+//! thresholds both name are equal; its fruitless-completion threshold is not
+//! a constant of that file; and its extra label, for a contested fork, is
+//! audit-only and not ported.
+//!
 //! Copyright (c) 2024-2026 Internet Privacy Foundation. Licensed under the
 //! MIT License (MDK's `LICENSE`). Ported because the detector lives in
 //! `marmot-app`, which Haven does not depend on

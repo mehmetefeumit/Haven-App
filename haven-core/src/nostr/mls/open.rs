@@ -416,7 +416,7 @@ fn never_attempted(fanout: &OutboundFanout) -> bool {
 /// as sent; any other is removed, or kept as confirmed when its commit was
 /// applied by another path. A rollback an earlier session began is said and
 /// its record removed. What cannot be said durably is not removed: the pass
-/// stops, and is run again.
+/// stops, and is run again (tracker T-STALE-FANOUT).
 fn sweep_stale_fanouts(cx: &PassCx<'_>) -> StorageResult<()> {
     let unnoted = || StorageError::Backend(UNNOTED.to_owned());
     for fanout in cx.store.list_outbound_fanouts()? {
@@ -577,7 +577,7 @@ fn clear_unrecorded_self_updates(cx: &PassCx<'_>) -> StorageResult<()> {
 /// ([`super::UnsentRemoval`]), and holds the circle's locations until it is
 /// asked again. A circle whose record the sweep kept is the runtime's to
 /// finish, and one whose store cannot be read is left to the reads, which
-/// show it unread.
+/// show it unread (tracker T-KILL-WINDOW).
 fn note_recordless_changes(cx: &PassCx<'_>) -> StorageResult<()> {
     let recorded: HashSet<GroupId> = cx
         .store
@@ -729,7 +729,8 @@ fn haven_app_components() -> BTreeSet<AppComponentId> {
     components
 }
 
-/// MDK's feature registry starts empty; a circle requires `SelfRemove`.
+/// MDK's feature registry starts empty; a circle requires `SelfRemove`
+/// (tracker T-FEATURE-REGISTRY).
 fn self_remove_feature_registry() -> FeatureRegistry {
     let mut registry = FeatureRegistry::new();
     registry.register(

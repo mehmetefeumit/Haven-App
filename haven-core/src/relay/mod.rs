@@ -89,16 +89,8 @@ pub use verified::{VerifiedEvent, VerifiedOptions};
 
 use crate::log_alias::{self, LogAliasClass, LogHandle};
 
-/// The largest Welcome, in bytes of its gift wrap's JSON, Haven sends.
-///
-/// It is strfry's default `maxEventSize`, past which it refuses an event. An
-/// invite or a create whose Welcome is larger is undone before anything leaves
-/// the device (`CircleError::CircleFull`). Measured on the exact event the
-/// driver sends; strfry re-serialises it before measuring, and a wrap's base64
-/// content and hex tags serialise to the same length. No headroom: a Welcome
-/// grows in NIP-44 padding steps thousands of bytes apart here, so where in a
-/// step the comparison falls moves no circle's limit, and a relay with a
-/// smaller cap is one no constant here could name.
+/// strfry's default `maxEventSize`, which the soak rig measures Welcomes
+/// against. Haven refuses none for size.
 pub const RELAY_EVENT_CAP: usize = 65_536;
 
 /// The log handle for a circle whose id is in hand as `hex(nostr_group_id)`.

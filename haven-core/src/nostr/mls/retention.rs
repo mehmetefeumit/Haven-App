@@ -120,7 +120,7 @@ fn bounded(metadata: &GroupMessageMetadata) -> GroupMessageMetadata {
 ///
 /// The real Nostr peeler with `bounded_retention_secs` applied to every
 /// outbound application message. See the module docs for what breaks without
-/// it.
+/// it (tracker T-RETENTION-DEVIATION).
 ///
 /// The engine calls its peeler synchronously while it holds group state, so
 /// this holds no state and no lock of its own and does no I/O: the declared

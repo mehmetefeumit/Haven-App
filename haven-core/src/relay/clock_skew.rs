@@ -78,7 +78,8 @@ pub const DEVICE_CLOCK_REJECTED_TOKEN: &str = "haven.clock.device_clock_rejected
 /// this disagreement a location's residency is zero: a publisher lagging by it
 /// loses **100 %** of its updates while still seeing a successful relay ACK,
 /// and a receiver running this far ahead hears no peer at all. Below it the
-/// residency is `LOCATION_MESSAGE_RETENTION_SECS − skew`, not the full window.
+/// residency is `LOCATION_MESSAGE_RETENTION_SECS − skew`, not the full window
+/// (tracker T-NIP40-POOL).
 pub const TOTAL_LOSS_SKEW_SECS: u64 = LOCATION_MESSAGE_RETENTION_SECS;
 
 /// Skew magnitude at or above which Haven tells the user their clock is wrong

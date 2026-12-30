@@ -97,7 +97,8 @@ pub fn refetch_spacing_secs(attempts: u32) -> i64 {
 /// process kill and a wake deadline. Nothing is given up on a count: an id
 /// a sweep could not discharge is asked for again after a wait that doubles
 /// ([`refetch_spacing_secs`]), so a relay is not asked for the same id at
-/// every sweep for ever. Implementations never log an id.
+/// every sweep for ever (tracker T-REFUSED-REFETCH). Implementations never
+/// log an id.
 pub trait RefusedRedeliveryLedger: Send + Sync {
     /// Records `ids` as owed a refetch in `group_id`. Past
     /// [`MAX_REFUSED_IDS_PER_GROUP`] owed ids, the rest are owed as a refetch
@@ -437,7 +438,7 @@ impl RefusedRedeliveryLedger for InMemoryRefusedLedger {
 /// MDK's per-group deferred-peel row cap over the rows one advance retries
 /// (`MAX_DEFERRED_ROWS_PER_SWEEP` = 64, `cgka-engine/src/message_processor/mod.rs:272`,
 /// crate-private and so restated here; re-read at every MDK bump), plus the
-/// advance that finds the store settled.
+/// advance that finds the store settled (tracker T-FOREGROUND-PEEL).
 pub const DEFERRED_PEEL_DRAIN_ADVANCES: usize =
     cgka_engine::message_processor::MAX_PEEL_DEFERRED_ROWS_PER_GROUP.div_ceil(64) + 1;
 
@@ -715,7 +716,8 @@ pub fn screen_before_auth(event: &Event) -> Result<TransportMessage, PreAuthReje
 /// No endpoint and no group hint: with either absent, the runtime cannot
 /// match an echo of this device's own commit, so an echo confirms nothing —
 /// a commit is confirmed on a relay's `OK` only (Security Rule 13.2) — and
-/// no relay URL reaches the runtime's audit context (Rule 15).
+/// no relay URL reaches the runtime's audit context (Rule 15; tracker
+/// T-ECHO-CONFIRM).
 fn delivery(
     account: MemberId,
     message: TransportMessage,
@@ -2337,7 +2339,8 @@ fn inviter_from_sender(sender: Option<&MemberId>) -> Result<String, NotAnInvitat
 /// goes to the runtime, which opens it and joins, and what it hands back is
 /// folded ([`ReceiveState::fold`]).
 ///
-/// MDK answers every terminal Welcome failure with `Ignored`, and a Welcome
+/// MDK answers every terminal Welcome failure with `Ignored` (tracker
+/// T-WELCOME-KP-REF), and a Welcome
 /// that would replace a circle this device still holds with
 /// `RejoinConfirmationRequired`, which only the user's confirmation acts on.
 /// A repeat (`Duplicate`) of a Welcome whose join this device still holds is
@@ -2487,7 +2490,7 @@ impl ListedBeforeJoin {
 /// belongs to a branch the circle no longer has. Only what `listed` holds,
 /// read in the same hold before the join: nothing the join, or anything
 /// after it, wrote. A record that cannot be ended is left to the runtime's
-/// own end of a group that is gone.
+/// own end of a group that is gone (tracker T-REPLACED-COPY).
 fn end_replaced_copy(
     rx: &mut Receive<'_>,
     host: &SessionHost,
