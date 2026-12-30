@@ -1221,7 +1221,7 @@ the wall clock or by MDK's own clock, which no host can set, would fail it at
 the first location: fix that change, never the fixture.
 
 **Which releases must survive.** Every release from v0.1.13 on keeps its
-stores under the MDK v0.10.4 names (`session-v2.sqlite`, `circles-v2.db`),
+stores under the names Haven uses today (`session-v2.sqlite`, `circles-v2.db`),
 which the one-time storage reset (`haven-core/src/storage_reset.rs`,
 `hard_reset_first_open.rs`) never touches: an update from any of them must
 keep every circle. Only installs from before v0.1.13 are reset on purpose.
