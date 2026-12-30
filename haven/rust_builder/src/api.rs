@@ -15765,7 +15765,7 @@ mod maintenance_real_ffi_tests {
         let tick = circle_maintain(&relay_mgr, &circle, secret);
         tokio::pin!(tick);
         tokio::select! {
-            early = &mut tick => panic!("the tick ended with its event unanswered: {early:?}"),
+            _ = &mut tick => panic!("the tick ended with its event unanswered"),
             () = async {
                 while relay.offers() == 0 {
                     tokio::task::yield_now().await;
@@ -15820,7 +15820,7 @@ mod maintenance_real_ffi_tests {
         let tick = circle_maintain(&relay_mgr, &circle, secret_bytes(&keys));
         tokio::pin!(tick);
         tokio::select! {
-            early = &mut tick => panic!("the tick ended with its event unanswered: {early:?}"),
+            _ = &mut tick => panic!("the tick ended with its event unanswered"),
             () = async {
                 while relay.offers() == 0 {
                     tokio::task::yield_now().await;
