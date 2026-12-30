@@ -35,11 +35,12 @@ _rust_view_file() {
         if (skipping) {
           depth += o - c
           tmp = lfree; parens += gsub(/[(]/, "", tmp); tmp = lfree; parens -= gsub(/[)]/, "", tmp)
-          if (depth > itemdepth) opened = 1
+          if (o) opened = 1
           # An item with no body (a field, a `use`, a statement) ends at its
           # own `;` or `,`, not at one inside a signature still open; the
           # last one of a block, at the brace that closes the block.
-          if (depth < itemdepth || (opened && depth <= itemdepth) || (!opened && parens <= 0 && lfree ~ /[;,][[:space:]]*$/)) skipping = 0
+          if (depth < itemdepth || (opened && depth <= itemdepth) \
+              || (!opened && parens <= 0 && lfree ~ /[;,][[:space:]]*$/)) skipping = 0
           continue
         }
         depth += o - c

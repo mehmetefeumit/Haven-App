@@ -68,7 +68,7 @@ readonly PLANE_CALLERS=(
   "haven-core/src/relay/live_sync/processor.rs:drain_convergence"
   "haven-core/src/relay/live_sync/processor.rs:drive_circles"
 )
-readonly SELF_TEST_FIXTURES=29
+readonly SELF_TEST_FIXTURES=30
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -260,6 +260,10 @@ pub fn seam(
 fn a() { x.go(); }'
   _view "an item on its attribute's own line is the item" 1 \
     '#[cfg(test)] use y::Z;
+fn a() { x.go(); }'
+  _view "a gated one-line function ends on its line" 1 \
+    '#[cfg(test)]
+fn t() { x.go(); }
 fn a() { x.go(); }'
   _view "a gated last field ends at its struct's brace" 1 \
     'struct S {
