@@ -6060,8 +6060,8 @@ mod tests {
         }
     }
 
-    /// Only a join MDK refuses for a change of this device's own is one that
-    /// goes on by itself: never the quarantine that lasts until the next open.
+    /// Only a join MDK refuses for a change of this device's own waits for that
+    /// change: never one refused for the quarantine until the next open.
     #[test]
     fn only_a_join_behind_this_devices_own_change_awaits_it() {
         use cgka_traits::engine_state::InvalidTransition;

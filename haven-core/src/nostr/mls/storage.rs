@@ -238,8 +238,8 @@ impl LiveSessionGuard {
         } else {
             // Logged HERE because this is the only place the refusal is still
             // greppable: every log site quotes an error's `code()`, and the one
-            // production caller (`CircleManager::new`) converts to
-            // `CircleError::Mls`, whose payload no rendering shows — so without
+            // production caller (`CircleManager::new`) converts to the fieldless
+            // `CircleError::SessionHeld`, whose text names no cause — so without
             // this line a Rule-14 violation leaves no trace a human can search
             // for. A literal and nothing else: no database path, no key, no count
             // (Security Rule 15). At `warn` so it survives the release log

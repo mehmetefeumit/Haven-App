@@ -154,9 +154,9 @@ pub enum NostrError {
     /// What actually puts the marker in a log is the `warn!` at the refusal
     /// itself (`LiveSessionGuard::acquire`): no log site interpolates an error's
     /// `Display`, and the production caller converts this to
-    /// `CircleError::Mls`, whose payload is hidden. The marker in the sentence
-    /// above is the second line of defence, for an FFI surface that flattens
-    /// `Display` rather than a code. Routing still goes through
+    /// `CircleError::SessionHeld`, which does not carry it. The marker in the
+    /// sentence above is the second line of defence, for an FFI surface that
+    /// flattens `Display` rather than a code. Routing still goes through
     /// `is_session_live`, never this prose
     /// (`scripts/ci/check_session_busy_marker_not_routed.sh`).
     #[error(
