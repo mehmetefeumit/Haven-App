@@ -720,7 +720,7 @@ components** (`crates/traits/src/app_components/mod.rs`); changes go on-wire as
 | 0x800a | `marmot.authorization.multi-device-join.v1` | Draft multi-device join | not used |
 | 0x800b | `marmot.group.encrypted-media.v2` | Encrypted media v2 | never advertised |
 | 0x800c | `marmot.group.lifecycle.v1` | Group lifecycle — an admin may disband | ✅ (required by every new group) |
-| 0x800d–0x8014 | Account devices, device roster and tag, group reinitialization, identity proof v3, leaf instance, welcome wrap key | MDK's later components (`crates/traits/src/app_components/mod.rs`) | never advertised |
+| 0x800d–0x8011, 0x8013, 0x8014 | Account devices, device roster and tag, group reinitialization, identity proof v3, leaf instance, welcome wrap key | MDK's later components (`crates/traits/src/app_components/mod.rs`) | never advertised |
 
 - **Disband (0x800c)**: once an admin disbands a circle, Haven reads MDK's tombstone and seals
   nothing for it, asks no relay for it, and never calls MDK's `forget_group_local` for it (its
@@ -1060,7 +1060,7 @@ un-poison workaround — all deleted):
   press is written first (no location is sealed for the circle from then on), MDK is asked once for
   the leave — for an admin the step-down and then the proposal — and records and sends it. The leave
   ends on this device once its copy is removed, halted, disbanded or replaced, or this device is the
-  only member; otherwise `LEAVE_BOUND_MS` (24 h) after the press, once a foreground hold has asked
+  only member; otherwise `LEAVE_BOUND_MS` (24 h) after the press, once a hold that may send has asked
   every relay the leave still owes a send, whatever they answered.
 
 ### Exporter secrets
@@ -1131,7 +1131,7 @@ an async lock, lent as `Reading`, `Receive` or `Drive`; a hold lasts across the 
 not a std, lock), and the background catch-up path shares the same session instead of opening a
 second one.
 
-### SQLCipher key custody (`session.sqlite`)
+### SQLCipher key custody (`session-v2.sqlite`)
 
 `storage-sqlite` takes a **passphrase** (`SqlCipherKey`, PBKDF2 via `PRAGMA key = '<str>'`,
 `cipher_compatibility = 4`) and does not touch the platform keyring — Haven provisions the key
@@ -1232,7 +1232,9 @@ none cannot be invited). The peeler only does the crypto. Every Welcome is deliv
 `DurableTransportFanout` record, written before the invite's commit is sent, or before the create
 returns for a founding one, and leaves only once that commit is applied, from a hold that may send.
 The exact stored bytes go to each inbox relay, a relay asked again no sooner than its wait allows (5
-seconds doubling to an hour); the first acknowledgement delivers the invitation, and the invitee's
+seconds after each of the first three calls that could not reach it, then 30 seconds doubling; 30
+seconds doubling after no answer or a refusal, a minute doubling after a rate limit; an hour at
+most); the first acknowledgement delivers the invitation, and the invitee's
 other inbox relays are still offered it for a day after it was recorded. A Welcome is never sent once
 95 hours have passed since the wrap's `created_at`, which NIP-59 dates up to two days back, so its
 real life is between about 47 and 95 hours (tracker `T-WELCOME-LIFE`). The app invites and creates
