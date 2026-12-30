@@ -152,7 +152,7 @@ readonly SEAM_TEST='haven-core/tests/test_utils_seams.rs'
 readonly SEAM_SOCKET_TEST='haven-core/tests/test_utils_seams_sockets.rs'
 # Equality pin: a fixture added or removed without moving this line is a
 # self-test that no longer says what it runs.
-readonly SELF_TEST_FIXTURES=48
+readonly SELF_TEST_FIXTURES=56
 
 # Trees that ship. `haven/integration_test` and `tooling/` are deliberately
 # absent: that is the harness, and it is where the rig belongs.
@@ -207,7 +207,7 @@ readonly FEATURE_FREE_FILES=(
 # are handed to awk through `-v`, which consumes a backslash before the regex
 # engine ever sees it (check_no_identifier_logging.sh's header records the same
 # trap), and a bare `{` in an ERE starts an interval.
-readonly FOREIGN_RE='haven_core::|haven-core|cgka_session::|cgka_traits::|cgka_engine::|nostr::|nostr_sdk::|nostr_relay_builder::|nostr_database::|openmls|SessionError|EngineError|IngestOutcome|StaleReason|ScreenedIngest|MessageState|StoredMessageProbe|EpochId|GroupId|CircleRotationState|StopOutcome|LiveSyncEvent|OpenMlsGroupKey|ConvergedRoster|RelayKpSnapshot|RelayKpPerRelay|RelayKpEntry|KpMaintenanceDecision|IngestEffects|KeyPackageMetadata|GroupContextSnapshot|StoredKeyPackageBundle|OutboundFanout|PublishWork'
+readonly FOREIGN_RE='haven_core::|haven-core|marmot_session::|storage_sqlite::|transport_nostr_|nostr_memory::|cgka_traits::|cgka_engine::|nostr::|nostr_sdk::|nostr_relay_builder::|nostr_database::|openmls|SessionError|EngineError|IngestOutcome|StaleReason|ScreenedIngest|MessageState|StoredMessageProbe|EpochId|GroupId|CircleRotationState|StopOutcome|LiveSyncEvent|OpenMlsGroupKey|ConvergedRoster|RelayKpSnapshot|RelayKpPerRelay|RelayKpEntry|KpMaintenanceDecision|IngestEffects|KeyPackageMetadata|GroupContextSnapshot|StoredKeyPackageBundle|OutboundFanout|PublishWork|AccountDeviceEffects|PendingCommit|PublishFailure'
 readonly DEBUG_FMT_RE='[{][A-Za-z0-9_]*:[#]?x?[?][}]|dbg![(]'
 
 FAILED=0
@@ -764,16 +764,28 @@ TOML
     >> "${kpslot}/${SOAK_DIR}/tests/timeline_fields.rs"
   _case "a KeyPackage slot d beside an event id fails" 1 check_no_foreign_debug_format "${kpslot}"
 
-  # MDK v0.10.4 types whose derived Debug prints identifiers, imported bare: a
+  # MDK types whose derived Debug prints identifiers, imported bare: a
   # group id list, a KeyPackage ref and identity, group context, a stored
-  # KeyPackage bundle, and a signed event with its relay targets (two types).
+  # KeyPackage bundle, a signed event with its relay targets (two types), a
+  # call's effects, a staged commit, and a relay's refusal with its address.
   local mdk_type
   for mdk_type in IngestEffects KeyPackageMetadata GroupContextSnapshot \
-      StoredKeyPackageBundle OutboundFanout PublishWork; do
+      StoredKeyPackageBundle OutboundFanout PublishWork AccountDeviceEffects \
+      PendingCommit PublishFailure; do
     local mdkfix="${tmp}/mdk_${mdk_type}"; _mk "${mdkfix}"
     printf 'fn f(v: %s) { log::info!("{v:?}"); }\n' "${mdk_type}" \
       >> "${mdkfix}/${SOAK_DIR}/src/lib.rs"
     _case "a {v:?} of MDK's ${mdk_type} fails" 1 check_no_foreign_debug_format "${mdkfix}"
+  done
+
+  # The crates a value can be named through.
+  local crate_path
+  for crate_path in marmot_session::Value storage_sqlite::Value \
+      transport_nostr_peeler::Value transport_nostr_adapter::Value nostr_memory::Value; do
+    local cratefix="${tmp}/crate_${crate_path%%:*}"; _mk "${cratefix}"
+    printf 'fn f(v: %s) { log::info!("{v:?}"); }\n' "${crate_path}" \
+      >> "${cratefix}/${SOAK_DIR}/src/lib.rs"
+    _case "a {v:?} of a ${crate_path%%:*} value fails" 1 check_no_foreign_debug_format "${cratefix}"
   done
 
   local local_dbg="${tmp}/localdbg"; _mk "${local_dbg}"
