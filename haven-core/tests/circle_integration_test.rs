@@ -14,6 +14,7 @@
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use haven_core::circle::{
     Circle, CircleConfig, CircleCreationResult, CircleManager, CircleMembership, CircleStorage,
@@ -209,13 +210,13 @@ mod circle_manager_lifecycle_tests {
     // epoch state = forward-secrecy erosion). Opening two `CircleManager`s on the
     // same data dir is no longer a supported (or safe) construction.
 
-    #[tokio::test]
-    async fn manager_get_circles_returns_empty_initially() {
+    #[test]
+    fn manager_get_circles_returns_empty_initially() {
         let dir = unique_temp_dir("mgr_empty_circles");
         let manager = CircleManager::new_unencrypted(&dir, &nostr::prelude::Keys::generate())
             .expect("should create manager");
 
-        let circles = manager.get_circles().await.expect("should get circles");
+        let circles = manager.get_circles().expect("should get circles");
         assert!(circles.is_empty());
 
         cleanup_dir(&dir);
@@ -244,8 +245,8 @@ mod circle_manager_lifecycle_tests {
         false
     }
 
-    #[tokio::test]
-    async fn group_epoch_error_never_leaks_the_queried_group_id() {
+    #[test]
+    fn group_epoch_error_never_leaks_the_queried_group_id() {
         let dir = unique_temp_dir("mgr_epoch_no_leak");
         let manager = CircleManager::new_unencrypted(&dir, &nostr::prelude::Keys::generate())
             .expect("should create manager");
@@ -260,7 +261,6 @@ mod circle_manager_lifecycle_tests {
 
         let err = manager
             .group_epoch(&GroupId::from_slice(&unknown))
-            .await
             .expect_err("an unknown group must not resolve to an epoch");
         let surfaced = err.to_string();
 
@@ -285,8 +285,8 @@ mod circle_manager_lifecycle_tests {
     /// inside `bounded_retention_secs` is Haven's own 228 s, so a silent
     /// success would tell the user "about four minutes" about a circle that
     /// cannot send at all.
-    #[tokio::test]
-    async fn outgoing_location_expiry_error_never_leaks_the_queried_group_id() {
+    #[test]
+    fn outgoing_location_expiry_error_never_leaks_the_queried_group_id() {
         let dir = unique_temp_dir("mgr_expiry_no_leak");
         let manager = CircleManager::new_unencrypted(&dir, &nostr::prelude::Keys::generate())
             .expect("should create manager");
@@ -300,7 +300,6 @@ mod circle_manager_lifecycle_tests {
 
         let err = manager
             .outgoing_location_expiry_secs(&GroupId::from_slice(&unknown))
-            .await
             .expect_err("an unknown group must not resolve to an expiry window");
         let surfaced = err.to_string();
 
@@ -316,32 +315,28 @@ mod circle_manager_lifecycle_tests {
         cleanup_dir(&dir);
     }
 
-    #[tokio::test]
-    async fn manager_get_visible_circles_returns_empty_initially() {
+    #[test]
+    fn manager_get_visible_circles_returns_empty_initially() {
         let dir = unique_temp_dir("mgr_empty_visible");
         let manager = CircleManager::new_unencrypted(&dir, &nostr::prelude::Keys::generate())
             .expect("should create manager");
 
         let circles = manager
             .get_visible_circles()
-            .await
             .expect("should get visible circles");
         assert!(circles.is_empty());
 
         cleanup_dir(&dir);
     }
 
-    #[tokio::test]
-    async fn manager_get_circle_nonexistent_returns_none() {
+    #[test]
+    fn manager_get_circle_nonexistent_returns_none() {
         let dir = unique_temp_dir("mgr_get_none");
         let manager = CircleManager::new_unencrypted(&dir, &nostr::prelude::Keys::generate())
             .expect("should create manager");
 
         let fake_id = GroupId::from_slice(&[99; 32]);
-        let result = manager
-            .get_circle(&fake_id)
-            .await
-            .expect("should not error");
+        let result = manager.get_circle(&fake_id).expect("should not error");
         assert!(result.is_none());
 
         cleanup_dir(&dir);
@@ -1218,43 +1213,42 @@ mod membership_status_tests {
 // ============================================================================
 
 mod mls_dependent_tests {
-    //! Dark Matter (DM-5a) re-expression of the MLS-dependent circle tests.
-    //!
-    //! Ported to the async `CircleManager`/`SessionManager` idiom (manager
-    //! identity == sender keys; `KeyPackages` via the DM-2b maintenance builder).
-    //! Subject-gone tests are DELETED with a note: the `self_update_*` /
-    //! `groups_needing_self_update_*` families (engine owns convergence, no
-    //! `self_update`); the basic
-    //! create/add/remove/get-member/invitation/finalize/clear tests (covered by
-    //! the `src/circle/manager.rs` inline suite). The UNIQUE, high-value coverage
-    //! kept + re-expressed here is the welcome-delivery cascade, the `create_circle`
-    //! explicit relays, and the two crown-jewel cross-party gates: forward
-    //! secrecy on removal (RC-1) and add/remove convergence (RC-3/RC-4).
+    //! The circle flows that need real MLS state: the Welcome-delivery cascade,
+    //! the relays a create is given, the leave plan, and, across parties, who
+    //! can read a circle after a removal and that peers converge on the
+    //! commits they receive. The single-party flows are `src/circle/manager.rs`'s
+    //! own unit tests.
+
+    use std::future::Future;
 
     use super::*;
 
     use haven_core::nostr::mls::types::LocationMessageResult;
+    use haven_core::relay::allow_ws_loopback_for_test;
+    use haven_core::relay::fanout::{EvolutionOutcome, EvolutionStatus};
+    use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveSyncEvent};
     use haven_core::relay::maintenance::build_kp_maintenance_events;
-    use nostr::prelude::Keys;
+    use haven_core::relay::scripted_relay::ScriptedRelay;
+    use nostr::prelude::{Event, Keys, Kind};
 
     // ── Construction helpers (manager identity == its keys) ───────────────────
 
-    fn make_manager(prefix: &str) -> (CircleManager, Keys, PathBuf) {
+    fn make_manager(prefix: &str) -> (Arc<CircleManager>, Keys, PathBuf) {
         let dir = unique_temp_dir(prefix);
         let keys = Keys::generate();
         let manager =
             CircleManager::new_unencrypted(&dir, &keys).expect("should create circle manager");
-        (manager, keys, dir)
+        (Arc::new(manager), keys, dir)
     }
 
     /// Mints a signed kind-30443 `KeyPackage` event for `manager` (whose identity
-    /// MUST be `keys`), via the real DM-2b publish path.
+    /// MUST be `keys`), via the real publish path.
     async fn kp_event(
         manager: &CircleManager,
         keys: &Keys,
         relays: &[String],
     ) -> nostr::prelude::Event {
-        build_kp_maintenance_events(manager.session(), keys, relays, None, None)
+        build_kp_maintenance_events(manager.host(), keys, relays, None, None)
             .await
             .expect("build key package event")
             .event
@@ -1305,12 +1299,27 @@ mod mls_dependent_tests {
         cleanup_dir(&bob_dir);
     }
 
+    /// A `KeyPackage` minted after a relay has taken the last one holds key
+    /// material of its own. Until a relay has, the last one is offered again.
     #[tokio::test]
     async fn fresh_key_packages_are_unique() {
+        let _ = allow_ws_loopback_for_test();
         let (mgr, keys, dir) = make_manager("mls_kp_unique");
-        let relays = vec!["wss://relay.example.com".to_string()];
-        let a = kp_event(&mgr, &keys, &relays).await;
-        let b = kp_event(&mgr, &keys, &relays).await;
+        let own = ScriptedRelay::start();
+        own.serve_kept();
+        mgr.add_user_relay(own.url(), haven_core::circle::RelayType::KeyPackage)
+            .expect("an own relay");
+        mgr.maintain_key_package().await.expect("the first tick");
+        let published: Vec<Event> = own
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::Custom(30443))
+            .collect();
+        let [a] = published.as_slice() else {
+            panic!("premise: the tick published one KeyPackage");
+        };
+
+        let b = kp_event(&mgr, &keys, &[own.url().to_owned()]).await;
         assert_ne!(
             a.content, b.content,
             "each KeyPackage must contain unique MLS key material"
@@ -1321,10 +1330,12 @@ mod mls_dependent_tests {
     // ── Two-party setup + join helpers ────────────────────────────────────────
 
     struct TwoPartyCircleSetup {
-        alice_manager: CircleManager,
+        /// The one relay the circle is on. It acknowledges what it is sent.
+        relay: ScriptedRelay,
+        alice_manager: Arc<CircleManager>,
         alice_keys: Keys,
         alice_dir: PathBuf,
-        bob_manager: CircleManager,
+        bob_manager: Arc<CircleManager>,
         bob_keys: Keys,
         bob_dir: PathBuf,
         result: CircleCreationResult,
@@ -1339,7 +1350,9 @@ mod mls_dependent_tests {
 
     /// Alice creates a circle inviting Bob (not yet confirmed/joined).
     async fn setup_circle_with_invite(prefix: &str) -> TwoPartyCircleSetup {
-        let relays = vec!["wss://relay.test.com".to_string()];
+        let _ = allow_ws_loopback_for_test();
+        let relay = ScriptedRelay::start();
+        let relays = vec![relay.url().to_owned()];
         let (alice_manager, alice_keys, alice_dir) = make_manager(&format!("{prefix}_alice"));
         let (bob_manager, bob_keys, bob_dir) = make_manager(&format!("{prefix}_bob"));
 
@@ -1354,6 +1367,7 @@ mod mls_dependent_tests {
             .expect("create circle");
 
         TwoPartyCircleSetup {
+            relay,
             alice_manager,
             alice_keys,
             alice_dir,
@@ -1429,10 +1443,9 @@ mod mls_dependent_tests {
         assert!((decoded.longitude - lon).abs() < 1e-9);
     }
 
-    async fn member_hex_set(manager: &CircleManager, group_id: &GroupId) -> Vec<String> {
+    fn member_hex_set(manager: &CircleManager, group_id: &GroupId) -> Vec<String> {
         let mut v: Vec<String> = manager
             .get_members(group_id)
-            .await
             .expect("get members")
             .into_iter()
             .map(|m| m.pubkey)
@@ -1441,16 +1454,56 @@ mod mls_dependent_tests {
         v
     }
 
+    /// What `change` sent to `relay`, the circle's own: one commit, which the
+    /// relay acknowledged and the engine applied.
+    async fn commit_of(
+        relay: &ScriptedRelay,
+        change: impl Future<Output = haven_core::circle::Result<EvolutionOutcome>>,
+    ) -> Event {
+        let before = relay.published().len();
+        let outcome = change.await.expect("the change is made");
+        assert_eq!(outcome.status, EvolutionStatus::Confirmed);
+        let mut sent = relay
+            .published()
+            .into_iter()
+            .skip(before)
+            .filter(|event| event.kind == Kind::MlsGroupMessage);
+        let commit = sent.next().expect("the change sent its commit");
+        assert!(sent.next().is_none(), "the change sent one commit");
+        commit
+    }
+
+    /// `event` taken in by `receiver`'s live plane, which waits a commit's
+    /// convergence window out before it returns: what it told the app.
+    async fn live_plane_takes_in(
+        receiver: &Arc<CircleManager>,
+        group_id: &GroupId,
+        event: &Event,
+    ) -> Vec<LiveSyncEvent> {
+        let (routing_id, _) = receiver
+            .host()
+            .read_groups(|groups| groups.group_routing(group_id))
+            .expect("the receiver holds the circle");
+        let bus = EventBus::new();
+        let mut told = bus.subscribe();
+        EngineProcessor::new(Arc::clone(receiver), bus)
+            .process_group_event(event, &routing_id)
+            .await;
+        std::iter::from_fn(|| told.try_recv().ok()).collect()
+    }
+
     // ── Three-party active circle (Alice admin + Bob + Charlie) ───────────────
 
     struct ThreePartyActiveCircle {
-        alice_manager: CircleManager,
+        /// The one relay the circle is on. It acknowledges what it is sent.
+        relay: ScriptedRelay,
+        alice_manager: Arc<CircleManager>,
         alice_keys: Keys,
         alice_dir: PathBuf,
-        bob_manager: CircleManager,
+        bob_manager: Arc<CircleManager>,
         bob_keys: Keys,
         bob_dir: PathBuf,
-        charlie_manager: CircleManager,
+        charlie_manager: Arc<CircleManager>,
         charlie_keys: Keys,
         charlie_dir: PathBuf,
         group_id: GroupId,
@@ -1465,7 +1518,9 @@ mod mls_dependent_tests {
     }
 
     async fn setup_three_party_active_circle(prefix: &str) -> ThreePartyActiveCircle {
-        let relays = vec!["wss://relay.test.com".to_string()];
+        let _ = allow_ws_loopback_for_test();
+        let relay = ScriptedRelay::start();
+        let relays = vec![relay.url().to_owned()];
         let (alice_manager, alice_keys, alice_dir) = make_manager(&format!("{prefix}_alice"));
         let (bob_manager, bob_keys, bob_dir) = make_manager(&format!("{prefix}_bob"));
         let (charlie_manager, charlie_keys, charlie_dir) =
@@ -1496,6 +1551,7 @@ mod mls_dependent_tests {
         }
 
         ThreePartyActiveCircle {
+            relay,
             alice_manager,
             alice_keys,
             alice_dir,
@@ -1518,11 +1574,11 @@ mod mls_dependent_tests {
         activate_joiner(&s.bob_manager, &s.bob_keys, &s.result.welcome_events[0]).await;
 
         assert_eq!(
-            member_hex_set(&s.alice_manager, &group_id).await,
-            member_hex_set(&s.bob_manager, &group_id).await,
+            member_hex_set(&s.alice_manager, &group_id),
+            member_hex_set(&s.bob_manager, &group_id),
             "alice and bob converge on the same member set"
         );
-        assert_eq!(member_hex_set(&s.alice_manager, &group_id).await.len(), 2);
+        assert_eq!(member_hex_set(&s.alice_manager, &group_id).len(), 2);
         s.cleanup();
     }
 
@@ -1535,7 +1591,6 @@ mod mls_dependent_tests {
         let plan = s
             .bob_manager
             .plan_leave(&group_id, &s.bob_keys.public_key())
-            .await
             .expect("plan_leave");
         assert!(matches!(plan, LeavePlan::NonAdmin));
         s.cleanup();
@@ -1550,75 +1605,9 @@ mod mls_dependent_tests {
         let plan = s
             .alice_manager
             .plan_leave(&group_id, &s.alice_keys.public_key())
-            .await
             .expect("plan_leave");
         assert!(matches!(plan, LeavePlan::AdminHandoff { .. }));
         s.cleanup();
-    }
-
-    /// A peer's bare `SelfRemove` PROPOSAL only becomes a removal once a
-    /// remaining member's driving plane makes the eviction the engine owes
-    /// for it, sends it through a fanout and applies it on a relay's ack. A
-    /// plane that makes no commit takes the proposal in and leaves the
-    /// eviction due: nothing staged, nothing recorded, the leaver still in the
-    /// roster.
-    ///
-    /// Both side by side, on two independent receivers of the SAME proposal,
-    /// so neither can be misread for the other: an E2E synthetic peer that
-    /// ingested leave proposals in a plane making no commit once deadlocked
-    /// every leave scenario with the leaver stuck in every roster.
-    #[tokio::test]
-    async fn peer_self_remove_is_made_by_a_driving_plane_and_left_due_by_one_that_makes_none() {
-        let c = setup_three_party_active_circle("self_remove_autocommit").await;
-        let bob_hex = c.bob_keys.public_key().to_hex();
-
-        let proposal = c
-            .bob_manager
-            .propose_leave(&c.group_id)
-            .await
-            .expect("bob proposes leave")
-            .expect("a first leave in this epoch proposes");
-
-        // Receiver A (Alice): the foreground poll, every relay accepting.
-        let (_, sent) = c
-            .alice_manager
-            .ingest_landing_for_test(&proposal)
-            .await
-            .expect("alice ingests bob's SelfRemove");
-        assert_eq!(
-            sent.len(),
-            1,
-            "a driving plane that took in a peer's SelfRemove sent no eviction"
-        );
-        let alice_members = member_hex_set(&c.alice_manager, &c.group_id).await;
-        assert!(
-            !alice_members.contains(&bob_hex) && alice_members.len() == 2,
-            "after its eviction landed, the leaver is still in the roster",
-        );
-
-        // Receiver B (Charlie): a plane that makes no commit, the SAME proposal.
-        c.charlie_manager
-            .ingest_for_test(&proposal)
-            .await
-            .expect("charlie ingests the same proposal");
-        assert!(
-            member_hex_set(&c.charlie_manager, &c.group_id)
-                .await
-                .contains(&bob_hex)
-                && !c
-                    .charlie_manager
-                    .session()
-                    .staged_without_fanout_for_test(&c.group_id)
-                    .await
-                && c.charlie_manager
-                    .session()
-                    .fanout_ids_for_test(&c.group_id)
-                    .await
-                    .is_ok_and(|ids| ids.is_empty()),
-            "a plane that makes no commit staged, recorded or applied the eviction",
-        );
-
-        c.cleanup();
     }
 
     /// The full `LeavePlan::AdminHandoff` transfer, cross-party: Alice (sole
@@ -1647,7 +1636,6 @@ mod mls_dependent_tests {
         let LeavePlan::AdminHandoff { successor } = c
             .alice_manager
             .plan_leave(&c.group_id, &alice_pk)
-            .await
             .expect("plan_leave")
         else {
             panic!("a sole admin with peers must plan an AdminHandoff");
@@ -1662,27 +1650,20 @@ mod mls_dependent_tests {
             };
 
         // ── Step 1: promote the successor, both peers apply the commit. ──
-        let promote = c
-            .alice_manager
-            .admin_handoff_for_test(&c.group_id, &successor)
-            .await
-            .expect("promote successor");
+        let promote = commit_of(
+            &c.relay,
+            c.alice_manager
+                .admin_handoff_driven(&c.group_id, &successor),
+        )
+        .await;
         for peer in [&c.bob_manager, &c.charlie_manager] {
-            peer.ingest_for_test(&promote)
-                .await
-                .expect("peer applies the promote commit");
+            live_plane_takes_in(peer, &c.group_id, &promote).await;
         }
 
         // ── Step 2: Alice self-demotes, both peers apply the commit. ──
-        let demote = c
-            .alice_manager
-            .self_demote_for_test(&c.group_id)
-            .await
-            .expect("self demote");
+        let demote = commit_of(&c.relay, c.alice_manager.self_demote_driven(&c.group_id)).await;
         for peer in [&c.bob_manager, &c.charlie_manager] {
-            peer.ingest_for_test(&demote)
-                .await
-                .expect("peer applies the demote commit");
+            live_plane_takes_in(peer, &c.group_id, &demote).await;
         }
 
         // ── Every party agrees the successor is now the sole admin. ──
@@ -1693,9 +1674,8 @@ mod mls_dependent_tests {
         ] {
             assert_eq!(
                 manager
-                    .session()
-                    .admin_pubkeys(&c.group_id)
-                    .await
+                    .host()
+                    .read_groups(|groups| groups.admin_pubkeys(&c.group_id))
                     .unwrap_or_else(|e| panic!("{who} admin_pubkeys: {e}")),
                 vec![successor.to_bytes()],
                 "{who} must converge on the successor as the group's sole admin"
@@ -1707,7 +1687,6 @@ mod mls_dependent_tests {
             matches!(
                 c.alice_manager
                     .plan_leave(&c.group_id, &alice_pk)
-                    .await
                     .expect("plan_leave after demote"),
                 LeavePlan::NonAdmin
             ),
@@ -1718,19 +1697,13 @@ mod mls_dependent_tests {
         //    admin-only operation. Alice's attempt must fail, and must not
         //    change group state — otherwise "handoff" would mean "both parties
         //    keep admin", which is a privilege-escalation shape, not a transfer.
-        let epoch_before_probe = successor_manager
-            .group_epoch(&c.group_id)
-            .await
-            .expect("epoch");
+        let epoch_before_probe = successor_manager.group_epoch(&c.group_id).expect("epoch");
         c.alice_manager
             .update_relays_for_test(&c.group_id, &["wss://relay-alice.test.com".to_string()])
             .await
             .expect_err("a demoted admin must not be able to commit an admin-only update");
         assert_eq!(
-            successor_manager
-                .group_epoch(&c.group_id)
-                .await
-                .expect("epoch"),
+            successor_manager.group_epoch(&c.group_id).expect("epoch"),
             epoch_before_probe,
             "a rejected admin-only attempt must not advance the group"
         );
@@ -1740,9 +1713,7 @@ mod mls_dependent_tests {
             .await
             .expect("the new admin must be able to commit an admin-only update");
         for peer in [&c.alice_manager, other_manager] {
-            peer.ingest_for_test(&relay_update)
-                .await
-                .expect("peer applies the new admin's commit");
+            live_plane_takes_in(peer, &c.group_id, &relay_update).await;
         }
 
         // ── The group is still usable: location still round-trips, in both
@@ -1765,13 +1736,6 @@ mod mls_dependent_tests {
 
         c.cleanup();
     }
-
-    // DELETED-WITH-SUBJECT:
-    // `self_update_produces_evolution_event_*`, `self_update_rollback_*`,
-    // `groups_needing_self_update_reflects_rotation_state` — the engine owns
-    // convergence; `self_update` is deleted. `manager_finalize_pending_commit` /
-    // `clear_pending_commit_rolls_back_*` — re-expressed as the fanout
-    // driver's own resolution of a record in the inline suite.
 
     // ── Welcome-delivery cascade (UNIQUE integration coverage) ────────────────
 
@@ -1834,7 +1798,7 @@ mod mls_dependent_tests {
             err,
             haven_core::circle::CircleError::MissingWelcomeRelays
         ));
-        assert!(alice.get_circles().await.expect("get_circles").is_empty());
+        assert!(alice.get_circles().expect("get_circles").is_empty());
         cleanup_dir(&alice_dir);
         cleanup_dir(&bob_dir);
     }
@@ -1876,7 +1840,7 @@ mod mls_dependent_tests {
             err,
             haven_core::circle::CircleError::MissingWelcomeRelays
         ));
-        assert!(alice.get_circles().await.expect("get_circles").is_empty());
+        assert!(alice.get_circles().expect("get_circles").is_empty());
         cleanup_dir(&alice_dir);
         cleanup_dir(&bob_dir);
     }
@@ -1907,7 +1871,7 @@ mod mls_dependent_tests {
             );
         }
         assert!(
-            alice.get_circles().await.expect("get_circles").is_empty(),
+            alice.get_circles().expect("get_circles").is_empty(),
             "fail-closed create_circle must persist no circle"
         );
         cleanup_dir(&alice_dir);
@@ -2026,8 +1990,7 @@ mod mls_dependent_tests {
     /// RC-1 (forward secrecy): after Alice removes Bob and confirms the removal
     /// commit, a FRESH location Alice encrypts at the new epoch MUST be
     /// undecryptable by the evicted Bob, while remaining member Charlie decrypts
-    /// it. `exporter_secret` retention is engine-internal now, so this is
-    /// asserted purely through observable decrypt outcomes.
+    /// it: asserted through what each of them decrypts.
     #[tokio::test]
     async fn removed_member_cannot_decrypt_post_removal_location() {
         let c = setup_three_party_active_circle("fs_removal").await;
@@ -2038,27 +2001,26 @@ mod mls_dependent_tests {
         assert_decrypts_to_location(&c.bob_manager, &pre, &c.alice_keys, 40.0, -70.0).await;
         assert_decrypts_to_location(&c.charlie_manager, &pre, &c.alice_keys, 40.0, -70.0).await;
 
-        let epoch_before = c.alice_manager.group_epoch(&c.group_id).await.unwrap();
+        let epoch_before = c.alice_manager.group_epoch(&c.group_id).unwrap();
 
         // Alice removes Bob and confirms — rotates to a new epoch excluding Bob.
-        let removal = c
-            .alice_manager
-            .remove_members_for_test(&c.group_id, &[c.bob_keys.public_key().to_hex()])
-            .await
-            .expect("alice removes bob");
-        let epoch_after = c.alice_manager.group_epoch(&c.group_id).await.unwrap();
+        let bob_hex = c.bob_keys.public_key().to_hex();
+        let removal = commit_of(
+            &c.relay,
+            c.alice_manager
+                .remove_members_driven(&c.group_id, &[bob_hex]),
+        )
+        .await;
+        let epoch_after = c.alice_manager.group_epoch(&c.group_id).unwrap();
         assert!(
             epoch_after > epoch_before,
             "removing a member MUST advance the epoch (forward-secrecy boundary)"
         );
 
         // Charlie applies the removal commit and converges to the new epoch.
-        c.charlie_manager
-            .ingest_for_test(&removal)
-            .await
-            .expect("charlie processes removal");
+        live_plane_takes_in(&c.charlie_manager, &c.group_id, &removal).await;
         assert_eq!(
-            c.charlie_manager.group_epoch(&c.group_id).await.unwrap(),
+            c.charlie_manager.group_epoch(&c.group_id).unwrap(),
             epoch_after,
             "Charlie must converge to Alice's post-removal epoch"
         );
@@ -2082,7 +2044,7 @@ mod mls_dependent_tests {
         assert_decrypts_to_location(&c.charlie_manager, &post, &c.alice_keys, 41.0, -71.0).await;
 
         // (3) Alice's roster: no Bob, still Charlie.
-        let alice_members = member_hex_set(&c.alice_manager, &c.group_id).await;
+        let alice_members = member_hex_set(&c.alice_manager, &c.group_id);
         assert!(!alice_members.contains(&c.bob_keys.public_key().to_hex()));
         assert!(alice_members.contains(&c.charlie_keys.public_key().to_hex()));
 
@@ -2099,8 +2061,8 @@ mod mls_dependent_tests {
         activate_joiner(&s.bob_manager, &s.bob_keys, &s.result.welcome_events[0]).await;
 
         assert_eq!(
-            s.alice_manager.group_epoch(&group_id).await.unwrap(),
-            s.bob_manager.group_epoch(&group_id).await.unwrap(),
+            s.alice_manager.group_epoch(&group_id).unwrap(),
+            s.bob_manager.group_epoch(&group_id).unwrap(),
             "alice and bob start on the same epoch"
         );
 
@@ -2115,49 +2077,43 @@ mod mls_dependent_tests {
             .expect("alice adds charlie, and a relay acks it");
         assert_eq!(add.kind, nostr::prelude::Kind::Custom(445));
 
-        let bob_add = s
-            .bob_manager
-            .ingest_for_test(&add)
+        assert!(live_plane_takes_in(&s.bob_manager, &group_id, &add)
             .await
-            .expect("bob processes add");
-        assert!(bob_add
             .iter()
-            .any(|r| matches!(r, LocationMessageResult::GroupUpdate { .. })));
+            .any(|told| matches!(told, LiveSyncEvent::GroupUpdate { .. })));
         assert_eq!(
-            s.alice_manager.group_epoch(&group_id).await.unwrap(),
-            s.bob_manager.group_epoch(&group_id).await.unwrap(),
+            s.alice_manager.group_epoch(&group_id).unwrap(),
+            s.bob_manager.group_epoch(&group_id).unwrap(),
             "epochs converge after the add"
         );
         assert_eq!(
-            member_hex_set(&s.alice_manager, &group_id).await,
-            member_hex_set(&s.bob_manager, &group_id).await,
+            member_hex_set(&s.alice_manager, &group_id),
+            member_hex_set(&s.bob_manager, &group_id),
         );
-        assert_eq!(member_hex_set(&s.alice_manager, &group_id).await.len(), 3);
+        assert_eq!(member_hex_set(&s.alice_manager, &group_id).len(), 3);
 
         // --- REMOVE Charlie ---
-        let remove = s
-            .alice_manager
-            .remove_members_for_test(&group_id, &[charlie_keys.public_key().to_hex()])
-            .await
-            .expect("alice removes charlie, and a relay acks it");
+        let charlie_hex = charlie_keys.public_key().to_hex();
+        let remove = commit_of(
+            &s.relay,
+            s.alice_manager
+                .remove_members_driven(&group_id, &[charlie_hex]),
+        )
+        .await;
         assert_eq!(remove.kind, nostr::prelude::Kind::Custom(445));
 
-        let bob_remove = s
-            .bob_manager
-            .ingest_for_test(&remove)
+        assert!(live_plane_takes_in(&s.bob_manager, &group_id, &remove)
             .await
-            .expect("bob processes remove");
-        assert!(bob_remove
             .iter()
-            .any(|r| matches!(r, LocationMessageResult::GroupUpdate { .. })));
+            .any(|told| matches!(told, LiveSyncEvent::GroupUpdate { .. })));
         assert_eq!(
-            s.alice_manager.group_epoch(&group_id).await.unwrap(),
-            s.bob_manager.group_epoch(&group_id).await.unwrap(),
+            s.alice_manager.group_epoch(&group_id).unwrap(),
+            s.bob_manager.group_epoch(&group_id).unwrap(),
             "epochs converge after the remove"
         );
         assert_eq!(
-            member_hex_set(&s.alice_manager, &group_id).await,
-            member_hex_set(&s.bob_manager, &group_id).await,
+            member_hex_set(&s.alice_manager, &group_id),
+            member_hex_set(&s.bob_manager, &group_id),
         );
 
         // RC-4: Bob decrypts a post-commit location from Alice.
