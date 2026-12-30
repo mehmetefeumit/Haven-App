@@ -6,7 +6,7 @@
      test/l10n/android_notice_strings_test.dart holds every entry equal to its
      ARB value. Edit the ARB first, then copy the text here. -->
 <resources>
-    <string name="fgs_notification_sharing">Haven konum ve çevre güncellemeleri gönderiyor ve alıyor</string>
+    <string name="fgs_notification_sharing">Haven konum güncellemelerini ve çevrelerinizdeki değişiklikleri gönderip alıyor</string>
     <string name="android_resume_notice_title">Konum paylaşımı durdu</string>
     <string name="android_resume_notice_body">Haven\'ı açıp konumunuzu çevrelerinizle paylaşmayı sürdürmek için dokunun.</string>
     <string name="android_resume_notice_channel_name">Paylaşım hatırlatmaları</string>
