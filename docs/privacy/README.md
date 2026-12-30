@@ -502,7 +502,7 @@ Recorded here rather than papered over:
   `accept_welcome` and no `UpdateAppComponents` path that adds it to a group
   lacking it — but this device's own application 445s are stamped regardless,
   by the installed `RetentionBoundPeeler`, and the group's declaration IS read
-  back (`SessionManager::group_message_retention_secs`, which the invariant
+  back (`GroupReads::group_message_retention_secs`, which the invariant
   cites as a symbol). The residue is that in a circle created by a client that
   declared nothing, *other* members' location 445s carry no expiration, so the
   circle's `#h` stream is mixed. What is genuinely unproven is the other
