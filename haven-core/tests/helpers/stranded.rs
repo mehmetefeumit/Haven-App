@@ -47,17 +47,9 @@ pub async fn co_admin(fx: &CircleFixture, relay: &ScriptedRelay) {
 /// one the engine first kept unopened has a row here, `Processed` once it was
 /// opened after all. Whether a fix was read is [`super::drive::reads`]'s to
 /// say.
-/// Read beside the live session, on a connection of its own.
 pub fn state_of(member: &CircleMember, event: &Event) -> Option<MessageState> {
     use rusqlite::OptionalExtension as _;
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    let (db, key) = mls_db(member.dir.path());
-    let store = rusqlite::Connection::open(db).expect("the MLS store opens");
-    store
-        .pragma_update(None, "cipher_compatibility", 4_i64)
-        .and_then(|()| store.pragma_update(None, "key", key.as_secret_str()))
-        .expect("the store's key is given");
-    let state: Option<i64> = store
+    let state: Option<i64> = mls_store(member)
         .query_row(
             "SELECT state FROM cgka_messages WHERE id = ?1",
             [event.id.as_bytes().as_slice()],
@@ -77,6 +69,54 @@ pub fn state_of(member: &CircleMember, event: &Event) -> Option<MessageState> {
         7 => MessageState::ConvergenceDeferred,
         _ => panic!("a state storage-sqlite does not code"),
     })
+}
+
+/// Where in `member`'s store the newest commit it holds for `group` stands,
+/// its own and the peers' alike; `None` when it holds none. Staging a commit
+/// writes a row and undoing it leaves that row behind, so an unchanged
+/// answer says that nothing was staged in between, which
+/// [`super::drive::staged`] cannot.
+pub fn newest_commit_row(member: &CircleMember, group: &GroupId) -> Option<i64> {
+    // `OPENMLS_CONTENT_COMMIT` in `storage-sqlite`
+    // (`protocol/storage/messages.rs`).
+    const COMMIT: i64 = 1;
+    mls_store(member)
+        .query_row(
+            "SELECT MAX(insert_order) FROM cgka_messages
+             WHERE group_id = ?1 AND openmls_content = ?2",
+            rusqlite::params![group.as_slice(), COMMIT],
+            |row| row.get(0),
+        )
+        .expect("the rows are read")
+}
+
+/// How many bytes `member`'s engine keeps of what it could not open in
+/// `group`.
+pub fn deferred_bytes(member: &CircleMember, group: &GroupId) -> usize {
+    // `PeelDeferred`, as [`state_of`] reads it.
+    const DEFERRED: i64 = 6;
+    let bytes: i64 = mls_store(member)
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(COALESCE(payload, record))), 0)
+             FROM cgka_messages WHERE group_id = ?1 AND state = ?2",
+            rusqlite::params![group.as_slice(), DEFERRED],
+            |row| row.get(0),
+        )
+        .expect("the rows are read");
+    usize::try_from(bytes).expect("a size")
+}
+
+/// `member`'s MLS store read beside the live session, on a connection of its
+/// own.
+fn mls_store(member: &CircleMember) -> rusqlite::Connection {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (db, key) = mls_db(member.dir.path());
+    let store = rusqlite::Connection::open(db).expect("the MLS store opens");
+    store
+        .pragma_update(None, "cipher_compatibility", 4_i64)
+        .and_then(|()| store.pragma_update(None, "key", key.as_secret_str()))
+        .expect("the store's key is given");
+    store
 }
 
 /// Hands `member` `event` and says whether it was kept unread for a later
@@ -137,6 +177,10 @@ pub async fn fill_the_deferral_store(
         match state_of(member, &envelope) {
             Some(MessageState::PeelDeferred) => {}
             None => {
+                assert!(
+                    deferred_bytes(member, group) + 2 * EACH > MAX_PEEL_DEFERRED_BYTES_PER_GROUP,
+                    "premise: the store had room for the envelope it did not take"
+                );
                 let _ = settle(member, group).await;
                 return envelope;
             }

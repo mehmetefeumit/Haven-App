@@ -22,7 +22,8 @@ const BUDGET: Duration = Duration::from_mins(1);
 
 /// `signal`, or a failure that says `what` never came.
 ///
-/// Replaces a bounded poll of a condition that has a signal.
+/// Replaces a bounded poll of a condition that has a signal. Not for a
+/// paused runtime with a real socket: an idle one jumps to the budget's end.
 ///
 /// # Panics
 ///
@@ -39,9 +40,17 @@ pub async fn within<T>(what: &str, signal: impl Future<Output = T>) -> T {
 /// Replaces a window of wall clock in a "nothing happened" proof: send the
 /// event under test, then a genuine location over the same subscription; the
 /// ingest worker is serial, so once the location is handed on, the event
-/// before it has done whatever it does. Send both once the REQ is answered to
-/// its end: what a relay sends before its `EOSE` is taken in as one batch, in
-/// an order of the engine's.
+/// before it has been taken in and what the worker writes for it (row,
+/// cursor, bus) is written. Send both once the REQ is answered to its end:
+/// what a relay sends before its `EOSE` is taken in as one batch, in an order
+/// of the engine's.
+///
+/// What the worker handed on is not waited for: a drive of the session's
+/// drive task, a routing follow, and an advance the engine still owes may
+/// come later. So this alone does not prove that nothing was *sent*. Wait for
+/// the drives with `processor().for_test().drives_ended(count, bound)` and
+/// for a follow with `follows_ended_for_test`, or make a drive of the
+/// member's own, and look at the relay then.
 ///
 /// # Panics
 ///

@@ -11,16 +11,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use cgka_engine::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
 use cgka_traits::maintenance::{SystemWallClock, WallClock as _};
 use futures::{SinkExt as _, StreamExt as _};
-use haven_core::circle::{CircleConfig, CircleManager, CircleStorage, CIRCLES_DB_FILENAME};
+use haven_core::circle::{
+    CircleConfig, CircleManager, CircleStorage, RepairOutcome, SkipReason, CIRCLES_DB_FILENAME,
+};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{
     GroupEvent, GroupId, MemberId, MessageId, MessageState, SendIntent,
 };
 use haven_core::nostr::mls::{ChangeNote, CommitNotes, TestOpenOptions};
 use haven_core::relay::fanout::EvolutionStatus;
-use haven_core::relay::live_sync::{BacklogOutcome, CircleSpec, LiveSyncCore, LiveSyncEvent};
+use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore, LiveSyncEvent};
 use haven_core::relay::runtime_transport::BackgroundSends;
 use haven_core::relay::scripted_relay::ScriptedRelay;
 use haven_core::relay::RelayManager;
@@ -39,8 +42,8 @@ use helpers::neg_wire::{id_list_message, Dir, NegPolicy, NegWire};
 use helpers::removals::{held, make_admins, store};
 use helpers::signals::{signed_at, until_location, until_welcome, within};
 use helpers::stranded::{
-    co_admin, fill_the_deferral_store, parks, split, state_of, unopenable, unopenable_at, CANARY,
-    ONE, THREE, TWO,
+    co_admin, deferred_bytes, fill_the_deferral_store, newest_commit_row, parks, split, state_of,
+    unopenable, unopenable_at, CANARY, ONE, THREE, TWO,
 };
 use helpers::twin_key_packages::{
     expired_lifetime, mint_like, mint_unowned_like, pre_migration, Twin,
@@ -234,9 +237,10 @@ async fn a_call_that_does_not_wait_is_refused() {
     lands_while_waiting(member.host(), std::future::ready(()), || ()).await;
 }
 
-/// The opener takes any of the clocks alone; the others are the system's.
+/// The opener needs none of its clocks named: the default is a session of the
+/// account it is given.
 #[test]
-fn a_manager_opens_on_the_systems_clocks_too() {
+fn a_manager_opens_with_no_clock_named() {
     let (keys, dir) = (Keys::generate(), tempfile::TempDir::new().unwrap());
     let opened = CircleManager::new_on_clocks_for_test(
         dir.path(),
@@ -461,6 +465,71 @@ async fn a_commit_no_relay_answered_for_is_pending_until_a_resend() {
     );
 }
 
+/// A commit every relay refused is undone and leaves its row, which `staged`
+/// does not show; a pass that stages nothing, and a location sealed, leave
+/// the newest one where it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_staged_and_undone_leaves_its_row() {
+    let (fx, relay) = on_a_relay(2).await;
+    let admin = fx.admin();
+    let before = newest_commit_row(admin, &fx.group);
+    let _ = settle(admin, &fx.group).await;
+    let _ = sealed_by(admin, &fx.group, 3.0).await;
+    assert_eq!(newest_commit_row(admin, &fx.group), before);
+
+    relay.refuse(|event| event.kind == Kind::MlsGroupMessage);
+    let asked = [relay.url().to_owned(), ONE.to_owned()];
+    let made = admin
+        .circle
+        .update_circle_relays_driven(&fx.group, &asked)
+        .await
+        .expect("the change is asked for");
+    assert!(made.status == EvolutionStatus::RolledBack, "undone");
+    assert!(staged(admin, &fx.group).await.is_none());
+    assert!(records_of(admin, &fx.group).await.is_empty());
+    let undone = newest_commit_row(admin, &fx.group);
+    assert!(undone > before, "the commit left no row");
+    let _ = settle(admin, &fx.group).await;
+    assert_eq!(newest_commit_row(admin, &fx.group), undone);
+}
+
+/// A repair a test asks for is made and confirmed on stepped clocks, and
+/// declined when asked for again within a day of it by the system's: what a
+/// test drives in place of a seam that made one at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_asked_for_is_made_on_the_members_clocks() {
+    let (fx, relay) = on_a_relay(2).await;
+    let (admin, bob) = (fx.admin(), &fx.members[1]);
+    let began = epoch(admin, &fx.group);
+    let sent = group_messages(&relay).len();
+    let now = u64::try_from(haven_core::util::unix_now_secs()).unwrap();
+    let asked = |at| admin.circle.repair_epoch_rotation(&fx.group, at);
+    // Past the day the circle's last epoch change is waited out for.
+    let scheduled = asked(now + 25 * 3_600).await;
+    assert!(matches!(scheduled, Ok(RepairOutcome::Scheduled)), "asked");
+    admin.host().mark_caught_up(&fx.group);
+    // MDK's quiet minute, then the jitter of at most half of one.
+    for wait in [61, 31] {
+        assert_eq!(group_messages(&relay).len(), sent, "made too early");
+        admin.clocks.advance(Duration::from_secs(wait));
+        let _ = admin.circle.drive_foreground(0).await.expect("a drive");
+    }
+    assert_eq!(group_messages(&relay).len(), sent + 1, "not one commit");
+    assert!(staged(admin, &fx.group).await.is_none());
+    assert_eq!(epoch(admin, &fx.group), began + 1);
+    let _ = takes_in(bob, &fx.group, &[last_message(&relay)]).await;
+    assert_eq!(epoch(bob, &fx.group), began + 1);
+
+    let again = asked(now + 23 * 3_600).await;
+    assert!(
+        matches!(
+            again,
+            Ok(RepairOutcome::Skipped(SkipReason::RecentEpochChange))
+        ),
+        "made again within the day"
+    );
+}
+
 /// A departure made due stands so until a full drive commits the eviction.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_departure_made_due_is_evicted_by_the_next_full_drive() {
@@ -590,8 +659,12 @@ async fn a_full_deferral_store_refuses_and_the_circle_still_reads() {
     let (fx, _relay) = on_a_relay(2).await;
     let bob = &fx.members[1];
     let like = sealed_by(fx.admin(), &fx.group, 5.0).await;
+    assert_eq!(deferred_bytes(bob, &fx.group), 0);
     let refused = fill_the_deferral_store(bob, &fx.group, &like).await;
     assert!(refused.verify().is_ok() && state_of(bob, &refused).is_none());
+    let kept = deferred_bytes(bob, &fx.group);
+    let cap = MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
+    assert!((cap - 2 * 1024 * 1024..=cap).contains(&kept), "not full");
     assert!(reads(bob, &sealed_by(fx.admin(), &fx.group, 6.0).await).await);
 }
 
@@ -676,8 +749,8 @@ async fn a_live_sentinel_comes_after_what_was_sent_before_it() {
     )
     .await
     .expect("starts");
-    let settled = within("the backlog's end", core.wait_backlog_settled()).await;
-    assert_eq!(settled, BacklogOutcome::Settled);
+    let caught_up = || bob.host().is_caught_up(&fx.group);
+    within("the backlog's end", core.settles_until_for_test(caught_up)).await;
 
     let opaque = unopenable(&sealed_by(alice, &fx.group, 1.0).await, 1);
     assert!(relay.add_event(opaque.clone()).await.is_ok());

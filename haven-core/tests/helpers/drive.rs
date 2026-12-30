@@ -72,6 +72,11 @@ impl MemberClocks {
     /// `by` passes on all three: a relay's retry wait, a maintenance
     /// spacing, an expiry. The other members' clocks do not follow: step
     /// theirs too where they are to read what this one dates.
+    ///
+    /// Nor do these stamps of the circle's rows, which stay on the system
+    /// clock: a peer's last arrival ([`arrived_at`]), the last epoch change,
+    /// and the instant a confirmed repair charges its 24 hours from. Compare
+    /// them, and ask `repair_epoch_rotation` again, by the system's time.
     pub fn advance(&self, by: Duration) {
         self.ahead_ms.fetch_add(millis(by), Ordering::SeqCst);
     }
@@ -178,6 +183,8 @@ pub async fn records_of(member: &CircleMember, group: &GroupId) -> Vec<OutboundF
 }
 
 /// The commit of its own `member` has staged for `group` and not resolved.
+/// `None` also after one was staged and undone: [`super::stranded::newest_commit_row`]
+/// tells that from nothing staged.
 pub async fn staged(member: &CircleMember, group: &GroupId) -> Option<PendingCommit> {
     member
         .host()
@@ -224,7 +231,9 @@ pub fn is_at(content: &str, latitude: f64) -> bool {
 }
 
 /// Whether `member`'s last-known store holds a fix `sender` sealed at
-/// `latitude`.
+/// `latitude`. Asked at the system's time, so stepping the member's clocks
+/// expires no fix here: for that, give `snapshot_last_known_for_circle` the
+/// member's own time.
 pub fn stored_fix(
     member: &CircleMember,
     group: &GroupId,
@@ -241,7 +250,8 @@ pub fn stored_fix(
         })
 }
 
-/// When `member`'s circle last had a peer's fix arrive.
+/// When `member`'s circle last had a peer's event arrive, on the system
+/// clock: a step of the member's clocks does not show in it.
 pub fn arrived_at(member: &CircleMember, group: &GroupId) -> Option<i64> {
     member
         .circle
@@ -263,8 +273,10 @@ pub async fn sealed_by(sender: &CircleMember, group: &GroupId, latitude: f64) ->
         .0
 }
 
-/// Whether `reader` reads the location `event` carries, taking it in once
-/// and passing no wait.
+/// Whether taking `event` in once, passing no wait, handed `reader` a
+/// location. An ingest that fails answers `false`, and a location kept
+/// earlier that the same call opens answers `true`: to prove that this one
+/// was read, look for its place with [`has_fix`].
 pub async fn reads(reader: &CircleMember, event: &Event) -> bool {
     reader
         .circle
@@ -281,7 +293,12 @@ pub async fn reads(reader: &CircleMember, event: &Event) -> bool {
 /// wake with no permission to send makes, which stages nothing. What the
 /// drive handed on.
 ///
-/// Replaces a real sleep up to a deadline the engine announced.
+/// One pass, and it makes the advance itself. A test of a plane that must
+/// make that advance ends the window alone
+/// ([`MemberClocks::pass_the_window`], which is what replaces a sleep up to a
+/// deadline the engine announced), or this will have done the work under
+/// test. A commit that is still a candidate needs a second pass
+/// ([`disband`]).
 pub async fn settle(member: &CircleMember, group: &GroupId) -> Vec<LocationMessageResult> {
     member.clocks.pass_the_window();
     member
@@ -373,7 +390,9 @@ pub async fn eviction_due_in(member: &CircleMember, group: &GroupId) -> Option<u
 
 /// Moves `group` onto `relays`, by a commit `relay` — the circle's one — is
 /// sent and never answers for: it stays `member`'s pending commit. `relay`
-/// keeps later events again once this returns, so the next resend confirms.
+/// keeps later events again once this returns, so a resend confirms; the
+/// relay is due one only once its retry wait has passed
+/// ([`MemberClocks::advance`]).
 pub async fn stage_relays(
     member: &CircleMember,
     group: &GroupId,
@@ -443,7 +462,8 @@ pub async fn take_in_disband(member: &CircleMember, group: &GroupId, commit: &Ev
 ///
 /// # Panics
 ///
-/// When the call ends without waiting for the lock.
+/// When the call ends without waiting for the lock. The call's first wait
+/// must be the one for the session: another would pass for it.
 pub async fn lands_while_waiting<T>(
     host: &SessionHost,
     call: impl Future<Output = T>,
