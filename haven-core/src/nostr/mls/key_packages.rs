@@ -11,7 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::maintenance::{KeyPackageLifecycleState, SignedPublicationArtifact};
+use cgka_traits::maintenance::{
+    KeyPackageLifecycleState, RetainedKeyPackagePrivateMaterial, SignedPublicationArtifact,
+};
 use cgka_traits::storage::{MaintenanceStorage, StorageResult};
 use cgka_traits::types::MessageId;
 use cgka_traits::{
@@ -310,8 +312,7 @@ pub(super) fn upgrade_lifecycle_record(store: &SqliteAccountStorage) -> StorageR
             let named_here = named.as_deref() == Some(kept.key_package_ref.as_slice());
             moved |= named_here;
             if named_here || kept.replaced_at == Timestamp(0) || kept.replaced_at > now {
-                kept.consumed = true;
-                kept.replaced_at = Timestamp(0);
+                end_grace(kept);
             }
         }
         if moved {
@@ -324,6 +325,33 @@ pub(super) fn upgrade_lifecycle_record(store: &SqliteAccountStorage) -> StorageR
         store.put_key_package_lifecycle(suite, &record)?;
     }
     Ok(())
+}
+
+/// Marks `kept` as a consumed package whose grace is over.
+const fn end_grace(kept: &mut RetainedKeyPackagePrivateMaterial) {
+    kept.consumed = true;
+    kept.replaced_at = Timestamp(0);
+}
+
+/// Ends each grace in `record` that started later than `now`, so MDK's next
+/// sweep deletes that package: no clock measures a grace from an instant
+/// still to come (tracker `T-KP-CLOCK-BACK`). Returns whether any did.
+pub(super) fn end_graces_started_after(
+    record: &mut KeyPackageLifecycleState,
+    now: Timestamp,
+) -> bool {
+    let mut ended = false;
+    for kept in &mut record.retained_private_material {
+        // Before a replacement is acknowledged, `replaced_at` starts nothing.
+        let started = kept.consumed || !kept.awaiting_confirmed_replacement;
+        if started && kept.replaced_at > now {
+            end_grace(kept);
+            // A clock in 1970's first day reads earlier than 0 + 24 h.
+            kept.not_after = Timestamp(0);
+            ended = true;
+        }
+    }
+    ended
 }
 
 /// What the account's own relays were found serving in its slot, for
@@ -449,7 +477,6 @@ pub fn ready_to_publish(
 mod tests {
     use base64::Engine as _;
     use cgka_traits::engine::KeyPackage;
-    use cgka_traits::maintenance::RetainedKeyPackagePrivateMaterial;
 
     use cgka_traits::types::MemberId;
 
@@ -1102,6 +1129,35 @@ mod tests {
             schedule,
             [(false, 5_000, 5_000 + 86_400), (true, 0, 86_400)]
         );
+    }
+
+    /// Only a grace that has started, and later than the clock reads, is
+    /// ended; its package is due at whatever any clock reads.
+    #[test]
+    fn only_a_grace_started_after_now_is_ended() {
+        let now = Timestamp(5_000);
+        for (replaced_at, awaiting, consumed, ends) in [
+            (4_999, false, false, false),
+            (5_000, false, false, false),
+            (5_001, false, false, true),
+            (5_001, false, true, true),
+            (5_001, true, false, false),
+        ] {
+            let mut record = KeyPackageLifecycleState::slot_only(mint_slot_id());
+            record.retained_private_material = vec![RetainedKeyPackagePrivateMaterial {
+                consumed,
+                ..retained(1, replaced_at, awaiting)
+            }];
+            let before = record.clone();
+            assert_eq!(end_graces_started_after(&mut record, now), ends);
+            if ends {
+                let due = record.retained_private_material[0].delete_at();
+                assert_eq!(due, Timestamp(0));
+                assert!(!end_graces_started_after(&mut record, now), "ended twice");
+            } else {
+                assert!(record == before, "a running grace was changed");
+            }
+        }
     }
 
     #[test]

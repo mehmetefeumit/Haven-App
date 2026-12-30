@@ -873,17 +873,21 @@ impl Receive<'_> {
     }
 
     /// This hold, once it has deleted the `KeyPackage` private material MDK
-    /// judges expired, sending nothing, when a read of the record finds any:
-    /// every hold makes this call first, whatever it may send. What fails is
-    /// tried at the next hold.
+    /// judges expired, and that of a replaced package whose grace started
+    /// later than the clock reads, sending nothing, when a read of the record
+    /// finds any: every hold makes this call first, whatever it may send. What
+    /// fails is tried at the next hold.
     pub(super) fn swept(mut self) -> Self {
         self.host().note_made_before();
         let now = self.wall_clock_now();
-        let expired = self
-            .host()
-            .store()
-            .list_key_package_lifecycles()
-            .is_ok_and(|records| records.iter().any(|(_, record)| has_expired(record, now)));
+        let store = self.host().store();
+        let mut expired = false;
+        for (suite, mut record) in store.list_key_package_lifecycles().unwrap_or_default() {
+            if key_packages::end_graces_started_after(&mut record, now) {
+                let _ = store.put_key_package_lifecycle(suite, &record);
+            }
+            expired |= has_expired(&record, now);
+        }
         if expired {
             let _ = self.local(None, Runtime::sweep_expired_key_package_private_material);
         }
@@ -1345,6 +1349,134 @@ mod tests {
         }
     }
 
+    /// Rule 5: a hold whose clock reads earlier than the acknowledgement that
+    /// started a replaced package's grace, however far back, deletes its
+    /// private material. The current package is untouched and still opens a
+    /// Welcome.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clock_set_back_before_a_grace_started_deletes_the_replaced_package() {
+        for in_1970 in [false, true] {
+            let hands = Hands::new();
+            let (party, state, relay, replaced_at) = a_replaced_package(&hands).await;
+            let packages = key_packages_on(&relay);
+            let before = record(&party).await.expect("a record");
+            let held = bundles(&party);
+            let heard = (relay.offers(), relay.connections());
+
+            hands.to(if in_1970 { 1 } else { replaced_at - 1 });
+            a_hold(&party, &state, Plane::Receive).await;
+            // Compared, never printed: the record holds private material.
+            let mut without_it = before;
+            without_it.retained_private_material.clear();
+            assert!(record(&party).await == Some(without_it), "kept, or more");
+            assert_eq!(bundles(&party), held - 1, "its private material is kept");
+            assert_eq!(
+                (relay.offers(), relay.connections()),
+                heard,
+                "a relay was contacted"
+            );
+
+            hands.to(replaced_at);
+            let (first, current) = (
+                invited(&party, &packages[0]).await,
+                invited(&party, &packages[1]).await,
+            );
+            assert!(!joins(&party, &state, &first).await, "its key still opens");
+            assert!(joins(&party, &state, &current).await, "the current is gone");
+        }
+    }
+
+    /// The grace runs while the clock reads its start or later: no hold
+    /// touches the record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clock_at_or_past_the_start_of_a_grace_keeps_the_replaced_package() {
+        let hands = Hands::new();
+        let (party, state, _relay, replaced_at) = a_replaced_package(&hands).await;
+        let (before, held) = (record(&party).await, bundles(&party));
+        for now in [replaced_at, replaced_at + 1] {
+            hands.to(now);
+            a_hold(&party, &state, Plane::Receive).await;
+            // Compared, never printed: the record holds private material.
+            assert!(record(&party).await == before, "the grace was ended");
+            assert_eq!(bundles(&party), held);
+        }
+    }
+
+    /// A clock set back touches no package whose grace has not started: a
+    /// current one, a replacement no relay took, and a package kept until a
+    /// replacement is acknowledged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clock_set_back_deletes_no_package_whose_grace_has_not_started() {
+        let hands = Hands::new();
+        let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        foreground_pass(&party, &state).await;
+        relay.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
+        let refresh = record(&party)
+            .await
+            .and_then(|record| record.refresh_at)
+            .expect("a refresh time");
+        hands.to(refresh.0);
+        foreground_pass(&party, &state).await;
+        let before = record(&party).await.expect("a record");
+        assert!(before.pending_replacement.is_some(), "premise: refused");
+        assert!(before.retained_private_material.is_empty());
+        let held = bundles(&party);
+        hands.to(refresh.0 - 1);
+        a_hold(&party, &state, Plane::Receive).await;
+        // Compared, never printed: the record holds private material.
+        assert!(
+            record(&party).await == Some(before),
+            "a package was touched"
+        );
+        assert_eq!(bundles(&party), held);
+
+        let (party, state, _relay, replaced_at) = a_replaced_package(&hands).await;
+        // Planted as MDK keeps a replacement superseded before any relay
+        // acknowledged one.
+        as_a_release_kept_it(&party, replaced_at);
+        let (before, held) = (record(&party).await, bundles(&party));
+        hands.to(replaced_at - 1);
+        a_hold(&party, &state, Plane::Receive).await;
+        assert!(record(&party).await == before, "its grace had not started");
+        assert_eq!(bundles(&party), held);
+    }
+
+    /// Makes every write of the `KeyPackage` record fail, or lets them land
+    /// again, on a connection of its own.
+    fn record_unwritable(party: &Party, armed: bool) {
+        tampering(party)
+            .execute_batch(if armed {
+                "CREATE TRIGGER haven_kp_record_fault
+                 BEFORE UPDATE ON cgka_key_package_lifecycle
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            } else {
+                "DROP TRIGGER haven_kp_record_fault;"
+            })
+            .expect("set");
+    }
+
+    /// A hold whose write of the record fails is a hold all the same, and
+    /// the next one deletes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_the_store_refuses_is_made_by_the_next_hold() {
+        let hands = Hands::new();
+        let (party, state, _relay, replaced_at) = a_replaced_package(&hands).await;
+        let (before, held) = (record(&party).await, bundles(&party));
+        hands.to(replaced_at - 1);
+        record_unwritable(&party, true);
+        a_hold(&party, &state, Plane::Receive).await;
+        // Compared, never printed: the record holds private material.
+        assert!(record(&party).await == before, "premise: the write failed");
+        assert_eq!(bundles(&party), held);
+
+        record_unwritable(&party, false);
+        a_hold(&party, &state, Plane::Receive).await;
+        assert_eq!(retained(record(&party).await), 0, "not tried again");
+        assert_eq!(bundles(&party), held - 1);
+    }
+
     /// Rule 5: the current package's private material is deleted at its
     /// `not_after`, by a hold that sends nothing, and a Welcome made for it
     /// opens nothing from then on. A replacement no relay took is kept, its
@@ -1451,9 +1583,9 @@ mod tests {
         );
     }
 
-    /// The `KeyPackage` record overwritten with bytes no reader decodes, on
-    /// a connection of its own, while `party`'s session stays open.
-    fn record_unreadable(party: &Party) {
+    /// A connection of its own to `party`'s database, while its session stays
+    /// open.
+    fn tampering(party: &Party) -> rusqlite::Connection {
         crate::sqlcipher_init::ensure().expect("SQLite");
         let key = super::super::storage::StorageConfig::test_sqlcipher_key().expect("the key");
         let conn = rusqlite::Connection::open(party.db_path()).expect("opened");
@@ -1461,7 +1593,12 @@ mod tests {
             .expect("compatible");
         conn.pragma_update(None, "key", key.as_secret_str())
             .expect("keyed");
-        let changed = conn
+        conn
+    }
+
+    /// The `KeyPackage` record overwritten with bytes no reader decodes.
+    fn record_unreadable(party: &Party) {
+        let changed = tampering(party)
             .execute("UPDATE cgka_key_package_lifecycle SET record = x'00'", [])
             .expect("overwritten");
         assert_eq!(changed, 1, "premise: one record");
