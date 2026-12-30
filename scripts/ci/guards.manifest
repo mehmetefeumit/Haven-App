@@ -40,7 +40,9 @@ enforce-elsewhere scripts/ci/check_ios_native_pinned.py build-check.yml
 enforce-elsewhere scripts/ci/check_l10n_parity.sh flutter-check.yml
 enforce-elsewhere scripts/ci/check_lcov_aggregate.sh coverage.yml
 enforce-elsewhere scripts/ci/check_manifest_author_diff.sh privacy-manifest-author.yml
+enforce-elsewhere scripts/ci/check_mdk_cited_tests.sh rust-check.yml
 enforce-elsewhere scripts/ci/check_no_undeclared_skips.sh coverage.yml
+enforce-elsewhere scripts/ci/check_pinned_dial.sh rust-check.yml
 enforce-elsewhere scripts/ci/check_upgrade_fixture_present.sh release-build.yml
 enforce-elsewhere scripts/ci/mixed_version_exchange.sh rust-check.yml
 enforce-elsewhere scripts/ci/report_manifest_author_failure.sh privacy-manifest-author.yml

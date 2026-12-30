@@ -43,9 +43,15 @@
 #
 # A feature that only gates code adds no dependency, so the lockfile cannot
 # show it. `--adapter-features` asks cargo instead: in each of the three roots
-# the adapter's only enabled feature must be `default`, which is empty. It needs
-# cargo and the resolved sources, so it runs in rust-check.yml, not in the
-# pure-grep guard job; its parsing is covered by the self-test.
+# the adapter's only enabled feature must be `default`, which is empty; and in
+# the two that ship, on the graph without dev-dependencies, so must
+# `marmot-session`'s. Its `test-support` opens the session behind the runtime,
+# whose confirms and rollbacks no relay need have answered for (Security Rule
+# 13), and is haven-core's dev-dependency only. The soak rig ships in nothing
+# and is not asked about it. A tree that names no feature at all fails: it
+# proves nothing. The mode needs cargo and the resolved sources, so it runs in
+# rust-check.yml, not in the pure-grep guard job; its parsing is covered by the
+# self-test.
 #
 # Usage:
 #   bash scripts/ci/check_mdk_supply_chain.sh
@@ -66,12 +72,13 @@ readonly -a LOCKFILES=(haven-core/Cargo.lock haven/rust_builder/Cargo.lock tooli
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=21
+readonly SELF_TEST_FIXTURES=26
 
 # What the adapter links with no feature on (its Cargo.toml at the pinned rev:
 # every non-optional dependency).
 readonly ADAPTER_DEPS='async-trait base64 cgka-traits futures hex marmot-pairing nostr serde serde_json sha2 tokio tokio-util tracing transport-nostr-peeler'
 readonly ADAPTER_FEATURES='default'
+readonly -a SHIPPED_ROOTS=(haven-core haven/rust_builder)
 
 # Crates from the mdk workspace (or its uniffi surface) that must NEVER enter
 # Haven's graph. `uniffi` itself is listed because any uniffi binding layer
@@ -167,19 +174,27 @@ dep_names() { # <lockfile> <crate>
   ' "$1" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
 }
 
-# stdin: `cargo tree -e features -i transport-nostr-adapter`. Prints the
-# adapter's enabled features, sorted, on one line.
-adapter_features() {
-  { grep -oE 'transport-nostr-adapter feature "[^"]+"' || true; } \
+# stdin: `cargo tree -e features… -i <crate>`. Prints the crate's enabled
+# features, sorted, on one line.
+features_of() { # <crate>
+  { grep -oE "(^|[^A-Za-z0-9_-])$1 feature \"[^\"]+\"" || true; } \
     | sed -E 's/.*"([^"]+)"/\1/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 
-# stdin as adapter_features; <label> names the root in the message.
+# stdin as features_of; <label> names the root in the message.
 judge_adapter_features() { # <label>
   local got
-  got="$(adapter_features)"
+  got="$(features_of transport-nostr-adapter)"
   if [[ "${got}" != "${ADAPTER_FEATURES}" ]]; then
     fail "transport-nostr-adapter is built with feature(s) '${got}' in $1, not exactly '${ADAPTER_FEATURES}'. Haven names nothing a feature of it gates: \`sdk\` is a relay client beside the verified ones Haven builds (Security Rule 16), and any other is MDK code nobody reviewed for Security Rules 15 and 16."
+  fi
+}
+
+judge_session_features() { # <label>
+  local got
+  got="$(features_of marmot-session)"
+  if [[ "${got}" != default ]]; then
+    fail "marmot-session is built with feature(s) '${got}' on the non-dev graph of $1, not exactly 'default'. \`test-support\` opens the session behind MDK's runtime, which confirms or rolls back a commit no relay answered for (Security Rule 13); any other is MDK code nobody reviewed; and none at all means the tree could not be read."
   fi
 }
 
@@ -260,7 +275,15 @@ run_adapter_features() {
     fi
     judge_adapter_features "${rel%/Cargo.lock}" <<<"${tree}"
   done
-  log "OK: transport-nostr-adapter is built with no feature but its empty '${ADAPTER_FEATURES}' in ${#LOCKFILES[@]} roots."
+  for rel in "${SHIPPED_ROOTS[@]}"; do
+    log "Asking cargo for the session's features in ${rel} ..."
+    if ! tree="$(cd "${REPO_ROOT}/${rel}" && cargo tree --locked -e features,no-dev -i marmot-session)"; then
+      echo "ERROR: cargo could not print the session's feature tree in ${rel}" >&2
+      exit 2
+    fi
+    judge_session_features "${rel}" <<<"${tree}"
+  done
+  log "OK: transport-nostr-adapter is built with no feature but its empty '${ADAPTER_FEATURES}' in ${#LOCKFILES[@]} roots, and marmot-session with none but its own in the ${#SHIPPED_ROOTS[@]} that ship."
 }
 
 run_check() {
@@ -419,10 +442,10 @@ self_test() {
         └── haven-core feature "test-utils"
             [dev-dependencies]
             └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)'
-  _features() { # <label> <want-rc> <tree text>
+  _features() { # <label> <want-rc> <tree text> [judgement]
     local label="$1" want="$2" got=0
     checked=$(( checked + 1 ))
-    ( judge_adapter_features fixture <<<"$3" ) >/dev/null 2>&1 || got=$?
+    ( "${4:-judge_adapter_features}" fixture <<<"$3" ) >/dev/null 2>&1 || got=$?
     if [[ "${got}" -eq "${want}" ]]; then
       printf '  \033[1;32mPASS\033[0m %s\n' "${label}"
     else
@@ -436,6 +459,17 @@ self_test() {
   _features "features: a feature nobody reviewed fails" 1 "${TREE}
 └── transport-nostr-adapter feature \"quic\""
   _features "features: a tree that names no adapter feature fails" 1 'error: package ID specification `transport-nostr-adapter` did not match any packages'
+
+  # The session's, over the same shape: the same tree with its name in it.
+  local SESSION="${TREE//transport-nostr-adapter/marmot-session}"
+  _features "features: the session's own default passes" 0 "${SESSION}" judge_session_features
+  _features "features: the session's test-support in a shipped graph fails" 1 "${SESSION}
+└── marmot-session feature \"test-support\"" judge_session_features
+  _features "features: another session feature fails" 1 "${SESSION}
+└── marmot-session feature \"test-policy-overrides\"" judge_session_features
+  _features "features: an empty tree fails" 1 '' judge_session_features
+  _features "features: another crate's feature is not the session's" 1 \
+    '└── x-marmot-session feature "default"' judge_session_features
 
   if (( fails )); then
     echo "self-test: FAILED" >&2
