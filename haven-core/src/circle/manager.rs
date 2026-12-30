@@ -139,6 +139,7 @@ fn usable_relays(named: Vec<String>) -> Vec<String> {
 /// stored row as ancient — mass-retiring rows that are seconds old. Saturating
 /// to `0` instead makes a pre-epoch clock retire NOTHING, which is the direction
 /// a clock this broken should fail in.
+#[cfg(any(test, feature = "test-utils"))]
 fn now_secs() -> u64 {
     u64::try_from(crate::util::unix_now_secs()).unwrap_or(0)
 }
