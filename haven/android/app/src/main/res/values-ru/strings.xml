@@ -6,7 +6,7 @@
      test/l10n/android_notice_strings_test.dart holds every entry equal to its
      ARB value. Edit the ARB first, then copy the text here. -->
 <resources>
-    <string name="fgs_notification_sharing">Haven отправляет и получает данные о местоположении</string>
+    <string name="fgs_notification_sharing">Haven отправляет и получает обновления местоположения и кругов</string>
     <string name="android_resume_notice_title">Обмен местоположением остановлен</string>
     <string name="android_resume_notice_body">Нажмите, чтобы открыть Haven и возобновить обмен местоположением с вашими кругами.</string>
     <string name="android_resume_notice_channel_name">Напоминания об обмене</string>
