@@ -237,12 +237,10 @@ pub struct Changed {
     pub welcomes: Vec<Event>,
 }
 
-/// The event ids of `device`'s commit records for `group` still pending: what
-/// a change's own commit is told apart from.
-async fn pending_commit_ids(
-    device: &SimDevice,
-    group: &GroupId,
-) -> Result<Vec<nostr::prelude::EventId>, RigError> {
+/// The frozen events of `device`'s commit records for `group` still pending:
+/// what a change's own commit is told apart from, and where it is read when
+/// no plane carried it yet.
+async fn pending_commits(device: &SimDevice, group: &GroupId) -> Result<Vec<Event>, RigError> {
     let session = device.session()?;
     let mut commits = Vec::new();
     for id in session

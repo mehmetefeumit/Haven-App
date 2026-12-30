@@ -1111,8 +1111,7 @@ impl RelayManager {
             if !Self::connect_one(client, url, connect).await {
                 return (url.to_string(), AckOutcome::Unanswered);
             }
-            let mark = mark_sockets(client, std::slice::from_ref(url)).await;
-            (mark, send_to_one(client, url, event, ack).await)
+            send_to_one(client, url, event, ack).await
         });
         Self::fold_harvest(event, futures::future::join_all(offers).await)
     }
@@ -1141,7 +1140,6 @@ impl RelayManager {
         // Add relays, connect, and wait for WebSocket handshakes.
         Self::add_relays_and_connect(client, relay_urls).await;
 
-        let marks = mark_sockets(client, relay_urls).await;
         let sends = relay_urls
             .iter()
             .map(|url| send_to_one(client, url, event, ack_timeout));
@@ -6916,8 +6914,21 @@ mod tests {
 
     /// Refuses every REQ that names `0` as an author, so ONE relay can serve
     /// both the ordinary `EOSE` read path and the `CLOSED` one.
-    #[derive(Debug)]
     struct RefuseAuthor(PublicKey);
+
+    /// `QueryPolicy` needs a `Debug`; a test failure is a CI log, so the key
+    /// stays out of it (Rule 15).
+    impl std::fmt::Debug for RefuseAuthor {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RefuseAuthor").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn refuse_author_debug_redacts_the_author() {
+        let author = nostr::prelude::Keys::generate().public_key();
+        crate::assert_debug_redacted!(RefuseAuthor(author), "RefuseAuthor", &[&author.to_hex()]);
+    }
 
     impl QueryPolicy for RefuseAuthor {
         fn admit_query<'a>(

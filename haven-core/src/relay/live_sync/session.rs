@@ -3763,7 +3763,7 @@ impl LiveSyncCore {
         };
         let (live, connected) = pool_view(&self.client, &self.router).await;
         let (inbox_live, inbox_connected) = pool_view(&self.inbox, &self.router).await;
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let window = delivery_silence_window_secs();
         let is_live = |sub_id: &SubscriptionId, url: &RelayUrl| {
             live.get(sub_id).is_some_and(|m| m.contains(url))
@@ -4270,7 +4270,7 @@ impl RepairPlane {
         let Ok(circles) = self.circle.routable_circles() else {
             return 0;
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let standing = self.standing_by_circle(&circles, now);
         let mut moves = Moves::default();
         let mut claimed: HashSet<String> = HashSet::new();
@@ -8717,7 +8717,7 @@ mod tests {
             .collect();
         for url in &urls {
             let _ = core.client.remove_relay(url.as_str()).force().await;
-            let _ = core.client.add_relay(url.as_str()).await;
+            register_live(&core.client, url.as_str()).await;
         }
         core.client.connect().await;
 
@@ -14155,14 +14155,14 @@ mod tests {
     #[tokio::test]
     async fn a_socket_announced_only_in_a_lag_while_the_radio_is_off_is_cut_and_counted() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
         let client = build_engine_client();
         register_live(&client, url.as_str()).await;
         dial_fresh(&client).await;
-        client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;
+        wait_connected(&client, SUBSCRIBE_CONNECT_WAIT).await;
         let relay_url = RelayUrl::parse(&url).expect("the url parses");
         let repair = Arc::new(RepairQueue::default());
         let watch = RadioOffWatch {
@@ -14210,13 +14210,11 @@ mod tests {
 
         assert_eq!(cut.load(Ordering::Acquire), 1, "the socket must be counted");
         assert!(
-            client
-                .relay(relay_url.clone())
-                .await
-                .is_ok_and(|r| !matches!(
-                    r.status(),
-                    RelayStatus::Connected | RelayStatus::Connecting
-                )),
+            client.relay(&relay_url).await.is_ok_and(|r| {
+                r.is_some_and(|r| {
+                    !matches!(r.status(), RelayStatus::Connected | RelayStatus::Connecting)
+                })
+            }),
             "and actually cut: left up, it holds a socket between publish ticks"
         );
         assert!(

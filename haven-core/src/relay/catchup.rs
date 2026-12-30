@@ -1634,7 +1634,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
             group_id,
             cwm.circle.nostr_group_id,
             &relays,
-            chrono::Utc::now().timestamp(),
+            crate::util::unix_now_secs(),
         ) {
             let neg = neg_routes
                 .iter()

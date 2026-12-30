@@ -160,7 +160,7 @@ tokio-tungstenite = { version = "0.28", optional = true, default-features = fals
 # combining-mark detection for the search fold, grapheme-cluster segmentation
 # for the display sanitizer's length cap.
 #
-# `unicode-normalization` already resolves at 0.1.25 through `nostr`
+# `unicode-normalization` already resolves through `nostr`
 # (`cargo tree -i unicode-normalization`), so naming it here unifies rather than
 # widening the dependency graph — same posture as `hmac` / `async-trait`.
 #
@@ -234,7 +234,7 @@ tempfile = "3.10"
 # EXIF parser — used ONLY in avatar tests to assert that the re-encode
 # pipeline structurally strips all EXIF/GPS metadata (and as a positive
 # control that the crafted test input *does* carry EXIF before stripping).
-kamadak-exif = "0.5"
+kamadak-exif = "0.6"
 # `#[tokio::test]` (the lib's tokio omits `macros`) + a publisher `Client` for
 # the live-sync engine integration test. `net`/`io-util` are for the catch-up
 # tests' TCP front doors (`ColdFirstConnect`): both reach the test binary anyway
@@ -301,6 +301,11 @@ cc = "1"
 # carries SQLCipher >= 4.20 and MDK drops its patch.
 [patch.crates-io]
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
+# hax-lib-macros 0.3.7 still lists the unmaintained proc-macro-error2
+# (RUSTSEC-2026-0173) under cfg(hax); MDK's `[patch]` pins the upstream removal,
+# repeated here because a patch is not inherited through a git dependency
+# (tracked exception T-HAX-MACROS-PATCH).
+hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
 
 # SQLCipher's C code and the MLS crypto would otherwise run at -O0 under every
 # test; haven-core itself stays at the dev opt-level, so coverage is unaffected.

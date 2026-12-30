@@ -711,7 +711,7 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
 
     // A well-formed, correctly-addressed `kind:445` that no group key can open:
     // exactly what a hostile or confused relay can inject into the window.
-    let junk_secs = chrono::Utc::now().timestamp() - 3600;
+    let junk_secs = haven_core::util::unix_now_secs() - 3600;
     let junk =
         nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "opaque-ciphertext")
             .tags([nostr::prelude::Tag::custom(

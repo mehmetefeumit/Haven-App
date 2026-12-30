@@ -14183,8 +14183,22 @@ mod maintenance_real_ffi_tests {
         }
     }
 
-    #[derive(Debug)]
     struct RecordAuthors(std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::PublicKey>>>);
+
+    /// `QueryPolicy` needs a `Debug`; a test failure is a CI log, so the
+    /// recorded keys stay out of it (Rule 15).
+    impl std::fmt::Debug for RecordAuthors {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RecordAuthors").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn record_authors_debug_redacts_the_recorded_keys() {
+        let author = nostr::prelude::Keys::generate().public_key();
+        let policy = RecordAuthors(std::sync::Arc::new(std::sync::Mutex::new(vec![author])));
+        haven_core::assert_debug_redacted!(policy, "RecordAuthors", &[&author.to_hex()]);
+    }
 
     impl nostr_sdk::local_relay::QueryPolicy for RecordAuthors {
         fn admit_query<'a>(
@@ -17909,8 +17923,25 @@ mod maintenance_real_ffi_tests {
     }
 
     /// Records the id and kind of every event a relay is offered, in order.
-    #[derive(Debug)]
     struct RecordWrites(std::sync::Arc<std::sync::Mutex<Vec<(nostr::prelude::EventId, Kind)>>>);
+
+    /// `WritePolicy` needs a `Debug`; a test failure is a CI log, so the
+    /// recorded event ids stay out of it (Rule 15).
+    impl std::fmt::Debug for RecordWrites {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RecordWrites").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn record_writes_debug_redacts_the_recorded_ids() {
+        let id = nostr::prelude::EventId::from_byte_array([0x5a; 32]);
+        let policy = RecordWrites(std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            id,
+            Kind::TextNote,
+        )])));
+        haven_core::assert_debug_redacted!(policy, "RecordWrites", &[&id.to_hex()]);
+    }
 
     impl nostr_sdk::local_relay::WritePolicy for RecordWrites {
         fn admit_event<'a>(

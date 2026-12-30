@@ -107,7 +107,7 @@ async fn sealed_at(
     sender: &CircleMember,
     group: &GroupId,
     latitude: f64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
 ) -> nostr::prelude::Event {
     let mut location = haven_core::location::LocationMessage::new(latitude, 2.0);
     location.timestamp = timestamp;

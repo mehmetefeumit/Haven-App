@@ -103,6 +103,11 @@ openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev
 # from haven-core: only a root's `[patch]` applies.
 [patch.crates-io]
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
+# hax-lib-macros 0.3.7 still lists the unmaintained proc-macro-error2
+# (RUSTSEC-2026-0173) under cfg(hax); MDK's `[patch]` pins the upstream removal,
+# repeated here because a patch is not inherited through a git dependency
+# (tracked exception T-HAX-MACROS-PATCH).
+hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
 
 [profile.soak]
 inherits = "release"

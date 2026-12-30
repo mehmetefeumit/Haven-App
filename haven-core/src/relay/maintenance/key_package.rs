@@ -426,11 +426,10 @@ pub enum KpMaintenanceAction {
 /// Presence-only tally of a `KeyPackage` maintenance tick.
 ///
 /// The action and the clock's word are fieldless enums and the remaining fields
-/// are counts and flags — no urls, hex,
-/// `d` values, or group ids — so the derived `Debug` is leak-free by
-/// construction (Security Rule 15). This is the shape the FFI folds ticks into
-/// and returns to Dart.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// are counts and flags — no urls, hex, `d` values, or group ids. No `Debug`:
+/// the counts are exact relay and event counts (Rule 15). This is the shape
+/// the FFI folds ticks into and returns to Dart.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct KpMaintenanceOutcome {
     /// What the tick changed, read off what relays acknowledged.
     pub action: KpMaintenanceAction,
@@ -1089,31 +1088,6 @@ pub(crate) mod tests {
         assert!(!outcome.expired_init_key_purged);
         let unacknowledged = accepted(held.clone(), &[]);
         assert!(!KpMaintenanceOutcome::of_tick(&answers, &held, &unacknowledged).published_current);
-    }
-
-    #[test]
-    fn outcome_debug_has_no_relay_url() {
-        let o = KpMaintenanceOutcome {
-            action: KpMaintenanceAction::RepublishedStableD,
-            canonical_on_relays: 2,
-            relays_targeted: 3,
-            responders_probed: 3,
-            relays_healed: 2,
-            relay_errors: 1,
-            expired_init_key_purged: true,
-            retired_malformed_slot: true,
-            published_current: true,
-            clock_rejected: Some(DeviceClockComplaint::Ahead),
-        };
-        let dbg = format!("{o:?}");
-        assert!(
-            !dbg.contains("wss://"),
-            "outcome must not carry a relay url"
-        );
-        assert!(dbg.contains("responders_probed"));
-        assert!(dbg.contains("relays_healed"));
-        assert!(dbg.contains("expired_init_key_purged"));
-        assert!(dbg.contains("retired_malformed_slot"));
     }
 
     #[test]

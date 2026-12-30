@@ -51,8 +51,8 @@
 # Modes:
 #   (no arguments)   the two sources carry the same value, with `force`, and
 #                    it holds both flags; the drive target makes the wrong-key open, over the
-#                    file the product opens; both lanes drive that target with the log-privacy
-#                    gate on; both podspecs build the Rust library with thin LTO;
+#                    file the product opens; the iOS lane and an Android row drive that target
+#                    with the log-privacy gate on; both podspecs build the Rust library with thin LTO;
 #                    haven-core's build script links the no-op tracer whole.
 #   <path>...        one built artifact (files and/or directories, searched
 #                    whole): the pragma name `cipher_log_level`, which lives
@@ -65,12 +65,14 @@
 #                    `sqlite3_trace_v2` once and neither `sqlite3_trace` nor
 #                    `sqlite3_profile`. Symbols are read from ELF files and
 #                    `ar` archives only: not from a Mach-O binary, nor from a
-#                    universal (fat) archive.
+#                    universal (fat) archive. build-check.yml, ios-build.yml,
+#                    launch-gate-ios.yml and release-build.yml run it on what
+#                    they built.
 #   --self-test      plants each failure shape.
 #
-# The wiring mode is pure grep. The artifact mode also needs `nm` (binutils' or
-# LLVM's), and the self-test builds its ELF and archive fixtures with `cc` and
-# `ar`.
+# The wiring mode is pure grep and jq. The artifact mode also needs `nm`
+# (binutils' or LLVM's), and the self-test builds its ELF and archive fixtures
+# with `cc` and `ar`.
 #
 # Exit codes:
 #   0  clean (or the self-test passed)
@@ -309,7 +311,7 @@ if [[ $# -gt 0 ]]; then
   exit 0
 fi
 
-for source in "${CARGO_CONFIG}" "${CARGOKIT_YAML}" "${STIMULUS_TARGET}" "${STIMULUS_HELPER}" "${CIRCLE_MANAGER}" "${STIMULUS_LANES[@]}" "${PODSPECS[@]}" "${TRACER_BUILD}"; do
+for source in "${CARGO_CONFIG}" "${CARGOKIT_YAML}" "${STIMULUS_TARGET}" "${STIMULUS_HELPER}" "${CIRCLE_MANAGER}" "${IOS_LANE}" "${LANES}" "${LANE_SH}" "${PODSPECS[@]}" "${TRACER_BUILD}"; do
   [[ -f "${source}" ]] || { echo "ERROR: ${source} not found" >&2; exit 2; }
 done
 config_value="$(sed -nE 's/^LIBSQLITE3_FLAGS = \{ value = "([^"]*)", force = true \}$/\1/p' "${CARGO_CONFIG}")"
@@ -351,4 +353,4 @@ for line in "${TRACER_BUILD_LINES[@]}"; do
   grep -qxF -- "${line}" "${TRACER_BUILD}" \
     || fail "haven-core/build.rs does not compile native/sqlite3_trace_v2.c and link it whole (+whole-archive): without the no-op nothing that closes a store links, and unless it is whole GNU ld leaves it out, so a build that loses ${FLAGS[1]} links SQLite's own tracer with no error"
 done
-log "OK: .cargo/config.toml and cargokit.yaml both force '${config_value}'; e2e_combined.dart makes the wrong-key open over '${store_name}' and both lanes scan it; both pods build with thin LTO; haven-core links the no-op tracer whole."
+log "OK: .cargo/config.toml and cargokit.yaml both force '${config_value}'; e2e_combined.dart makes the wrong-key open over '${store_name}' and the iOS lane and the Android rows scan it; both pods build with thin LTO; haven-core links the no-op tracer whole."

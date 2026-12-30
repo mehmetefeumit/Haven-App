@@ -2287,7 +2287,7 @@ impl CircleManager {
     /// permissive on the next tap, which the rate limit and the quiescence gate
     /// still bound.
     fn note_epoch_changes(&self, events: &[GroupEvent]) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::util::unix_now_millis();
         let mut stamped: HashSet<&GroupId> = HashSet::new();
         for event in events {
             let GroupEvent::EpochChanged { group_id, .. } = event else {

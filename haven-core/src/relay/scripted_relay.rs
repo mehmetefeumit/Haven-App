@@ -85,6 +85,8 @@ struct Script {
     connections: AtomicUsize,
     accepts_auth: AtomicBool,
     dials: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    /// The filters of every `REQ` answered, in arrival order.
+    reqs: tokio::sync::watch::Sender<Vec<Vec<Filter>>>,
 }
 
 /// The relay. It stops when dropped.

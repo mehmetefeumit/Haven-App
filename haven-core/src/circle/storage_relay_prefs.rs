@@ -35,7 +35,6 @@
 
 use std::collections::BTreeSet;
 
-use chrono::Utc;
 use nostr::prelude::{EventId, PublicKey, RelayUrl};
 use rusqlite::{params, Connection, OptionalExtension};
 

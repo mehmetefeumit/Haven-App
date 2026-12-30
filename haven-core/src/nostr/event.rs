@@ -5,7 +5,6 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, TimeZone, Utc};
 use secp256k1::{schnorr::Signature, Secp256k1, VerifyOnly, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

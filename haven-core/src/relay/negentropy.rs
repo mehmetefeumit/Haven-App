@@ -594,7 +594,7 @@ pub(crate) async fn reconcile_route(
     }
     let _unread = UnreadHold::take(state, &route.group_id);
     let fetched = fetch_asks(relays, route, asks, ends, sink).await;
-    let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now_secs = u64::try_from(crate::util::unix_now_secs()).unwrap_or(0);
     let (mut events, all_drained) = state.neg_memo().judge(route, fetched, now_secs);
     whole &= all_drained;
     events.sort_by_key(|event| (event.created_at, event.id));
