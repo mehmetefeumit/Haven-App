@@ -1,6 +1,6 @@
 # Marmot Protocol Knowledge Document
 
-> **Purpose**: Reference documentation for building secure, decentralized applications using the Marmot Protocol ecosystem, as Haven ships it: the **MDK "Dark Matter"** crate set (pinned at **v0.10.4**; a passage written at the earlier v0.9.4 pin still carries that version and its line numbers unless it says otherwise) implementing the **Marmot v2** wire format. This document reflects the post-migration reality of `haven-core`; the pre-Dark-Matter (MIP-era) protocol facts live in the [Old vs New reference](#old-vs-new-migration-reference) and in git history.
+> **Purpose**: Reference documentation for building secure, decentralized applications using the Marmot Protocol ecosystem, as Haven ships it: the **MDK "Dark Matter"** crate set (pinned at **v0.24.0**; a passage that names an earlier version is a dated record of it) implementing the **Marmot v2** wire format. This document reflects the post-migration reality of `haven-core`; the pre-Dark-Matter (MIP-era) protocol facts live in the [Old vs New reference](#old-vs-new-migration-reference) and in git history.
 
 ---
 
@@ -51,14 +51,14 @@ The **Marmot Protocol** is a messaging protocol that combines:
 ### Current Status — read this honestly
 
 ⚠️ **NOT SEMVER-STABLE.** The Dark Matter workspace is **git-tag-only** (`publish = false`, never on
-crates.io) and self-describes as *"`0.9.0`, single internal consumer, not semver-stable"*
-(`crates/cgka-engine/README.md:152` at v0.10.4, whose workspace version is `0.10.4`). Haven pins its six MDK crates (`cgka-session`, `cgka-engine`,
-`cgka-traits`, `storage-sqlite`, `transport-nostr-peeler`, `transport-nostr-adapter`) to one 40-char
-rev of the **v0.10.4** release tag (`fcc85edd8dbd07c8293c899ee52230f72c54c897`,
-`scripts/ci/mdk_pins.env`) — bump only to released tags, never `master` (CLAUDE.md, MDK pinning
-rule). Until the v0.10.4 migration it pinned five of them to **v0.9.4**
-(`e391adc133a9b60e420da7a0446f014a180ac8d2`, 2026-07-10), and the rest of this status note is the
-record of that pin. Known upstream state at that pin's time, **re-verified
+crates.io) and self-describes as *"Single internal consumer; not semver-stable"*
+(`crates/cgka-engine/README.md` at v0.24.0). Haven pins its six MDK crates (`marmot-session`,
+`cgka-engine`, `cgka-traits`, `storage-sqlite`, `transport-nostr-peeler`,
+`transport-nostr-adapter`) to one 40-char rev of the **v0.24.0** release tag
+(`17ed88612429cab69d16886fd2660a4572bbfd75`, `scripts/ci/mdk_pins.env`) — bump only to released
+tags, never `master` (CLAUDE.md, MDK pinning rule). The rest of this status note is the record of
+an earlier pin, **v0.9.4** (`e391adc133a9b60e420da7a0446f014a180ac8d2`, 2026-07-10), and of what was
+known upstream at its time, **re-verified
 2026-09-05** against a full bare clone of `marmot-protocol/mdk` with both endpoints extracted via
 `git archive`, plus `gh api` (Haven's rev `e391adc` is byte-identical to tag `v0.9.4`). The ladder
 now runs v0.9.4 → **v0.9.18** (`f734b31`, 2026-09-05) — 15 tags, 452 commits, 166 of them non-merge
@@ -77,7 +77,7 @@ bump is scoped as milestone **P4M** in `docs/POWER_EFFICIENCY_PLAN.md` §5.7:
   any version — which is what killed option (ii) of the plan's OD4-c. #877 was NOT re-verified and
   stays **UNVERIFIED**.
 - **#757 CONFIRMED STILL OPEN** (`gh api` 2026-09-05 → `{"state":"open"}`; MDK closed it as not
-  planned on 2026-10-01, with no fix, so the gap stands at v0.10.4): the stored-convergence
+  planned on 2026-10-01, with no fix, so the gap stands at v0.24.0): the stored-convergence
   buffer has no per-group cap and no eviction API (Security Rule 12), so Haven's intake cap keeps
   its subject at every tag on the ladder — the caps that DID tighten upstream govern the separate
   `PeelDeferred` store, not this buffer. **#864 / #866 / #885 were NOT re-queried**: the "OPEN"
@@ -86,7 +86,7 @@ bump is scoped as milestone **P4M** in `docs/POWER_EFFICIENCY_PLAN.md` §5.7:
   error strings (Haven keeps `redact_hex_sequences` at the error boundary). **#866 (pin-time OPEN,
   UNVERIFIED)**: a `SQLITE_BUSY` lock-upgrade window in `storage-sqlite`. **#885 (pin-time OPEN,
   UNVERIFIED)**: phantom `committed_from` fork quarantine. All three were closed on 2026-07-23 —
-  #864 and #866 by PR #1043, #885 by PR #889 — and ship from v0.9.5, so the v0.10.4 pin carries
+  #864 and #866 by PR #1043, #885 by PR #889 — and ship from v0.9.5, so the v0.24.0 pin carries
   the fixes.
 - **The next bump is a coordinated WIRE migration, not a dependency bump.** v0.9.18 introduces
   `ProtocolProfile { Legacy, Current }` (`crates/traits/src/group.rs:25-31`; absent at v0.9.4) and
@@ -106,7 +106,7 @@ bump is scoped as milestone **P4M** in `docs/POWER_EFFICIENCY_PLAN.md` §5.7:
   `marmot-app` runtime through its UniFFI bindings — crates Haven may not depend on.
 - The published **Marmot v2 spec and the code have diverged** — see the
   [identity-proof divergence](#the-identity-proof-spec-vs-code-divergence) below, closed at
-  v0.10.4. Where they
+  the pin. Where they
   disagree, **the code is authoritative** for Haven.
 
 ---
@@ -235,20 +235,20 @@ The wire-format policy is `PURE_PLAINTEXT_WIRE_FORMAT_POLICY` — see the
 │  ┌──────────────────────────────────────────────────────┐    │
 │  │  haven-core relay layer (Haven-owned)                │    │
 │  │  - relay subscriptions, cursors, NIP-77 by-id pass   │    │
-│  │  - the fanout driver (commits, proposals, Welcomes)  │    │
+│  │  - the transport MDK's runtime sends through         │    │
 │  │  - catch-up sweeps                                   │    │
 │  └──────────────────────────────────────────────────────┘    │
 │                          │                                   │
 │  ┌──────────────────────────────────────────────────────┐    │
-│  │  SessionManager (haven-core/src/nostr/mls/manager.rs)│    │
-│  │  - tokio::sync::Mutex<AccountDeviceSession>          │    │
+│  │  SessionHost (haven-core/src/nostr/mls/host.rs)      │    │
+│  │  - one async lock over AccountDeviceRuntime          │    │
 │  │  - Rule 14: ONE live session per DB file, ever       │    │
 │  └──────────────────────────────────────────────────────┘    │
 │                          │                                   │
 │  ┌──────────────────────────────────────────────────────┐    │
-│  │  cgka-session → cgka-engine (OpenMLS-backed)         │    │
+│  │  marmot-session → cgka-engine (OpenMLS-backed)       │    │
 │  │  - ingest / send / advance_convergence               │    │
-│  │  - publish-before-apply (PendingStateRef)            │    │
+│  │  - publish-before-apply, durable send records        │    │
 │  │  - stored-convergence buffer, branch selection       │    │
 │  ├──────────────────────────────────────────────────────┤    │
 │  │  transport-nostr-peeler (wire boundary)              │    │
@@ -269,11 +269,10 @@ The wire-format policy is `PURE_PLAINTEXT_WIRE_FORMAT_POLICY` — see the
 
 Haven deliberately does **not** adopt `marmot-account`, `marmot-app`, or the account and
 subscription plane of `transport-nostr-adapter` (Haven keeps its own relay plane, keyring
-integration, and app runtime). From the adapter it takes two pieces: the kind-30443 event template,
-and — behind the crate's one feature, `sdk` — the relay client's classified publish, which the
-durable fanout runs over Haven's own publish client. `marmot-forensics` is in
-the audit graph regardless — `cgka-session` imports it unconditionally — even though Haven installs
-no `ForensicRecorder`.
+integration, and app runtime). From the adapter it takes the kind-30443 event template and its
+constants; the crate is built with its default features only, so MDK's relay client is not compiled
+in. `marmot-forensics` is in the audit graph regardless — `marmot-session` and `cgka-engine` depend
+on it — even though Haven installs no `ForensicRecorder`.
 
 ---
 
@@ -337,14 +336,14 @@ profile's handshake format and requires every transport to keep those bytes conf
 
 ## Event Kinds & Wire Format
 
-Every on-wire value below is what Haven actually publishes/ingests on the pinned v0.10.4 rev.
+Every on-wire value below is what Haven actually publishes/ingests on the pinned v0.24.0 rev.
 
 ### Summary table
 
 | Kind | Name | Status | Notes |
 |------|------|--------|-------|
 | 0 | Public profile metadata | Live | NIP-01/24; identity-key-signed; public-by-default (see CLAUDE.md) |
-| 9 | Marmot chat message | **Never emitted, never folded** | Marmot's chat kind; not a location on receive either since the MDK v0.10.4 migration (see "Why Haven's inner kind is not 9") |
+| 9 | Marmot chat message | **Never emitted, never folded** | Marmot's chat kind; not a location on receive either (see "Why Haven's inner kind is not 9") |
 | 1210 | Inner system rows | Live (engine) | Synthesized locally from MLS-authenticated group state, not sent as a message |
 | 25442 | Inner application message | Live | Haven's location content **inside** 445; never published bare |
 | 30443 | KeyPackage (addressable) | Live | Replaces 443; published to the account's own NIP-65 (10002) relays, fetched from an invitee's write-capable set |
@@ -353,7 +352,7 @@ Every on-wire value below is what Haven actually publishes/ingests on the pinned
 | 445 | Group message | Live | Outer ChaCha20-Poly1305, exporter label `"marmot/group-event"`, ephemeral key per event |
 | 450 | Account identity proof | Live (never published) | Local signing template for LeafNode component `0x8009`; identity-key-signed |
 | 1059 | Gift wrap (NIP-59) | Live | Exactly one `p` tag; Welcome delivery to the recipient's 10050 inbox relays |
-| 5 | NIP-09 deletion | Live | Retraction of a malformed pre-fix KeyPackage slot; best-effort relay hygiene |
+| 5 | NIP-09 deletion | Live | Asks the relays to delete, by id, a KeyPackage publication in this account's slot that this device did not make and cannot outrank; never a package it replaces itself |
 | 10002 | NIP-65 relay list | Live | **KeyPackage discovery plane** (replaces 10051) |
 | 10050 | NIP-17 inbox relays | Live | Gift-wrap (1059) delivery |
 | 10051 | KeyPackage relay list | **RETIRED** | Never built; the one-time cutover retraction has since been deleted |
@@ -362,10 +361,10 @@ Every on-wire value below is what Haven actually publishes/ingests on the pinned
 
 Kind 30443 is **NIP-33 addressable**: `(kind, pubkey, d)` is the coordinate; the `d` tag is a
 stable per-account slot, so a republish **supersedes in place** (no accumulation of stale
-KeyPackages, unlike the old regular-event 443). Built in
-`haven-core/src/relay/maintenance/key_package.rs` (`build_key_package_event`), which fills MDK
-v0.10.4's own template (`NostrKeyPackagePublication::to_event_at`,
-`transport-nostr-adapter/src/key_package.rs:43-110`) from the package's decoded metadata;
+KeyPackages, unlike the old regular-event 443). MDK's maintenance pass asks for the event and
+Haven's `HavenKeyPackagePublisher` (`haven-core/src/nostr/mls/key_packages.rs`) builds it: it fills
+MDK's own template (`NostrKeyPackagePublication::to_event_at`,
+`transport-nostr-adapter/src/key_package.rs`) from the package's decoded metadata;
 **signed by the identity key**; content = **base64** of an `MLSMessage` in the `mls_key_package`
 wire format (`foundation/key-packages.md:37-41`). Tags,
 in the template's order, with the values a Haven package carries today:
@@ -407,7 +406,7 @@ in the template's order, with the values a Haven package carries today:
   2. invalid candidates are dropped;
   3. candidates the invite TARGET cannot admit are dropped — the target is a new Haven circle or
      the existing circle the person is being added to, and the rule is MDK's own
-     `KeyPackageRequirements` (`SessionManager::key_package_admission_rule`), so freshness never
+     `KeyPackageRequirements` (`CircleManager::key_package_admission_rule`), so freshness never
      puts an inadmissible package ahead of an admissible one;
   4. the rest are ranked: a package published with no `client` label before one another app
      labelled (Haven's own tier, tracker `T-KP-CLIENT-RANK`: a Welcome built on another app's
@@ -430,35 +429,25 @@ in the template's order, with the values a Haven package carries today:
 - **Last-resort semantics**: every Haven KeyPackage is minted last-resort (the engine marks it
   with the empty `last_resort_key_package` component `0x0004` in the KeyPackage-level
   dictionary — not an MLS extension type), so the private init material is **never
-  auto-deleted** when a welcome consumes it. A
-  consumed package is still **replaced**: the engine records the consumption
-  (`KeyPackageLifecycleState::last_consumed_key_package_ref`) and the next maintenance tick mints
-  a replacement into the same `d` slot (`KpMaintenanceDecision::Replace`), as it does when the
-  tracked package is no longer one this device durably owns. **One exception:** Haven holds a
-  Welcome un-ingested until the user accepts it, so while an invitation is held unanswered the
-  tick leaves the consumed package in place (the replacement's acknowledgement would delete the
-  key every other held invitation needs) until the device clock reads 72 hours or more past the
-  first tick that waited, or reads earlier than that tick; a hold that has ended stays ended
-  until the replacement is acknowledged. A stranger's invitation causes the hold as a friend's
-  does, which is why it is bounded. The consumed key itself goes when a relay acknowledges the
-  replacement, or at the first maintenance tick at or after its `not_after`, whichever comes
-  first. Rotation, a lost bundle and the `not_after` deletion do not wait.
-- **One tick at a time**: `maintain_key_package` holds a per-account lock
-  (`SessionManager::own_relays_tick`, which `maintain_relay_list` takes too) from its expiry
-  sweep to its promotion.
-- **Where the tracked package lives**: in MDK's durable `KeyPackageLifecycleState`, inside the
-  encrypted MLS database — Haven keeps no table of its own (`TrackedKeyPackage`,
-  `nostr/mls/manager.rs`). The record holds the package, its slot and the **signed event exactly
-  as it was first published** (`SignedPublicationArtifact`). A replacement is staged
-  (`stage_key_package_replacement`), signed once, republished until a relay acks, and only then
-  promoted (`promote_key_package_lifecycle`).
-- **Heal** republishes that frozen event byte for byte — same id, same `created_at` — so a relay
-  hiccup can neither re-sign a package nor restart its lifetime.
-- **Deletion bounds** (Security Rule 5): the superseded package's private material is deleted
-  when its replacement is **confirmed** (first relay ack), not at its `not_after`; whatever is
-  still held at `not_after` is deleted then (`sweep_expired_key_packages`). MDK's own delete and
-  promote refuse a package whose lifetime has lapsed, so an expired bundle is removed by ref
-  through Haven's second storage handle (tracker `T-KP-EXPIRED-DELETE`).
+  auto-deleted** when a welcome consumes it. A consumed package is still **replaced**: MDK records
+  the consumption and its maintenance pass publishes a replacement into the same `d` slot 5–25 s
+  later, at the next pass of a hold that may send; an unconsumed one is replaced 6–7 days after its
+  publication.
+- **Deletion bounds** (Security Rule 5): a replaced package's private material goes 24 h after a
+  relay acknowledged its replacement, or at its `not_after` (30 days from its making), whichever is
+  first. A package not yet replaced, consumed or not, is kept until then. The sweep runs at the start
+  of every hold. Haven holds nothing back for an unanswered invitation, so one opens until about 24 h
+  after its package was replaced; after that it is answered as one that needs a new invitation.
+- **Where the package lives**: in MDK's durable `KeyPackageLifecycleState`, inside the encrypted MLS
+  database — Haven keeps no table of its own. The record holds the package, its slot and the
+  **signed event exactly as it was first made**. A replacement is recorded, signed once and offered
+  as the same bytes — same id, same `created_at` — to every relay of the account's own list until
+  one acknowledges it, and only then has it replaced anything. So a relay hiccup can neither re-sign
+  a package nor restart its lifetime.
+- **One pass at a time**: the relay-list pass and the KeyPackage pass take turns.
+- **Deletion requests**: MDK asks the relays to delete, by id, a publication in this account's slot
+  that this device did not make and cannot outrank. A package it replaces itself is replaced by the
+  address, with no deletion.
 
 #### The `d` slot id is shape-normative
 
@@ -467,102 +456,31 @@ lowercase hex characters decoding to 32 bytes**, generated once from 32 random b
 be derived from an account key, an MLS leaf key, a `KeyPackageRef` or a device label, and a
 conformant inviter **MUST reject malformed or incompatible candidates** — so a mis-sized slot id
 costs the account exactly what an expired package does: invitations that silently never happen,
-with nothing to see on this device. Haven mints it in `mint_d`
-(`haven-core/src/relay/maintenance/key_package.rs`) and pins the shape in
-`a_first_publish_mints_a_binding_shaped_random_slot_id`
-(`haven-core/tests/kp_rotation_e2e.rs`).
+with nothing to see on this device. Haven mints it in `mint_slot_id`
+(`haven-core/src/nostr/mls/key_packages.rs`); `slot_conformance_is_exactly_the_bindings_shape` and
+`every_minted_slot_id_is_conformant` pin the shape.
 
-**Pre-fix installs published a MALFORMED slot; Haven now RETIRES it, once, per install.** Builds
-before the widening minted 16 bytes (32 hex chars). By the binding's own cardinality rule — "if a
-required singleton tag is missing, repeated, has no value, or has extra values beyond the one
-defined here, the event is malformed" — a 32-hex `d` is not a narrower legal slot, it is a
-malformed event, and `foundation/key-packages.md` requires an inviter to "reject malformed or
-incompatible candidates before selecting one". A strictly conformant peer therefore could not
-invite those accounts at all: keeping the legacy slot is what cost them their invitability.
+**A store gets its slot once**, and only from an own-relay read that some relay answered
+(`classify_own_slot`, `haven-core/src/relay/maintenance/key_package.rs`):
 
-The "a replacement MUST reuse the same `d`" rule does not forbid the fix: it is scoped to
-*replacing the KeyPackage in a slot* ("a routine replacement MUST NOT generate a fresh slot id"),
-and the same paragraph contemplates a client generating a different random `d` when it adds
-another slot. Retiring a malformed slot for a conformant one is not a routine replacement. Nor
-does anything in this tree cache a peer's `d`: the invite path issues
-`Filter::kind(30443).author(pk).limit(10)` and ranks the valid candidates across ALL slots
-(`pick_keypackage_from_events`, `relay/manager.rs`), never filtering on `d` and never storing
-one. MDK v0.10.4's own receive path is no stricter about the slot: it requires only that a `d` is
-present and non-empty (`marmot-app/src/key_package_records.rs:372-376`).
+- `find_adoptable_kp_slot` looks among this account's own kind-30443 events for a slot to take over:
+  the byte-least conformant one in which **every** publication carries the pre-migration
+  (Legacy-profile) identity proof, so one only this account published into before its stores were
+  reset. A slot holding any Current-profile publication is another live client's, or this account's
+  on another device, and is never taken.
+- Otherwise the store gets a fresh `mint_slot_id`. When no relay answered, nothing is decided and the
+  next read asks again.
 
-**The retirement** (`decide_kp_slot_retirement`, run by `maintain_key_package` *ahead of* the
-ordinary maintenance decision so nothing is ever published into the slot being retired; sentinel
-`kp_slot_retirement_done_v1` in `user_settings`):
+After that the slot stays for the life of the store, whatever a relay serves
+(`a_store_with_a_slot_is_never_given_another`). A store upgraded from an earlier version
+keeps its slot too, unless its id is not 64 lowercase hex characters: that one is given up once
+(`upgrade_lifecycle_record`, `a_slot_of_another_width_is_given_up_at_the_upgrade_for_a_conformant_one`)
+and nothing in it is retracted.
 
-1. **Re-point** — `build_kp_slot_repoint_event` re-publishes the **same tracked package** into a
-   freshly minted 64-hex slot. Moving the package instead of minting one is what makes the
-   migration cheap and safe: no new init material, none consumed, and a peer that already fetched
-   the old event holds a `KeyPackageRef` this device still owns, so an **in-flight Welcome against
-   the retired coordinate still decrypts**. That is the tracked package whose lifetime reads
-   `Known` and no other: fresh material is minted whenever the record carries nothing that can be
-   vouched for — no record at all; an adopted slot, which holds no package; and a package whose
-   lifetime reads `NotCurrent` or `Unreadable`. In those the retired coordinate's package is
-   **not** carried forward and an in-flight Welcome against it does not survive — nor could it
-   be, since the event's `i` tag is the `KeyPackageRef` derived from those bytes and deriving it
-   validates the leaf. A package the mint supersedes is deleted when the replacement is acked,
-   like any other superseded package (`promote_key_package`).
-2. **Then retract** — and only after at least one relay **OK-ACKED** that publish (Rule 13's
-   discipline: sent is not acked): the record is re-pointed to the new slot
-   (`repoint_key_package_slot`), and
-   `build_kp_slot_retraction` publishes ONE NIP-09 kind-5 deletion naming the orphan by the
-   identifier NIP-09 defines for an addressable event — `["a", "30443:<pubkey>:<old d>"]`, under
-   which "relays SHOULD delete all versions of the replaceable event up to the `created_at` of the
-   deletion request" — plus the observed event id as an `e` tag (NIP-09 takes "one or more `e` or
-   `a` tags", and an id lets a relay that indexes deletions by id alone drop what was seen) and
-   `["k", "30443"]` (NIP-09's SHOULD). The builder **refuses an empty slot id** (`30443:<pubkey>:`
-   addresses every kind-30443 the account has, so it would delete the live slot too) and **refuses
-   a binding-shaped one**, which makes retracting the live coordinate unrepresentable.
-3. **Sentinel** — latched only when both landed. A failed publish, an unacked retraction, a
-   storage-write failure or a tick where no relay answered leaves it unset and the next tick
-   resumes. An unacked retraction additionally does **not consume the tick**: nothing was
-   published, and the account's own slot is conformant and was observed live by this very tick's
-   probe, so the retirement hands the tick back to ordinary maintenance instead. Spending it would
-   make a relay that never acks a kind-5 (or refuses the kind outright) stop rotation,
-   republish-if-missing and heal from ever running again — an advisory deletion starving the
-   clock that keeps the account invitable, while every tick reported `AlreadyHealthy`. A crash between the relay's ACK and the local record is resumed by **adopting** the
-   already-published slot — recognised by its content being the tracked package's bytes verbatim —
-   rather than minting a second one, which would orphan the first.
-
-   **The mint path needs no such recognition.** A minted replacement is staged in the lifecycle
-   record — package, slot and signed event — BEFORE anything is published, so a crash anywhere
-   after that is resumed by republishing the same event into the same slot until a relay acks it
-   (the tick's staged-replacement branch, which runs ahead of the retirement), never by minting a
-   second package into a second slot.
-
-Retracting first, or on a tick that could not publish, would risk an account with **no usable
-published KeyPackage**, which is strictly worse than a malformed one; the ordering above is what
-forbids it. Deletion itself is **advisory**: NIP-09 says relays *SHOULD* delete, and one that
-ignores the request keeps serving the orphan. Where the retirement MOVED the package that is
-survivable precisely because the orphan carries the same one — a lenient peer selecting it still
-gets a `KeyPackage` this device can decrypt — until that package is next rotated or reaches
-`not_after`, which are the spec's own deletion bounds. Where it had to MINT (the dead or unreadable
-package above), the orphan advertises material the account no longer tracks and whose init key the
-acked replacement authorises deleting, so a lenient peer that keeps selecting it can fail to invite
-the account — the same outcome that package was already heading for. A relay that was unreachable
-during the migration and comes back still serving the orphan is healed by ordinary maintenance on
-the next tick (it does not serve the tracked slot, so it is a republish target) and a conformant
-candidate joins the malformed one there.
-
-The seed-adoption path (`KpMaintenanceDecision::SeedD`) still adopts whatever non-empty `d` a
-relay is already serving with **no width or hex validation**, and that is now self-correcting
-rather than terminal: the retirement runs ahead of the maintenance decision, so an adopted
-malformed slot is re-pointed before anything is published into it.
-
-Proofs: the pure decision, the two builders and their guards in
-`haven-core/src/relay/maintenance/key_package.rs`; the migration end-to-end over an in-process
-relay in `haven/rust_builder/src/api.rs` (`tc8_a_pre_fix_install_is_retired_onto_a_conformant_slot_via_real_ffi`,
-`tc9_a_conformant_install_is_never_retired_via_real_ffi`,
-`tc10_no_retraction_until_the_replacement_is_acked_via_real_ffi`,
-`tc11_an_already_published_replacement_is_adopted_via_real_ffi`,
-`tc12_a_conformant_account_scrubs_a_leftover_orphan_via_real_ffi`,
-`tc13_a_refused_retraction_leaves_the_migration_open_via_real_ffi`,
-`tc14_a_never_acked_retraction_does_not_starve_rotation_via_real_ffi`,
-`tc15_an_unreadable_row_is_retired_onto_fresh_material_via_real_ffi`).
+The same read tells MDK what each own relay serves in the slot: nothing, an older publication of
+this device's, or one it did not make. MDK offers the current package again where it is missing or
+outdated. A publication this device did not make is replaced by a newer one, or, when it is dated
+too far ahead to be outranked, named in a deletion request.
 
 **Legacy 443 residue**: none left. Haven builds no 443 twin and no 10051, and the one-time cutover
 retraction of the old 443 and 10051 (`LEGACY_KP_RETRACTION_DONE_KEY`) has since been deleted. The
@@ -574,18 +492,19 @@ the pre-migration (Legacy-profile) identity proof (`kp_event_is_pre_migration`,
 
 Skeleton unchanged from the MIP era: a NIP-59 kind-1059 gift wrap around an **unsigned kind-444
 rumor**; rumor content = **base64** welcome bytes. What is new is **strictness** (validated both
-directions by the peeler):
+directions by MDK's inbox sealer):
 
-- **Exactly one `e` tag** — the KeyPackage event id (30443) the welcome consumed.
+- **Exactly one `e` tag** — the KeyPackage event id (30443) the welcome consumed. MDK admits an `i`
+  tag (a `KeyPackageRef`) in its place for a group reinitialization, never both; Haven starts none.
 - **Exactly one `relays` tag** — the group's relay set, and it must be
-  **non-empty, ≤16 entries, each URL ≤512 bytes, ws/wss only**, or the peeler's
-  `wrap_welcome_with_metadata` fail-closes. Haven checks the set with MDK's own
-  `NostrRoutingV1::new` plus its dial policy (`routing_of`, `manager.rs`; a relay update
-  also earlier through `circle::manager::circle_relays`) so the error surfaces cleanly.
+  **non-empty, ≤16 entries, each URL ≤512 bytes, ws/wss only**, or the sealer refuses it
+  (`transport-nostr-peeler/src/inbox_sealer.rs`). Haven checks the set with MDK's own
+  `NostrRoutingV1::new` plus its dial policy (`routing_of`, `haven-core/src/circle/manager.rs`; a
+  relay update also earlier through `circle::manager::circle_relays`) so the error surfaces cleanly.
 - **CRITICAL (Security Rule 3)**: kind-444 events MUST NOT be signed (only the NIP-59 seal is
   signed) — unchanged, still enforced.
 
-**Ingest semantics changed**: feeding a 1059 into `session.ingest` **auto-joins** the group
+**Ingest semantics changed**: ingesting a 1059 **auto-joins** the group
 (engine `join_welcome` → `GroupEvent::GroupJoined`). There is no pending/declined MLS state
 upstream — see [hold-before-ingest](#hold-before-ingest-welcomes-accept--decline) for how Haven
 preserves its accept/decline UX.
@@ -606,7 +525,7 @@ preserves its accept/decline UX.
 
 - **Outer AEAD**: ChaCha20-Poly1305, 32-byte key = `MLS-Exporter("marmot", "group-event", 32)` —
   the label string is `DEFAULT_EXPORTER_LABEL = "marmot/group-event"`
-  (`transport-nostr-peeler/src/lib.rs:37`). 12-byte CSPRNG-random nonce prepended to the
+  (`transport-nostr-peeler/src/lib.rs`). 12-byte CSPRNG-random nonce prepended to the
   ciphertext, then base64. **The AAD is the empty byte string** and is never serialized (the
   peeler fail-closes on non-empty AAD). This is the same AEAD *shape* as the old stack — the
   **only** crypto change vs the MIP era is the exporter label (`"nostr"` → `"marmot/group-event"`),
@@ -614,7 +533,7 @@ preserves its accept/decline UX.
 - **NEVER call the peeler's `with_exporter_label` override** — it is the only local lever that can
   downgrade the 445 exporter derivation (Security Rule 11, CI-guarded).
 - **Tags**: **exactly one `h` tag and at most one `expiration` tag; any other tag makes the event
-  `Malformed`** (`transport-nostr-peeler/src/event.rs:78-139`, `kind_445_transport_group_id`;
+  `Malformed`** (`kind_445_transport_group_id`, `transport-nostr-peeler/src/event.rs`;
   Marmot `transports/nostr.md`: "a kind `445` event MUST NOT carry any other tag"). The
   expiration's syntax is checked, its value never compared to a clock. Haven emits `h` alone on
   commits and proposals, and
@@ -622,19 +541,19 @@ preserves its accept/decline UX.
   below). `causal_deps` is no longer parsed; the old `["encoding","base64"]` tag is no longer
   emitted.
 - **`created_at` binding**: the outer event's `created_at` is bound to the inner app event's
-  `created_at` for application messages (upstream #630, `peeler.rs:154-163`), so the sender and
+  `created_at` for application messages (upstream #630, `transport-nostr-peeler/src/peeler.rs`), so the sender and
   every receiver record the same time; commits and proposals keep the wrap time.
 - **Expiration**: NIP-40 `expiration` is driven by the **group-level**
   `marmot.group.message-retention.v1` component (0x8005), not a per-send parameter. Haven **does**
-  configure it: `create_group` installs 0x8005 with `LOCATION_MESSAGE_RETENTION_SECS` (228 s) into
-  every circle (`src/nostr/mls/manager.rs`, constant in `src/location/ttl.rs`), and the peeler
+  configure it: every circle it creates carries 0x8005 with `LOCATION_MESSAGE_RETENTION_SECS`
+  (228 s; `haven-core/src/nostr/mls/types.rs`, constant in `haven-core/src/location/ttl.rs`), and the peeler
   stamps `["expiration", inner_created_at + 228]` on every **application** 445. Commits and
   proposals carry **no** expiration tag.
   - **A JOINED circle may declare no component at all** (its creator was an older Haven build or
     another Marmot client). The engine then reports `None` for the group and stamps **nothing** —
     which both un-bounds relay residency AND makes the location update read as a membership
     change. Haven bounds this on the send side: `RetentionBoundPeeler`
-    (`src/nostr/mls/retention.rs`) is the `TransportPeeler` the session installs, and it supplies
+    (`haven-core/src/nostr/mls/retention.rs`) is the `TransportPeeler` the session installs, and it supplies
     228 s when the group declares none or zero, caps a longer group policy to 228 s, and honours a
     shorter one. So **every application 445 leaving this device is stamped, in every circle**;
     what the component still decides is what every OTHER member's client does. This is a
@@ -664,8 +583,8 @@ The decrypted 445 payload is a `MarmotAppEvent`: an **unsigned** Nostr-shaped in
 
 - `id` MUST be the **canonical NIP-01 id** over the serialized fields.
 - `pubkey` MUST equal the **MLS-authenticated sender's identity** — the engine validates this on
-  ingest, and Haven *also* fail-closes on send (`SessionManager::create_message` rejects a rumor
-  whose pubkey is not the local identity).
+  ingest, and on send Haven builds the event with the session's own identity
+  (`CircleManager::seal_location_driven`); no entry takes a sender's pubkey.
 - **No `sig`** field.
 
 **Inner tags are application content, and nothing else.** "Decoders do not police inner tag names.
@@ -681,8 +600,9 @@ improvement, not a compliance fix.
 Kinds inside the tunnel:
 - **kind 25442** (`KIND_LOCATION_UPDATE`, `haven-core/src/nostr/event.rs`) — Haven's location
   updates: the `LocationMessage` JSON as content and **no tags at all**. The kind, not a tag, is
-  what marks a payload as a location update, on both sides (`location_rumor` /
-  `is_location_rumor`, `haven-core/src/nostr/mls/manager.rs`).
+  what marks a payload as a location update, on both sides
+  (`CircleManager::seal_location_driven`; `inner_location_content`,
+  `haven-core/src/nostr/mls/receive.rs`).
 - **kind 1210** — **system rows** (membership changes, renames, `group_disbanded`, …) that each
   client synthesizes locally from MLS-authenticated group state, not sent as a message
   (`foundation/application-messages.md`, "Group system events").
@@ -702,12 +622,12 @@ payload carrying the five location keys rendered as a member marker.
 
 Kind 9 is `MARMOT_APP_EVENT_KIND_CHAT`, Marmot's default chat kind, so an MDK-based client draws
 anything sent on it as chat: the chat-list preview and the unread/mention scan
-(`storage-sqlite/src/chat_list.rs`) and the notification classifier
-(`notification_traffic_for_kind`, `marmot-app/src/notifications.rs:1861`) are allowlists kind 9
+(`storage-sqlite/src/app/chat_list.rs`) and the notification classifier
+(`marmot-app/src/notifications.rs`) are allowlists kind 9
 is on — White Noise would render a Haven circle as a stream of unreadable messages with unread
 badges and push notifications. An unrecognised kind is on none of them. It is not dropped,
-though: at v0.10.4 MDK's timeline projection gives every kind it does not know a generic row
-(`_ => timeline_row_from_custom_event`, `storage-sqlite/src/timeline.rs:2124`; only the modifier
+though: MDK's timeline projection gives every kind it does not know a generic row
+(`_ => timeline_row_from_custom_event`, `storage-sqlite/src/app/timeline.rs`; only the modifier
 kinds get none), so an app built on that store keeps a Haven location payload as a timeline row;
 what White Noise does with such a row is unverified. Marmot's `foundation/application-messages.md` (adopted) permits
 both: "Protocol processing MUST NOT reject an otherwise-valid app payload merely because its event
@@ -724,9 +644,9 @@ The band choice is descriptive only — no relay ever classifies this kind.
 **Never reuse these inner kinds.** Marmot's registry (`foundation/registries.md`) allocates
 `9` chat, `447`/`448`/`449` push-token update/list/removal, `1009` message edit, `1018`/`1068`
 NIP-88 poll response/poll, `1200` agent text stream start, `1210` group system rows, and
-`1984`/`1985`/`4891` content report, report-dismissal label and admin content deletion. `1201`/`1202` (agent activity/operation) read as
-"reserved for possible experimental" use in the registry, but are already live in MDK: both are
-`cgka-traits` constants and its timeline projection renders both as rows. `446` is the
+`1984`/`1985`/`4891` content report, report-dismissal label and admin content deletion. `1201`/`1202` read as
+"reserved for possible experimental" use in the registry, but are already live in MDK as its agent
+item and agent request kinds (`cgka-traits`, `src/agent_events.rs`). `446` is the
 push-notification rumor; `450`/`451`/`452` are local signing templates that MUST NOT be published.
 MDK additionally defines `5` (delete) and `7` (reaction) as inner app kinds. Haven's collision test
 (`location_update_kind_collides_with_no_allocated_kind`, `nostr/event.rs`) lists every kind above.
@@ -743,8 +663,8 @@ worth doing, because Marmot defines no third-party or private-use range for inne
 nothing else stops a future Marmot allocation from landing on 25442.
 
 **The kind-9 receive window is closed.** It admitted a kind-9 rumor carrying `["t","location"]`
-from the v0.1.11/v0.1.12 builds; the MDK v0.10.4 migration's storage reset removed every circle
-those builds could share, so the arm and `LEGACY_KIND_LOCATION_UPDATE` were deleted. Nothing
+from the v0.1.11/v0.1.12 builds; a storage reset has since removed every circle those builds could
+share, and the arm with it. Nothing
 constructs or folds a kind-9 rumor any more.
 
 ### Account identity proof (kind 450 — embedded, never published)
@@ -762,8 +682,8 @@ binding `account identity pubkey ↔ MLS leaf signature public key`
   (KeyPackages, Welcomes, the ratchet tree).
 - The engine rejects any leaf without a valid proof (`InvalidAccountIdentityProof`), and a leaf
   that mixes the legacy `0xF2F1` extension with `0x8009` — this is what makes old leaf formats
-  hard-incompatible (wire break W7 at the Dark Matter cutover, the Legacy/Current split at
-  v0.10.4).
+  hard-incompatible (wire break W7 at the Dark Matter cutover, then the Legacy/Current profile
+  split).
 - Haven's signer (`haven-core/src/nostr/mls/signer.rs`, `HavenIdentityProofSigner`) is
   **hardened** (security F1): it recomputes the canonical proof event itself and signs only that
   id (never a caller-supplied digest), refuses requests for a foreign `account_identity`, and is
@@ -792,7 +712,7 @@ components** (`crates/traits/src/app_components/mod.rs`); changes go on-wire as
 | 0x8002 | `marmot.group.blossom.image.v1` | Group image via Blossom | not used |
 | 0x8003 | `marmot.group.admin-policy.v1` | Admin set / policy | ✅ (admin gating) |
 | 0x8004 | `marmot.transport.nostr.routing.v1` | **`NostrRoutingV1 { nostr_group_id: [u8;32], relays }` — THE source of the 445 `h`-tag id + group relay set** | ✅ (minted at create with a random 32-byte id) |
-| 0x8005 | `marmot.group.message-retention.v1` | NIP-40 expiration policy | ✅ (minted at create with `LOCATION_MESSAGE_RETENTION_SECS` = 228 s; application 445s only; read back via `SessionManager::group_message_retention_secs`, and bounded on send by `RetentionBoundPeeler` for circles that declare none) |
+| 0x8005 | `marmot.group.message-retention.v1` | NIP-40 expiration policy | ✅ (minted at create with `LOCATION_MESSAGE_RETENTION_SECS` = 228 s; application 445s only; read back via `GroupReads::group_message_retention_secs`, and bounded on send by `RetentionBoundPeeler` for circles that declare none) |
 | 0x8006 | `marmot.group.agent-text-stream.quic.v1` | Agent QUIC streams | not used |
 | 0x8007 | `marmot.group.avatar-url.v1` | Group avatar URL | not used |
 | 0x8008 | `marmot.group.encrypted-media.v1` | MIP-04 successor (Blossom, per-file keys; frozen) | not used |
@@ -800,17 +720,17 @@ components** (`crates/traits/src/app_components/mod.rs`); changes go on-wire as
 | 0x800a | `marmot.authorization.multi-device-join.v1` | Draft multi-device join | not used |
 | 0x800b | `marmot.group.encrypted-media.v2` | Encrypted media v2 | never advertised |
 | 0x800c | `marmot.group.lifecycle.v1` | Group lifecycle — an admin may disband | ✅ (required by every new group) |
+| 0x800d–0x8014 | Account devices, device roster and tag, group reinitialization, identity proof v3, leaf instance, welcome wrap key | MDK's later components (`crates/traits/src/app_components/mod.rs`) | never advertised |
 
 - **Disband (0x800c)**: once an admin disbands a circle, Haven reads MDK's tombstone and seals
   nothing for it, asks no relay for it, and never calls MDK's `forget_group_local` for it (its
   live MLS state the engine already deleted at the disband). Haven offers no disband of its own.
 - **Rule 4 privacy split preserved**: `GroupId` (the MLS id) is engine-internal and never
   published; `NostrRoutingV1.nostr_group_id` is the pseudonymous transport id
-  (`session.app_component(gid, NOSTR_ROUTING_COMPONENT_ID)` →
-  `SessionManager::group_routing/nostr_group_id_hex`).
+  (`app_component(gid, NOSTR_ROUTING_COMPONENT_ID)`, read as `GroupReads::group_routing`).
 - Haven configures `supported_app_components` at session open with MDK's
   `default_group_components()` (0x8001, 0x8003, 0x800c) plus 0x8004 and 0x8005
-  (`haven_app_components`, `manager.rs`); the engine adds 0x8009 to every Current leaf, so a Haven
+  (`haven_app_components`, `haven-core/src/nostr/mls/open.rs`); the engine adds 0x8009 to every Current leaf, so a Haven
   KeyPackage advertises 0x8001, 0x8003, 0x8004, 0x8005, 0x8009 and 0x800c.
 - Per-user profiles are **not** app components (group-scoped only) — user profiles are plain
   Nostr kind-0 (see the spec-restructure section).
@@ -822,45 +742,63 @@ components** (`crates/traits/src/app_components/mod.rs`); changes go on-wire as
 ### Crate set and pin
 
 ```toml
-# haven-core/Cargo.toml — all six at ONE released-tag rev (v0.10.4)
-cgka-session            = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
-cgka-engine             = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd..." }
-cgka-traits             = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd..." }  # dir crates/traits
-storage-sqlite          = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd..." }
-transport-nostr-peeler  = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd..." }
-transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd...", features = ["sdk"] }
+# haven-core/Cargo.toml — all six at ONE released-tag rev (v0.24.0)
+marmot-session          = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
+cgka-engine             = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed8861..." }
+cgka-traits             = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed8861..." }  # dir crates/traits
+storage-sqlite          = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed8861..." }
+transport-nostr-peeler  = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed8861..." }
+transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed8861..." }
 ```
 
-There is **no `mdk-core` crate anymore.** Constraints that ride along: `rusqlite =0.40.1` /
-`libsqlite3-sys =0.38.1`, the latter patched to the SQLCipher 4.17 source in every Cargo root
+There is **no `mdk-core` crate anymore.** Constraints that ride along: `rusqlite =0.41.1` /
+`libsqlite3-sys =0.39.1`, the latter patched to the SQLCipher 4.20 source in every Cargo root
 (`links = "sqlite3"` — one version per graph, so `circles.db`/`tiles.db` share the pin), the OpenMLS
-fork rev MDK requires (`erskingardner/openmls@59e7d3b`, which enters the shipped graph only through
-the engine; `haven-core` names the same rev for its tests), toolchain ≥ 1.97.1.
+rev MDK requires (`openmls/openmls@d8f4c85c`, which enters the shipped graph only through the
+engine; `haven-core` names the same rev for its tests), `nostr` 0.45.7 / `nostr-sdk` 0.45.6 from the
+git rev MDK pins (`nostrdevkit/nostr@4904ffb`), toolchain ≥ 1.97.1.
 CI guards: single-version `cargo tree` gates; `uniffi`/`quic`/`agent` crates must stay OUT of the
 graph; `marmot-forensics` is audited as an unconditional transitive dep.
 
 ### The session model
 
-One **`AccountDeviceSession`** per account-device, opened over one SQLCipher DB
-(`session-v2.sqlite`). `open()` is sync and **hydrates authoritative group state into memory**;
-every mutating call takes `&mut self` and is `async`. Haven wraps it in
-`tokio::sync::Mutex<AccountDeviceSession>` inside `SessionManager`
-(`haven-core/src/nostr/mls/manager.rs`) — every session-touching Haven method is therefore
-`async`, including the engine's sync reads (they take the same lock).
+One **`AccountDeviceRuntime`** per account-device owns the engine, its store (one SQLCipher DB,
+`session-v2.sqlite`) and its sends. Haven opens it in one place, `open_host`
+(`haven-core/src/nostr/mls/open.rs`):
+
+1. The store is opened under the account's SQLCipher key, and the once-only upgrade passes run on it
+   before a runtime exists: a store an earlier version wrote is brought to the runtime's shape, and a
+   send record that no longer describes its circle's pending commit is retired.
+2. `session_config` gives the runtime the identity's public key, Haven's peeler, the inbox sealer,
+   the leaf-proof signer, Haven's app components and a feature registry that names SelfRemove.
+3. `build_runtime` opens it over three things of Haven's: the transport, the routing policy and the
+   KeyPackage publisher. The settings below are then set on every runtime.
+4. The passes that read the runtime finish before the session is lent. One that could not finish is
+   run again at the start of a later hold, which is refused until it has.
 
 ```rust
-SessionConfig::new(db_path, SqlCipherKey::new(passphrase)?, identity /*32B x-only pk*/,
-                   // RetentionBoundPeeler wraps the real peeler so every application
-                   // 445 is stamped even in a circle that declares no 0x8005.
-                   Box::new(RetentionBoundPeeler::new(
-                       NostrMlsPeeler::new().with_welcome_signer(keys))))
-    .account_identity_proof_signer(signer)      // REQUIRED — open() errors without it
+SessionConfig::with_storage(storage.clone(), parts.opened_in,
+                            parts.keys.public_key().to_bytes().to_vec(), // 32B x-only pk
+                            // Wraps the real peeler so every application 445 is
+                            // stamped even in a circle that declares no 0x8005.
+                            Box::new(RetentionBoundPeeler::default()),
+                            Arc::clone(&parts.sealer) as _)
+    .account_identity_proof_signer(HavenIdentityProofSigner::arc(&parts.keys))
     .supported_app_components(haven_app_components()) // 0x8001 0x8003 0x800c + 0x8004 0x8005
-    .feature_registry(self_remove_feature_registry());
-    // No convergence_policy: open() refuses anything but MDK's pinned v1.
-let session = AccountDeviceSession::open(config)?;   // sync; hydrates; Current profile
-session.put_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)?;
+    .feature_registry(self_remove_feature_registry())
+    .maintenance_sources(wall, entropy);
+    // No convergence_policy: the open refuses anything but MDK's pinned v1.
+let mut runtime = AccountDeviceRuntime::open(config, move || Ok((adapter, routing, publisher)))?
+    .with_maintenance_sources(wall, uptime, entropy);
+runtime.set_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)?;
+runtime.set_reinit_auto_upgrade_tiers(ReInitAutoUpgradeTiers {
+    direct_messages: false, multi_member_groups: false });
+runtime.set_post_quantum_upgrade_hold(Some("classical_only"));
 ```
+
+`SessionHost` (`haven-core/src/nostr/mls/host.rs`) holds the runtime behind one async lock and lends
+it as `Reading`, `Receive` or `Drive`; a sending call exists on `Drive` alone. What the UI reads
+comes from a snapshot (`GroupReads`) and never waits for the lock.
 
 Haven never enrols a circle in periodic self-update (MDK's default is `EnabledForNewGroups`), and
 makes the one post-join self-update MDK records at every Welcome join from its full drives
@@ -868,45 +806,36 @@ makes the one post-join self-update MDK records at every Welcome join from its f
 
 > **Rule 14 (Security, CRITICAL): at most ONE live `AccountDeviceSession` per MLS DB file across
 > all isolates/processes.** Two sessions hydrate two divergent in-memory epoch states — not just
-> DB corruption but **epoch/exporter-key reuse, i.e. a confidentiality loss**. `storage-sqlite`
-> has no OS-level file lock to save you. Haven enforces this structurally: the only
-> `AccountDeviceSession::open(` site in the tree is `SessionManager::open_session` (guard test
-> `single_account_device_session_construction_site`), and the background-catchup path reuses the
-> one process-global `SessionManager` (the old `write_lock.rs` regime is deleted — the session
-> mutex subsumes it).
+> DB corruption but **epoch/exporter-key reuse, i.e. a confidentiality loss**. MDK takes no lock of
+> its own to save you. Haven enforces this structurally: one site builds a runtime
+> (`build_runtime`; guard test `single_account_device_session_construction_site`), a second open of a
+> store this process holds is refused before the file is touched (`LIVE_STORES`,
+> `haven-core/src/nostr/mls/host.rs`), and the background catch-up path reuses the one session.
 
 ### Ingest and the event stream
 
 ```
-Event (445/1059) → event_to_transport_message → session.ingest(msg).await
-                → IngestEffects { outcome, effects }
+Event (445/1059) → event_to_transport_message → the runtime's ingest
+                → an IngestOutcome and the effects it released
 ```
 
 - **`IngestOutcome::Processed`** — applied; advance your receive cursor.
 - **`IngestOutcome::Buffered { group_id, epoch }`** — the engine holds it and has not applied
   it. Two different things answer this way. BEFORE the peel, while a commit of this device's is
   pending, the event is stored unopened as a raw `Retryable` row
-  (`message_processor/ingest.rs:566-588`). AFTER the peel, a commit taken up for its convergence
-  pass is stored as a content row and its wrapper retired; a redelivery of that one answers
-  `Ignored { Duplicate }`, not `Buffered`. **Haven holds the cursor at a `Buffered` event** (MDK's
-  own host does not; it holds only on a resource refusal), with two exceptions made in the one
-  classifier and the live plane's arm together (`relay::catchup::cursor_verdict`): a
-  `Buffered { epoch }` for a circle that is `Stable` at a LATER epoch is read as applied — the
-  pass that took the input up has closed; and a `Buffered` answered from a STRANDED row — a raw
-  `Retryable` row of a circle the engine reports `Stable`, at either epoch relation — holds
-  nothing (`ReceiveOnlyOutcome::Stranded`), because the seam answers every redelivery of it the
-  same way and a held cursor would refetch it for as long as a relay serves it. Haven detects
-  such rows, tells the circle and hands them back to the engine at the top of every call that
-  hands the engine an event, advances a circle, or seals or stages for one — whatever the
-  event's NIP-40 tag says, which is unauthenticated and decides nothing
-  (`docs/MDK_UPSTREAM_TRACKER.md` T-PARKED-REPLAY).
-  The replay comes back in the batch of whatever call RELEASED it — a `confirm_published`, a
-  `publish_failed`, an `advance_convergence`, or the convergence settle inside the next `send` —
-  and it comes back **once**; see "What a resolved publish hands back" below.
+  (`cgka-engine/src/message_processor/ingest.rs`). AFTER the peel, a commit taken up for its
+  convergence pass is stored as a content row and its wrapper retired; a redelivery of that one
+  answers `Ignored { Duplicate }`, not `Buffered`. **Haven holds the cursor at a `Buffered` event**,
+  with one exception (`cursor_verdict`, `haven-core/src/relay/catchup.rs`): a `Buffered { epoch }`
+  for a circle that is `Stable` at a LATER epoch is read as applied — the pass that took the input
+  up has closed. The runtime reads parked input again when the commit resolves, and Haven's open
+  hands every event still parked in a live circle back to MDK's own reader
+  (`docs/MDK_UPSTREAM_TRACKER.md` T-PARKED-REPLAY). What it delivers comes back in the batch of
+  whatever call released it, and it comes back **once**; see "What a resolved publish hands back"
+  below.
 - **`IngestOutcome::Ignored { category }`** — rejected before convergence admission; a
-  redelivery of something already recorded is `Ignored { category: Duplicate }` at the pin
-  (`message_processor/store.rs:174-183`, `:213-218`), and an own echo, a wrong recipient and an
-  unknown group are categories of it too. Advance the cursor.
+  redelivery of something already recorded is `Ignored { category: Duplicate }`, and an own echo, a
+  wrong recipient and an unknown group are categories of it too. Advance the cursor.
 - **`IngestOutcome::Stale { reason }`** — non-error terminal. At the pin the reasons that are not
   deprecated are `AlreadyAtEpoch`, `PreMembership`, `PredatesLocalCopy`, `BeyondAnchor`,
   `BeyondRollbackHorizon`, `BeyondAppRetention`, `LosingBranch` and
@@ -916,12 +845,13 @@ Event (445/1059) → event_to_transport_message → session.ingest(msg).await
   `LocalState::{Removed, Quarantined}`, not `Stale`. Advance the cursor.
 - **`IngestOutcome::ResourceRefused { .. }`** — refused for a local resource bound and never
   recorded as seen: **the cursor holds** (Rule 12; Marmot `transports/nostr.md:164-172`, a range
-  holding one is not synchronized despite `EOSE`). `TransportDeferred` (retained and retried by
-  the engine), `LocalState` and `Rejected` advance it. Haven's one classifier for every plane that
-  polls: `relay::catchup::cursor_verdict`.
+  holding one is not synchronized despite `EOSE`). So does it at any other object the engine kept no
+  trace of, unless the answer is `Ignored`. `TransportDeferred` (retained and retried by the engine),
+  `LocalState`, `Rejected`, `InboxSealed` and `GroupRecovery` advance it. Haven's one classifier for
+  every plane that polls is `cursor_verdict`.
 
 Application-visible results arrive as an **ordered `GroupEvent` stream** in `effects.events`
-(also from `advance_convergence` and `confirm_published`):
+(also from an advance and from a send):
 
 | GroupEvent | Meaning | Haven folding (`location_result_from_event`) |
 |---|---|---|
@@ -933,10 +863,11 @@ Application-visible results arrive as an **ordered `GroupEvent` stream** in `eff
 | `GroupUnrecoverable` | Fork/quarantine terminal state — UI must block send/mutate | `Unrecoverable` |
 | `PendingCommitRecovered` | A commit staged with no fanout row, cleared at hydrate | **mandatory resync** (Rule 13) — `GroupUpdate` |
 | `GroupHydrationRecovered` | A quarantined group hydrated again | `GroupUpdate` |
-| `GroupCreated`, `GroupHydrationQuarantined`, `CommitRolledBack`, `TransportObjectResourceRefused` | Bookkeeping; the refused object is the cursor's concern | `None` |
+| `LocalGroupCopyTerminated` / `LocalGroupCopyRestored`, `GroupMemberLeavesRemoved` | This device's copy ended or came back; a member's leaves were removed | `GroupUpdate` |
+| `GroupCreated`, `GroupHydrationQuarantined`, `CommitRolledBack`, `TransportObjectResourceRefused`, `QueuedIntentRefused`, `GroupChangeNotDelivered` | Bookkeeping; what became of a change is told by the durable notes, and a refused object is owed a refetch by id | `None` |
 
 A `GroupStateChanged` whose removed member is THIS device (`realize_self_eviction`,
-`message_processor/ingest.rs:2404` at v0.10.4) carries the same `GroupUpdate` folding as any other roster move: the fold
+`message_processor/ingest.rs`) carries the same `GroupUpdate` folding as any other roster move: the fold
 is by variant, not by whose leaf went. Every receive plane therefore renders a self-eviction as a
 generic refresh signal rather than as "you were removed"; the circle still stops sending, because
 the engine's own gate refuses it. Known coarseness, pre-existing on every plane, and deliberately
@@ -944,158 +875,97 @@ not special-cased.
 
 ### Publish-before-apply (Rule 13)
 
-Mutations (`SendIntent::{Invite, RemoveMembers, UpdateGroupData, UpdateAppComponents}`, group
-creation, and engine auto-commits) come back as `SessionEffects.publish` items:
+Mutations (`SendIntent::{Invite, RemoveMembers, UpdateGroupData, UpdateAppComponents, SelfUpdate}`,
+group creation, and engine auto-commits) come out of the engine as publish items, which MDK's
+runtime takes, records and sends itself:
 
-- `PublishWork::ApplicationMessage { msg }` — publish once; no pending ref (app messages don't
-  advance the epoch).
-- `PublishWork::Proposal { msg }` — e.g. a `SelfRemove`; no pending ref. Haven records it as a
-  durable fanout in the lock hold that minted it (`SessionManager::put_proposal_fanout`) and the
-  driver sends the same bytes until `min(2,n)` relays hold them; one no record could be written
-  for is published once (`docs/MDK_UPSTREAM_TRACKER.md` T-LEAVE-FANOUT).
+- `PublishWork::ApplicationMessage { msg }` — no pending ref (app messages don't advance the
+  epoch). Haven's transport makes one attempt per relay for a location.
+- `PublishWork::Proposal { msg }` — e.g. a `SelfRemove`; no pending ref. The runtime writes its
+  durable fanout record and sends the same bytes until a relay acknowledges them.
 - `PublishWork::FoundingGroupCreated { welcomes }` — a Current-profile create: the group is
   canonical on return, with nothing to confirm or roll back. Each Welcome is its own retryable
-  delivery obligation (`protocol-core/publish-lifecycle.md`); Haven writes its record before the
-  create returns (`SessionManager::record_founding_welcomes`, bridge `create_circle_driven`).
+  delivery obligation (`protocol-core/publish-lifecycle.md`), recorded by the runtime before the
+  create returns (bridge `create_circle_driven`).
 - `PublishWork::GroupEvolution { msg, welcomes, pending }` / `AutoPublish { .., pending }`
-  (`GroupCreated { .., pending }` is the Legacy profile's create) — **staged, not applied**.
-  Haven gives each commit a durable MDK fanout record in the lock hold that staged it
-  (`SessionManager::stage_commits`), before any byte can leave the device, and only the fanout
-  driver (`haven-core/src/relay/fanout.rs`) sends it, one relay per call. Then:
-  - `confirm_published_fanout` — on the first relay OK-ack and **on nothing less** ("acked"
-    means acked, never merely "sent"). The engine merges the staged commit and emits the epoch
-    change. An invite's Welcomes are handed over to their own delivery records only after that.
-  - `publish_failed_fanout` — only when every frozen target answered with a proven
-    non-acceptance and none was ever possibly exposed; a timeout or a lost `OK` keeps the commit
-    pending and the byte-identical event is sent again. The engine discards the staged commit and
-    returns the group to `Stable` at the prior epoch.
+  (`GroupCreated { .., pending }` is the Legacy profile's create) — **staged, not applied**. The
+  runtime writes each commit's durable fanout record before its transport is called, and Haven's
+  transport (`haven-core/src/relay/runtime_transport.rs`) sends it to each relay on its own. Then:
+  - it is **confirmed** on the first relay OK-ack and **on nothing less** ("acked" means acked,
+    never merely "sent"). The engine merges the staged commit and emits the epoch change; an
+    invite's Welcomes are sent only after that. The runtime goes on offering the commit to the other
+    relays for 24 h.
+  - it is **rolled back** only when every target answered with a proven non-acceptance and none was
+    ever possibly exposed, or, ten minutes or more after its first attempt, when no relay accepted
+    it, none may hold it, and one has refused it since (for a removal the user made, by
+    `auth-required:` only). A timeout or a lost `OK` keeps the commit pending and the byte-identical
+    event is sent again, with no time limit. The engine discards the staged commit and returns the
+    group to `Stable` at the prior epoch.
 
-  The six invariants and their pinning tests are Security Rule 13 in `CLAUDE.md`; the rest
-  (frozen targets, `min(2,n)` acknowledgements after a confirm, the 24 h bounds) is in
+  The six invariants and their pinning tests are Security Rule 13 in `CLAUDE.md`; the rest is in
   `haven-core/SECURITY.md`.
 
-Between stage and confirm the group is `EpochState::PendingPublish`; EVERY inbound `kind:445`
-is stored unopened and answered `Buffered` (`message_processor/ingest.rs:566-588`), and is
-replayed at the END OF THE CONFIRM OR THE ROLLBACK that returns the group to `Stable`
-(`replay_buffered_messages`: `publish.rs:360`, `:536`; a join runs it too, and ends such rows
-undelivered — the new copy's epochs begin later) — NOT when hydrate returns
-it there by clearing the staged commit, which replays nothing, so MDK leaves those rows stranded
-until this device's next own confirm or rollback; Haven hands them back itself (T-PARKED-REPLAY).
-Hydrate restores a pending commit from its stored fanout row; a crash that left one staged with
-no row → hydrate clears the staged
-commit and emits `PendingCommitRecovered` → treat as a **mandatory resync**. MDK would then merge
-the cleared commit's own `Sent` row alone at this device's next convergence pass; Haven retires that
-row before the session's first engine call, and since every commit is recorded in the hold that
-staged it, a commit cleared this way never left the device (Rule 13 invariant 5;
-`docs/MDK_UPSTREAM_TRACKER.md` T-ROLLBACK-RESURRECT). ~~That covers every
-staged commit.~~ **CORRECTED 2026-09-05 — it does NOT cover the removal-bearing ones, which is the
-case that matters most.** `staged_removes_member` (matching `Proposal::Remove | Proposal::SelfRemove`)
-short-circuits the whole emit block at hydrate (`cgka-engine/src/engine.rs:1962-1980` at the pinned
-v0.10.4), deliberately:
-rolling a removal back would re-add the departed member and fork convergence. So a peer `SelfRemove`
-auto-commit killed between publish and confirm emits **nothing** — no `PendingCommitRecovered`, no
-resync signal — and a re-fetch of one's own commit comes back `Ignored { OwnEcho }` (v0.10.4
-`message_processor/mod.rs:738-740`; `Stale { OwnEcho }` at `e391adc`) from the durable
-`MessageState::Sent` row, so re-downloading it applies nothing. In Haven a commit killed between
-publish and confirm always has its fanout row, from which hydrate restores its pending ref; one
-killed inside its staging has none and was never sent. An admin's own removal left that way is
-given its row before the engine opens, recorded as possibly exposed; an eviction left that way
-stays as MDK leaves it, refusing the circle's sends until another member's commit for the same
-leave is applied (`docs/MDK_UPSTREAM_TRACKER.md` T-KILL-WINDOW).
+Between stage and confirm the group is `EpochState::PendingPublish`; EVERY inbound `kind:445` is
+stored unopened and answered `Buffered` (`can_ingest`, `message_processor/ingest.rs`), and is read
+again at the END OF THE CONFIRM OR THE ROLLBACK that returns the group to `Stable`
+(`replay_buffered_messages`; a join runs it too). A replay that fails is retried by a later advance.
 
-**And `publish_failed` is not an escape** — as measured at `e391adc`; **at the pinned v0.10.4 the
-rest of this paragraph and the first of the two consequences below no longer describe the engine**:
-its rollback of an eviction clears the proposals that eviction's staging stored and arms the eviction
-again (`cgka-engine/src/publish.rs:448-459`, `:531-535`), so a
-rolled-back eviction is staged again and the circle's sends are restored meanwhile. What v0.10.4
-still leaves is an eviction KILLED INSIDE its staging, whose stored proposal nothing clears
-(`docs/MDK_UPSTREAM_TRACKER.md` T-KILL-WINDOW). The older measurement, kept for the record: rolling a
-peer `SelfRemove` auto-commit back DROPS the
-removal permanently and silently: the engine removes its in-memory
-`scheduled_self_remove_auto_commits` entry before staging, `do_publish_failed` does not re-arm it,
-and a redelivery of the proposal short-circuits to `Buffered` off its durable `Created`
-`MessageRecord` without reaching the arm that reschedules. Verified by source and by experiment at
-`e391adc`: no later `advance_convergence`, no re-ingest, no outbound send and no restart re-derives
-it — until some unrelated commit moves the epoch, after which the leaver's own client re-proposes
-(`message_processor/send.rs:718-725` gates the re-proposal on exactly that). Haven never holds an
-`AutoPublish` unrecorded: every commit, an eviction included, is staged under its durable fanout
-record in the hold that staged it. A plane that makes no commit — a background burst, the wake
-sweep, a session only started — stages no eviction; it stays due in the engine and the first
-foreground drive makes it, unless another member's eviction is applied first, after which nobody
-on this device makes one.
+**After a kill.** The engine restores a pending commit from its stored record. One left staged with
+no record never left the device, and hydrate decides by what it carries:
 
-Two further consequences, both verified by experiment at `e391adc` and both invisible from every
-engine read accessor:
+- A commit with no removal in it is cleared, and `PendingCommitRecovered` is emitted: a **mandatory
+  resync**. Haven retires that commit's own stored row before the session's first engine call, so no
+  convergence pass applies it on this device alone (Rule 13 invariant 5).
+- An eviction made only of `SelfRemove` proposals is cleared the same way, with its proposals, when
+  the group's record had not moved on; the engine schedules the eviction anew.
+- Any other commit that removes a member stays staged, because the group's record may already leave
+  that member out and undoing it would bring the member back. The circle's sends stay held until the
+  removal is asked for again (`docs/MDK_UPSTREAM_TRACKER.md` T-KILL-WINDOW).
 
-- **A rollback does not restore the circle's sends.** `do_publish_failed` clears the staged COMMIT
-  but not the stored PROPOSAL, and `OpenMLS`'s `create_message` refuses while the proposal store is
-  non-empty. The next send fails `create_message: GroupStateError(PendingProposal)` and keeps failing
-  until some commit merges and empties the store. Rolling back trades a `PendingPublish` refusal for
-  a `PendingProposal` one.
-- **After a process restart the two layers disagree, and only the send gate can tell.** `EpochManager`
-  is in-memory (`cgka-engine/src/epoch_manager.rs` — plain `HashMap`s, `Default`), and hydrate ends by
-  calling `set_stable(group.epoch)` (v0.10.4 `engine.rs:2113-2115`, and only when no pending fanout
-  row or durable evolution was restored for the group; unconditionally at `e391adc`) on a record whose
-  epoch was already projected PAST the leave. So a group carrying an unrecovered removal-bearing staged commit
-  reports `Stable` at epoch N+1 with the leaver already gone from `members`, while `OpenMLS` is still
-  at N with the commit staged. `epoch`, `members`, `group_record` and `current_safe_export_epoch` all
-  read the projection; a send is the only thing that reports the truth.
+**After a rollback** the engine clears the staged commit, and for an eviction the proposals its
+staging queued, and arms the eviction again. A plane that makes no commit — a background burst, the
+wake sweep, a session only started — stages no eviction; it stays due in the engine and the first
+foreground drive makes it, unless another member's eviction is applied first.
 
-Full analysis: `docs/POWER_EFFICIENCY_PLAN.md` §4 OD4-c and §5.4; the owner's decision is now
-implemented by the fanout driver (`haven-core/src/relay/fanout.rs`,
-`SessionManager::stage_commits`). The old
-`merge_pending_commit`/`clear_pending_commit`/staged-commit-marker machinery is deleted — the
-typed `PendingStateRef` lifecycle owns it.
+The rule is implemented by MDK's runtime over Haven's transport
+(`haven-core/src/relay/runtime_transport.rs`); what a hold may send is Haven's
+(`haven-core/src/relay/fanout.rs`). The contract is `haven-core/SECURITY.md`, "Circle changes and
+locations: recorded by the runtime, resolved on proof".
 
 #### What a resolved publish hands BACK
 
-`confirm_published` and `publish_failed` do not resolve a ref and stop. Both end in
-`replay_buffered_messages` (v0.10.4 `cgka-engine/src/publish.rs:360` and `:536`), and both return a full
-`SessionEffects` — which is **a one-shot drain of GLOBAL engine buffers**: `events` (every
-`MessageReceived` the window buffered, plus the epoch change), `pending_convergence`, `publish`
-and `queued`. Dropped means gone; nothing re-requests any of it.
+A confirm and a rollback do not resolve a commit and stop. Both end in `replay_buffered_messages`
+(`cgka-engine/src/publish.rs`), and what the engine emits — every `MessageReceived` the window
+buffered, the epoch change, the groups that owe an advance — is **a one-shot drain of GLOBAL engine
+buffers**. Haven takes it in the hold that made the call.
 
 - **A replayed `MessageReceived` comes back ONCE in a process**, and the engine writes the content
-  row `Processed` in the same breath (`message_processor/ingest.rs:1484-1487`), after which every
-  redelivery answers `Ignored { category: Duplicate }` (`message_processor/store.rs:174-183`,
-  `:213-218`). There IS an
-  application-acknowledgement boundary: in the transaction that marks the row processed the
+  row `Processed` in the same breath, after which every redelivery answers
+  `Ignored { category: Duplicate }` (`recorded_message_outcome`, `message_processor/store.rs`). There
+  IS an application-acknowledgement boundary: in the transaction that marks the row processed the
   engine also writes the delivery to a durable pending-output table
-  (`put_pending_application_event`, `traits/src/storage.rs:341-364`), hands every unacknowledged
-  one back at the next open, and forgets it only when the host deletes its id — which Haven does
-  once its own record of the fix has committed (`SessionManager::acknowledge_outputs`,
-  `CircleManager::recover_owed_outputs`). So a batch folded without persisting is handed back at
-  the next open, not lost; what is NOT recoverable that way is an event the engine never
-  reached — a stranded row. Haven persists INSIDE the call
-  (`CircleManager::persist_locations_from_events`), keyed off each event's OWN `group_id`: the
+  (`put_pending_application_event`, `traits/src/storage.rs`), hands every unacknowledged one back at
+  the next open, and forgets it only when the host deletes its id — which Haven does once its own
+  record of the fix has committed (`nostr::mls::acknowledge_outputs`,
+  `CircleManager::recover_owed_outputs`). So a batch folded without persisting is handed back at the
+  next open, not lost. Haven persists INSIDE the hold, keyed off each event's OWN `group_id`: the
   buffers are global, so one batch can span circles and an ambient id would file a peer under a
   circle they are not in.
 - **A peer `SelfRemove` buffered behind a staged commit surfaces on the ROLLBACK rung, never on
   the confirm.** A confirm merges first, so its replay runs at epoch N+1 and a proposal bound to
-  epoch N is already dead; `publish_failed` discards the staged commit and replays at the
-  ORIGINAL epoch, where the proposal still applies. It arrives as `pending_convergence = [group]`
-  with an **empty** `publish` — the eviction `AutoPublish` only materialises on the following
-  `advance_convergence` — so a caller that drops `pending_convergence` strands the leave with
-  nobody committing it. Haven drains it in the same call (`CircleManager::settle_fanout`), with
-  one bounded re-tick budget per call because the engine's auto-commit due time is a real
-  `Instant`.
-- **An `Err` from `confirm_published` can mean "applied, replay failed".** The durable merge and
-  `epoch_manager.confirm_publish` both PRECEDE the replay, and `cgka-session` propagates the
-  replay's `?` before `collect_effects` runs — so the caller gets an error and **no** effects
-  while everything already emitted sits in the engine's buffers. An error inside the merge's
-  transaction rolls it back whole. Haven never rolls back on a confirm's error: it asks again in
-  the same call only for an error the store calls transient (`CONFIRM_ATTEMPTS` asks in all),
-  drains and stages what the failed call emitted (`SessionManager::drain`), folds it and returns it
-  beside the original error, and the next drive decides from the stored fanout row
-  (`docs/MDK_UPSTREAM_TRACKER.md` T-CONFIRM-ERR).
-- **The send path is the same drop at higher frequency.** `do_send` settles stored convergence
-  before it encrypts (`should_queue_outbound_intent` → `advance_convergence_inputs_until_settled`
-  → `retry_deferred_peels`), so a peer message that could not be peeled when it arrived is
-  re-ingested into THAT send's own batch. Haven persists it there too
-  (`CircleManager::note_send_drain`, called wherever a send's batch is taken) — which is why a
-  location publish cycle is a receive path as well as a send one. A commit the same drain
-  co-surfaces gets its durable fanout record in that hold (`SessionManager::stage_commits`) and is
-  driven like any other; one whose record cannot be written is rolled back there, unsent.
+  epoch N is already dead; a rollback discards the staged commit and replays at the ORIGINAL epoch,
+  where the proposal still applies. The eviction `AutoPublish` only materialises on a following
+  advance, so a caller that dropped the groups owing one would strand the leave with nobody
+  committing it. Haven owes every such group an advance and makes it in the plane's own hold
+  (`Receive::advance`), or leaves it to the next plane that drains.
+- **A confirm can fail after it applied.** The durable merge precedes the replay, and a replay that
+  fails after it is retained work, not a failed publication. The runtime asks a transient failure
+  again in the same call, four attempts in all, and never rolls back on one; Haven drains and folds
+  what the call emitted, and the stored record decides at the next hold.
+- **The send path is a receive path too.** A send settles stored convergence before it encrypts, so
+  a peer message that could not be peeled when it arrived can come out of THAT send. Haven persists
+  it there too (`fold_effects`, run in the hold that made the call). A commit the same settle
+  surfaces is recorded and sent by the runtime like any other.
 
 ### Convergence (the concurrent-commit cure)
 
@@ -1105,27 +975,25 @@ un-poison workaround — all deleted):
 - Every inbound is persisted in the **stored-convergence buffer** with a typed
   `MessageState::{Retryable, PeelDeferred, …}`; future-epoch app messages sit `Retryable`,
   un-peelable ones `PeelDeferred` (retried against retained group snapshots).
-- **`advance_convergence(&group_id)`** releases queued work and buffered messages that are now
-  safe to apply; call it after ingest batches (`drain_pending_convergence_groups` schedules extra
-  ticks). Haven's live-sync processor ticks it after each batch.
+- **An advance** (`Receive::advance`) releases queued work and buffered messages that are now safe to
+  apply; every receive plane makes one after its ingest batches and again when the engine owes a
+  group a deadline.
 - Same-epoch concurrent commits are resolved by **deterministic branch selection**. The spec
   compares eligible branches in SIX steps (`protocol-core/convergence.md:321-328`): higher
   effective commit depth, a witness quorum over none, higher app-witness score, then the tip's
   priority (`privileged` before `ordinary`), lower tip committer, lower tip digest. The
   four-part `CommitOrderingKey` — `(source_epoch, priority, committer, commit_digest)` — is
   only the last three of those for one epoch: depth and witnesses come first. Losers roll back with `…Invalidated` events; even an own *confirmed* commit can lose
-  (`GroupStateInvalidated{SupersededByBranchSelection}`). Haven hands an own withdrawn change
-  back to MDK's re-issue at a full drive, except a removal: MDK's re-issue names members by a
-  member id an account invited back shares with the one named, so a withdrawn removal is dropped
-  as an offer — its members kept and the circle's background sends held, the user told — and
-  never re-made by itself; nor is a removal set aside unmade ("offered", decision 233; tracker
-  `T-REISSUE`). Unresolvable forks →
+  (`GroupStateInvalidated{SupersededByBranchSelection}`). MDK makes an own withdrawn change
+  again, except a removal: a withdrawn removal, like one undone or refused, is kept unmade — its
+  members named, the circle's shares held, the user told — until the user asks for it again or
+  drops it (`haven-core/SECURITY.md`; tracker `T-REISSUE`). Unresolvable forks →
   `ForkedEpoch` / `GroupUnrecoverable`. The selector/lifecycle/delivery-order are
   Tamarin-modelled upstream — which does **not** substitute for Haven's empirical black-box e2e
   gates (the out-of-order convergence e2e is retained as the F2 gate).
 - Upstream **#633** (sticky-`Unprocessable` epoch poison) is fixed by this design; Haven's local
   `retry_failed_future_epoch_messages` workaround is deleted.
-- **#757 (OPEN — re-confirmed by `gh api` on 2026-09-05, and still open at MDK v0.9.18)**: the
+- **#757 (OPEN — re-confirmed by `gh api` on 2026-09-05, and still open then at MDK v0.9.18)**: the
   buffer has **no per-group cap and no eviction API** — a malicious member
   can grow durable storage with future-epoch messages. Haven mitigates with intake backpressure
   (Rule 12: rate-limit, NEVER silently drop legitimate offline backlog), but an intake cap
@@ -1140,7 +1008,7 @@ un-poison workaround — all deleted):
   cap of signed kind-445s dated after it: once the re-anchor lands 61 s or more after the commit
   (`GROUP_RESUBSCRIBE_BUFFER_SECS` + 1), neither the next REQ nor the sweep asks for it again and
   the device that missed it is stranded. Rule 12's "never silently drop legitimate backlog" is
-  broken one layer before the intake cap it names. Since the v0.10.4 migration Haven's own NIP-77
+  broken one layer before the intake cap it names. Haven's own NIP-77
   by-id pass (`haven-core/src/relay/negentropy.rs`) recovers the buried commit from a relay that
   speaks NIP-77; on a relay that does not, the burial stands (a recorded soak arm,
   `docs/BACKGROUND_SHARING_FAILURE_ANALYSIS.md` C8).
@@ -1151,40 +1019,30 @@ un-poison workaround — all deleted):
   OQ-B; measured by `haven-soak` S16 `pending-window-flood`).** While a group is
   `PendingPublish`/`Merging`, `can_ingest` is false and `ingest_group_message` persists
   EVERY inbound kind-445 as `MessageState::Retryable` — unconditionally, BEFORE the peel,
-  with no cap (`cgka-engine/src/message_processor/ingest.rs:566-588` at the v0.10.4 pin), keyed
-  on the raw transport id the sender chose (the content-derived id is computed only after a
-  successful peel, `:946-957`, so fresh ids defeat the durable dedup seam,
-  `recorded_message_outcome`, `message_processor/store.rs:170-220`). The only cap in the
-  file is the deferred-peel one (`has_peel_deferred_capacity`, `:461`, `:729`), on branches
+  with no cap (`cgka-engine/src/message_processor/ingest.rs`), keyed on the raw transport id the
+  sender chose, so fresh ids defeat the durable dedup seam (`recorded_message_outcome`,
+  `message_processor/store.rs`). The deferred-peel cap (`has_peel_deferred_capacity`) is on branches
   this path never reaches. So anyone who has seen a circle's public `#h` grows the
   victim's durable store one row per event for as long as its publish window stays open
-  — a window the fanout driver holds open until a relay acknowledges the commit (a timeout
-  never rolls it back), and for ever under S22's undischargeable removal. Measured over
-  one window of 300 forged rows: the confirm that closes the window replays every raw
-  row (about 285 ms each — 85 s for the window), the first 256 become `PeelDeferred`
-  (the other cap), and the remaining 44 stay `Retryable` for good (measured before the
-  v0.10.4 pin; at it, the bullet below says which rows a replay leaves), with the store growing from 6.5 MB to 14.5 MB across the
-  replay. None of it gates a send (`gating_input_count` reads 0 throughout) and the
-  circle recovers, which is what makes it silent. Haven-side mitigation is the same
-  intake backpressure #757's is; the persist itself is MDK's, and it is left alone at
-  this pin.
-- **`replay_buffered_messages` retires every raw row whose re-ingest reaches a verdict**, not
-  only a `PeelDeferred` one (`message_processor/mod.rs:3656-3684` at the v0.10.4 pin): a row
-  still awaiting retry after its content was applied, found a duplicate or an own echo is
-  written `Processed`, and a redelivery is then `Ignored { category: Duplicate }`. What a
-  replay LEAVES awaiting retry: a row whose re-ingest answered `Buffered`, `TransportDeferred`,
-  quarantined or unknown-group (`:3576-3608`), one refused for want of a deferred-peel slot
-  (`ResourceRefused`), every row at and behind this device's own removal — and every row behind
-  one that ERRORED, because the error ends the loop (`:3685-3706`). The refused ones and those
-  last are stranded rows of T-PARKED-REPLAY: answered `Buffered` on redelivery, and delivered
-  only by this device's next own confirm or rollback (a re-join's own replay delivers what was parked for the new copy's epochs — a
-  commit that raced ahead of the re-add Welcome — and ends rows from before the new copy's join epoch undelivered). So a green "the
-  fix surfaces on confirm" test
-  says nothing about a confirm whose replay did not run or did not finish.
+  — until a relay acknowledges the commit or it is undone on proof (a timeout never rolls it
+  back). Measured in 2026-09, at the MDK pin of that time, over one window of 300 forged rows: the
+  confirm that closed the window replayed every raw row (about 285 ms each — 85 s for the window),
+  the store growing from 6.5 MB to 14.5 MB across the replay. None of it gated a send and the circle
+  recovered, which is what makes it silent. Haven-side mitigation is the same intake backpressure
+  #757's is; the persist itself is MDK's.
+- **`replay_buffered_messages` retires every raw row whose re-ingest reaches a verdict**
+  (`message_processor/mod.rs`): a row still awaiting retry after its content was applied, found a
+  duplicate or an own echo is written `Processed`, and a redelivery is then
+  `Ignored { category: Duplicate }`. What a replay LEAVES awaiting retry: a row whose re-ingest
+  answered `Buffered`, was deferred, or met a quarantined or unknown group; one refused for want of a
+  deferred-peel slot (`ResourceRefused`); every row at and behind this device's own removal, which
+  wait for a Welcome; and every row behind one that ERRORED, because the error ends the loop and a
+  later advance runs it again. Until such a row is read, a redelivery of it answers `Buffered` and
+  the cursor stays behind it.
 
 ### Leave / SelfRemove
 
-- `SendIntent::Leave { group_id }` → a MIP-03 **SelfRemove proposal** (`PublishWork::Proposal`,
+- `SendIntent::Leave { group_id }` → a **SelfRemove proposal** (`PublishWork::Proposal`,
   no pending ref — the leaver does not commit its own removal).
 - Any remaining member's engine **auto-commits** the proposal
   (`PublishWork::AutoPublish { pending, .. }` — recorded, driven and confirmed on the first
@@ -1196,19 +1054,18 @@ un-poison workaround — all deleted):
   peer's auto-commit would fail `ProposalValidationError(UnsupportedProposalType)` — i.e. leaving
   would be silently broken. Haven registers `Feature("self-remove")` →
   `Capability::Proposal(10)` at `RequirementLevel::Required` on every session
-  (`self_remove_feature_registry()` in `manager.rs`), which makes `fresh_key_package` advertise
-  it and `create_group` require it. This matches the 30443 `mls_proposals` tag (`0x000a` = 10).
-- The leaver side is the driver's `Publishing::leave` / `resume_leave`: the intent is written
-  first (no location is sealed for the circle from then on), the proposal is recorded and its
-  frozen bytes re-sent within an epoch, the engine mints the next one for a later epoch, and the
-  leave ends on this device once its copy is marked removed or held unrecoverable (MDK refuses
-  every outbound intent on a halted group, so nothing could be sent) or `LEAVE_BOUND_MS` has
-  passed.
+  (`self_remove_feature_registry()` in `haven-core/src/nostr/mls/open.rs`), so every KeyPackage
+  advertises it and every circle requires it. This matches the 30443 `mls_proposals` tag (`0x000a` = 10).
+- The leaver side is `Publishing::leave` / `resume_leave` (`haven-core/src/relay/fanout.rs`): the
+  press is written first (no location is sealed for the circle from then on), MDK is asked once for
+  the leave — for an admin the step-down and then the proposal — and records and sends it. The leave
+  ends on this device once its copy is removed, halted, disbanded or replaced, or this device is the
+  only member; otherwise `LEAVE_BOUND_MS` (24 h) after the press, once a foreground hold has asked
+  every relay the leave still owes a send, whatever they answered.
 
 ### Exporter secrets
 
-`session.exporter_secret(&gid, label, len) -> SecretBytes` (= `Zeroizing<Vec<u8>>`), current
-epoch. Retention: `DEFAULT_MAX_PAST_EPOCHS = 5` (`cgka-engine/src/wire_format.rs:46`, derived
+Retention: `DEFAULT_MAX_PAST_EPOCHS = 5` (`cgka-engine/src/wire_format.rs`, derived
 from convergence policy v1's `V1_APP_MESSAGE_PAST_EPOCH_LIMIT`; it replaced the MIP-era name
 `DEFAULT_EPOCH_LOOKBACK` — same number). Haven does not override it (Rule 5), and
 holds essentially no exporter secrets app-side anymore — the peeler owns the 445 crypto.
@@ -1219,14 +1076,14 @@ holds essentially no exporter secrets app-side anymore — the peeler owns the 4
 MissingRequiredCapabilities, UnsupportedCiphersuite, InvalidAppMessagePayload,
 InvalidAccountIdentityProof, InvalidKeyPackageLifetime, ForkedEpoch, Storage(..), Peeler(..),
 …`); `PeelerError::{Malformed, InvalidSignature, WrongRecipient, DecryptFailed, StaleEpoch,
-MissingContext, WrapFailed, Backend}`.
-Retryability: `EngineError::is_transient()` (only `StorageError::Busy`); message-level retry is
-the `MessageState` machine; `StaleReason` classifies non-errors, several of its old reasons
-deprecated in favour of `IngestOutcome::Ignored { category }` and `LocalState`. #864 (five
+MissingContext, WrapFailed, …}`.
+Retryability: `EngineError::is_transient()` (a busy store, or a group recovery still settling);
+message-level retry is the `MessageState` machine; `StaleReason` classifies non-errors, several of
+its old reasons deprecated in favour of `IngestOutcome::Ignored { category }` and `LocalState`. #864 (five
 validators embedding full group-id hex) was fixed upstream in v0.9.5; Haven still keeps
 `redact_hex_sequences` at the `map_mls_err` boundary (Rules 6/8). Note: a never-seen group surfaces as
 `Storage(NotFound)`, while `UnknownGroup` means a *quarantined* group (mdk#364) —
-`SessionManager::find_group` maps both to `Ok(None)`.
+`GroupReads::find_group` answers `None` for both.
 
 ---
 
@@ -1248,7 +1105,7 @@ decline-leaves-no-trace semantics (Rule 10) by never ingesting until the user ac
 - Inbound 1059s route to the **`PendingWelcomeStore`**, which holds the
   **still-NIP-59-encrypted** gift wrap only (F3: the decrypted welcome bytes carry group-join
   secrets and are NEVER stored; the relay/live-sync pipeline must NOT auto-ingest 1059s).
-- **Preview** (`SessionManager::preview_welcome`) uses a standalone peeler `peel_welcome` —
+- **Preview** (`nostr::mls::preview_welcome`) uses a standalone peeler `peel_welcome` —
   engine-independent, non-joining — and retains only the inviter pubkey; the decrypted welcome
   bytes are dropped unbound. Group name/relays are unavailable pre-join by design (they live
   inside the encrypted welcome).
@@ -1256,30 +1113,29 @@ decline-leaves-no-trace semantics (Rule 10) by never ingesting until the user ac
 - **Decline** = `CircleManager::decline_invitation` → `PendingWelcomeStore::remove_recording` — a
   local drop; nothing on the wire.
 
-### Convergence policy: `settlement_quiescence_ms = 0`
+### Convergence policy: MDK's pinned v1
 
-**No longer a Haven choice.** Haven set quiescence 0 at session open under the v0.9.4 pin; at
-v0.10.4 convergence policy v1 is a protocol constant every client MUST use exactly
-(`protocol-core/convergence.md:41-71`: `max_rewind_commits` 5, app-payload window 5 epochs,
+**No longer a Haven choice.** Convergence policy v1 is a protocol constant every client MUST use
+exactly (`protocol-core/convergence.md:41-71`: `max_rewind_commits` 5, app-payload window 5 epochs,
 `settlement_quiescence_ms` 1000, `max_convergence_pass_ms` 5000, witness quorum 2 senders × 1
-epoch), and `AccountDeviceSession::open` refuses any other policy outside MDK's
-`test-policy-overrides` builds (`cgka-engine/src/canonicalization.rs:117-128`). Haven installs
-none. So a lone commit can ingest as `Buffered` until its pass's quiescence window closes; Haven's
+epoch), and MDK's open refuses any other policy outside its `test-policy-overrides` builds
+(`cgka-engine/src/canonicalization.rs`, `ensure_acceptable`). Haven installs none. So a lone commit
+can ingest as `Buffered` until its pass's quiescence window closes; Haven's
 planes re-advance a group the engine still owes a deadline once it falls due (bounded,
 `relay::retick`), so nothing waits for an unrelated later event.
 
 ### Single session (Rule 14) and locking
 
-See the boxed rule above. Practical shape: `SessionManager` holds the one
-`tokio::sync::Mutex<AccountDeviceSession>`; the mutex guard is held across the mutators' internal
-awaits (hence a tokio, not std, mutex); the M7 background-catchup path shares the same manager
-instead of opening a second session; `write_lock.rs` is deleted.
+See the boxed rule above. Practical shape: `SessionHost` holds the one `AccountDeviceRuntime` behind
+an async lock, lent as `Reading`, `Receive` or `Drive`; a hold lasts across the runtime's internal awaits (hence an async,
+not a std, lock), and the background catch-up path shares the same session instead of opening a
+second one.
 
 ### SQLCipher key custody (`session.sqlite`)
 
 `storage-sqlite` takes a **passphrase** (`SqlCipherKey`, PBKDF2 via `PRAGMA key = '<str>'`,
 `cipher_compatibility = 4`) and does not touch the platform keyring — Haven provisions the key
-(`haven-core/src/nostr/mls/storage.rs`; the file is `session-v2.sqlite` since the v0.10.4 reset):
+(`haven-core/src/nostr/mls/storage.rs`; the file is `session-v2.sqlite`):
 mint 32 `OsRng` bytes once, store the RAW bytes in the keyring under
 (`com.oblivioustech.haven`, **`mls.session.key.v2`**), derive the passphrase
 as their lowercase-hex encoding (64 chars, `Zeroizing` end-to-end, never logged). The PBKDF2
@@ -1288,20 +1144,18 @@ with `circles.db`/`tiles.db`, which keep the raw-key form (`PRAGMA key = "x'<64-
 bypassed). Storage options are the hardened defaults: **WAL** (the old DB was rollback-journal),
 `secure_delete`, `cipher_memory_security`. The legacy `haven_mdk.db` + its `mdk.db.key.default`
 keyring entry are deleted/destroyed at cutover — **key destruction is the practical secure-erase**
-(security F6). The v0.10.4 reset does the same for the v0.9.4 stores (`session.sqlite` /
+(security F6). A later reset does the same for the stores of the v0.9.4 pin (`session.sqlite` /
 `mls.session.key.default`, and the circle and tile databases; `haven-core/src/storage_reset.rs`).
 iOS: the new key gets the same `AfterFirstUnlockThisDeviceOnly` policy migration.
 
 ### Haven keeps its own relay plane
 
-Subscriptions, cursors, health, catch-up sweeps, the NIP-77 by-id pass and the **fanout driver**
-that sends every commit, recorded proposal and Welcome from MDK's own durable records stay
-Haven-owned (the adapter's `NostrTransportAdapter` is not adopted; its relay client is used for
-one thing, a classified publish to one relay on Haven's publish client, and its
-`reconcile_subscription` is never called — `haven-core/src/relay/negentropy.rs` says why).
-The peeler owns the 1059 *crypto*; Haven's old `giftwrap` decrypt path is deleted. Raw `Event` ↔
-`TransportMessage` conversion via `NostrTransportEvent`
-(`SessionManager::event_to_transport_message` / `transport_message_to_event`).
+Subscriptions, cursors, health, catch-up sweeps, the NIP-77 by-id pass and the **transport** MDK's
+runtime sends every commit, proposal, Welcome and location through
+(`haven-core/src/relay/runtime_transport.rs`) stay Haven-owned. The adapter's
+`NostrTransportAdapter` is not adopted and its relay client is not compiled in.
+The peeler owns the 1059 *crypto*. A raw `Event` becomes a `TransportMessage` in
+`nostr::mls::event_to_transport_message`.
 
 ---
 
@@ -1311,10 +1165,10 @@ For developers reading pre-2026-07 Haven code, tests, or git history. Any ONE of
 rows independently breaks cross-version interop — there is no bridge mode (no 443 reader, no
 `0xF2EE` parser, no `"nostr"`-label fallback) — which is why the migration was a hard flag-day
 with wipe-and-recreate of all MLS state (identity/nsec, kind-0 profile, and petnames survived).
-The move to v0.10.4 was a second hard reset (`haven-core/src/storage_reset.rs`). The NEW column
-states the current pin.
+A second hard reset followed (`haven-core/src/storage_reset.rs`). The NEW column states the current
+pin.
 
-| Surface | OLD (MIP era / mdk-core 0.7.1) | NEW (Dark Matter, v0.10.4) |
+| Surface | OLD (MIP era / mdk-core 0.7.1) | NEW (Dark Matter, v0.24.0) |
 |---|---|---|
 | ★ KeyPackage kind | 443 (regular event, `encoding` tag, twin-published) | **30443** addressable (`d` slot, `i` ref, no encoding/relays tags) |
 | KP discovery | kind 10051 KeyPackage-relay list | **NIP-65 kind 10002** (10051 abolished + retracted; breaking in combination with the KP-kind change) |
@@ -1326,18 +1180,18 @@ states the current pin.
 | Welcome (444/1059) | same skeleton, loose tags | same skeleton, **strict** exactly-one `e`/`relays` + relay-set bounds (≤16 / ≤512 B / ws-wss) |
 | Inner message | unsigned rumor, loose | `MarmotAppEvent`: canonical NIP-01 id, `pubkey` == MLS sender (enforced) |
 | Ciphersuite | 0x0001 | 0x0001 — unchanged |
-| Manager | `MdkManager` (sync, `&self`, interior-mutable) | `SessionManager` over `tokio::sync::Mutex<AccountDeviceSession>` (async, `&mut`) |
-| Construction | `MDK::new(MdkSqliteStorage::new(path, key)?)` | `SessionConfig` (+ REQUIRED proof signer) → `AccountDeviceSession::open` |
+| Manager | `MdkManager` (sync, `&self`, interior-mutable) | `SessionHost` over one async lock on `AccountDeviceRuntime` |
+| Construction | `MDK::new(MdkSqliteStorage::new(path, key)?)` | `SessionConfig` (+ REQUIRED proof signer) → `AccountDeviceRuntime::open` |
 | Receive | `process_message` → `MessageProcessingResult` | `ingest` → `IngestOutcome` × `GroupEvent` stream |
-| Commit lifecycle | `merge_pending_commit` / `clear_pending_commit` + Haven staged-commit marker (`staged_commits` table) | `confirm_published_fanout` / `publish_failed_fanout` over a durable MDK fanout record, driven by `relay/fanout.rs`; `EpochState::PendingPublish`; `PendingCommitRecovered` at hydrate |
-| Out-of-order commits | Haven `retry_failed_future_epoch_messages` (#633 un-poison) + `peek_crypto.rs` + settle-window layer (`settle`/`finalize`/`converge`/`autocommit`/`plan`) + `commit_order_key` | **engine-owned**: stored-convergence buffer + `advance_convergence` + `CommitOrderingKey` branch selection (all the Haven modules deleted) |
+| Commit lifecycle | `merge_pending_commit` / `clear_pending_commit` + Haven staged-commit marker (`staged_commits` table) | a durable MDK fanout record, written, sent, confirmed and rolled back by MDK's runtime; `EpochState::PendingPublish`; `PendingCommitRecovered` at hydrate |
+| Out-of-order commits | Haven `retry_failed_future_epoch_messages` (#633 un-poison) + `peek_crypto.rs` + settle-window layer (`settle`/`finalize`/`converge`/`autocommit`/`plan`) + `commit_order_key` | **engine-owned**: stored-convergence buffer + convergence advances + `CommitOrderingKey` branch selection (all the Haven modules deleted) |
 | Writer serialization | process-global `write_lock.rs` | the session mutex + **Rule 14** (one session per DB file) |
 | MLS DB | `haven_mdk.db`, rollback journal, raw hex key (`mdk.db.key.default`) | `session-v2.sqlite`, **WAL**, passphrase via PBKDF2 (`mls.session.key.v2`); new `cgka_*` schema, **no importer** |
-| KP lifecycle | single-consumption KPs; M8-2 `has_live_key_material` gate | every KP last-resort; MDK's durable `KeyPackageLifecycleState` (stage → ack → promote); gate deleted |
+| KP lifecycle | single-consumption KPs; M8-2 `has_live_key_material` gate | every KP last-resort; MDK's durable `KeyPackageLifecycleState`, run by its maintenance pass; gate deleted |
 | Welcome accept/decline | MDK pending-welcome state (`accept_welcome`/`decline_welcome`) | engine auto-joins on ingest; Haven **hold-before-ingest** store preserves decline-no-trace |
 | Leave | Haven `LeavePlan` + eager self-finalized commit paths | `SendIntent::Leave` → SelfRemove proposal; peers auto-commit (`AutoPublish`); registry `Capability::Proposal(10)` required |
 | Retention name | `DEFAULT_EPOCH_LOOKBACK = 5` | `DEFAULT_MAX_PAST_EPOCHS = 5` (same number, engine-internal) |
-| Test fixture | `MdkManager::new_unencrypted()` ×2 | `SessionManager::new_unencrypted(dir, &keys)` ×2 (fixed-passphrase temp SQLCipher DB); two-party idiom (`tests/helpers/mod.rs` `setup_two_party_group`): Bob's 30443 → `create_group` (canonical on return, nothing to confirm) → Bob's `accept_welcome` on the founding 1059 |
+| Test fixture | `MdkManager::new_unencrypted()` ×2 | `CircleManager::new_unencrypted(dir, &keys)` ×2 (fixed-passphrase temp SQLCipher DB); two-party idiom (`tests/helpers/mod.rs` `setup_two_party_group`): Bob's 30443 → `create_group` (canonical on return, nothing to confirm) → Bob's `accept_welcome` on the founding 1059 |
 
 ---
 
@@ -1348,7 +1202,7 @@ states the current pin.
 | NIP | Purpose |
 |-----|---------|
 | NIP-01 | Basic protocol, events, signatures; canonical event ids (inner messages, identity proof) |
-| NIP-09 | Deletion requests (malformed-KeyPackage-slot retraction; best-effort relay hygiene) |
+| NIP-09 | Deletion requests (a KeyPackage publication in this account's slot that this device did not make; a relay need not act on one) |
 | NIP-17 | Inbox relays (kind 10050) for gift-wrap delivery |
 | NIP-33 | Parameterized-replaceable events (kind 30443 KeyPackages, `d` slot) |
 | NIP-40 | Expiration (via the group-level `message-retention.v1` component) |
@@ -1362,25 +1216,28 @@ by the MLS exporter); NIP-59's internals still use NIP-44 for the seal, inside t
 ### Relay Usage
 
 **KeyPackage publishing**: the account's **own NIP-65 (10002) relays** — never a
-discovery/default union (own-relays-only invariant in `key_package.rs` maintenance). **Fetching an
+discovery/default union (own relays only: `HavenKeyPackagePublisher`). **Fetching an
 invitee's**: their 10002 write-capable set, with the discovery plane as fallback.
 
 **Group messages (445)**: published to the group's relays from the `NostrRoutingV1` component
 (0x8004); subscribed by `#h` filter on the same set. A routing update's commit goes to the prior
 epoch's address, and members keep fetching a prior `#h` while an epoch that used it is retained
 (`app-components/nostr-routing-v1.md`, "Routing rotation"); Haven's relay change keeps the circle's
-`nostr_group_id` (`relay_update_intent`, `manager.rs`), and Haven never rotates it.
+`nostr_group_id` (`Publishing::update_relays`), and Haven never rotates it; a rotation another client makes is
+followed (`haven-core/SECURITY.md`, "A circle's address").
 
 **Welcomes (1059)**: gift-wrapped to the recipient and published to their **10050 inbox relays**
 alone (filtered as any foreign list; no NIP-65 tier, never the sender's own inbox; an invitee with
 none cannot be invited). The peeler only does the crypto. Every Welcome is delivered from MDK's own
-`DurableTransportFanout` record: an invite's is written at its hand-over — the first full drive that
-settles the confirmed commit — and a founding one before the create returns. Haven drives it (full
-drives only): the exact stored bytes, one relay at a time, no sooner than 30 s after the last
-attempt doubling to an hour, until one inbox relay acknowledges it, for a day from the hand-over or
-until an hour before the invitee's 96 h inbox window would lose the backdated wrap, whichever is
-sooner (tracker `T-WELCOME-OUTBOX`). The app invites and creates only through the driver
-(`add_members_driven`, `create_circle_driven`), and the plain publish entry refuses every kind 1059.
+`DurableTransportFanout` record, written before the invite's commit is sent, or before the create
+returns for a founding one, and leaves only once that commit is applied, from a hold that may send.
+The exact stored bytes go to each inbox relay, a relay asked again no sooner than its wait allows (5
+seconds doubling to an hour); the first acknowledgement delivers the invitation, and the invitee's
+other inbox relays are still offered it for a day after it was recorded. A Welcome is never sent once
+95 hours have passed since the wrap's `created_at`, which NIP-59 dates up to two days back, so its
+real life is between about 47 and 95 hours (tracker `T-WELCOME-LIFE`). The app invites and creates
+only through the driven entries (`add_members_driven`, `create_circle_driven`), and the plain publish
+entry refuses every kind 1059.
 
 **nostr crate API reminder** (CLAUDE.md): `Filter::pubkey()` filters by `#p` tag (recipient),
 **not** event author; use `Filter::author()` for the author field.
@@ -1394,9 +1251,10 @@ sooner (tracker `T-WELCOME-OUTBOX`). The app invites and creates only through th
 - Required: **rustc ≥ 1.97.1** (MDK's `rust-toolchain.toml` pins 1.97.1; CLAUDE.md: the SQLCipher
   patch needs `cfg_select!`). The upstream workspace is edition 2024, resolver 3; Haven's 2021-edition
   crates depend on it — edition is per-crate.
-- Pinned alongside: the OpenMLS fork rev MDK requires (`erskingardner/openmls@59e7d3b`, `openmls`
-  0.8.1, feature `extensions-draft`), `rusqlite =0.40.1` / `libsqlite3-sys =0.38.1` with the
-  SQLCipher 4.17 `[patch.crates-io]` in every Cargo root, and `nostr` 0.44 (0.44.8 in the lockfile).
+- Pinned alongside: the OpenMLS rev MDK requires (`openmls/openmls@d8f4c85c`, `openmls`
+  0.10.0-rc.1), `rusqlite =0.41.1` / `libsqlite3-sys =0.39.1` with the SQLCipher 4.20
+  `[patch.crates-io]` in every Cargo root, and `nostr` 0.45.7 / `nostr-sdk` 0.45.6 from the git rev
+  MDK pins.
 - The six MDK crates are **git dependencies at one pinned rev** (released tags only — see
   CLAUDE.md "MDK pinning"). They are not on crates.io and never will be until upstream says so.
 
@@ -1407,10 +1265,10 @@ cd haven-core && cargo test          # full suite (in-memory / temp-file SQLCiph
 cd haven-core && cargo clippy --all-targets -- -D warnings
 ```
 
-- `SessionManager::new_unencrypted(dir, &keys)` opens a **fixed-passphrase temp-file SQLCipher**
+- `CircleManager::new_unencrypted(dir, &keys)` opens a **fixed-passphrase temp-file SQLCipher**
   DB (the Dark Matter backend always encrypts; the name is retained for API continuity). No
   platform keyring needed. Gated `#[cfg(any(test, feature = "test-utils"))]`.
-- Multi-party tests: two `SessionManager`s, two key sets; the canonical two-party idiom is in
+- Multi-party tests: two `CircleManager`s, two key sets; the canonical two-party idiom is in
   `tests/helpers/mod.rs` (`setup_two_party_group`), validated by `tests/dm_two_party_smoke_test.rs`.
 - Security gates that MUST NOT be weakened (CLAUDE.md testing rules): the black-box out-of-order
   convergence e2e (F2), key-separation via identity-proof presence+verify, ephemeral-445
@@ -1422,16 +1280,16 @@ cd haven-core && cargo clippy --all-targets -- -D warnings
 
 | Task | Call |
 |------|------|
-| Open the session | `SessionManager::new(data_dir, &keys)` |
-| Mint a KeyPackage + 30443 event | `build_kp_maintenance_events(session, keys, own_kp_relays, existing_d, prev_created_at)` |
-| Create a circle | `relay::fanout::Publishing::create_circle` (bridge `create_circle_driven`); underneath, `SessionManager::create_group` returns `FoundingGroupCreated` — nothing to confirm |
-| Add / remove members, relay change, hand-over, step-down, repair | `Publishing::{add_members, remove_members, update_relays, admin_handoff, self_demote, repair_rotation}` — stage under a durable record, drive, answer a typed outcome (bridge `*_driven`) |
+| Open the session | `CircleManager::new` (opens the one `SessionHost`) |
+| Publish a KeyPackage (30443) | MDK's maintenance pass, through `HavenKeyPackagePublisher` (signs MDK's template and sends it to the account's own list) |
+| Create a circle | `relay::fanout::Publishing::create_circle` (bridge `create_circle_driven`); underneath, `Drive::create_group` returns a canonical group — nothing to confirm |
+| Add / remove members, relay change, hand-over, step-down, repair | `Publishing::{add_members, remove_members, update_relays, admin_handoff, self_demote, repair_rotation}` — made by the runtime under a durable record, answered as a typed outcome (bridge `*_driven`) |
 | Send a location | `Publishing::seal_location` / `publish_location` (bridge `seal_location_driven` / `publish_location_driven`) |
-| Receive | `process_event(&event)` → branch on `IngestOutcome`, drain `GroupEvent`s |
-| Tick convergence | `advance_convergence(gid)` after ingest batches |
-| Drive stored records | `Publishing::resume` (bridge `resume_driven`) |
+| Receive | `nostr::mls::ingest` in a `Receive` hold → branch on `IngestOutcome`, fold the `GroupEvent`s |
+| Tick convergence | `Receive::advance` after ingest batches |
+| Send what the records still owe | `Publishing::resume` (bridge `resume_driven`) |
 | Leave | `Publishing::leave` / `resume_leave` (SelfRemove proposal under a record — no confirm) |
-| Group routing | `group_routing(gid)` / `nostr_group_id_hex(gid)` / `group_relays(gid)` |
+| Group routing | `GroupReads::group_routing` |
 | Welcome preview / accept / decline | `preview_welcome` / `accept_welcome` / `CircleManager::decline_invitation` |
 
 ---
@@ -1462,8 +1320,8 @@ cd haven-core && cargo clippy --all-targets -- -D warnings
    legitimate traffic; rate-limit intake, don't discard. Know that the engine buffer itself is
    unbounded (#757, closed upstream as not planned).
 
-7. **Validate credentials**: the engine enforces inner `pubkey` == MLS sender on ingest; also
-   fail-close on send (Haven's `create_message` guard).
+7. **Validate credentials**: the engine enforces inner `pubkey` == MLS sender on ingest; on
+   send, build the event with the session's own identity and take no sender from a caller.
 
 ### What NOT to Do
 
@@ -1569,7 +1427,7 @@ Even with E2E encryption, consider:
 
 ### Upstream source-of-truth files (in the pinned rev)
 
-- `crates/transport-nostr-peeler/src/{lib.rs,peeler.rs,event.rs}` — 445/1059 wire boundary,
+- `crates/transport-nostr-peeler/src/{lib.rs,peeler.rs,event.rs,inbox_sealer.rs,nip59.rs}` — 445/1059 wire boundary,
   exporter label, AAD, tag strictness, welcome relay bounds
 - `crates/cgka-engine/src/{account_identity_proof.rs,engine.rs,key_package.rs,wire_format.rs}` —
   proof component 0x8009 (and the legacy 0xF2F1 classifier) / kind-450, `CommitOrderingKey`,
@@ -1577,19 +1435,22 @@ Even with E2E encryption, consider:
   convergence policy v1
 - `crates/traits/src/{types.rs,welcome.rs,ingest.rs,engine.rs,storage.rs}` and
   `crates/traits/src/app_components/{mod,codec,routing}.rs` — component ids, `NostrRoutingV1`
-- `crates/cgka-session/src/lib.rs`, `crates/storage-sqlite/src/connection.rs`
+- `crates/marmot-session/src/{session,runtime}.rs`, `crates/storage-sqlite/src/base/connection.rs`
 - Spec: `foundation/{canonical-encoding,application-messages,registries,key-packages}.md`,
   `app-components/account-identity-proof-v2.md` (v1 superseded), `transports/nostr.md`,
   `protocol-core/{convergence,publish-lifecycle,durability}.md`
 
 ### Haven implementation anchors
 
-- `haven-core/src/nostr/mls/{manager,storage,signer,welcome,types}.rs` — SessionManager, key
-  custody, hardened proof signer, hold-before-ingest store
-- `haven-core/src/relay/maintenance/key_package.rs` — 30443 building, maintenance decision,
-  malformed-slot retirement
-- `haven-core/src/relay/fanout.rs` — the fanout driver (Rule 13); `haven-core/src/relay/negentropy.rs`
-  — the NIP-77 pass; `haven-core/src/storage_reset.rs` — the v0.10.4 reset
+- `haven-core/src/nostr/mls/{open,host,receive,changes,maintenance,key_packages,reads,retention,storage,signer,welcome}.rs`
+  — the one open, the session host and its holds, ingest and folding, circle changes, KeyPackage
+  publication, key custody, hardened proof signer, hold-before-ingest store
+- `haven-core/src/relay/maintenance/key_package.rs` — what the own relays serve, the slot a new store
+  takes, validation of a fetched package
+- `haven-core/src/relay/fanout.rs` — circle changes and what a hold may send (Rule 13);
+  `haven-core/src/relay/runtime_transport.rs` — the transport the runtime sends through;
+  `haven-core/src/relay/negentropy.rs` — the NIP-77 pass; `haven-core/src/storage_reset.rs` — the
+  storage reset
 - `docs/MDK_DARKMATTER_MIGRATION_PLAN.md` — the executed 2026-07 migration plan (wire matrix §4,
   security rules §7)
 - `docs/MDK_UPSTREAM_TRACKER.md` — every Haven mitigation of an MDK gap, with its pinning test
@@ -1604,8 +1465,9 @@ Even with E2E encryption, consider:
 ### Related Projects
 
 - [OpenMLS](https://github.com/openmls/openmls) — the MLS implementation under `cgka-engine`
-  (0.8.1, through the `erskingardner/openmls` fork at `59e7d3b`, feature `extensions-draft`)
-- [rust-nostr](https://github.com/rust-nostr/nostr) — Nostr Rust libraries (0.44)
+  (0.10.0-rc.1, at the rev MDK pins, `openmls/openmls@d8f4c85c`)
+- [rust-nostr](https://github.com/nostrdevkit/nostr) — Nostr Rust libraries (`nostr` 0.45.7,
+  `nostr-sdk` 0.45.6)
 - [whitenoise-ios](https://github.com/marmot-protocol/whitenoise-ios) and
   [whitenoise-android](https://github.com/marmot-protocol/whitenoise-android) — the current
   reference clients (AGPL-3.0), on MDK's own runtime through its UniFFI bindings
@@ -1624,6 +1486,7 @@ Even with E2E encryption, consider:
 | 2026-07-12 | Upstream MIP-deprecation note; profiles-out-of-scope clarification |
 | 2026-07-17 | **Dark Matter rewrite**: Marmot v2 wire format (30443/10002, `"marmot/group-event"`, app components, identity proof v2), `AccountDeviceSession` engine model, Haven-specific choices, old-vs-new migration reference |
 | 2026-10-26 | **MDK v0.10.4**: identity proof as component 0x8009, required 0x800c, Current-profile-only sessions, convergence policy v1 (Haven's quiescence 0 dropped), the fanout driver and durable Welcome records (Rule 13), founding creates with nothing to confirm, 445 tag rejection, NIP-77 by-id pass, the storage reset; current reference clients |
+| 2026-12-30 | **MDK v0.24.0**: `AccountDeviceRuntime` behind `SessionHost`, the runtime's own send records over Haven's transport, MDK's KeyPackage lifecycle and slot rule, Welcome life, new pins |
 
 ---
 
