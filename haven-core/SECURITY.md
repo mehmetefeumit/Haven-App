@@ -30,20 +30,6 @@ silence the advisory's return.
 
 ### Open
 
-- **RUSTSEC-2026-0620** — `curve25519-dalek`'s AVX-512 backend can return a
-  wrong point for a scalar multiplication on an attacker-chosen Edwards or
-  Ristretto point (x86_64 only). 5.0.0 → **5.1.0** (the only fixed release) in
-  `haven-core`, `haven/rust_builder` and `tooling/soak`, lockfile-only
-  (2026-12-04); it serves `x25519-dalek` 3 under `x-wing`. **4.1.3 remains**:
-  `ed25519-dalek` 2 (the MLS signature key) and `x25519-dalek` 2 (HPKE) under
-  the OpenMLS fork rev MDK v0.10.4 requires, and no 4.x release is fixed. It is
-  ignored in `audit.toml` because 4.1.3 compiles that backend only on a
-  nightly compiler, and every Haven build is stable;
-  `scripts/ci/check_dalek_avx512_unreachable.sh` fails if a toolchain file, a
-  nightly selection, `RUSTC_BOOTSTRAP` or `--cfg nightly` appears in a build
-  setting, or if a 5.x below 5.1 resolves. Lifted by an MDK bump that leaves
-  the fork (`docs/MDK_UPSTREAM_TRACKER.md` T-OPENMLS-FORK).
-
 - **RUSTSEC-2026-0459** — SQLite before 3.54.0 can return uninitialised
   page-cache memory when it opens a database together with a `-wal` whose
   frames are shorter than the database's pages. Haven builds SQLCipher 4.17.0
@@ -91,6 +77,20 @@ silence the advisory's return.
 
 ### Resolved
 
+- **RUSTSEC-2026-0620** (2026-12-30, lockfile-only) — `curve25519-dalek`'s
+  AVX-512 backend could return a wrong point for a scalar multiplication on an
+  attacker-chosen Edwards or Ristretto point (x86_64 only). 4.1.3 → **4.1.4**,
+  the backported fix, in `haven-core`, `haven/rust_builder` and `tooling/soak`;
+  it serves `ed25519-dalek` 2 (the MLS signature key) and `x25519-dalek` 2
+  (HPKE). The 5.x copy under `x-wing` has been at the fixed 5.1.0 since
+  2026-12-04. No Haven build compiled that backend: 4.x builds it only on a
+  nightly compiler, and 5.0.0, resolved until 2026-12-04, only with AVX-512
+  target features or its own `cfg`, which Haven never set. The `audit.toml`
+  exception and the guard that kept nightly out for it are gone.
+- **RUSTSEC-2026-0729 / -0730** (2026-12-30, lockfile-only) — `tiny_http`
+  0.12.0 → **0.12.2**: header injection and request smuggling. It is only in
+  `tooling/e2e/local-blossom`, the Blossom server the E2E lanes run on
+  loopback, and is never shipped.
 - **The 2026-10-29 batch**, lockfile-only, with no manifest change, in every
   root that resolved each crate:
   - **RUSTSEC-2026-0365** (`negentropy` 0.5.0 / 0.5.1 → 0.5.2; also yanked).
