@@ -58,6 +58,12 @@ silence the advisory's return.
   - **RUSTSEC-2026-0387** (`crypto-bigint` 0.5.5): the MDK graph resolves
     0.7.12, and `haven-logscan` and `haven-local-blossom` moved to `k256`
     0.14, so no lockfile resolves 0.5.5 and the ignore was deleted.
+  - **RUSTSEC-2026-0459** (SQLite before 3.54.0; the audit judges git-sourced
+    crates since 2026-12-20): `libsqlite3-sys` 0.39.1 at `rusqlite@0f1ab73`
+    builds SQLCipher 4.20.0 on SQLite 3.54.1, which the compiled
+    `SQLITE_VERSION` confirms, in `haven-core`, `haven/rust_builder` and
+    `tooling/soak`, so no lockfile matches it and the ignore was deleted
+    (`docs/MDK_UPSTREAM_TRACKER.md` T-LIBSQLITE-PATCH).
 - **The 2026-10-29 batch**, lockfile-only, with no manifest change, in every
   root that resolved each crate:
   - **RUSTSEC-2026-0365** (`negentropy` 0.5.0 / 0.5.1 → 0.5.2; also yanked).
