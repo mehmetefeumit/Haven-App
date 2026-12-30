@@ -9,9 +9,9 @@
 # payload; it never reaches a relay as an event, but every member of the circle
 # decrypts it — including members running a DIFFERENT Marmot client. The kind
 # is therefore not a private detail: it is the dispatch token those clients
-# render on. Haven shipped it at kind 9 until 2026-08-24, which is the kind
-# MDK's own chat path constructs, so Haven's location JSON arrived in any
-# Marmot chat client sharing the circle as a chat bubble full of coordinates.
+# render on. At kind 9, which MDK's chat path constructs, a location would
+# arrive in any Marmot chat client sharing the circle as a chat bubble full of
+# coordinates.
 #
 # 25442 is drawn from the ephemeral band (20000-29999) and was verified
 # unallocated in `nostr-protocol/registry-of-kinds`, the NIPs README, MDK and
@@ -20,13 +20,11 @@
 # ## Why a guard and not just the constant
 #
 # `check_privacy_invariants.sh` rule 13 declares every event-kind construction
-# TOKEN in production Rust, and the send site's token is now
-# `Kind::Custom(KIND_LOCATION_UPDATE)` — a NAMED constant. Rule 13 keys on token
-# identity, so it can prove that no NEW construction shape appeared and cannot
-# see the constant's VALUE at all: re-pointing `KIND_LOCATION_UPDATE` at 9 leaves
-# the token, the manifest row and rule 13 untouched. The two guards compose —
-# rule 13 owns "no new token", this one owns "that token's number" — and neither
-# is redundant with the other.
+# TOKEN in production Rust. The rumor's kind is an argument of MDK's
+# `MarmotAppEvent::new`, which constructs no `Kind`, and rule 13 sees no
+# constant's VALUE in any case: re-pointing `KIND_LOCATION_UPDATE` at 9 changes
+# no token. The two guards compose — rule 13 owns "no new token", this one owns
+# the rumor and its number — and neither is redundant with the other.
 #
 # ## The reserved set
 #
@@ -34,18 +32,27 @@
 # circle renders, or which the protocol has already spoken for — plus one number
 # held as margin beside them:
 #
-#   9              MDK's chat message — the collision this guard was written for
+#   9              MDK's chat message
 #   1210           the engine's own system rows (membership changes, renames),
 #                  carried INSIDE 445 and projected onto every member's timeline
-#   446-452        the Marmot band around the account identity proof (450)
+#   442            the post-quantum Welcome rumor
+#   446-463        push notifications (446-449), the identity proof (450), the
+#                  push owner proof (451), device pairing (452-456), and what an
+#                  account's devices tell each other or a re-created group's
+#                  members (457-463)
+#   473, 475-478   more of the same: history, small state, chat links, the
+#                  account's post-quantum seed
+#   490            the third account identity proof
 #   1009, 1200     Marmot registry allocations: message edit, agent text stream
-#   1201, 1202     read as "reserved for possible experimental" in Marmot's
-#                  registry, but already live in MDK — both are `cgka-traits`
-#                  constants and its timeline projection renders their rows, so
-#                  "reserved, not allocated" understates them
+#   1201, 1202     agent item and agent request, rendered by MDK's timeline
+#   1018, 1068     poll response and poll
+#   1111           NIP-22 comment, MDK's thread reply
+#   1159           MDK's group recovery rumor
+#   1984, 1985,    MDK's report, its review, and an admin's removal of a message
+#   4891
 #   1, 2, 5, 7     NIP-01/09/25 core kinds every Nostr client renders or acts on
 #
-# That last number is 1209, and it is NOT an allocation: it is in no Marmot
+# The margin is 1209, and it is NOT an allocation: it is in no Marmot
 # registry and no MDK rev, and appears only in a prose comment in
 # whitenoise-android. It is kept as margin beside 1210 — reserving a number
 # nobody has claimed costs Haven nothing (25442 is nowhere near it) and hedges
@@ -66,13 +73,15 @@
 #      implied by the first for the only edit that matters: whoever re-pins the
 #      constant and edits EXPECTED_KIND here in the same breath still gets a
 #      loud, specific failure if the number they chose is reserved.
-#   3. `haven-core/src/nostr/mls/manager.rs` — the only file that builds inner
-#      application rumors — constructs `Kind::Custom(KIND_LOCATION_UPDATE)`, and
-#      every kind it constructs is spelled as a NAMED constant. A bare literal
-#      there routes around check 1; a computed kind (`Kind::Custom(k)`) puts the
-#      number outside every static check in this repo. The rule is on the file,
-#      not on `fn send_location`, because the construction legitimately lives in
-#      a private helper the entry point delegates to.
+#   3. `MarmotAppEvent`, the one type an inner rumor is built as, is built once
+#      in the shipped Rust of the three source trees, by `::new` in
+#      `seal_location_driven` (haven-core/src/circle/manager.rs), at
+#      `u64::from(KIND_LOCATION_UPDATE)` and with an empty tag vector. A tag
+#      would be a second discriminator every other member's client could render.
+#      The receive gate, `inner_location_content`
+#      (haven-core/src/nostr/mls/receive.rs), returns nothing for a payload
+#      whose `kind` is not that constant BEFORE it reads any content, and is the
+#      only shipped code that reads an inner rumor's content.
 #   4. No production Rust constructs a reserved kind from a bare number, in any
 #      of `Kind::Custom(<n>)`, `Kind::from(<n>)` or `<n>_u16.into()`.
 #   5. No production Rust constructs a reserved kind through a CONSTANT —
@@ -80,10 +89,10 @@
 #      constant declared in this tree at a reserved value, which is how
 #      `KIND_LOCATION_DATA: u16 = 9` would come back under a new name, invisible
 #      to check 4 because it is no longer a literal.
-#   6. `LEGACY_KIND_LOCATION_UPDATE` is gone from production Rust once the MDK
-#      pin moves — see "The transitional window's expiry" below.
+#   6. `LEGACY_KIND_LOCATION_UPDATE` appears nowhere in production Rust: the
+#      receive gate accepts one kind.
 #
-# Checks 3-5 read ONE construction stream, so the ways a construction can hide
+# Checks 4-5 read ONE construction stream, so the ways a construction can hide
 # from a line-scoped grep are closed in one place rather than three:
 # `Kind::from` is the pinned nostr crate's `impl From<u16> for Kind` — the same
 # constructor as `Kind::Custom`, not an exotic helper; a typed literal (`9u16`,
@@ -92,34 +101,15 @@
 # the line it starts on before anything greps it.
 #
 # Check 5 bans CONSTRUCTING a reserved kind, not naming one: a constant at a
-# reserved value may be declared and compared against an inbound kind (the
-# retired `LEGACY_KIND_LOCATION_UPDATE: u16 = 9` receive arm was), never built.
+# reserved value may be declared and compared against an inbound kind, never
+# built.
 #
-# ## The transitional window's expiry (check 6)
-#
-# The window CLOSED at the MDK v0.10.4 bump, which deleted the arm; check 6 now
-# keeps it deleted. The reasoning it enforced, kept because it is what a future
-# transitional window would be held to: the legacy arm was transitional, and
-# check 6 is what ended it — nothing else in the repository could. `haven/pubspec.yaml` reads `0.1.0+1` at every release tag,
-# so no version number here moves, and a wall-clock sunset would turn CI red on a
-# morning nobody chose. The MDK pin is the real boundary.
-#
-# The arm exists for the builds that can still share a group with this one:
-# v0.1.11 and v0.1.12, which emit `Kind::Custom(9)` tagged `["t","location"]`.
-# v0.1.10 and earlier pin pre-Dark-Matter `mdk-core` and cannot decrypt a current
-# kind 445 at all, so they are off the map with or without the arm. The next MDK
-# bump therefore moves every peer that can still interoperate onto a post-cutover
-# build, and the arm becomes dead code whose only remaining effect is to widen
-# what the receive gate accepts. So: while `haven-core/Cargo.toml` pins the CGKA
-# crates at LEGACY_WINDOW_MDK_REV below, the arm may exist; the moment that rev
-# changes, it must be gone — which makes the deletion an obligation CI states at
-# exactly the commit that earns it, with nothing to remember and no date to rot.
-#
-# Production Rust means `haven-core/src` + `haven/rust_builder/src` with
+# Production Rust means, for checks 1, 2 and 4-6, `haven-core/src` + `haven/rust_builder/src` with
 # `#[cfg(test)]` module bodies brace-walked out and `frb_generated` excluded —
 # deliberately the same view `check_privacy_invariants.sh` rule 13 takes, so the
 # two guards cannot disagree about what ships. Test fixtures build decoy kinds
-# on purpose and are not findings.
+# on purpose and are not findings. Check 3 reads the stricter view of
+# scripts/ci/lib/rust_view.sh, which leaves out `test-utils` items as well.
 #
 # Pure-grep gate (no Rust toolchain), belongs in the shared repo-guards job.
 #
@@ -136,6 +126,8 @@
 set -Eeuo pipefail
 LITERAL_FREE="$(cat "$(dirname "${BASH_SOURCE[0]}")/lib/literal_free.awk")"
 readonly LITERAL_FREE
+# shellcheck source=scripts/ci/lib/rust_view.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/rust_view.sh"
 
 SCRIPT_NAME="check_inner_location_kind"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -148,16 +140,13 @@ readonly EXPECTED_KIND=25442
 readonly KIND_CONST="KIND_LOCATION_UPDATE"
 readonly LEGACY_CONST="LEGACY_KIND_LOCATION_UPDATE"
 readonly EVENT_RS="haven-core/src/nostr/event.rs"
-readonly MANAGER_RS="haven-core/src/nostr/mls/manager.rs"
-readonly CARGO_TOML="haven-core/Cargo.toml"
+readonly SEND_RS="haven-core/src/circle/manager.rs"
+readonly RECEIVE_RS="haven-core/src/nostr/mls/receive.rs"
 readonly PROD_DIRS=("haven-core/src" "haven/rust_builder/src")
 
-# The CGKA rev the legacy receive arm's window is defined by (check 6). Bumping
-# MDK is the event that ends the window; see "The transitional window's expiry".
-readonly LEGACY_WINDOW_MDK_REV="e391adc133a9b60e420da7a0446f014a180ac8d2"
-
 # Singletons and inclusive ranges; see "The reserved set" above.
-readonly RESERVED_KINDS=(1 2 5 7 9 446-452 1009 1200-1202 1209 1210)
+readonly RESERVED_KINDS=(1 2 5 7 9 442 446-463 473 475-478 490 1009 1018 1068 1111 1159
+  1200-1202 1209 1210 1984 1985 4891)
 
 # `10#` on every operand: Rust accepts a leading zero in an integer literal and
 # bash would read `010` as octal, which is a wrong answer rather than an error.
@@ -271,7 +260,7 @@ fold_constructions() { # fold_constructions < prod_view
 # and rustfmt's trailing comma removed, then a numeric literal reduced to its
 # decimal digits (`9`, `9u16`, `9_u16`, `1_210`). Anything else — a name, an
 # expression, or the empty string when the guard cannot read the argument at all
-# — is passed through verbatim for check 3 to reject.
+# — is passed through verbatim for check 5 to look up.
 kind_construction_sites() { # kind_construction_sites <file>
   prod_view "$1" | fold_constructions | awk '
     {
@@ -292,9 +281,14 @@ kind_construction_sites() { # kind_construction_sites <file>
   '
 }
 
-# Every distinct construction argument in a file, one per line.
-kind_construction_args() { # kind_construction_args <file>
-  kind_construction_sites "$1" | cut -f2 | sort -u
+# The shipped source of one function on one line, literals kept, whitespace and
+# a call's trailing comma dropped, so an assertion about its shape survives
+# rustfmt. The view says which lines are the function's.
+shipped_fn() { # shipped_fn <view> <root> <file> <fn>
+  awk -F'\t' -v f="$3" -v fn="$4" '$1 == f && $3 == fn { print $2 }' <<<"$1" \
+    | awk 'NR == FNR { keep[$1] = 1; next } FNR in keep { gsub(/[[:space:]]/, ""); printf "%s", $0 }' \
+        - "$2/$3" \
+    | sed 's/,)/)/g'
 }
 
 # `NAME=VALUE` for every kind-named `u16` constant declared in production, with
@@ -328,7 +322,7 @@ view_reaches_late_api_line() {
 
 run_checks() {
   local root="$1" fail=0
-  local event_rs="${root}/${EVENT_RS}" manager_rs="${root}/${MANAGER_RS}"
+  local event_rs="${root}/${EVENT_RS}"
 
   # --- Checks 1 & 2: the constant is declared once, and holds 25442 ---------
   if [[ ! -f "${event_rs}" ]]; then
@@ -374,41 +368,46 @@ registry, this guard re-pinned, and the privacy manifest's event_kinds row re-de
     if is_reserved "${value}"; then
       fail_msg "[2] ${KIND_CONST} is ${value}, which is RESERVED (see this guard's header). \
 A location rumor at an allocated kind is rendered as that kind by every other client in the \
-circle — at kind 9 (MDK's chat message) Haven's coordinates arrived in Marmot chat clients \
-as chat bubbles, which is the defect this guard exists to keep fixed."
+circle: at kind 9, MDK's chat message, as a chat bubble full of coordinates."
       fail=1
     fi
   fi
 
-  # --- Check 3: the inner rumor is built from a NAMED constant --------------
-  if [[ ! -f "${manager_rs}" ]]; then
-    fail_msg "[3] ${MANAGER_RS} not found — the inner application send path cannot be \
-checked, so this guard is scanning nothing."
+  # --- Check 3: the one rumor, and the one gate -----------------------------
+  local view sites body
+  if ! view="$(rust_tree_view "${root}" "${PROD_DIRS[@]}" tooling/soak/src)"; then
+    fail_msg "[3] the shipped Rust could not be read, so neither the rumor nor its gate was found."
     fail=1
   else
-    local args arg
-    args="$(kind_construction_args "${manager_rs}")"
-    if [[ -z "${args}" ]]; then
-      fail_msg "[3] ${MANAGER_RS} constructs no kind at all. The inner application rumor is \
-built there and nowhere else; if it moved, this guard has stopped watching the send path."
+    sites="$(view_sites "${view}" '(^|[^A-Za-z0-9_])MarmotAppEvent(::|[[:space:]]*[{])')"
+    if [[ "${sites}" != "${SEND_RS}:seal_location_driven" ]]; then
+      fail_msg "[3] an inner rumor is built at [${sites//$'\n'/; }], expected exactly once, in \
+\`seal_location_driven\` (${SEND_RS}): what another builds is pinned by nothing."
       fail=1
-    else
-      # Rust's `non_upper_case_globals` lint (denied here with every other
-      # warning) makes SHOUT_CASE a reliable constant/variable discriminator.
-      while IFS= read -r arg; do
-        if [[ ! "${arg}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
-          fail_msg "[3] ${MANAGER_RS} builds a kind from \`${arg:-<unreadable>}\`. Every kind \
-this file constructs must be a NAMED constant: a bare literal routes around the pinned \
-${KIND_CONST}, and a computed kind puts the number outside every static check in this repo."
-          fail=1
-        fi
-      done <<< "${args}"
-      if ! grep -qxF "${KIND_CONST}" <<< "${args}"; then
-        fail_msg "[3] ${MANAGER_RS} never builds a kind from ${KIND_CONST}. The constant is \
-what the privacy manifest's event_kinds token names and what checks 1-2 pin; a send path \
-that does not use it is pinned by nothing."
-        fail=1
-      fi
+    fi
+    body="$(shipped_fn "${view}" "${root}" "${SEND_RS}" seal_location_driven)"
+    if [[ "${body}" != *"MarmotAppEvent::new("*",u64::from(${KIND_CONST}),vec![],content)"* ]]; then
+      fail_msg "[3] \`seal_location_driven\` does not build the rumor at \`u64::from(${KIND_CONST})\` \
+with an empty tag vector. Checks 1-2 pin that constant alone, and a tag is one more thing another \
+member's client can render."
+      fail=1
+    fi
+    body="$(shipped_fn "${view}" "${root}" "${RECEIVE_RS}" inner_location_content)"
+    if [[ "${body}" != *"ifinner.get(\"kind\").and_then(serde_json::Value::as_u64)!=Some(u64::from(${KIND_CONST})){returnString::new();}"*'.get("content")'* \
+      || "${body%%'.get("kind")'*}" == *content\"* ]]; then
+      fail_msg "[3] \`inner_location_content\` (${RECEIVE_RS}) does not return nothing for a \
+payload whose kind is not ${KIND_CONST} before it reads the content: another client's message \
+would be read as a location."
+      fail=1
+    fi
+    sites="$(awk -F'\t' '$4 ~ /[.]get[(][)]/ { print $1 "\t" $2 "\t" $3 }' <<<"${view}" \
+      | while IFS=$'\t' read -r f line fn; do
+          sed -n "${line}p" "${root}/${f}" | grep -F '.get("content")' >/dev/null && printf '%s:%s\n' "${f}" "${fn}"
+        done || true)"
+    if [[ "${sites}" != "${RECEIVE_RS}:inner_location_content" ]]; then
+      fail_msg "[3] a payload's \`content\` is read at [${sites//$'\n'/; }], expected only behind \
+the kind gate of \`inner_location_content\`."
+      fail=1
     fi
   fi
 
@@ -423,9 +422,8 @@ nothing to scan, checks 4-6 would pass vacuously."
   fi
 
   # A reserved kind reached through a CONSTANT is invisible to check 4, and is
-  # exactly how the retired kind-9 location constant comes back under a new
-  # name. Declaring one stays legal — a receive-side comparison, as the retired
-  # `LEGACY_KIND_LOCATION_UPDATE` arm made — but BUILDING one does not.
+  # how a location constant at kind 9 comes back under a new name. Declaring one
+  # stays legal — a receive-side comparison — but BUILDING one does not.
   local reserved_consts="" pair name value
   while IFS= read -r pair; do
     [[ -n "${pair}" ]] || continue
@@ -474,40 +472,18 @@ reserved number does not unreserve it, and a constant hides it from check 4:"
     fail=1
   fi
 
-  # --- Check 6: the legacy receive arm expires with the MDK pin -------------
-  local cargo="${root}/${CARGO_TOML}"
-  if [[ ! -f "${cargo}" ]]; then
-    fail_msg "[6] ${CARGO_TOML} not found — the MDK pin is the whole of what bounds the \
-legacy kind-9 receive window, so without it this check is scanning nothing."
+  # --- Check 6: the receive gate has no legacy arm ---------------------------
+  local legacy_hits=""
+  for f in "${files[@]}"; do
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] && legacy_hits+="    * ${f#"${root}/"}:${line%%:*}  ${line#*:}"$'\n'
+    done < <(prod_view "${f}" | grep -E "(^|[^A-Za-z0-9_])${LEGACY_CONST}([^A-Za-z0-9_]|$)" || true)
+  done
+  if [[ -n "${legacy_hits}" ]]; then
+    fail_msg "[6] ${LEGACY_CONST} is in production Rust: a second accepted kind only widens \
+what the receive gate reads as a location:"
+    printf '%s' "${legacy_hits}" >&2
     fail=1
-  else
-    local rev
-    rev="$(sed -nE 's/^[[:space:]]*marmot-session[[:space:]]*=.*[[:space:]]rev[[:space:]]*=[[:space:]]*"([0-9a-f]+)".*/\1/p' \
-      "${cargo}" | head -1)"
-    if [[ -z "${rev}" ]]; then
-      fail_msg "[6] no \`marmot-session … rev = \"…\"\` pin in ${CARGO_TOML}. That rev is what \
-dates the legacy kind-9 receive arm; a dependency declaration this check cannot read leaves \
-the arm with no expiry at all."
-      fail=1
-    elif [[ "${rev}" != "${LEGACY_WINDOW_MDK_REV}" ]]; then
-      local legacy_hits=""
-      for f in "${files[@]}"; do
-        while IFS= read -r line; do
-          [[ -n "${line}" ]] && legacy_hits+="    * ${f#"${root}/"}:${line%%:*}  ${line#*:}"$'\n'
-        done < <(prod_view "${f}" \
-          | grep -E "(^|[^A-Za-z0-9_])${LEGACY_CONST}([^A-Za-z0-9_]|$)" || true)
-      done
-      if [[ -n "${legacy_hits}" ]]; then
-        fail_msg "[6] MDK moved (${rev:0:12}, was ${LEGACY_WINDOW_MDK_REV:0:12}) and \
-${LEGACY_CONST} is still in production Rust. The kind-9 arm exists only for v0.1.11/v0.1.12 \
-peers, which are pinned to the OLD rev: on the new one they can no longer decrypt a kind 445 \
-at all, so the arm now only widens what the receive gate accepts. Delete the constant and \
-its arm in this commit, then re-point LEGACY_WINDOW_MDK_REV if a NEW transitional window is \
-genuinely opening:"
-        printf '%s' "${legacy_hits}" >&2
-        fail=1
-      fi
-    fi
   fi
 
   (( fail == 0 ))
@@ -529,41 +505,50 @@ self_test() {
 
   local good_event='pub const KIND_GROUP_MESSAGE: u16 = 445;
 pub const KIND_LOCATION_UPDATE: u16 = 25442;'
-  # The shipped shape: the FFI-reachable entry point delegates to a private
-  # helper, and only the helper names a kind.
-  local good_manager='    pub async fn send_location(
-        &self,
-        group_id: &GroupId,
-        content: String,
-    ) -> Result<SessionEffects> {
-        self.create_message(group_id, location_rumor(self.identity_pubkey, content))
-            .await
+  local good_send='impl CircleManager {
+    pub async fn seal_location_driven(&self, location: &LocationMessage) -> Result<SealOutcome> {
+        let content = location.to_string()?;
+        let payload = MarmotAppEvent::new(
+            self.host.identity_pubkey().to_hex(),
+            now_secs(),
+            u64::from(KIND_LOCATION_UPDATE),
+            vec![],
+            content,
+        )
+        .encode()?;
+        self.seal(payload).await
     }
-}
-
-fn location_rumor(sender: PublicKey, content: String) -> UnsignedEvent {
-    nostr::EventBuilder::new(Kind::Custom(KIND_LOCATION_UPDATE), content).build(sender)
 }'
-
-  # The MDK pin every fixture gets unless it is testing check 6, in which case
-  # it names `haven-core/Cargo.toml` as its extra file and overwrites this.
-  local good_cargo="[dependencies]
-marmot-session = { git = \"https://github.com/marmot-protocol/mdk\", rev = \"${LEGACY_WINDOW_MDK_REV}\" }"
+  local good_gate='pub fn inner_location_content(payload: &[u8]) -> String {
+    let Ok(inner) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return String::new();
+    };
+    if inner.get("kind").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(KIND_LOCATION_UPDATE))
+    {
+        return String::new();
+    }
+    inner
+        .get("content")
+        .and_then(|c| c.as_str().map(String::from))
+        .unwrap_or_default()
+}'
 
   # The expected CHECK MARKER is asserted alongside the exit code, not just the
   # code: a fixture that goes red for an unrelated reason reports coverage of a
   # violation class the guard may no longer catch at all. Markers are this
   # guard's documented contract (see "What it enforces"), not incidental prose.
-  _case() { # _case <label> <expect-rc> <marker|""> <event.rs> <manager.rs> [extra-rel] [extra-body]
-    local label="$1" want="$2" marker="$3" event="$4" manager="$5" extra_rel="${6:-}" extra="${7:-}"
+  _case() { # _case <label> <expect-rc> <marker|""> <event.rs> <circle/manager.rs> [extra-rel] [extra-body]
+    local label="$1" want="$2" marker="$3" event="$4" send="$5" extra_rel="${6:-}" extra="${7:-}"
     local got=0 out
     checked=$(( checked + 1 ))
     local root="${tmp}/case"
     rm -rf "${root}"
-    mkdir -p "${root}/haven-core/src/nostr/mls" "${root}/haven/rust_builder/src"
+    mkdir -p "${root}/haven-core/src/nostr/mls" "${root}/haven-core/src/circle" \
+      "${root}/haven/rust_builder/src"
     printf '%s\n' "${event}" > "${root}/${EVENT_RS}"
-    printf '%s\n' "${manager}" > "${root}/${MANAGER_RS}"
-    printf '%s\n' "${good_cargo}" > "${root}/${CARGO_TOML}"
+    printf '%s\n' "${send}" > "${root}/${SEND_RS}"
+    printf '%s\n' "${good_gate}" > "${root}/${RECEIVE_RS}"
     [[ -n "${extra_rel}" ]] && printf '%s\n' "${extra}" > "${root}/${extra_rel}"
     out="$( ( run_checks "${root}" ) 2>&1 )" || got=$?
     if [[ "${got}" -ne "${want}" ]]; then
@@ -580,197 +565,157 @@ marmot-session = { git = \"https://github.com/marmot-protocol/mdk\", rev = \"${L
 
   log "self-test: inner location kind"
 
-  # (1) The shape this guard is written to accept.
+  # The shape this guard is written to accept.
   _case "the pinned kind with a constant-named send site passes" 0 "" \
-    "${good_event}" "${good_manager}"
+    "${good_event}" "${good_send}"
 
-  # (2) THE CRITICAL FIXTURE — the constant re-pointed at the chat kind. Neither
-  #     rule 13 nor any test in the tree can see this edit: the token, the
-  #     manifest row and every call site are unchanged.
+  # THE CRITICAL FIXTURE — the constant re-pointed at the chat kind. Every
+  #     construction and every call site is unchanged.
   _case "the constant re-pointed at kind 9 FAILS" 1 "[2]" \
-    'pub const KIND_LOCATION_UPDATE: u16 = 9;' "${good_manager}"
+    'pub const KIND_LOCATION_UPDATE: u16 = 9;' "${good_send}"
 
-  # (3) ...and at any other allocated kind, here MDK's in-445 system rows.
+  # ...and at any other allocated kind, here MDK's in-445 system rows.
   _case "the constant re-pointed at kind 1210 FAILS" 1 "[2]" \
-    'pub const KIND_LOCATION_UPDATE: u16 = 1210;' "${good_manager}"
+    'pub const KIND_LOCATION_UPDATE: u16 = 1210;' "${good_send}"
 
-  # (4) ...and inside the Marmot band around the identity proof.
-  _case "the constant re-pointed into the 446-452 band FAILS" 1 "[2]" \
-    'pub const KIND_LOCATION_UPDATE: u16 = 449;' "${good_manager}"
+  # ...and inside the Marmot band around the identity proof.
+  _case "the constant re-pointed into the 446-463 band FAILS" 1 "[2]" \
+    'pub const KIND_LOCATION_UPDATE: u16 = 449;' "${good_send}"
 
-  # (5) An unallocated number that is simply not the pinned one: the wire
+  # An unallocated number that is simply not the pinned one: the wire
   #     decision was taken unilaterally, which is its own finding.
   _case "the constant moved to an unallocated but unpinned kind FAILS" 1 "[2]" \
-    'pub const KIND_LOCATION_UPDATE: u16 = 25443;' "${good_manager}"
+    'pub const KIND_LOCATION_UPDATE: u16 = 25443;' "${good_send}"
 
-  # (6) The underscore-separated literal Rust permits must read as 25442, not
+  # The underscore-separated literal Rust permits must read as 25442, not
   #     fail as unparseable.
   _case "an underscore-separated 25_442 passes" 0 "" \
-    'pub const KIND_LOCATION_UPDATE: u16 = 25_442;' "${good_manager}"
+    'pub const KIND_LOCATION_UPDATE: u16 = 25_442;' "${good_send}"
 
-  # (7)-(8) Fail-closed: the declaration renamed away, or duplicated.
+  # Fail-closed: the declaration renamed away, or duplicated.
   _case "a renamed constant FAILS" 1 "[1]" \
-    'pub const KIND_LOCATION_DATA_V2: u16 = 25442;' "${good_manager}"
+    'pub const KIND_LOCATION_DATA_V2: u16 = 25442;' "${good_send}"
   _case "a duplicated constant FAILS" 1 "[1]" \
     'pub const KIND_LOCATION_UPDATE: u16 = 25442;
-pub const KIND_LOCATION_UPDATE: u16 = 25442;' "${good_manager}"
+pub const KIND_LOCATION_UPDATE: u16 = 25442;' "${good_send}"
 
-  # (9) The rumor build regresses to a bare literal — checks 1-2 still pass,
-  #     which is exactly why check 3 is not redundant with them.
-  _case "a bare literal at the rumor build FAILS" 1 "[3]" "${good_event}" \
-    'fn location_rumor(sender: PublicKey, content: String) -> UnsignedEvent {
-    nostr::EventBuilder::new(Kind::Custom(9), content).build(sender)
-}'
+  # The rumor itself: a number, a computed kind, another constant, a tag.
+  local swap
+  for swap in 'u64::from(KIND_LOCATION_UPDATE)|9|a bare literal' \
+    'u64::from(KIND_LOCATION_UPDATE)|kind|a computed kind' \
+    'KIND_LOCATION_UPDATE|KIND_SOMETHING_ELSE|a different named constant' \
+    'vec![]|vec![vec!["t".into(), "location".into()]]|a tag'; do
+    IFS='|' read -r from to label <<<"${swap}"
+    _case "${label} at the rumor build FAILS" 1 "[3]" "${good_event}" "${good_send/"${from}"/"${to}"}"
+  done
+  _case "the rumor build leaving seal_location_driven FAILS" 1 "[3]" "${good_event}" \
+    "${good_send/seal_location_driven/seal_later}"
+  _case "a second rumor built elsewhere FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    'haven/rust_builder/src/api.rs' \
+    'pub fn ping() { MarmotAppEvent::new(pk, now, u64::from(KIND_LOCATION_UPDATE), vec![], content); }'
+  _case "a rumor written out field by field FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    'haven/rust_builder/src/api.rs' \
+    'pub fn ping() { let e = MarmotAppEvent { kind: 9, tags, content }; }'
 
-  # (10) ...and to a computed kind, which puts the number outside every static
-  #      check in this repo.
-  _case "a computed kind at the rumor build FAILS" 1 "[3]" "${good_event}" \
-    'fn location_rumor(sender: PublicKey, kind: u16, content: String) -> UnsignedEvent {
-    nostr::EventBuilder::new(Kind::Custom(kind), content).build(sender)
-}'
+  # The gate: gone, on another field, on another kind, or after the content.
+  local gate='if inner.get("kind").and_then(serde_json::Value::as_u64)'
+  _case "a gate that reads another field FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    "${RECEIVE_RS}" "${good_gate/'.get("kind")'/'.get("created_at")'}"
+  _case "a gate open to another kind FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    "${RECEIVE_RS}" "${good_gate/"${gate}"/"if false && inner.get(\"kind\").and_then(serde_json::Value::as_u64)"}"
+  _case "content read before the gate FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    "${RECEIVE_RS}" "${good_gate/"${gate}"/"let early = inner.get(\"content\");
+    ${gate}"}"
+  _case "a payload read past the gate FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    'haven/rust_builder/src/api.rs' \
+    'pub fn peek(v: &Value) -> Option<&Value> { v.get("content") }'
+  _case "Rust that cannot be read FAILS" 1 "[3]" "${good_event}" "${good_send}" \
+    'haven/rust_builder/src/api.rs' 'const A: &str = "{
+";'
 
-  # (11) The rumor build moved out of the file this guard watches: nothing to
-  #      scan is not a pass. This is the fail-closed anchor that survives the
-  #      entry point being renamed or split into a helper.
-  _case "the rumor build leaving manager.rs FAILS" 1 "[3]" "${good_event}" \
-    '    pub async fn send_location(&self, content: String) -> Result<SessionEffects> {
-        self.create_message(group_id, build_location_rumor(self.pk, content)).await
-    }'
-
-  # (12) A DIFFERENT named constant at the build site: checks 1-2 pin
-  #      KIND_LOCATION_UPDATE and nothing else, so a second constant would carry
-  #      an unpinned number.
-  _case "a different named constant at the rumor build FAILS" 1 "[3]" \
-    "${good_event}
-pub const KIND_SOMETHING_ELSE: u16 = 31337;" \
-    'fn location_rumor(sender: PublicKey, content: String) -> UnsignedEvent {
-    nostr::EventBuilder::new(Kind::Custom(KIND_SOMETHING_ELSE), content).build(sender)
-}'
-
-  # (13)-(14) Check 4 over the WHOLE production tree, not just the send path:
+  # Check 4 over the WHOLE production tree, not just the send path:
   #           a reserved literal in either construction shape, in a file this
   #           guard names nowhere.
   _case "a reserved literal elsewhere in production FAILS" 1 "[4]" \
-    "${good_event}" "${good_manager}" \
+    "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub fn probe() -> Filter { Filter::new().kind(Kind::Custom(1200)) }'
   _case "a reserved kind via .into() elsewhere in production FAILS" 1 "[4]" \
-    "${good_event}" "${good_manager}" \
+    "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub fn probe() -> Kind { 1009_u16.into() }'
 
-  # (15) Check 5: the retired kind-9 constant reintroduced under a new name and
-  #      BUILT. The literal is gone, so only check 5 can see it.
+  # Check 5: a kind-9 constant under a new name, and BUILT. No literal is
+  #      left, so only check 5 can see it.
   _case "building a reserved kind through a constant FAILS" 1 "[5]" \
     "${good_event}
 pub const KIND_LEGACY_LOCATION: u16 = 9;" \
-    "${good_manager}
+    "${good_send}
 pub fn legacy() -> Kind { Kind::Custom(KIND_LEGACY_LOCATION) }"
 
-  # (16)-(19) The four ways a construction hides from a LINE-SCOPED, EXACTLY-
-  #           SPELLED grep. Each was verified to return rc=0 against the
-  #           extractor these fixtures replaced, with `Kind::Custom(9)` in the
-  #           same position as the passing control.
+  # The ways a construction hides from a LINE-SCOPED, EXACTLY-SPELLED
+  #           grep.
 
-  # (16) The typed literal Rust permits everywhere a `u16` is expected. The
-  #      header claimed this shape was modelled; it was modelled for `.into()`
-  #      only.
+  # The typed literal Rust permits everywhere a `u16` is expected.
   _case "a typed reserved literal (9u16) elsewhere in production FAILS" 1 "[4]" \
-    "${good_event}" "${good_manager}" \
+    "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub fn probe() -> Filter { Filter::new().kind(Kind::Custom(9u16)) }'
 
-  # (17) `Kind::from` is `impl From<u16> for Kind` — the pinned nostr crate's
+  # `Kind::from` is `impl From<u16> for Kind` — the pinned nostr crate's
   #      primary constructor, and `Kind::Custom`'s equal in every way that
   #      matters here.
   _case "a reserved kind via Kind::from elsewhere in production FAILS" 1 "[4]" \
-    "${good_event}" "${good_manager}" \
+    "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub fn probe() -> Kind { Kind::from(9) }'
 
-  # (18) The same constructor AT THE SEND SITE, with a decoy `Kind::Custom(
-  #      KIND_LOCATION_UPDATE)` elsewhere in the file to satisfy check 3's
-  #      presence rule. Only check 5 is left to catch it, and it must.
-  _case "the send site building the legacy kind via Kind::from FAILS" 1 "[5]" \
+  # The same constructor over a constant.
+  _case "a reserved constant built via Kind::from FAILS" 1 "[5]" \
     "${good_event}
-pub const LEGACY_KIND_LOCATION_UPDATE: u16 = 9;" \
-    'fn location_rumor(sender: PublicKey, content: String) -> UnsignedEvent {
-    nostr::EventBuilder::new(Kind::from(LEGACY_KIND_LOCATION_UPDATE), content).build(sender)
-}
+pub const KIND_LEGACY_LOCATION: u16 = 9;" \
+    "${good_send}
+fn legacy() -> Kind { Kind::from(KIND_LEGACY_LOCATION) }"
 
-fn unused_decoy() -> Kind { Kind::Custom(KIND_LOCATION_UPDATE) }'
-
-  # (19) rustfmt splits the call the moment it exceeds the width, and every
-  #      extractor here is a line-scoped grep. Same decoy, so a guard that reads
-  #      only whole lines sees a compliant file.
-  _case "a reserved literal split across lines at the send site FAILS" 1 "[4]" \
-    "${good_event}" \
-    'fn location_rumor(sender: PublicKey, content: String) -> UnsignedEvent {
+  # rustfmt splits the call the moment it exceeds the width.
+  _case "a reserved literal split across lines FAILS" 1 "[4]" \
+    "${good_event}" "${good_send}
+fn legacy(content: String) -> EventBuilder {
     nostr::EventBuilder::new(
         Kind::Custom(
             9,
         ),
         content,
     )
-    .build(sender)
-}
+}"
 
-fn unused_decoy() -> Kind { Kind::Custom(KIND_LOCATION_UPDATE) }'
-
-  # (20)-(22) Check 6: the legacy receive arm has an expiry, and the MDK pin is
-  #           it. Both directions, plus the fail-closed unreadable pin.
-
-  # (20) THE OBLIGATION. MDK moved, so every peer that can still decrypt a
-  #      kind 445 is post-cutover — and the kind-9 arm is now nothing but extra
-  #      surface on the receive gate.
-  _case "a bumped MDK rev with the legacy kind still in production FAILS" 1 "[6]" \
+  # Check 6: the gate accepts one kind.
+  _case "a legacy accepted kind in production FAILS" 1 "[6]" \
     "${good_event}
-pub const LEGACY_KIND_LOCATION_UPDATE: u16 = 9;" \
-    "${good_manager}" \
-    "${CARGO_TOML}" \
-    '[dependencies]
-marmot-session = { git = "https://github.com/marmot-protocol/mdk", rev = "0123456789abcdef0123456789abcdef01234567" }'
+pub const LEGACY_KIND_LOCATION_UPDATE: u16 = 9;" "${good_send}"
 
-  # (21) ...and the same bump with the arm deleted is exactly what this check
-  #      asks for, so it must be silent.
-  _case "a bumped MDK rev with the legacy kind deleted passes" 0 "" \
-    "${good_event}" "${good_manager}" \
-    "${CARGO_TOML}" \
-    '[dependencies]
-marmot-session = { git = "https://github.com/marmot-protocol/mdk", rev = "0123456789abcdef0123456789abcdef01234567" }'
-
-  # (22) Fail-closed: a manifest this check cannot read leaves the arm with no
-  #      expiry at all, which is the state finding 5 was filed about.
-  _case "an unreadable MDK pin FAILS" 1 "[6]" \
-    "${good_event}" "${good_manager}" \
-    "${CARGO_TOML}" \
-    '[dependencies]
-nostr = "0.44"'
-
-  # (23) FALSE-POSITIVE DIRECTION, and the shipped one: a reserved kind may be
-  #      DECLARED and compared against an inbound kind — that is the receive-only
-  #      cutover window LEGACY_KIND_LOCATION_UPDATE exists for. Only building it
-  #      is a finding.
+  # FALSE-POSITIVE DIRECTION: a reserved kind may be DECLARED and compared
+  #      against an inbound kind. Only building it is a finding.
   _case "a reserved kind constant that is only compared, never built, passes" 0 "" \
     "${good_event}
-pub const LEGACY_KIND_LOCATION_UPDATE: u16 = 9;" \
-    "${good_manager}
-fn is_location(kind: u64) -> bool { kind == u64::from(LEGACY_KIND_LOCATION_UPDATE) }"
+pub const KIND_CHAT: u16 = 9;" \
+    "${good_send}
+fn is_chat(kind: u64) -> bool { kind == u64::from(KIND_CHAT) }"
 
-  # (24) FALSE-POSITIVE DIRECTION: the kinds production legitimately builds by
+  # FALSE-POSITIVE DIRECTION: the kinds production legitimately builds by
   #      literal today (443, 445, 30443) are not reserved and must stay silent.
   _case "unreserved production literals pass" 0 "" \
-    "${good_event}" "${good_manager}" \
+    "${good_event}" "${good_send}" \
     'haven/rust_builder/src/api.rs' \
     'pub const KEY_PACKAGE_KIND: u16 = 30443;
 pub fn legacy() -> Kind { Kind::Custom(443) }
 pub fn group() -> Kind { Kind::Custom(445) }'
 
-  # (25) FALSE-POSITIVE DIRECTION: test fixtures build decoy kinds on purpose
+  # FALSE-POSITIVE DIRECTION: test fixtures build decoy kinds on purpose
   #      (giftwrap.rs builds Kind::Custom(1) to prove a non-wrap is rejected),
   #      and a `#[cfg(test)]` module is not something this app ships.
   _case "a decoy kind inside a #[cfg(test)] module passes" 0 "" \
-    "${good_event}" "${good_manager}" \
+    "${good_event}" "${good_send}" \
     'haven-core/src/nostr/giftwrap.rs' \
     '#[cfg(test)]
 mod tests {
@@ -781,15 +726,14 @@ mod tests {
     }
 }'
 
-  # (26) FALSE-POSITIVE DIRECTION: prose describing the retired kind must not be
-  #      a finding — every guard header and doc comment in this tree names it.
-  _case "a comment naming the retired kind passes" 0 "" \
-    "${good_event}" "${good_manager}" \
+  # FALSE-POSITIVE DIRECTION: prose naming a reserved kind is not a finding.
+  _case "a comment naming a reserved kind passes" 0 "" \
+    "${good_event}" "${good_send}" \
     'haven-core/src/nostr/mod.rs' \
-    '// The inner rumor was Kind::Custom(9) until 2026-08-24; see event.rs.
+    '// Kind::Custom(9) is a chat message; see event.rs.
 pub use event::KIND_LOCATION_UPDATE;'
 
-  # (27) Fail-closed: a tree with no production Rust at all.
+  # Fail-closed: a tree with no production Rust at all.
   local empty="${tmp}/empty"
   mkdir -p "${empty}"
   checked=$(( checked + 1 ))
@@ -803,17 +747,17 @@ pub use event::KIND_LOCATION_UPDATE;'
     fails=1
   fi
 
-  # (28) The reserved-set expansion is data this guard derives twice — once as
+  # The reserved-set expansion is data this guard derives twice — once as
   #      a membership test, once as a regex. They must agree, or check 2 and
   #      checks 4/5 would enforce different sets.
   checked=$(( checked + 1 ))
   local alt drift=0 n
   alt="$(reserved_alternation)"
-  for n in 1 2 5 7 9 446 449 452 1009 1200 1202 1209 1210; do
+  for n in 1 2 5 7 9 442 446 449 453 463 473 475 478 490 1009 1111 1159 1200 1202 1209 1210 4891; do
     is_reserved "${n}" || drift=1
     grep -qxE "(${alt})" <<< "${n}" || drift=1
   done
-  for n in 0 3 4 6 8 10 445 453 1008 1199 1203 1208 1211 25442 30443; do
+  for n in 0 3 4 6 8 10 443 445 464 474 479 1008 1199 1203 1208 1211 25442 30443; do
     is_reserved "${n}" && drift=1
     grep -qxE "(${alt})" <<< "${n}" && drift=1
   done
