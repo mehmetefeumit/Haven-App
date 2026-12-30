@@ -728,7 +728,6 @@ Proof, in `relay/runtime_transport.rs`:
 `an_event_with_a_fanout_row_is_refused_to_every_other_sender_while_the_row_stands`
 (`nostr/mls/host.rs`). The ten-minute case is
 MDK's: `a_refusal_since_the_bound_shows_the_device_online`,
-`a_commit_no_relay_received_rolls_back_once_another_relay_answers`,
 `an_offline_device_never_gives_up_an_unsent_commit`
 (`marmot-session/tests/session/runtime/abandon.rs`).
 
@@ -815,9 +814,11 @@ most. An acknowledgement ends it, and a new event's first send waits for
 nothing. The waits are in memory, so a restart asks once more at once. When
 every relay of the pool was lost and the network is back, every relay a stored
 event is still owed to and may still take is made due at once — in the
-foreground or a burst only, at most once a minute. A live session wakes itself
-when a relay is next due for a change or an invitation, never sooner than five
-seconds.
+foreground or a burst only, at most once a minute. A live session in the
+foreground or a burst, and in no other state, wakes itself when a relay is next
+due for a change or an invitation, never sooner than five seconds, however old
+the change is; each such call shows that relay the device's address. A confirmed
+commit's copies also keep MDK's own wait for each relay.
 
 Proof: `a_failing_relay_is_called_ten_times_in_its_first_hour_and_once_an_hour_after`,
 `a_refused_event_is_not_offered_again_before_its_relays_wait_has_passed`,
@@ -1049,14 +1050,14 @@ Proof: `the_sweep_removes_what_describes_no_staged_commit_and_tells_a_rollback`,
 (`nostr/mls/receive.rs`); `a_commit_cleared_at_open_is_retired_and_never_merged`
 (`fanout_restart_e2e.rs`). Tracker: T-KILL-WINDOW, T-STALE-FANOUT.
 
-**14. Teardown.** The session sends through a pool of its own, apart from the
-one the app publishes through. It is closed only between attempts, within 15
-seconds, and a close a pause or a stop asked for stands until the next open: a
-send that ends after a pause leaves no socket. A pause cuts no send. A stop
-ends every attempt at once: one still dialling was not sent, one written is
-possibly exposed. When the network changes with sends under way, the last
-attempt out closes the pool. The end of background sends stops a hold at its
-next call.
+**14. Teardown.** The session sends through the publish client of its own
+manager, a pool apart from the one the app publishes through. It is closed only
+between attempts, within 15 seconds, and a close a pause or a stop asked for
+stands until the next open: a send that ends after a pause leaves no socket. A
+pause cuts no send. A stop ends every attempt at once: one still dialling was
+not sent, one written is possibly exposed. When the network changes with sends
+under way, the last attempt out closes the pool. The end of background sends
+stops a hold at its next call.
 
 Proof: `the_last_attempt_out_makes_a_close_asked_for_once`,
 `a_close_asked_for_until_the_next_open_is_made_behind_every_attempt`
@@ -1111,9 +1112,13 @@ replaced, removed, unrecoverable, quarantined, colliding, being left, stalled,
 relays asking for authentication, a removal unmade, a departure due, waiting
 for the foreground, waiting for relays, acknowledged, staged without a record,
 or input unread. The durable notes say what became of a change or an
-invitation; one is written before the only other trace of what it says goes,
-and acknowledging a notice clears only what that notice showed. The removal and
-collision holds are not cleared by reading them.
+invitation. A rolled-back record found at an open, and a removal taken back from
+the queue, are kept until their note or hold is written. The other notes are
+best-effort: a write that fails, or a process that dies just before it, loses
+the note and, where the change was a removal branch selection dropped or MDK
+refused from the queue, the hold that goes with it. Acknowledging a notice
+clears only what that notice showed. The removal and collision holds are not
+cleared by reading them.
 
 Proof: `circle_recovery_names_the_worst_cause_first` (`relay/fanout.rs`);
 `a_stored_notice_drops_only_what_it_read` (`circle/storage_commit_notes.rs`);
@@ -1532,7 +1537,8 @@ about the pinned pool the policy stands beside (`docs/MDK_UPSTREAM_TRACKER.md`,
 
 Haven uses SQLCipher (encrypted SQLite) for all persistent databases. Encryption keys are stored in the system keyring:
 
-- **macOS**: Keychain
+- **iOS / macOS**: Keychain
+- **Android**: Keystore
 - **Linux**: none — Linux is not a supported platform; keyring setup returns an error
 - **Windows**: Credential Manager
 
@@ -1853,8 +1859,8 @@ will not let go, so its REQs are closed and its relays are told to close
 within about seventy seconds whether or not the stop answers drained
 (`a_stop_whose_lock_is_held_tears_down_within_its_bound`). No relay of the
 live pools retries and nothing re-dials after the stop, so a connection task
-the stop's termination reaches dials no more; a dial already in flight can
-still bring up one socket, which its own task closes at once
+the stop's termination reaches dials no more; a dial already in flight is
+dropped, and a handshake it still completes carries nothing
 (`LiveSyncCore::terminate_all_relays`; "iOS background sharing: presence only
 at publish instants (P4)"). Only a pool that answers none of the stop's
 bounded steps keeps its connections, with nothing re-dialling them, until they
@@ -1912,10 +1918,10 @@ next identity's (`no_connection_outlives_its_request`,
 `no_tls_session_outlives_its_request`; the cost is a full TLS handshake per
 request, and avatars are cached). The relay sockets cannot resume across
 identities either: each connection builds a TLS config of its own
-(`async-wsocket` 0.13.2 `native/mod.rs` `connect_direct` →
+(`async-wsocket` 0.17.0 `native/mod.rs` `client_async` →
 `tokio_tungstenite::client_async_tls`, which with no connector given builds a
 fresh rustls `ClientConfig`, and its session cache, per connection —
-`tokio-tungstenite` 0.26.2 `tls.rs` 90-128). Of what a relay can
+`tokio-tungstenite` 0.28.0 `tls.rs` 91-130). Of what a relay can
 observe or the next identity's engine is started from, two things outlive the
 logout: the mounted shell's set of circles its engine restarts re-subscribe,
 held until onboarding replaces the shell, which is the only place a login runs
@@ -1950,16 +1956,17 @@ it, enforced by a CI guard).
 
 Each wake **receives first, makes no commit, and is consent-gated**:
 
-- A wake runs the receive-only sweep (`run_catchup_all_circles`), which
-  authors no MLS state, and then, under the same consent read, carries on
-  each leave this device asked for, claiming no foreground
-  (`LeaverBackstop` → `resume_leave_driven` with `foreground: false`). That
-  carry-on may send the leave's proposal — recorded, or as the record it
-  stands under — and may end the leave on this device at its bound or once
-  this device's copy is marked removed; it makes no commit: in the mode that
-  makes none, an admin's hand-over or step-down is refused (`ForegroundOnly`)
-  and no eviction is published (one the leave's preflight stages is undone
-  in the same hold).
+- A wake runs the receive-only sweep (`run_catchup_all_circles`), which authors
+  no MLS state and seals and sends no location; it may send again, byte for
+  byte, a commit or a proposal a relay was already sent. Then, under the same
+  consent read, it carries on each leave this device asked for, claiming no
+  foreground (`LeaverBackstop` → `resume_leave_driven` with `foreground:
+  false`). That carry-on may send the leave's proposal — recorded, or as the
+  record it stands under — and may end the leave on this device at its bound or
+  once this device's copy is marked removed; it makes no commit: in the mode
+  that makes none, an admin's hand-over or step-down is refused
+  (`ForegroundOnly`) and no eviction is published (one the leave's preflight
+  stages is undone in the same hold).
 
   *Corrected 2026-08-03:* this bullet previously said the sweep takes a
   "process-global `WRITER_LOCK` via `try_acquire_background()`", yielding to any
@@ -2555,7 +2562,8 @@ epoch moved, stably, to the front.
     refetch, which could only answer `Duplicate`. MDK writes that record
     when it admits a commit to convergence, before a verdict, so recorded is
     not applied: a commit still unresolved holds the circle through the
-    engine's own send gate (`send_gated`), not through this hold. A commit
+    engine's own record of unresolved input (`has_pending_convergence_inputs`),
+    not through this hold. A commit
     buffered raw behind this device's own pending commit (until its
     resolution replays it), refused for want of room, or deferred unpeeled
     has no record and stays held. No pass that completes without it ends
@@ -2635,17 +2643,20 @@ Rule 12's "never silently drop legitimate backlog" has a second edge, and it is
 not on the intake side. Between staging a commit and resolving it the engine
 BUFFERS everything that arrives for that group, and both resolutions — the
 runtime's confirm and its rollback — end in the engine's replay. That
-replay is delivered **at most once**: the engine marks the content row processed
-in the same breath as handing it to the application, with no acknowledgement
-boundary, so every redelivery afterwards is terminal. A caller that resolved the
-ref and discarded the batch lost the peer's position permanently — no re-fetch,
-no later convergence pass and no restart brings it back. Haven therefore
-persists inside the call, before the resolution returns, and keys the write off
-each event's own group id because the engine's buffers are process-global and
-one batch can span circles. The same replay carries the next eviction in a leave
-cascade and the local user's own re-proposed leave, so a commit or proposal in
-cascade and the local user's own re-proposed leave, so a commit or proposal in
-it is recorded and driven, never dropped. A confirm that fails transiently is
+replay hands each delivery out **once in a process**: the engine marks the
+content row processed in the same breath, so a redelivery from a relay answers
+`Duplicate`. In the same transaction it keeps the delivery until Haven
+acknowledges it, and hands every unacknowledged one out again at the next open.
+Haven acknowledges only once its own record has committed
+(`nostr::mls::acknowledge_outputs`; the open's recovery is
+`CircleManager::recover_owed_outputs`;
+`an_output_whose_row_was_not_written_is_handed_back_at_the_next_open`). Haven
+therefore persists inside the call, before the resolution returns, so a peer's
+position does not wait for the next open, and keys the write off each event's
+own group id because the engine's buffers are process-global and one batch can
+span circles. The same replay carries the next eviction in a leave cascade and
+the local user's own re-proposed leave, so a commit or proposal in it is
+recorded and driven, never dropped. A confirm that fails transiently is
 asked again by the runtime in the same call, four attempts in all, and is never
 a rollback; what the failed call had already emitted is drained and folded in
 the same hold, the resync a commit cleared at an open calls for included
@@ -2675,7 +2686,8 @@ optional to record:
   The ceiling is monotonic per row (`max` of the two receipt instants) because
   the RECEIVER's clock can step back too, and a ceiling taken from the arriving
   fix alone would then discard the peer's whole stream until it recovered —
-  permanently, since the engine delivers each message at most once.
+  permanently, since the engine delivers each message once in a process, and
+  again only while Haven has not recorded it.
   So what **now holds**: an hour-ahead fix ranks at its ARRIVAL, so a fast or
   hostile clock can no longer pin a marker for the length of its skew.
   Ranking by arrival ALONE would have been wrong the other way — the
@@ -2882,7 +2894,8 @@ Rule 5 that means:
   or not, so an invitation already on its way still opens; or until its
   `not_after`, whichever comes first. A replacement that was itself superseded
   before any relay took it is kept the same way, from the acknowledgement that
-  follows; if a Welcome had consumed it, from its re-staging.
+  follows; if a Welcome had consumed it, from its re-staging. No later
+  replacement extends it.
 - **Not yet replaced:** a package, consumed or not, is kept until then, and no
   longer than its `not_after`.
 - **Swept** at the start of every hold, whatever that hold may send, with no
@@ -2912,7 +2925,8 @@ the same event once more. What stays on a relay is public and content-free.
 An account upgraded from an earlier version keeps its slot, unless its id is
 not 64 lower-case hex digits: that one is given up once, and the event left in
 it is not retracted. A package that version retained is deleted 24 hours after
-its replacement, one a Welcome had consumed at the first pass.
+its replacement, and at the first pass if a Welcome had consumed it or if its
+replacement is dated ahead of the clock.
 
 One pass runs at a time in the process, and the relay-list pass and the
 KeyPackage pass take turns. A database a migration retired has its keyring key
@@ -3064,9 +3078,9 @@ lower committer wins between two ordinary ones (`protocol-core/convergence.md`
 receiving admins' side via the REV-1 drivers, which harden the distributed
 `SelfRemove` case (see "Bounded leave-removal window under live-sync" and
 "Superseded commit during multi-admin convergence" below). The **retained
-short-poll fallback** (`liveSyncEnabled = false`) stays out of this: there the
-convergence primitive is compiled but the eager-finalize paths run — a rollback
-build reopens the same-epoch membership-race window until it is flipped back.
+short-poll fallback** (`liveSyncEnabled = false`) changes only how traffic is
+received: its changes are staged, sent and confirmed by the same path, and
+converge the same way.
 
 **The repair.** Any member may tap Repair on a circle whose delivery broke:
 a real self-update, rate-limited to one per circle per 24 h by the epoch-age
@@ -3251,7 +3265,7 @@ session installs: it delegates every operation to the real Nostr peeler but
 bounds an APPLICATION message's retention on the way through — Haven's own
 window when the group declares none or zero, capped to that window when the
 group declares longer, honoured as-is when the group declares shorter. The
-session is constructed with exactly one peeler, and the engine's send path
+session is constructed with exactly one peeler, and an application message
 reaches the wire only through its `wrap_group_message_with_metadata` — inside
 which the real peeler mints the ephemeral key, builds the tag set and signs the
 kind-445 — so there is no second handle a send path could route around it by.
@@ -4091,7 +4105,7 @@ threat model is honest:
 Since the P4 power phase, a backgrounded iPhone with background location
 sharing **on** no longer holds the live-sync engine's socket for the whole
 background window. The claim, in the only form that is true — read it with the
-eleven residuals below, every one of which is scoped against it:
+twelve residuals below, every one of which is scoped against it:
 
 > While backgrounded on iOS with sharing on, Haven opens a relay connection only
 > at its own publish *ticks*, and between them holds no standing subscription and
@@ -4162,23 +4176,20 @@ one whose dials failed before it last connected waits from 10 s again when it
 next drops, sooner than the pool's retry would have dialled it. One that
 accepts and closes at once is dialled about every 10 s.
 
-The termination therefore leaves one thing — a **dial already in flight** — a
-class of exception in its own right, alongside the foreground handback
-(residual 5) and the cold launch (residual 9), and not a detail of either.
-`InnerRelay::disconnect` fires its termination notification *before* it stores
-`Terminated`; a handshake that completes inside that window writes `Connected`
-over the pause, and the task closes that socket itself at its first poll, on
-the termination it was handed. The race is inside the pinned crate, between
-two of its adjacent statements, so the engine cannot make it impossible: at
-most one self-closing socket follows each dial in flight, and its DNS query or
-SYN may already have left the device. `terminate_all_relays` re-asserts up to
-`RELAY_TERMINATE_ROUNDS` times and, on non-convergence, warns with a **count
-only**; `run_monitor`'s radio-off watch cuts every such socket whose relay
-object the pool still holds, and `LiveSyncCore::unrequested_connections` is how
-many there were. A straggler of an object a rebuild or a re-dial had already
-taken out of the pool is not found by the watch, which looks relays up by URL
-in the current pool: it closes itself and is not counted. A non-zero count is
-the honest reading of this promise, not a contradiction of it.
+The termination therefore leaves one thing — a **dial asked for as the pause
+begins** — a class of exception in its own right, alongside the foreground
+handback (residual 5) and the cold launch (residual 9), and not a detail of
+either. A dial already in flight is not it: `client.disconnect()` ends the
+relay's attempt and writes `Idle` under one lock (`nostr-sdk` 0.45.6
+`relay/inner.rs`, `stop_connection`), so a handshake that completes afterwards
+is dropped unused and never reads `Connected` (`accept_connection`), though its
+DNS query, SYN or handshake may already have left the device. What one round
+cannot end is a dial asked for after it. `terminate_all_relays` therefore
+re-asserts up to `RELAY_TERMINATE_ROUNDS` times and, on non-convergence, warns
+with a **count only**; `run_monitor`'s radio-off watch cuts every socket that
+comes up in the pools after that, and `LiveSyncCore::unrequested_connections`
+is how many there were. A non-zero count is the honest reading of this promise,
+not a contradiction of it.
 
 A pause that has nothing to send runs that same teardown on its own, so the gap
 before the first burst is covered too. The three **relay-contacting** Dart
@@ -4214,7 +4225,7 @@ accepted decision (OD4-b) currently blocked on a separate defect. At the shipped
 value of that constant the inference stands, and it is accepted here rather than
 mitigated.
 
-Eleven residuals, none of them optional:
+Twelve residuals, none of them optional:
 
 1. **72–168 s is the stationary cadence, not a ceiling, and the motion trigger
    publishes outside the burst plane.** A movement-driven publish goes out
