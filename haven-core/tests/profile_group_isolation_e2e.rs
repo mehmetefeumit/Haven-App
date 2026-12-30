@@ -19,9 +19,7 @@ use haven_core::profile::{
 };
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use nostr::prelude::{Keys, Metadata, PublicKey};
-use nostr_sdk::local_relay::{
-    LocalRelay, MockRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
-};
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42, MockRelay};
 use nostr_sdk::prelude::Client;
 
 const NOW: i64 = 1_700_000_000;
@@ -130,12 +128,11 @@ fn published_kind0_carries_no_group_identifier() {
         .expect("build kind-0");
     assert!(
         event.tags.is_empty(),
-        "a Haven kind-0 carries no tags (no `h`/group id): {:?}",
-        event.tags
+        "a Haven kind-0 carries no tags (no `h`/group id)"
     );
     let json = event.as_json().to_lowercase();
-    assert!(!json.contains("\"h\""), "no #h tag: {json}");
-    assert!(!json.contains("group"), "no group identifier: {json}");
+    assert!(!json.contains("\"h\""), "no #h tag");
+    assert!(!json.contains("group"), "no group identifier");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -143,9 +140,9 @@ async fn fetch_never_answers_nip42_auth() {
     let _ = allow_ws_loopback_for_test();
 
     // A relay that requires NIP-42 AUTH to READ (writes stay open).
-    let relay = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Read,
-    }));
+    let relay = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::read())
+        .build();
     relay.run().await.expect("auth relay runs");
     let url = relay.url().await.to_string();
 

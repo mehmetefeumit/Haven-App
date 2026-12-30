@@ -23,7 +23,7 @@ use haven_core::profile::{
 };
 use haven_core::relay::RelayManager;
 use nostr::prelude::{Keys, Metadata};
-use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
+use nostr_sdk::local_relay::LocalRelay;
 
 /// Fixed salt — assignment must never depend on a random draw, or a failure
 /// would be irreproducible.
@@ -45,9 +45,9 @@ async fn author_on_a_dead_rank1_relay_resolves_from_rank2_in_the_same_cycle() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
 
     // A minimum-size pool: one dead relay and two live in-process ones.
-    let live_a = LocalRelay::new(RelayBuilder::default());
+    let live_a = LocalRelay::new();
     live_a.run().await.expect("local relay a runs");
-    let live_b = LocalRelay::new(RelayBuilder::default());
+    let live_b = LocalRelay::new();
     live_b.run().await.expect("local relay b runs");
     let dead = dead_relay_url();
     let pool = vec![
