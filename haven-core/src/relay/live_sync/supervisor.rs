@@ -324,10 +324,10 @@ pub fn extract_group_id_hex(event: &Event) -> Option<String> {
 /// of the subscription filter, and the ONLY one the engine has.
 ///
 /// The engine `Client` deliberately does not enable nostr-sdk's
-/// `verify_subscriptions` (see [`super::session`] for why: it drops the first
-/// stored events of every fresh REQ), so a relay's answer is held to the filter
-/// it was given HERE instead — before any decrypt or peel, and without a race,
-/// because the router context is registered before the REQ goes out.
+/// `verify_subscriptions` (see [`super::session`] for why: it drops an event
+/// silently, while the REQ's `EOSE` still anchors the cursor), so a relay's
+/// answer is held to the filter it was given HERE instead — before any decrypt
+/// or peel, against a router context registered before the REQ goes out.
 ///
 /// Only the IDENTITY dimensions of each filter are re-checked, never `since`.
 /// The floor bounds how MUCH a relay sends, not what it is allowed to say: an
@@ -1779,8 +1779,9 @@ mod supervisor_isolation_tests {
 
     /// The worker is the ONLY thing holding a relay to the filter its REQ was
     /// issued with — the engine `Client` runs without nostr-sdk's
-    /// `verify_subscriptions`, because that check drops the first stored events
-    /// of every fresh REQ (see `session::build_engine_client`).
+    /// `verify_subscriptions`, because that check drops an event silently while
+    /// the REQ's `EOSE` still anchors the cursor (see
+    /// `session::build_engine_client`).
     ///
     /// So: feed one live inbox subscription three events in order — a gift wrap
     /// routed at a STRANGER's `#p`, a `kind:445` (wrong kind for this plane) and

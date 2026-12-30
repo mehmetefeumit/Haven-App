@@ -137,9 +137,7 @@ pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 /// call still returns `Ok`, or is only queued and the relay left out of the
 /// REQ's coverage. This is a BOUNDED WAIT on each relay's own
 /// `wait_for_connection` (the client's would dial first), which RETURNS EARLY
-/// as soon as the relays connect. It bounds a wait, NEVER the subscribe call itself — a bound on
-/// the `verify_subscriptions` cold subscribe previously regressed engine start
-/// (run b7dba45) — so it cannot reintroduce that regression.
+/// as soon as the relays connect. It bounds a wait, NEVER the subscribe call itself.
 ///
 /// Sized to the transport `CONNECTION_TIMEOUT` (5 s, `relay::manager`): enough
 /// for a cold WebSocket handshake on a slow CI emulator. On the happy path

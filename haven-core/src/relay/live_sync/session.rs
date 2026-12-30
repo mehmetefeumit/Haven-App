@@ -743,9 +743,7 @@ impl SubscribeCtx<'_> {
     /// of leaving a half-started engine with an orphaned circle.
     ///
     /// It bounds a WAIT ([`wait_connected`], which returns early on connect),
-    /// never the subscribe call itself — a bound on the `verify_subscriptions`
-    /// cold subscribe previously regressed engine start (run b7dba45) — so it does
-    /// not reintroduce that regression.
+    /// never the subscribe call itself.
     #[cfg(test)]
     async fn subscribe_bucket(
         &self,
