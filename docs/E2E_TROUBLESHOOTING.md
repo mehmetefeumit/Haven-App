@@ -1169,7 +1169,7 @@ the iOS lanes, the runner's own choice elsewhere):
   fix is the print — a `logAliasHandle(LogAliasClass.relay, …)` or no URL at
   all — never a second exemption. One shape the TOOLCHAIN adds on its own is
   narrowly exempt: on a `rust-test` sink, **S2 and S6 only** are skipped on a
-  `Compiling|Checking|Downloaded <crate> v<semver> [(<source>)]` line
+  `Compiling|Checking|Downloaded <crate> v<triple>[-rc.<n>] [(<source>)]` line
   (`policy.toml`'s `cargo_status = "exempt"`), because a cold coloured run
   prints the public pinned git revision of every git dependency and the name of
   every crate before a test starts. Everything else about that line is still
