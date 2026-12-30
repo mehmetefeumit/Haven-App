@@ -3584,6 +3584,20 @@ mod tests {
         }
     }
 
+    /// A pass can fold another circle's notes; what it says it told is of the
+    /// circle asked about alone, and by the note asked about alone.
+    #[test]
+    fn a_pass_told_only_the_circle_its_note_names() {
+        let (one, other) = (GroupId::new(vec![1; 32]), GroupId::new(vec![2; 32]));
+        let pass = Pass {
+            invites_told: vec![(one.clone(), ChangeNote::ReinviteOwed)],
+            ..Pass::default()
+        };
+        assert!(pass.told(&one, ChangeNote::ReinviteOwed));
+        assert!(!pass.told(&other, ChangeNote::ReinviteOwed));
+        assert!(!pass.told(&one, ChangeNote::WelcomeTooLarge));
+    }
+
     #[test]
     fn each_cause_alone_is_the_one_named() {
         let base = nothing_holds();

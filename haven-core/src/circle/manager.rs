@@ -16163,6 +16163,80 @@ mod receive_tests {
         assert_eq!(joined.circle.mls_group_id, group);
     }
 
+    /// The invitation kept while this device's own change was unresolved is
+    /// joined however that change ended: rolled back, confirmed and followed
+    /// by more until the copy is past the invitation's epoch, or confirmed
+    /// and the removal that came before the invitation then applied.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_invitation_is_joined_however_this_devices_own_change_ended() {
+        use cgka_traits::storage::GroupStorage as _;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            RolledBack,
+            PastTheInvitation,
+            RemovalRead,
+        }
+        for end in [End::RolledBack, End::PastTheInvitation, End::RemovalRead] {
+            let (alice, bob, relay, group) = pair().await;
+            let (removal, wrap) = invited_again(&alice, &relay, &group, &bob).await;
+            handed(&bob, &wrap).await;
+            let before = epoch_of(&bob, &group);
+            // Never sent, while the relay cannot be reached: it holds nothing.
+            let (reachable, reached) = tokio::sync::watch::channel(end != End::RolledBack);
+            relay.hold_dials(reached);
+            unresolved_change(&bob, &relay, &group).await;
+            let waits = bob.manager.accept_invitation(&wrap.id).await;
+            assert!(
+                matches!(waits, Err(CircleError::OwnChangeUnresolved)),
+                "{end:?}"
+            );
+
+            match end {
+                End::RolledBack => {
+                    reachable.send_replace(true);
+                    relay.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
+                    resolves(&bob, &group).await;
+                    assert_eq!(epoch_of(&bob, &group), before, "premise: rolled back");
+                }
+                End::PastTheInvitation => {
+                    resolves(&bob, &group).await;
+                    for _ in 0..3 {
+                        settles_a_commit_of(&alice, &bob, &relay, &group).await;
+                    }
+                    assert!(
+                        epoch_of(&bob, &group) > epoch_of(&alice, &group),
+                        "premise: past the invitation"
+                    );
+                }
+                End::RemovalRead => {
+                    resolves(&bob, &group).await;
+                    let _read = takes_in(&bob, &group, &removal).await;
+                    let store = bob.manager.host().store();
+                    assert!(
+                        store.get_group(&group).expect("the record").removed,
+                        "premise: the removal is applied"
+                    );
+                }
+            }
+
+            let again = bob.manager.accept_invitation(&wrap.id).await;
+            let joined = match again {
+                Err(CircleError::RejoinConfirmationRequired) => confirmed(&bob, &wrap).await,
+                other => other,
+            };
+            assert_eq!(
+                joined.map(|joined| joined.circle.mls_group_id).ok(),
+                Some(group.clone()),
+                "{end:?}"
+            );
+            assert_eq!(
+                epoch_of(&bob, &group),
+                epoch_of(&alice, &group),
+                "{end:?}: the invitation's own copy"
+            );
+        }
+    }
+
     /// The same for the confirmation of a replacement already offered.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_confirmation_behind_an_unresolved_change_is_told_so_and_goes_on_after_it() {
@@ -16278,20 +16352,26 @@ mod receive_tests {
             inbox.iter().map(|relay| endpoint(relay)).collect(),
         );
         let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
-        let mut rx = alice
+        let made_at = owed_wraps(&alice)
+            .await
+            .first()
+            .map_or_else(|| alice.wall.now().0, |(_, stamp)| *stamp);
+        (alice, bob, relay, group, made_at)
+    }
+
+    /// The invitations' wraps MDK still owes, each with its stamp.
+    async fn owed_wraps(device: &Device) -> Vec<(cgka_traits::MessageId, u64)> {
+        let mut rx = device
             .manager
             .host()
             .receive(DriveMode::FinishOnly)
             .await
             .expect("a hold");
-        let owed = rx
-            .local(None, |rt| rt.outstanding_welcome_deliveries())
-            .unwrap_or_else(|_| panic!("what is owed is read"));
-        drop(rx);
-        let made_at = owed
-            .first()
-            .map_or_else(|| alice.wall.now().0, |(_, wrap)| wrap.timestamp.0);
-        (alice, bob, relay, group, made_at)
+        rx.local(None, |rt| rt.outstanding_welcome_deliveries())
+            .unwrap_or_else(|_| panic!("what is owed is read"))
+            .into_iter()
+            .map(|(_, wrap)| (wrap.id, wrap.timestamp.0))
+            .collect()
     }
 
     /// Whether `device` still tells `group` that an invitation was not sent.
@@ -16430,6 +16510,83 @@ mod receive_tests {
         driven(&alice, NOW_MS).await;
 
         assert!(!told_unsent(&alice, &group));
+    }
+
+    /// Nor when MDK still owes it, its mark that it was delivered not having
+    /// been stored, and the app is next woken by a hold that may send nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_a_relay_took_is_not_told_when_mdk_still_owes_it() {
+        use cgka_traits::storage::MessageStorage as _;
+        let took = ScriptedRelay::start();
+        let (alice, _bob, _relay, group, _now) = unsent_invitation(&[&took]).await;
+        let wrap = wraps(&took).pop().expect("premise: taken");
+        alice
+            .manager
+            .host()
+            .store()
+            .update_message_state(
+                &cgka_traits::MessageId::new(wrap.id.to_bytes().to_vec()),
+                cgka_traits::message::MessageState::Sent,
+            )
+            .expect("owed again");
+        assert_eq!(owed_wraps(&alice).await.len(), 1, "premise: still owed");
+
+        alice.to(wrap.created_at.as_secs() + WELCOME_LIFE_SECS + 1);
+        driven_unseen(&alice).await;
+
+        assert!(!told_unsent(&alice, &group));
+    }
+
+    /// Of two invitations made at different times, a circle is told of each at
+    /// its own end: the older one's says nothing of the one still sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_invitation_of_a_circle_is_told_of_at_its_own_end() {
+        use cgka_traits::message::StoredMessagePayload;
+        use cgka_traits::storage::MessageStorage as _;
+        let inbox = ScriptedRelay::start();
+        inbox.on_publish(|_| Verdict::HangUp);
+        let (alice, _bob, _relay, group, first) = unsent_invitation(&[&inbox]).await;
+        let (older, _) = owed_wraps(&alice).await.remove(0);
+        let carol = device();
+        let invitee = (carol.id(), package_of(&carol).await, vec![endpoint(&inbox)]);
+        let _made = alice
+            .manager
+            .add_with(&group, vec![invitee])
+            .await
+            .expect("invited");
+        // MDK draws a stamp at random over two days: the second is set apart.
+        let second = first + 24 * 3_600;
+        let owed = owed_wraps(&alice).await;
+        assert_eq!(owed.len(), 2, "premise: both owed");
+        let (newer, _) = owed
+            .into_iter()
+            .find(|(id, _)| *id != older)
+            .expect("the second");
+        let store = alice.manager.host().store();
+        let mut row = store.get_message(&newer).expect("its row");
+        let mut stored = StoredMessagePayload::decode(&row.payload).expect("its Welcome");
+        let StoredMessagePayload::OutboundWelcome { message, .. } = &mut stored else {
+            panic!("premise: a Welcome owed")
+        };
+        message.timestamp = cgka_traits::Timestamp(second);
+        row.payload = stored.encode().expect("encoded");
+        store.put_message(&row).expect("stored");
+        let mut stamps: Vec<u64> = owed_wraps(&alice)
+            .await
+            .into_iter()
+            .map(|(_, stamp)| stamp)
+            .collect();
+        stamps.sort_unstable();
+        assert_eq!(stamps, [first, second], "premise: of different ages");
+
+        for (which, stamp) in [("older", first), ("newer", second)] {
+            alice.to(stamp + WELCOME_LIFE_SECS + 1);
+            driven_unseen(&alice).await;
+            assert!(told_unsent(&alice, &group), "{which}");
+            let notes = alice.manager.host().notes();
+            let notice = notes.notice(&group);
+            assert!(notes.acknowledge(&group, &notice), "premise: shown");
+        }
     }
 
     /// An invitee who joined on an invitation whose acknowledgement was lost
