@@ -34,8 +34,13 @@ use std::time::{Duration, Instant};
 use haven_core::circle::{
     circle_names_preview, CircleManager, CircleNamesPreview, CircleStorage, CIRCLES_DB_FILENAME,
 };
-use haven_core::nostr::mls::storage::openmls_group_keys_for_test;
+
+use haven_core::nostr::mls::storage::{
+    mark_group_removed_for_test, openmls_group_keys_for_test, set_group_unrecoverable_for_test,
+};
+use haven_core::nostr::mls::types::GroupId;
 use haven_core::nostr::mls::{SessionHost, StorageConfig};
+use haven_core::nostr::NostrError;
 use haven_core::sqlcipher_init;
 use haven_core::tiles::TileCacheStorage;
 use nostr::prelude::Keys;
@@ -90,7 +95,9 @@ const EVERY_OPENER: &[Opener] = &[
     Opener {
         name: "the circle manager",
         laid_down_by: None,
-        open: |dir| CircleManager::new(dir, &Keys::generate(), Some(RAW_KEY)).is_ok(),
+        open: |dir| {
+            CircleManager::new(dir, &Keys::generate(), Some(RAW_KEY), Arc::default()).is_ok()
+        },
         opens: true,
     },
     Opener {
@@ -170,6 +177,32 @@ const EVERY_OPENER: &[Opener] = &[
         open: |_| StorageConfig::in_memory_storage().is_ok(),
         opens: true,
     },
+    // The two that open MDK's own store to write one group's record.
+    Opener {
+        name: "a write of a group's halted flag (test-utils)",
+        laid_down_by: Some("the session, under the test key"),
+        open: |dir| {
+            let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+            let db = StorageConfig::new(dir).database_path();
+            opened_and_found_no_group(set_group_unrecoverable_for_test(
+                &db,
+                &key,
+                &no_group(),
+                true,
+            ))
+        },
+        opens: true,
+    },
+    Opener {
+        name: "a write of a group's removed flag (test-utils)",
+        laid_down_by: Some("the session, under the test key"),
+        open: |dir| {
+            let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+            let db = StorageConfig::new(dir).database_path();
+            opened_and_found_no_group(mark_group_removed_for_test(&db, &key, &no_group()))
+        },
+        opens: true,
+    },
     // `open_tamper_connection`, which every `*_for_test` reader and fault shares.
     Opener {
         name: "a raw read of the MLS store (test-utils)",
@@ -181,6 +214,16 @@ const EVERY_OPENER: &[Opener] = &[
         opens: true,
     },
 ];
+
+/// A group the store just laid down does not hold.
+fn no_group() -> GroupId {
+    GroupId::new(vec![0; 16])
+}
+
+/// Whether a write to [`no_group`] got past its open and stopped at the read.
+fn opened_and_found_no_group(written: Result<(), NostrError>) -> bool {
+    matches!(written, Err(NostrError::StorageError(step)) if step.contains("read the group"))
+}
 
 #[test]
 fn every_opener_passes_the_gate_before_it_opens() {
