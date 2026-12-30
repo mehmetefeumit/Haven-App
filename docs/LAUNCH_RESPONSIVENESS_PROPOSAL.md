@@ -1,5 +1,10 @@
 # Launch responsiveness: findings and proposal
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 Status: implemented in part; section 12 records what was built, what was
 not, and where the build departs from the proposal. Sections 1 to 11 are
 the investigation at commit `f2f84bd` and the proposal as reviewed, left as
