@@ -1443,6 +1443,15 @@ mod mls_dependent_tests {
         assert!((decoded.longitude - lon).abs() < 1e-9);
     }
 
+    /// Whether `receiver`, handed `event`, reads a location.
+    async fn reads_a_location(receiver: &CircleManager, event: &Event) -> bool {
+        receiver.ingest_for_test(event).await.is_ok_and(|results| {
+            results
+                .iter()
+                .any(|r| matches!(r, LocationMessageResult::Location { .. }))
+        })
+    }
+
     fn member_hex_set(manager: &CircleManager, group_id: &GroupId) -> Vec<String> {
         let mut v: Vec<String> = manager
             .get_members(group_id)
@@ -2017,35 +2026,60 @@ mod mls_dependent_tests {
             "removing a member MUST advance the epoch (forward-secrecy boundary)"
         );
 
-        // Charlie applies the removal commit and converges to the new epoch.
-        live_plane_takes_in(&c.charlie_manager, &c.group_id, &removal).await;
+        // Alice encrypts a FRESH location at the new epoch.
+        let post = encrypt_location_event(&c.alice_manager, &c.group_id, 41.0, -71.0).await;
+
+        // (1) The evicted Bob MUST NOT recover plaintext — any non-Location
+        //     outcome (empty/Stale/error) is the correct secure result. First
+        //     on the keys he was left with: once he has taken the removal in,
+        //     his copy refuses everything, whatever key it was sealed under.
+        assert!(
+            !reads_a_location(&c.bob_manager, &post).await,
+            "FORWARD SECRECY VIOLATION: removed member decrypted a post-removal location"
+        );
+        // Then as he takes the removal in, which tries again what he could not
+        // read, and once more after it.
+        let told = live_plane_takes_in(&c.bob_manager, &c.group_id, &removal).await;
+        assert!(
+            !told
+                .iter()
+                .any(|event| matches!(event, LiveSyncEvent::Location { .. })),
+            "FORWARD SECRECY VIOLATION: the removal gave its member a post-removal location"
+        );
+        assert!(
+            !reads_a_location(&c.bob_manager, &post).await,
+            "FORWARD SECRECY VIOLATION: removed member decrypted a post-removal location"
+        );
+
+        // (2) Charlie (remaining), through the same steps, does read it — so
+        //     Bob's could have failed — and converges to the new epoch.
+        assert!(
+            !reads_a_location(&c.charlie_manager, &post).await,
+            "premise: nobody reads the new epoch before taking the removal in"
+        );
+        let told = live_plane_takes_in(&c.charlie_manager, &c.group_id, &removal).await;
+        let read = told
+            .iter()
+            .find_map(|event| match event {
+                LiveSyncEvent::Location {
+                    sender_pubkey,
+                    content,
+                    ..
+                } => Some((sender_pubkey, content)),
+                _ => None,
+            })
+            .expect("the removal gives a remaining member the post-removal location");
+        assert!(*read.0 == c.alice_keys.public_key().to_hex());
+        let decoded = haven_core::location::LocationMessage::from_string(read.1).expect("parse");
+        assert!((decoded.latitude - 41.0).abs() < 1e-9);
+        assert!((decoded.longitude + 71.0).abs() < 1e-9);
         assert_eq!(
             c.charlie_manager.group_epoch(&c.group_id).unwrap(),
             epoch_after,
             "Charlie must converge to Alice's post-removal epoch"
         );
-
-        // Bob takes it in too: what stops him below is the eviction, not a
-        // commit he never saw.
-        live_plane_takes_in(&c.bob_manager, &c.group_id, &removal).await;
-
-        // Alice encrypts a FRESH location at the new epoch.
-        let post = encrypt_location_event(&c.alice_manager, &c.group_id, 41.0, -71.0).await;
-
-        // (1) The evicted Bob MUST NOT recover plaintext — any non-Location
-        //     outcome (empty/Stale/error) is the correct secure result.
-        let bob_results = c.bob_manager.ingest_for_test(&post).await;
-        if let Ok(results) = &bob_results {
-            assert!(
-                !results
-                    .iter()
-                    .any(|r| matches!(r, LocationMessageResult::Location { .. })),
-                "FORWARD SECRECY VIOLATION: removed member decrypted a post-removal location"
-            );
-        }
-
-        // (2) Charlie (remaining) still decrypts at the new epoch.
-        assert_decrypts_to_location(&c.charlie_manager, &post, &c.alice_keys, 41.0, -71.0).await;
+        let next = encrypt_location_event(&c.alice_manager, &c.group_id, 42.0, -72.0).await;
+        assert_decrypts_to_location(&c.charlie_manager, &next, &c.alice_keys, 42.0, -72.0).await;
 
         // (3) Alice's roster: no Bob, still Charlie.
         let alice_members = member_hex_set(&c.alice_manager, &c.group_id);
