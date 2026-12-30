@@ -28,32 +28,22 @@
 # # Why `verify_subscriptions` stays off (checks 1 and 2)
 #
 # nostr-sdk's `verify_subscriptions` re-checks every inbound EVENT against the
-# filter registered for its subscription id — but `Relay::subscribe_long_lived`
-# (nostr-relay-pool 0.44.3) SENDS the REQ and only THEN registers that filter.
-# An event the relay replays inside that window finds no registered
-# subscription and is discarded with `SubscriptionNotFound`, silently: no
-# error reaches any caller, no notification is emitted, and nothing in the
-# engine can tell the difference between "the relay had nothing" and "the pool
-# threw away what it sent". The matching EOSE is NOT subject to the check, so
-# it still lands and still anchors the sync cursor to the REQ's open time —
-# past the events that were just dropped. The generation never comes back for
-# them; only the next REQ's lookback does. On the inbox plane that is a
-# gift-wrapped invitation (kind 1059) that does not arrive until the next
-# session.
-#
-# The window is a task-scheduling gap, so it widens exactly when the device is
-# busy and the relay answers quickly. It made
-# `inbox_cursor_poisoning_e2e::a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_clock`
-# flaky in CI (runs 31216078806, 31555665220) and is reproducible locally by
-# pinning that target to two cores.
+# filter registered for its subscription id, and drops one that finds no
+# subscription there or does not match (nostr-sdk 0.45.6 `relay/inner.rs`,
+# above the event's expiry check): no error reaches any caller and no
+# notification is emitted, so nothing in the engine can tell "the relay had
+# nothing" from "the pool threw away what it sent". The matching EOSE is NOT
+# subject to the check, so it still lands and still anchors the sync cursor to
+# the REQ's open time — past the events that were just dropped. The generation
+# never comes back for them; only the next REQ's lookback does. On the inbox
+# plane that is a gift-wrapped invitation (kind 1059) that does not arrive
+# until the next session.
 #
 # Nothing is given up by leaving the option off: the same identity dimensions
 # of each plane's filter are re-checked in
-# `live_sync::supervisor::plane_wants_event`, where the router context is
-# registered BEFORE the REQ goes out and no such window exists. Re-enabling
-# the option would restore the silent drop while adding nothing — hence this
-# guard, which no test can replace: the drop is probabilistic, so a build with
-# it re-enabled still passes the suite most of the time.
+# `live_sync::supervisor::plane_wants_event`, in Haven's own code, where the
+# router context is registered BEFORE the REQ goes out. Turning the option on
+# would put a silent drop in front of that and add nothing.
 #
 # Pure-grep gate (no Rust toolchain) so it runs fast and independently.
 #
@@ -63,9 +53,9 @@
 #      haven/rust_builder/src, and neither does `ban_relay_on_mismatch(true)`,
 #      which runs the same filter re-check (`nostr-sdk` 0.45.6
 #      `relay/inner.rs:1579`).
-#   2. The engine client builder still pins that option OFF explicitly, so
-#      deleting the line (and inheriting a future upstream default of `true`)
-#      is caught too.
+#   2. `session.rs` still says that option is OFF, in the test that holds
+#      `live_relay_options()` to it, so an upstream default of `true` is
+#      caught too.
 #   3. `manager.rs` defines `fn publish_relay_options`, and its BODY still
 #      carries `.ping(false)`, `.reconnect(false)` and
 #      `.sleep_when_idle(SleepWhenIdle::Enabled { .. })`, each set once.
@@ -104,7 +94,7 @@
 #     later, on someone else's phone.
 #   * `client.shutdown()` EMPTIES the pool (`force_remove_all_relays`), so the
 #     next burst's subscribe fails with the opaque `no relays`. `disconnect()`
-#     leaves the relays `Terminated` with their registrations intact, which is
+#     leaves the relays `Idle` with their registrations intact, which is
 #     what the next burst re-opens. Again both compile.
 #   * a standing REQ opened from the burst entry point is the whole regression:
 #     P4 exists to remove the standing subscription between publish ticks, and a
@@ -121,15 +111,14 @@
 #
 # # Why the disconnect is pinned THROUGH `terminate_all_relays`
 #
-# The pause no longer disconnects inline. `nostr-relay-pool`'s
-# `InnerRelay::disconnect` wakes the connection task BEFORE it stores
-# `Terminated`, so a dial already in flight whose handshake completes inside
-# that gap writes `Connected` over the pause, and the relay reads up until its
-# task closes that socket on the termination it was handed. (No task retries:
-# check 13 holds the live pools to `reconnect(false)`.) A pause that
-# disconnects and returns has therefore not proved its own post-condition. So
-# the pause calls `terminate_all_relays()`, which disconnects, yields, re-reads
-# and re-asserts up to a bounded number of rounds.
+# The pause does not disconnect inline. nostr-sdk's `disconnect` ends the
+# attempt in flight and writes `Idle` under the relay's connection lock
+# (`relay/inner.rs` `stop_connection`), so no handshake of that attempt can
+# write `Connected` over it. What one round cannot end is a dial asked for
+# after it: a re-dial that read the session live just before the pause. A pause
+# that disconnects and returns has therefore not proved its own
+# post-condition. So the pause calls `terminate_all_relays()`, which
+# disconnects, yields, re-reads and re-asserts up to a bounded number of rounds.
 #
 # Accepting EITHER token in the pause body would have been the cheap fix, and it
 # is the wrong one: it pins a NAME. A future `terminate_all_relays` that logs
@@ -145,12 +134,12 @@
 #     where the next burst still needs those registrations.
 #   * it RE-READS relay status after disconnecting (`unterminated_relay_count()`,
 #     or an inline `.status()` if that count is ever folded in) and re-asserts in
-#     a loop. A helper that disconnects once and returns is the pre-fix
-#     behaviour under a new name, and the loop plus the re-read are the only
+#     a loop. A helper that disconnects once and returns proves
+#     nothing about the pool, and the loop plus the re-read are the only
 #     things that tell the two apart in text: without the read there is nothing
 #     to judge convergence by, and without the loop a relay that still reads
 #     up after one round is never terminated again: `disconnect()` early-returns
-#     only on an already-terminal status, so the next round reaches it.
+#     only on a status already `Idle` or terminal, so the next round reaches it.
 #   * it holds NO TIMER: no `sleep(`, `sleep_until(`, `timeout(`, `timeout_at(`
 #     or `Duration::`. This runs after the pause's deliberately uncapped Rule-13
 #     publish-gauge wait, so the helper's own doc states the invariant as "it
@@ -169,10 +158,10 @@
 # nothing.
 #   6. `haven/rust_builder/src/api.rs` makes no `.add_relay(` call except the
 #      marked e2e helper (its own throwaway client, not the publish pool).
-#   7. `manager.rs` opens no standing REQ: EVERY `subscribe` spelling
-#      nostr-sdk 0.44.1 / nostr-relay-pool 0.44.3 expose (`subscribe`,
-#      `subscribe_to`, `subscribe_with_id`, `subscribe_with_id_to`,
-#      `subscribe_targeted`, on `Client`, `RelayPool` and `Relay` alike) is
+#   7. `manager.rs` opens no standing REQ: `subscribe`, the one
+#      spelling nostr-sdk 0.45.6 exposes, on `Client` and `Relay` alike, and
+#      with it `subscribe_to`, `subscribe_with_id`, `subscribe_with_id_to` and
+#      `subscribe_targeted`, is
 #      rejected unless it is declared auto-closing. A subscription registered
 #      on the publish pool would keep the now ping-less socket from ever
 #      sleeping AND re-create the C3 silent-drop class on the one pool that has
@@ -228,15 +217,13 @@
 #
 # # Why check 7 reads every spelling, and how the one legitimate call is told apart
 #
-# Grepping only `subscribe_to(` / `subscribe_with_id_to(` left four spellings
-# open, and each of them registers exactly the same standing REQ: `Client::
-# subscribe` / `subscribe_with_id` take `Option<SubscribeAutoCloseOptions>` and
-# a `None` there IS the long-lived form, `RelayPool::subscribe_targeted` fans
-# one out per relay, and `Relay::subscribe` does it on a single socket.
+# nostr-sdk's `subscribe`, on a `Client` or on one `Relay`, registers a standing
+# REQ unless its builder is told `close_on(..)`. The four longer spellings are
+# refused with it: a pool that offers the same call by one of them is read too.
 #
-# But the same names are ALSO how an auto-closing REQ is issued, and this file
+# But the same name is ALSO how an auto-closing REQ is issued, and this file
 # makes exactly one: `read_one_relays_answer`'s per-relay page, whose
-# `SubscribeOptions` carry `close_on(ExitOnEOSE)` so the pool never records it
+# builder is handed `close_on` with `ExitOnEOSE`, so the pool never records it
 # in the long-lived map. The distinguishing argument is a variable, not a
 # literal, so no amount of call-text reading can see it — the call declares
 # itself instead, with an `// auto-closing REQ` marker on its own line or in the
@@ -410,7 +397,7 @@ check_no_verify_subscriptions_enabled() { # <dir>...
   enabled="$(grep -rnE '(verify_subscriptions|ban_relay_on_mismatch)[[:space:]]*\([[:space:]]*true[[:space:]]*\)' "$@" 2>/dev/null)"
   if [[ -n "${enabled}" ]]; then
     printf '%s\n' "${enabled}" >&2
-    lfail "(1) verify_subscriptions(true) — or ban_relay_on_mismatch(true), which runs the same filter re-check — drops the stored events a REQ replays before nostr-relay-pool registers that REQ's filter — silently, while the EOSE still advances the cursor past them. The filter is re-checked in live_sync::supervisor::plane_wants_event instead."
+    lfail "(1) verify_subscriptions(true) — or ban_relay_on_mismatch(true), which runs the same filter re-check — makes nostr-sdk drop an event its registered filter does not match silently, while the EOSE still advances the cursor past it. The filter is re-checked in live_sync::supervisor::plane_wants_event instead."
   fi
   return "$_lf"
 }
@@ -424,7 +411,7 @@ check_engine_pool_options() { # <session.rs>
   _lf=0
 
   if ! grep -qE 'verify_subscriptions[[:space:]]*\([[:space:]]*false[[:space:]]*\)' "${session}"; then
-    lfail "(2) $(basename "${session}") no longer pins verify_subscriptions(false) on the engine client — the engine must not inherit the SDK default for an option that silently drops a REQ's first stored events"
+    lfail "(2) $(basename "${session}") no longer pins verify_subscriptions(false) on the engine client — the engine must not inherit the SDK default for an option that drops events silently"
   fi
 
   # Read the comment-stripped view: two comments in this file name
@@ -467,10 +454,10 @@ check_engine_pool_options() { # <session.rs>
       lfail "(8) pause_subscriptions() calls a forget_* on an anchor. forget DROPS the generation's un-applied hold-back, so the next burst's EOSE advances the cursor past an event this device could not apply and no plane ever re-requests it (Security Rule 12). Use note_delivery_gap, which suppresses the advance and KEEPS the hold-back."
     fi
     if [[ "${pause}" != *"terminate_all_relays("* ]]; then
-      lfail "(8) pause_subscriptions() no longer calls terminate_all_relays(). That call IS the radio off: without it the sockets stay open between publish ticks — the 55 s pinger keeps waking the radio and the pause saves nothing. A bare client.disconnect() is not a substitute; a dial in flight whose handshake completes before the crate stores Terminated reads up over the pause (see terminate_all_relays' own doc)."
+      lfail "(8) pause_subscriptions() no longer calls terminate_all_relays(). That call IS the radio off: without it the sockets stay open between publish ticks — the 55 s pinger keeps waking the radio and the pause saves nothing. A bare client.disconnect() is not a substitute: a re-dial that read the session live just before the pause can bring a socket up after it (see terminate_all_relays' own doc)."
     fi
     if [[ "${pause}" == *"client.shutdown()"* ]]; then
-      lfail "(8) pause_subscriptions() calls client.shutdown(). shutdown EMPTIES the relay pool (force_remove_all_relays), so the next burst's subscribe fails with the opaque 'no relays'. A pause must disconnect() — Terminated, registrations intact — never shut down."
+      lfail "(8) pause_subscriptions() calls client.shutdown(). shutdown EMPTIES the relay pool (force_remove_all_relays), so the next burst's subscribe fails with the opaque 'no relays'. A pause must disconnect() — Idle, registrations intact — never shut down."
     fi
   fi
 
@@ -487,13 +474,13 @@ check_engine_pool_options() { # <session.rs>
       lfail "(8) terminate_all_relays() no longer calls client.disconnect(). The pause's radio-off step is now a name that closes no socket: the engine holds its connections between publish ticks, the 55 s pinger keeps waking the radio, and every other check here stays green."
     fi
     if [[ "${terminate}" == *"client.shutdown()"* ]]; then
-      lfail "(8) terminate_all_relays() calls client.shutdown(). shutdown EMPTIES the relay pool (force_remove_all_relays), and this helper runs on the PAUSE path — so the next burst's subscribe fails with the opaque 'no relays'. Terminate must disconnect() — Terminated, registrations intact; stop_inner does the shutdown itself, after this."
+      lfail "(8) terminate_all_relays() calls client.shutdown(). shutdown EMPTIES the relay pool (force_remove_all_relays), and this helper runs on the PAUSE path — so the next burst's subscribe fails with the opaque 'no relays'. Terminate must disconnect() — Idle, registrations intact; stop_inner does the shutdown itself, after this."
     fi
     if [[ "${terminate}" != *"unterminated_relay_count("* && "${terminate}" != *".status()"* ]]; then
-      lfail "(8) terminate_all_relays() never re-reads relay status after disconnecting. Disconnect-and-return is the PRE-FIX behaviour under a new name: the crate stores Terminated AFTER waking the connection task, so a dial in flight whose handshake completes in that gap writes Connected over the pause. The re-read is what tells a pool that is down from one where a socket still reads up."
+      lfail "(8) terminate_all_relays() never re-reads relay status after disconnecting. A re-dial that read the session live just before the pause can bring a socket up after the disconnect. The re-read is what tells a pool that is down from one where a socket still reads up."
     fi
     if [[ "${terminate}" != *"for "* && "${terminate}" != *"while "* && "${terminate}" != *"loop {"* ]]; then
-      lfail "(8) terminate_all_relays() disconnects once instead of re-asserting in a loop. The re-assert IS the repair: disconnect() early-returns only on an already-terminal status, so a relay that still reads up after one round is terminated again on the next. One round leaves that socket to the radio-off watch alone."
+      lfail "(8) terminate_all_relays() disconnects once instead of re-asserting in a loop. The re-assert IS the repair: disconnect() early-returns only on a status already Idle or terminal, so a relay that still reads up after one round is terminated again on the next. One round leaves that socket to the radio-off watch alone."
     fi
     local timer
     for timer in 'sleep(' 'sleep_until(' 'timeout(' 'timeout_at(' 'Duration::'; do
@@ -1600,16 +1587,15 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 #
 #     The engine and inbox pools register every relay with
 #     `RelayOptions::new().reconnect(false)` and Haven re-dials, always on a
-#     fresh object. With the pool's retry on, the connection task a pause or a
-#     stop wakes before the crate stores `Terminated` can sleep on its retry
-#     and dial again behind it, so a paused or stopped session holds a socket;
-#     and `connect()` on a used object can be lost to its exiting task or
-#     aborted by a termination latched on it, while a pool-wide connect dials
-#     every object in the pool. Each regression is one plausible line that
+#     fresh object. With the pool's retry on, a connection task whose dial
+#     fails or whose connection ends sleeps and dials again on a schedule the
+#     repair task neither paces nor sees; a used object's attempts and counters
+#     belong to the connection that ended, and a pool-wide connect dials every
+#     object in the pool. Each regression is one plausible line that
 #     every test of an honest relay passes: a bare `Client::add_relay` (it
 #     registers with the SDK's defaults, the retry ON), `RelayOptions::new()`
-#     without the override, a chained `.reconnect(true)`, or the
-#     `client.connect().await` the session used to make.
+#     without the override, a chained `.reconnect(true)`, or a
+#     `client.connect().await`.
 #
 #     What is pinned, over the comment-stripped view of every `.rs` file under
 #     `relay/live_sync/` outside its top-level `#[cfg(test)] mod`s (tests build
@@ -1686,7 +1672,7 @@ check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
   if [[ -z "${options}" ]]; then
     lfail "(13) $(basename "${session}") defines no live_relay_options() outside its tests. It is the one set of options a live pool registers a relay with; without it this check reads nothing and the retry is pinned off nowhere."
   elif [[ "${options}" != *".reconnect(false)"* ]] || (( $(grep -o '\.reconnect(' <<<"${options}" | wc -l) != 1 )); then
-    lfail "(13) live_relay_options() no longer turns the pool's retry off (\`.reconnect(false)\`, once). RelayOptions reconnects by default, and a connection task the pause or the stop wakes before the crate stores Terminated then sleeps on its retry and dials again behind it: a paused or stopped session holding a socket."
+    lfail "(13) live_relay_options() no longer turns the pool's retry off (\`.reconnect(false)\`, once). RelayOptions reconnects by default, and a connection task whose connection ended then sleeps and dials again on a schedule the repair task neither paces nor sees."
   elif [[ "${options}" != 'fn live_relay_options()->RelayOptions{RelayOptions::new().reconnect(false)}' ]]; then
     lfail "(13) live_relay_options() is no longer exactly RelayOptions::new().reconnect(false). Every other option of the live pools is RelayOptions' default, what Client::add_relay composed before; a further builder call can undo the override or another default (check 5 keeps the ping on, and nothing may sleep)."
   fi
@@ -1728,7 +1714,7 @@ check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
     fi
     extra="$(_extra_spellings "${_LIVE_CONNECT}" "${connect_ok}" <<<"${product}")"
     if [[ -n "${extra}" ]]; then
-      lfail "(13) ${rel} dials a live pool outside dial() (${extra}). A pool-wide or by-url connect dials every object it reaches, used ones included: such a dial can be lost to the object's exiting task or aborted by a termination latched on it. Rebuild an ended object (rebuild_ended) and dial the fresh one through dial()."
+      lfail "(13) ${rel} dials a live pool outside dial() (${extra}). A pool-wide or by-url connect dials every object it reaches, used ones included, whose attempts and counters belong to the connection that ended. Rebuild an ended object (rebuild_ended) and dial the fresh one through dial()."
     fi
   done < <(find "${dir}" -type f -name '*.rs' 2>/dev/null | LC_ALL=C sort)
 
@@ -2493,9 +2479,7 @@ RS
     _sed 's/\.verify_subscriptions(false)/.verify_subscriptions(false)\n        .sleep_when_idle(true)/' "${session}"
 
   # 10 + 13-16. A standing REQ re-introduced on the publish pool, in each of
-  #             the five spellings the pinned crates expose. Only `subscribe_to`
-  #             was caught before; the other four registered exactly the same
-  #             long-lived REQ and passed.
+  #             the five spellings check 7 refuses.
   _fixture 'subscribe_to( in manager.rs fails' 1 '(7)' \
     _append "${manager}" '    async fn sub(&self) { let _ = self.client.subscribe_to(relays, filter, None).await; }'
 
@@ -2592,11 +2576,9 @@ RS
   #        let a helper that closes nothing through.
 
   # 38. The indirection undone: a bare `client.disconnect()` back in the pause.
-  #     This is the defect the helper was written for — the crate stores
-  #     `Terminated` AFTER waking the connection task, so a dial whose
-  #     handshake completes in that gap reads up over the pause, and nothing
-  #     re-reads to see it. It compiles, it reads as correct, and its only
-  #     symptom is battery.
+  #     A re-dial that read the session live just before the pause can bring a
+  #     socket up after it, and nothing re-reads to see it. It compiles, it
+  #     reads as correct, and its only symptom is battery.
   _fixture 'a bare client.disconnect() back in the pause fails' 1 \
     '(8) pause_subscriptions() no longer calls terminate_all_relays()' \
     _sed 's@        self.terminate_all_relays().await;@        self.client.disconnect().await;@' "${session}"
@@ -2630,9 +2612,8 @@ RS
     _sed '/unterminated = self.unterminated_relay_count().await;/d' "${session}"
 
   # 43. The RE-ASSERT half deleted: one disconnect, one read, return. That is
-  #     the pre-fix behaviour under the new name — and the second round is the
-  #     whole repair, because it terminates again a relay the first round left
-  #     reading up.
+  #     a pause that proves nothing: the second round is what disconnects again
+  #     a relay the first one left reading up.
   _fixture 'a terminate_all_relays that disconnects once fails' 1 \
     '(8) terminate_all_relays() disconnects once instead of re-asserting' \
     _sed 's@        for _ in 0..RELAY_TERMINATE_ROUNDS {@        {@' "${session}"
@@ -3227,8 +3208,8 @@ mod auth_tests {
     _append "${identity_rs}" 'const BOTH: RelayCapabilities = RelayCapabilities::WRITE;'
 
   # 13. The live pools never retry. Each mutation compiles and passes every
-  #     test of an honest relay; the cost is a socket a paused or stopped
-  #     session still holds, or a dial silently lost on a used object.
+  #     test of an honest relay; the cost is a dial the repair task
+  #     neither paces nor sees, or one on a used object.
   local repair="${core}/relay/live_sync/repair.rs"
 
   # (a) The override flipped, dropped, or joined by another builder call; the
