@@ -757,7 +757,10 @@ fn refused_removal(
     let notes = host.notes();
     let removes = kept.map(|kept| kept.removes);
     match hold(rx, host, group, removes.as_deref().unwrap_or_default()) {
-        Hold::Held | Hold::Unwritten => {}
+        Hold::Held => {}
+        // Kept: a later fold holds it from MDK's not-delivered record
+        // (`settle_ended`), for as long as MDK keeps one.
+        Hold::Unwritten => return,
         Hold::NobodyListed => {
             if has_record(host.store(), group, intent) != Some(true) {
                 let note = match removes {
@@ -2390,6 +2393,61 @@ pub mod tests {
             [ChangeNote::QueuedRemovalDropped]
         );
         drop(d);
+    }
+
+    /// A queued removal MDK records as not delivered while its hold cannot be
+    /// written stays kept, and the next pass that names the circle once it
+    /// can be written holds Bob and tells Alice, once.
+    #[tokio::test]
+    async fn an_undelivered_queued_removal_stays_kept_until_its_hold_is_written() {
+        let targets = Arc::new(UnreadTargets::default());
+        let beside = Beside {
+            notes: targets.clone(),
+            ..Beside::default()
+        };
+        let alice = Party::open_beside(Clocks::default(), beside);
+        let bob = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let intent = MessageId::new(vec![1; 32]);
+        assert!(targets.keep_asked_change(&group, &intent, &[bob.id()]));
+        // As MDK's rollback leaves it: off the queue, and recorded.
+        alice
+            .host
+            .store()
+            .put_change_not_delivered(&ChangeNotDelivered {
+                group_id: group.clone(),
+                commit_id: MessageId::new(vec![7; 32]),
+                origin: ChangeOrigin::QueuedIntent { intent_id: intent },
+                intent_kind: REMOVE_MEMBERS.to_owned(),
+                reason: "not_delivered".to_owned(),
+                at_ms: 1,
+            })
+            .unwrap_or_else(|_| panic!("recorded"));
+        targets.unkept.store(true, Ordering::Release);
+        let ended = refusing(vec![refused(&group, 1, REMOVE_MEMBERS, "not_delivered")]);
+        fold_effects(&rx, &alice.host, &ended);
+        assert_eq!(targets.removal_targets(&group), Some(Vec::new()), "premise");
+        assert!(
+            removes_kept(&alice.host, &group) == [vec![bob.id()]],
+            "the removal was forgotten"
+        );
+
+        targets.unkept.store(false, Ordering::Release);
+        let named = refusing(vec![GroupEvent::EpochChanged {
+            group_id: group.clone(),
+            from: cgka_traits::types::EpochId(1),
+            to: cgka_traits::types::EpochId(1),
+        }]);
+        fold_effects(&rx, &alice.host, &named);
+        assert!(removes_kept(&alice.host, &group).is_empty(), "still kept");
+        assert_eq!(targets.peek(&group), [ChangeNote::QueuedRemovalDropped]);
+        let told = targets.notice(&group).seen();
+        fold_effects(&rx, &alice.host, &named);
+        assert!(targets.notice(&group).seen() == told, "held or told again");
+        drop(rx);
+        held_for(&alice, &relay, &group, &bob).await;
     }
 
     // ── A queued change its relays refuse for authentication ────────────────
