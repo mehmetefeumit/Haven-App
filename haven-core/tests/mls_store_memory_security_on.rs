@@ -1,14 +1,15 @@
 //! The app's MLS store runs with `SQLCipher`'s `cipher_memory_security` on.
 //!
-//! Opened through `SessionManager::new`, the session opener the app's
-//! `CircleManager::new` calls, with the keyring key it provisions, and
-//! nothing else: a release build's `circles.db` turns the setting on itself,
+//! Opened through `SessionHost::open`, the session opener the app's
+//! `CircleManager::new` calls, with the keyring key it provisions and MDK's
+//! own storage options, and nothing else: a release build's `circles.db` turns the setting on itself,
 //! so a test that opened it too would pass whatever the MLS store did. The
 //! setting is process-wide and can only be turned on, so this is the one test
 //! in its binary: no other open can set it first.
 
-use haven_core::nostr::mls::SessionManager;
+use haven_core::nostr::mls::SessionHost;
 use nostr::prelude::Keys;
+use nostr_sdk::prelude::Client;
 
 #[test]
 fn the_production_mls_store_turns_cipher_memory_security_on() {
@@ -26,8 +27,10 @@ fn the_production_mls_store_turns_cipher_memory_security_on() {
     };
     assert_eq!(memory_security(), "0", "premise: nothing has turned it on");
 
+    // The client holds no relay: this session sends nothing.
     let session =
-        SessionManager::new(dir.path(), &Keys::generate()).expect("the production session opens");
+        SessionHost::open_keyed_for_test(dir.path(), &Keys::generate(), Client::default())
+            .unwrap_or_else(|_| panic!("the production session opens"));
     drop(session);
 
     assert_eq!(
