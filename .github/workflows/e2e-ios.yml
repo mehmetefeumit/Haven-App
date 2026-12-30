@@ -20,7 +20,7 @@
 #
 # macOS GitHub runners have NO Linux Docker daemon, so the Android lane's
 # `dockurr/strfry` container cannot run here. tooling/e2e/local-relay is a tiny
-# standalone Rust binary built from the same nostr 0.44.x wire stack the app
+# standalone Rust binary built from the same nostr wire stack the app
 # uses, reachable by the simulator at localhost (the simulator shares the host
 # network namespace — no `10.0.2.2` alias).
 #
