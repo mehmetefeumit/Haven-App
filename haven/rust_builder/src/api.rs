@@ -24347,6 +24347,9 @@ mod driven_entries_tests {
             .expect("a relay manager")
     }
 
+    /// A driven change under way: whether it was answered as not made, and why.
+    type Answer<'a> = Pending<'a, (bool, Option<RefusalFfi>)>;
+
     /// Every driven change, asked of `alice` for its circle `group`, which holds
     /// `bob`: whether it was answered as not made, and why.
     fn each_change<'a>(
@@ -24357,7 +24360,7 @@ mod driven_entries_tests {
         bob: &Keys,
         carol: &MemberKeyPackageFfi,
         foreground: bool,
-    ) -> Vec<(&'static str, Pending<'a, (bool, Option<RefusalFfi>)>)> {
+    ) -> Vec<(&'static str, Answer<'a>)> {
         let on = vec![relay.url().to_owned()];
         let bob = bob.public_key().to_hex();
         let (carol, invited) = (again(carol), again(carol));
