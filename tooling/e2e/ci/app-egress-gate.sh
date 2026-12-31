@@ -241,6 +241,19 @@ app_uids() {
     }' <<<"$1" | sort -u
 }
 
+# pm_refusal <guest reply> — why pm's listing failed: its exit code and, from a
+# closed list, what it said. pm's own text is never printed (Rule 15).
+pm_refusal() {
+  local said why=""
+  said="$(section "$1" @pm @pm-rc)"
+  case "${said}" in
+    *"Can't find service"*) why="no package service" ;;
+    *"Failure calling service"*) why="the call to the package service failed" ;;
+    *) why="$(grep -m1 -oE '(java|android)(\.[a-z]+)+\.[A-Z][A-Za-z]*(Exception|Error)' <<<"${said}" || true)" ;;
+  esac
+  echo "pm exit $(marker "$1" @pm-rc), ${why:-no known reason}"
+}
+
 # judged_ranges <held uids, one per line> — the app range minus them, as
 # iptables owner ranges ("a-b", or "a" alone).
 judged_ranges() {
@@ -319,7 +332,7 @@ for t in iptables ip6tables iptables-restore ip6tables-restore; do
   if command -v "$t" >/dev/null 2>&1; then echo "@have $t"; fi
 done
 echo "@pm"
-pm list packages -U -u 2>/dev/null
+pm list packages -U -u 2>&1
 echo "@pm-rc $?"
 echo "@end"
 EOF
@@ -356,7 +369,7 @@ guest_collect() {
 echo "@uid $(id -u)"
 for t in iptables ip6tables; do echo "@L $t"; $t -w -nvxL 2>/dev/null; echo "@L-rc $t $?"; done
 echo "@pm"
-pm list packages -U -u 2>/dev/null
+pm list packages -U -u 2>&1
 echo "@pm-rc $?"
 EOF
   guest_teardown
@@ -423,7 +436,7 @@ do_arm() {
   for fam in iptables ip6tables iptables-restore ip6tables-restore; do
     grep -qxF "@have ${fam}" <<<"$(tr -d '\r' <<<"${out}")" || { arm_failed "the guest has no ${fam}"; return 0; }
   done
-  [[ "$(marker "${out}" @pm-rc)" == 0 ]] || { arm_failed "the guest's package list could not be read"; return 0; }
+  [[ "$(marker "${out}" @pm-rc)" == 0 ]] || { arm_failed "the guest's package list could not be read ($(pm_refusal "${out}"))"; return 0; }
   out="$(section "${out}" @pm @pm-rc)"
   held="$(app_uids "${out}" held)"
   app="$(app_uids "${out}" app)"
@@ -541,7 +554,7 @@ judge() {
   done
 
   if [[ "$(marker "${out}" @pm-rc)" != 0 ]]; then
-    write_verdict "${RC_UNOBSERVABLE}" "the package list could not be read, so the judged UIDs cannot be attributed to the app"
+    write_verdict "${RC_UNOBSERVABLE}" "the package list could not be read ($(pm_refusal "${out}")), so the judged UIDs cannot be attributed to the app"
     return 0
   fi
   held=" $(state_get held) "
@@ -645,6 +658,7 @@ if [ -f "${FAKE}/root-refused" ]; then echo 2000; else echo 0; fi
 EOF
   cat > "${gb}/pm" <<'EOF'
 #!/bin/sh
+[ -f "${FAKE}/pm-refuses" ] && { cat "${FAKE}/pm-refuses" >&2; exit 255; }
 cat "${FAKE}/pm.out"
 EOF
   # iptables: -N/-A probes, -S read-back from what restore installed, -nvxL
@@ -880,6 +894,18 @@ COMMIT'
   run_case "counters unbalanced" 3 "counters could not be read: iptables's do not balance" unbalanced
   no_uids() { printf 'package:android\npackage:com.google.android.gms\n' > "$1/pm.out"; }
   run_case "uid not resolvable" 3 'package UIDs could not be resolved' no_uids
+  # pm's own words carry a package and a UID here: only the exception's class
+  # may be printed (run_case refuses the rest).
+  pm_throws() { printf '%s\n' "Exception occurred while executing 'list':" 'java.lang.NullPointerException: com.example.planted.vendor 10121' > "$1/pm-refuses"; }
+  run_case "pm throws" 3 "package list could not be read \(pm exit 255, java\.lang\.NullPointerException\)" pm_throws
+  no_service() { echo "cmd: Can't find service: package" > "$1/pm-refuses"; }
+  run_case "no package service" 3 'could not be read \(pm exit 255, no package service\)' no_service
+  call_fails() { echo 'cmd: Failure calling service package: Failed transaction (2147483646)' > "$1/pm-refuses"; }
+  run_case "package service call fails" 3 'could not be read \(pm exit 255, the call to the package service failed\)' call_fails
+  pm_odd() { echo 'Error: com.example.planted.vendor' > "$1/pm-refuses"; }
+  run_case "pm refuses unexplained" 3 'could not be read \(pm exit 255, no known reason\)' pm_odd
+  late() { echo 'cp "${FAKE}/refuse-late" "${FAKE}/pm-refuses"' > "$1/after-arm"; echo "cmd: Can't find service: package" > "$1/refuse-late"; }
+  run_case "pm refuses at collect" 3 'could not be read \(pm exit 255, no package service\), so the judged UIDs' late
   # Installed at arm (its UID judged), reinstalled under another: both judged.
   reinstalled() {
     printf 'package:%s uid:10190\n' "${PKG}" >> "$1/pm.out"

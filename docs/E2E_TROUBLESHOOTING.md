@@ -2656,8 +2656,14 @@ pins that order). Read its line and the job summary:
 | rc | Line starts | Means | Do |
 |---|---|---|---|
 | 1 | `app egress: the app sent N packet(s) to destinations outside the lane's own endpoints: v4 tcp/443 3, …` | the app (or code in its process) reached something other than the lane's relays and loopback — a product finding | no destination is recorded (Rule 15). Reproduce with the same build and read the guest's own logs for what dialled; the family and port class narrow it (`tcp/443` a wss or https dial, `udp/53` a lookup the app made itself, `udp/123` NTP) |
-| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
+| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, the guest's package list refused (the reason gives `pm`'s exit code and, from a closed list, what it said), no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
 | 2 | `[app-egress] ERROR: …` in the drive step | a lane endpoint (or any element of a comma-separated list of them) is not a URL on the host alias or loopback, has no port, or there is none; or `collect` ran without the drive's rc | a workflow edit broke the lane's config |
+
+**`the guest's package list could not be read`** was seen once (`core-live`, run
+52781931728, attempt 1, 2026-12-30): `pm list packages` refused eight seconds
+after the emulator reported its boot, and the app installed normally a second
+later. The cause is not known, because the gate then dropped what `pm` said. It
+keeps it since: `no package service` means Android's system server was away.
 
 What it cannot see is listed in the script's header: lookups netd makes on the
 app's behalf (the connection to the address they return is counted), UIDs the
@@ -3227,6 +3233,16 @@ first suspect.
 **`… is empty or holds entries from before this lane`**: the export of the
 simulator's log did not start at the lane's start. It would be judged by one
 lane's needles while holding another's lines, so it is not kept.
+
+**`the platform did not put the app in front within 60 s`** in a target's
+`(setUpAll)`: iOS started the app and gave its view a size, and `resumed` never
+came, so no test of the lane ran and the scan is red as well for want of the
+app's log lines. Seen once (`ios-bg-publish-when-in-use-poll`, run 52689278962,
+attempt 1, 2026-12-30); in every other run looked at, the state came within a
+second, so a longer wait would not have helped. The cause is not known. The
+line names the last lifecycle state: `inactive` means that something lay over
+the app, such as a system alert, `none` that no scene ever reported. The
+simulator's log, in the job's artifact, has SpringBoard's side of it.
 
 ## Failure mode 36 — an iOS job ends in `No Xcode build settings have been found`
 
