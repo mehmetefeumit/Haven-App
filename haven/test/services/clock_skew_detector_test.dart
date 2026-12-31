@@ -572,6 +572,29 @@ void main() {
       ]);
     });
 
+    test('withdrawing a complaint leaves another kind standing, and says '
+        'nothing showed the clock right only when none is left', () {
+      final detector = ClockSkewDetector()
+        ..recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.ahead,
+        )
+        ..recordRelayRejection(
+          ClockedSend.inboxRelayList,
+          DeviceClockComplaintFfi.behind,
+        );
+      addTearDown(detector.dispose);
+
+      detector.withdrawComplaint(ClockedSend.location);
+      expect(detector.status.complaint, DeviceClockComplaint.behind);
+      expect(detector.status.withdrawn, isFalse);
+      detector.withdrawComplaint(ClockedSend.inboxRelayList);
+      expect(detector.status.isSkewed, isFalse);
+      expect(detector.status.withdrawn, isTrue);
+      detector.recordRelayAccepted(ClockedSend.location);
+      expect(detector.status, ClockSkewStatus.healthy);
+    });
+
     test('the rendered verdict buckets its corroborating peers', () {
       // `ClockSkewStatus` is interpolated into the verdict `debugPrint`, and
       // "7 distinct members corroborated" is an exact count of the user's

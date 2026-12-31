@@ -389,18 +389,47 @@ void main() {
     });
 
     for (final inbox in [false, true]) {
+      final (list, other) = inbox
+          ? (ClockedSend.inboxRelayList, ClockedSend.keyPackageRelayList)
+          : (ClockedSend.keyPackageRelayList, ClockedSend.inboxRelayList);
+
       test('a refused ${inbox ? 'inbox' : 'package'} list is a complaint about '
-          'lists, though the other one was taken', () async {
+          'that list, though the other one was taken', () async {
         pool
           ..clock = DeviceClockComplaintFfi.behind
           ..inboxRefused = inbox
           ..inbox = RelayListActionFfi.republished
           ..packageList = RelayListActionFfi.republished;
         await relayLists();
-        expect(heard, [
-          (ClockedSend.relayList, DeviceClockComplaintFfi.behind),
-        ]);
-        expect(accepted, isEmpty);
+        expect(heard, [(list, DeviceClockComplaintFfi.behind)]);
+        expect(accepted, [other]);
+      });
+
+      test('a later pass that reaches only the other list does not end the '
+          'complaint about the ${inbox ? 'inbox' : 'package'} one', () async {
+        const republished = RelayListActionFfi.republished;
+        const unreached = RelayListActionFfi.unacknowledged;
+        pool
+          ..clock = DeviceClockComplaintFfi.behind
+          ..inboxRefused = inbox
+          ..inbox = unreached
+          ..packageList = unreached;
+        await relayLists();
+        pool
+          ..clock = null
+          ..inbox = inbox ? unreached : republished
+          ..packageList = inbox ? republished : unreached;
+        await relayLists();
+        expect(accepted, [other]);
+
+        accepted.clear();
+        pool
+          ..inbox = inbox ? republished : RelayListActionFfi.alreadyCurrent
+          ..packageList = inbox
+              ? RelayListActionFfi.alreadyCurrent
+              : republished;
+        await relayLists();
+        expect(accepted, [list]);
       });
     }
 
@@ -412,7 +441,7 @@ void main() {
         expect(
           accepted,
           action == RelayListActionFfi.republished
-              ? [ClockedSend.relayList]
+              ? [ClockedSend.inboxRelayList]
               : isEmpty,
           reason: action.name,
         );

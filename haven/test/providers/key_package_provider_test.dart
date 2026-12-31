@@ -146,7 +146,12 @@ class _MockIdentityService implements IdentityService {
 }
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+
+  // A KeyPackage is maintained only in front of the user.
+  setUp(
+    () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+  );
 
   group('keyPackagePublisherProvider', () {
     test('reports identityUnavailable when no identity', () async {
@@ -231,8 +236,6 @@ void main() {
     // Only a run in front of the user asks the inbox relays for gift wraps;
     // the claim is the strict lifecycle read, taken at the call.
     group('the foreground claim it hands the relay-list pass', () {
-      final binding = TestWidgetsFlutterBinding.ensureInitialized();
-
       tearDown(
         () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
       );

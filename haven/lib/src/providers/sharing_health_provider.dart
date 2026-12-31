@@ -61,6 +61,7 @@ import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
+import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart' show ChangeNoteFfi;
 import 'package:haven/src/services/change_notices.dart';
@@ -1347,9 +1348,13 @@ Future<EpochRepairResult?> repairSelectedCircleEpoch(Ref ref) async {
   final selfPubkey = ref.read(identityProvider).valueOrNull?.pubkeyHex;
   if (circle == null || selfPubkey == null) return null;
   try {
-    return await ref
+    final result = await ref
         .read(circleServiceProvider)
         .repairCircleEpoch(circle, selfPubkeyHex: selfPubkey);
+    if (result is EpochRepairScheduled) {
+      ref.read(maintenanceSchedulerProvider.notifier).wakeForRepair();
+    }
+    return result;
   } on Object catch (e) {
     // Rule 8 again: a failed epoch repair must not put engine text on screen,
     // and must not mask the other legs' work.

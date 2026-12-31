@@ -108,6 +108,7 @@ import 'package:haven/src/providers/map_controller_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/background_location_task.dart'
     show kStreamErrorRearmDelay;
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/location_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -657,6 +658,16 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
         // me" reads this). Haven never persists an own-location, so there is
         // nothing to restore — the next real fix repopulates it.
         ref.read(obfuscatedLocationProvider.notifier).state = null;
+      }
+      // Nor can a location be sent that would end a relay's complaint about
+      // the clock of the last one. The provider being off is no such end: the
+      // user still shares, and the next fix is sent.
+      if (next == LocationAccessStatus.permissionDenied ||
+          next == LocationAccessStatus.permissionPermanentlyDenied ||
+          next == LocationAccessStatus.serviceDisabledAndPermissionDenied) {
+        ref
+            .read(clockSkewDetectorProvider)
+            .withdrawComplaint(ClockedSend.location);
       }
       return;
     }

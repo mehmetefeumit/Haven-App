@@ -37,6 +37,8 @@ import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/map_controller_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/rust/api.dart' show DeviceClockComplaintFfi;
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:latlong2/latlong.dart';
@@ -160,6 +162,7 @@ class _FakeLocationService implements LocationService {
 class _FakeBackgroundSharingNotifier extends BackgroundSharingNotifier {
   _FakeBackgroundSharingNotifier()
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,
@@ -1081,6 +1084,49 @@ void main() {
         LocationAccessStatus.permissionPermanentlyDenied,
       );
     });
+
+    for (final (what, enabled, permission, dropped) in [
+      ('access denied', true, LocationPermissionStatus.denied, true),
+      (
+        'access denied for good',
+        true,
+        LocationPermissionStatus.deniedForever,
+        true,
+      ),
+      ('both off', false, LocationPermissionStatus.deniedForever, true),
+      (
+        'the provider off alone',
+        false,
+        LocationPermissionStatus.whileInUse,
+        false,
+      ),
+    ]) {
+      _timedTest(
+        '$what ${dropped ? 'drops' : 'keeps'} the clock complaint about a '
+        'location, and keeps every other',
+        (async) {
+          final container = harness();
+          establishAccess(container, async);
+          final detector = container.read(clockSkewDetectorProvider);
+          for (final send in ClockedSend.values) {
+            detector.recordRelayRejection(send, DeviceClockComplaintFfi.ahead);
+          }
+          service
+            ..serviceEnabled = enabled
+            ..permission = permission;
+          _settle(async);
+
+          expect(container.read(locationAccessProvider).isBlocked, isTrue);
+          expect(
+            {
+              for (final send in ClockedSend.values)
+                if (detector.complaintAbout(send) == null) send,
+            },
+            {if (dropped) ClockedSend.location},
+          );
+        },
+      );
+    }
 
     _timedTest('both blockers at once get their own state', (async) {
       final container = harness();

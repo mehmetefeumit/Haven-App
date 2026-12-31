@@ -17,6 +17,7 @@ import 'package:haven/src/rust/api.dart' show LocationPublishFfi;
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/widgets/location/clock_skew_banner.dart';
 
+import '../../helpers/accessibility_announcements.dart';
 import '../../helpers/localized_app_harness.dart';
 
 /// A clock frozen at a fixed instant so the peer-sample arithmetic is exact.
@@ -56,9 +57,7 @@ void main() {
       // location went nowhere, behind means it was sent and quietly discarded.
       // One shared sentence would make the second one a lie.
       final rejected = resolveClockSkewCopy(
-        const ClockSkewStatus(
-          signal: ClockSkewSignal.relayRejectedTimestamp,
-        ),
+        const ClockSkewStatus(signal: ClockSkewSignal.relayRejectedTimestamp),
         l10n,
       );
       final behind = resolveClockSkewCopy(
@@ -171,9 +170,7 @@ void main() {
         pumpLocalized(
           tester,
           const Scaffold(body: ClockSkewBanner()),
-          overrides: [
-            clockSkewDetectorProvider.overrideWithValue(detector),
-          ],
+          overrides: [clockSkewDetectorProvider.overrideWithValue(detector)],
         );
 
     testWidgets('renders nothing while the clock looks fine', (tester) async {
@@ -243,15 +240,15 @@ void main() {
       final announcements = <String>[];
       tester.binding.defaultBinaryMessenger
           .setMockDecodedMessageHandler<dynamic>(SystemChannels.accessibility, (
-        dynamic message,
-      ) async {
-        final map = message! as Map<Object?, Object?>;
-        if (map['type'] == 'announce') {
-          final data = map['data']! as Map<Object?, Object?>;
-          announcements.add(data['message']! as String);
-        }
-        return null;
-      });
+            dynamic message,
+          ) async {
+            final map = message! as Map<Object?, Object?>;
+            if (map['type'] == 'announce') {
+              final data = map['data']! as Map<Object?, Object?>;
+              announcements.add(data['message']! as String);
+            }
+            return null;
+          });
       addTearDown(
         () => tester.binding.defaultBinaryMessenger
             .setMockDecodedMessageHandler<dynamic>(
@@ -274,6 +271,22 @@ void main() {
       expect(announcements, [l10n.clockSkewResolvedAnnouncement]);
     });
 
+    testWidgets('a complaint that only lost its subject takes the banner away, '
+        'and is announced without claiming the clock is right', (tester) async {
+      final said = captureAccessibilityAnnouncements(tester);
+      final detector = ClockSkewDetector();
+      addTearDown(detector.dispose);
+      await pump(tester, detector);
+      detector.recordLocationPublish(LocationPublishFfi.clockAhead);
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.clockSkewBodyRejected), findsOneWidget);
+
+      detector.withdrawComplaint(ClockedSend.location);
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.clockSkewBodyRejected), findsNothing);
+      expect(said, [l10n.clockSkewDisagreementResolvedAnnouncement]);
+    });
+
     testWidgets('announces the SOLE-SOURCE recovery without claiming sharing '
         'resumed', (tester) async {
       // Neither announcement may say Haven is sharing again (the copy itself
@@ -287,15 +300,15 @@ void main() {
       final announcements = <String>[];
       tester.binding.defaultBinaryMessenger
           .setMockDecodedMessageHandler<dynamic>(SystemChannels.accessibility, (
-        dynamic message,
-      ) async {
-        final map = message! as Map<Object?, Object?>;
-        if (map['type'] == 'announce') {
-          final data = map['data']! as Map<Object?, Object?>;
-          announcements.add(data['message']! as String);
-        }
-        return null;
-      });
+            dynamic message,
+          ) async {
+            final map = message! as Map<Object?, Object?>;
+            if (map['type'] == 'announce') {
+              final data = map['data']! as Map<Object?, Object?>;
+              announcements.add(data['message']! as String);
+            }
+            return null;
+          });
       addTearDown(
         () => tester.binding.defaultBinaryMessenger
             .setMockDecodedMessageHandler<dynamic>(
@@ -358,7 +371,8 @@ void main() {
       expect(
         card.bottom,
         lessThanOrEqualTo(viewport.height),
-        reason: 'the card runs off the bottom of the screen at a 200% text '
+        reason:
+            'the card runs off the bottom of the screen at a 200% text '
             'scale, taking the remedy sentence with it',
       );
       expect(find.byType(SingleChildScrollView), findsOneWidget);

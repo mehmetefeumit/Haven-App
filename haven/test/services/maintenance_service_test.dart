@@ -238,7 +238,32 @@ void main() {
   });
 
   group('MaintenanceService.maintainKeyPackage', () {
-    test("forwards the caller's foreground claim untouched, and asks for no "
+    test("away from the user it asks no relay and opens no session, so one "
+        'that cannot open is no failure', () async {
+      final relay = _RecordingRelay();
+      var opens = 0;
+      final service = MaintenanceService(
+        relayService: relay,
+        circleManagerFactory: () async {
+          opens++;
+          throw StateError('the session is held');
+        },
+        identitySecretBytes: () async => const [],
+      );
+
+      expect(
+        await service.maintainKeyPackage(foreground: false),
+        isA<KeyPackageMaintenanceAwaitingForeground>(),
+      );
+      expect(opens, 0);
+      expect(relay.kpClaims, isEmpty);
+      expect(
+        await service.maintainKeyPackage(foreground: true),
+        isA<KeyPackageMaintenanceFailed>(),
+      );
+    });
+
+    test("forwards the caller's claim of the foreground, and asks for no "
         'secret', () async {
       final relay = _RecordingRelay();
       final service = MaintenanceService(
@@ -248,14 +273,11 @@ void main() {
             fail('a KeyPackage tick signs in Rust'),
       );
 
-      for (final claim in [true, false]) {
-        expect(
-          await service.maintainKeyPackage(foreground: claim),
-          same(relay.kpResult),
-        );
-      }
-
-      expect(relay.kpClaims, [true, false]);
+      expect(
+        await service.maintainKeyPackage(foreground: true),
+        same(relay.kpResult),
+      );
+      expect(relay.kpClaims, [true]);
     });
 
     test('forwards to relay with the resolved handle', () async {

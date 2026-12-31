@@ -166,6 +166,9 @@ class MaintenanceService {
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required bool foreground,
   }) async {
+    // Before the session is asked for: away from the user the tick does
+    // nothing, so a session that cannot open is no failure of it.
+    if (!foreground) return const KeyPackageMaintenanceAwaitingForeground();
     try {
       return await _relayService.maintainKeyPackage(
         circle: await _circleManagerFactory(),

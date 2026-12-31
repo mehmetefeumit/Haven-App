@@ -91,8 +91,11 @@ enum ClockedSend {
   /// A circle change, a leave or anything else a drive sends.
   change,
 
-  /// One of the account's own relay lists.
-  relayList,
+  /// The account's list of the relays that take its invitations.
+  inboxRelayList,
+
+  /// The account's list of the relays that hold its `KeyPackage`.
+  keyPackageRelayList,
 
   /// The account's `KeyPackage`.
   keyPackage,
@@ -123,6 +126,7 @@ class ClockSkewStatus {
     this.complaint,
     this.offsetSecs,
     this.corroboratingSources = 0,
+    this.withdrawn = false,
   });
 
   /// The all-clear.
@@ -144,6 +148,11 @@ class ClockSkewStatus {
   /// How many distinct MLS-authenticated members corroborated the peer signal.
   final int corroboratingSources;
 
+  /// No evidence is left only because what the last complaint was about is
+  /// gone ([ClockSkewDetector.withdrawComplaint]): nothing showed the clock to
+  /// be right.
+  final bool withdrawn;
+
   /// Whether the device clock is currently under suspicion.
   bool get isSkewed => signal != ClockSkewSignal.none;
 
@@ -153,11 +162,17 @@ class ClockSkewStatus {
       other.signal == signal &&
       other.complaint == complaint &&
       other.offsetSecs == offsetSecs &&
-      other.corroboratingSources == corroboratingSources;
+      other.corroboratingSources == corroboratingSources &&
+      other.withdrawn == withdrawn;
 
   @override
-  int get hashCode =>
-      Object.hash(signal, complaint, offsetSecs, corroboratingSources);
+  int get hashCode => Object.hash(
+    signal,
+    complaint,
+    offsetSecs,
+    corroboratingSources,
+    withdrawn,
+  );
 
   @override
   String toString() =>
@@ -290,6 +305,15 @@ class ClockSkewDetector {
     _recompute();
   }
 
+  /// Drops the complaint about a [send] whose subject is gone — the last
+  /// circle left, the location permission withdrawn, a list no longer
+  /// published or no longer naming the relay it was kept on — since nothing
+  /// sent later could end it. Where the subject is only changed, the next
+  /// refusal raises it again.
+  void withdrawComplaint(ClockedSend send) {
+    if (_relayComplaints.remove(send) != null) _recompute(withdrawn: true);
+  }
+
   /// What the relays blamed on this device's clock when they last refused a
   /// [send], while none has taken one since.
   DeviceClockComplaint? complaintAbout(ClockedSend send) =>
@@ -370,8 +394,11 @@ class ClockSkewDetector {
   // Verdict
   // -------------------------------------------------------------------------
 
-  void _recompute() {
-    final next = _evaluate();
+  void _recompute({bool withdrawn = false}) {
+    var next = _evaluate();
+    if (withdrawn && !next.isSkewed) {
+      next = const ClockSkewStatus(withdrawn: true);
+    }
     if (next == _status) return;
     _status = next;
     // log-scan-ok: signal/complaint are enum variant names, sources bucketed

@@ -731,13 +731,16 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
         identitySecretBytes: identitySecretBytes,
         foreground: foreground,
       );
-      _hear(
-        ClockedSend.relayList,
-        complaint: r.keyPackage.clockRejected ?? r.inbox.clockRejected,
-        accepted:
-            r.keyPackage.action == RelayListActionFfi.republished ||
-            r.inbox.action == RelayListActionFfi.republished,
-      );
+      for (final (send, list) in [
+        (ClockedSend.inboxRelayList, r.inbox),
+        (ClockedSend.keyPackageRelayList, r.keyPackage),
+      ]) {
+        _hear(
+          send,
+          complaint: list.clockRejected,
+          accepted: list.action == RelayListActionFfi.republished,
+        );
+      }
       return RelayListMaintenanceResult(
         inbox: mapRelayListCategory(r.inbox),
         keyPackage: mapRelayListCategory(r.keyPackage),

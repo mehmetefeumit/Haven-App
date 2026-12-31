@@ -122,6 +122,7 @@ import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/leaver_backstop.dart' show LeaveCarryOn;
 import 'package:haven/src/services/pending_leave_service.dart';
 import 'package:haven/src/services/relay_service.dart';
@@ -689,6 +690,18 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     if (appIsResumed()) _startMaintenanceWake(delay, generation);
   }
 
+  /// Arms the wake for a repair the user has just scheduled: MDK makes it from
+  /// a drive once the circle has been quiet, and no drive's answer names it
+  /// yet. A wake armed for sooner stands, and its drive's answer names the
+  /// repair.
+  void wakeForRepair() {
+    if (_disposed) return;
+    final armedSooner =
+        (_maintenanceWake?.isActive ?? false) &&
+        _untilDue(_maintenanceWakeDueAt) <= maintenanceWakeFloor;
+    if (!armedSooner) _armMaintenanceWake(maintenanceWakeFloor, _generation);
+  }
+
   void _startMaintenanceWake(Duration delay, int generation) {
     _maintenanceWake?.cancel();
     _maintenanceWake = Timer(delay, () {
@@ -777,6 +790,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     // leaves the try block without setting it is a failure by definition, so
     // the reschedule below reads a null as one rather than as "fine".
     KeyPackageMaintenanceOutcome? outcome;
+    var begunInFront = false;
     try {
       if (!_awaitedLoginPublish) {
         _awaitedLoginPublish = true;
@@ -784,6 +798,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
         // Logout / re-login may have superseded us during the settle wait.
         if (!_isCurrent(generation)) return;
       }
+      begunInFront = appIsResumed();
       outcome = await ref
           .read(maintenanceServiceProvider)
           .maintainKeyPackage(foreground: appIsResumed());
@@ -804,8 +819,13 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       if (_isCurrent(generation)) {
         _keyPackageInFlight = false;
         // A tick away from the user did nothing: it stays due, and the return
-        // to the foreground runs it ([rearmForForeground]).
-        if (outcome is! KeyPackageMaintenanceAwaitingForeground) {
+        // to the foreground runs it ([rearmForForeground]) — unless that
+        // return came while this one was in flight, whose own run was skipped.
+        if (outcome is KeyPackageMaintenanceAwaitingForeground) {
+          if (!begunInFront && appIsResumed()) {
+            _armKeyPackage(Duration.zero, generation);
+          }
+        } else {
           if (outcome != null) {
             ref
                 .read(ownReachabilityProvider.notifier)
@@ -923,8 +943,24 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
         _relayListInFlight = false;
         if (result != null) {
           ref.read(ownReachabilityProvider.notifier).recordRelayLists(result);
+          _withdrawUnpublishedLists(result);
         }
         _armRelayList(_nextRelayListDelay(result), generation);
+      }
+    }
+  }
+
+  /// Drops the clock complaint about a list this account no longer publishes:
+  /// no relay will be sent one that could end it.
+  void _withdrawUnpublishedLists(RelayListMaintenanceResult result) {
+    final detector = ref.read(clockSkewDetectorProvider);
+    for (final (send, list) in [
+      (ClockedSend.inboxRelayList, result.inbox),
+      (ClockedSend.keyPackageRelayList, result.keyPackage),
+    ]) {
+      if (list.action == RelayListMaintenanceAction.suppressed ||
+          list.action == RelayListMaintenanceAction.nothingConfigured) {
+        detector.withdrawComplaint(send);
       }
     }
   }

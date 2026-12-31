@@ -29,6 +29,7 @@
 library;
 
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/identity_provider.dart';
@@ -175,6 +176,13 @@ Duration _timeToNextTick(
 }
 
 void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+
+  // A KeyPackage is maintained only in front of the user.
+  setUp(
+    () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+  );
+
   /// The nominal cadence's earliest possible firing (10 min, jittered -25 %).
   /// Anything sooner than this cannot have come from the ordinary loop.
   const nominalFloor = Duration(minutes: 7, seconds: 30);

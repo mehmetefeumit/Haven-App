@@ -15,6 +15,8 @@ import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/relay_status_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/rust/api.dart' show DeviceClockComplaintFfi;
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
 import 'package:haven/src/services/relay_service.dart';
@@ -327,6 +329,59 @@ void main() {
       Iterable<String> disconnects() =>
           relays.methodCalls.where((e) => e.startsWith('disconnectRelay:'));
 
+      /// Which complaints stand after [edit], of one of each kind.
+      Future<Set<ClockedSend>> standingAfter(Future<void> edit) async {
+        await edit;
+        final detector = c.read(clockSkewDetectorProvider);
+        return {
+          for (final send in ClockedSend.values)
+            if (detector.complaintAbout(send) != null) send,
+        };
+      }
+
+      void blameTheClockForAll() {
+        for (final send in ClockedSend.values) {
+          c
+              .read(clockSkewDetectorProvider)
+              .recordRelayRejection(send, DeviceClockComplaintFfi.ahead);
+        }
+      }
+
+      for (final wipe in [false, true]) {
+        test(
+          '${wipe ? 'a reset' : 'a removal'} drops the clock complaint about '
+          'what that relay was sent, and no other',
+          () async {
+            blameTheClockForAll();
+            expect(
+              await standingAfter(
+                wipe
+                    ? notifier().wipeAndReset()
+                    : notifier().removeRelay(dropA),
+              ),
+              {
+                ClockedSend.location,
+                ClockedSend.change,
+                if (category == RelayCategory.inbox) ...{
+                  ClockedSend.keyPackage,
+                  ClockedSend.keyPackageRelayList,
+                } else
+                  ClockedSend.inboxRelayList,
+              },
+            );
+          },
+        );
+      }
+
+      test('adding a relay leaves every clock complaint: the one that refused '
+          'is still on the list', () async {
+        blameTheClockForAll();
+        expect(
+          await standingAfter(notifier().addRelay('wss://new.example.com')),
+          ClockedSend.values.toSet(),
+        );
+      });
+
       test('a removal builds the deletion, republishes without waiting for '
           'the relay, and disconnects it once the deletion settles', () async {
         relays.publishEventGate = Completer<void>();
@@ -341,11 +396,10 @@ void main() {
         expect(relays.publishEventRelayCalls, [
           [dropA],
         ]);
-        expect(
-          relays.methodCalls,
-          ['publishEvent', 'republish'],
-          reason: 'the relay is still being asked, so it keeps its socket',
-        );
+        expect(relays.methodCalls, [
+          'publishEvent',
+          'republish',
+        ], reason: 'the relay is still being asked, so it keeps its socket');
 
         relays.publishEventGate!.complete();
         await droppedRelaysRetired();
@@ -464,13 +518,9 @@ void main() {
         await prefs.addRelay(category, lookup);
         expect(await notifier().removeRelay(lookup), isTrue);
         await droppedRelaysRetired();
-        expect(
-          relays.publishEventRelayCalls,
-          [
-            [lookup],
-          ],
-          reason: 'premise: the lookup relay is sent the deletion',
-        );
+        expect(relays.publishEventRelayCalls, [
+          [lookup],
+        ], reason: 'premise: the lookup relay is sent the deletion');
         expect(disconnects(), isEmpty);
 
         await prefs.addRelay(category, lookup);
@@ -480,11 +530,10 @@ void main() {
         relays.publishEventGate!.complete();
         await droppedRelaysRetired();
 
-        expect(
-          disconnects(),
-          ['disconnectRelay:$dropA', 'disconnectRelay:$dropB'],
-          reason: 'a relay on no list and no lookup relay is still let go',
-        );
+        expect(disconnects(), [
+          'disconnectRelay:$dropA',
+          'disconnectRelay:$dropB',
+        ], reason: 'a relay on no list and no lookup relay is still let go');
       });
 
       test(

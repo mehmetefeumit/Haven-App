@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/pending_mls_wipe_service.dart';
@@ -50,6 +51,12 @@ final circlesProvider = FutureProvider<List<Circle>>((ref) async {
     // Awaited, so the list and the selection restored over it reach the
     // screen together.
     if (current) {
+      // With no circle left no location is sent, so none could end it.
+      if (circles.isEmpty) {
+        ref
+            .read(clockSkewDetectorProvider)
+            .withdrawComplaint(ClockedSend.location);
+      }
       await ref.read(circleSelectionControllerProvider).restoreOver(circles);
     }
     return circles;

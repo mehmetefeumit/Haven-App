@@ -14,11 +14,19 @@ import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/sharing_health_provider.dart'
+    show repairSelectedCircleEpoch;
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart'
-    show LocationEventKind, LocationEventResult;
+    show
+        EpochRepairResult,
+        EpochRepairScheduled,
+        EpochRepairSkipped,
+        LocationEventKind,
+        LocationEventResult;
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/maintenance_service.dart';
@@ -99,6 +107,9 @@ class _FakeMaintenanceService extends MaintenanceService {
     respondersProbed: 1,
   );
 
+  /// What the Nth KeyPackage call reports in place of [kpOutcome], if any.
+  KeyPackageMaintenanceOutcome? Function(int callIndex)? kpAnswerFor;
+
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required bool foreground,
@@ -109,7 +120,7 @@ class _FakeMaintenanceService extends MaintenanceService {
     if (throwOnKp) throw StateError('kp boom');
     final gate = kpGateFor?.call(callIndex) ?? kpGate;
     if (gate != null) await _gated(gate);
-    return kpOutcome;
+    return kpAnswerFor?.call(callIndex) ?? kpOutcome;
   }
 
   /// What the relay-list task reports. Defaults to both lists confirmed on
@@ -221,6 +232,7 @@ class _FakeMaintenanceService extends MaintenanceService {
 class _FixedBackgroundSharingNotifier extends BackgroundSharingNotifier {
   _FixedBackgroundSharingNotifier({required bool enabled})
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,
@@ -1561,6 +1573,56 @@ void main() {
     });
   });
 
+  test(
+    'a KeyPackage tick begun away from the user that answers after their '
+    'return is made again at once, and one that answers before it is not',
+    () {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      void lifecycle(AppLifecycleState state) =>
+          binding.handleAppLifecycleStateChanged(state);
+      addTearDown(() => lifecycle(AppLifecycleState.resumed));
+
+      for (final returned in [true, false]) {
+        fakeAsync((async) {
+          final start = DateTime.utc(2026);
+          final gate = Completer<void>();
+          final fake = _FakeMaintenanceService()
+            ..kpGateFor = ((call) => call == 1 ? gate : null);
+          final container = _containerWith(
+            fake,
+            clock: () => start.add(async.elapsed),
+          );
+          final notifier = container.read(
+            maintenanceSchedulerProvider.notifier,
+          );
+          lifecycle(AppLifecycleState.resumed);
+          _timeToNextKpTick(async, fake);
+
+          lifecycle(AppLifecycleState.inactive);
+          fake.kpAnswerFor = (call) => call == 1
+              ? const KeyPackageMaintenanceAwaitingForeground()
+              : null;
+          _timeToNextKpTick(async, fake);
+          expect(fake.kpClaims.last, isFalse, reason: 'premise');
+          if (returned) {
+            lifecycle(AppLifecycleState.resumed);
+            // Skipped: the one begun away is still in flight.
+            notifier.rearmForForeground();
+            async.elapse(Duration.zero);
+            expect(fake.kpCalls, 2, reason: 'premise');
+          }
+
+          gate.complete();
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+          expect(fake.kpClaims.skip(2), [if (returned) true]);
+          container.dispose();
+        });
+      }
+    },
+  );
+
   group("MaintenanceScheduler — the wake for MDK's scheduled work", () {
     final binding = TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -1647,6 +1709,94 @@ void main() {
           ..elapse(Duration.zero)
           ..flushMicrotasks();
         expect(fake.driveClaims, [true, true]);
+      });
+    });
+
+    /// Schedules a repair as the banner's press does, then runs [body].
+    void repaired(
+      void Function(
+        FakeAsync async,
+        _FakeMaintenanceService fake,
+        MaintenanceSchedulerNotifier notifier,
+      )
+      body, {
+      EpochRepairResult result = const EpochRepairScheduled(),
+      Duration? armedFor,
+    }) {
+      fakeAsync((async) {
+        final start = DateTime.utc(2026);
+        final circle = TestCircleFactory.createCircle();
+        final fake = _FakeMaintenanceService()
+          ..drive = OwedDrive(maintenanceAfter: armedFor);
+        final container = _containerWith(
+          fake,
+          clock: () => start.add(async.elapsed),
+          circleService: MockCircleService(circles: [circle])
+            ..repairCircleEpochResult = result,
+          extra: [selectedCircleProvider.overrideWithValue(circle)],
+        )..listen(identityProvider, (_, _) {});
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        async.flushMicrotasks();
+        if (armedFor != null) {
+          unawaited(notifier.triggerHealthTickForTest());
+          async.flushMicrotasks();
+          expect(fake.driveClaims, [true], reason: 'premise');
+          fake
+            ..drive = const OwedDrive()
+            ..driveClaims.clear();
+          // Leaves the armed wake less than the floor away.
+          async.elapse(armedFor - const Duration(seconds: 30));
+        }
+        unawaited(
+          repairSelectedCircleEpoch(container.read(Provider((ref) => ref))),
+        );
+        async.flushMicrotasks();
+        body(async, fake, notifier);
+        container.dispose();
+      });
+    }
+
+    test('a repair just scheduled is driven after 60 s, and not before', () {
+      repaired((async, fake, _) {
+        async.elapse(maintenanceWakeFloor - _tickSamplingStep);
+        expect(fake.driveClaims, isEmpty);
+        async.elapse(_tickSamplingStep);
+        expect(fake.driveClaims, [true]);
+      });
+    });
+
+    test('a repair that was not scheduled arms nothing', () {
+      repaired(
+        result: const EpochRepairSkipped(SkipReasonFfi.rotatedRecently),
+        (async, fake, _) {
+          // Short of the first health tick, whose own drive this is not.
+          async.elapse(maintenanceWakeFloor + _tickSamplingStep);
+          expect(fake.driveClaims, isEmpty);
+        },
+      );
+    });
+
+    test('a scheduled repair does not put off a wake due sooner', () {
+      repaired(armedFor: const Duration(minutes: 2), (async, fake, _) {
+        async.elapse(const Duration(seconds: 30));
+        expect(fake.driveClaims, [true]);
+      });
+    });
+
+    test('a scheduled repair waits for the user: none is driven away from '
+        'them, and the overdue one runs at the return', () {
+      repaired((async, fake, notifier) {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        notifier.suspendForBackground();
+        async.elapse(const Duration(hours: 1));
+        expect(fake.driveClaims, isEmpty);
+
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        notifier.rearmForForeground();
+        async
+          ..elapse(Duration.zero)
+          ..flushMicrotasks();
+        expect(fake.driveClaims, [true]);
       });
     });
 
@@ -2013,6 +2163,47 @@ void main() {
             reason: '$outcome',
           );
 
+          container.dispose();
+        });
+      }
+    });
+
+    test('a list no longer published takes its clock complaint with it, and '
+        'no other', () {
+      for (final action in RelayListMaintenanceAction.values) {
+        fakeAsync((async) {
+          foreground();
+          final fake = _FakeMaintenanceService()
+            ..relayListOutcome = RelayListMaintenanceResult(
+              inbox: RelayListCategoryResult(
+                action: action,
+                ownConfirmed: false,
+              ),
+              keyPackage: const RelayListCategoryResult(
+                action: RelayListMaintenanceAction.alreadyCurrent,
+                ownConfirmed: true,
+              ),
+            );
+          final container = _containerWith(fake)
+            ..read(maintenanceSchedulerProvider.notifier);
+          final detector = container.read(clockSkewDetectorProvider);
+          for (final send in ClockedSend.values) {
+            detector.recordRelayRejection(send, DeviceClockComplaintFfi.ahead);
+          }
+
+          _timeToNextRelayListTick(async, fake);
+
+          final gone =
+              action == RelayListMaintenanceAction.suppressed ||
+              action == RelayListMaintenanceAction.nothingConfigured;
+          expect(
+            {
+              for (final send in ClockedSend.values)
+                if (detector.complaintAbout(send) == null) send,
+            },
+            {if (gone) ClockedSend.inboxRelayList},
+            reason: action.name,
+          );
           container.dispose();
         });
       }

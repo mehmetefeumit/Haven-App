@@ -29,6 +29,7 @@ import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_preferences_service.dart';
@@ -143,6 +144,20 @@ Future<void> _retireDroppedRelays(
   List<String> urls,
 ) async {
   if (urls.isEmpty) return;
+  // What the relays blamed on the clock may have come from one dropped here,
+  // and the kept ones may take nothing new; the republish that follows raises
+  // it again where one of those still refuses.
+  final sent = switch (category) {
+    RelayCategory.inbox => const [ClockedSend.inboxRelayList],
+    RelayCategory.keyPackage => const [
+      ClockedSend.keyPackageRelayList,
+      ClockedSend.keyPackage,
+    ],
+    RelayCategory.profile => const <ClockedSend>[],
+  };
+  for (final send in sent) {
+    ref.read(clockSkewDetectorProvider).withdrawComplaint(send);
+  }
   final relayService = ref.read(relayServiceProvider);
   RelayPreferencesService? service;
   String? deletion;

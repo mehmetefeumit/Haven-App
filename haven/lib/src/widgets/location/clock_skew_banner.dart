@@ -173,8 +173,9 @@ class ClockSkewBanner extends ConsumerWidget {
             // The general announcement says the clock problem is gone, which
             // over-claims for the sole-source fault: there, no clock was ever
             // shown to be wrong (see resolveClockSkewCopy). Branch on the
-            // verdict that WAS on screen, not the cleared one.
-            isSoleSourceVerdict(previous)
+            // verdict that WAS on screen, not the cleared one. It over-claims
+            // too where the complaint only lost its subject.
+            isSoleSourceVerdict(previous) || next.withdrawn
                 ? l10n.clockSkewDisagreementResolvedAnnouncement
                 : l10n.clockSkewResolvedAnnouncement,
             Directionality.of(context),
