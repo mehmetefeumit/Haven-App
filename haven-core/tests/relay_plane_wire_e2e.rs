@@ -29,32 +29,27 @@ mod helpers;
 
 use std::sync::Arc;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
 use std::time::Duration;
 
 use haven_core::circle::{
     set_location_relays_for_test, CircleConfig, CircleManager, MemberKeyPackage, RelayType,
 };
 use haven_core::location::LocationMessage;
+use haven_core::nostr::mls::build_kp_maintenance_events;
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::nostr::mls::TrackedKeyPackage;
 use haven_core::profile::{
     build_metadata_event, fetch_profiles_assigned, set_profile_relays_for_test, PendingEdits,
     ProfileMetadata,
 };
-use haven_core::relay::catchup::run_catchup_all_circles;
+use haven_core::relay::catchup::run_catchup_in_background;
 use haven_core::relay::dial_witness::{dials_cover_exactly, DialWatch};
-use haven_core::relay::fanout::{
-    disown_for_test, DriveMode, EvolutionStatus, FanoutSend, LeaveStatus, LocationPublish,
-    LocationSeal, Publishing, RelayMappedFanout, WallClock,
-};
+use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, LocationPublish, LocationSeal};
 use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore};
 use haven_core::relay::maintenance::{
-    build_kp_maintenance_events, kp_event_d_tag, names_configured_list, probe_verdict,
-    read_kp_lifetime, serves_tracked_package, Probed,
+    names_configured_list, probe_verdict, serves_tracked_package, Probed,
 };
 use haven_core::relay::recording_front::{RecordedFrame, RecordingFront};
+use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode};
 use haven_core::relay::{
     allow_ws_loopback_for_test, build_nip65_relay_list_event, build_relay_list_event,
     set_discovery_relays_for_test, MemberLookup, RelayFetchOutcome, RelayManager,
@@ -65,13 +60,12 @@ use haven_local_relay::planes::policy::{Plane, Row, Verb};
 use haven_local_relay::planes::table::{List, PlaneTable, RelayIx, RelayMatch, RoutingEnd};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
 use nostr::prelude::{
-    Event, EventBuilder, Filter, Keys, Kind, PublicKey, SingleLetterTag, Tag, Timestamp,
-    ToBech32 as _,
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey, SingleLetterTag, Tag,
+    Timestamp, ToBech32 as _,
 };
-use nostr::Alphabet;
 use nostr_memory::MemoryDatabase;
-use nostr_relay_builder::prelude::MemoryDatabaseOptions;
-use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
+use nostr_sdk::error::ErrorKind;
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::NostrDatabase;
 use tempfile::TempDir;
 
@@ -168,28 +162,24 @@ const fn role_name(role: usize) -> &'static str {
 /// told about.
 struct Relay {
     _server: LocalRelay,
-    db: MemoryDatabase,
+    db: Arc<MemoryDatabase>,
     front: RecordingFront,
 }
 
 impl Relay {
     async fn run() -> Self {
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        // `nostr-relay-builder` picks a free port when the relay is built and
+        let db = Arc::new(MemoryDatabase::unbounded());
+        // nostr-sdk's local relay picks a free port when the relay is built and
         // binds it only when it runs, so a socket opened in between can take
         // it: that port is lost, and a fresh one is picked.
         let mut tries = 0;
         let relay = loop {
-            let relay = LocalRelay::new(RelayBuilder::default().database(db.clone()));
+            let relay = LocalRelay::builder().database(Arc::clone(&db)).build();
             let started = relay.run().await;
-            if let Err(nostr_relay_builder::Error::IO(error)) = &started {
-                if error.kind() == std::io::ErrorKind::AddrInUse && tries < 8 {
-                    tries += 1;
-                    continue;
-                }
+            // Its one I/O is that bind.
+            if started.as_ref().is_err_and(|e| e.kind() == ErrorKind::IO) && tries < 8 {
+                tries += 1;
+                continue;
             }
             assert!(started.is_ok(), "an in-process relay did not start");
             break relay;
@@ -403,7 +393,7 @@ impl Device {
 
     async fn key_package(&self, relays: &str) -> Event {
         build_kp_maintenance_events(
-            self.circle.session(),
+            self.circle.host(),
             &self.keys,
             &[relays.to_owned()],
             None,
@@ -422,17 +412,6 @@ impl Device {
         ]
     }
 
-    /// The product's driver over this device's publish pool and `transport`.
-    fn driver<'a, T: FanoutSend>(&'a self, transport: &'a T) -> Publishing<'a, T> {
-        Publishing {
-            fanout: transport,
-            publisher: &self.pool,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-    }
-
     /// Looks `who` up the way the app's invite does
     /// (`RelayManagerFfi::fetch_member_keypackage`): both relay lists from the
     /// discovery plane, then the key package from the NIP-65 write relays,
@@ -440,7 +419,6 @@ impl Device {
     async fn look_up(&self, who: &str, target: Option<&GroupId>) -> MemberKeyPackage {
         let admit = self
             .circle
-            .session()
             .key_package_admission_rule(target)
             .await
             .expect("the admission rule");
@@ -483,32 +461,48 @@ impl Device {
         wraps.len()
     }
 
-    async fn epoch(&self, group: &GroupId) -> u64 {
-        self.circle.group_epoch(group).await.expect("an epoch")
+    fn epoch(&self, group: &GroupId) -> u64 {
+        self.circle
+            .host()
+            .read_groups(|groups| groups.epoch(group))
+            .expect("an epoch")
     }
 
-    /// Seals a location for `group` and sends it through `transport`.
-    async fn share<T: FanoutSend>(&self, transport: &T, group: &GroupId) -> Event {
-        let driver = self.driver(transport);
-        let sealed = driver
-            .seal_location(&self.circle, group, &LocationMessage::new(48.85, 2.35))
+    /// Seals a location for `group` and sends it, as the app's publish does.
+    async fn share(&self, group: &GroupId) -> Event {
+        let sealed = self
+            .circle
+            .seal_location_driven(
+                group,
+                &LocationMessage::new(48.85, 2.35),
+                DriveMode::Full,
+                // Nothing here latches the sends of this account.
+                0,
+            )
             .await
             .expect("the seal runs");
-        let LocationSeal::Sealed { event, .. } = sealed.seal else {
+        let LocationSeal::Sealed { event, publish, .. } = sealed.seal else {
             panic!("a location the circle should take was deferred");
         };
         assert!(
-            matches!(
-                driver.publish_location(&self.circle, &event).await,
-                LocationPublish::Sent(Ok(_))
-            ),
+            publish == LocationPublish::Accepted,
             "a location was not acknowledged",
         );
-        *event
+        *event.expect("a sealed location is one event")
+    }
+
+    /// One catch-up sweep, as a background wake runs it.
+    async fn sweep(&self) {
+        let sends = BackgroundSends {
+            permitted: false,
+            window: None,
+            epoch: 0,
+        };
+        let _ = run_catchup_in_background(&self.circle, &self.pool, sweep_secs(), sends).await;
     }
 
     fn engine(&self) -> LiveSyncCore {
-        LiveSyncCore::new_local(Arc::clone(&self.circle), Arc::new(RelayManager::new()))
+        LiveSyncCore::new_local(Arc::clone(&self.circle))
     }
 }
 
@@ -544,7 +538,7 @@ fn junk(h: &str, count: usize, secs: u64) -> Vec<Event> {
                     Tag::parse(["h", &hex::encode([0x11u8; 32])]).expect("a tag"),
                 ])
                 .custom_created_at(Timestamp::from(secs))
-                .sign_with_keys(&Keys::generate())
+                .finalize(&Keys::generate())
                 .expect("junk signs")
         })
         .collect()
@@ -733,13 +727,20 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         .publish_event(&bob_kp, &[w.url(R::BWrite)])
         .await
         .expect("bob's key package is published");
-    let alice_kp = alice.key_package(&w.url(R::AKp)).await;
+    // Alice's maintenance pass mints hers and sends it to her own list.
+    alice
+        .circle
+        .maintain_key_package()
+        .await
+        .expect("alice's key-package pass runs");
+    let alice_kp = w
+        .front(R::AKp)
+        .frames()
+        .iter()
+        .find_map(|frame| sent_event(frame).filter(|event| event.kind == Kind::Custom(30443)))
+        .expect("alice's key package was sent to her own relay");
     let [alice_10050, alice_10002] = alice.relay_lists(&[w.url(R::AInbox)], &[w.url(R::AKp)]);
-    for (event, relay) in [
-        (&alice_kp, R::AKp),
-        (&alice_10002, R::AKp),
-        (&alice_10050, R::AInbox),
-    ] {
+    for (event, relay) in [(&alice_10002, R::AKp), (&alice_10050, R::AInbox)] {
         alice
             .pool
             .publish_event(event, &[w.url(relay)])
@@ -754,20 +755,12 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         &[&alice_10002, &alice_10050],
     ))
     .await;
-    let package = BASE64
-        .decode(&alice_kp.content)
-        .expect("the 30443 content is base64");
-    let lifetime = read_kp_lifetime(&package);
-    let tracked = TrackedKeyPackage {
-        slot: kp_event_d_tag(&alice_kp).expect("a slot"),
-        published: Some(alice_kp.clone()),
-        created_at: Some(alice_kp.created_at.as_secs()),
-        package,
-        pending: None,
-        adopted: false,
-        replacement_owed: false,
-        consumed_but_held: false,
-    };
+    let tracked = alice
+        .circle
+        .host()
+        .key_package_state()
+        .await
+        .expect("alice's key-package record");
     // The maintenance passes' probes, judged as they judge them for the
     // relay settings board: each kind asked only where it is expected.
     let own = alice.keys.public_key();
@@ -812,7 +805,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
                 names_configured_list(mine, &inbox)
             }) == [Probed::Current; 2]
             && judged(&packages, Kind::Custom(30443), &|mine| {
-                serves_tracked_package(mine, Some(&tracked), lifetime)
+                serves_tracked_package(mine, &own, &tracked)
             }) == [Probed::Current],
         "the relay settings board does not find what was just published",
     );
@@ -828,23 +821,18 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
     // Step 3: circle A drawn from the location pool, circle B on a list Alice
     // names, each with Bob. A routing is recorded at the call that stages it.
     let step = w.next();
-    let alice_transport = alice.pool.fanout_transport();
-    let driver = alice.driver(&alice_transport);
-    // Each driver call boxed: their futures would otherwise all sit in this
+    // Each driven call boxed: their futures would otherwise all sit in this
     // scenario's one frame.
-    let a = Box::pin(driver.create_circle(
-        &alice.circle,
-        &alice.keys,
-        vec![bob_member.clone()],
-        &CircleConfig::new("A"),
-    ))
+    let a = Box::pin(
+        alice
+            .circle
+            .create_circle_driven(std::slice::from_ref(&bob_member), &CircleConfig::new("A")),
+    )
     .await
     .expect("circle A is created")
     .circle;
-    let b = Box::pin(driver.create_circle(
-        &alice.circle,
-        &alice.keys,
-        vec![bob_member],
+    let b = Box::pin(alice.circle.create_circle_driven(
+        &[bob_member],
         &CircleConfig::new("B").with_relays([w.url(R::LocB)]),
     ))
     .await
@@ -916,7 +904,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
             carol_member.inbox_relays == [w.url(R::CInbox)],
             "premise: the lookup read carol's inbox list",
         );
-        let added = Box::pin(driver.add_members(&alice.circle, gid, &[carol_member]))
+        let added = Box::pin(alice.circle.add_members_driven(gid, &[carol_member]))
             .await
             .expect("carol is invited");
         assert!(
@@ -932,19 +920,22 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
 
     // Step 6: locations in both circles, Bob's plane stopped.
     w.next();
-    let carol_transport = carol.pool.fanout_transport();
-    let alice_in_a = alice.share(&alice_transport, &a_gid).await;
-    let alice_in_b = alice.share(&alice_transport, &b_gid).await;
-    let carol_in_a = carol.share(&carol_transport, &a_gid).await;
+    let alice_in_a = alice.share(&a_gid).await;
+    let alice_in_b = alice.share(&b_gid).await;
+    let carol_in_a = carol.share(&a_gid).await;
     needles.extend([alice_in_a.id, alice_in_b.id, carol_in_a.id].map(|id| id.to_hex()));
 
     // Step 7: circle B moves to another relay; the move's commit goes to the
     // routing it leaves, which stays kept, and the next location to the new.
     let step = w.next();
     w.table.add_routing(&b_h, World::ix(R::LocC), step);
-    let moved = Box::pin(driver.update_relays(&alice.circle, &b_gid, &[w.url(R::LocC)]))
-        .await
-        .expect("circle B's relays change");
+    let moved = Box::pin(
+        alice
+            .circle
+            .update_circle_relays_driven(&b_gid, &[w.url(R::LocC)]),
+    )
+    .await
+    .expect("circle B's relays change");
     assert!(
         moved.status == EvolutionStatus::Confirmed,
         "the relay change was not acknowledged"
@@ -963,16 +954,16 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
             left_at_secs: None,
         },
     );
-    needles.push(alice.share(&alice_transport, &b_gid).await.id.to_hex());
+    needles.push(alice.share(&b_gid).await.id.to_hex());
 
     // Step 8: Carol catches up and applies the move: a peer commit is held for
     // MDK's quiescence window (tracker T-CONVERGENCE-CLOCK) before it applies,
     // so the wall clock has crossed the second Alice's location in A was
     // sealed in — the second step 9 buries it under.
     w.next();
-    let _ = run_catchup_all_circles(&carol.circle, &carol.pool, sweep_secs()).await;
+    carol.sweep().await;
     assert!(
-        carol.epoch(&b_gid).await == alice.epoch(&b_gid).await,
+        carol.epoch(&b_gid) == alice.epoch(&b_gid),
         "premise: carol's catch-up applied the relay change",
     );
     let buried_at = alice_in_a.created_at.as_secs() + 1;
@@ -990,24 +981,19 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
     for event in &pile {
         index(&mut w.table, event);
     }
-    let _ = run_catchup_all_circles(&bob.circle, &bob.pool, sweep_secs()).await;
+    bob.sweep().await;
     assert!(
-        bob.epoch(&a_gid).await == alice.epoch(&a_gid).await
-            && bob.epoch(&b_gid).await == alice.epoch(&b_gid).await,
+        bob.epoch(&a_gid) == alice.epoch(&a_gid) && bob.epoch(&b_gid) == alice.epoch(&b_gid),
         "premise: bob's catch-up brought him to both circles' epochs",
     );
 
     // Step 10: Bob shares in A and leaves B.
     w.next();
-    let bob_transport = bob.pool.fanout_transport();
-    bob.share(&bob_transport, &a_gid).await;
-    let left = Box::pin(bob.driver(&bob_transport).leave(
-        &bob.circle,
-        &b_gid,
-        &bob.keys.public_key(),
-    ))
-    .await
-    .expect("bob's leave runs");
+    bob.share(&a_gid).await;
+    let pressed_ms = Timestamp::now().as_secs() * 1_000;
+    let left = Box::pin(bob.circle.leave_circle_driven(&b_gid, pressed_ms))
+        .await
+        .expect("bob's leave runs");
     assert!(
         left.status == LeaveStatus::Proposed,
         "bob's leave was not proposed"
@@ -1108,18 +1094,16 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         )],
     );
 
-    // Plant 2: a location of A, sent by the product's own fanout transport
-    // behind a map that turns A's relay into Alice's inbox.
+    // Plants 2 and 3 send an event of the session's transport again. Its
+    // record ended on the acknowledgement, so the plain publish takes it.
+    //
+    // Plant 2: Alice's location in A on her own inbox.
     w.next();
-    let (loc_a, a_inbox) = (w.url(R::LocA), w.url(R::AInbox));
-    let mapped = RelayMappedFanout::new(alice.pool.fanout_transport(), move |target| {
-        if target == loc_a {
-            a_inbox.clone()
-        } else {
-            target.to_owned()
-        }
-    });
-    alice.share(&mapped, &a_gid).await;
+    alice
+        .pool
+        .publish_event(&alice_in_a, &[w.url(R::AInbox)])
+        .await
+        .expect("the relay takes it");
     plant(
         &mut w,
         2,
@@ -1132,9 +1116,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         )],
     );
 
-    // Plant 3: Carol's Welcome on Bob's inbox. The driver no longer owns it
-    // (its record ended on the acknowledgement); the disown makes that so
-    // whatever the record's state, so the plain publish takes it.
+    // Plant 3: Carol's Welcome on Bob's inbox.
     w.next();
     let carol_welcome = w
         .front(R::CInbox)
@@ -1142,7 +1124,6 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         .iter()
         .find_map(|frame| sent_event(frame).filter(|event| event.kind == Kind::GiftWrap))
         .expect("carol's welcome was recorded");
-    disown_for_test(&carol_welcome.id);
     alice
         .pool
         .publish_event(&carol_welcome, &[w.url(R::BInbox)])
@@ -1167,7 +1148,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         .fetch_events(
             Filter::new()
                 .kind(Kind::Custom(445))
-                .custom_tag(SingleLetterTag::lowercase(Alphabet::H), a_h.clone()),
+                .custom_tag(SingleLetterTag::LOWERCASE_H, a_h.clone()),
             &[w.url(R::P0)],
             Some(budget()),
         )
@@ -1232,9 +1213,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
     // list names circle A's location relay and a profile relay ahead of
     // Alice's inbox (the seed every install shares, so that overlap is
     // declared), and his NIP-65 write set names the profile relay; his ground
-    // truth is the shared seed alone. Today the product follows the lists —
-    // the recorded product finding "Welcome/lookup steering" (PLAN_v2 §4
-    // finding 1; owner decision OQ-1: no product change in this work): the
+    // truth is the shared seed alone. The product follows the lists: the
     // key-package lookup asks the profile relay, and the Welcome goes to every
     // relay of the list at once — the location relay and the profile relay
     // among them. When the drop rule lands, this set becomes empty: the
@@ -1260,13 +1239,33 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         step,
     );
     let dave_member = alice.look_up(&dave.hex(), Some(&a_gid)).await;
-    let invited = Box::pin(driver.add_members(&alice.circle, &a_gid, &[dave_member]))
+    let invited = Box::pin(alice.circle.add_members_driven(&a_gid, &[dave_member]))
         .await
         .expect("dave's invitation runs");
     assert!(
         invited.status == EvolutionStatus::Confirmed && invited.welcomes_sent == 1,
         "premise: dave's invitation was acknowledged",
     );
+    // The invite ends at the first inbox relay's acknowledgement, which may
+    // come before the last one was sent its copy.
+    for role in [R::LocA, R::P0, R::AInbox] {
+        within(
+            "dave's welcome reaches every relay of his list",
+            w.front(role).wait_for(|frames| {
+                let to_dave = |event: Event| {
+                    event.kind == Kind::GiftWrap
+                        && event
+                            .tags
+                            .public_keys()
+                            .any(|pk| pk == dave.keys.public_key())
+                };
+                frames
+                    .iter()
+                    .any(|frame| sent_event(frame).is_some_and(to_dave))
+            }),
+        )
+        .await;
+    }
     plant(
         &mut w,
         7,
