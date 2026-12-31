@@ -6,9 +6,9 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `acknowledged_by`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `commit_event_to_json`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `judge_key_packages`, `key_package_pass`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `maintain_relay_list_category`, `maintenance_now_secs`, `mark_kp_slot_retirement_done`, `max_log_level`, `member_key_packages`, `mint_key_package`, `new`, `no_network`, `now_ms`, `now_secs`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `publish_and_promote`, `publishing`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `retire_malformed_kp_slot`, `retract_kp_slots`, `run_blocking`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `unknown`, `usable_profile_pool`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Driving`, `InMemoryStorage`, `KpMintPlan`, `KpRetirementInputs`, `KpRetirementTick`, `ProfileStampLists`, `StagedPublish`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `delete`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `exists`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `retrieve`, `store`
+// These functions are ignored because they are not marked as `pub`: `answer_press`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `bare`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `drive_hold`, `drive_mode`, `drive_now_ms`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `in_front`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `made`, `maintain_relay_list_category`, `max_log_level`, `member_key_packages`, `no_network`, `now_ms`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `run_blocking`, `sends_latch`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `unknown`, `usable_profile_pool`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InMemoryStorage`, `ProfileStampLists`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `delete`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `exists`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `retrieve`, `store`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
 
 /// Returns the per-process log handle for `value`, e.g. `circle#a91f3c`.
@@ -560,7 +560,7 @@ void setBlossomServerForTest({required String url}) =>
 /// test that has to check what reached a relay — and `None` in any build
 /// without debug assertions, a release among them, where the event never
 /// leaves Rust. No app path calls it (`a_sealed_locations_test_accessor_is_debug_only_and_unused_by_the_app`);
-/// it returns the very event the location's send hands every relay, writes
+/// it returns the very event the location's send handed every relay, writes
 /// no log and renders through no `Debug`.
 String? sealedLocationEventJsonForTest({required SealedLocationFfi sealed}) =>
     RustLib.instance.api.crateApiSealedLocationEventJsonForTest(sealed: sealed);
@@ -730,11 +730,6 @@ abstract class ChangeNoticeFfi implements RustOpaqueInterface {
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<CircleManagerFfi>>
 abstract class CircleManagerFfi implements RustOpaqueInterface {
-  /// Wipes local state for the `Abandon` plan — sole-member cleanup with
-  /// no MLS commit and no relay publish. Refreshes the member directory for
-  /// the same reason as [`complete_leave`](Self::complete_leave).
-  Future<void> abandonCircleLocalOnly({required List<int> mlsGroupId});
-
   /// Accepts an invitation to join a circle, keyed by the gift-wrap event id.
   ///
   /// Feeds the still-encrypted 1059 held for `gift_wrap_id` (the stand-in
@@ -743,7 +738,9 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// that can never be accepted on this device comes back as the typed
   /// [`AcceptFailureFfi::NeedsNewInvite`], already resolved like a decline;
   /// one that would replace a circle this device still holds comes back as
-  /// [`AcceptFailureFfi::RejoinConfirmationRequired`], still held.
+  /// [`AcceptFailureFfi::RejoinConfirmationRequired`], still held, and one
+  /// behind a change this device made to that circle as
+  /// [`AcceptFailureFfi::OwnChangeUnresolved`], still held too.
   Future<AcceptInvitationOutcomeFfi> acceptInvitation({
     required List<int> giftWrapId,
   });
@@ -754,9 +751,15 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// notice shows it all again. A second call with the same notice drops
   /// nothing more. The notes that say what is (unread input, a relay change
   /// awaiting the foreground) are not dropped; they end when it does.
-  /// Returns `false` when a write since the read superseded the notice:
+  /// Returns `false` only when a write since the read superseded the notice:
   /// read and show the next one.
-  bool acknowledgeShownNotice({required ChangeNoticeFfi notice});
+  ///
+  /// # Errors
+  ///
+  /// A fixed message when the session or its store could not be had: nothing
+  /// was dropped, and asking again at once is no help. The next notice shows
+  /// it again.
+  Future<bool> acknowledgeShownNotice({required ChangeNoticeFfi notice});
 
   /// Adds a relay to one category (idempotent).
   ///
@@ -834,16 +837,18 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
 
   /// What `mls_group_id`'s circle has not been told about its changes, to be
   /// shown. Reading takes nothing: a process that dies before the notice is
-  /// acknowledged reads it again.
-  ChangeNoticeFfi changeNotice({required List<int> mlsGroupId});
+  /// acknowledged reads it again. It waits for no hold of the session, only
+  /// for a write to its store.
+  Future<ChangeNoticeFfi> changeNotice({required List<int> mlsGroupId});
 
   /// Whether a fetched KeyPackage event (JSON) can be invited: into the
   /// existing circle `mls_group_id`, or — `None` — into a new circle.
   ///
   /// MDK's own admission check decides
-  /// ([`haven_core::nostr::mls::SessionManager::key_package_admission`]), so
-  /// the pickers can say "needs to update Haven" or "can't be invited right
-  /// now" before an invite that the engine would refuse.
+  /// (`CircleManager::key_package_admission`), so the pickers can say
+  /// "needs to update Haven" or "can't be invited right now" before an
+  /// invite that the engine would refuse. An event that is not its
+  /// author's (Security Rule 16) cannot be invited.
   ///
   /// # Errors
   ///
@@ -864,20 +869,14 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// Returns a fixed error string if the store cannot be read.
   Future<CircleSelectionFfi> circleSelection();
 
-  /// Removes the local circle row after a successful leave sequence, or
-  /// for the `OrphanLocalOnly` plan.
-  ///
-  /// Also refreshes the member directory, so the departed circle's co-members
-  /// stop reading as current members and start their retention window —
-  /// deleting the circle row does not cascade to the directory.
-  Future<void> completeLeave({required List<int> mlsGroupId});
-
   /// The user's consent to the offer of the held invitation `gift_wrap_id`
   /// whose token is `local_state_token`, as
   /// [`Self::rejoin_offers_for_invitation`] showed it. A branch that moved
   /// since comes back as [`AcceptFailureFfi::RejoinConfirmationRequired`]
-  /// (read the offers again); an offer no longer held, or one now declined,
-  /// as [`AcceptFailureFfi::NeedsNewInvite`].
+  /// (read the offers again); a copy of the circle this device's own change
+  /// still holds, as [`AcceptFailureFfi::OwnChangeUnresolved`] (press
+  /// again later); an offer no longer held, or one now declined, as
+  /// [`AcceptFailureFfi::NeedsNewInvite`].
   Future<AcceptInvitationOutcomeFfi> confirmGroupRejoin({
     required List<int> giftWrapId,
     required List<int> localStateToken,
@@ -1123,9 +1122,8 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
 
   /// Gets a circle by its MLS group ID.
   ///
-  /// Async: resolving the roster reads the Dark Matter session (which is
-  /// `&mut`-serialized behind a `tokio` mutex), so this awaits directly on
-  /// the current worker rather than dispatching to the blocking pool.
+  /// The roster is the session's last snapshot, read without waiting for
+  /// a hold.
   Future<CircleWithMembersFfi?> getCircle({required List<int> mlsGroupId});
 
   /// Gets all circles.
@@ -1136,7 +1134,8 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
 
   /// Gets members of a circle with resolved contact info.
   ///
-  /// Async: reads the roster from the Dark Matter session (awaits directly).
+  /// The roster is the session's last snapshot, read without waiting for
+  /// a hold.
   Future<List<CircleMemberFfi>> getMembers({required List<int> mlsGroupId});
 
   /// Gets all pending invitations from the in-memory held-welcome store.
@@ -1207,23 +1206,21 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   // HINT: Make it `#[frb(sync)]` to let it become the default constructor of Dart class.
   /// Creates a new circle manager bound to the device identity.
   ///
-  /// Initializes both the Dark Matter MLS session (`session.sqlite`) and the
-  /// circle metadata database (`circles.db`) at the given data directory.
-  /// Ensures the platform keyring store is initialized first (idempotent).
+  /// Opens the MLS session and the circle metadata store in the given data
+  /// directory. Ensures the platform keyring store is initialized first
+  /// (idempotent).
   ///
-  /// # Dark Matter identity gating (DM-4)
+  /// The session signs as this identity for as long as it is open: its
+  /// account identity, its NIP-59 welcome signer and its
+  /// account-identity-proof signer (Rule 1), so no call made on it takes
+  /// the secret again to change a circle or publish a `KeyPackage`.
+  /// `identity_secret_bytes` are the 32 bytes of
+  /// `NostrIdentityManager.get_secret_bytes()`; they are
+  /// `Zeroizing`-wrapped and dropped before this returns.
   ///
-  /// The Dark Matter [`SessionManager`] binds the device's Nostr identity as
-  /// its account identity, its NIP-59 welcome signer, AND its hardened
-  /// account-identity-proof signer (Rule 1), so the identity secret is now a
-  /// HARD construction requirement — the engine cannot open without it.
-  /// `identity_secret_bytes` (32 bytes, from
-  /// `NostrIdentityManager.get_secret_bytes()`) MUST be present; a wrong
-  /// length or missing identity fails closed with a clear error, matching the
-  /// existing identity-gating call sites. The bytes are `Zeroizing`-wrapped
-  /// and dropped before this returns.
+  /// # Errors
   ///
-  /// [`SessionManager`]: haven_core::nostr::mls::SessionManager
+  /// An [`OpenFailureFfi`], read by its field, never its text (Rule 8).
   static Future<CircleManagerFfi> newInstance({
     required String dataDir,
     required List<int> identitySecretBytes,
@@ -1281,13 +1278,6 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// as it runs. A lock read: no network, never waits on a pass.
   OwnRelayBoardFfi ownRelayBoard();
 
-  /// Classifies the leave operation — see [`LeavePlanFfi`] for the
-  /// Flutter-side state machine.
-  Future<LeavePlanFfi> planLeave({
-    required List<int> mlsGroupId,
-    required String selfPubkeyHex,
-  });
-
   /// Processes a gift-wrapped Welcome event (kind 1059).
   ///
   /// This is the high-level API for processing incoming invitations.
@@ -1341,17 +1331,6 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   ///
   /// Returns a redacted error string on database failure.
   Future<ProfilePoolStatusFfi> profilePoolStatus();
-
-  /// Returns a `SelfRemove` proposal event JSON. Publish it, then call
-  /// [`complete_leave`](Self::complete_leave).
-  ///
-  /// A bare `SelfRemove` proposal has NO `PendingStateRef` — a remaining
-  /// member commits it later (RFC 9420 §12.1.2), so there is nothing to
-  /// confirm or roll back. The returned string is the signed kind:445 event
-  /// JSON to publish to the circle's relays. `None` when this epoch's
-  /// proposal already exists: the leave stands, there is nothing new to
-  /// publish, and the caller proceeds as after a publish.
-  Future<String?> proposeLeave({required List<int> mlsGroupId});
 
   /// Deletes every row whose `purge_after < now_unix_secs`.
   ///
@@ -1515,10 +1494,10 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// sweep.
   ///
   /// The other thing this adds over `fetch_member_profiles`: `pubkey` accepts
-  /// EITHER hex or bech32 (`npub1…`), via `PublicKey::parse` (the pattern
+  /// EITHER hex or bech32 (`npub1…`), via [`parse_public_key`] (the pattern
   /// already used to resolve another user's pubkey in
   /// `relay/manager.rs`). `fetch_member_profiles` itself stays hex-only
-  /// (`PublicKey::from_hex`) — Dart has no npub-to-hex decoder, so that
+  /// (`public_key_from_hex`) — Dart has no npub-to-hex decoder, so that
   /// translation has to happen on this side of the boundary.
   ///
   /// A `pubkey` that parses (bech32 checksum included) but resolves to no
@@ -1685,35 +1664,10 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// Returns whether `pubkey_hex` is still in the circle's current MLS
   /// roster — the REV-1 leaver-backstop liveness predicate.
   ///
-  /// The Dart leave flow polls this with the leaver's OWN pubkey after
-  /// publishing a `SelfRemove` (see [`propose_leave`](Self::propose_leave)):
-  /// while it returns `true` the leaver re-issues a fresh `propose_leave` on
-  /// each epoch advance; once it returns `false` the eviction has landed and
-  /// [`complete_leave`](Self::complete_leave) can wipe local state. Fails
-  /// SAFE to `false` when the group is gone or the caller has been evicted,
-  /// so a removed leaver stops re-issuing. Error strings are hex-redacted by
-  /// the core method (Security Rule 4/8).
+  /// `false` when the group is gone or `pubkey_hex` was evicted.
   Future<bool> stillAMember({
     required List<int> mlsGroupId,
     required String pubkeyHex,
-  });
-
-  /// Gives a terminal disposition to stored convergence inputs the relay can
-  /// no longer redeliver, across every circle, and reports what still gates
-  /// outbound sends.
-  ///
-  /// The "repair sharing" entry point: a future-epoch application row is kept
-  /// `Retryable` by the engine so a late commit can still resolve it, and
-  /// when that commit never arrives the row gates every send for its circle
-  /// — through restarts, because hydration keeps it for the same reason. This
-  /// is the only thing that clears one. `now_secs` is the wall clock in Unix
-  /// seconds.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the MLS message store cannot be read or written.
-  Future<ConvergenceSweepFfi> sweepUnresolvableInputs({
-    required BigInt nowSecs,
   });
 
   /// Publishes whatever the own-profile outbox is holding, and re-sends the
@@ -1745,7 +1699,7 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   ///
   /// A fixed message when the circle store cannot be read: an empty list
   /// would hide a member the user tried to remove.
-  List<String> unmadeRemovalMembers({required List<int> mlsGroupId});
+  Future<List<String>> unmadeRemovalMembers({required List<int> mlsGroupId});
 
   /// Persists a last-known location row.
   ///
@@ -1934,12 +1888,23 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// begins a relay call it would not have the room to finish, so the OS
   /// ending the process never leaves one stored as possibly exposed.
   ///
+  /// `sends_permitted` is whether Haven is allowed to restart sharing on its
+  /// own, read after `sends_epoch`
+  /// ([`RelayManagerFfi::background_sends_epoch`]). When it is, the burst's
+  /// first drive makes what the circles owe in the room the budget leaves;
+  /// when it is not, or an end landed since the token was read, the burst
+  /// begins no change.
+  ///
   /// # Errors
   ///
   /// As [`Self::open_background_burst`], except that no session — none
   /// installed, or one that has stopped — is the typed
   /// [`BurstOpenFfi::NoSession`].
-  Future<BurstOpenFfi> openBackgroundBurstWithin({required BigInt budgetMs});
+  Future<BurstOpenFfi> openBackgroundBurstWithin({
+    required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  });
 
   /// Closes whatever is open: drops every standing REQ and disconnects the
   /// engine's sockets, leaving the session alive and re-openable.
@@ -2023,6 +1988,22 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// Returns an error if there is no active session, the lock is poisoned,
   /// the caller did not claim the foreground, or a re-subscription fails.
   Future<void> resumeAfterBackground({required bool foreground});
+
+  /// The burst's maintenance, to ask for after its location pass: the
+  /// `KeyPackage` and the stored sends, in what is left of the burst.
+  /// `sends_permitted` and `sends_epoch` as at
+  /// [`Self::open_background_burst_within`], read again for this call. It
+  /// does nothing when not permitted, outside a burst, and with no session;
+  /// what it took in reaches the app as anything the session receives does
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-BACKGROUND-DRIVE).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the lock is poisoned.
+  Future<void> runBurstMaintenance({
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  });
 
   /// Holds the sockets open until the engine's commit traffic has quiesced,
   /// so the pause that follows cannot cut a commit between SEND and OK
@@ -2255,15 +2236,16 @@ abstract class NostrIdentityManager implements RustOpaqueInterface {
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RelayManagerFfi>>
 abstract class RelayManagerFfi implements RustOpaqueInterface {
-  /// Invites `members` to the circle through the fanout driver: the circle's
-  /// older records are driven first, the invite is staged under a record of
-  /// its own and driven, and each Welcome goes from a record of its own to
+  /// Invites `members` to the circle: the invite is staged under a durable
+  /// record and sent, and each Welcome goes from a record of its own to
   /// its invitee's inbox relays once a relay takes the commit.
   ///
   /// `foreground` is the caller's word that the app is in front of its user;
   /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
-  /// whose Welcome would be larger than a relay takes is undone before
-  /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
+  /// too large for the circle's relays is undone whole, and nobody is added
+  /// ([`RefusalFfi::CircleFull`]); one whose Welcome alone every inbox relay
+  /// of its invitee refuses as too large stands
+  /// ([`EvolutionOutcomeFfi::welcome_too_large`]).
   Future<EvolutionOutcomeFfi> addMembersDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -2280,6 +2262,11 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required bool foreground,
   });
 
+  /// The token of the process's latch on background sends: read it BEFORE
+  /// the permission it goes with, and hand both to the call
+  /// ([`BackgroundSendsFfi::epoch`]). It waits for nothing. Never logged.
+  BigInt backgroundSendsEpoch();
+
   /// What the user needs to know first about the circle of
   /// `mls_group_id`, worst first; `None` when nothing holds it. One standing
   /// read: what holds its sends is read in the caller's claimed mode, so
@@ -2295,22 +2282,24 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required bool foreground,
   });
 
-  /// Creates a circle through the fanout driver: the create writes a
-  /// delivery record for each founding Welcome before it returns, and each
-  /// is then sent from it — the exact stored gift wrap, to its invitee's
-  /// inbox relays alone, until one acknowledges it. A Welcome no relay took
-  /// is sent again by later foreground drives, for a day.
+  /// Creates a circle: each founding Welcome is sent from its durable
+  /// record, to its invitee's inbox relays alone, until one acknowledges
+  /// it.
   ///
   /// `foreground` is the caller's word that the app is in front of its
   /// user; a circle is created only then ([`RefusalFfi::ForegroundOnly`]).
   /// An invitee with no inbox relay a Welcome could reach refuses the
   /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
   /// as does an empty `relays` the location pool cannot serve once the
-  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
-  /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
+  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]). A
+  /// founding Welcome every inbox relay of its invitee refuses as too large
+  /// leaves the circle created, and is told
+  /// ([`CircleCreationOutcomeFfi::welcome_too_large`]).
+  ///
+  /// No secret is taken: the session signs as the identity it was opened
+  /// with.
   Future<CircleCreationOutcomeFfi> createCircleDriven({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     String? description,
@@ -2319,19 +2308,25 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required bool foreground,
   });
 
-  /// Removes a single relay from the persistent connection pool by URL
-  /// and tears down its WebSocket.
+  /// Removes a single relay by URL from this manager's pool and from the
+  /// pool each open session sends on, and tears down its WebSocket there;
+  /// a session's pool with a send under way is closed whole behind it.
   ///
   /// Used by the relay-preferences UI when the user explicitly removes
   /// a relay so we do not keep leaking metadata via an idle WebSocket
-  /// to a relay the user no longer trusts. Routed through the same
-  /// `nostr_sdk::Client` that powers `publish_event`, `fetch_events`,
-  /// and `subscribe` so removal is symmetric with addition.
+  /// to a relay the user no longer trusts.
   ///
   /// Returns `Ok(())` even when the relay was never connected — the
   /// caller's intent ("stop talking to this relay") is satisfied either
   /// way.
   Future<void> disconnectRelay({required String url});
+
+  /// Ends every background send of the process, in every session: no call
+  /// given a token read before this sends anything after it. For the user's
+  /// choice (background sharing turned off, "Not now", coming back to the
+  /// app) and for the end of an operating system's window. It waits for
+  /// nothing, and counts though no session is open.
+  void endBackgroundSends();
 
   /// Fetches the gift wraps (kind 1059) addressed to `circle`'s own
   /// identity, merged across `relays`.
@@ -2462,88 +2457,59 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// List of relay URLs from "r" tags, or empty if no relay list is published.
   Future<List<String>> fetchNip65Relays({required String pubkey});
 
-  /// Gets the connection status of all relays.
+  /// The connection status of every relay this process sends to: this
+  /// manager's pool and the pool each open session sends on, a relay in
+  /// both once and connected when either is.
   Future<List<RelayConnectionStatusFfi>> getRelayStatus();
 
-  /// Ingests one received `kind:445` (a poll's) through the fanout driver:
-  /// its circle's records are driven first, and whatever the engine stages
-  /// on the way is recorded and driven.
+  /// Ingests one received `kind:445` (a poll's), once it is shown to be its
+  /// author's (Security Rule 16); whatever the engine stages on the way is
+  /// recorded and sent.
   Future<IngestOutcomeFfi> ingestDriven({
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
   });
 
-  /// Leaves the circle: the intent is written first, and from then nothing
-  /// is shared with the circle; the proposal is recorded and driven.
+  /// The user's press of Leave, taken wherever the app is by now, since it
+  /// landed in front of the user (`docs/MDK_UPSTREAM_TRACKER.md`
+  /// T-FOREGROUND-CHANGES): it is recorded before it waits for the session,
+  /// and the leave's first steps are made in one hold. Once recorded nothing
+  /// is shared with the circle, and [`Self::resume_leave_driven`] or a drive
+  /// carries the leave on. A circle there is nobody to tell of the leave —
+  /// one that has ended, one this device is alone in, a row whose group is
+  /// gone — is left at once, on this device alone.
+  ///
+  /// # Errors
+  ///
+  /// A fixed message when the press failed and no leave of the circle
+  /// stands: the user asks again.
   Future<LeaveOutcomeFfi> leaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   });
 
-  /// `KeyPackage` maintenance — republish-if-missing into a stable NIP-33 `d`
-  /// slot on the user's own NIP-65 relays. Also the FIRST-publish path
-  /// (onboarding / login): a responding relay serving nothing + no tracked
-  /// slot mints a fresh package.
+  /// One tick of the account's `KeyPackage` upkeep, the first publish
+  /// included: the core reads what the user's own relays serve and MDK
+  /// decides whether to provision, republish or replace
+  /// (`CircleManager::maintain_key_package`). Fail-soft and idempotent. No
+  /// secret is taken: the session signs as the identity it was opened with.
   ///
-  /// Dart-timer-driven (the identity secret lives only in Dart, Security Rule
-  /// 9): the secret bytes are consumed per-call and zeroized. Fail-soft and
-  /// idempotent — one tick of the periodic maintenance loop.
+  /// `foreground` is the caller's claim: `true` ONLY when the app's lifecycle
+  /// reads `resumed` at the call. Without it the tick does nothing
+  /// ([`KpMaintenanceActionFfi::AwaitingForeground`]); a background burst's
+  /// own is [`LiveSyncFfi::run_burst_maintenance`]
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-CHANGES).
   ///
-  /// The tracked package lives in MDK's durable lifecycle record
-  /// (`SessionManager::tracked_key_package`); this is the scheduler over it
-  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-KP-DRIVER). Steps:
-  /// 1. Derive `Keys`/pubkey from the secret bytes (zeroized after).
-  /// 2. Honour the spec's `not_after` init-key deletion bound (4a below) —
-  ///    unconditionally, before any relay decision, because that bound does
-  ///    not depend on the transport.
-  /// 3. Probe the user's OWN NIP-65 relays (dedup'd, own-relays-only — never a
-  ///    default union, never a lookup relay; an install never seeded is seeded
-  ///    first) for kind-30443 events authored by self, and build the presence
-  ///    snapshot.
-  /// 4. A replacement staged by an earlier tick that no relay acknowledged is
-  ///    republished, byte for byte, and promoted on the first acknowledgement.
-  /// 5. Otherwise decide via [`decide_kp_maintenance`]: on `SeedD` record the
-  ///    slot and decide once more, so the same tick mints into it; on a heal
-  ///    republish the tracked event's own bytes; on a
-  ///    replacement stage a fresh package (minted and frozen in one MDK
-  ///    transaction), publish it to OWN relays only, and promote it on the
-  ///    first acknowledgement — which deletes the private material of every
-  ///    package it supersedes.
-  ///
-  /// # Lifetime-aware rotation
-  ///
-  /// A `KeyPackage` carries an MLS `Lifetime` and stops validating at
-  /// `not_after` (84 days for the OpenMLS default Haven inherits, which is
-  /// also the Marmot maximum). Past that instant the 30443 is still on the
-  /// relay and still fetchable, but every `Add` referencing it fails
-  /// validation — the account is **silently uninvitable**. So the tick asks
-  /// the package itself, never a Nostr timestamp, whether it is past
-  /// `KP_ROTATE_AT_LIFETIME_FRACTION` of its own window.
-  ///
-  /// # 4a. The `not_after` deletion bound
-  ///
-  /// `foundation/key-packages.md`: a last-resort `KeyPackage` MUST delete its
-  /// private `init_key` at the earlier of (a) confirmed publication of a
-  /// replacement — the promotion in [`Self::mint_key_package`] — or (b)
-  /// `Lifetime.not_after`. Bound (b) is transport-independent, so it runs
-  /// here even when no relay responded and nothing can be published.
-  /// Retaining it would mean a compromise of that one key decrypts *every
-  /// recorded Welcome* ever sent to it. The slot survives, so the
-  /// replacement reuses it.
-  ///
-  /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]),
-  /// and sends each relay at most one offer of each event, settled by that
-  /// relay's own `OK`. It runs under the account's one maintenance lock, and
-  /// a request made while a pass of its kind waits for that lock joins it.
+  /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]).
+  /// It takes turns with the relay-list pass, and a request made while a
+  /// pass of its kind waits for its turn joins it
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-OWN-PASS-TURNS).
   ///
   /// Returns a presence-only [`KpMaintenanceOutcomeFfi`] (counters + enum).
-  ///
-  /// [`decide_kp_maintenance`]: haven_core::relay::maintenance::decide_kp_maintenance
   Future<KpMaintenanceOutcomeFfi> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   });
 
   /// M8-1 relay-list maintenance — republish-if-missing/drifted for the
@@ -2570,8 +2536,9 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   ///
   /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]),
   /// and sends each relay at most one offer of each event, settled by that
-  /// relay's own `OK`. It runs under the account's one maintenance lock, and
-  /// a request made while a pass of its kind waits for that lock joins it.
+  /// relay's own `OK`. It takes turns with the `KeyPackage` tick, and a
+  /// request made while a pass of its kind waits for its turn joins it
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-OWN-PASS-TURNS).
   /// Beside the inbox list's pass, a pass asked for in the `foreground` asks
   /// each own inbox relay for this account's gift wraps and writes how each
   /// answered onto the board, which the relay settings page warns from when
@@ -2619,22 +2586,11 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required List<String> relays,
   });
 
-  /// Sends a location [`Self::seal_location_driven`] sealed, once, to the
-  /// relays its record names, and ends its record whatever was answered.
+  /// What the relays answered to the location
+  /// [`Self::seal_location_driven`] sealed and sent, told once: asked
+  /// again, [`LocationPublishFfi::Ended`]. No relay is called.
   Future<LocationPublishFfi> publishLocationDriven({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
-  });
-
-  /// Drives the re-invites MDK owes — fresh key packages looked up through
-  /// this manager's invite lookup, on MDK's own pacing (5 s, 30 s, 2 min,
-  /// 10 min, 1 h, 6 h, then daily, eight lookups in all) — and then the
-  /// stored records, so a re-invite staged here is sent in the same call;
-  /// that drive's outcome, its wait included, comes back with the
-  /// re-invites. Only in the foreground.
-  Future<ReinviteDrivenFfi> reinviteDriven({
-    required CircleManagerFfi circle,
-    required bool foreground,
   });
 
   /// Removes members (hex or npub) through the fanout driver.
@@ -2645,8 +2601,8 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required bool foreground,
   });
 
-  /// The epoch-repair rotation through the fanout driver: a self-update of
-  /// this device's leaf, which any member may make.
+  /// The epoch repair: a self-update of this device's leaf, which any
+  /// member may ask for and a later maintenance pass makes.
   Future<RepairOutcomeFfi> repairRotationDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -2656,29 +2612,45 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// Drives every stored record that has something due, in every circle: for
   /// a process the live-sync engine does not drive (no live plane — the
   /// flag-off configuration, and Android's background service).
+  ///
+  /// `foreground` is the caller's word that the app is in front of its user:
+  /// everything is then sent, the leaves asked for are carried on, and the
+  /// re-invites MDK owes are made with fresh key packages, looked up on
+  /// MDK's own pacing (5 s, 30 s, 2 min, 10 min, 1 h, 6 h, then daily, eight
+  /// lookups in all). Away from it `background` says what may be sent, and
+  /// none given means nothing is.
   Future<ResumeOutcomeFfi> resumeDriven({
     required CircleManagerFfi circle,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   /// Carries a leave on: what a start and every drive call for each circle a
-  /// leave was asked for in.
+  /// leave was asked for in. `foreground` and `background` as
+  /// [`Self::resume_driven`]'s: a background hold that may send makes the
+  /// steps still due and may end the leave; one that may not answers
+  /// [`LeaveStatusFfi::ForegroundOnly`] while one is due.
   Future<LeaveOutcomeFfi> resumeLeaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
-  /// Runs an M7 receive-only catch-up sweep over every visible circle.
+  /// Runs an M7 catch-up sweep over every visible circle: it receives, and
+  /// then one hold sends what `sends` allows.
   ///
-  /// Best-effort + deadline-bounded; NEVER authors/merges/converges a commit.
-  /// The Dark Matter engine owns convergence + publish-before-apply, so
-  /// catch-up ingests through the single process-global session (Rule 14) and
-  /// the old `MlsWriteGate` hand-off is gone. Returns a presence-only
-  /// [`CatchupResultFfi`] (counters).
+  /// Best-effort + deadline-bounded, through the single process-global
+  /// session (Rule 14). Without `sends.permitted` it begins no change of a
+  /// circle: what was begun is finished. `sends.window_ms` runs from the
+  /// call and bounds that hold; a caller in front of its user names
+  /// `max_duration_secs`' own length, so the session is free for the user's
+  /// next action, and only a caller the operating system leaves unbounded
+  /// names none. Returns a presence-only [`CatchupResultFfi`] (counters).
   Future<CatchupResultFfi> runCatchupAllCircles({
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required BackgroundSendsFfi sends,
   });
 
   /// Runs only the refused-object redelivery, for only the circles that owe
@@ -2690,14 +2662,20 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required BigInt maxDurationSecs,
   });
 
-  /// Seals a fix for the circle and records it, in one engine hold, after
-  /// its records are driven. The sealed event goes to
-  /// [`Self::publish_location_driven`] and nowhere else.
+  /// Seals a fix for the circle and sends it once to each of its relays, in
+  /// one engine hold; [`Self::publish_location_driven`] then tells what
+  /// they answered.
+  ///
+  /// `sends_epoch` is [`Self::background_sends_epoch`], read before the
+  /// caller read whether it may share; in the foreground, immediately
+  /// before the call. An end that lands after that read stops the send
+  /// ([`SendHeldFfi::Stopped`]).
   Future<SealOutcomeFfi> sealLocationDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   });
 
   /// Steps this device down from admin: a leaving admin's second step.
@@ -2707,7 +2685,9 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required bool foreground,
   });
 
-  /// Disconnects from all relays.
+  /// Disconnects from all relays: this manager's, and those each open
+  /// session sends to, once no send is under way there
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-SEND-POOL-CLOSE).
   Future<void> shutdown();
 
   /// Replaces the circle's relays through the fanout driver.
@@ -2734,6 +2714,11 @@ enum AcceptFailureFfi {
   /// removal it never saw, or a fork), which needs the user's explicit
   /// confirmation. The invitation stays held.
   rejoinConfirmationRequired,
+
+  /// A change this device made to its copy of the circle still awaits a
+  /// relay's confirmation, for as long as none answers. The invitation
+  /// stays held, and can be accepted once that change is resolved.
+  ownChangeUnresolved,
 }
 
 /// What [`CircleManagerFfi::accept_invitation`] did. Exactly one of the two is
@@ -2757,6 +2742,44 @@ class AcceptInvitationOutcomeFfi {
           runtimeType == other.runtimeType &&
           joined == other.joined &&
           failure == other.failure;
+}
+
+/// What a background call may send, as its caller read it: `epoch` first,
+/// then `permitted`. A call given none sends nothing.
+///
+/// Nothing here outlives the call: an end
+/// ([`RelayManagerFfi::end_background_sends`]) that lands after `epoch` was
+/// read cuts it, however long it waited for the session.
+class BackgroundSendsFfi {
+  /// Whether Haven is allowed to restart sharing on its own, as the
+  /// platform answered just now.
+  final bool permitted;
+
+  /// How long the operating system leaves the caller, from the call; `None`
+  /// where no window applies (Android's service and its `WorkManager` job).
+  final BigInt? windowMs;
+
+  /// [`RelayManagerFfi::background_sends_epoch`], read before `permitted`
+  /// was.
+  final BigInt epoch;
+
+  const BackgroundSendsFfi({
+    required this.permitted,
+    this.windowMs,
+    required this.epoch,
+  });
+
+  @override
+  int get hashCode => permitted.hashCode ^ windowMs.hashCode ^ epoch.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BackgroundSendsFfi &&
+          runtimeType == other.runtimeType &&
+          permitted == other.permitted &&
+          windowMs == other.windowMs &&
+          epoch == other.epoch;
 }
 
 /// Whether a background burst's backlog wait saw every endpoint it opened
@@ -2916,8 +2939,8 @@ enum BurstOpenFfi {
   noSession,
 }
 
-/// Presence-only result of an M7 receive-only catch-up sweep. All counters —
-/// no group ids, coordinates, or secrets — so it is leak-free (Rule 4).
+/// Presence-only result of an M7 catch-up sweep. All counters — no group
+/// ids, coordinates, or secrets — so it is leak-free (Rule 4).
 class CatchupResultFfi {
   /// Circles whose relays were swept.
   final int circlesSwept;
@@ -2982,7 +3005,8 @@ enum ChangeNoteFfi {
   /// The circle may be out of step with its other members.
   mayBeOutOfStep,
 
-  /// An invitee is on the roster with no Welcome left: invite again.
+  /// An invitee is on the roster and no invitation will reach them: remove
+  /// them and add them again.
   reinviteOwed,
 
   /// A change was staged and neither recorded nor undone.
@@ -3009,7 +3033,8 @@ enum ChangeNoteFfi {
   /// A change the user made was withdrawn: ask again.
   changeWithdrawn,
 
-  /// An invitee's Welcome is not delivered yet.
+  /// No relay was seen to take an invitee's Welcome, and it is not sent any
+  /// more.
   welcomeOwed,
 
   /// The circle's routing id is another circle's on this device too: each
@@ -3017,9 +3042,14 @@ enum ChangeNoteFfi {
   /// the other.
   routingCollision,
 
-  /// A queued invite was taken out unsent: the circle has no room for
+  /// A queued invite was taken out unmade: the circle has no room for
   /// everyone it would add.
   circleFull,
+
+  /// Every inbox relay of an invitee refused their Welcome as too large:
+  /// they have to receive invitations on a relay that takes larger events
+  /// before adding them again helps.
+  welcomeTooLarge,
 }
 
 /// What [`RelayManagerFfi::create_circle_driven`] did: the circle, unless
@@ -3043,12 +3073,20 @@ class CircleCreationOutcomeFfi {
   /// The invitees (hex) whose founding Welcome is still owed.
   final List<String> unsentRecipients;
 
+  /// As [`EvolutionOutcomeFfi::reinvite_owed`].
+  final bool reinviteOwed;
+
+  /// As [`EvolutionOutcomeFfi::welcome_too_large`].
+  final bool welcomeTooLarge;
+
   const CircleCreationOutcomeFfi({
     this.circle,
     this.refusal,
     required this.welcomesSent,
     required this.welcomesTotal,
     required this.unsentRecipients,
+    required this.reinviteOwed,
+    required this.welcomeTooLarge,
   });
 
   @override
@@ -3057,7 +3095,9 @@ class CircleCreationOutcomeFfi {
       refusal.hashCode ^
       welcomesSent.hashCode ^
       welcomesTotal.hashCode ^
-      unsentRecipients.hashCode;
+      unsentRecipients.hashCode ^
+      reinviteOwed.hashCode ^
+      welcomeTooLarge.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3068,7 +3108,9 @@ class CircleCreationOutcomeFfi {
           refusal == other.refusal &&
           welcomesSent == other.welcomesSent &&
           welcomesTotal == other.welcomesTotal &&
-          unsentRecipients == other.unsentRecipients;
+          unsentRecipients == other.unsentRecipients &&
+          reinviteOwed == other.reinviteOwed &&
+          welcomeTooLarge == other.welcomeTooLarge;
 }
 
 /// Whether the engine holds a circle's MLS state live (FFI mirror of
@@ -3404,54 +3446,6 @@ class ContactFfi {
           updatedAt == other.updatedAt;
 }
 
-/// Presence-only report of one stuck-convergence-input sweep — FFI mirror of
-/// `haven_core::nostr::mls::types::ConvergenceSweep`.
-///
-/// Counts only: no group ids, message ids, epochs or payloads, so the derived
-/// `Debug` is leak-free by construction and the whole struct can reach the UI
-/// unredacted (Security Rules 4/6/8).
-class ConvergenceSweepFfi {
-  /// Stored application-message rows given a terminal disposition because the
-  /// relay can no longer redeliver them.
-  final int disposedMessages;
-
-  /// Durably queued outbound location intents discarded.
-  final int discardedIntents;
-
-  /// Rows still gating outbound sends after the pass.
-  final int gatingRows;
-
-  /// Whether nothing still gates — i.e. the next send should encrypt.
-  final bool settled;
-
-  const ConvergenceSweepFfi({
-    required this.disposedMessages,
-    required this.discardedIntents,
-    required this.gatingRows,
-    required this.settled,
-  });
-
-  static Future<ConvergenceSweepFfi> default_() =>
-      RustLib.instance.api.crateApiConvergenceSweepFfiDefault();
-
-  @override
-  int get hashCode =>
-      disposedMessages.hashCode ^
-      discardedIntents.hashCode ^
-      gatingRows.hashCode ^
-      settled.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ConvergenceSweepFfi &&
-          runtimeType == other.runtimeType &&
-          disposedMessages == other.disposedMessages &&
-          discardedIntents == other.discardedIntents &&
-          gatingRows == other.gatingRows &&
-          settled == other.settled;
-}
-
 /// Decrypted location from a peer (FFI-friendly).
 ///
 /// Contains the sender identity and location data.
@@ -3585,9 +3579,15 @@ class EvolutionOutcomeFfi {
   /// How many Welcomes this change carries: one per invitee.
   final int welcomesTotal;
 
-  /// An invite was applied with no Welcome left to deliver: the invitee must
-  /// be invited again.
+  /// The call told the circle that an invitee is listed and no invitation
+  /// will reach them ([`ChangeNoteFfi::ReinviteOwed`]): remove them and add
+  /// them again. Never set for one that is too large.
   final bool reinviteOwed;
+
+  /// The call told the circle that every inbox relay of an invitee refused
+  /// their invitation as too large ([`ChangeNoteFfi::WelcomeTooLarge`]):
+  /// adding them again does not help by itself.
+  final bool welcomeTooLarge;
 
   /// When to drive again (`resume_driven`), relative; never shown.
   final BigInt? retryAfterMs;
@@ -3610,6 +3610,7 @@ class EvolutionOutcomeFfi {
     required this.welcomesDelivered,
     required this.welcomesTotal,
     required this.reinviteOwed,
+    required this.welcomeTooLarge,
     this.retryAfterMs,
     required this.replayed,
     this.clockRejected,
@@ -3623,6 +3624,7 @@ class EvolutionOutcomeFfi {
       welcomesDelivered.hashCode ^
       welcomesTotal.hashCode ^
       reinviteOwed.hashCode ^
+      welcomeTooLarge.hashCode ^
       retryAfterMs.hashCode ^
       replayed.hashCode ^
       clockRejected.hashCode ^
@@ -3638,6 +3640,7 @@ class EvolutionOutcomeFfi {
           welcomesDelivered == other.welcomesDelivered &&
           welcomesTotal == other.welcomesTotal &&
           reinviteOwed == other.reinviteOwed &&
+          welcomeTooLarge == other.welcomeTooLarge &&
           retryAfterMs == other.retryAfterMs &&
           replayed == other.replayed &&
           clockRejected == other.clockRejected &&
@@ -4038,38 +4041,26 @@ enum KeyPackageAdmissionFfi {
 /// Fieldless / payload-free — no `d`, url, hex, or group id — so it is
 /// leak-free by construction (Security Rule 4/6).
 enum KpMaintenanceActionFfi {
-  /// A live-material canonical `KeyPackage` was already reachable — no change.
+  /// No relay took anything new, and the slot was already kept.
   alreadyHealthy,
 
-  /// A stable `d` was seeded from an on-relay canonical this tick; no publish.
+  /// The device was given its slot this tick; no relay took a package.
   seededD,
 
-  /// A `KeyPackage` was (re)published into a reused, tracked/seeded stable `d`.
+  /// A relay took the current `KeyPackage`, the first publication of all
+  /// included.
   republishedStableD,
 
-  /// A `KeyPackage` was published into a freshly-minted `d` (first-ever slot).
-  republishedFreshD,
-
-  /// FRESH material was minted into the existing stable `d` because the
-  /// tracked package passed the rotation point of its own MLS `Lifetime`
-  /// (~day 63 of 84). The healthy steady state.
+  /// A relay took a replacement of the current `KeyPackage`.
   rotatedExpiringMaterial,
 
-  /// FRESH material was minted into the existing stable `d` because the
-  /// tracked package's MLS `Lifetime` could not be read.
-  ///
-  /// Rotating on an unreadable lifetime is deliberate (the alternative —
-  /// assume-fresh — is the silent, unbounded failure this whole path exists
-  /// to prevent), and it is safe because it self-corrects: the replacement is
-  /// minted by our own engine. Seeing this REPEATEDLY means the reader itself
-  /// is broken and every tick is burning init-key material — which is exactly
-  /// why it is a distinct value rather than folded into
-  /// [`Self::RotatedExpiringMaterial`].
-  rotatedUnreadableLifetime,
-
-  /// No relay was probed or published to: the storage-reset notice has not
-  /// been acknowledged yet (the `not_after` purge still ran).
+  /// Nothing was read or published: the storage-reset notice has not been
+  /// acknowledged yet.
   awaitingResetAcknowledgement,
+
+  /// Not in front of the user: nothing was read, sent or changed, and
+  /// every other field is empty. Not a failure; the tick is due as it was.
+  awaitingForeground,
 }
 
 /// Presence-only result of an M8-2 `KeyPackage` maintenance tick.
@@ -4081,8 +4072,7 @@ class KpMaintenanceOutcomeFfi {
   /// What the tick did.
   final KpMaintenanceActionFfi action;
 
-  /// Own-relay canonical (kind 30443) events the probe observed (summed
-  /// across responders).
+  /// Relays the read found serving the current publication.
   final int canonicalOnRelays;
 
   /// Responding own relays the probe reached this tick (non-responders
@@ -4101,43 +4091,35 @@ class KpMaintenanceOutcomeFfi {
   ///   **unreachable this tick**. Transient; retry promptly.
   final int relaysTargeted;
 
-  /// Responding relays that ACKED this tick's publish.
-  ///
-  /// The only evidence in this struct that anything landed. The `action` names
-  /// the branch that RAN and is chosen before the write is attempted, so a
-  /// `Republished*` / `Rotated*` action with `relays_healed == 0` is a publish
-  /// nobody accepted — not a completed rotation.
+  /// Relays that took a publication of the current package this tick; the
+  /// `action` is read off them. Above 0 with no `clock_rejected`, an
+  /// acceptance at this tick.
   final int relaysHealed;
 
-  /// Relay probes/publishes that errored (tallied, never fatal).
+  /// Reads a reachable relay did not finish (tallied, never fatal).
   final int relayErrors;
 
-  /// Whether this tick deleted the tracked `KeyPackage`'s private `init_key`
-  /// because it reached `Lifetime.not_after`.
-  ///
-  /// `foundation/key-packages.md` makes that deletion a MUST at the earlier of
-  /// a confirmed replacement publication or `not_after`; this flag reports the
-  /// second bound, which fires even on a tick where no relay responded. Set
-  /// together with `relays_healed == 0` it is the worst reachable state: no
-  /// usable init key AND no published replacement.
+  /// Whether the last `KeyPackage` a relay took has ended, its private key
+  /// deleted, and no relay has taken a replacement: `true` at every tick
+  /// while that lasts. This device cannot be invited meanwhile.
   final bool expiredInitKeyPurged;
 
-  /// Whether, after this tick, at least one responding own `KeyPackage`
-  /// relay serves this device's current package — one it holds the key to —
-  /// or acknowledged this tick's publish of it. Never `true` after a tick
-  /// that only adopted a slot ([`KpMaintenanceActionFfi::SeededD`]).
+  /// Whether, after this tick, a relay has taken the current package, this
+  /// device still holds its key, and this tick read a relay serving it or
+  /// saw one take it. It says a relay holds it, not that every inviter's
+  /// clock accepts it, and stays `true` while a replacement is refused.
   final bool publishedCurrent;
 
-  /// Whether this tick COMPLETED the one-time retirement of a malformed
-  /// (pre-width-fix) kind-30443 `d` slot: the account now publishes a
-  /// binding-shaped coordinate, the orphaned one's NIP-09 retraction was
-  /// acked, and the migration sentinel latched.
-  ///
-  /// Reports COMPLETION, not attempt — a tick that published the replacement
-  /// but could not get the retraction acked reports `false` and leaves the
-  /// sentinel unset, so the next tick finishes the job. Installs created after
-  /// the width fix never see this set: they have nothing to retire.
-  final bool retiredMalformedSlot;
+  /// What the relays that refused a package this tick said about this
+  /// device's clock, where no relay has ever taken that package. `None` is
+  /// no word that the clock is right.
+  final DeviceClockComplaintFfi? clockRejected;
+
+  /// Whether a relay has taken a new package of this device's since the last
+  /// tick that said so, in this tick or in any drive before it: what ends an
+  /// earlier tick's `clock_rejected`. With one set beside it, the refusal is
+  /// the later word.
+  final bool newlyAccepted;
 
   const KpMaintenanceOutcomeFfi({
     required this.action,
@@ -4148,7 +4130,8 @@ class KpMaintenanceOutcomeFfi {
     required this.relayErrors,
     required this.expiredInitKeyPurged,
     required this.publishedCurrent,
-    required this.retiredMalformedSlot,
+    this.clockRejected,
+    required this.newlyAccepted,
   });
 
   @override
@@ -4161,7 +4144,8 @@ class KpMaintenanceOutcomeFfi {
       relayErrors.hashCode ^
       expiredInitKeyPurged.hashCode ^
       publishedCurrent.hashCode ^
-      retiredMalformedSlot.hashCode;
+      clockRejected.hashCode ^
+      newlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -4176,7 +4160,8 @@ class KpMaintenanceOutcomeFfi {
           relayErrors == other.relayErrors &&
           expiredInitKeyPurged == other.expiredInitKeyPurged &&
           publishedCurrent == other.publishedCurrent &&
-          retiredMalformedSlot == other.retiredMalformedSlot;
+          clockRejected == other.clockRejected &&
+          newlyAccepted == other.newlyAccepted;
 }
 
 /// A persisted last-known location for a circle member (FFI-friendly).
@@ -4289,62 +4274,13 @@ class LeaveOutcomeFfi {
           clockRejected == other.clockRejected;
 }
 
-/// FFI mirror of [`haven_core::circle::LeavePlan`].
-///
-/// Struct shape (rather than tagged enum) avoids pulling in Dart `freezed`
-/// for sealed classes while preserving all the information.
-class LeavePlanFfi {
-  /// Which branch of the state machine to execute.
-  final LeavePlanKindFfi kind;
-
-  /// Hex-encoded successor pubkey when `kind == AdminHandoff`, else `None`.
-  final String? successorHex;
-
-  const LeavePlanFfi({required this.kind, this.successorHex});
-
-  @override
-  int get hashCode => kind.hashCode ^ successorHex.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is LeavePlanFfi &&
-          runtimeType == other.runtimeType &&
-          kind == other.kind &&
-          successorHex == other.successorHex;
-}
-
-/// Discriminator for [`LeavePlanFfi`].
-///
-/// Drives the Flutter-side leave state machine. See the core
-/// `LeavePlan` docs for the full flow per variant.
-enum LeavePlanKindFfi {
-  /// Caller is a non-admin — skip handoff/demotion, go to `propose_leave`.
-  nonAdmin,
-
-  /// Caller is the sole admin — must promote `successor_hex` before
-  /// self-demoting and leaving.
-  adminHandoff,
-
-  /// Caller is one of multiple admins — skip promotion and go directly
-  /// to `propose_self_demote` + `propose_leave`.
-  adminDemote,
-
-  /// Caller is the sole remaining member — call
-  /// `abandon_circle_local_only` to wipe the local row.
-  abandon,
-
-  /// MDK has no record of the group — call `complete_leave` to wipe the
-  /// orphaned local row.
-  orphanLocalOnly,
-}
-
 /// Where a leave stands (FFI mirror of `haven_core::relay::fanout::LeaveStatus`).
 enum LeaveStatusFfi {
-  /// The proposal is recorded and driven; a peer commits it.
+  /// A relay took the leave's proposal; a peer commits it.
   proposed,
 
-  /// Not proposed yet; nothing is shared with the circle meanwhile.
+  /// The leave stands, and no relay has been seen to take its proposal yet;
+  /// nothing is shared with the circle meanwhile.
   pending,
 
   /// Left on this device.
@@ -4353,20 +4289,46 @@ enum LeaveStatusFfi {
   /// No leave was asked for.
   notLeaving,
 
-  /// A leave step is made only by the app in front of its user.
+  /// Only the carry-on ([`RelayManagerFfi::resume_leave_driven`]) answers
+  /// it: the step due now is not made in a background hold that may not
+  /// send. The leave stands.
   foregroundOnly,
 
-  /// Refused for good, the leave's intent ended: this device is an admin
-  /// and must step down first.
+  /// Only the carry-on answers it: this device is an admin and has to step
+  /// down first. The leave stands, and the next call carries it on.
   adminMustStepDown,
 
-  /// Refused for good, the leave's intent ended: the circle is not on this
-  /// device.
+  /// Only the carry-on answers it: the step due now found no such circle
+  /// on this device. The leave stands, and the next call carries it on.
   circleNotFound,
 
   /// Input the engine still holds for the circle comes first; the intent
   /// stands and the next call carries on.
   engineHeld,
+}
+
+/// A circle whose leave a drive ended, by both ids it had: its row is gone,
+/// and nothing maps one to the other any more. For dropping what is still
+/// kept of it on this device.
+class LeftCircleFfi {
+  /// Its MLS group; it never leaves the device (Security Rule 4).
+  final Uint8List mlsGroupId;
+
+  /// The routing id its row named last.
+  final Uint8List nostrGroupId;
+
+  const LeftCircleFfi({required this.mlsGroupId, required this.nostrGroupId});
+
+  @override
+  int get hashCode => mlsGroupId.hashCode ^ nostrGroupId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LeftCircleFfi &&
+          runtimeType == other.runtimeType &&
+          mlsGroupId == other.mlsGroupId &&
+          nostrGroupId == other.nostrGroupId;
 }
 
 /// Where the live session stands ([`LiveSyncFfi::lifecycle`]).
@@ -4454,7 +4416,7 @@ class LocationMessageResultFfi {
 /// buffers a future-epoch event and re-surfaces it once the gap fills), so
 /// there is NO `Unprocessable` / `PreviouslyFailed` here. A struct-with-
 /// discriminant shape (rather than a tagged Rust enum) follows the existing
-/// [`LeavePlanFfi`] convention and avoids pulling Dart `freezed` into the
+/// [`RepairOutcomeFfi`] convention and avoids pulling Dart `freezed` into the
 /// generated bindings.
 enum LocationMessageResultKindFfi {
   /// A decrypted application (location) message.
@@ -4478,7 +4440,7 @@ enum LocationMessageResultKindFfi {
   unrecoverable,
 }
 
-/// What the one send of a recorded location did (FFI mirror of
+/// What the one send of a sealed location did (FFI mirror of
 /// `haven_core::relay::fanout::LocationPublish`). A relay's own words never
 /// cross: an `OK false` is [`Self::Refused`] whatever it said.
 enum LocationPublishFfi {
@@ -4494,14 +4456,8 @@ enum LocationPublishFfi {
   /// Not sent: it had expired.
   expired,
 
-  /// Not sent: a fresh seal would not be made for its circle now.
-  superseded,
-
-  /// Not sent: no record of it is stored.
+  /// Its answer was already told.
   ended,
-
-  /// Not sent by this call: a send of it is under way.
-  inFlight,
 
   /// No relay took it, and a relay's `invalid:`, `blocked:` or unprefixed
   /// refusal blamed its timestamp (`clock_skew::classify_publish_outcome`): this
@@ -4658,6 +4614,39 @@ enum OpenDurationBucketFfi {
 
   /// 3 s or more.
   atLeast3S,
+}
+
+/// Why [`CircleManagerFfi::new`] opened no session: thrown in the manager's
+/// place, and read by its field, never its text (Security Rule 8).
+class OpenFailureFfi implements FrbException {
+  /// What stopped the open.
+  final OpenFailureKindFfi kind;
+
+  const OpenFailureFfi({required this.kind});
+
+  @override
+  int get hashCode => kind.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OpenFailureFfi &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind;
+}
+
+/// What stopped an open ([`OpenFailureFfi`]).
+enum OpenFailureKindFfi {
+  /// Another live session holds the store (Security Rule 14): the one
+  /// cause that handing that session back cures.
+  sessionHeld,
+
+  /// The circle store or the session store cannot be read.
+  storeUnreadable,
+
+  /// Anything else: the identity, its keys or the platform keyring among
+  /// them.
+  other,
 }
 
 /// How one own inbox relay answered the relay-list pass's read of this
@@ -5185,8 +5174,8 @@ enum PublishRefusalFfi {
   /// fanout record (Security Rule 13).
   groupMessage,
 
-  /// A gift wrap (kind 1059): a Welcome leaves the device only from its
-  /// delivery record, through the fanout driver.
+  /// A gift wrap (kind 1059): a Welcome leaves the device only from MDK's
+  /// durable delivery record.
   giftWrap,
 
   /// The JSON is not a signed event.
@@ -5259,16 +5248,9 @@ enum PublishStatusFfi {
   /// Every relay proved it refused the commit: the circle is as it was.
   rolledBack,
 
-  /// Not made: queued behind what the circle is still resolving, and
-  /// retired, said dropped, at the next open if nothing makes it first.
+  /// Not made yet: queued behind what the circle is still resolving. It is
+  /// durable, and made by the first hold that may send.
   queued,
-
-  /// The engine set the commit aside by a path of its own; the circle may
-  /// be out of step with its other members.
-  stale,
-
-  /// Staged and neither recorded nor undone: not sent.
-  unrecorded,
 
   /// Not made, and nothing left the device: see the outcome's `refusal`.
   refused,
@@ -5285,10 +5267,6 @@ enum ReceiveVerdictFfi {
 
   /// Rejected before any authentication: neither applied nor a hold.
   noEvidence,
-
-  /// Answered from a row the engine holds stranded: not applied and not a
-  /// hold; the circle is told.
-  stranded,
 }
 
 /// What a user needs to know first about a circle that is not sharing,
@@ -5321,6 +5299,11 @@ enum RecoveryCauseFfi {
   /// relays answered in full brought back nothing that moves it. No retry
   /// helps; an admin removing and re-adding this device does.
   stalled,
+
+  /// Every relay of the circle refused this device's last send until it
+  /// authenticates, which Haven never does with group traffic: a new
+  /// circle on other relays is the remedy.
+  relaysRequireAuth,
 
   /// A removal the user asked for was dropped unmade and a member it named
   /// is still in the circle.
@@ -5373,32 +5356,8 @@ enum RefusalFfi {
   noLocationRelay,
 
   /// A Welcome the change would send is larger than a relay takes: the
-  /// circle has no room for everyone it would add. Undone before anything
-  /// left the device; nobody was added.
+  /// circle has no room for everyone it would add. Nobody was added.
   circleFull,
-}
-
-/// What [`RelayManagerFfi::reinvite_driven`] did: the re-invites MDK owed,
-/// and the drive of the stored records that followed them.
-class ReinviteDrivenFfi {
-  /// The re-invites, each with what became of it.
-  final List<ReinviteFfi> reinvites;
-
-  /// The drive that followed them, and when to drive again.
-  final ResumeOutcomeFfi drive;
-
-  const ReinviteDrivenFfi({required this.reinvites, required this.drive});
-
-  @override
-  int get hashCode => reinvites.hashCode ^ drive.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ReinviteDrivenFfi &&
-          runtimeType == other.runtimeType &&
-          reinvites == other.reinvites &&
-          drive == other.drive;
 }
 
 /// One re-invite and what became of it.
@@ -5630,12 +5589,17 @@ class RelayListCategoryOutcomeFfi {
   /// never sets it.
   final bool ownConfirmed;
 
+  /// When no relay took the list this tick: what the refusals said about
+  /// this device's clock.
+  final DeviceClockComplaintFfi? clockRejected;
+
   const RelayListCategoryOutcomeFfi({
     required this.action,
     required this.respondersProbed,
     required this.relaysHealed,
     required this.relayErrors,
     required this.ownConfirmed,
+    this.clockRejected,
   });
 
   @override
@@ -5644,7 +5608,8 @@ class RelayListCategoryOutcomeFfi {
       respondersProbed.hashCode ^
       relaysHealed.hashCode ^
       relayErrors.hashCode ^
-      ownConfirmed.hashCode;
+      ownConfirmed.hashCode ^
+      clockRejected.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5655,7 +5620,8 @@ class RelayListCategoryOutcomeFfi {
           respondersProbed == other.respondersProbed &&
           relaysHealed == other.relaysHealed &&
           relayErrors == other.relayErrors &&
-          ownConfirmed == other.ownConfirmed;
+          ownConfirmed == other.ownConfirmed &&
+          clockRejected == other.clockRejected;
 }
 
 /// Presence-only result of an M8-1 relay-list maintenance tick (both
@@ -5751,17 +5717,20 @@ enum RelayTypeFfi {
 
 /// What [`RelayManagerFfi::repair_rotation_driven`] did.
 enum RepairKindFfi {
-  /// The repair — a self-update of this device's leaf — was staged: see
-  /// `rotated`.
-  rotated,
+  /// MDK holds the repair — a self-update of this device's leaf — as owed,
+  /// and a later maintenance pass makes it
+  /// ([`ResumeOutcomeFfi::maintenance_after_ms`]). Nothing was sent.
+  scheduled,
 
   /// A gate declined it: see `skipped`.
   skipped,
 
-  /// The circle is send-gated; the deferred-send repair ran: see `held_by`.
+  /// Something holds the circle's sends, so nothing was asked of MDK: a
+  /// drive that resolves it comes first
+  /// ([`RelayManagerFfi::circle_recovery`] says what it is).
   deferred_,
 
-  /// Not asked of the engine: see `refusal`.
+  /// Not made: see `refusal`; with none there, MDK refused to schedule it.
   refused,
 }
 
@@ -5770,33 +5739,16 @@ class RepairOutcomeFfi {
   /// Which of the fields below says it.
   final RepairKindFfi kind;
 
-  /// The rotation's outcome.
-  final EvolutionOutcomeFfi? rotated;
-
   /// Why a gate declined it.
   final SkipReasonFfi? skipped;
-
-  /// What still holds the circle's sends.
-  final SendHeldFfi? heldBy;
 
   /// Why nothing was asked of the engine.
   final RefusalFfi? refusal;
 
-  const RepairOutcomeFfi({
-    required this.kind,
-    this.rotated,
-    this.skipped,
-    this.heldBy,
-    this.refusal,
-  });
+  const RepairOutcomeFfi({required this.kind, this.skipped, this.refusal});
 
   @override
-  int get hashCode =>
-      kind.hashCode ^
-      rotated.hashCode ^
-      skipped.hashCode ^
-      heldBy.hashCode ^
-      refusal.hashCode;
+  int get hashCode => kind.hashCode ^ skipped.hashCode ^ refusal.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5804,73 +5756,37 @@ class RepairOutcomeFfi {
       other is RepairOutcomeFfi &&
           runtimeType == other.runtimeType &&
           kind == other.kind &&
-          rotated == other.rotated &&
           skipped == other.skipped &&
-          heldBy == other.heldBy &&
           refusal == other.refusal;
-}
-
-/// What became of a removal set aside unmade and asked for again (decision
-/// 180). Only [`Self::Made`] and [`Self::AlreadyMade`] mean nobody it named is
-/// still in the circle.
-enum RequeueOutcomeFfi {
-  /// Made.
-  made,
-
-  /// Staged under a record: awaiting its relays, not made.
-  pendingAwaitingRelays,
-
-  /// Undone before it took effect.
-  undone,
-
-  /// Not staged; nothing was sent.
-  notMade,
-
-  /// Nobody it named is listed any more.
-  alreadyMade,
-
-  /// Asked for as often as Haven allows: the user asks again.
-  abandoned,
-
-  /// Too late to ask for: the user asks again.
-  expired,
-}
-
-/// One re-queued removal and what became of it.
-class RequeuedRemovalFfi {
-  /// The circle.
-  final Uint8List mlsGroupId;
-
-  /// What became of it.
-  final RequeueOutcomeFfi outcome;
-
-  const RequeuedRemovalFfi({required this.mlsGroupId, required this.outcome});
-
-  @override
-  int get hashCode => mlsGroupId.hashCode ^ outcome.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is RequeuedRemovalFfi &&
-          runtimeType == other.runtimeType &&
-          mlsGroupId == other.mlsGroupId &&
-          outcome == other.outcome;
 }
 
 /// What a drive of the stored records did ([`RelayManagerFfi::resume_driven`]).
 class ResumeOutcomeFfi {
-  /// The withdrawn changes it asked MDK about.
-  final List<WithdrawnChangeFfi> withdrawn;
-
-  /// The set-aside removals it took up.
-  final List<RequeuedRemovalFfi> requeued;
-
   /// What it handed back; every location is stored.
   final List<LocationMessageResultFfi> replayed;
 
-  /// When to drive again, relative.
+  /// The re-invites MDK owed, each with what became of it; empty away from
+  /// the foreground, where none is made.
+  final List<ReinviteFfi> reinvites;
+
+  /// The circles whose leave ended in this drive; empty away from the
+  /// foreground, where [`RelayManagerFfi::resume_leave_driven`] ends one.
+  final List<LeftCircleFfi> left;
+
+  /// When to drive again, relative; it may be 0.
   final BigInt? retryAfterMs;
+
+  /// How long until MDK's maintenance — a scheduled repair, a self-update,
+  /// a `KeyPackage` — next has work; 0 when work came due while the drive
+  /// ran. A time to have driven again by, never a reason to hold a drive
+  /// back. `None` when nothing is scheduled, when this drive made no
+  /// maintenance pass, and for the `KeyPackage`'s part while the device
+  /// has no slot yet.
+  final BigInt? maintenanceAfterMs;
+
+  /// Whether the drive stopped early, its background hold cut short: what
+  /// it left is the next drive's.
+  final bool cutShort;
 
   /// Whether a drive ended on an error; what it did stands.
   final bool errored;
@@ -5880,20 +5796,24 @@ class ResumeOutcomeFfi {
   final DeviceClockComplaintFfi? clockRejected;
 
   const ResumeOutcomeFfi({
-    required this.withdrawn,
-    required this.requeued,
     required this.replayed,
+    required this.reinvites,
+    required this.left,
     this.retryAfterMs,
+    this.maintenanceAfterMs,
+    required this.cutShort,
     required this.errored,
     this.clockRejected,
   });
 
   @override
   int get hashCode =>
-      withdrawn.hashCode ^
-      requeued.hashCode ^
       replayed.hashCode ^
+      reinvites.hashCode ^
+      left.hashCode ^
       retryAfterMs.hashCode ^
+      maintenanceAfterMs.hashCode ^
+      cutShort.hashCode ^
       errored.hashCode ^
       clockRejected.hashCode;
 
@@ -5902,17 +5822,19 @@ class ResumeOutcomeFfi {
       identical(this, other) ||
       other is ResumeOutcomeFfi &&
           runtimeType == other.runtimeType &&
-          withdrawn == other.withdrawn &&
-          requeued == other.requeued &&
           replayed == other.replayed &&
+          reinvites == other.reinvites &&
+          left == other.left &&
           retryAfterMs == other.retryAfterMs &&
+          maintenanceAfterMs == other.maintenanceAfterMs &&
+          cutShort == other.cutShort &&
           errored == other.errored &&
           clockRejected == other.clockRejected;
 }
 
 /// What [`RelayManagerFfi::seal_location_driven`] made of a fix.
 class SealOutcomeFfi {
-  /// The sealed location, recorded.
+  /// The sealed location, already sent.
   final SealedLocationFfi? sealed;
 
   /// What holds the circle's sends, when nothing was sealed.
@@ -5992,7 +5914,8 @@ enum SendHeldFfi {
   /// This device asked to leave the circle.
   leaving,
 
-  /// An admin disbanded the circle: nothing is sealed for it again.
+  /// An admin disbanded the circle, or a successor this device does not
+  /// follow replaced it: nothing is sealed for it again.
   disbanded,
 
   /// The circle's routing id is another circle's on this device too: held
@@ -6004,6 +5927,12 @@ enum SendHeldFfi {
 
   /// Nothing holds it.
   nothing,
+
+  /// Background sends were ended ([`RelayManagerFfi::end_background_sends`])
+  /// after the caller read its `sends_epoch`, and no relay was sent this
+  /// fix. Nothing holds the circle: a seal asked for with a token read
+  /// since is made. Not a fault, and not to be retried for this fix.
+  stopped,
 }
 
 /// A stage of the MLS session's open
@@ -6301,78 +6230,4 @@ class TileCacheEntryFfi {
           staleAtMs == other.staleAtMs &&
           lastModifiedMs == other.lastModifiedMs &&
           etag == other.etag;
-}
-
-/// One withdrawn change and what became of it.
-class WithdrawnChangeFfi {
-  /// The circle.
-  final Uint8List mlsGroupId;
-
-  /// What the change was.
-  final WithdrawnKindFfi kind;
-
-  /// What became of it.
-  final WithdrawnOutcomeFfi outcome;
-
-  const WithdrawnChangeFfi({
-    required this.mlsGroupId,
-    required this.kind,
-    required this.outcome,
-  });
-
-  @override
-  int get hashCode => mlsGroupId.hashCode ^ kind.hashCode ^ outcome.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is WithdrawnChangeFfi &&
-          runtimeType == other.runtimeType &&
-          mlsGroupId == other.mlsGroupId &&
-          kind == other.kind &&
-          outcome == other.outcome;
-}
-
-/// What a change of this device's that branch selection withdrew was.
-enum WithdrawnKindFfi {
-  /// The circle's name or description.
-  groupProfile,
-
-  /// The relays, the admins or a disband.
-  appComponents,
-
-  /// A removal.
-  removeMembers,
-
-  /// An invite.
-  invite,
-}
-
-/// What became of a withdrawn change. None of these is "made": the two that
-/// are on their way say so in their names.
-enum WithdrawnOutcomeFfi {
-  /// Asked for again and staged under a record: awaiting its relays.
-  reissuedAwaitingRelays,
-
-  /// Asked for again and queued, not staged: a later advance makes it.
-  queuedAgain,
-
-  /// The winning change touched the same thing: the user asks again.
-  conflict,
-
-  /// What it asked for is already so.
-  alreadySatisfied,
-
-  /// An invite whose key packages are spent: invited again
-  /// ([`RelayManagerFfi::reinvite_driven`]) or by the user.
-  reinviteRequired,
-
-  /// Given up: the user asks again.
-  abandoned,
-
-  /// This device is no longer in the circle.
-  notMember,
-
-  /// The circle is being left; it was taken back, not failed.
-  retiredForLeave,
 }

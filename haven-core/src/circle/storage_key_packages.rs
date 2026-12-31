@@ -1,10 +1,11 @@
-//! The `KeyPackage` fact that is Haven's own.
+//! The `KeyPackage` facts that are Haven's own.
 //!
 //! The `KeyPackage` this device tracks — its slot, its bytes, the signed
 //! event a relay acknowledged — lives in MDK's lifecycle record
 //! ([`crate::nostr::mls::SessionHost::key_package_state`]), not here. What
 //! stays in `circles-v2.db` is what MDK has no notion of: whether an
-//! invitation is being held for the user's answer.
+//! invitation is being held for the user's answer, and whether a relay took a
+//! new package that no tick has told of yet.
 
 // Single-shot SQLite ops naturally hold the lock to completion; the parent
 // module already disables this lint at the file level for storage.rs.
@@ -24,6 +25,12 @@ pub const KEY_PACKAGE_KIND: u16 = 30443;
 /// The held invitations themselves live in memory only; this survives a
 /// restart, when they are gone until the next poll finds them again.
 pub const KP_HELD_INVITATION_KEY: &str = "kp_held_invitation_outstanding_v1";
+
+/// `user_settings` key recording that a relay took a new `KeyPackage` no
+/// tick has told of yet. Stored, because the session that meets it can be
+/// another isolate's than the one that asks
+/// (tracker `T-KP-FIRST-CLOCK`).
+const KP_NEWLY_ACCEPTED_KEY: &str = "kp_newly_accepted_v1";
 
 /// `user_settings` key under which an earlier build counted how long a
 /// consumed `KeyPackage`'s replacement waited for a held invitation. MDK
@@ -47,6 +54,40 @@ impl CircleStorage {
             params![RETIRED_CONSUMED_HOLD_KEY],
         )?;
         Ok(())
+    }
+
+    /// Records that a relay took a new `KeyPackage` of this device's.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error on failure.
+    pub fn note_key_package_accepted(&self) -> Result<()> {
+        self.conn()
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?
+            .execute(
+                "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, '1')",
+                params![KP_NEWLY_ACCEPTED_KEY],
+            )?;
+        Ok(())
+    }
+
+    /// Whether [`Self::note_key_package_accepted`] was called since this was
+    /// last asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error on failure.
+    pub fn take_key_package_accepted(&self) -> Result<bool> {
+        let deleted = self
+            .conn()
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?
+            .execute(
+                "DELETE FROM user_settings WHERE key = ?1",
+                params![KP_NEWLY_ACCEPTED_KEY],
+            )?;
+        Ok(deleted > 0)
     }
 
     /// Whether an invitation was held that the user has not answered.

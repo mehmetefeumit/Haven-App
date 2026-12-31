@@ -225,7 +225,7 @@ async fn invitee(world: &World, tag: &str, inbox: &[&str], key_packages: &[&str]
     );
     let kp = within(
         "the KeyPackage tick",
-        world.relays.maintain_key_package(&bob.circle, bob.secret()),
+        world.relays.maintain_key_package(&bob.circle, true),
     )
     .await
     .expect("the KeyPackage tick runs");
@@ -325,7 +325,6 @@ async fn create(
         "the create",
         world.relays.create_circle_driven(
             &alice.circle,
-            alice.secret(),
             members,
             name.to_owned(),
             None,
@@ -1014,7 +1013,7 @@ async fn a_superseded_key_package_opens_while_its_key_is_held(world: &World, ali
     };
     let replaced = within(
         "the replacing tick",
-        world.relays.maintain_key_package(&bob.circle, bob.secret()),
+        world.relays.maintain_key_package(&bob.circle, true),
     )
     .await
     .expect("the tick runs");

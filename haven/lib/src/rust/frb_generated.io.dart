@@ -264,6 +264,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  BackgroundSendsFfi dco_decode_background_sends_ffi(dynamic raw);
+
+  @protected
   BacklogOutcomeFfi dco_decode_backlog_outcome_ffi(dynamic raw);
 
   @protected
@@ -277,6 +280,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AcceptFailureFfi dco_decode_box_autoadd_accept_failure_ffi(dynamic raw);
+
+  @protected
+  BackgroundSendsFfi dco_decode_box_autoadd_background_sends_ffi(dynamic raw);
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
@@ -301,9 +307,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DeviceClockComplaintFfi dco_decode_box_autoadd_device_clock_complaint_ffi(
     dynamic raw,
   );
-
-  @protected
-  EvolutionOutcomeFfi dco_decode_box_autoadd_evolution_outcome_ffi(dynamic raw);
 
   @protected
   FfiGroupSpec dco_decode_box_autoadd_ffi_group_spec(dynamic raw);
@@ -426,9 +429,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ContactFfi dco_decode_contact_ffi(dynamic raw);
 
   @protected
-  ConvergenceSweepFfi dco_decode_convergence_sweep_ffi(dynamic raw);
-
-  @protected
   DecryptedLocationFfi dco_decode_decrypted_location_ffi(dynamic raw);
 
   @protected
@@ -498,13 +498,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LeaveOutcomeFfi dco_decode_leave_outcome_ffi(dynamic raw);
 
   @protected
-  LeavePlanFfi dco_decode_leave_plan_ffi(dynamic raw);
-
-  @protected
-  LeavePlanKindFfi dco_decode_leave_plan_kind_ffi(dynamic raw);
-
-  @protected
   LeaveStatusFfi dco_decode_leave_status_ffi(dynamic raw);
+
+  @protected
+  LeftCircleFfi dco_decode_left_circle_ffi(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
@@ -536,6 +533,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LastKnownLocationFfi> dco_decode_list_last_known_location_ffi(
     dynamic raw,
   );
+
+  @protected
+  List<LeftCircleFfi> dco_decode_list_left_circle_ffi(dynamic raw);
 
   @protected
   List<List<String>> dco_decode_list_list_String(dynamic raw);
@@ -583,15 +583,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<RelayRejectionFfi> dco_decode_list_relay_rejection_ffi(dynamic raw);
 
   @protected
-  List<RequeuedRemovalFfi> dco_decode_list_requeued_removal_ffi(dynamic raw);
-
-  @protected
   List<SessionOpenTimingFfi> dco_decode_list_session_open_timing_ffi(
     dynamic raw,
   );
-
-  @protected
-  List<WithdrawnChangeFfi> dco_decode_list_withdrawn_change_ffi(dynamic raw);
 
   @protected
   LiveLifecycleFfi dco_decode_live_lifecycle_ffi(dynamic raw);
@@ -623,6 +617,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OpenDurationBucketFfi dco_decode_open_duration_bucket_ffi(dynamic raw);
 
   @protected
+  OpenFailureFfi dco_decode_open_failure_ffi(dynamic raw);
+
+  @protected
+  OpenFailureKindFfi dco_decode_open_failure_kind_ffi(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
@@ -633,6 +633,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AcceptFailureFfi? dco_decode_opt_box_autoadd_accept_failure_ffi(dynamic raw);
+
+  @protected
+  BackgroundSendsFfi? dco_decode_opt_box_autoadd_background_sends_ffi(
+    dynamic raw,
+  );
 
   @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
@@ -656,11 +661,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   DeviceClockComplaintFfi?
   dco_decode_opt_box_autoadd_device_clock_complaint_ffi(dynamic raw);
-
-  @protected
-  EvolutionOutcomeFfi? dco_decode_opt_box_autoadd_evolution_outcome_ffi(
-    dynamic raw,
-  );
 
   @protected
   FfiSyncStatusReason? dco_decode_opt_box_autoadd_ffi_sync_status_reason(
@@ -793,9 +793,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RefusalFfi dco_decode_refusal_ffi(dynamic raw);
 
   @protected
-  ReinviteDrivenFfi dco_decode_reinvite_driven_ffi(dynamic raw);
-
-  @protected
   ReinviteFfi dco_decode_reinvite_ffi(dynamic raw);
 
   @protected
@@ -837,12 +834,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RepairOutcomeFfi dco_decode_repair_outcome_ffi(dynamic raw);
-
-  @protected
-  RequeueOutcomeFfi dco_decode_requeue_outcome_ffi(dynamic raw);
-
-  @protected
-  RequeuedRemovalFfi dco_decode_requeued_removal_ffi(dynamic raw);
 
   @protected
   ResumeOutcomeFfi dco_decode_resume_outcome_ffi(dynamic raw);
@@ -895,15 +886,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt dco_decode_usize(dynamic raw);
-
-  @protected
-  WithdrawnChangeFfi dco_decode_withdrawn_change_ffi(dynamic raw);
-
-  @protected
-  WithdrawnKindFfi dco_decode_withdrawn_kind_ffi(dynamic raw);
-
-  @protected
-  WithdrawnOutcomeFfi dco_decode_withdrawn_outcome_ffi(dynamic raw);
 
   @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
@@ -1111,6 +1093,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  BackgroundSendsFfi sse_decode_background_sends_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   BacklogOutcomeFfi sse_decode_backlog_outcome_ffi(
     SseDeserializer deserializer,
   );
@@ -1126,6 +1113,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AcceptFailureFfi sse_decode_box_autoadd_accept_failure_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BackgroundSendsFfi sse_decode_box_autoadd_background_sends_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1150,11 +1142,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DeviceClockComplaintFfi sse_decode_box_autoadd_device_clock_complaint_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  EvolutionOutcomeFfi sse_decode_box_autoadd_evolution_outcome_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1315,11 +1302,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ContactFfi sse_decode_contact_ffi(SseDeserializer deserializer);
 
   @protected
-  ConvergenceSweepFfi sse_decode_convergence_sweep_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   DecryptedLocationFfi sse_decode_decrypted_location_ffi(
     SseDeserializer deserializer,
   );
@@ -1415,13 +1397,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LeaveOutcomeFfi sse_decode_leave_outcome_ffi(SseDeserializer deserializer);
 
   @protected
-  LeavePlanFfi sse_decode_leave_plan_ffi(SseDeserializer deserializer);
-
-  @protected
-  LeavePlanKindFfi sse_decode_leave_plan_kind_ffi(SseDeserializer deserializer);
-
-  @protected
   LeaveStatusFfi sse_decode_leave_status_ffi(SseDeserializer deserializer);
+
+  @protected
+  LeftCircleFfi sse_decode_left_circle_ffi(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
@@ -1461,6 +1440,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<LastKnownLocationFfi> sse_decode_list_last_known_location_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<LeftCircleFfi> sse_decode_list_left_circle_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1522,17 +1506,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<RequeuedRemovalFfi> sse_decode_list_requeued_removal_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<SessionOpenTimingFfi> sse_decode_list_session_open_timing_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<WithdrawnChangeFfi> sse_decode_list_withdrawn_change_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1576,6 +1550,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  OpenFailureFfi sse_decode_open_failure_ffi(SseDeserializer deserializer);
+
+  @protected
+  OpenFailureKindFfi sse_decode_open_failure_kind_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
@@ -1586,6 +1568,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AcceptFailureFfi? sse_decode_opt_box_autoadd_accept_failure_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BackgroundSendsFfi? sse_decode_opt_box_autoadd_background_sends_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1615,11 +1602,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   DeviceClockComplaintFfi?
   sse_decode_opt_box_autoadd_device_clock_complaint_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  EvolutionOutcomeFfi? sse_decode_opt_box_autoadd_evolution_outcome_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1792,11 +1774,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RefusalFfi sse_decode_refusal_ffi(SseDeserializer deserializer);
 
   @protected
-  ReinviteDrivenFfi sse_decode_reinvite_driven_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   ReinviteFfi sse_decode_reinvite_ffi(SseDeserializer deserializer);
 
   @protected
@@ -1850,16 +1827,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RepairOutcomeFfi sse_decode_repair_outcome_ffi(SseDeserializer deserializer);
-
-  @protected
-  RequeueOutcomeFfi sse_decode_requeue_outcome_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  RequeuedRemovalFfi sse_decode_requeued_removal_ffi(
-    SseDeserializer deserializer,
-  );
 
   @protected
   ResumeOutcomeFfi sse_decode_resume_outcome_ffi(SseDeserializer deserializer);
@@ -1920,19 +1887,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
-
-  @protected
-  WithdrawnChangeFfi sse_decode_withdrawn_change_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  WithdrawnKindFfi sse_decode_withdrawn_kind_ffi(SseDeserializer deserializer);
-
-  @protected
-  WithdrawnOutcomeFfi sse_decode_withdrawn_outcome_ffi(
-    SseDeserializer deserializer,
-  );
 
   @protected
   void sse_encode_AnyhowException(
@@ -2179,6 +2133,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_background_sends_ffi(
+    BackgroundSendsFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_backlog_outcome_ffi(
     BacklogOutcomeFfi self,
     SseSerializer serializer,
@@ -2197,6 +2157,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_accept_failure_ffi(
     AcceptFailureFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_background_sends_ffi(
+    BackgroundSendsFfi self,
     SseSerializer serializer,
   );
 
@@ -2230,12 +2196,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_device_clock_complaint_ffi(
     DeviceClockComplaintFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_evolution_outcome_ffi(
-    EvolutionOutcomeFfi self,
     SseSerializer serializer,
   );
 
@@ -2435,12 +2395,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_contact_ffi(ContactFfi self, SseSerializer serializer);
 
   @protected
-  void sse_encode_convergence_sweep_ffi(
-    ConvergenceSweepFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_decrypted_location_ffi(
     DecryptedLocationFfi self,
     SseSerializer serializer,
@@ -2558,19 +2512,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_leave_plan_ffi(LeavePlanFfi self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_leave_plan_kind_ffi(
-    LeavePlanKindFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_leave_status_ffi(
     LeaveStatusFfi self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_left_circle_ffi(LeftCircleFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
@@ -2620,6 +2568,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_last_known_location_ffi(
     List<LastKnownLocationFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_left_circle_ffi(
+    List<LeftCircleFfi> self,
     SseSerializer serializer,
   );
 
@@ -2699,20 +2653,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_requeued_removal_ffi(
-    List<RequeuedRemovalFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_session_open_timing_ffi(
     List<SessionOpenTimingFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_withdrawn_change_ffi(
-    List<WithdrawnChangeFfi> self,
     SseSerializer serializer,
   );
 
@@ -2771,6 +2713,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_open_failure_ffi(
+    OpenFailureFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_open_failure_kind_ffi(
+    OpenFailureKindFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
@@ -2783,6 +2737,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_accept_failure_ffi(
     AcceptFailureFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_background_sends_ffi(
+    BackgroundSendsFfi? self,
     SseSerializer serializer,
   );
 
@@ -2816,12 +2776,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_device_clock_complaint_ffi(
     DeviceClockComplaintFfi? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_evolution_outcome_ffi(
-    EvolutionOutcomeFfi? self,
     SseSerializer serializer,
   );
 
@@ -3048,12 +3002,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_refusal_ffi(RefusalFfi self, SseSerializer serializer);
 
   @protected
-  void sse_encode_reinvite_driven_ffi(
-    ReinviteDrivenFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_reinvite_ffi(ReinviteFfi self, SseSerializer serializer);
 
   @protected
@@ -3119,18 +3067,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_repair_outcome_ffi(
     RepairOutcomeFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_requeue_outcome_ffi(
-    RequeueOutcomeFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_requeued_removal_ffi(
-    RequeuedRemovalFfi self,
     SseSerializer serializer,
   );
 
@@ -3205,24 +3141,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_withdrawn_change_ffi(
-    WithdrawnChangeFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_withdrawn_kind_ffi(
-    WithdrawnKindFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_withdrawn_outcome_ffi(
-    WithdrawnOutcomeFfi self,
-    SseSerializer serializer,
-  );
 }
 
 // Section: wire_class

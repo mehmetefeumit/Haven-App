@@ -860,10 +860,13 @@ impl CircleManager {
     /// What follows a maintenance pass, whichever plane ran it: a pass that
     /// replaced the `KeyPackage` ends the wait for the invitations held
     /// from before a restart, unless a Welcome had consumed the package it
-    /// made current ([`Self::note_key_package_replaced`]). The one reader
+    /// made current ([`Self::note_key_package_replaced`]), and the next
+    /// `KeyPackage` tick tells of it
+    /// ([`KpMaintenanceOutcome::newly_accepted`]). The one reader
     /// of that fact, so no plane's pass loses it to another's.
     pub fn after_maintenance(&self) {
         if let Some(replacement) = self.host.take_key_package_replaced() {
+            let _ = self.storage.note_key_package_accepted();
             self.note_key_package_replaced(replacement.consumed());
         }
         self.charge_confirmed_repairs();
@@ -6575,8 +6578,10 @@ impl CircleManager {
         if let Some(ran) = ran {
             ran.map_err(CircleError::from_session)?;
         }
-        let outcome = KpMaintenanceOutcome::of_tick(&answers, &before, &after);
-        Ok(outcome.with_clocks(clocks, &before, &after))
+        let mut outcome = KpMaintenanceOutcome::of_tick(&answers, &before, &after)
+            .with_clocks(clocks, &before, &after);
+        outcome.newly_accepted = self.storage.take_key_package_accepted().unwrap_or(false);
+        Ok(outcome)
     }
 }
 
@@ -17831,6 +17836,31 @@ mod receive_tests {
         assert_eq!(own.offers(), 2, "premise: the replacement was offered");
         assert!(refused.published_current, "the one before it is served");
         assert_eq!(refused.clock_rejected, Some(DeviceClockComplaint::Ahead));
+        assert!(!refused.newly_accepted);
+    }
+
+    /// A package a relay takes in a drive, after a tick blamed the clock for
+    /// it, is told by the next tick and by no other, in a later session too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_taken_in_a_drive_is_told_by_the_next_tick_alone() {
+        let bob = device();
+        let own = own_relay(&bob);
+        all_from_the_future(&own);
+        let refused = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(refused.clock_rejected, Some(DeviceClockComplaint::Ahead));
+        assert!(!refused.newly_accepted);
+
+        own.on_publish(|_| Verdict::Keep);
+        bob.to(bob.wall.now().0 + HOUR);
+        let _driven = bob.manager.drive_foreground(NOW_MS).await.expect("a drive");
+        assert_eq!(own.published().len(), 1, "premise: the drive published it");
+
+        let bob = restarted(bob);
+        let told = bob.manager.maintain_key_package().await.expect("ticked");
+        assert_eq!(told.relays_healed, 0, "premise: this tick published none");
+        assert!(told.newly_accepted);
+        let after = bob.manager.maintain_key_package().await.expect("ticked");
+        assert!(!after.newly_accepted, "told once");
     }
 
     /// `device` owes the circle a self-update that is due now.

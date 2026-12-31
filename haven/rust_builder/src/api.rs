@@ -1785,7 +1785,7 @@ use haven_core::circle::{
 };
 use haven_core::nostr::mls::types::{GroupId, GroupIdExt};
 use haven_core::relay::maintenance::Coalesced;
-use haven_core::relay::runtime_transport::{DriveMode, SendsLatch};
+use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, SendsLatch};
 
 /// Circle information (FFI-friendly).
 ///
@@ -2108,10 +2108,10 @@ impl From<haven_core::circle::CircleEngineState> for CircleEngineStateFfi {
         match state {
             haven_core::circle::CircleEngineState::Live => Self::Live,
             haven_core::circle::CircleEngineState::Quarantined => Self::Quarantined,
-            haven_core::circle::CircleEngineState::Disbanded => Self::Disbanded,
-            haven_core::circle::CircleEngineState::Reinitialized => {
-                interim_ffi_mapping::REINITIALIZED_STATE
-            }
+            // The same to the user: over, and only to be left
+            // (`docs/MDK_UPSTREAM_TRACKER.md` T-REINIT-STATE).
+            haven_core::circle::CircleEngineState::Disbanded
+            | haven_core::circle::CircleEngineState::Reinitialized => Self::Disbanded,
             haven_core::circle::CircleEngineState::Removed => Self::Removed,
             haven_core::circle::CircleEngineState::Unrecoverable => Self::Unrecoverable,
         }
@@ -2245,6 +2245,10 @@ pub enum AcceptFailureFfi {
     /// removal it never saw, or a fork), which needs the user's explicit
     /// confirmation. The invitation stays held.
     RejoinConfirmationRequired,
+    /// A change this device made to its copy of the circle still awaits a
+    /// relay's confirmation, for as long as none answers. The invitation
+    /// stays held, and can be accepted once that change is resolved.
+    OwnChangeUnresolved,
 }
 
 /// Whether a fetched KeyPackage can be invited (FFI mirror of
@@ -2419,6 +2423,29 @@ pub struct CircleCreationOutcomeFfi {
     pub welcomes_total: u32,
     /// The invitees (hex) whose founding Welcome is still owed.
     pub unsent_recipients: Vec<String>,
+    /// As [`EvolutionOutcomeFfi::reinvite_owed`].
+    pub reinvite_owed: bool,
+    /// As [`EvolutionOutcomeFfi::welcome_too_large`].
+    pub welcome_too_large: bool,
+}
+
+impl CircleCreationOutcomeFfi {
+    fn made(created: &haven_core::circle::CircleCreated) -> Self {
+        let outcome = &created.outcome;
+        Self {
+            circle: Some(CircleFfi::from(&created.circle)),
+            refusal: None,
+            welcomes_sent: count(outcome.welcomes_sent),
+            welcomes_total: count(outcome.welcomes_total),
+            unsent_recipients: outcome
+                .unsent_recipients
+                .iter()
+                .map(|member| hex::encode(member.as_slice()))
+                .collect(),
+            reinvite_owed: outcome.reinvite_owed,
+            welcome_too_large: outcome.welcome_too_large,
+        }
+    }
 }
 
 /// Presence only: the counts are how many were invited and the recipients
@@ -2477,37 +2504,6 @@ impl std::fmt::Debug for RejoinOffersOutcomeFfi {
             .field("offers", &self.offers)
             .field("failure", &self.failure)
             .finish()
-    }
-}
-
-/// Presence-only report of one stuck-convergence-input sweep — FFI mirror of
-/// `haven_core::nostr::mls::types::ConvergenceSweep`.
-///
-/// Counts only: no group ids, message ids, epochs or payloads, so the derived
-/// `Debug` is leak-free by construction and the whole struct can reach the UI
-/// unredacted (Security Rules 4/6/8).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ConvergenceSweepFfi {
-    /// Stored application-message rows given a terminal disposition because the
-    /// relay can no longer redeliver them.
-    pub disposed_messages: u32,
-    /// Durably queued outbound location intents discarded.
-    pub discarded_intents: u32,
-    /// Rows still gating outbound sends after the pass.
-    pub gating_rows: u32,
-    /// Whether nothing still gates — i.e. the next send should encrypt.
-    pub settled: bool,
-}
-
-impl From<haven_core::nostr::mls::types::ConvergenceSweep> for ConvergenceSweepFfi {
-    fn from(s: haven_core::nostr::mls::types::ConvergenceSweep) -> Self {
-        let c = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        Self {
-            disposed_messages: c(s.disposed_messages),
-            discarded_intents: c(s.discarded_intents),
-            gating_rows: c(s.gating_rows),
-            settled: s.is_settled(),
-        }
     }
 }
 
@@ -2716,7 +2712,7 @@ impl std::fmt::Debug for LastKnownLocationFfi {
 /// buffers a future-epoch event and re-surfaces it once the gap fills), so
 /// there is NO `Unprocessable` / `PreviouslyFailed` here. A struct-with-
 /// discriminant shape (rather than a tagged Rust enum) follows the existing
-/// [`LeavePlanFfi`] convention and avoids pulling Dart `freezed` into the
+/// [`RepairOutcomeFfi`] convention and avoids pulling Dart `freezed` into the
 /// generated bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocationMessageResultKindFfi {
@@ -2890,56 +2886,6 @@ fn convert_location_result(
             mls_group_id: group_id.as_slice().to_vec(),
             epoch: 0,
         },
-    }
-}
-
-/// Discriminator for [`LeavePlanFfi`].
-///
-/// Drives the Flutter-side leave state machine. See the core
-/// `LeavePlan` docs for the full flow per variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeavePlanKindFfi {
-    /// Caller is a non-admin — skip handoff/demotion, go to `propose_leave`.
-    NonAdmin,
-    /// Caller is the sole admin — must promote `successor_hex` before
-    /// self-demoting and leaving.
-    AdminHandoff,
-    /// Caller is one of multiple admins — skip promotion and go directly
-    /// to `propose_self_demote` + `propose_leave`.
-    AdminDemote,
-    /// Caller is the sole remaining member — call
-    /// `abandon_circle_local_only` to wipe the local row.
-    Abandon,
-    /// MDK has no record of the group — call `complete_leave` to wipe the
-    /// orphaned local row.
-    OrphanLocalOnly,
-}
-
-/// FFI mirror of [`haven_core::circle::LeavePlan`].
-///
-/// Struct shape (rather than tagged enum) avoids pulling in Dart `freezed`
-/// for sealed classes while preserving all the information.
-#[derive(Clone)]
-pub struct LeavePlanFfi {
-    /// Which branch of the state machine to execute.
-    pub kind: LeavePlanKindFfi,
-    /// Hex-encoded successor pubkey when `kind == AdminHandoff`, else `None`.
-    pub successor_hex: Option<String>,
-}
-
-impl std::fmt::Debug for LeavePlanFfi {
-    /// Names the successor by a salted handle: an 8-char prefix of their key is
-    /// still their key, so it would correlate a user to a specific handoff
-    /// (Rule 15).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let successor = self
-            .successor_hex
-            .as_deref()
-            .map(|hex| haven_core::log_alias::peer(PeerPubkey(hex)));
-        f.debug_struct("LeavePlanFfi")
-            .field("kind", &self.kind)
-            .field("successor", &successor)
-            .finish()
     }
 }
 
@@ -3401,6 +3347,39 @@ fn keys_from_secret_bytes(identity_secret_bytes: Vec<u8>) -> Result<nostr::prelu
     Ok(nostr::prelude::Keys::new(secret_key))
 }
 
+/// Why [`CircleManagerFfi::new`] opened no session: thrown in the manager's
+/// place, and read by its field, never its text (Security Rule 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenFailureFfi {
+    /// What stopped the open.
+    pub kind: OpenFailureKindFfi,
+}
+
+/// What stopped an open ([`OpenFailureFfi`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenFailureKindFfi {
+    /// Another live session holds the store (Security Rule 14): the one
+    /// cause that handing that session back cures.
+    SessionHeld,
+    /// The circle store or the session store cannot be read.
+    StoreUnreadable,
+    /// Anything else: the identity, its keys or the platform keyring among
+    /// them.
+    Other,
+}
+
+impl From<CoreCircleError> for OpenFailureFfi {
+    fn from(error: CoreCircleError) -> Self {
+        Self {
+            kind: match error {
+                CoreCircleError::SessionHeld => OpenFailureKindFfi::SessionHeld,
+                CoreCircleError::StoreUnreadable(_) => OpenFailureKindFfi::StoreUnreadable,
+                _ => OpenFailureKindFfi::Other,
+            },
+        }
+    }
+}
+
 /// The process's one latch on background sends: every manager opened here
 /// gets it, so an end that lands while no session is open still counts
 /// against every token read before it (`docs/MDK_UPSTREAM_TRACKER.md`
@@ -3413,27 +3392,28 @@ fn sends_latch() -> &'static Arc<SendsLatch> {
 impl CircleManagerFfi {
     /// Creates a new circle manager bound to the device identity.
     ///
-    /// Initializes both the Dark Matter MLS session (`session.sqlite`) and the
-    /// circle metadata database (`circles.db`) at the given data directory.
-    /// Ensures the platform keyring store is initialized first (idempotent).
+    /// Opens the MLS session and the circle metadata store in the given data
+    /// directory. Ensures the platform keyring store is initialized first
+    /// (idempotent).
     ///
-    /// # Dark Matter identity gating (DM-4)
+    /// The session signs as this identity for as long as it is open: its
+    /// account identity, its NIP-59 welcome signer and its
+    /// account-identity-proof signer (Rule 1), so no call made on it takes
+    /// the secret again to change a circle or publish a `KeyPackage`.
+    /// `identity_secret_bytes` are the 32 bytes of
+    /// `NostrIdentityManager.get_secret_bytes()`; they are
+    /// `Zeroizing`-wrapped and dropped before this returns.
     ///
-    /// The Dark Matter [`SessionManager`] binds the device's Nostr identity as
-    /// its account identity, its NIP-59 welcome signer, AND its hardened
-    /// account-identity-proof signer (Rule 1), so the identity secret is now a
-    /// HARD construction requirement — the engine cannot open without it.
-    /// `identity_secret_bytes` (32 bytes, from
-    /// `NostrIdentityManager.get_secret_bytes()`) MUST be present; a wrong
-    /// length or missing identity fails closed with a clear error, matching the
-    /// existing identity-gating call sites. The bytes are `Zeroizing`-wrapped
-    /// and dropped before this returns.
+    /// # Errors
     ///
-    /// [`SessionManager`]: haven_core::nostr::mls::SessionManager
-    pub fn new(data_dir: String, identity_secret_bytes: Vec<u8>) -> Result<Self, String> {
-        let keys = keys_from_secret_bytes(identity_secret_bytes)?;
-        init_keyring_store()?;
-        let circle_db_key = get_or_create_circle_db_key()?;
+    /// An [`OpenFailureFfi`], read by its field, never its text (Rule 8).
+    pub fn new(data_dir: String, identity_secret_bytes: Vec<u8>) -> Result<Self, OpenFailureFfi> {
+        let other = |_| OpenFailureFfi {
+            kind: OpenFailureKindFfi::Other,
+        };
+        let keys = keys_from_secret_bytes(identity_secret_bytes).map_err(other)?;
+        init_keyring_store().map_err(other)?;
+        let circle_db_key = get_or_create_circle_db_key().map_err(other)?;
         let path = Path::new(&data_dir);
         let own_pubkey_hex = keys.public_key().to_hex();
         CoreCircleManager::new(path, &keys, Some(&circle_db_key), Arc::clone(sends_latch()))
@@ -3445,7 +3425,7 @@ impl CircleManagerFfi {
                 relay_list_passes: Coalesced::default(),
                 inbox_read_asked: std::sync::atomic::AtomicBool::new(false),
             })
-            .map_err(|e| e.to_string())
+            .map_err(Into::into)
     }
 
     // ==================== Circle Lifecycle ====================
@@ -3479,82 +3459,6 @@ impl CircleManagerFfi {
             .get_visible_circles()
             .map(|circles| circles.iter().map(CircleWithMembersFfi::from).collect())
             .map_err(|e| e.to_string())
-    }
-
-    /// Classifies the leave operation — see [`LeavePlanFfi`] for the
-    /// Flutter-side state machine.
-    pub async fn plan_leave(
-        &self,
-        mls_group_id: Vec<u8>,
-        self_pubkey_hex: String,
-    ) -> Result<LeavePlanFfi, String> {
-        let group_id = GroupId::from_slice(&mls_group_id);
-        let self_pk = public_key_from_hex(&self_pubkey_hex)
-            .ok_or_else(|| "Invalid self_pubkey_hex".to_string())?;
-        let plan = self
-            .inner
-            .plan_leave(&group_id, &self_pk)
-            .map_err(|e| e.to_string())?;
-        Ok(match plan {
-            haven_core::circle::LeavePlan::NonAdmin => LeavePlanFfi {
-                kind: LeavePlanKindFfi::NonAdmin,
-                successor_hex: None,
-            },
-            haven_core::circle::LeavePlan::AdminHandoff { successor } => LeavePlanFfi {
-                kind: LeavePlanKindFfi::AdminHandoff,
-                successor_hex: Some(successor.to_hex()),
-            },
-            haven_core::circle::LeavePlan::AdminDemote => LeavePlanFfi {
-                kind: LeavePlanKindFfi::AdminDemote,
-                successor_hex: None,
-            },
-            haven_core::circle::LeavePlan::Abandon => LeavePlanFfi {
-                kind: LeavePlanKindFfi::Abandon,
-                successor_hex: None,
-            },
-            haven_core::circle::LeavePlan::OrphanLocalOnly => LeavePlanFfi {
-                kind: LeavePlanKindFfi::OrphanLocalOnly,
-                successor_hex: None,
-            },
-        })
-    }
-
-    /// Always an error: the core stages a leave's proposal under a durable
-    /// record and sends it itself, and hands no event out
-    /// ([`RelayManagerFfi::leave_driven`]).
-    // INTERIM-FFI-MAPPING: the wire goes with its callers.
-    pub async fn propose_leave(&self, mls_group_id: Vec<u8>) -> Result<Option<String>, String> {
-        let _ = mls_group_id;
-        Err("a leave is made only by its driven entry".to_string())
-    }
-
-    /// Leaves a circle there is nobody to tell of the leave: one an admin
-    /// disbanded, one this device is alone in, or a row whose group is gone.
-    ///
-    /// # Errors
-    ///
-    /// A fixed message when the leave could not be made, or did not end in
-    /// this call; one that was marked stands and is carried on.
-    // INTERIM-FFI-MAPPING: a leave still under way has no arm here.
-    pub async fn complete_leave(&self, mls_group_id: Vec<u8>) -> Result<(), String> {
-        use haven_core::relay::fanout::LeaveStatus;
-        let left = self
-            .inner
-            .leave_circle_driven(&GroupId::from_slice(&mls_group_id), drive_now_ms())
-            .await
-            .map_err(|e| e.to_string())?;
-        if left.status == LeaveStatus::Completed {
-            Ok(())
-        } else {
-            Err("the leave has not ended yet".to_string())
-        }
-    }
-
-    /// As [`complete_leave`](Self::complete_leave), for a circle this device
-    /// is alone in.
-    // INTERIM-FFI-MAPPING: the wire goes with its callers.
-    pub async fn abandon_circle_local_only(&self, mls_group_id: Vec<u8>) -> Result<(), String> {
-        self.complete_leave(mls_group_id).await
     }
 
     // ==================== Member Management ====================
@@ -3721,7 +3625,9 @@ impl CircleManagerFfi {
     /// that can never be accepted on this device comes back as the typed
     /// [`AcceptFailureFfi::NeedsNewInvite`], already resolved like a decline;
     /// one that would replace a circle this device still holds comes back as
-    /// [`AcceptFailureFfi::RejoinConfirmationRequired`], still held.
+    /// [`AcceptFailureFfi::RejoinConfirmationRequired`], still held, and one
+    /// behind a change this device made to that circle as
+    /// [`AcceptFailureFfi::OwnChangeUnresolved`], still held too.
     pub async fn accept_invitation(
         &self,
         gift_wrap_id: Vec<u8>,
@@ -3740,6 +3646,10 @@ impl CircleManagerFfi {
             Err(CoreCircleError::RejoinConfirmationRequired) => Ok(AcceptInvitationOutcomeFfi {
                 joined: None,
                 failure: Some(AcceptFailureFfi::RejoinConfirmationRequired),
+            }),
+            Err(CoreCircleError::OwnChangeUnresolved) => Ok(AcceptInvitationOutcomeFfi {
+                joined: None,
+                failure: Some(AcceptFailureFfi::OwnChangeUnresolved),
             }),
             Err(e) => Err(e.to_string()),
         }
@@ -3782,8 +3692,10 @@ impl CircleManagerFfi {
     /// whose token is `local_state_token`, as
     /// [`Self::rejoin_offers_for_invitation`] showed it. A branch that moved
     /// since comes back as [`AcceptFailureFfi::RejoinConfirmationRequired`]
-    /// (read the offers again); an offer no longer held, or one now declined,
-    /// as [`AcceptFailureFfi::NeedsNewInvite`].
+    /// (read the offers again); a copy of the circle this device's own change
+    /// still holds, as [`AcceptFailureFfi::OwnChangeUnresolved`] (press
+    /// again later); an offer no longer held, or one now declined, as
+    /// [`AcceptFailureFfi::NeedsNewInvite`].
     pub async fn confirm_group_rejoin(
         &self,
         gift_wrap_id: Vec<u8>,
@@ -3804,13 +3716,13 @@ impl CircleManagerFfi {
                 joined: None,
                 failure: Some(AcceptFailureFfi::NeedsNewInvite),
             }),
-            // INTERIM-FFI-MAPPING: the core tells the second apart; the surface
-            // has no word for it yet, so it answers as it did.
-            Err(
-                CoreCircleError::RejoinConfirmationRequired | CoreCircleError::OwnChangeUnresolved,
-            ) => Ok(AcceptInvitationOutcomeFfi {
+            Err(CoreCircleError::RejoinConfirmationRequired) => Ok(AcceptInvitationOutcomeFfi {
                 joined: None,
                 failure: Some(AcceptFailureFfi::RejoinConfirmationRequired),
+            }),
+            Err(CoreCircleError::OwnChangeUnresolved) => Ok(AcceptInvitationOutcomeFfi {
+                joined: None,
+                failure: Some(AcceptFailureFfi::OwnChangeUnresolved),
             }),
             Err(e) => Err(e.to_string()),
         }
@@ -3949,33 +3861,6 @@ impl CircleManagerFfi {
     // shipped `enablePeriodicSelfUpdate = false`). Publish-before-apply lives
     // in Rust: every commit is staged under a durable fanout and resolved by
     // the fanout driver, and no `PendingStateRef` crosses this boundary.
-
-    // ==================== Location Sharing ====================
-
-    /// Gives a terminal disposition to stored convergence inputs the relay can
-    /// no longer redeliver, across every circle, and reports what still gates
-    /// outbound sends.
-    ///
-    /// The "repair sharing" entry point: a future-epoch application row is kept
-    /// `Retryable` by the engine so a late commit can still resolve it, and
-    /// when that commit never arrives the row gates every send for its circle
-    /// — through restarts, because hydration keeps it for the same reason. This
-    /// is the only thing that clears one. `now_secs` is the wall clock in Unix
-    /// seconds.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the MLS message store cannot be read or written.
-    pub async fn sweep_unresolvable_inputs(
-        &self,
-        now_secs: u64,
-    ) -> Result<ConvergenceSweepFfi, String> {
-        self.inner
-            .sweep_unresolvable_inputs(now_secs)
-            .await
-            .map(Into::into)
-            .map_err(|e| e.to_string())
-    }
 
     // ==================== Sync Cursors ====================
 
@@ -7456,8 +7341,8 @@ pub enum PublishRefusalFfi {
     /// A group message (kind 445): it leaves the device only under a durable
     /// fanout record (Security Rule 13).
     GroupMessage,
-    /// A gift wrap (kind 1059): a Welcome leaves the device only from its
-    /// delivery record, through the fanout driver.
+    /// A gift wrap (kind 1059): a Welcome leaves the device only from MDK's
+    /// durable delivery record.
     GiftWrap,
     /// The JSON is not a signed event.
     InvalidEvent,
@@ -7531,8 +7416,8 @@ pub struct RelayManagerFfi {
     inner: CoreRelayManager,
 }
 
-/// Presence-only result of an M7 receive-only catch-up sweep. All counters —
-/// no group ids, coordinates, or secrets — so it is leak-free (Rule 4).
+/// Presence-only result of an M7 catch-up sweep. All counters — no group
+/// ids, coordinates, or secrets — so it is leak-free (Rule 4).
 pub struct CatchupResultFfi {
     /// Circles whose relays were swept.
     pub circles_swept: u32,
@@ -7590,13 +7475,9 @@ pub enum PublishStatusFfi {
     Unresolved,
     /// Every relay proved it refused the commit: the circle is as it was.
     RolledBack,
-    /// Not made: queued behind what the circle is still resolving, and
-    /// retired, said dropped, at the next open if nothing makes it first.
+    /// Not made yet: queued behind what the circle is still resolving. It is
+    /// durable, and made by the first hold that may send.
     Queued,
-    /// Never answered: kept until the bridge is regenerated without it.
-    Stale,
-    /// Never answered: kept until the bridge is regenerated without it.
-    Unrecorded,
     /// Not made, and nothing left the device: see the outcome's `refusal`.
     Refused,
 }
@@ -7637,8 +7518,7 @@ pub enum RefusalFfi {
     /// The user's own relay lists cover every relay a new circle may use.
     NoLocationRelay,
     /// A Welcome the change would send is larger than a relay takes: the
-    /// circle has no room for everyone it would add. Undone before anything
-    /// left the device; nobody was added.
+    /// circle has no room for everyone it would add. Nobody was added.
     CircleFull,
 }
 
@@ -7668,9 +7548,14 @@ pub struct EvolutionOutcomeFfi {
     pub welcomes_delivered: u32,
     /// How many Welcomes this change carries: one per invitee.
     pub welcomes_total: u32,
-    /// An invite was applied with no Welcome left to deliver: the invitee must
-    /// be invited again.
+    /// The call told the circle that an invitee is listed and no invitation
+    /// will reach them ([`ChangeNoteFfi::ReinviteOwed`]): remove them and add
+    /// them again. Never set for one that is too large.
     pub reinvite_owed: bool,
+    /// The call told the circle that every inbox relay of an invitee refused
+    /// their invitation as too large ([`ChangeNoteFfi::WelcomeTooLarge`]):
+    /// adding them again does not help by itself.
+    pub welcome_too_large: bool,
     /// When to drive again (`resume_driven`), relative; never shown.
     pub retry_after_ms: Option<u64>,
     /// What resolving it handed back; every location is already stored.
@@ -7706,10 +7591,8 @@ impl From<haven_core::relay::fanout::EvolutionOutcome> for EvolutionOutcomeFfi {
             refusal: None,
             welcomes_delivered: count(outcome.welcomes_sent),
             welcomes_total: count(outcome.welcomes_total),
-            // INTERIM-FFI-MAPPING: the core's outcome does not say it; an
-            // invite reads it from the circle's notes
-            // ([`RelayManagerFfi::add_members_driven`]).
-            reinvite_owed: false,
+            reinvite_owed: outcome.reinvite_owed,
+            welcome_too_large: outcome.welcome_too_large,
             retry_after_ms: outcome.retry_after_ms,
             replayed: outcome
                 .replayed
@@ -7743,6 +7626,7 @@ impl EvolutionOutcomeFfi {
                         welcomes_delivered: 0,
                         welcomes_total: 0,
                         reinvite_owed: false,
+                        welcome_too_large: false,
                         retry_after_ms: None,
                         replayed: Vec::new(),
                         clock_rejected: None,
@@ -7772,7 +7656,8 @@ pub enum SendHeldFfi {
     RemovalUnmade,
     /// This device asked to leave the circle.
     Leaving,
-    /// An admin disbanded the circle: nothing is sealed for it again.
+    /// An admin disbanded the circle, or a successor this device does not
+    /// follow replaced it: nothing is sealed for it again.
     Disbanded,
     /// The circle's routing id is another circle's on this device too: held
     /// until this circle itself is left.
@@ -7781,6 +7666,11 @@ pub enum SendHeldFfi {
     StoredInput,
     /// Nothing holds it.
     Nothing,
+    /// Background sends were ended ([`RelayManagerFfi::end_background_sends`])
+    /// after the caller read its `sends_epoch`, and no relay was sent this
+    /// fix. Nothing holds the circle: a seal asked for with a token read
+    /// since is made. Not a fault, and not to be retried for this fix.
+    Stopped,
 }
 
 impl From<haven_core::relay::fanout::SendHeld> for SendHeldFfi {
@@ -7827,6 +7717,10 @@ pub enum RecoveryCauseFfi {
     /// relays answered in full brought back nothing that moves it. No retry
     /// helps; an admin removing and re-adding this device does.
     Stalled,
+    /// Every relay of the circle refused this device's last send until it
+    /// authenticates, which Haven never does with group traffic: a new
+    /// circle on other relays is the remedy.
+    RelaysRequireAuth,
     /// A removal the user asked for was dropped unmade and a member it named
     /// is still in the circle.
     RemovalUnmade,
@@ -7848,13 +7742,16 @@ impl From<haven_core::relay::fanout::RecoveryCause> for RecoveryCauseFfi {
     fn from(cause: haven_core::relay::fanout::RecoveryCause) -> Self {
         use haven_core::relay::fanout::RecoveryCause as C;
         match cause {
-            C::Disbanded => Self::Disbanded,
+            // The same to the user: over, and only to be left
+            // (`docs/MDK_UPSTREAM_TRACKER.md` T-REINIT-STATE).
+            C::Disbanded | C::Reinitialized => Self::Disbanded,
             C::Removed => Self::Removed,
             C::Unrecoverable => Self::Unrecoverable,
             C::Quarantined => Self::Quarantined,
             C::RoutingCollision => Self::RoutingCollision,
             C::Leaving => Self::Leaving,
             C::Stalled => Self::Stalled,
+            C::RelaysRequireAuth => Self::RelaysRequireAuth,
             C::RemovalUnmade => Self::RemovalUnmade,
             C::DepartureDue => Self::DepartureDue,
             C::AwaitsForeground => Self::AwaitsForeground,
@@ -7862,8 +7759,6 @@ impl From<haven_core::relay::fanout::RecoveryCause> for RecoveryCauseFfi {
             C::Acknowledged => Self::Acknowledged,
             C::StagedWithoutRecord => Self::StagedWithoutRecord,
             C::StoredInput => Self::StoredInput,
-            C::Reinitialized => interim_ffi_mapping::REINITIALIZED,
-            C::RelaysRequireAuth => interim_ffi_mapping::RELAYS_REQUIRE_AUTH,
         }
     }
 }
@@ -7871,14 +7766,17 @@ impl From<haven_core::relay::fanout::RecoveryCause> for RecoveryCauseFfi {
 /// What [`RelayManagerFfi::repair_rotation_driven`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairKindFfi {
-    /// The repair — a self-update of this device's leaf — was staged: see
-    /// `rotated`.
-    Rotated,
+    /// MDK holds the repair — a self-update of this device's leaf — as owed,
+    /// and a later maintenance pass makes it
+    /// ([`ResumeOutcomeFfi::maintenance_after_ms`]). Nothing was sent.
+    Scheduled,
     /// A gate declined it: see `skipped`.
     Skipped,
-    /// The circle is send-gated; the deferred-send repair ran: see `held_by`.
+    /// Something holds the circle's sends, so nothing was asked of MDK: a
+    /// drive that resolves it comes first
+    /// ([`RelayManagerFfi::circle_recovery`] says what it is).
     Deferred,
-    /// Not asked of the engine: see `refusal`.
+    /// Not made: see `refusal`; with none there, MDK refused to schedule it.
     Refused,
 }
 
@@ -7886,12 +7784,8 @@ pub enum RepairKindFfi {
 pub struct RepairOutcomeFfi {
     /// Which of the fields below says it.
     pub kind: RepairKindFfi,
-    /// The rotation's outcome.
-    pub rotated: Option<EvolutionOutcomeFfi>,
     /// Why a gate declined it.
     pub skipped: Option<SkipReasonFfi>,
-    /// What still holds the circle's sends.
-    pub held_by: Option<SendHeldFfi>,
     /// Why nothing was asked of the engine.
     pub refusal: Option<RefusalFfi>,
 }
@@ -7900,9 +7794,7 @@ impl std::fmt::Debug for RepairOutcomeFfi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RepairOutcomeFfi")
             .field("kind", &self.kind)
-            .field("rotated", &self.rotated)
             .field("skipped", &self.skipped)
-            .field("held_by", &self.held_by)
             .field("refusal", &self.refusal)
             .finish()
     }
@@ -7918,8 +7810,6 @@ pub enum ReceiveVerdictFfi {
     Deferred,
     /// Rejected before any authentication: neither applied nor a hold.
     NoEvidence,
-    /// Never answered: kept until the bridge is regenerated without it.
-    Stranded,
 }
 
 /// What [`RelayManagerFfi::ingest_driven`] did with one event.
@@ -8077,7 +7967,7 @@ impl SealOutcomeFfi {
                         None,
                     ),
                     S::Deferred(held_by) => (None, Some(held_by.into())),
-                    S::Stopped => (None, Some(interim_ffi_mapping::SEAL_STOPPED)),
+                    S::Stopped => (None, Some(SendHeldFfi::Stopped)),
                 };
                 Ok(Self {
                     sealed,
@@ -8124,12 +8014,8 @@ pub enum LocationPublishFfi {
     Unreachable,
     /// Not sent: it had expired.
     Expired,
-    /// Never answered: kept until the bridge is regenerated without it.
-    Superseded,
     /// Its answer was already told.
     Ended,
-    /// Never answered: kept until the bridge is regenerated without it.
-    InFlight,
     /// No relay took it, and a relay's `invalid:`, `blocked:` or unprefixed
     /// refusal blamed its timestamp (`clock_skew::classify_publish_outcome`): this
     /// device's clock runs fast, as the relays judged it.
@@ -8202,21 +8088,24 @@ impl BurstOpenFfi {
 /// Where a leave stands (FFI mirror of `haven_core::relay::fanout::LeaveStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaveStatusFfi {
-    /// The proposal is recorded and driven; a peer commits it.
+    /// A relay took the leave's proposal; a peer commits it.
     Proposed,
-    /// Not proposed yet; nothing is shared with the circle meanwhile.
+    /// The leave stands, and no relay has been seen to take its proposal yet;
+    /// nothing is shared with the circle meanwhile.
     Pending,
     /// Left on this device.
     Completed,
     /// No leave was asked for.
     NotLeaving,
-    /// A leave step is made only by the app in front of its user.
+    /// Only the carry-on ([`RelayManagerFfi::resume_leave_driven`]) answers
+    /// it: the step due now is not made in a background hold that may not
+    /// send. The leave stands.
     ForegroundOnly,
-    /// Refused for good, the leave's intent ended: this device is an admin
-    /// and must step down first.
+    /// Only the carry-on answers it: this device is an admin and has to step
+    /// down first. The leave stands, and the next call carries it on.
     AdminMustStepDown,
-    /// Refused for good, the leave's intent ended: the circle is not on this
-    /// device.
+    /// Only the carry-on answers it: the step due now found no such circle
+    /// on this device. The leave stands, and the next call carries it on.
     CircleNotFound,
     /// Input the engine still holds for the circle comes first; the intent
     /// stands and the next call carries on.
@@ -8312,110 +8201,54 @@ fn leave_intent_stands(circle: &CircleManagerFfi, group: &GroupId) -> bool {
     matches!(circle.inner.leave_intent_at(group), Ok(Some(_)))
 }
 
-/// What a change of this device's that branch selection withdrew was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WithdrawnKindFfi {
-    /// The circle's name or description.
-    GroupProfile,
-    /// The relays, the admins or a disband.
-    AppComponents,
-    /// A removal.
-    RemoveMembers,
-    /// An invite.
-    Invite,
-}
-
-/// What became of a withdrawn change. None of these is "made": the two that
-/// are on their way say so in their names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WithdrawnOutcomeFfi {
-    /// Asked for again and staged under a record: awaiting its relays.
-    ReissuedAwaitingRelays,
-    /// Asked for again and queued, not staged: a later advance makes it.
-    QueuedAgain,
-    /// The winning change touched the same thing: the user asks again.
-    Conflict,
-    /// What it asked for is already so.
-    AlreadySatisfied,
-    /// An invite whose key packages are spent: invited again
-    /// ([`RelayManagerFfi::reinvite_driven`]) or by the user.
-    ReinviteRequired,
-    /// Given up: the user asks again.
-    Abandoned,
-    /// This device is no longer in the circle.
-    NotMember,
-    /// The circle is being left; it was taken back, not failed.
-    RetiredForLeave,
-}
-
-/// One withdrawn change and what became of it.
-pub struct WithdrawnChangeFfi {
-    /// The circle.
+/// A circle whose leave a drive ended, by both ids it had: its row is gone,
+/// and nothing maps one to the other any more. For dropping what is still
+/// kept of it on this device.
+pub struct LeftCircleFfi {
+    /// Its MLS group; it never leaves the device (Security Rule 4).
     pub mls_group_id: Vec<u8>,
-    /// What the change was.
-    pub kind: WithdrawnKindFfi,
-    /// What became of it.
-    pub outcome: WithdrawnOutcomeFfi,
+    /// The routing id its row named last.
+    pub nostr_group_id: Vec<u8>,
 }
 
-/// Never the circle.
-impl std::fmt::Debug for WithdrawnChangeFfi {
+/// Nothing: each id names the circle.
+impl std::fmt::Debug for LeftCircleFfi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WithdrawnChangeFfi")
-            .field("kind", &self.kind)
-            .field("outcome", &self.outcome)
-            .finish_non_exhaustive()
+        f.debug_struct("LeftCircleFfi").finish_non_exhaustive()
     }
 }
 
-/// What became of a removal set aside unmade and asked for again (decision
-/// 180). Only [`Self::Made`] and [`Self::AlreadyMade`] mean nobody it named is
-/// still in the circle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequeueOutcomeFfi {
-    /// Made.
-    Made,
-    /// Staged under a record: awaiting its relays, not made.
-    PendingAwaitingRelays,
-    /// Undone before it took effect.
-    Undone,
-    /// Not staged; nothing was sent.
-    NotMade,
-    /// Nobody it named is listed any more.
-    AlreadyMade,
-    /// Asked for as often as Haven allows: the user asks again.
-    Abandoned,
-    /// Too late to ask for: the user asks again.
-    Expired,
-}
-
-/// One re-queued removal and what became of it.
-pub struct RequeuedRemovalFfi {
-    /// The circle.
-    pub mls_group_id: Vec<u8>,
-    /// What became of it.
-    pub outcome: RequeueOutcomeFfi,
-}
-
-/// Never the circle.
-impl std::fmt::Debug for RequeuedRemovalFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RequeuedRemovalFfi")
-            .field("outcome", &self.outcome)
-            .finish_non_exhaustive()
+impl From<haven_core::circle::LeftCircle> for LeftCircleFfi {
+    fn from(left: haven_core::circle::LeftCircle) -> Self {
+        Self {
+            mls_group_id: left.group.as_slice().to_vec(),
+            nostr_group_id: left.nostr_group_id.to_vec(),
+        }
     }
 }
 
 /// What a drive of the stored records did ([`RelayManagerFfi::resume_driven`]).
 pub struct ResumeOutcomeFfi {
-    /// The withdrawn changes it asked MDK about.
-    pub withdrawn: Vec<WithdrawnChangeFfi>,
-    /// The set-aside removals it took up.
-    pub requeued: Vec<RequeuedRemovalFfi>,
     /// What it handed back; every location is stored.
     pub replayed: Vec<LocationMessageResultFfi>,
-    /// When to drive again, relative.
+    /// The re-invites MDK owed, each with what became of it; empty away from
+    /// the foreground, where none is made.
+    pub reinvites: Vec<ReinviteFfi>,
+    /// The circles whose leave ended in this drive; empty away from the
+    /// foreground, where [`RelayManagerFfi::resume_leave_driven`] ends one.
+    pub left: Vec<LeftCircleFfi>,
+    /// When to drive again, relative; it may be 0.
     pub retry_after_ms: Option<u64>,
+    /// How long until MDK's maintenance — a scheduled repair, a self-update,
+    /// a `KeyPackage` — next has work; 0 when work came due while the drive
+    /// ran. A time to have driven again by, never a reason to hold a drive
+    /// back. `None` when nothing is scheduled, when this drive made no
+    /// maintenance pass, and for the `KeyPackage`'s part while the device
+    /// has no slot yet.
+    pub maintenance_after_ms: Option<u64>,
+    /// Whether the drive stopped early, its background hold cut short: what
+    /// it left is the next drive's.
+    pub cut_short: bool,
     /// Whether a drive ended on an error; what it did stands.
     pub errored: bool,
     /// What a relay's refusal during the call blamed on this device's clock:
@@ -8423,13 +8256,14 @@ pub struct ResumeOutcomeFfi {
     pub clock_rejected: Option<DeviceClockComplaintFfi>,
 }
 
-/// Presence alone: how many changes were withdrawn is a count of a circle's
-/// history.
+/// Presence alone: how many re-invites were owed, or leaves ended, is a count
+/// of circles.
 impl std::fmt::Debug for ResumeOutcomeFfi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResumeOutcomeFfi")
-            .field("has_withdrawn", &!self.withdrawn.is_empty())
-            .field("has_requeued", &!self.requeued.is_empty())
+            .field("has_reinvites", &!self.reinvites.is_empty())
+            .field("has_left", &!self.left.is_empty())
+            .field("cut_short", &self.cut_short)
             .field("errored", &self.errored)
             .finish_non_exhaustive()
     }
@@ -8438,18 +8272,30 @@ impl std::fmt::Debug for ResumeOutcomeFfi {
 impl From<haven_core::relay::fanout::ResumeOutcome> for ResumeOutcomeFfi {
     fn from(outcome: haven_core::relay::fanout::ResumeOutcome) -> Self {
         Self {
-            // INTERIM-FFI-MAPPING: the core tells the kinds withdrawn and
-            // names no circle; each circle's change notice says it.
-            withdrawn: Vec::new(),
-            requeued: Vec::new(),
+            // The kinds withdrawn name no circle: each circle's change notice
+            // says what became of its own.
             replayed: outcome
                 .replayed
                 .into_iter()
                 .map(convert_location_result)
                 .collect(),
+            reinvites: Vec::new(),
+            left: Vec::new(),
             retry_after_ms: outcome.retry_after_ms,
+            maintenance_after_ms: outcome.maintenance_after_ms,
+            cut_short: outcome.cut_short,
             errored: outcome.errored,
             clock_rejected: outcome.clock_rejected.map(Into::into),
+        }
+    }
+}
+
+impl From<haven_core::circle::ForegroundDrive> for ResumeOutcomeFfi {
+    fn from(driven: haven_core::circle::ForegroundDrive) -> Self {
+        Self {
+            reinvites: driven.reinvited.into_iter().map(Into::into).collect(),
+            left: driven.left.into_iter().map(Into::into).collect(),
+            ..driven.resumed.into()
         }
     }
 }
@@ -8457,20 +8303,78 @@ impl From<haven_core::relay::fanout::ResumeOutcome> for ResumeOutcomeFfi {
 impl ResumeOutcomeFfi {
     /// A drive's answer: one no hold could be had for did nothing, and is
     /// asked again.
-    fn answer(
-        result: Result<haven_core::relay::fanout::ResumeOutcome, haven_core::circle::CircleError>,
-    ) -> Self {
+    fn answer(result: Result<impl Into<Self>, CoreCircleError>) -> Self {
         result.map_or_else(
             |_| Self {
-                withdrawn: Vec::new(),
-                requeued: Vec::new(),
                 replayed: Vec::new(),
+                reinvites: Vec::new(),
+                left: Vec::new(),
                 retry_after_ms: Some(haven_core::relay::fanout::BUSY_RETRY_MS),
+                maintenance_after_ms: None,
+                cut_short: false,
                 errored: true,
                 clock_rejected: None,
             },
             Into::into,
         )
+    }
+}
+
+/// What a background call may send, as its caller read it: `epoch` first,
+/// then `permitted`. A call given none sends nothing.
+///
+/// Nothing here outlives the call: an end
+/// ([`RelayManagerFfi::end_background_sends`]) that lands after `epoch` was
+/// read cuts it, however long it waited for the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundSendsFfi {
+    /// Whether Haven is allowed to restart sharing on its own, as the
+    /// platform answered just now.
+    pub permitted: bool,
+    /// How long the operating system leaves the caller, from the call; `None`
+    /// where no window applies (Android's service and its `WorkManager` job).
+    pub window_ms: Option<u64>,
+    /// [`RelayManagerFfi::background_sends_epoch`], read before `permitted`
+    /// was.
+    pub epoch: u64,
+}
+
+/// The permission alone: the token counts the ends of this process, and the
+/// window is the wake's.
+impl std::fmt::Debug for BackgroundSendsFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundSendsFfi")
+            .field("permitted", &self.permitted)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<BackgroundSendsFfi> for BackgroundSends {
+    fn from(sends: BackgroundSendsFfi) -> Self {
+        Self {
+            permitted: sends.permitted,
+            window: sends.window_ms.map(std::time::Duration::from_millis),
+            epoch: sends.epoch,
+        }
+    }
+}
+
+/// What a call's hold may send: everything only when the caller says the app
+/// is in front of its user, and nothing at all when it names neither that nor
+/// what the background may (`docs/MDK_UPSTREAM_TRACKER.md` T-BACKGROUND-DRIVE).
+fn drive_hold(foreground: bool, background: Option<BackgroundSendsFfi>) -> DriveHold {
+    if foreground {
+        DriveHold::Foreground
+    } else {
+        DriveHold::Background(background.map_or(
+            BackgroundSends {
+                permitted: false,
+                window: None,
+                // The token of no end: the hold is cut from its start.
+                epoch: u64::MAX,
+            },
+            Into::into,
+        ))
     }
 }
 
@@ -8509,25 +8413,6 @@ pub struct ReinviteFfi {
     pub mls_group_id: Vec<u8>,
     /// What became of it.
     pub result: ReinviteResultFfi,
-}
-
-/// What [`RelayManagerFfi::reinvite_driven`] did: the re-invites MDK owed,
-/// and the drive of the stored records that followed them.
-pub struct ReinviteDrivenFfi {
-    /// The re-invites, each with what became of it.
-    pub reinvites: Vec<ReinviteFfi>,
-    /// The drive that followed them, and when to drive again.
-    pub drive: ResumeOutcomeFfi,
-}
-
-/// Presence alone: how many re-invites were owed is a count of circles.
-impl std::fmt::Debug for ReinviteDrivenFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReinviteDrivenFfi")
-            .field("has_reinvites", &!self.reinvites.is_empty())
-            .field("drive", &self.drive)
-            .finish()
-    }
 }
 
 /// Never the circle.
@@ -8569,7 +8454,8 @@ pub enum ChangeNoteFfi {
     ChangeUndone,
     /// The circle may be out of step with its other members.
     MayBeOutOfStep,
-    /// An invitee is on the roster with no Welcome left: invite again.
+    /// An invitee is on the roster and no invitation will reach them: remove
+    /// them and add them again.
     ReinviteOwed,
     /// A change was staged and neither recorded nor undone.
     ChangeUnrecorded,
@@ -8587,15 +8473,20 @@ pub enum ChangeNoteFfi {
     QueuedRemovalDropped,
     /// A change the user made was withdrawn: ask again.
     ChangeWithdrawn,
-    /// An invitee's Welcome is not delivered yet.
+    /// No relay was seen to take an invitee's Welcome, and it is not sent any
+    /// more.
     WelcomeOwed,
     /// The circle's routing id is another circle's on this device too: each
     /// circle is held until it itself is left; leaving one does not release
     /// the other.
     RoutingCollision,
-    /// A queued invite was taken out unsent: the circle has no room for
+    /// A queued invite was taken out unmade: the circle has no room for
     /// everyone it would add.
     CircleFull,
+    /// Every inbox relay of an invitee refused their Welcome as too large:
+    /// they have to receive invitations on a relay that takes larger events
+    /// before adding them again helps.
+    WelcomeTooLarge,
 }
 
 impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
@@ -8617,7 +8508,7 @@ impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
             N::WelcomeOwed => Self::WelcomeOwed,
             N::RoutingCollision => Self::RoutingCollision,
             N::CircleFull => Self::CircleFull,
-            N::WelcomeTooLarge => interim_ffi_mapping::WELCOME_TOO_LARGE,
+            N::WelcomeTooLarge => Self::WelcomeTooLarge,
         }
     }
 }
@@ -8655,12 +8546,9 @@ impl ChangeNoticeFfi {
 impl CircleManagerFfi {
     /// What `mls_group_id`'s circle has not been told about its changes, to be
     /// shown. Reading takes nothing: a process that dies before the notice is
-    /// acknowledged reads it again.
-    // INTERIM-FFI-MAPPING: takes no hold, but can wait out another thread's
-    // write to the session's store on the caller's thread.
-    #[frb(sync)]
-    #[must_use]
-    pub fn change_notice(&self, mls_group_id: Vec<u8>) -> ChangeNoticeFfi {
+    /// acknowledged reads it again. It waits for no hold of the session, only
+    /// for a write to its store.
+    pub async fn change_notice(&self, mls_group_id: Vec<u8>) -> ChangeNoticeFfi {
         let group_id = GroupId::from_slice(&mls_group_id);
         ChangeNoticeFfi {
             notice: self.inner.change_notice(&group_id),
@@ -8676,8 +8564,10 @@ impl CircleManagerFfi {
     ///
     /// A fixed message when the circle store cannot be read: an empty list
     /// would hide a member the user tried to remove.
-    #[frb(sync)]
-    pub fn unmade_removal_members(&self, mls_group_id: Vec<u8>) -> Result<Vec<String>, String> {
+    pub async fn unmade_removal_members(
+        &self,
+        mls_group_id: Vec<u8>,
+    ) -> Result<Vec<String>, String> {
         self.inner
             .unmade_removal_members(&GroupId::from_slice(&mls_group_id))
             .map(|members| members.iter().map(|m| hex::encode(m.as_slice())).collect())
@@ -8690,11 +8580,19 @@ impl CircleManagerFfi {
     /// notice shows it all again. A second call with the same notice drops
     /// nothing more. The notes that say what is (unread input, a relay change
     /// awaiting the foreground) are not dropped; they end when it does.
-    /// Returns `false` when a write since the read superseded the notice, or
-    /// when it is not acknowledged yet: read and show the next one.
-    #[frb(sync)]
-    pub fn acknowledge_shown_notice(&self, notice: &ChangeNoticeFfi) -> bool {
-        interim_ffi_mapping::acknowledge(&self.inner, notice)
+    /// Returns `false` only when a write since the read superseded the notice:
+    /// read and show the next one.
+    ///
+    /// # Errors
+    ///
+    /// A fixed message when the session or its store could not be had: nothing
+    /// was dropped, and asking again at once is no help. The next notice shows
+    /// it again.
+    pub async fn acknowledge_shown_notice(&self, notice: &ChangeNoticeFfi) -> Result<bool, String> {
+        self.inner
+            .acknowledge_change_notice(&notice.group_id, &notice.notice)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -8733,6 +8631,25 @@ fn pubkey_of(text: &str) -> Result<nostr::prelude::PublicKey, String> {
 }
 
 impl RelayManagerFfi {
+    /// The token of the process's latch on background sends: read it BEFORE
+    /// the permission it goes with, and hand both to the call
+    /// ([`BackgroundSendsFfi::epoch`]). It waits for nothing. Never logged.
+    #[frb(sync)]
+    #[must_use]
+    pub fn background_sends_epoch(&self) -> u64 {
+        sends_latch().epoch()
+    }
+
+    /// Ends every background send of the process, in every session: no call
+    /// given a token read before this sends anything after it. For the user's
+    /// choice (background sharing turned off, "Not now", coming back to the
+    /// app) and for the end of an operating system's window. It waits for
+    /// nothing, and counts though no session is open.
+    #[frb(sync)]
+    pub fn end_background_sends(&self) {
+        sends_latch().end();
+    }
+
     /// Creates a circle: each founding Welcome is sent from its durable
     /// record, to its invitee's inbox relays alone, until one acknowledges
     /// it.
@@ -8742,14 +8659,18 @@ impl RelayManagerFfi {
     /// An invitee with no inbox relay a Welcome could reach refuses the
     /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
     /// as does an empty `relays` the location pool cannot serve once the
-    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
-    /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
+    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]). A
+    /// founding Welcome every inbox relay of its invitee refuses as too large
+    /// leaves the circle created, and is told
+    /// ([`CircleCreationOutcomeFfi::welcome_too_large`]).
+    ///
+    /// No secret is taken: the session signs as the identity it was opened
+    /// with.
     // One Dart argument per Rust parameter (the FRB contract).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_circle_driven(
         &self,
         circle: &CircleManagerFfi,
-        identity_secret_bytes: Vec<u8>,
         members: Vec<MemberKeyPackageFfi>,
         name: String,
         description: Option<String>,
@@ -8757,9 +8678,6 @@ impl RelayManagerFfi {
         relays: Vec<String>,
         foreground: bool,
     ) -> Result<CircleCreationOutcomeFfi, String> {
-        // INTERIM-FFI-MAPPING: the session signs with the identity it was
-        // opened with, so the secret is not used.
-        drop(zeroize::Zeroizing::new(identity_secret_bytes));
         let members = member_key_packages(members)?;
         let circle_type =
             CoreCircleType::parse(&circle_type).ok_or_else(|| "Invalid circle type".to_string())?;
@@ -8772,18 +8690,7 @@ impl RelayManagerFfi {
         };
         let created = circle.inner.create_circle_driven(&members, &config);
         match in_front(foreground, created).await {
-            Ok(created) => Ok(CircleCreationOutcomeFfi {
-                circle: Some(CircleFfi::from(&created.circle)),
-                refusal: None,
-                welcomes_sent: count(created.outcome.welcomes_sent),
-                welcomes_total: count(created.outcome.welcomes_total),
-                unsent_recipients: created
-                    .outcome
-                    .unsent_recipients
-                    .iter()
-                    .map(|member| hex::encode(member.as_slice()))
-                    .collect(),
-            }),
+            Ok(created) => Ok(CircleCreationOutcomeFfi::made(&created)),
             Err(error) => refusal_of(&error).map_or_else(
                 || Err(error.to_string()),
                 |refusal| {
@@ -8793,6 +8700,8 @@ impl RelayManagerFfi {
                         welcomes_sent: 0,
                         welcomes_total: 0,
                         unsent_recipients: Vec::new(),
+                        reinvite_owed: false,
+                        welcome_too_large: false,
                     })
                 },
             ),
@@ -8805,8 +8714,10 @@ impl RelayManagerFfi {
     ///
     /// `foreground` is the caller's word that the app is in front of its user;
     /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
-    /// whose Welcome would be larger than a relay takes is undone before
-    /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
+    /// too large for the circle's relays is undone whole, and nobody is added
+    /// ([`RefusalFfi::CircleFull`]); one whose Welcome alone every inbox relay
+    /// of its invitee refuses as too large stands
+    /// ([`EvolutionOutcomeFfi::welcome_too_large`]).
     pub async fn add_members_driven(
         &self,
         circle: &CircleManagerFfi,
@@ -8816,13 +8727,8 @@ impl RelayManagerFfi {
     ) -> Result<EvolutionOutcomeFfi, String> {
         let members = member_key_packages(members)?;
         let group = GroupId::from_slice(&mls_group_id);
-        let owed_before = interim_ffi_mapping::reinvite_owed(&circle.inner, &group);
         let added = circle.inner.add_members_driven(&group, &members);
-        let mut outcome = EvolutionOutcomeFfi::answer(in_front(foreground, added).await)?;
-        // One already owed is another invite's, which the circle's notice says.
-        outcome.reinvite_owed =
-            !owed_before && interim_ffi_mapping::reinvite_owed(&circle.inner, &group);
-        Ok(outcome)
+        EvolutionOutcomeFfi::answer(in_front(foreground, added).await)
     }
 
     /// Removes members (hex or npub) through the fanout driver.
@@ -8916,9 +8822,7 @@ impl RelayManagerFfi {
         use haven_core::circle::RepairOutcome as R;
         let none = |kind| RepairOutcomeFfi {
             kind,
-            rotated: None,
             skipped: None,
-            held_by: None,
             refusal: None,
         };
         let group = GroupId::from_slice(&mls_group_id);
@@ -8926,13 +8830,11 @@ impl RelayManagerFfi {
             .inner
             .repair_epoch_rotation(&group, drive_now_ms() / 1_000);
         match in_front(foreground, repair).await {
-            Ok(R::Scheduled) => Ok(none(interim_ffi_mapping::REPAIR_SCHEDULED)),
+            Ok(R::Scheduled) => Ok(none(RepairKindFfi::Scheduled)),
             Ok(R::Skipped(reason)) => Ok(RepairOutcomeFfi {
                 skipped: Some(reason.into()),
                 ..none(RepairKindFfi::Skipped)
             }),
-            // INTERIM-FFI-MAPPING: the core names neither what holds the
-            // circle's sends nor why MDK refused.
             Ok(R::Deferred) => Ok(none(RepairKindFfi::Deferred)),
             Ok(R::Refused) => Ok(none(RepairKindFfi::Refused)),
             Err(error) => refusal_of(&error).map_or_else(
@@ -8971,14 +8873,18 @@ impl RelayManagerFfi {
     /// Seals a fix for the circle and sends it once to each of its relays, in
     /// one engine hold; [`Self::publish_location_driven`] then tells what
     /// they answered.
-    // INTERIM-FFI-MAPPING: no wire ends the background sends, and none hands
-    // the caller's own token in, so the seal reads the latch as it stands.
+    ///
+    /// `sends_epoch` is [`Self::background_sends_epoch`], read before the
+    /// caller read whether it may share; in the foreground, immediately
+    /// before the call. An end that lands after that read stops the send
+    /// ([`SendHeldFfi::Stopped`]).
     pub async fn seal_location_driven(
         &self,
         circle: &CircleManagerFfi,
         mls_group_id: Vec<u8>,
         location: &LocationMessage,
         foreground: bool,
+        sends_epoch: u64,
     ) -> Result<SealOutcomeFfi, String> {
         SealOutcomeFfi::answer(
             circle
@@ -8987,7 +8893,7 @@ impl RelayManagerFfi {
                     &GroupId::from_slice(&mls_group_id),
                     &location.inner,
                     drive_mode(foreground),
-                    sends_latch().epoch(),
+                    sends_epoch,
                 )
                 .await,
         )
@@ -8996,13 +8902,7 @@ impl RelayManagerFfi {
     /// What the relays answered to the location
     /// [`Self::seal_location_driven`] sealed and sent, told once: asked
     /// again, [`LocationPublishFfi::Ended`]. No relay is called.
-    // INTERIM-FFI-MAPPING: the answer belongs in the seal's outcome.
-    pub async fn publish_location_driven(
-        &self,
-        circle: &CircleManagerFfi,
-        sealed: &SealedLocationFfi,
-    ) -> LocationPublishFfi {
-        let _ = circle;
+    pub async fn publish_location_driven(&self, sealed: &SealedLocationFfi) -> LocationPublishFfi {
         sealed
             .publish
             .lock()
@@ -9011,10 +8911,14 @@ impl RelayManagerFfi {
             .map_or(LocationPublishFfi::Ended, Into::into)
     }
 
-    /// The user's press of Leave, taken wherever the app is by now: it is
-    /// recorded before it waits for the session, and the leave's first steps
-    /// are made in one hold. Once recorded nothing is shared with the circle,
-    /// and [`Self::resume_leave_driven`] or a drive carries the leave on.
+    /// The user's press of Leave, taken wherever the app is by now, since it
+    /// landed in front of the user (`docs/MDK_UPSTREAM_TRACKER.md`
+    /// T-FOREGROUND-CHANGES): it is recorded before it waits for the session,
+    /// and the leave's first steps are made in one hold. Once recorded nothing
+    /// is shared with the circle, and [`Self::resume_leave_driven`] or a drive
+    /// carries the leave on. A circle there is nobody to tell of the leave —
+    /// one that has ended, one this device is alone in, a row whose group is
+    /// gone — is left at once, on this device alone.
     ///
     /// # Errors
     ///
@@ -9024,12 +8928,7 @@ impl RelayManagerFfi {
         &self,
         circle: &CircleManagerFfi,
         mls_group_id: Vec<u8>,
-        foreground: bool,
     ) -> Result<LeaveOutcomeFfi, String> {
-        // Not refused by `foreground`, which is read after a wait: the press
-        // landed in front of the user, and their choice is recorded when made
-        // (`docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-CHANGES).
-        let _ = foreground;
         let group = GroupId::from_slice(&mls_group_id);
         LeaveOutcomeFfi::answer_press(
             circle
@@ -9041,19 +8940,19 @@ impl RelayManagerFfi {
     }
 
     /// Carries a leave on: what a start and every drive call for each circle a
-    /// leave was asked for in.
+    /// leave was asked for in. `foreground` and `background` as
+    /// [`Self::resume_driven`]'s: a background hold that may send makes the
+    /// steps still due and may end the leave; one that may not answers
+    /// [`LeaveStatusFfi::ForegroundOnly`] while one is due.
     pub async fn resume_leave_driven(
         &self,
         circle: &CircleManagerFfi,
         mls_group_id: Vec<u8>,
         foreground: bool,
+        background: Option<BackgroundSendsFfi>,
     ) -> Result<LeaveOutcomeFfi, String> {
         let group = GroupId::from_slice(&mls_group_id);
-        let hold = if foreground {
-            DriveHold::Foreground
-        } else {
-            DriveHold::Background(interim_ffi_mapping::background_sends(None))
-        };
+        let hold = drive_hold(foreground, background);
         LeaveOutcomeFfi::answer_standing(
             circle
                 .inner
@@ -9066,43 +8965,26 @@ impl RelayManagerFfi {
     /// Drives every stored record that has something due, in every circle: for
     /// a process the live-sync engine does not drive (no live plane — the
     /// flag-off configuration, and Android's background service).
+    ///
+    /// `foreground` is the caller's word that the app is in front of its user:
+    /// everything is then sent, the leaves asked for are carried on, and the
+    /// re-invites MDK owes are made with fresh key packages, looked up on
+    /// MDK's own pacing (5 s, 30 s, 2 min, 10 min, 1 h, 6 h, then daily, eight
+    /// lookups in all). Away from it `background` says what may be sent, and
+    /// none given means nothing is.
     pub async fn resume_driven(
         &self,
         circle: &CircleManagerFfi,
         foreground: bool,
+        background: Option<BackgroundSendsFfi>,
     ) -> ResumeOutcomeFfi {
-        self.reinvite_driven(circle, foreground).await.drive
-    }
-
-    /// The whole drive for a caller in front of its user: what
-    /// [`Self::resume_driven`] drives, and the re-invites MDK owes — fresh
-    /// key packages looked up on MDK's own pacing (5 s, 30 s, 2 min, 10 min,
-    /// 1 h, 6 h, then daily, eight lookups in all). Away from the foreground
-    /// no re-invite is made.
-    // INTERIM-FFI-MAPPING: which leaves the drive ended, and when maintenance
-    // is next due, have no field.
-    pub async fn reinvite_driven(
-        &self,
-        circle: &CircleManagerFfi,
-        foreground: bool,
-    ) -> ReinviteDrivenFfi {
-        if !foreground {
-            let sends = interim_ffi_mapping::background_sends(None);
-            return ReinviteDrivenFfi {
-                reinvites: Vec::new(),
-                drive: ResumeOutcomeFfi::answer(
-                    CoreCircleManager::drive_background(&circle.inner, sends).await,
-                ),
-            };
-        }
-        let driven = circle.inner.drive_foreground(drive_now_ms()).await;
-        let (reinvited, drive) = match driven {
-            Ok(driven) => (driven.reinvited, Ok(driven.resumed)),
-            Err(error) => (Vec::new(), Err(error)),
-        };
-        ReinviteDrivenFfi {
-            reinvites: reinvited.into_iter().map(Into::into).collect(),
-            drive: ResumeOutcomeFfi::answer(drive),
+        match drive_hold(foreground, background) {
+            DriveHold::Foreground => {
+                ResumeOutcomeFfi::answer(circle.inner.drive_foreground(drive_now_ms()).await)
+            }
+            DriveHold::Background(sends) => ResumeOutcomeFfi::answer(
+                CoreCircleManager::drive_background(&circle.inner, sends).await,
+            ),
         }
     }
 }
@@ -9114,32 +8996,21 @@ impl RelayManagerFfi {
 /// leak-free by construction (Security Rule 4/6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KpMaintenanceActionFfi {
-    /// A live-material canonical `KeyPackage` was already reachable — no change.
+    /// No relay took anything new, and the slot was already kept.
     AlreadyHealthy,
-    /// A stable `d` was seeded from an on-relay canonical this tick; no publish.
+    /// The device was given its slot this tick; no relay took a package.
     SeededD,
-    /// A `KeyPackage` was (re)published into a reused, tracked/seeded stable `d`.
+    /// A relay took the current `KeyPackage`, the first publication of all
+    /// included.
     RepublishedStableD,
-    /// A `KeyPackage` was published into a freshly-minted `d` (first-ever slot).
-    RepublishedFreshD,
-    /// FRESH material was minted into the existing stable `d` because the
-    /// tracked package passed the rotation point of its own MLS `Lifetime`
-    /// (~day 63 of 84). The healthy steady state.
+    /// A relay took a replacement of the current `KeyPackage`.
     RotatedExpiringMaterial,
-    /// FRESH material was minted into the existing stable `d` because the
-    /// tracked package's MLS `Lifetime` could not be read.
-    ///
-    /// Rotating on an unreadable lifetime is deliberate (the alternative —
-    /// assume-fresh — is the silent, unbounded failure this whole path exists
-    /// to prevent), and it is safe because it self-corrects: the replacement is
-    /// minted by our own engine. Seeing this REPEATEDLY means the reader itself
-    /// is broken and every tick is burning init-key material — which is exactly
-    /// why it is a distinct value rather than folded into
-    /// [`Self::RotatedExpiringMaterial`].
-    RotatedUnreadableLifetime,
-    /// No relay was probed or published to: the storage-reset notice has not
-    /// been acknowledged yet (the `not_after` purge still ran).
+    /// Nothing was read or published: the storage-reset notice has not been
+    /// acknowledged yet.
     AwaitingResetAcknowledgement,
+    /// Not in front of the user: nothing was read, sent or changed, and
+    /// every other field is empty. Not a failure; the tick is due as it was.
+    AwaitingForeground,
 }
 
 impl From<haven_core::relay::maintenance::KpMaintenanceAction> for KpMaintenanceActionFfi {
@@ -9149,9 +9020,7 @@ impl From<haven_core::relay::maintenance::KpMaintenanceAction> for KpMaintenance
             A::AlreadyHealthy => Self::AlreadyHealthy,
             A::SeededD => Self::SeededD,
             A::RepublishedStableD => Self::RepublishedStableD,
-            A::RepublishedFreshD => Self::RepublishedFreshD,
             A::RotatedExpiringMaterial => Self::RotatedExpiringMaterial,
-            A::RotatedUnreadableLifetime => Self::RotatedUnreadableLifetime,
             A::AwaitingResetAcknowledgement => Self::AwaitingResetAcknowledgement,
         }
     }
@@ -9166,8 +9035,7 @@ impl From<haven_core::relay::maintenance::KpMaintenanceAction> for KpMaintenance
 pub struct KpMaintenanceOutcomeFfi {
     /// What the tick did.
     pub action: KpMaintenanceActionFfi,
-    /// Own-relay canonical (kind 30443) events the probe observed (summed
-    /// across responders).
+    /// Relays the read found serving the current publication.
     pub canonical_on_relays: u32,
     /// Responding own relays the probe reached this tick (non-responders
     /// excluded).
@@ -9183,39 +9051,30 @@ pub struct KpMaintenanceOutcomeFfi {
     /// * `> 0` with `responders_probed == 0` — every configured relay was
     ///   **unreachable this tick**. Transient; retry promptly.
     pub relays_targeted: u32,
-    /// Responding relays that ACKED this tick's publish.
-    ///
-    /// The only evidence in this struct that anything landed. The `action` names
-    /// the branch that RAN and is chosen before the write is attempted, so a
-    /// `Republished*` / `Rotated*` action with `relays_healed == 0` is a publish
-    /// nobody accepted — not a completed rotation.
+    /// Relays that took a publication of the current package this tick; the
+    /// `action` is read off them. Above 0 with no `clock_rejected`, an
+    /// acceptance at this tick.
     pub relays_healed: u32,
-    /// Relay probes/publishes that errored (tallied, never fatal).
+    /// Reads a reachable relay did not finish (tallied, never fatal).
     pub relay_errors: u32,
-    /// Whether this tick deleted the tracked `KeyPackage`'s private `init_key`
-    /// because it reached `Lifetime.not_after`.
-    ///
-    /// `foundation/key-packages.md` makes that deletion a MUST at the earlier of
-    /// a confirmed replacement publication or `not_after`; this flag reports the
-    /// second bound, which fires even on a tick where no relay responded. Set
-    /// together with `relays_healed == 0` it is the worst reachable state: no
-    /// usable init key AND no published replacement.
+    /// Whether the last `KeyPackage` a relay took has ended, its private key
+    /// deleted, and no relay has taken a replacement: `true` at every tick
+    /// while that lasts. This device cannot be invited meanwhile.
     pub expired_init_key_purged: bool,
-    /// Whether, after this tick, at least one responding own `KeyPackage`
-    /// relay serves this device's current package — one it holds the key to —
-    /// or acknowledged this tick's publish of it. Never `true` after a tick
-    /// that only adopted a slot ([`KpMaintenanceActionFfi::SeededD`]).
+    /// Whether, after this tick, a relay has taken the current package, this
+    /// device still holds its key, and this tick read a relay serving it or
+    /// saw one take it. It says a relay holds it, not that every inviter's
+    /// clock accepts it, and stays `true` while a replacement is refused.
     pub published_current: bool,
-    /// Whether this tick COMPLETED the one-time retirement of a malformed
-    /// (pre-width-fix) kind-30443 `d` slot: the account now publishes a
-    /// binding-shaped coordinate, the orphaned one's NIP-09 retraction was
-    /// acked, and the migration sentinel latched.
-    ///
-    /// Reports COMPLETION, not attempt — a tick that published the replacement
-    /// but could not get the retraction acked reports `false` and leaves the
-    /// sentinel unset, so the next tick finishes the job. Installs created after
-    /// the width fix never see this set: they have nothing to retire.
-    pub retired_malformed_slot: bool,
+    /// What the relays that refused a package this tick said about this
+    /// device's clock, where no relay has ever taken that package. `None` is
+    /// no word that the clock is right.
+    pub clock_rejected: Option<DeviceClockComplaintFfi>,
+    /// Whether a relay has taken a new package of this device's since the last
+    /// tick that said so, in this tick or in any drive before it: what ends an
+    /// earlier tick's `clock_rejected`. With one set beside it, the refusal is
+    /// the later word.
+    pub newly_accepted: bool,
 }
 
 impl From<haven_core::relay::maintenance::KpMaintenanceOutcome> for KpMaintenanceOutcomeFfi {
@@ -9229,8 +9088,9 @@ impl From<haven_core::relay::maintenance::KpMaintenanceOutcome> for KpMaintenanc
             relays_healed: c(o.relays_healed),
             relay_errors: c(o.relay_errors),
             expired_init_key_purged: o.expired_init_key_purged,
-            retired_malformed_slot: o.retired_malformed_slot,
             published_current: o.published_current,
+            clock_rejected: o.clock_rejected.map(Into::into),
+            newly_accepted: o.newly_accepted,
         }
     }
 }
@@ -9290,6 +9150,9 @@ pub struct RelayListCategoryOutcomeFfi {
     /// relay that acknowledged this tick's republish. A lookup relay's copy
     /// never sets it.
     pub own_confirmed: bool,
+    /// When no relay took the list this tick: what the refusals said about
+    /// this device's clock.
+    pub clock_rejected: Option<DeviceClockComplaintFfi>,
 }
 
 impl From<haven_core::relay::maintenance::RelayListCategoryOutcome>
@@ -9303,6 +9166,7 @@ impl From<haven_core::relay::maintenance::RelayListCategoryOutcome>
             relays_healed: c(o.relays_healed),
             relay_errors: c(o.relay_errors),
             own_confirmed: o.own_confirmed,
+            clock_rejected: o.clock_rejected.map(Into::into),
         }
     }
 }
@@ -9731,22 +9595,27 @@ impl RelayManagerFfi {
             .collect::<Result<Vec<_>, String>>()
     }
 
-    /// Runs an M7 receive-only catch-up sweep over every visible circle.
+    /// Runs an M7 catch-up sweep over every visible circle: it receives, and
+    /// then one hold sends what `sends` allows.
     ///
     /// Best-effort + deadline-bounded, through the single process-global
-    /// session (Rule 14). It begins no change of a circle: what was begun is
-    /// finished. Returns a presence-only [`CatchupResultFfi`] (counters).
+    /// session (Rule 14). Without `sends.permitted` it begins no change of a
+    /// circle: what was begun is finished. `sends.window_ms` runs from the
+    /// call and bounds that hold; a caller in front of its user names
+    /// `max_duration_secs`' own length, so the session is free for the user's
+    /// next action, and only a caller the operating system leaves unbounded
+    /// names none. Returns a presence-only [`CatchupResultFfi`] (counters).
     pub async fn run_catchup_all_circles(
         &self,
         circle: &CircleManagerFfi,
         max_duration_secs: u64,
+        sends: BackgroundSendsFfi,
     ) -> Result<CatchupResultFfi, String> {
-        let window = std::time::Duration::from_secs(max_duration_secs);
         let outcome = haven_core::relay::catchup::run_catchup_in_background(
             &circle.inner,
             &self.inner,
             max_duration_secs,
-            interim_ffi_mapping::background_sends(Some(window)),
+            sends.into(),
         )
         .await;
         Ok(CatchupResultFfi::from(outcome))
@@ -9774,7 +9643,14 @@ impl RelayManagerFfi {
     /// One tick of the account's `KeyPackage` upkeep, the first publish
     /// included: the core reads what the user's own relays serve and MDK
     /// decides whether to provision, republish or replace
-    /// (`CircleManager::maintain_key_package`). Fail-soft and idempotent.
+    /// (`CircleManager::maintain_key_package`). Fail-soft and idempotent. No
+    /// secret is taken: the session signs as the identity it was opened with.
+    ///
+    /// `foreground` is the caller's claim: `true` ONLY when the app's lifecycle
+    /// reads `resumed` at the call. Without it the tick does nothing
+    /// ([`KpMaintenanceActionFfi::AwaitingForeground`]); a background burst's
+    /// own is [`LiveSyncFfi::run_burst_maintenance`]
+    /// (`docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-CHANGES).
     ///
     /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]).
     /// It takes turns with the relay-list pass, and a request made while a
@@ -9785,11 +9661,14 @@ impl RelayManagerFfi {
     pub async fn maintain_key_package(
         &self,
         circle: &CircleManagerFfi,
-        identity_secret_bytes: Vec<u8>,
+        foreground: bool,
     ) -> Result<KpMaintenanceOutcomeFfi, String> {
-        // INTERIM-FFI-MAPPING: the session signs with the identity it was
-        // opened with, so the secret is not used.
-        drop(zeroize::Zeroizing::new(identity_secret_bytes));
+        if !foreground {
+            return Ok(KpMaintenanceOutcomeFfi {
+                action: KpMaintenanceActionFfi::AwaitingForeground,
+                ..haven_core::relay::maintenance::KpMaintenanceOutcome::no_op(0, 0).into()
+            });
+        }
         let _running = circle.inner.own_relay_board().running();
         circle
             .kp_passes
@@ -10086,6 +9965,7 @@ impl RelayManagerFfi {
             relays_healed: 0,
             relay_errors: relay_errors + 1,
             own_confirmed: own_list_confirmed(&snapshot, &[]),
+            clock_rejected: None,
         };
 
         match decide_relay_list(&snapshot) {
@@ -10104,6 +9984,7 @@ impl RelayManagerFfi {
                 relays_healed: 0,
                 relay_errors,
                 own_confirmed: own_list_confirmed(&snapshot, &[]),
+                clock_rejected: None,
             },
             RelayListDecision::Republish { targets } => {
                 // Floor the republish `created_at` above the previous publication
@@ -10152,7 +10033,10 @@ impl RelayManagerFfi {
                     .await;
                 if offered.accepted.is_empty() {
                     log::debug!("[maintain_relay_list] publish failed");
-                    unpublished(RelayListAction::Unacknowledged)
+                    RelayListCategoryOutcome {
+                        clock_rejected: offered.clock_rejected,
+                        ..unpublished(RelayListAction::Unacknowledged)
+                    }
                 } else {
                     let pk = *own_pk;
                     // Single per-kind published_events row (NOT per-relay):
@@ -10174,6 +10058,7 @@ impl RelayManagerFfi {
                         relays_healed: offered.accepted.len(),
                         relay_errors,
                         own_confirmed: own_list_confirmed(&snapshot, &offered.accepted),
+                        clock_rejected: None,
                     }
                 }
             }
@@ -10238,93 +10123,6 @@ impl RelayManagerFfi {
 impl std::fmt::Debug for RelayManagerFfi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RelayManagerFfi").finish()
-    }
-}
-
-/// What the core says and this surface has no word for, answered in a word
-/// it has; each goes when the bridge is next regenerated. Every body that
-/// answers in the interim, here or beside its wire, carries the marker
-/// `scripts/ci/check_no_interim_ffi_mapping.sh` looks for.
-mod interim_ffi_mapping {
-    use std::sync::{Arc, OnceLock};
-    use std::time::Duration;
-
-    use haven_core::nostr::mls::ChangeNote;
-    use haven_core::relay::runtime_transport::BackgroundSends;
-    use tokio::runtime::Runtime;
-
-    use super::{
-        sends_latch, ChangeNoteFfi, ChangeNoticeFfi, CircleEngineStateFfi, CoreCircleManager,
-        GroupId, RecoveryCauseFfi, RepairKindFfi, SendHeldFfi,
-    };
-
-    /// INTERIM-FFI-MAPPING: no relay took the circle's change, each asking
-    /// this device to prove its identity first: it awaits its relays.
-    pub const RELAYS_REQUIRE_AUTH: RecoveryCauseFfi = RecoveryCauseFfi::AwaitingRelays;
-
-    /// INTERIM-FFI-MAPPING: replaced by a successor this device does not
-    /// follow: nothing is ever sent for it again.
-    pub const REINITIALIZED: RecoveryCauseFfi = RecoveryCauseFfi::Disbanded;
-
-    /// INTERIM-FFI-MAPPING: the same circle, where its state is read: nothing
-    /// is sent or received for it, and it can only be left.
-    pub const REINITIALIZED_STATE: CircleEngineStateFfi = CircleEngineStateFfi::Disbanded;
-
-    /// INTERIM-FFI-MAPPING: the invitee is listed and their invitation will
-    /// not be sent again. Never `WelcomeOwed`, which says it will.
-    pub const WELCOME_TOO_LARGE: ChangeNoteFfi = ChangeNoteFfi::ReinviteOwed;
-
-    /// INTERIM-FFI-MAPPING: whether the circle has an invitee with no Welcome
-    /// left to deliver. The core says it in the circle's notes, not in the
-    /// change's outcome.
-    pub fn reinvite_owed(circle: &CoreCircleManager, group: &GroupId) -> bool {
-        let notes = circle.change_notice(group).notes;
-        notes.contains(&ChangeNote::ReinviteOwed) || notes.contains(&ChangeNote::WelcomeTooLarge)
-    }
-
-    /// INTERIM-FFI-MAPPING: the user's stop landed first. Nothing holds the
-    /// circle itself, so the next send asked for is made: a deferral.
-    pub const SEAL_STOPPED: SendHeldFfi = SendHeldFfi::Nothing;
-
-    /// INTERIM-FFI-MAPPING: MDK makes the repair in a later pass.
-    pub const REPAIR_SCHEDULED: RepairKindFfi = RepairKindFfi::Deferred;
-
-    /// INTERIM-FFI-MAPPING: no wire says whether Haven may restart sharing
-    /// by itself, so a background hold begins no send of a change.
-    pub fn background_sends(window: Option<Duration>) -> BackgroundSends {
-        BackgroundSends {
-            permitted: false,
-            window,
-            epoch: sends_latch().epoch(),
-        }
-    }
-
-    /// How long a dismissal is waited for on the caller's thread.
-    const ACKNOWLEDGE_WAIT: Duration = Duration::from_millis(100);
-
-    /// INTERIM-FFI-MAPPING: the core waits for a hold and this wire cannot.
-    /// The acknowledgement runs to its end on a runtime of its own, so a
-    /// dismissal is never lost; one that outlasts the wait is answered
-    /// `false`, and the notice read next no longer has it once it is made.
-    pub fn acknowledge(circle: &Arc<CoreCircleManager>, notice: &ChangeNoticeFfi) -> bool {
-        static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
-        let Some(runtime) = RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .ok()
-        }) else {
-            return false;
-        };
-        let circle = Arc::clone(circle);
-        let (group, notice) = (notice.group_id.clone(), notice.notice.clone());
-        let (tell, told) = std::sync::mpsc::sync_channel(1);
-        runtime.spawn(async move {
-            let acknowledged = circle.acknowledge_change_notice(&group, &notice).await;
-            let _ = tell.send(acknowledged.unwrap_or(false));
-        });
-        told.recv_timeout(ACKNOWLEDGE_WAIT).unwrap_or(false)
     }
 }
 
@@ -10867,10 +10665,9 @@ mod tests {
             ("leave_driven", ".leave_circle_driven(&group, "),
             // Sends nothing: the seal sent it, and this tells the answer.
             ("publish_location_driven", ".publish\n"),
-            ("reinvite_driven", ".drive_foreground(drive_now_ms())"),
             ("remove_members_driven", ".remove_members_driven(&group, "),
             ("repair_rotation_driven", ".repair_epoch_rotation(&group, "),
-            ("resume_driven", "self.reinvite_driven(circle, foreground)"),
+            ("resume_driven", ".drive_foreground(drive_now_ms())"),
             ("resume_leave_driven", ".resume_leave_driven(&group, "),
             ("seal_location_driven", ".seal_location_driven(\n"),
             ("self_demote_driven", ".self_demote_driven(&group)"),
@@ -10890,9 +10687,9 @@ mod tests {
                 "`{name}` does not hand its work to `{core}`",
             );
         }
-        let reinvite = entries.iter().find(|(name, _)| *name == "reinvite_driven");
+        let resume = entries.iter().find(|(name, _)| *name == "resume_driven");
         assert!(
-            reinvite.is_some_and(|(_, body)| body
+            resume.is_some_and(|(_, body)| body
                 .contains("CoreCircleManager::drive_background(&circle.inner, sends)")),
             "a background drive does not go through the manager's own entry",
         );
@@ -13000,6 +12797,13 @@ impl LiveSyncFfi {
     /// begins a relay call it would not have the room to finish, so the OS
     /// ending the process never leaves one stored as possibly exposed.
     ///
+    /// `sends_permitted` is whether Haven is allowed to restart sharing on its
+    /// own, read after `sends_epoch`
+    /// ([`RelayManagerFfi::background_sends_epoch`]). When it is, the burst's
+    /// first drive makes what the circles owe in the room the budget leaves;
+    /// when it is not, or an end landed since the token was read, the burst
+    /// begins no change.
+    ///
     /// # Errors
     ///
     /// As [`Self::open_background_burst`], except that no session — none
@@ -13008,15 +12812,39 @@ impl LiveSyncFfi {
     pub async fn open_background_burst_within(
         &self,
         budget_ms: u64,
+        sends_permitted: bool,
+        sends_epoch: u64,
     ) -> Result<BurstOpenFfi, String> {
         let Some(core) = live_session_core()? else {
             return Ok(BurstOpenFfi::NoSession);
         };
-        let sends = interim_ffi_mapping::background_sends(None);
         BurstOpenFfi::answer(
-            core.open_background_burst_within(budget_ms, sends.permitted, sends.epoch)
+            core.open_background_burst_within(budget_ms, sends_permitted, sends_epoch)
                 .await,
         )
+    }
+
+    /// The burst's maintenance, to ask for after its location pass: the
+    /// `KeyPackage` and the stored sends, in what is left of the burst.
+    /// `sends_permitted` and `sends_epoch` as at
+    /// [`Self::open_background_burst_within`], read again for this call. It
+    /// does nothing when not permitted, outside a burst, and with no session;
+    /// what it took in reaches the app as anything the session receives does
+    /// (`docs/MDK_UPSTREAM_TRACKER.md` T-BACKGROUND-DRIVE).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock is poisoned.
+    pub async fn run_burst_maintenance(
+        &self,
+        sends_permitted: bool,
+        sends_epoch: u64,
+    ) -> Result<(), String> {
+        if let Some(core) = live_session_core()? {
+            core.run_burst_maintenance(sends_permitted, sends_epoch)
+                .await;
+        }
+        Ok(())
     }
 
     /// Closes whatever is open: drops every standing REQ and disconnects the
@@ -14167,11 +13995,21 @@ mod maintenance_real_ffi_tests {
     /// holds nothing and records which accounts it was asked about. Without
     /// it a lookup of another account's relay lists or `KeyPackage` falls
     /// back to the production indexers — real public hosts.
-    struct DiscoveryPlane {
+    pub(super) struct DiscoveryPlane {
         asked: std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::PublicKey>>>,
+        refused: std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::PublicKey>>>,
     }
 
     impl DiscoveryPlane {
+        /// Refuses every event of `account` from now on, as one from the
+        /// future.
+        pub(super) fn refuse_as_ahead(&self, account: nostr::prelude::PublicKey) {
+            self.refused
+                .lock()
+                .expect("the refused accounts")
+                .push(account);
+        }
+
         /// How many `REQ`s named `account` as an author.
         fn asked_about(&self, account: &nostr::prelude::PublicKey) -> usize {
             self.asked
@@ -14214,17 +14052,59 @@ mod maintenance_real_ffi_tests {
         }
     }
 
+    struct RefuseAuthors(std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::PublicKey>>>);
+
+    /// As [`RecordAuthors`]' own.
+    impl std::fmt::Debug for RefuseAuthors {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RefuseAuthors").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn refuse_authors_debug_redacts_the_refused_keys() {
+        let author = nostr::prelude::Keys::generate().public_key();
+        let policy = RefuseAuthors(std::sync::Arc::new(std::sync::Mutex::new(vec![author])));
+        haven_core::assert_debug_redacted!(policy, "RefuseAuthors", &[&author.to_hex()]);
+    }
+
+    impl nostr_sdk::local_relay::WritePolicy for RefuseAuthors {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a nostr::prelude::Event,
+            _addr: &'a std::net::SocketAddr,
+        ) -> PolicyFuture<'a, WritePolicyResult> {
+            let refused = self
+                .0
+                .lock()
+                .expect("the refused accounts")
+                .contains(&event.pubkey);
+            Box::pin(async move {
+                if refused {
+                    WritePolicyResult::reject(
+                        nostr::prelude::MachineReadablePrefix::Invalid,
+                        "event created_at is too far in the future",
+                    )
+                } else {
+                    WritePolicyResult::Accept
+                }
+            })
+        }
+    }
+
     /// What a relay policy answers with.
     type PolicyFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
     /// Installs the plane once per process. The override is install-once, so
     /// the relay runs on a thread of its own and outlives every test's
     /// runtime.
-    fn discovery_plane() -> &'static DiscoveryPlane {
+    pub(super) fn discovery_plane() -> &'static DiscoveryPlane {
         static PLANE: std::sync::OnceLock<DiscoveryPlane> = std::sync::OnceLock::new();
         PLANE.get_or_init(|| {
             let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let recording = asked.clone();
+            let refused = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let refusing = RefuseAuthors(refused.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
@@ -14234,6 +14114,7 @@ mod maintenance_real_ffi_tests {
                     .block_on(async {
                         let relay = nostr_sdk::local_relay::LocalRelay::builder()
                             .query_policy(RecordAuthors(recording))
+                            .write_policy(refusing)
                             .build();
                         relay.run().await.expect("run the discovery relay");
                         tx.send(relay.url().await.to_string())
@@ -14245,7 +14126,7 @@ mod maintenance_real_ffi_tests {
             let _ = allow_ws_loopback_for_test();
             haven_core::relay::set_discovery_relays_for_test(vec![url])
                 .expect("nothing else installs a discovery plane in this binary");
-            DiscoveryPlane { asked }
+            DiscoveryPlane { asked, refused }
         })
     }
 
@@ -14634,9 +14515,12 @@ mod maintenance_real_ffi_tests {
              unrelated failure"
         );
         // ...and the guard is really enforcing, not merely being reported.
-        assert!(
-            CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).is_err(),
-            "Rule 14: a second manager on one data dir must fail closed"
+        assert_eq!(
+            CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys))
+                .map(drop)
+                .map_err(|failure| failure.kind),
+            Err(super::OpenFailureKindFfi::SessionHeld),
+            "Rule 14: a second manager on one data dir must fail closed, told as that"
         );
 
         drop(first);
@@ -14645,6 +14529,48 @@ mod maintenance_real_ffi_tests {
             "a closed session must not leave the database looking permanently \
              busy — recovery would be unreachable for the life of the process"
         );
+    }
+
+    /// An open that fails says why by its field alone: a store another session
+    /// holds is one to wait for, one that cannot be read is not, and what
+    /// fails before either is neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_another_session_holds_is_told_apart_from_one_that_cannot_be_read() {
+        use super::OpenFailureKindFfi as Kind;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let secret = secret_bytes(&Keys::generate());
+        let failure = |dir: &DataDir, secret: Vec<u8>| {
+            CircleManagerFfi::new(dir.as_str(), secret)
+                .map(drop)
+                .map_err(|failure| failure.kind)
+        };
+        let session = |dir: &DataDir| {
+            haven_core::nostr::mls::StorageConfig::new(std::path::Path::new(&dir.as_str()))
+                .database_path()
+        };
+        let circles = |dir: &DataDir| {
+            std::path::Path::new(&dir.as_str()).join(haven_core::circle::CIRCLES_DB_FILENAME)
+        };
+
+        let held = DataDir::new("open_held");
+        let first = CircleManagerFfi::new(held.as_str(), secret.clone()).expect("open");
+        assert_eq!(failure(&held, secret.clone()), Err(Kind::SessionHeld));
+        drop(first);
+        assert_eq!(failure(&held, secret.clone()), Ok(()));
+
+        for store in [session(&held), circles(&held)] {
+            let whole = std::fs::read(&store).expect("premise: the store is a file");
+            std::fs::write(&store, vec![0x5a; 8_192]).expect("overwritten");
+            assert_eq!(failure(&held, secret.clone()), Err(Kind::StoreUnreadable));
+            std::fs::write(&store, whole).expect("put back");
+        }
+        assert_eq!(failure(&held, vec![0xff; 32]), Err(Kind::Other));
+        assert_eq!(failure(&held, vec![1; 31]), Err(Kind::Other));
+        let elsewise = haven_core::circle::CircleError::Storage(String::new());
+        assert_eq!(super::OpenFailureFfi::from(elsewise).kind, Kind::Other);
+        assert_eq!(failure(&held, secret), Ok(()));
     }
 
     /// The FFI release wait over the real production path: it must watch the
@@ -14748,10 +14674,13 @@ mod maintenance_real_ffi_tests {
             manager.set_circle_selection(Some(circle.clone())).await,
             Ok(Outcome::Stored)
         );
-        manager
-            .complete_leave(circle)
+        let left = RelayManagerFfi::new_instance()
             .await
-            .expect("the leave ends");
+            .expect("relay manager")
+            .leave_driven(&manager, circle)
+            .await
+            .expect("the leave");
+        assert_eq!(left.status, super::LeaveStatusFfi::Completed);
         let after = read().await;
         assert_eq!(
             (after.state, after.mls_group_id),
@@ -14993,7 +14922,7 @@ mod maintenance_real_ffi_tests {
             .expect("a live-sync handle");
         *super::SESSION.write().expect("session lock") = None;
         assert_eq!(
-            live.open_background_burst_within(30_000).await,
+            live.open_background_burst_within(30_000, false, 0).await,
             Ok(super::BurstOpenFfi::NoSession),
             "a burst open with no core installed did not answer NoSession",
         );
@@ -15003,7 +14932,7 @@ mod maintenance_real_ffi_tests {
         )));
         let _ = core.stop().await;
         *super::SESSION.write().expect("session lock") = Some(core);
-        let stopped = live.open_background_burst_within(30_000).await;
+        let stopped = live.open_background_burst_within(30_000, false, 0).await;
         *super::SESSION.write().expect("session lock") = None;
         assert_eq!(
             stopped,
@@ -15060,7 +14989,7 @@ mod maintenance_real_ffi_tests {
         // FIRST tick = the real first-publish path (replaces the deleted manual
         // sign/publish/record): mint a fresh KeyPackage into a new slot and
         // publish it to the own relay.
-        let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let first = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             first.action,
             KpMaintenanceActionFfi::RepublishedStableD,
@@ -15086,7 +15015,7 @@ mod maintenance_real_ffi_tests {
 
         // SECOND tick: DRIVE THE REAL FFI again. The live, tracked KP must read
         // healthy — no rotation.
-        let outcome = circle_maintain(&relay_mgr, &circle, secret).await;
+        let outcome = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             outcome.action,
             KpMaintenanceActionFfi::AlreadyHealthy,
@@ -15218,9 +15147,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("register own NIP-65 relay");
         assert_eq!(
-            circle_maintain(&relay_mgr, &other, secret.clone())
-                .await
-                .action,
+            circle_maintain(&relay_mgr, &other).await.action,
             KpMaintenanceActionFfi::RepublishedStableD
         );
         let theirs = fetch_by_kind(author, Kind::Custom(30443), &url)
@@ -15235,7 +15162,7 @@ mod maintenance_real_ffi_tests {
         this.add_user_relay(url.clone(), RelayTypeFfi::Nip65)
             .await
             .expect("register own NIP-65 relay");
-        let first = circle_maintain(&relay_mgr, &this, secret.clone()).await;
+        let first = circle_maintain(&relay_mgr, &this).await;
         assert_eq!(
             first.action,
             KpMaintenanceActionFfi::RepublishedStableD,
@@ -15252,7 +15179,7 @@ mod maintenance_real_ffi_tests {
             "the other client's package is untouched"
         );
         assert_eq!(
-            circle_maintain(&relay_mgr, &this, secret).await.action,
+            circle_maintain(&relay_mgr, &this).await.action,
             KpMaintenanceActionFfi::AlreadyHealthy,
             "and the two slots then coexist quietly"
         );
@@ -15288,7 +15215,6 @@ mod maintenance_real_ffi_tests {
             relay.serve_kept();
         }
         let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
         let (circle, _dir) = circle_of(&keys, "isolation");
         let relay_mgr = RelayManagerFfi::new_instance()
             .await
@@ -15297,7 +15223,7 @@ mod maintenance_real_ffi_tests {
             .add_user_relay(live.url().to_owned(), RelayTypeFfi::Nip65)
             .await
             .expect("register the first own relay");
-        let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let first = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedStableD);
         assert_eq!(
             first.relays_healed, 1,
@@ -15310,7 +15236,7 @@ mod maintenance_real_ffi_tests {
             .add_user_relay(empty.url().to_owned(), RelayTypeFfi::Nip65)
             .await
             .expect("register an own relay that serves nothing");
-        let outcome = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let outcome = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             outcome.responders_probed, 2,
             "both own relays must have responded"
@@ -15331,7 +15257,7 @@ mod maintenance_real_ffi_tests {
         assert_only_repeats(&live, &tracked, 1);
 
         let offered = (live.offers(), empty.offers());
-        let after = circle_maintain(&relay_mgr, &circle, secret).await;
+        let after = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(after.action, KpMaintenanceActionFfi::AlreadyHealthy);
         assert_eq!(
             (live.offers(), empty.offers()),
@@ -15364,10 +15290,9 @@ mod maintenance_real_ffi_tests {
     async fn circle_maintain(
         relay_mgr: &RelayManagerFfi,
         circle: &CircleManagerFfi,
-        secret: Vec<u8>,
     ) -> super::KpMaintenanceOutcomeFfi {
         relay_mgr
-            .maintain_key_package(circle, secret)
+            .maintain_key_package(circle, true)
             .await
             .expect("maintain_key_package must not error")
     }
@@ -15401,7 +15326,7 @@ mod maintenance_real_ffi_tests {
             .maintain_relay_list(circle, secret.to_vec(), true)
             .await
             .expect("maintain_relay_list must not error");
-        circle_maintain(relay_mgr, circle, secret.to_vec()).await;
+        circle_maintain(relay_mgr, circle).await;
     }
 
     /// The events of `kind` a scripted relay kept.
@@ -15742,7 +15667,7 @@ mod maintenance_real_ffi_tests {
             .add_user_relay(refusing.url().to_owned(), RelayTypeFfi::Nip65)
             .await
             .expect("register own NIP-65 relay");
-        circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        circle_maintain(&relay_mgr, &circle).await;
         let [tracked] = <[_; 1]>::try_from(offered.lock().expect("the offers").clone())
             .unwrap_or_else(|_| panic!("premise: the tick offered one package"));
         circle
@@ -15786,7 +15711,7 @@ mod maintenance_real_ffi_tests {
         let (release, released) = tokio::sync::watch::channel(false);
         relay.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
         let circle = reopened(circle, &dir, &keys);
-        let tick = circle_maintain(&relay_mgr, &circle, secret);
+        let tick = circle_maintain(&relay_mgr, &circle);
         tokio::pin!(tick);
         tokio::select! {
             _ = &mut tick => panic!("the tick ended with its event unanswered"),
@@ -15841,7 +15766,7 @@ mod maintenance_real_ffi_tests {
             .expect("RelayManagerFfi::new_instance");
         let status = || cell(&circle.own_relay_board().key_package, relay.url());
 
-        let tick = circle_maintain(&relay_mgr, &circle, secret_bytes(&keys));
+        let tick = circle_maintain(&relay_mgr, &circle);
         tokio::pin!(tick);
         tokio::select! {
             _ = &mut tick => panic!("the tick ended with its event unanswered"),
@@ -16223,7 +16148,7 @@ mod maintenance_real_ffi_tests {
             .expect("a KeyPackage relay");
 
         let lists = relay_mgr.maintain_relay_list(&circle, secret.clone(), true);
-        let package = circle_maintain(&relay_mgr, &circle, secret.clone());
+        let package = circle_maintain(&relay_mgr, &circle);
         tokio::pin!(lists, package);
         let (lists, ()) = tokio::join!(&mut lists, async {
             board_until(&circle, |board| {
@@ -16435,7 +16360,7 @@ mod maintenance_real_ffi_tests {
                 super::RelayListActionFfi::AwaitingResetAcknowledgement
             );
         }
-        let kp = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let kp = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             kp.action,
             KpMaintenanceActionFfi::AwaitingResetAcknowledgement,
@@ -16466,7 +16391,7 @@ mod maintenance_real_ffi_tests {
             super::RelayListActionFfi::Republished
         );
         assert_eq!(
-            circle_maintain(&relay_mgr, &circle, secret).await.action,
+            circle_maintain(&relay_mgr, &circle).await.action,
             KpMaintenanceActionFfi::RepublishedStableD
         );
         assert!(!fetch_by_kind(author, Kind::InboxRelays, &url)
@@ -16621,10 +16546,9 @@ mod maintenance_real_ffi_tests {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let no_key = || vec![0xff_u8; 32];
-        let (circle, dir) = circle_of(&Keys::generate(), "no_key");
+        let (circle, _dir) = circle_of(&Keys::generate(), "no_key");
         let nip65 = RelayTypeFfi::Nip65;
         let refusals = [
-            CircleManagerFfi::new(dir.as_str(), no_key()).map(drop),
             circle
                 .sign_deletion_event(no_key(), vec!["aa".repeat(32)])
                 .map(drop),
@@ -16655,11 +16579,16 @@ mod maintenance_real_ffi_tests {
 
         let ended = super::KpMaintenanceOutcomeFfi::from(KpMaintenanceOutcome {
             expired_init_key_purged: true,
+            clock_rejected: Some(haven_core::relay::clock_skew::DeviceClockComplaint::Behind),
             ..KpMaintenanceOutcome::no_op(0, 1)
         });
         assert_eq!(ended.action, KpMaintenanceActionFfi::AlreadyHealthy);
         assert!(ended.expired_init_key_purged);
-        assert!(!ended.published_current && !ended.retired_malformed_slot);
+        assert!(!ended.published_current && !ended.newly_accepted);
+        assert_eq!(
+            ended.clock_rejected,
+            Some(super::DeviceClockComplaintFfi::Behind)
+        );
         assert_eq!((ended.relays_targeted, ended.responders_probed), (1, 0));
 
         let rotated = super::KpMaintenanceOutcomeFfi::from(KpMaintenanceOutcome {
@@ -16668,6 +16597,7 @@ mod maintenance_real_ffi_tests {
             relays_healed: 3,
             relay_errors: 2,
             published_current: true,
+            newly_accepted: true,
             ..KpMaintenanceOutcome::no_op(1, 5)
         });
         assert_eq!(
@@ -16675,7 +16605,8 @@ mod maintenance_real_ffi_tests {
             KpMaintenanceActionFfi::RotatedExpiringMaterial
         );
         assert!(!rotated.expired_init_key_purged);
-        assert!(rotated.published_current);
+        assert!(rotated.published_current && rotated.newly_accepted);
+        assert_eq!(rotated.clock_rejected, None);
         assert_eq!((rotated.relays_targeted, rotated.responders_probed), (5, 4));
         assert_eq!((rotated.relays_healed, rotated.relay_errors), (3, 2));
         assert_eq!(rotated.canonical_on_relays, 1);
@@ -16719,7 +16650,7 @@ mod maintenance_real_ffi_tests {
 
         // Tick 1 (writes allowed): Bob publishes KeyPackage #1, and two
         // Welcomes are made to it.
-        let first = circle_maintain(&relay_mgr, &bob, bob_secret.clone()).await;
+        let first = circle_maintain(&relay_mgr, &bob).await;
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedStableD);
         assert_eq!(first.relays_healed, 1, "the first publish must be acked");
         assert_eq!(first.relays_targeted, 1);
@@ -16731,7 +16662,7 @@ mod maintenance_real_ffi_tests {
             let alice_dir = DataDir::new(name);
             let alice = CircleManagerFfi::new(alice_dir.as_str(), secret_bytes(&alice_keys))
                 .expect("alice CircleManagerFfi::new");
-            welcomes.push(welcome_to(&alice, &alice_keys, &published, name).await);
+            welcomes.push(welcome_to(&alice, &published, name).await);
         }
 
         // Another install takes the slot, so the next tick owes a replacement;
@@ -16757,7 +16688,7 @@ mod maintenance_real_ffi_tests {
         let offered = offers_refused_by(&relay);
 
         let bob = reopened(bob, &bob_dir, &bob_keys);
-        let failed = circle_maintain(&relay_mgr, &bob, bob_secret.clone()).await;
+        let failed = circle_maintain(&relay_mgr, &bob).await;
         let [staged] = <[_; 1]>::try_from(offered.lock().expect("the offers").clone())
             .unwrap_or_else(|_| panic!("premise: the tick offered one replacement"));
         assert_eq!(staged.kind, Kind::Custom(30443));
@@ -16795,7 +16726,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("register a second own relay");
         let bob = reopened(bob, &bob_dir, &bob_keys);
-        let retried = circle_maintain(&relay_mgr, &bob, bob_secret).await;
+        let retried = circle_maintain(&relay_mgr, &bob).await;
         assert_eq!(retried.relays_healed, 1);
         assert_eq!(
             kept(&later, Kind::Custom(30443))
@@ -16827,7 +16758,6 @@ mod maintenance_real_ffi_tests {
     /// as that account's inbox relay took it.
     async fn welcome_to(
         inviter: &CircleManagerFfi,
-        inviter_keys: &Keys,
         key_package: &nostr::prelude::Event,
         name: &str,
     ) -> nostr::prelude::Event {
@@ -16837,7 +16767,6 @@ mod maintenance_real_ffi_tests {
             .expect("RelayManagerFfi::new_instance")
             .create_circle_driven(
                 inviter,
-                secret_bytes(inviter_keys),
                 vec![super::MemberKeyPackageFfi {
                     key_package_json: key_package.as_json(),
                     inbox_relays: vec![inbox.url().to_owned()],
@@ -16902,7 +16831,7 @@ mod maintenance_real_ffi_tests {
             .add_user_relay(relay.url().to_owned(), RelayTypeFfi::Nip65)
             .await
             .expect("register own NIP-65 relay");
-        circle_maintain(&relay_mgr, &circle, secret_bytes(&keys)).await;
+        circle_maintain(&relay_mgr, &circle).await;
         let published = kept(&relay, Kind::Custom(30443)).remove(0);
         let invitations = two_invitations(&published, "held_restart").await;
         for invitation in &invitations {
@@ -16922,7 +16851,7 @@ mod maintenance_real_ffi_tests {
                 .is_empty(),
             "anti-vacuity: the restart lost the held copy"
         );
-        circle_maintain(&relay_mgr, &circle, secret_bytes(&keys)).await;
+        circle_maintain(&relay_mgr, &circle).await;
 
         // The poll finds it again, and it still opens.
         hold(&circle, &keys, &invitations[1]).await;
@@ -16941,7 +16870,7 @@ mod maintenance_real_ffi_tests {
         for name in ["first", "second"] {
             let keys = Keys::generate();
             let (inviter, _dir) = circle_of(&keys, &format!("{tag}_{name}"));
-            made.push(welcome_to(&inviter, &keys, key_package, name).await);
+            made.push(welcome_to(&inviter, key_package, name).await);
         }
         made.try_into().expect("two invitations")
     }
@@ -16969,7 +16898,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("RelayManagerFfi::new_instance");
 
-        let unacked = circle_maintain(&relay_mgr, &circle, secret_bytes(&keys)).await;
+        let unacked = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(unacked.relays_healed, 0);
         let [staged] = <[_; 1]>::try_from(offered.lock().expect("the offers").clone())
             .unwrap_or_else(|_| panic!("premise: the tick offered one package"));
@@ -16987,7 +16916,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("register a relay that takes it");
         let circle = reopened(circle, &dir, &keys);
-        let promoted = circle_maintain(&relay_mgr, &circle, secret_bytes(&keys)).await;
+        let promoted = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(promoted.action, KpMaintenanceActionFfi::RepublishedStableD);
         assert_eq!(promoted.relays_healed, 1);
         assert_eq!(
@@ -17160,7 +17089,6 @@ mod maintenance_real_ffi_tests {
         relay.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
 
         let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
         let (circle, _dir) = circle_of(&keys, "overlapping_ticks");
         circle
             .add_user_relay(relay.url().to_owned(), RelayTypeFfi::Nip65)
@@ -17172,8 +17100,8 @@ mod maintenance_real_ffi_tests {
         let other = RelayManagerFfi::new_instance().await.expect("another");
 
         let (first, second, ()) = tokio::join!(
-            circle_maintain(&one, &circle, secret.clone()),
-            circle_maintain(&other, &circle, secret.clone()),
+            circle_maintain(&one, &circle),
+            circle_maintain(&other, &circle),
             async {
                 while relay.offers() == 0 {
                     tokio::task::yield_now().await;
@@ -17236,7 +17164,6 @@ mod maintenance_real_ffi_tests {
         let relay = ScriptedRelay::start();
         relay.serve_kept();
         let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
         let (circle, dir) = circle_of(&keys, "slot_conformant");
         let relay_mgr = RelayManagerFfi::new_instance()
             .await
@@ -17246,9 +17173,9 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("register own NIP-65 relay");
 
-        let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let first = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedStableD);
-        assert!(!first.retired_malformed_slot);
+        assert!(first.newly_accepted);
         let [published] = <[_; 1]>::try_from(relay.published())
             .unwrap_or_else(|_| panic!("the first publish is one event"));
         assert_eq!(published.kind, Kind::Custom(30443));
@@ -17259,9 +17186,9 @@ mod maintenance_real_ffi_tests {
         );
 
         let circle = reopened(circle, &dir, &keys);
-        let second = circle_maintain(&relay_mgr, &circle, secret).await;
+        let second = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(second.action, KpMaintenanceActionFfi::AlreadyHealthy);
-        assert!(!second.retired_malformed_slot);
+        assert!(!second.newly_accepted, "an acceptance is told once");
         assert_eq!(
             relay.offers(),
             1,
@@ -17291,7 +17218,6 @@ mod maintenance_real_ffi_tests {
         let own = vec![hostile.url().to_owned(), honest.url().to_owned()];
 
         let keys = Keys::generate();
-        let secret = secret_bytes(&keys);
         let (circle, dir) = circle_of(&keys, "forged_ahead");
         let relay_mgr = RelayManagerFfi::new_instance()
             .await
@@ -17305,7 +17231,7 @@ mod maintenance_real_ffi_tests {
 
         // A healthy account: one slot, published and tracked, and its NIP-65
         // relay list.
-        let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let first = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(first.relays_healed, 2);
         let live = kept(&honest, Kind::Custom(30443)).remove(0);
         let relay_list = haven_core::relay::build_nip65_relay_list_event(&keys, &own, None)
@@ -17333,7 +17259,7 @@ mod maintenance_real_ffi_tests {
             ],
         );
         let circle = reopened(circle, &dir, &keys);
-        let outcome = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let outcome = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(outcome.action, KpMaintenanceActionFfi::AlreadyHealthy);
         assert!(
             [&hostile, &honest]
@@ -17359,7 +17285,7 @@ mod maintenance_real_ffi_tests {
             vec![Frame::Event(genuine.clone()), Frame::Eose],
         );
         let circle = reopened(circle, &dir, &keys);
-        circle_maintain(&relay_mgr, &circle, secret).await;
+        circle_maintain(&relay_mgr, &circle).await;
         let [deletion] = <[_; 1]>::try_from(kept(&hostile, Kind::EventDeletion))
             .unwrap_or_else(|_| panic!("one deletion of the event too far ahead"));
         assert_eq!(
@@ -17683,7 +17609,6 @@ mod maintenance_real_ffi_tests {
         for resigned_copy in [false, true] {
             let relay = ScriptedRelay::start();
             let keys = Keys::generate();
-            let secret = secret_bytes(&keys);
             let (circle, dir) = circle_of(&keys, "foreign_in_tracked_slot");
             let relay_mgr = RelayManagerFfi::new_instance()
                 .await
@@ -17692,7 +17617,7 @@ mod maintenance_real_ffi_tests {
                 .add_user_relay(relay.url().to_owned(), RelayTypeFfi::Nip65)
                 .await
                 .expect("register own NIP-65 relay");
-            let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+            let first = circle_maintain(&relay_mgr, &circle).await;
             assert_eq!(first.relays_healed, 1, "premise: published");
             let own = circle
                 .inner
@@ -17723,7 +17648,7 @@ mod maintenance_real_ffi_tests {
             );
 
             let circle = reopened(circle, &dir, &keys);
-            let outcome = circle_maintain(&relay_mgr, &circle, secret).await;
+            let outcome = circle_maintain(&relay_mgr, &circle).await;
             assert_ne!(outcome.action, KpMaintenanceActionFfi::SeededD);
             assert_eq!(
                 cell(&circle.own_relay_board().key_package, &own[0]),
@@ -17783,7 +17708,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("seed our own event of another kind");
 
-        let outcome = circle_maintain(&relay_mgr, &circle, secret).await;
+        let outcome = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             outcome.action,
             KpMaintenanceActionFfi::RepublishedStableD,
@@ -18013,7 +17938,7 @@ mod maintenance_real_ffi_tests {
             .maintain_relay_list(&circle, secret.clone(), true)
             .await
             .expect("the relay-list tick");
-        let kp = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let kp = circle_maintain(&relay_mgr, &circle).await;
         for list in [lists.key_package, lists.inbox] {
             assert_eq!(list.action, super::RelayListActionFfi::Republished);
             assert!(list.own_confirmed, "the own relay took the list");
@@ -18062,7 +17987,7 @@ mod maintenance_real_ffi_tests {
             assert_eq!(list.action, super::RelayListActionFfi::AlreadyCurrent);
             assert!(list.own_confirmed);
         }
-        let kp_again = circle_maintain(&relay_mgr, &circle, secret).await;
+        let kp_again = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(kp_again.action, KpMaintenanceActionFfi::AlreadyHealthy);
         assert!(kp_again.published_current, "a healthy own relay serves it");
     }
@@ -18117,7 +18042,7 @@ mod maintenance_real_ffi_tests {
                 "the published kind {kind} names the seeded relay"
             );
         }
-        let kp = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let kp = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             (kp.relays_targeted, kp.responders_probed),
             (1, 0),
@@ -18279,11 +18204,7 @@ mod maintenance_real_ffi_tests {
         old.add_user_relay(url.clone(), RelayTypeFfi::Nip65)
             .await
             .expect("register own NIP-65 relay");
-        assert!(
-            circle_maintain(&relay_mgr, &old, secret.clone())
-                .await
-                .published_current
-        );
+        assert!(circle_maintain(&relay_mgr, &old).await.published_current);
 
         reject.store(true, Ordering::Relaxed);
         let new_dir = DataDir::new("adopt_new_install");
@@ -18293,7 +18214,7 @@ mod maintenance_real_ffi_tests {
             .add_user_relay(url.clone(), RelayTypeFfi::Nip65)
             .await
             .expect("register own NIP-65 relay");
-        let first = circle_maintain(&relay_mgr, &reinstall, secret).await;
+        let first = circle_maintain(&relay_mgr, &reinstall).await;
         assert_eq!(
             cell(&reinstall.own_relay_board().key_package, &url),
             Some(OwnRelayStatusFfi::Refused),
@@ -19353,13 +19274,20 @@ mod maintenance_real_ffi_tests {
             .fetch_my_profile(longer.clone(), true)
             .await
             .is_err());
-        assert_eq!(
-            fx.circle
-                .plan_leave(vec![0x5a; 16], longer.clone())
-                .await
-                .expect_err("the key is refused"),
-            "Invalid self_pubkey_hex"
-        );
+        let relays = RelayManagerFfi::new_instance()
+            .await
+            .expect("relay manager");
+        let named = |member: &str| {
+            let member = member.to_owned();
+            async {
+                relays
+                    .admin_handoff_driven(&fx.circle, vec![0x5a; 16], member, true)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        assert_eq!(named(&longer).await, named("no key").await);
+        assert_ne!(named(&longer).await, named(&key).await);
         assert!(fx
             .circle
             .record_published_relay_list(longer, 10002, "ab".repeat(32), 1)
@@ -22108,7 +22036,7 @@ mod maintenance_real_ffi_tests {
         }
         assert_profile_pool_is_local(&circle, PROFILE.len());
 
-        let ticked = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
+        let ticked = circle_maintain(&relay_mgr, &circle).await;
         assert_eq!(
             ticked.relays_healed, 1,
             "premise: the tick published the package",
@@ -22392,7 +22320,7 @@ mod member_directory_real_ffi_tests {
                 .await
                 .expect("register the member's own relay");
             let outcome = relays
-                .maintain_key_package(&member, secret_bytes(keys))
+                .maintain_key_package(&member, true)
                 .await
                 .expect("publish a key package");
             assert_eq!(
@@ -22418,7 +22346,6 @@ mod member_directory_real_ffi_tests {
     /// reconcile.
     async fn confirmed_circle(
         owner: &CircleManagerFfi,
-        keys: &Keys,
         url: &str,
         members: Vec<MemberKeyPackageFfi>,
         name: &str,
@@ -22428,7 +22355,6 @@ mod member_directory_real_ffi_tests {
             .expect("relay manager")
             .create_circle_driven(
                 owner,
-                secret_bytes(keys),
                 members,
                 name.to_string(),
                 None,
@@ -22496,7 +22422,7 @@ mod member_directory_real_ffi_tests {
             "an install with no circles offers nobody"
         );
 
-        let created = confirmed_circle(&owner, &owner_keys, &url, vec![member], "Trip").await;
+        let created = confirmed_circle(&owner, &url, vec![member], "Trip").await;
         assert!(
             owner
                 .reconcile_member_directory(now)
@@ -22575,7 +22501,7 @@ mod member_directory_real_ffi_tests {
         let owner =
             CircleManagerFfi::new(dir.as_str(), secret_bytes(&owner_keys)).expect("owner manager");
 
-        let shared = confirmed_circle(&owner, &owner_keys, &url, vec![member], "Trip").await;
+        let shared = confirmed_circle(&owner, &url, vec![member], "Trip").await;
         assert!(owner
             .reconcile_member_directory(now)
             .await
@@ -22596,14 +22522,7 @@ mod member_directory_real_ffi_tests {
         let errands_url = errands_relay.url().to_owned();
         let errands_keys = Keys::generate();
         let errands_member = published_member(&url, &errands_keys).await;
-        let errands = confirmed_circle(
-            &owner,
-            &owner_keys,
-            &errands_url,
-            vec![errands_member],
-            "Errands",
-        )
-        .await;
+        let errands = confirmed_circle(&owner, &errands_url, vec![errands_member], "Errands").await;
         let relays = RelayManagerFfi::new_instance()
             .await
             .expect("relay manager");
@@ -22791,13 +22710,10 @@ mod circle_recovery_ffi_tests {
         // reaching the UI as the wrong remedy.
         let cases = [
             (RecoveryCause::Disbanded, RecoveryCauseFfi::Disbanded),
-            (
-                RecoveryCause::Reinitialized,
-                super::interim_ffi_mapping::REINITIALIZED,
-            ),
+            (RecoveryCause::Reinitialized, RecoveryCauseFfi::Disbanded),
             (
                 RecoveryCause::RelaysRequireAuth,
-                super::interim_ffi_mapping::RELAYS_REQUIRE_AUTH,
+                RecoveryCauseFfi::RelaysRequireAuth,
             ),
             (RecoveryCause::Removed, RecoveryCauseFfi::Removed),
             (
@@ -22887,38 +22803,6 @@ mod circle_recovery_ffi_tests {
     }
 }
 
-#[cfg(test)]
-mod convergence_sweep_ffi_tests {
-    use super::ConvergenceSweepFfi;
-    use haven_core::nostr::mls::types::ConvergenceSweep;
-
-    #[test]
-    fn the_sweep_report_maps_counts_and_settlement() {
-        let ffi: ConvergenceSweepFfi = ConvergenceSweep {
-            disposed_messages: 2,
-            discarded_intents: 1,
-            gating_rows: 0,
-        }
-        .into();
-        assert_eq!(ffi.disposed_messages, 2);
-        assert_eq!(ffi.discarded_intents, 1);
-        assert_eq!(ffi.gating_rows, 0);
-        assert!(
-            ffi.settled,
-            "no gating rows means the next send will encrypt"
-        );
-
-        let still_stuck: ConvergenceSweepFfi = ConvergenceSweep {
-            disposed_messages: 0,
-            discarded_intents: 0,
-            gating_rows: 4,
-        }
-        .into();
-        assert!(!still_stuck.settled);
-        assert_eq!(still_stuck.gating_rows, 4);
-    }
-}
-
 /// Log-anonymity coverage for every hand-written `Debug` impl in this file.
 ///
 /// Each test builds a fully populated instance from the needle set below and
@@ -22936,12 +22820,12 @@ mod log_anonymity_tests {
     use haven_core::assert_debug_redacted;
 
     use super::{
-        AcceptFailureFfi, AcceptInvitationOutcomeFfi, BuiltRelayListEventFfi, BuiltUnpublishFfi,
-        CircleCreationOutcomeFfi, CircleEngineStateFfi, CircleFfi, CircleMemberFfi,
-        CircleWithMembersFfi, ContactFfi, DecryptedLocationFfi, DirectoryEntryFfi,
+        AcceptFailureFfi, AcceptInvitationOutcomeFfi, BackgroundSendsFfi, BuiltRelayListEventFfi,
+        BuiltUnpublishFfi, CircleCreationOutcomeFfi, CircleEngineStateFfi, CircleFfi,
+        CircleMemberFfi, CircleWithMembersFfi, ContactFfi, DecryptedLocationFfi, DirectoryEntryFfi,
         DirectoryTierFfi, FfiRelayEvent, FfiRelayEventKind, FfiSyncStatusReason,
         GiftWrapIntakeFailureFfi, GiftWrapIntakeFfi, HavenTargetFilter, InMemoryStorage,
-        InvitationFfi, LastKnownLocationFfi, LeavePlanFfi, LeavePlanKindFfi, LocationMessage,
+        InvitationFfi, LastKnownLocationFfi, LeftCircleFfi, LocationMessage,
         LocationMessageResultFfi, LocationMessageResultKindFfi, LogAliasClassFfi,
         MemberKeyPackageFfi, MemberLookupFfi, MemberLookupVerdictFfi, NostrIdentityManager,
         OwnProfileRelayAnswerFfi, OwnRelayCellFfi, ProfileMetadataFfi, ProfilePictureRefFfi,
@@ -22951,10 +22835,8 @@ mod log_anonymity_tests {
     };
     use super::{
         ChangeNoticeFfi, EvolutionOutcomeFfi, IngestOutcomeFfi, LeaveOutcomeFfi, LeaveStatusFfi,
-        PublishStatusFfi, ReceiveVerdictFfi, RefusalFfi, ReinviteDrivenFfi, ReinviteFfi,
-        ReinviteResultFfi, RepairKindFfi, RepairOutcomeFfi, RequeueOutcomeFfi, RequeuedRemovalFfi,
-        ResumeOutcomeFfi, SealOutcomeFfi, SendHeldFfi, WithdrawnChangeFfi, WithdrawnKindFfi,
-        WithdrawnOutcomeFfi,
+        PublishStatusFfi, ReceiveVerdictFfi, RefusalFfi, ReinviteFfi, ReinviteResultFfi,
+        RepairKindFfi, RepairOutcomeFfi, ResumeOutcomeFfi, SealOutcomeFfi,
     };
 
     /// The NIP-19 spec vector, so the hex and the npub below are one key.
@@ -23042,6 +22924,8 @@ mod log_anonymity_tests {
             welcomes_sent: u32::try_from(invitees).expect("small"),
             welcomes_total: u32::try_from(invitees).expect("small"),
             unsent_recipients: vec![HEX_ID.to_string(); invitees],
+            reinvite_owed: true,
+            welcome_too_large: true,
         }
     }
 
@@ -23290,6 +23174,7 @@ mod log_anonymity_tests {
             welcomes_delivered: delivered,
             welcomes_total: delivered,
             reinvite_owed: true,
+            welcome_too_large: true,
             retry_after_ms: Some(u64::from(COUNTER)),
             replayed: (0..replayed).map(|_| a_replayed_fix()).collect(),
             clock_rejected: Some(super::DeviceClockComplaintFfi::Unspecified),
@@ -23335,10 +23220,8 @@ mod log_anonymity_tests {
             "EvolutionOutcomeFfi",
         );
         let repair = RepairOutcomeFfi {
-            kind: RepairKindFfi::Rotated,
-            rotated: Some(an_evolution(COUNTER, 2)),
+            kind: RepairKindFfi::Skipped,
             skipped: Some(SkipReasonFfi::RotatedRecently),
-            held_by: Some(SendHeldFfi::Leaving),
             refusal: None,
         };
         assert_debug_redacted!(repair, "RepairOutcomeFfi", NEEDLES);
@@ -23384,22 +23267,33 @@ mod log_anonymity_tests {
             clock_rejected: Some(super::DeviceClockComplaintFfi::Behind),
         };
         assert_debug_redacted!(leave, "LeaveOutcomeFfi", NEEDLES);
-        let withdrawn = || WithdrawnChangeFfi {
+        let left = || LeftCircleFfi {
             mls_group_id: hex::decode(HEX_ID).expect("hex"),
-            kind: WithdrawnKindFfi::RemoveMembers,
-            outcome: WithdrawnOutcomeFfi::ReissuedAwaitingRelays,
+            nostr_group_id: group_id_bytes(),
         };
-        assert_debug_redacted!(withdrawn(), "WithdrawnChangeFfi", NEEDLES);
-        let requeued = || RequeuedRemovalFfi {
+        assert_debug_redacted!(left(), "LeftCircleFfi", NEEDLES);
+        let reinvite = || ReinviteFfi {
             mls_group_id: hex::decode(HEX_ID).expect("hex"),
-            outcome: RequeueOutcomeFfi::PendingAwaitingRelays,
+            result: ReinviteResultFfi::ReissuedAwaitingRelays,
         };
-        assert_debug_redacted!(requeued(), "RequeuedRemovalFfi", NEEDLES);
+        assert_debug_redacted!(reinvite(), "ReinviteFfi", NEEDLES);
+        let sends = BackgroundSendsFfi {
+            permitted: true,
+            window_ms: Some(u64::from(COUNTER)),
+            epoch: u64::from(COUNTER),
+        };
+        assert_debug_redacted!(sends, "BackgroundSendsFfi", NEEDLES);
+        assert_eq!(
+            format!("{sends:?}"),
+            "BackgroundSendsFfi { permitted: true, .. }"
+        );
         let resume = |n: usize| ResumeOutcomeFfi {
-            withdrawn: (0..n).map(|_| withdrawn()).collect(),
-            requeued: (0..n).map(|_| requeued()).collect(),
             replayed: (0..n).map(|_| a_replayed_fix()).collect(),
+            reinvites: (0..n).map(|_| reinvite()).collect(),
+            left: (0..n).map(|_| left()).collect(),
             retry_after_ms: Some(u64::from(COUNTER)),
+            maintenance_after_ms: Some(u64::from(COUNTER)),
+            cut_short: false,
             errored: true,
             clock_rejected: Some(super::DeviceClockComplaintFfi::Ahead),
         };
@@ -23408,26 +23302,6 @@ mod log_anonymity_tests {
             &format!("{:?}", resume(1)),
             &format!("{:?}", resume(6)),
             "ResumeOutcomeFfi",
-        );
-        let reinvite = ReinviteFfi {
-            mls_group_id: hex::decode(HEX_ID).expect("hex"),
-            result: ReinviteResultFfi::ReissuedAwaitingRelays,
-        };
-        assert_debug_redacted!(reinvite, "ReinviteFfi", NEEDLES);
-        let reinvited = |n: usize| ReinviteDrivenFfi {
-            reinvites: (0..n)
-                .map(|_| ReinviteFfi {
-                    mls_group_id: hex::decode(HEX_ID).expect("hex"),
-                    result: ReinviteResultFfi::ReissuedAwaitingRelays,
-                })
-                .collect(),
-            drive: resume(n),
-        };
-        assert_debug_redacted!(reinvited(1), "ReinviteDrivenFfi", NEEDLES);
-        assert_magnitude_invisible(
-            &format!("{:?}", reinvited(1)),
-            &format!("{:?}", reinvited(6)),
-            "ReinviteDrivenFfi",
         );
         let notice = ChangeNoticeFfi {
             group_id: haven_core::nostr::mls::types::GroupId::new(
@@ -23625,15 +23499,6 @@ mod log_anonymity_tests {
             epoch: 1_757_000_123,
         };
         assert_debug_redacted!(result, "LocationMessageResultFfi", NEEDLES);
-    }
-
-    #[test]
-    fn leave_plan_ffi_debug_redacts_the_successor() {
-        let plan = LeavePlanFfi {
-            kind: LeavePlanKindFfi::AdminHandoff,
-            successor_hex: Some(HEX_ID.to_string()),
-        };
-        assert_debug_redacted!(plan, "LeavePlanFfi", NEEDLES);
     }
 
     #[test]
@@ -24101,7 +23966,7 @@ mod driver_real_ffi_tests {
             .expect("the repair");
         assert!(matches!(
             repaired.kind,
-            RepairKindFfi::Rotated | RepairKindFfi::Skipped | RepairKindFfi::Deferred
+            RepairKindFfi::Scheduled | RepairKindFfi::Skipped | RepairKindFfi::Deferred
         ));
 
         // A location sealed and recorded, then sent once.
@@ -24109,24 +23974,28 @@ mod driver_real_ffi_tests {
             inner: haven_core::location::LocationMessage::new(51.5, -0.12),
         };
         let sealed = relays
-            .seal_location_driven(&alice, group.clone(), &fix, true)
+            .seal_location_driven(
+                &alice,
+                group.clone(),
+                &fix,
+                true,
+                relays.background_sends_epoch(),
+            )
             .await
             .expect("the seal");
         let sealed = sealed.sealed.expect("a location sealed");
         assert_eq!(
-            relays.publish_location_driven(&alice, &sealed).await,
+            relays.publish_location_driven(&sealed).await,
             LocationPublishFfi::Accepted,
         );
         assert_eq!(
-            relays.publish_location_driven(&alice, &sealed).await,
+            relays.publish_location_driven(&sealed).await,
             LocationPublishFfi::Ended,
             "a recorded location was sent twice",
         );
 
-        assert!(!relays.resume_driven(&alice, true).await.errored);
-        let reinvited = relays.reinvite_driven(&alice, true).await;
-        assert!(reinvited.reinvites.is_empty());
-        assert!(!reinvited.drive.errored);
+        let resumed = relays.resume_driven(&alice, true, None).await;
+        assert!(!resumed.errored && resumed.reinvites.is_empty() && resumed.left.is_empty());
 
         let handed = relays
             .admin_handoff_driven(&alice, group.clone(), bob_keys.public_key().to_hex(), true)
@@ -24141,14 +24010,14 @@ mod driver_real_ffi_tests {
 
         assert_eq!(
             relays
-                .resume_leave_driven(&alice, group.clone(), true)
+                .resume_leave_driven(&alice, group.clone(), true, None)
                 .await
                 .expect("no leave")
                 .status,
             LeaveStatusFfi::NotLeaving,
         );
         let leaving = relays
-            .leave_driven(&alice, group.clone(), true)
+            .leave_driven(&alice, group.clone())
             .await
             .expect("the leave");
         assert!(matches!(
@@ -24156,7 +24025,13 @@ mod driver_real_ffi_tests {
             LeaveStatusFfi::Proposed | LeaveStatusFfi::Pending
         ));
         let sealed_while_leaving = relays
-            .seal_location_driven(&alice, group.clone(), &fix, true)
+            .seal_location_driven(
+                &alice,
+                group.clone(),
+                &fix,
+                true,
+                relays.background_sends_epoch(),
+            )
             .await
             .expect("the seal");
         assert_eq!(
@@ -24165,8 +24040,8 @@ mod driver_real_ffi_tests {
             "a location was sealed for a circle this device is leaving",
         );
 
-        let notice = alice.change_notice(group);
-        assert!(alice.acknowledge_shown_notice(&notice));
+        let notice = alice.change_notice(group).await;
+        assert_eq!(alice.acknowledge_shown_notice(&notice).await, Ok(true));
     }
 
     /// Bob, a member of `created`'s circle, joins from its Welcome and seals a
@@ -24199,13 +24074,12 @@ mod split_plane_invite_tests;
 
 /// What the driven entries promise whatever the circle's state: a change is
 /// refused away from the foreground without the session, a leave asked for is
-/// recorded, every error is fixed text, and each core answer this surface has
-/// no word for crosses as the word documented for it. Real managers over the
+/// recorded, every error is fixed text, and nothing is sent in the background
+/// that the caller's permission and token do not allow. Real managers over the
 /// in-memory keyring and scripted loopback relays.
 #[cfg(test)]
 #[cfg(debug_assertions)] // the ws:// loopback + in-memory-keyring seams are debug-only
 mod driven_entries_tests {
-    use super::interim_ffi_mapping;
     use super::maintenance_real_ffi_tests::{install_test_seams, secret_bytes, DataDir};
     use super::{
         hex_to_npub, ChangeNoteFfi, CircleManagerFfi, GroupId, LeaveStatusFfi, LocationMessage,
@@ -24288,6 +24162,11 @@ mod driven_entries_tests {
             .expect("the circle store")
         }
 
+        /// This device as someone may invite it, its Welcome going to `inbox`.
+        async fn member(&self, inbox: &ScriptedRelay) -> MemberKeyPackageFfi {
+            invitable(self.manager.inner.host(), &self.keys, inbox).await
+        }
+
         fn leaving(&self, group: &[u8]) -> bool {
             self.manager
                 .inner
@@ -24316,7 +24195,13 @@ mod driven_entries_tests {
     async fn leave_a_sent_record(relays: &RelayManagerFfi, device: &Device, group: &[u8]) {
         keep_sent_records(&device.dir, true);
         let _sent = relays
-            .seal_location_driven(&device.manager, group.to_vec(), &a_fix(), true)
+            .seal_location_driven(
+                &device.manager,
+                group.to_vec(),
+                &a_fix(),
+                true,
+                relays.background_sends_epoch(),
+            )
             .await;
     }
 
@@ -24329,9 +24214,19 @@ mod driven_entries_tests {
         let dir = DataDir::new("driven_invitee");
         let manager = CoreCircleManager::new_unencrypted(Path::new(&dir.as_str()), &keys)
             .expect("the invitee's manager");
+        let member = invitable(manager.host(), &keys, inbox).await;
+        (keys, dir, manager, member)
+    }
+
+    /// A fresh key package of `keys`, whose Welcome goes to `inbox`.
+    async fn invitable(
+        host: &haven_core::nostr::mls::SessionHost,
+        keys: &Keys,
+        inbox: &ScriptedRelay,
+    ) -> MemberKeyPackageFfi {
         let package = haven_core::relay::maintenance::build_kp_maintenance_events(
-            manager.host(),
-            &keys,
+            host,
+            keys,
             &[inbox.url().to_owned()],
             None,
             None,
@@ -24339,14 +24234,13 @@ mod driven_entries_tests {
         .await
         .expect("a key package")
         .event;
-        let member = MemberKeyPackageFfi {
+        MemberKeyPackageFfi {
             key_package_json: serde_json::to_string(&package).expect("json"),
             inbox_relays: vec![inbox.url().to_owned()],
             nip65_relays: Vec::new(),
             nip65_write_relays: Vec::new(),
             author_npub: hex_to_npub(&keys.public_key().to_hex()),
-        };
-        (keys, dir, manager, member)
+        }
     }
 
     fn again(member: &MemberKeyPackageFfi) -> MemberKeyPackageFfi {
@@ -24396,7 +24290,6 @@ mod driven_entries_tests {
                     let outcome = relays
                         .create_circle_driven(
                             &alice.manager,
-                            secret_bytes(&alice.keys),
                             vec![carol],
                             "Another".to_owned(),
                             None,
@@ -24526,6 +24419,7 @@ mod driven_entries_tests {
                 group.clone(),
                 &fix,
                 false,
+                relays.background_sends_epoch(),
             )));
         }
         for seal in &mut seals {
@@ -24534,7 +24428,7 @@ mod driven_entries_tests {
                 "premise: it waits for the session"
             );
         }
-        super::sends_latch().end();
+        relays.end_background_sends();
         drop(holds);
         for seal in seals {
             let outcome = seal.await.expect("a stop is an answer, not an error");
@@ -24542,7 +24436,7 @@ mod driven_entries_tests {
                 outcome.sealed.is_none(),
                 "a location was sealed after the end"
             );
-            assert_eq!(outcome.held_by, Some(SendHeldFfi::Nothing));
+            assert_eq!(outcome.held_by, Some(SendHeldFfi::Stopped));
             assert_eq!(outcome.refusal, None);
             assert!(!outcome.errored);
         }
@@ -24550,7 +24444,13 @@ mod driven_entries_tests {
 
         for (device, group) in &circles {
             let outcome = relays
-                .seal_location_driven(&device.manager, group.clone(), &fix, false)
+                .seal_location_driven(
+                    &device.manager,
+                    group.clone(),
+                    &fix,
+                    false,
+                    relays.background_sends_epoch(),
+                )
                 .await
                 .expect("the seal");
             assert!(
@@ -24559,6 +24459,30 @@ mod driven_entries_tests {
             );
         }
         assert_eq!(group_messages(&relay), sent_before + circles.len());
+    }
+
+    /// A location is sealed for the token its caller read, not for one read
+    /// when it is asked for: an end between the two stops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_before_the_seal_is_answered_stopped_and_sends_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("stopped_seal");
+        let group = alice.circle(&relay, vec![]).await;
+        let sent_before = group_messages(&relay);
+        for foreground in [false, true] {
+            let read = relays.background_sends_epoch();
+            relays.end_background_sends();
+            let outcome = relays
+                .seal_location_driven(&alice.manager, group.clone(), &a_fix(), foreground, read)
+                .await
+                .expect("a stop is an answer, not an error");
+            assert!(outcome.sealed.is_none());
+            assert_eq!(outcome.held_by, Some(SendHeldFfi::Stopped));
+        }
+        assert_eq!(group_messages(&relay), sent_before);
     }
 
     /// A change is made only by the app in front of its user: asked for away
@@ -24654,7 +24578,7 @@ mod driven_entries_tests {
                 .filter(|(_, answer)| answer.starts_with("Err("))
                 .count()
         };
-        assert!(errors(&told[0]) >= 15, "premise: the plants are errors");
+        assert!(errors(&told[0]) >= 22, "premise: the plants are errors");
         for (first, second) in told[0].iter().zip(&told[1]) {
             assert_eq!(first, second, "an answer is not fixed text");
         }
@@ -24719,7 +24643,6 @@ mod driven_entries_tests {
             let created = relays
                 .create_circle_driven(
                     manager,
-                    secret_bytes(&alice.keys),
                     members,
                     "Named".to_owned(),
                     None,
@@ -24769,24 +24692,21 @@ mod driven_entries_tests {
         let ingested = relays.ingest_driven(manager, quoted, true).await;
         answers.push(("ingest", told(ingested, |outcome| format!("{outcome:?}"))));
         let sealed = relays
-            .seal_location_driven(manager, unknown.clone(), &a_fix(), true)
+            .seal_location_driven(
+                manager,
+                unknown.clone(),
+                &a_fix(),
+                true,
+                relays.background_sends_epoch(),
+            )
             .await;
         answers.push(("seal", told(sealed, |outcome| format!("{outcome:?}"))));
-        let left = relays.leave_driven(manager, unknown.clone(), true).await;
+        let left = relays.leave_driven(manager, unknown.clone()).await;
         answers.push(("leave", told(left, |outcome| format!("{outcome:?}"))));
         let carried = relays
-            .resume_leave_driven(manager, unknown.clone(), true)
+            .resume_leave_driven(manager, unknown.clone(), true, None)
             .await;
         answers.push(("carry-on", told(carried, |outcome| format!("{outcome:?}"))));
-        let proposed = manager.propose_leave(unknown.clone()).await;
-        answers.push((
-            "propose",
-            told(proposed, |proposal| format!("{proposal:?}")),
-        ));
-        let completed = manager.complete_leave(unknown.clone()).await;
-        answers.push(("complete", told(completed, |()| String::new())));
-        let abandoned = manager.abandon_circle_local_only(unknown).await;
-        answers.push(("abandon", told(abandoned, |()| String::new())));
         answers
     }
 
@@ -24849,12 +24769,18 @@ mod driven_entries_tests {
         let offered = relay.offers();
 
         let outcome = relays
-            .seal_location_driven(&alice.manager, group.clone(), &a_fix(), true)
+            .seal_location_driven(
+                &alice.manager,
+                group.clone(),
+                &a_fix(),
+                true,
+                relays.background_sends_epoch(),
+            )
             .await
             .expect("the seal");
         let sealed = outcome.sealed.as_ref().expect("a location sealed");
         assert_eq!(relay.offers(), offered + 1, "premise: the relay was asked");
-        let published = relays.publish_location_driven(&alice.manager, sealed).await;
+        let published = relays.publish_location_driven(sealed).await;
         assert_eq!(published, LocationPublishFfi::Refused);
         let changed = relays
             .update_circle_relays_driven(
@@ -24898,7 +24824,13 @@ mod driven_entries_tests {
         let sent = relay.offers();
 
         let sealed = relays
-            .seal_location_driven(&alice.manager, group.clone(), &a_fix(), true)
+            .seal_location_driven(
+                &alice.manager,
+                group.clone(),
+                &a_fix(),
+                true,
+                relays.background_sends_epoch(),
+            )
             .await
             .expect("typed");
         assert!(sealed.sealed.is_none());
@@ -24928,15 +24860,16 @@ mod driven_entries_tests {
             );
         }
         for foreground in [true, false] {
-            let drive = relays.resume_driven(&alice.manager, foreground).await;
+            let drive = relays.resume_driven(&alice.manager, foreground, None).await;
             assert!(drive.errored);
             assert_eq!(drive.retry_after_ms, Some(5_000));
-            assert!(drive.withdrawn.is_empty() && drive.requeued.is_empty());
+            assert!(drive.reinvites.is_empty() && drive.left.is_empty());
+            assert!(!drive.cut_short && drive.maintenance_after_ms.is_none());
         }
         assert_eq!(relay.offers(), sent);
 
         keep_sent_records(&alice.dir, false);
-        let drive = relays.resume_driven(&alice.manager, true).await;
+        let drive = relays.resume_driven(&alice.manager, true, None).await;
         assert!(!drive.errored, "the session did not come back by itself");
     }
 
@@ -24959,7 +24892,7 @@ mod driven_entries_tests {
             }
 
             let pressed = relays
-                .leave_driven(&alice.manager, group.clone(), false)
+                .leave_driven(&alice.manager, group.clone())
                 .await
                 .expect("a press is never an error once it is recorded");
 
@@ -24973,7 +24906,13 @@ mod driven_entries_tests {
             );
             assert!(alice.leaving(&group), "the press was not recorded");
             let sealed = relays
-                .seal_location_driven(&alice.manager, group, &a_fix(), true)
+                .seal_location_driven(
+                    &alice.manager,
+                    group,
+                    &a_fix(),
+                    true,
+                    relays.background_sends_epoch(),
+                )
                 .await
                 .expect("typed");
             assert_eq!(sealed.held_by, Some(SendHeldFfi::Leaving));
@@ -24992,7 +24931,7 @@ mod driven_entries_tests {
         let group = alice.circle(&relay, vec![]).await;
 
         let pressed = relays
-            .leave_driven(&alice.manager, group.clone(), false)
+            .leave_driven(&alice.manager, group.clone())
             .await
             .expect("the leave");
 
@@ -25026,13 +24965,14 @@ mod driven_entries_tests {
             if stands {
                 relay.on_publish(|_| Verdict::HangUp);
                 relays
-                    .leave_driven(&alice.manager, group.clone(), true)
+                    .leave_driven(&alice.manager, group.clone())
                     .await
                     .expect("the press");
             }
             assert_eq!(alice.leaving(&group), stands, "premise");
             let alice = alice.reopened();
-            let carry_on = || relays.resume_leave_driven(&alice.manager, group.clone(), foreground);
+            let carry_on =
+                || relays.resume_leave_driven(&alice.manager, group.clone(), foreground, None);
 
             let carried = carry_on().await;
             if stands {
@@ -25048,16 +24988,14 @@ mod driven_entries_tests {
             let unknown = vec![0x5a; group.len()];
             assert!(
                 relays
-                    .leave_driven(&alice.manager, unknown.clone(), foreground)
+                    .leave_driven(&alice.manager, unknown.clone())
                     .await
                     .is_err(),
                 "a press nothing recorded was answered as a leave",
             );
             assert!(!alice.leaving(&unknown));
 
-            let pressed = relays
-                .leave_driven(&alice.manager, group.clone(), foreground)
-                .await;
+            let pressed = relays.leave_driven(&alice.manager, group.clone()).await;
             assert_eq!(pressed.expect("typed").status, LeaveStatusFfi::Pending);
             assert!(alice.leaving(&group), "the press was not recorded");
             assert_eq!(
@@ -25083,7 +25021,7 @@ mod driven_entries_tests {
         let group = alice.circle(&relay, vec![member]).await;
         relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
         relays
-            .leave_driven(&alice.manager, group.clone(), true)
+            .leave_driven(&alice.manager, group.clone())
             .await
             .expect("the press");
         assert!(alice.leaving(&group), "premise: the leave stands");
@@ -25092,104 +25030,132 @@ mod driven_entries_tests {
         let offered = relay.offers();
 
         let carried = relays
-            .resume_leave_driven(&alice.manager, group.clone(), false)
+            .resume_leave_driven(&alice.manager, group.clone(), false, None)
             .await
             .expect("typed");
         assert_eq!(carried.status, LeaveStatusFfi::ForegroundOnly);
         assert!(alice.leaving(&group), "the leave was dropped");
-        let _drive = relays.resume_driven(&alice.manager, false).await;
+        let _drive = relays.resume_driven(&alice.manager, false, None).await;
         assert_eq!(relay.offers(), offered, "a step was made in the background");
         assert!(alice.leaving(&group), "the leave was dropped");
 
         let carried = relays
-            .resume_leave_driven(&alice.manager, group.clone(), true)
+            .resume_leave_driven(&alice.manager, group.clone(), true, None)
             .await
             .expect("typed");
         assert_ne!(carried.status, LeaveStatusFfi::ForegroundOnly);
     }
 
-    /// The two leave entries the driven one replaced: a leave is never proposed
-    /// for Dart to send, and an unfinished one is an error that leaves it
-    /// standing, never a success.
+    /// An invite, and a create, whose Welcome every inbox relay refused as too
+    /// large says so, and not that it has to be made again; one that was taken
+    /// says neither, though the circle is still told both of earlier ones.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_older_leave_entries_never_say_a_leave_ended_that_did_not() {
+    async fn an_invite_with_no_deliverable_welcome_says_so_and_an_older_one_does_not() {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
-        let relay = ScriptedRelay::start();
-        let alice = Device::new("older_leave");
-        let (_, _dir, _bob, member) = invitee(&relay).await;
-        let shared = alice.circle(&relay, vec![member]).await;
-        let (alone, alone_too) = (
-            alice.circle(&relay, vec![]).await,
-            alice.circle(&relay, vec![]).await,
-        );
-
-        assert!(alice.manager.propose_leave(shared.clone()).await.is_err());
-        assert!(
-            !alice.leaving(&shared),
-            "a proposal nobody made was recorded"
-        );
-
-        assert!(alice.manager.complete_leave(shared.clone()).await.is_err());
-        assert!(
-            alice.leaving(&shared),
-            "the leave asked for was not recorded"
-        );
-
-        alice.manager.complete_leave(alone).await.expect("it ended");
-        alice
-            .manager
-            .abandon_circle_local_only(alone_too)
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let relays = relays().await;
+        let alice = Device::new("undeliverable");
+        let too_large = |_: &Event| Verdict::Refuse("invalid: event too large: 65536".to_owned());
+        inbox.on_publish(too_large);
+        let (_, _dir, _bob, bob) = invitee(&inbox).await;
+        let created = relays
+            .create_circle_driven(
+                &alice.manager,
+                vec![bob],
+                "Undeliverable".to_owned(),
+                None,
+                "location_sharing".to_owned(),
+                vec![relay.url().to_owned()],
+                true,
+            )
             .await
-            .expect("it ended");
+            .expect("the create");
         assert_eq!(
-            alice.manager.inner.get_circles().expect("the list").len(),
-            1
+            (created.reinvite_owed, created.welcome_too_large),
+            (false, true)
+        );
+        let group = created.circle.expect("the circle").mls_group_id;
+
+        assert!(alice
+            .notes()
+            .note(&GroupId::from_slice(&group), ChangeNote::ReinviteOwed));
+        for (taken, told) in [(false, (false, true)), (true, (false, false))] {
+            if taken {
+                inbox.on_publish(|_| Verdict::Keep);
+            }
+            let (_, _dir, _member, member) = invitee(&inbox).await;
+            let added = relays
+                .add_members_driven(&alice.manager, group.clone(), vec![member], true)
+                .await
+                .expect("the invite");
+            assert_eq!(added.status, PublishStatusFfi::Confirmed, "{taken}");
+            assert_eq!(
+                (added.reinvite_owed, added.welcome_too_large),
+                told,
+                "{taken}"
+            );
+        }
+        let notes = alice.manager.change_notice(group).await.notes();
+        assert!(
+            notes.contains(&ChangeNoteFfi::ReinviteOwed)
+                && notes.contains(&ChangeNoteFfi::WelcomeTooLarge),
+            "premise: the circle is still told both"
         );
     }
 
-    /// Whether a change's invitee is owed another invite, read from the notes
-    /// around it: said when the note arrives during the invite, and not when it
-    /// stood before, which the circle's own notice tells.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_invite_says_it_is_owed_again_only_when_it_became_so() {
-        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-        install_test_seams();
-        let relay = ScriptedRelay::start();
-        let relays = relays().await;
-        for note in [ChangeNote::ReinviteOwed, ChangeNote::WelcomeTooLarge] {
-            let alice = Device::new("reinvite_owed");
-            let group = alice.circle(&relay, vec![]).await;
-            let notes = alice.notes();
-            for stood_before in [false, true] {
-                let (_, _dir, _member, member) = invitee(&relay).await;
-                let held = alice.manager.inner.host().drive().await.expect("a hold");
-                let mut invite: Pending<'_, _> = Box::pin(relays.add_members_driven(
-                    &alice.manager,
-                    group.clone(),
-                    vec![member],
-                    true,
-                ));
-                assert!(polled(&mut invite).is_pending(), "premise: it waits");
-                assert!(notes.note(&GroupId::from_slice(&group), note));
-                drop(held);
-                let added = invite.await.expect("the invite");
-                assert_eq!(added.status, PublishStatusFfi::Confirmed);
-                assert_eq!(added.reinvite_owed, !stood_before, "{note:?}");
-            }
+    /// Both facts an invite's outcome and a create's tell cross as themselves.
+    #[test]
+    fn an_owed_reinvite_and_a_welcome_too_large_cross_as_themselves() {
+        use haven_core::relay::fanout as fan;
+        for (reinvite_owed, welcome_too_large) in [(true, false), (false, true)] {
+            let told = super::EvolutionOutcomeFfi::answer(Ok(fan::EvolutionOutcome {
+                status: fan::EvolutionStatus::Confirmed,
+                welcomes_sent: 0,
+                welcomes_total: 1,
+                reinvite_owed,
+                welcome_too_large,
+                replayed: Vec::new(),
+                retry_after_ms: None,
+                clock_rejected: None,
+            }))
+            .expect("answered");
             assert_eq!(
-                alice.manager.change_notice(group).notes(),
-                [ChangeNoteFfi::ReinviteOwed],
-                "{note:?}",
+                (told.reinvite_owed, told.welcome_too_large),
+                (reinvite_owed, welcome_too_large)
+            );
+            let group = GroupId::from_slice(&[7; 16]);
+            let made = super::CircleCreationOutcomeFfi::made(&haven_core::circle::CircleCreated {
+                circle: haven_core::circle::Circle {
+                    mls_group_id: group.clone(),
+                    nostr_group_id: [9; 32],
+                    display_name: String::new(),
+                    circle_type: haven_core::circle::CircleType::LocationSharing,
+                    relays: Vec::new(),
+                    created_at: 0,
+                    updated_at: 0,
+                },
+                outcome: fan::CreateOutcome {
+                    group_id: group,
+                    welcomes_sent: 0,
+                    welcomes_total: 1,
+                    unsent_recipients: Vec::new(),
+                    reinvite_owed,
+                    welcome_too_large,
+                    send_owed: false,
+                },
+            });
+            assert_eq!(
+                (made.reinvite_owed, made.welcome_too_large),
+                (reinvite_owed, welcome_too_large)
             );
         }
     }
 
-    /// A dismissal that cannot have the session in the time the caller's thread
-    /// is given is answered "not yet", is made all the same once the session is
-    /// free, and the notice read next no longer has it.
+    /// A dismissal waits for the session and is then made, and the notice read
+    /// next no longer has it; reading the notice waits for no hold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_dismissal_that_outlasts_the_wait_is_still_made() {
+    async fn a_dismissal_waits_for_the_session_and_is_made() {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let relay = ScriptedRelay::start();
@@ -25198,38 +25164,59 @@ mod driven_entries_tests {
         assert!(alice
             .notes()
             .note(&GroupId::from_slice(&group), ChangeNote::ChangeUndone));
-        let shown = alice.manager.change_notice(group.clone());
-        assert_eq!(shown.notes(), [ChangeNoteFfi::ChangeUndone]);
 
         let held = alice.manager.inner.host().drive().await.expect("a hold");
-        let owners = Arc::strong_count(&alice.manager.inner);
-        // A dismissal owns the manager until it has ended, made or given up: its
-        // share going back is the end, whenever it is scheduled. The first still
-        // stands after the whole of the second one's wait.
-        for asked in [1, 2] {
-            assert!(
-                !alice.manager.acknowledge_shown_notice(&shown),
-                "a dismissal that was not made was answered as made",
-            );
-            assert_eq!(
-                Arc::strong_count(&alice.manager.inner),
-                owners + asked,
-                "a dismissal was given up",
-            );
-        }
-        assert_eq!(
-            alice.manager.change_notice(group.clone()).notes(),
-            [ChangeNoteFfi::ChangeUndone],
+        let shown = alice.manager.change_notice(group.clone()).await;
+        assert_eq!(shown.notes(), [ChangeNoteFfi::ChangeUndone]);
+        let mut dismissal: Pending<'_, _> =
+            Box::pin(alice.manager.acknowledge_shown_notice(&shown));
+        assert!(
+            polled(&mut dismissal).is_pending(),
+            "a dismissal that was not made was answered",
         );
         drop(held);
-        while Arc::strong_count(&alice.manager.inner) > owners {
-            tokio::task::yield_now().await;
-        }
+        assert_eq!(dismissal.await, Ok(true));
 
         assert!(
-            alice.manager.change_notice(group).notes().is_empty(),
+            alice.manager.change_notice(group).await.notes().is_empty(),
             "the dismissal was lost",
         );
+    }
+
+    /// A dismissal the session cannot be had for is an error, never the
+    /// `false` that means "read and show the next one": the note stands, and
+    /// the same dismissal is made once the session is back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_acknowledgement_no_hold_was_had_for_is_an_error_and_the_note_stands() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("unmade_dismissal");
+        let group = alice.circle(&relay, vec![]).await;
+        leave_a_sent_record(&relays, &alice, &group).await;
+        assert!(alice
+            .notes()
+            .note(&GroupId::from_slice(&group), ChangeNote::ChangeUndone));
+        let alice = alice.reopened();
+        let shown = alice.manager.change_notice(group.clone()).await;
+
+        let unmade = alice.manager.acknowledge_shown_notice(&shown).await;
+
+        assert!(
+            unmade.is_err(),
+            "a dismissal that was not made was answered"
+        );
+        assert_eq!(
+            alice.manager.change_notice(group.clone()).await.notes(),
+            [ChangeNoteFfi::ChangeUndone],
+        );
+        keep_sent_records(&alice.dir, false);
+        assert_eq!(
+            alice.manager.acknowledge_shown_notice(&shown).await,
+            Ok(true)
+        );
+        assert!(alice.manager.change_notice(group).await.notes().is_empty());
     }
 
     /// A dismissal is of what was shown: one a later note superseded drops
@@ -25243,16 +25230,15 @@ mod driven_entries_tests {
         let group = alice.circle(&relay, vec![]).await;
         let (id, notes) = (GroupId::from_slice(&group), alice.notes());
         assert!(notes.note(&id, ChangeNote::ChangeUndone));
-        let shown = alice.manager.change_notice(group.clone());
+        let shown = alice.manager.change_notice(group.clone()).await;
         assert!(notes.note(&id, ChangeNote::RemovalUndone));
 
-        let before = Arc::strong_count(&alice.manager.inner);
-        assert!(!alice.manager.acknowledge_shown_notice(&shown));
-        while Arc::strong_count(&alice.manager.inner) > before {
-            tokio::task::yield_now().await;
-        }
+        assert_eq!(
+            alice.manager.acknowledge_shown_notice(&shown).await,
+            Ok(false)
+        );
 
-        let notes = alice.manager.change_notice(group).notes();
+        let notes = alice.manager.change_notice(group).await.notes();
         assert!(
             notes.contains(&ChangeNoteFfi::ChangeUndone)
                 && notes.contains(&ChangeNoteFfi::RemovalUndone)
@@ -25269,7 +25255,7 @@ mod driven_entries_tests {
         let alice = Device::new("unmade_unread");
         let unlisted = vec![0x51; 16];
         assert_eq!(
-            alice.manager.unmade_removal_members(unlisted.clone()),
+            alice.manager.unmade_removal_members(unlisted.clone()).await,
             Ok(Vec::new()),
         );
         assert!(alice.notes().note(
@@ -25279,6 +25265,7 @@ mod driven_entries_tests {
         let error = alice
             .manager
             .unmade_removal_members(unlisted.clone())
+            .await
             .expect_err("an unread removal read as nobody");
         assert!(!error.contains(&hex::encode(unlisted)));
     }
@@ -25326,8 +25313,8 @@ mod driven_entries_tests {
         );
         inbox.on_publish(|_| Verdict::Keep);
         let offered = inbox.offers();
-        let driven = relays.reinvite_driven(&alice.manager, true).await;
-        assert!(driven.reinvites.is_empty() && !driven.drive.errored);
+        let driven = relays.resume_driven(&alice.manager, true, None).await;
+        assert!(driven.reinvites.is_empty() && !driven.errored);
         assert_eq!(inbox.offers(), offered, "a withdrawn Welcome was sent");
         assert_eq!(
             relays
@@ -25335,14 +25322,13 @@ mod driven_entries_tests {
                 .await,
             Ok(None),
         );
-        assert!(alice.manager.change_notice(group).notes().is_empty());
+        assert!(alice.manager.change_notice(group).await.notes().is_empty());
     }
 
-    /// The secret two entries still take is dropped unused: with none at all a
-    /// circle is created and a key package maintained, both as the identity the
-    /// session was opened with.
+    /// Neither a create nor a `KeyPackage` tick is handed a secret: both are
+    /// made as the identity the session was opened with.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_unused_identity_secret_decides_nothing() {
+    async fn a_create_and_a_key_package_tick_are_made_as_the_sessions_identity() {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let relay = ScriptedRelay::start();
@@ -25351,7 +25337,6 @@ mod driven_entries_tests {
         let created = relays
             .create_circle_driven(
                 &alice.manager,
-                Vec::new(),
                 Vec::new(),
                 "Alone".to_owned(),
                 None,
@@ -25376,7 +25361,7 @@ mod driven_entries_tests {
             .await
             .expect("an own relay");
         relays
-            .maintain_key_package(&alice.manager, Vec::new())
+            .maintain_key_package(&alice.manager, true)
             .await
             .expect("the tick");
         let packages: Vec<_> = relay
@@ -25390,10 +25375,10 @@ mod driven_entries_tests {
             .all(|event| event.pubkey == alice.keys.public_key()));
     }
 
-    /// A repair MDK will make in a later pass is told as deferred, never as
-    /// made, and a gate's refusal as its reason.
+    /// A repair MDK will make in a later pass is told as scheduled, with nothing
+    /// sent, and a gate's refusal as its reason.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_scheduled_repair_is_told_as_deferred_and_a_gated_one_as_skipped() {
+    async fn a_scheduled_repair_is_told_as_scheduled_and_a_gated_one_as_skipped() {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let relay = ScriptedRelay::start();
@@ -25409,13 +25394,14 @@ mod driven_entries_tests {
             .circle
             .nostr_group_id;
 
+        let offered = relay.offers();
         let scheduled = relays
             .repair_rotation_driven(&alice.manager, group.clone(), true)
             .await
             .expect("the repair");
-        assert_eq!(scheduled.kind, RepairKindFfi::Deferred);
-        assert!(scheduled.rotated.is_none() && scheduled.skipped.is_none());
-        assert_eq!((scheduled.held_by, scheduled.refusal), (None, None));
+        assert_eq!(scheduled.kind, RepairKindFfi::Scheduled);
+        assert_eq!((scheduled.skipped, scheduled.refusal), (None, None));
+        assert_eq!(relay.offers(), offered, "a scheduled repair was sent");
 
         alice
             .notes()
@@ -25430,8 +25416,8 @@ mod driven_entries_tests {
     }
 
     /// A removal every relay refused by asking this device to authenticate:
-    /// the circle is told as awaiting its relays, and a repair asked for
-    /// meanwhile as deferred. Neither is an error.
+    /// the circle is told as that, and a repair asked for meanwhile as deferred.
+    /// Neither is an error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_removal_no_relay_takes_without_authentication_holds_the_circle_and_its_repair() {
         use super::RecoveryCauseFfi;
@@ -25480,7 +25466,7 @@ mod driven_entries_tests {
                 .circle_recovery(&alice.manager, group.clone(), true)
                 .await
                 .expect("the cause"),
-            Some(RecoveryCauseFfi::AwaitingRelays),
+            Some(RecoveryCauseFfi::RelaysRequireAuth),
         );
 
         let repair = relays
@@ -25488,8 +25474,7 @@ mod driven_entries_tests {
             .await
             .expect("the repair");
         assert_eq!(repair.kind, RepairKindFfi::Deferred);
-        assert!(repair.rotated.is_none() && repair.skipped.is_none());
-        assert_eq!((repair.held_by, repair.refusal), (None, None));
+        assert_eq!((repair.skipped, repair.refusal), (None, None));
         let core = alice
             .manager
             .inner
@@ -25505,38 +25490,619 @@ mod driven_entries_tests {
         );
     }
 
-    /// Each core answer this surface has no word for, and the word it crosses
-    /// as until it has one. Every arm of the interim mapping is here.
+    /// Each note of a circle crosses as itself: every one has its own copy.
     #[test]
-    fn each_core_word_the_bridge_lacks_crosses_as_the_one_documented_for_it() {
-        use super::RecoveryCauseFfi;
-        use haven_core::relay::fanout::RecoveryCause;
-
-        assert_eq!(
-            RecoveryCauseFfi::from(RecoveryCause::RelaysRequireAuth),
-            RecoveryCauseFfi::AwaitingRelays,
-        );
-        assert_eq!(
-            RecoveryCauseFfi::from(RecoveryCause::Reinitialized),
-            RecoveryCauseFfi::Disbanded,
-        );
-        assert_eq!(
-            ChangeNoteFfi::from(ChangeNote::WelcomeTooLarge),
-            ChangeNoteFfi::ReinviteOwed,
-        );
-        assert_eq!(interim_ffi_mapping::SEAL_STOPPED, SendHeldFfi::Nothing);
-        assert_eq!(
-            interim_ffi_mapping::REPAIR_SCHEDULED,
-            RepairKindFfi::Deferred,
-        );
-        for window in [None, Some(std::time::Duration::from_secs(7))] {
-            let sends = interim_ffi_mapping::background_sends(window);
-            assert!(
-                !sends.permitted,
-                "a background send of a change was permitted"
-            );
-            assert_eq!(sends.window, window);
+    fn every_change_note_crosses_as_itself() {
+        use ChangeNote as N;
+        let cases = [
+            (N::RemovalUndone, ChangeNoteFfi::RemovalUndone),
+            (N::ChangeUndone, ChangeNoteFfi::ChangeUndone),
+            (N::MayBeOutOfStep, ChangeNoteFfi::MayBeOutOfStep),
+            (N::ReinviteOwed, ChangeNoteFfi::ReinviteOwed),
+            (N::ChangeUnrecorded, ChangeNoteFfi::ChangeUnrecorded),
+            (N::QueuedChangeDropped, ChangeNoteFfi::QueuedChangeDropped),
+            (N::QueuedChangesHeld, ChangeNoteFfi::QueuedChangesHeld),
+            (N::QueuedRemovalDropped, ChangeNoteFfi::QueuedRemovalDropped),
+            (N::UnreadChange, ChangeNoteFfi::UnreadChange),
+            (N::UnreadLocation, ChangeNoteFfi::UnreadLocation),
+            (N::AwaitsForeground, ChangeNoteFfi::AwaitsForeground),
+            (N::ChangeWithdrawn, ChangeNoteFfi::ChangeWithdrawn),
+            (N::WelcomeOwed, ChangeNoteFfi::WelcomeOwed),
+            (N::RoutingCollision, ChangeNoteFfi::RoutingCollision),
+            (N::CircleFull, ChangeNoteFfi::CircleFull),
+            (N::WelcomeTooLarge, ChangeNoteFfi::WelcomeTooLarge),
+        ];
+        for (core, expected) in cases {
+            assert_eq!(ChangeNoteFfi::from(core), expected);
+            // Exhaustive: a new core note breaks compilation here rather than
+            // reaching the user as another one's copy.
+            match core {
+                N::RemovalUndone
+                | N::ChangeUndone
+                | N::MayBeOutOfStep
+                | N::ReinviteOwed
+                | N::ChangeUnrecorded
+                | N::QueuedChangeDropped
+                | N::QueuedChangesHeld
+                | N::QueuedRemovalDropped
+                | N::UnreadChange
+                | N::UnreadLocation
+                | N::AwaitsForeground
+                | N::ChangeWithdrawn
+                | N::WelcomeOwed
+                | N::RoutingCollision
+                | N::CircleFull
+                | N::WelcomeTooLarge => {}
+            }
         }
+    }
+
+    /// What a drive did crosses field by field: when to drive again apart from
+    /// when maintenance next has work, a drive cut short apart from one that
+    /// failed, each re-invite, and each circle left by both its ids.
+    #[test]
+    fn a_drive_tells_what_it_left_owes_and_was_cut_at() {
+        use super::{ReinviteResultFfi, ResumeOutcomeFfi};
+        use haven_core::circle::{ForegroundDrive, LeftCircle};
+        use haven_core::relay::fanout::{Reinvite, ReinviteResult, ResumeOutcome};
+        let resumed = |cut_short, errored| ResumeOutcome {
+            replayed: Vec::new(),
+            withdrawn: Vec::new(),
+            retry_after_ms: Some(7),
+            maintenance_after_ms: Some(0),
+            errored,
+            cut_short,
+            clock_rejected: None,
+        };
+        let drive = ResumeOutcomeFfi::from(ForegroundDrive {
+            resumed: resumed(false, true),
+            left: vec![LeftCircle {
+                group: GroupId::from_slice(&[1; 16]),
+                nostr_group_id: [2; 32],
+            }],
+            reinvited: vec![Reinvite {
+                group_id: GroupId::from_slice(&[3; 16]),
+                result: ReinviteResult::GaveUp,
+            }],
+        });
+        assert_eq!(
+            (drive.retry_after_ms, drive.maintenance_after_ms),
+            (Some(7), Some(0))
+        );
+        assert_eq!((drive.cut_short, drive.errored), (false, true));
+        assert_eq!(
+            drive
+                .left
+                .iter()
+                .map(|left| (left.mls_group_id.clone(), left.nostr_group_id.clone()))
+                .collect::<Vec<_>>(),
+            [(vec![1; 16], vec![2; 32])]
+        );
+        assert_eq!(
+            drive
+                .reinvites
+                .iter()
+                .map(|owed| (owed.mls_group_id.clone(), owed.result))
+                .collect::<Vec<_>>(),
+            [(vec![3; 16], ReinviteResultFfi::GaveUp)]
+        );
+
+        let background = ResumeOutcomeFfi::from(resumed(true, false));
+        assert_eq!((background.cut_short, background.errored), (true, false));
+        assert!(background.left.is_empty() && background.reinvites.is_empty());
+    }
+
+    /// A leave a drive ends is told by the MLS group and the routing id of the
+    /// circle that is gone, once; a leave that still stands is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leave_a_drive_ends_is_told_by_both_ids() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("left_in_a_drive");
+        let group = alice.circle(&relay, vec![]).await;
+        let id = GroupId::from_slice(&group);
+        let row = alice.manager.inner.get_circle(&id).expect("read");
+        let routing = row.expect("the circle").circle.nostr_group_id;
+        leave_a_sent_record(&relays, &alice, &group).await;
+        let alice = alice.reopened();
+        let pressed = relays
+            .leave_driven(&alice.manager, group.clone())
+            .await
+            .expect("the press");
+        assert_eq!(pressed.status, LeaveStatusFfi::Pending, "premise");
+        let unmade = relays.resume_driven(&alice.manager, true, None).await;
+        assert!(unmade.left.is_empty(), "a leave that stands was told ended");
+
+        keep_sent_records(&alice.dir, false);
+        let drive = relays.resume_driven(&alice.manager, true, None).await;
+        assert_eq!(
+            drive
+                .left
+                .iter()
+                .map(|left| (left.mls_group_id.clone(), left.nostr_group_id.clone()))
+                .collect::<Vec<_>>(),
+            [(group, routing.to_vec())]
+        );
+        assert!(alice.manager.inner.get_circle(&id).expect("read").is_none());
+        let next = relays.resume_driven(&alice.manager, true, None).await;
+        assert!(next.left.is_empty(), "told twice");
+    }
+
+    /// What a background call may send reaches the core as it was read.
+    #[test]
+    fn what_a_background_call_may_send_crosses_as_the_caller_read_it() {
+        use super::BackgroundSendsFfi;
+        use haven_core::relay::runtime_transport::BackgroundSends;
+        for permitted in [true, false] {
+            let sends = BackgroundSends::from(BackgroundSendsFfi {
+                permitted,
+                window_ms: Some(1_500),
+                epoch: 9,
+            });
+            assert_eq!(sends.permitted, permitted);
+            assert_eq!(sends.window, Some(std::time::Duration::from_millis(1_500)));
+            assert_eq!(sends.epoch, 9);
+        }
+        let unbounded = BackgroundSends::from(BackgroundSendsFfi {
+            permitted: true,
+            window_ms: None,
+            epoch: 0,
+        });
+        assert_eq!(unbounded.window, None);
+    }
+
+    /// A device that owes `relay` two things at once, in a process that has
+    /// sent nothing yet: a change of its circle whose sender died before it
+    /// recorded the relay's answer, and its first `KeyPackage`.
+    async fn owing(relay: &ScriptedRelay) -> Device {
+        use haven_core::nostr::mls::{mint_slot_id, storage, types::SendIntent, SlotRead};
+        let alice = Device::new("owing");
+        let group = alice.circle(relay, vec![]).await;
+        let config = StorageConfig::new(Path::new(&alice.dir.as_str()));
+        let (store, key) = (
+            config.database_path(),
+            config.sqlcipher_key().expect("the session's key"),
+        );
+        let records_answers = move |on: bool| {
+            storage::set_engine_write_fault_for_test(
+                &store,
+                &key,
+                storage::EngineWrite::FanoutPut,
+                !on,
+            )
+            .expect("the fault is set or cleared");
+        };
+        let records_answers = Arc::new(records_answers);
+        let dies = Arc::clone(&records_answers);
+        relay.on_publish(move |_| {
+            dies(false);
+            Verdict::HangUp
+        });
+        let mut hold = alice.manager.inner.host().drive().await.expect("a hold");
+        let _died = hold
+            .send(SendIntent::SelfUpdate {
+                group_id: GroupId::new(group),
+            })
+            .await;
+        relay.on_publish(|_| Verdict::Keep);
+        records_answers(true);
+        let slot = SlotRead {
+            provision: Some(mint_slot_id()),
+            ..SlotRead::default()
+        };
+        assert!(hold.note_own_slot_read(&slot).await.is_ok(), "premise");
+        drop(hold);
+        alice
+            .manager
+            .add_user_relay(relay.url().to_owned(), super::RelayTypeFfi::Nip65)
+            .await
+            .expect("an own relay");
+        alice.reopened()
+    }
+
+    /// The calls a background wake makes that may send what is owed.
+    #[derive(Clone, Copy, Debug)]
+    enum Wake {
+        Drive,
+        Sweep,
+        BurstOpen,
+        BurstMaintenance,
+    }
+
+    impl Wake {
+        /// The call, given `sends`, with whatever it needs open.
+        async fn call(
+            self,
+            relays: &RelayManagerFfi,
+            alice: &Device,
+            sends: super::BackgroundSendsFfi,
+        ) {
+            match self {
+                Self::Drive => {
+                    let _ = relays
+                        .resume_driven(&alice.manager, false, Some(sends))
+                        .await;
+                }
+                Self::Sweep => {
+                    relays
+                        .run_catchup_all_circles(&alice.manager, 10, sends)
+                        .await
+                        .expect("the sweep");
+                }
+                Self::BurstOpen | Self::BurstMaintenance => {
+                    let live = super::LiveSyncFfi::new_instance(
+                        &alice.manager,
+                        alice.keys.public_key().to_hex(),
+                    )
+                    .expect("a live-sync handle");
+                    let core = Arc::new(super::LiveSyncCore::new_local(Arc::clone(
+                        &alice.manager.inner,
+                    )));
+                    *super::SESSION.write().expect("session lock") = Some(Arc::clone(&core));
+                    let opens = matches!(self, Self::BurstOpen) && sends.permitted;
+                    let opened = live
+                        .open_background_burst_within(60_000, opens, sends.epoch)
+                        .await;
+                    if matches!(self, Self::BurstMaintenance) {
+                        live.run_burst_maintenance(sends.permitted, sends.epoch)
+                            .await
+                            .expect("the maintenance");
+                    }
+                    *super::SESSION.write().expect("session lock") = None;
+                    let _ = core.stop().await;
+                    assert_eq!(opened, Ok(super::BurstOpenFfi::Opened), "premise");
+                }
+            }
+        }
+    }
+
+    /// The user's choice holds in every call a background wake makes. Ended
+    /// with [`RelayManagerFfi::end_background_sends`] before the call, though
+    /// permitted when it was read, it sends no relay anything of what this
+    /// device owes; not permitted, it sends nothing no relay was sent before
+    /// (a drive and a sweep finish the change already begun, a burst's own
+    /// steps send nothing). Permitted since, the same call sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_call_since_ended_sends_nothing_and_one_not_permitted_nothing_new() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for wake in [
+            Wake::Drive,
+            Wake::Sweep,
+            Wake::BurstOpen,
+            Wake::BurstMaintenance,
+        ] {
+            for (permitted, ended) in [(false, false), (true, true), (true, false)] {
+                let relay = ScriptedRelay::start();
+                let alice = owing(&relay).await;
+                let offered = relay.offers();
+                let sends = super::BackgroundSendsFfi {
+                    epoch: relays.background_sends_epoch(),
+                    permitted,
+                    window_ms: None,
+                };
+                if ended {
+                    relays.end_background_sends();
+                }
+
+                wake.call(&relays, &alice, sends).await;
+
+                let sent: Vec<Kind> = relay.published().iter().map(|event| event.kind).collect();
+                let (change, package) = (Kind::Custom(445), Kind::Custom(30443));
+                let expected: &[Kind] = match (wake, permitted, ended) {
+                    (_, _, true) | (Wake::BurstOpen | Wake::BurstMaintenance, false, _) => &[],
+                    (Wake::Drive | Wake::Sweep, false, _) | (Wake::BurstOpen, true, _) => &[change],
+                    (Wake::Drive | Wake::Sweep, true, _) => &[change, package],
+                    (Wake::BurstMaintenance, true, _) => &[package],
+                };
+                assert_eq!(
+                    sent, expected,
+                    "{wake:?}, permitted {permitted}, ended {ended}"
+                );
+                assert_eq!(
+                    relay.offers() - offered,
+                    expected.len(),
+                    "a send was refused"
+                );
+            }
+        }
+    }
+
+    /// A drive away from the foreground that is told nothing of what it may
+    /// send sends nothing; the same drive in front does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_drive_given_no_permission_sends_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = owing(&relay).await;
+        let offered = relay.offers();
+
+        let _ = relays.resume_driven(&alice.manager, false, None).await;
+        assert_eq!(relay.offers(), offered);
+
+        let _ = relays.resume_driven(&alice.manager, true, None).await;
+        assert!(relay.offers() > offered, "control: it is owed");
+    }
+
+    /// A leave is carried on in the background only by a call that may send:
+    /// ended since its permission was read, or given none, it makes no step
+    /// and says it waits for the foreground; permitted, it makes the step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leave_is_carried_on_in_the_background_only_while_permitted() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("carry_on_permitted");
+        let (_, _dir, _bob, member) = invitee(&relay).await;
+        let group = alice.circle(&relay, vec![member]).await;
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        relays
+            .leave_driven(&alice.manager, group.clone())
+            .await
+            .expect("the press");
+        let alice = alice.reopened();
+        relay.on_publish(|_| Verdict::Keep);
+        let offered = relay.offers();
+        let sends = |permitted| super::BackgroundSendsFfi {
+            epoch: relays.background_sends_epoch(),
+            permitted,
+            window_ms: None,
+        };
+        let ended = sends(true);
+        relays.end_background_sends();
+
+        for refused in [None, Some(sends(false)), Some(ended)] {
+            let carried = relays
+                .resume_leave_driven(&alice.manager, group.clone(), false, refused)
+                .await
+                .expect("typed");
+            assert_eq!(
+                carried.status,
+                LeaveStatusFfi::ForegroundOnly,
+                "{refused:?}"
+            );
+            assert_eq!(relay.offers(), offered, "{refused:?}: a step was made");
+            assert!(alice.leaving(&group), "{refused:?}: the leave was dropped");
+        }
+
+        let carried = relays
+            .resume_leave_driven(&alice.manager, group.clone(), false, Some(sends(true)))
+            .await
+            .expect("typed");
+        assert_ne!(carried.status, LeaveStatusFfi::ForegroundOnly);
+        assert!(relay.offers() > offered, "control: a step is due");
+    }
+
+    /// A burst's maintenance asked for with no session installed, or one that
+    /// has stopped, does nothing and is no error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn burst_maintenance_without_a_session_does_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = owing(&relay).await;
+        let offered = relay.offers();
+        let live =
+            super::LiveSyncFfi::new_instance(&alice.manager, alice.keys.public_key().to_hex())
+                .expect("a live-sync handle");
+        let core = Arc::new(super::LiveSyncCore::new_local(Arc::clone(
+            &alice.manager.inner,
+        )));
+        let _ = core.stop().await;
+        for session in [None, Some(core)] {
+            *super::SESSION.write().expect("session lock") = session;
+            let answer = live
+                .run_burst_maintenance(true, relays.background_sends_epoch())
+                .await;
+            *super::SESSION.write().expect("session lock") = None;
+            assert_eq!(answer, Ok(()));
+            assert_eq!(relay.offers(), offered);
+        }
+    }
+
+    /// An invitation into a circle this device still holds, met while a change
+    /// it made to that circle is unresolved, is told as that by the accept and
+    /// by the confirmation alike, and stays held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejoin_behind_an_own_pending_change_is_try_again_and_keeps_the_invitation() {
+        use super::AcceptFailureFfi;
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        for confirms in [false, true] {
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let relays = relays().await;
+            let (alice, bob) = (Device::new("rejoin_alice"), Device::new("rejoin_bob"));
+            let bob_hex = bob.keys.public_key().to_hex();
+            let wraps = || -> Vec<Event> {
+                inbox
+                    .published()
+                    .into_iter()
+                    .filter(|event| event.kind == Kind::GiftWrap)
+                    .collect()
+            };
+            let founded = relays
+                .create_circle_driven(
+                    &alice.manager,
+                    vec![bob.member(&inbox).await],
+                    "Rejoined".to_owned(),
+                    None,
+                    "location_sharing".to_owned(),
+                    vec![relay.url().to_owned()],
+                    true,
+                )
+                .await
+                .expect("the create");
+            let group = founded.circle.expect("the circle").mls_group_id;
+            let accept = |wrap: Event| {
+                let bob = &bob;
+                async move {
+                    let _shown = bob
+                        .manager
+                        .process_gift_wrapped_invitation(secret_bytes(&bob.keys), wrap.as_json())
+                        .await
+                        .expect("the invitation is shown");
+                    bob.manager
+                        .accept_invitation(wrap.id.to_bytes().to_vec())
+                        .await
+                        .expect("typed")
+                }
+            };
+            assert!(accept(wraps().remove(0)).await.joined.is_some(), "premise");
+
+            let removed = relays
+                .remove_members_driven(&alice.manager, group.clone(), vec![bob_hex], true)
+                .await
+                .expect("the removal");
+            assert_eq!(removed.status, PublishStatusFfi::Confirmed, "premise");
+            let added = relays
+                .add_members_driven(
+                    &alice.manager,
+                    group.clone(),
+                    vec![bob.member(&inbox).await],
+                    true,
+                )
+                .await
+                .expect("the invite");
+            assert_eq!(added.welcomes_delivered, 1, "premise");
+            let wrap = wraps().pop().expect("the second Welcome");
+            let id = wrap.id.to_bytes().to_vec();
+            let mut token = None;
+            if confirms {
+                assert_eq!(
+                    accept(wrap.clone()).await.failure,
+                    Some(AcceptFailureFfi::RejoinConfirmationRequired),
+                    "premise",
+                );
+                let offered = bob.manager.rejoin_offers_for_invitation(id.clone()).await;
+                token = Some(offered.expect("typed").offers[0].local_state_token.clone());
+            }
+
+            relay.on_publish(|_| Verdict::HangUp);
+            let change = haven_core::nostr::mls::types::SendIntent::SelfUpdate {
+                group_id: GroupId::new(group),
+            };
+            let mut hold = bob.manager.inner.host().drive().await.expect("a hold");
+            assert!(
+                matches!(hold.send(change).await, Ok(Ok(_))),
+                "premise: asked"
+            );
+            drop(hold);
+            relay.on_publish(|_| Verdict::Keep);
+
+            let waits = match token {
+                None => accept(wrap).await,
+                Some(token) => bob
+                    .manager
+                    .confirm_group_rejoin(id, token)
+                    .await
+                    .expect("typed"),
+            };
+            assert!(waits.joined.is_none());
+            assert_eq!(waits.failure, Some(AcceptFailureFfi::OwnChangeUnresolved));
+            assert_eq!(
+                bob.manager
+                    .get_pending_invitations()
+                    .await
+                    .expect("read")
+                    .len(),
+                1,
+                "the invitation was let go",
+            );
+        }
+    }
+
+    /// A relay list, and a `KeyPackage`, that no relay took carry what the
+    /// refusals blamed on this device's clock; one that a relay took carries
+    /// nothing, whatever the other relay said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_publication_carries_the_clock_the_relay_blamed() {
+        use super::{DeviceClockComplaintFfi, RelayTypeFfi};
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for taken in [false, true] {
+            let (blames, other) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let alice = Device::new("clock_blamed");
+            for relay in [&blames, &other] {
+                for list in [RelayTypeFfi::Nip65, RelayTypeFfi::Inbox] {
+                    alice
+                        .manager
+                        .add_user_relay(relay.url().to_owned(), list)
+                        .await
+                        .expect("an own relay");
+                }
+            }
+            let ahead = |_: &Event| {
+                Verdict::Refuse("invalid: event created_at is too far in the future".to_owned())
+            };
+            blames.on_publish(ahead);
+            super::maintenance_real_ffi_tests::discovery_plane()
+                .refuse_as_ahead(alice.keys.public_key());
+            if !taken {
+                other.on_publish(ahead);
+            }
+            let told = (!taken).then_some(DeviceClockComplaintFfi::Ahead);
+
+            // Before the lists: a first package waits while they are refused.
+            let package = relays
+                .maintain_key_package(&alice.manager, true)
+                .await
+                .expect("the tick");
+            assert_eq!(package.clock_rejected, told, "package, taken: {taken}");
+            assert_eq!(package.newly_accepted, taken);
+            let lists = relays
+                .maintain_relay_list(&alice.manager, secret_bytes(&alice.keys), true)
+                .await
+                .expect("the lists");
+            assert_eq!(lists.inbox.clock_rejected, told, "inbox, taken: {taken}");
+            assert_eq!(
+                lists.key_package.clock_rejected, told,
+                "relay list, taken: {taken}"
+            );
+        }
+    }
+
+    /// A `KeyPackage` tick away from the foreground answers at once, while
+    /// another call holds the session, that it did nothing: no relay is
+    /// connected to. In front, the same tick publishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_package_tick_away_from_the_foreground_asks_no_relay() {
+        use super::KpMaintenanceActionFfi;
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relay = ScriptedRelay::start();
+        let relays = relays().await;
+        let alice = Device::new("tick_away");
+        alice
+            .manager
+            .add_user_relay(relay.url().to_owned(), super::RelayTypeFfi::Nip65)
+            .await
+            .expect("an own relay");
+
+        let held = alice.manager.inner.host().drive().await.expect("a hold");
+        let mut tick: Pending<'_, _> = Box::pin(relays.maintain_key_package(&alice.manager, false));
+        let Poll::Ready(Ok(away)) = polled(&mut tick) else {
+            panic!("a tick away from the foreground waited or failed");
+        };
+        assert_eq!(away.action, KpMaintenanceActionFfi::AwaitingForeground);
+        assert_eq!((away.relays_targeted, away.responders_probed), (0, 0));
+        assert!(!away.published_current && !away.expired_init_key_purged);
+        assert_eq!((relay.connections(), relay.offers()), (0, 0));
+        drop(held);
+
+        let front = relays
+            .maintain_key_package(&alice.manager, true)
+            .await
+            .expect("the tick");
+        assert_eq!(front.action, KpMaintenanceActionFfi::RepublishedStableD);
+        assert_eq!(relay.offers(), 1);
     }
 }
 

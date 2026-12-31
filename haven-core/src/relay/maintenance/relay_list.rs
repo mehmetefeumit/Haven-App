@@ -310,6 +310,9 @@ pub struct RelayListCategoryOutcome {
     /// Whether one of the user's OWN relays serves a current list after this
     /// tick ([`own_list_confirmed`]).
     pub own_confirmed: bool,
+    /// When no relay took the list this tick: what the refusals said about
+    /// this device's clock.
+    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
 }
 
 impl RelayListCategoryOutcome {
@@ -323,6 +326,7 @@ impl RelayListCategoryOutcome {
             relays_healed: 0,
             relay_errors: 0,
             own_confirmed: false,
+            clock_rejected: None,
         }
     }
 }

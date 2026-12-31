@@ -411,12 +411,8 @@ pub enum KpMaintenanceAction {
     /// The device's first publication was acknowledged, or a relay took the
     /// current one it had not held.
     RepublishedStableD,
-    /// Never produced; the bridge drops it at its next regeneration.
-    RepublishedFreshD,
     /// A relay acknowledged a publication replacing the current one.
     RotatedExpiringMaterial,
-    /// Never produced; the bridge drops it at its next regeneration.
-    RotatedUnreadableLifetime,
     /// Nothing was probed or published: the storage-reset notice has not been
     /// acknowledged, and a `KeyPackage` is discoverable only through the NIP-65
     /// list that waits for it (`crate::storage_reset`).
@@ -459,9 +455,6 @@ pub struct KpMaintenanceOutcome {
     /// lasts, whichever hold deleted the key; never where nothing was ever
     /// published.
     pub expired_init_key_purged: bool,
-    /// Whether this tick completed the one-time retirement of a malformed
-    /// slot. [`Self::of_tick`] never sets it.
-    pub retired_malformed_slot: bool,
     /// Whether, after this tick, a relay has acknowledged the current
     /// publication, this device still holds its private material, and this
     /// tick read a relay serving it or saw one take it.
@@ -470,6 +463,10 @@ pub struct KpMaintenanceOutcome {
     /// device's clock, where no relay has ever accepted that publication
     /// ([`Self::with_clocks`]).
     pub clock_rejected: Option<DeviceClockComplaint>,
+    /// Whether a relay has taken a new package of this device's since the
+    /// last tick that said so, in this tick or in a drive before it: what
+    /// ends an earlier tick's [`Self::clock_rejected`].
+    pub newly_accepted: bool,
 }
 
 impl KpMaintenanceOutcome {
@@ -488,9 +485,9 @@ impl KpMaintenanceOutcome {
             relays_healed: 0,
             relay_errors: 0,
             expired_init_key_purged: false,
-            retired_malformed_slot: false,
             published_current: false,
             clock_rejected: None,
+            newly_accepted: false,
         }
     }
 
@@ -538,7 +535,8 @@ impl KpMaintenanceOutcome {
 
     /// The outcome of a tick that read `answers` (one per own relay) with
     /// the device at `before`, and left it at `after`, but for the clock's
-    /// word ([`Self::with_clocks`]), which neither says. Pure.
+    /// word ([`Self::with_clocks`]) and [`Self::newly_accepted`], which
+    /// neither says. Pure.
     #[must_use]
     pub fn of_tick(
         answers: &[RelayFetchOutcome],
@@ -576,11 +574,11 @@ impl KpMaintenanceOutcome {
                 .filter(|answer| answer.responded && !answer.drained)
                 .count(),
             expired_init_key_purged: current_is_held == Some(false),
-            retired_malformed_slot: false,
             published_current: current_is_held == Some(true)
                 && !after.accepted.is_empty()
                 && (relays_healed > 0 || canonical_on_relays > 0),
             clock_rejected: None,
+            newly_accepted: false,
         }
     }
 }
@@ -1098,7 +1096,7 @@ pub(crate) mod tests {
         assert_eq!(o.relays_targeted, 2);
         assert_eq!(o.relays_healed, 0);
         assert!(!o.expired_init_key_purged);
-        assert!(!o.retired_malformed_slot);
+        assert!(!o.newly_accepted);
     }
 
     #[test]
