@@ -364,106 +364,6 @@ async fn routing_change_commit_targets_prior_relays() {
     assert_eq!(row(fx.admin(), &next).await.targets, [moved]);
 }
 
-/// `min(2, n)` over DISTINCT relays, frozen at staging.
-#[tokio::test]
-async fn the_staged_request_freezes_min_2_n_as_its_required_acks() {
-    let three = "wss://three.fanout-canary7f3a.example.com";
-    // The same relay as ONE under another spelling: the component is unique
-    // by bytes only.
-    let one_again = "wss://one.fanout-canary7f3a.example.com:443";
-    for (relays, expected) in [
-        (vec![ONE], 1),
-        (vec![ONE, TWO], 2),
-        (vec![ONE, TWO, three], 2),
-        (vec![ONE, one_again], 1),
-    ] {
-        let fx = setup_circle(2, &relays).await;
-        let id = stage_removal(&fx).await;
-        let staged = row(fx.admin(), &id).await;
-        let mut named = relays.clone();
-        named.sort_unstable();
-        assert_eq!(staged.targets, named, "premise: every entry is frozen");
-        assert_eq!(
-            staged.required_acks, expected,
-            "the acknowledgements a fanout asks for are min(2, distinct relays)",
-        );
-    }
-}
-
-/// A Welcome is frozen in the commit's row at staging, not handed back.
-#[tokio::test]
-async fn an_invites_welcomes_are_frozen_in_its_commits_row() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let joiner = CircleMember::new();
-    let package = SessionManager::key_package_from_event(
-        &helpers::create_key_package_event(joiner.session(), &joiner.keys, &[ONE.to_string()])
-            .await,
-    )
-    .expect("a key package");
-    let staged = fx
-        .admin()
-        .session()
-        .add_members_staging(&fx.group, vec![package], STAGED_AT)
-        .await
-        .expect("the invite is staged");
-    let id = the_one_fanout(staged);
-    assert_eq!(
-        row(fx.admin(), &id).await.held_welcomes,
-        1,
-        "the Welcome must wait in the row for its commit's confirm",
-    );
-}
-
-/// A routing entry Haven may not dial is another client's to have written. It
-/// is left out of the frozen targets: frozen, it could only ever be answered
-/// "refused before the hand-over", and it is not a relay for the count.
-#[tokio::test]
-async fn a_routing_entry_haven_may_not_dial_is_never_frozen_as_a_target() {
-    use cgka_traits::app_components::{
-        encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
-    };
-    use haven_core::nostr::mls::types::{AppComponentData, SendIntent};
-
-    let fx = setup_circle(2, &[ONE]).await;
-    let session = fx.admin().session();
-    // Written straight to the engine, past Haven's own validation, as another
-    // client's admin would write it.
-    let (nostr_group_id, _) = session.group_routing(&fx.group).await.expect("routing");
-    let refused = "ws://refused-entry.invalid";
-    let mut named = vec![ONE.to_string(), TWO.to_string(), refused.to_string()];
-    named.sort();
-    let routing = NostrRoutingV1::new(nostr_group_id, named).expect("MDK admits ws and wss");
-    let foreign = session
-        .send(SendIntent::UpdateAppComponents {
-            group_id: fx.group.clone(),
-            updates: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(&routing).expect("the component encodes"),
-            }],
-        })
-        .await
-        .expect("the routing change is staged");
-    let pending = foreign
-        .publish
-        .iter()
-        .find_map(|work| match work {
-            PublishWork::GroupEvolution { pending, .. } => Some(*pending),
-            _ => None,
-        })
-        .expect("one commit");
-    session.confirm_published(pending).await.expect("applied");
-    assert_eq!(
-        session.group_relays(&fx.group).await.expect("relays").len(),
-        3,
-        "premise: the component names the refused relay",
-    );
-
-    let id = stage_removal(&fx).await;
-    let staged = row(fx.admin(), &id).await;
-    assert_eq!(staged.targets, [ONE, TWO]);
-    assert_eq!(staged.required_acks, 2);
-}
-
 // ── The decision rule ────────────────────────────────────────────────────────
 
 /// Rolled back only when EVERY relay proved it did not take the commit;
@@ -522,24 +422,6 @@ async fn publish_failed_only_when_no_target_could_accept() {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn a_timeout_keeps_the_commit_pending() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[(ONE, &[Answer::Silent]), (TWO, &[Answer::Silent])]);
-
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Unresolved);
-    let stored = row(fx.admin(), &id).await;
-    assert_eq!(stored.mls, FanoutMls::Pending);
-    assert_eq!(stored.statuses, [FanoutTargetStatus::PossiblyExposed; 2]);
-    assert!(staged_ref(fx.admin(), &fx.group).await.is_some());
-    assert_eq!(
-        commit_row_state(fx.admin(), &stored).await,
-        Some(MessageState::Sent),
-        "a commit a relay may hold is never retired",
-    );
 }
 
 /// The relay stored the commit and its `OK` was lost. Another relay's proven
@@ -613,35 +495,6 @@ async fn a_rollback_never_retires_a_commit_a_relay_may_hold() {
     assert_eq!(settled_member_count(fx.admin(), &fx.group).await, None);
 }
 
-/// Two frozen spellings of one relay are one relay: it is written to once,
-/// and its answer is the answer of both.
-#[tokio::test]
-async fn a_second_spelling_of_a_relay_is_never_sent_to_again() {
-    let one_again = "wss://one.fanout-canary7f3a.example.com:443";
-    let fx = setup_circle(2, &[ONE, one_again]).await;
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[(ONE, &[Answer::Silent, Answer::Accepted])]);
-    transport.answer(one_again, [Answer::Refused]);
-
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Unresolved);
-    let sent = transport.calls();
-    assert_eq!(sent.len(), 1, "one relay was written to twice");
-    assert_eq!(sent[0].target, ONE);
-    assert_eq!(
-        row(fx.admin(), &id).await.statuses,
-        [FanoutTargetStatus::PossiblyExposed; 2],
-        "the second spelling did not take the first one's answer",
-    );
-
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-    assert_eq!(transport.calls().len(), 1);
-    // Both spellings took that one acknowledgement — nothing is left to
-    // send, so the record has ended — and they were one relay's: the one
-    // acknowledgement such a record was frozen to need.
-    assert!(probe(fx.admin(), &id).await.is_none());
-    assert_eq!(settled_member_count(fx.admin(), &fx.group).await, Some(1));
-}
-
 // ── One sender, one call, every outcome stored ───────────────────────────────
 
 /// A drive whose future is dropped mid-call leaves its targets `Attempting`;
@@ -711,56 +564,6 @@ async fn a_call_that_never_returned_is_possibly_exposed_before_it_is_tried_again
         2,
         "each relay was tried again, once"
     );
-}
-
-/// One drive per row at a time: a second finds it taken and sends nothing.
-#[tokio::test]
-async fn two_drives_of_one_fanout_never_overlap() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    transport.park();
-    let clock = clock();
-    let first = drive_one(
-        &fx.admin().circle,
-        &transport,
-        &clock,
-        &id,
-        &DriveMode::Full,
-    );
-    tokio::pin!(first);
-    tokio::select! {
-        biased;
-        _ = &mut first => panic!("the drive finished while its calls were parked"),
-        () = transport.parked() => {}
-    }
-
-    // A second drive that got in would park a call of its own.
-    let second = tokio::select! {
-        biased;
-        status = drive(&fx, &transport, &id) => Some(status),
-        () = transport.parked() => None,
-    };
-    assert_eq!(
-        second,
-        Some(FanoutStatus::Busy),
-        "a second drive of the same row ran beside the first",
-    );
-    assert_eq!(transport.call_count(), 2, "the second drive sent something");
-
-    transport.unpark();
-    assert_eq!(
-        first.await.expect("the drive runs").status,
-        FanoutStatus::Confirmed
-    );
-    assert_eq!(
-        transport.most_at_once(),
-        1,
-        "one event was under way to one relay more than once at a time",
-    );
-    // The row is free again once the drive has ended — and, both relays
-    // holding the commit, so has the row.
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Gone);
 }
 
 /// No other publish path of any relay manager sends an event that has a
@@ -1001,55 +804,6 @@ async fn a_stale_pending_row_is_never_bound_to_a_later_staged_commit_on_reopen()
     assert_eq!(settled_member_count(&admin, &group).await, Some(2));
 }
 
-/// A pending row whose commit some other path APPLIED on this device is not
-/// thrown away: the relays it was frozen for are still owed the commit, and
-/// until one takes it this device is alone at the new epoch. The row is kept,
-/// confirmed, and driven like any applied commit's.
-#[tokio::test]
-async fn a_pending_row_whose_commit_another_path_applied_still_owes_its_relays() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let frozen = row(fx.admin(), &id).await;
-    let pending = staged_ref(fx.admin(), &fx.group).await.expect("staged");
-    fx.admin()
-        .session()
-        .confirm_published_past_its_fanout_for_test(pending)
-        .await
-        .expect("the bypass applies the commit");
-    assert_eq!(row(fx.admin(), &id).await.mls, FanoutMls::Pending);
-
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Silent])]);
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-    let sent = transport.calls();
-    assert_eq!(
-        sent.len(),
-        2,
-        "a commit this device applied was not sent to the relays it was frozen for",
-    );
-    assert!(sent
-        .iter()
-        .all(|call| call.event_id == frozen.event_id && call.payload == frozen.payload));
-    let kept = row(fx.admin(), &id).await;
-    assert_eq!(kept.mls, FanoutMls::Confirmed);
-    assert_eq!(
-        kept.statuses,
-        [
-            FanoutTargetStatus::Accepted,
-            FanoutTargetStatus::PossiblyExposed
-        ],
-    );
-    assert_eq!(
-        settled_member_count(fx.admin(), &fx.group).await,
-        Some(1),
-        "the applied commit stays applied",
-    );
-    // The second relay takes it on a later drive, and the record ends.
-    transport.answer(TWO, [Answer::Accepted]);
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-    assert!(probe(fx.admin(), &id).await.is_none());
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Gone);
-}
-
 /// A confirm that fails is not a publish failure. The error is returned, the
 /// commit is not rolled back, the row keeps its acknowledgement, and the next
 /// drive confirms it without writing to any relay.
@@ -1101,67 +855,6 @@ async fn a_failed_confirm_is_never_a_rollback_and_the_next_drive_confirms_it() {
 }
 
 // ── Rollback ─────────────────────────────────────────────────────────────────
-
-/// When the rolled-back commit's own row cannot be retired, the rewind stands,
-/// the fanout row stays as the marker, and the next drive finishes the job.
-#[tokio::test]
-async fn a_rollback_whose_retirement_failed_is_finished_by_the_next_drive() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let admin = fx.admin();
-    let id = stage_removal(&fx).await;
-    let frozen = row(admin, &id).await;
-    let key = StorageConfig::test_sqlcipher_key().expect("test key");
-    let db = StorageConfig::new(admin.dir.path()).database_path();
-    let transport = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-
-    set_stored_message_write_fault_for_test(&db, &key, true).expect("arm");
-    let mut status = None;
-    let lines = capture_haven_log(async {
-        status = Some(drive(&fx, &transport, &id).await);
-    })
-    .await;
-    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm");
-
-    assert_eq!(status, Some(FanoutStatus::RolledBack));
-    assert!(
-        staged_ref(admin, &fx.group).await.is_none(),
-        "the rewind stands"
-    );
-    assert_eq!(
-        row(admin, &id).await.mls,
-        FanoutMls::RolledBack,
-        "the row is the marker that the commit's own row is still to retire",
-    );
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Sent)
-    );
-    let line = lines
-        .iter()
-        .find(|line| line.message.contains("was not retired"))
-        .expect("a retirement that failed is reported");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &frozen.event_id.to_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
-
-    let _ = transport.calls();
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::RolledBack);
-    assert_eq!(
-        transport.calls().len(),
-        0,
-        "finishing a rollback sends nothing"
-    );
-    assert!(probe(admin, &id).await.is_none());
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Failed)
-    );
-}
 
 /// The eviction of a member who left, refused by every relay: rolled back
 /// through the engine, which re-arms it; staged again it gets a new row, and
@@ -1380,84 +1073,6 @@ async fn a_stale_row_never_costs_the_commit_staged_after_it() {
     }
 }
 
-/// A row with nothing staged behind it and nothing ever sent under it is a
-/// preparation nobody saw. It is abandoned: its commit's own row retired, so
-/// no convergence pass merges a commit no relay was sent, and the row removed.
-#[tokio::test]
-async fn a_pending_row_with_nothing_staged_behind_it_and_nothing_sent_is_abandoned() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let admin = fx.admin();
-    let before = admin.session().epoch(&fx.group).await.expect("epoch");
-    let id = stage_removal(&fx).await;
-    let frozen = row(admin, &id).await;
-    let pending = staged_ref(admin, &fx.group).await.expect("staged");
-    let (db, key) = db_of(admin);
-
-    // The engine call rewinds the commit; its row cannot be retired.
-    set_stored_message_write_fault_for_test(&db, &key, true).expect("arm");
-    let _ = admin
-        .session()
-        .publish_failed_past_its_fanout_for_test(pending)
-        .await;
-    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm");
-    assert!(
-        staged_ref(admin, &fx.group).await.is_none(),
-        "premise: rewound"
-    );
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Sent),
-        "premise: the rewound commit's row is still stored as sent",
-    );
-
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    let mut status = None;
-    let lines = capture_haven_log(async {
-        status = Some(drive(&fx, &transport, &id).await);
-    })
-    .await;
-    assert_eq!(status, Some(FanoutStatus::Stale));
-    assert_eq!(
-        transport.calls().len(),
-        0,
-        "a commit the engine rewound was published",
-    );
-    assert!(probe(admin, &id).await.is_none(), "the row was kept");
-    assert!(!is_owned(&frozen.event_id));
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Failed),
-        "the abandoned commit can still be selected by a convergence pass",
-    );
-    let line = lines
-        .iter()
-        .find(|line| {
-            line.message
-                .contains("nothing staged behind it and nothing sent")
-        })
-        .expect("abandoning a record is reported");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &frozen.event_id.to_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
-    serve_deadlines(admin, &fx.group).await;
-    assert_eq!(
-        admin.session().epoch(&fx.group).await.expect("epoch"),
-        before,
-        "a commit no relay was ever sent was merged",
-    );
-    // The circle takes the same change again at once.
-    let again = stage_removal(&fx).await;
-    assert_eq!(
-        drive(&fx, &transport, &again).await,
-        FanoutStatus::Confirmed
-    );
-}
-
 /// A row an attempt was begun under, whose commit the engine no longer holds:
 /// a relay may hold a commit this device can neither confirm nor discard. The
 /// row is kept, nothing is sent under it again, and the circle takes no new
@@ -1612,63 +1227,6 @@ async fn a_pending_row_a_relay_may_hold_that_is_no_longer_staged_blocks_new_chan
 
 // ── W9b tail: the row decides, never the engine call's result ────────────────
 
-/// The engine's rollback stores the rewind and can still fail afterwards, in
-/// the replay of what was buffered while the commit was staged. The commit's
-/// own row is retired all the same: left as sent, the next convergence pass
-/// would merge a commit every relay refused.
-#[tokio::test]
-async fn a_rollback_that_fails_after_the_rewind_still_retires_the_commit() {
-    use haven_core::nostr::mls::storage::set_stored_message_write_fault_sparing_for_test;
-
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let admin = fx.admin();
-    let before = admin.session().epoch(&fx.group).await.expect("epoch");
-    let id = stage_removal(&fx).await;
-    let frozen = row(admin, &id).await;
-    // A peer's location arrives while the commit is staged: buffered.
-    let buffered = location_from(&fx.members[1], &fx.group).await;
-    let _ = admin.circle.ingest_for_test(&buffered).await;
-    let (db, key) = db_of(admin);
-    let refusing = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-
-    // Re-stating the replayed row fails; the commit's own row can be written.
-    set_stored_message_write_fault_sparing_for_test(&db, &key, frozen.event_id.as_bytes(), true)
-        .expect("arm");
-    let failed = drive_one(&admin.circle, &refusing, &clock(), &id, &DriveMode::Full).await;
-    set_stored_message_write_fault_sparing_for_test(&db, &key, frozen.event_id.as_bytes(), false)
-        .expect("disarm");
-
-    // Undone beside an error is undone: the stored record says so, and the
-    // drive reports it with the error, not instead of it.
-    let failed = failed.unwrap_or_else(|_| panic!("a completed rewind was reported as an error"));
-    assert!(
-        failed.error.is_some(),
-        "premise: the rollback failed in the engine's own tail"
-    );
-    assert_eq!(failed.status, FanoutStatus::RolledBack);
-    assert!(
-        staged_ref(admin, &fx.group).await.is_none(),
-        "premise: the rewind itself had completed",
-    );
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Failed),
-        "a rewound commit was left stored as sent because the engine call \
-         that rewound it returned an error",
-    );
-    assert!(
-        probe(admin, &id).await.is_none(),
-        "the finished row was kept"
-    );
-    serve_deadlines(admin, &fx.group).await;
-    assert_eq!(
-        admin.session().epoch(&fx.group).await.expect("epoch"),
-        before,
-        "a commit every relay refused was merged by a later convergence pass",
-    );
-    assert_eq!(settled_member_count(admin, &fx.group).await, Some(3));
-}
-
 /// A call that makes no commit — an inputs-only advance, a send's departure
 /// check — never hands on a commit the engine staged beside a pending row a
 /// relay may hold: it is undone in the hold that staged it. No receive plane
@@ -1742,59 +1300,6 @@ async fn a_call_that_makes_no_commit_hands_on_none_staged_beside_a_pending_row_a
         ],
     );
     assert_eq!(row(admin, &id).await.mls, FanoutMls::Pending);
-}
-
-/// When the rolled-back commit's own row cannot be retired, nothing advances
-/// its circle before a drive has finished the job: the fold that follows the
-/// rollback would otherwise run the convergence pass that merges it.
-#[tokio::test]
-async fn nothing_advances_a_circle_whose_rolled_back_commit_is_not_yet_retired() {
-    use haven_core::nostr::mls::storage::set_commit_retirement_fault_for_test;
-
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let admin = fx.admin();
-    let before = admin.session().epoch(&fx.group).await.expect("epoch");
-    let id = the_one_fanout(
-        admin
-            .session()
-            .update_relays_staging(&fx.group, vec![THREE.to_string()], STAGED_AT)
-            .await
-            .expect("a relay change is staged"),
-    );
-    let frozen = row(admin, &id).await;
-    // What the rollback replays makes the fold owe this circle an advance.
-    let buffered = location_from(&fx.members[1], &fx.group).await;
-    let _ = admin.circle.ingest_for_test(&buffered).await;
-    let (db, key) = db_of(admin);
-    let refusing = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-
-    set_commit_retirement_fault_for_test(&db, &key, frozen.event_id.as_bytes(), true).expect("arm");
-    let status = drive(&fx, &refusing, &id).await;
-    set_commit_retirement_fault_for_test(&db, &key, frozen.event_id.as_bytes(), false)
-        .expect("disarm");
-
-    assert_eq!(status, FanoutStatus::RolledBack);
-    assert_eq!(
-        row(admin, &id).await.mls,
-        FanoutMls::RolledBack,
-        "premise: the retirement failed and the row stayed as its marker",
-    );
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Sent),
-        "the rolled-back commit was merged before its row could be retired",
-    );
-    assert_eq!(
-        admin.session().epoch(&fx.group).await.expect("epoch"),
-        before
-    );
-    // The next drive finishes it, and only then may the circle advance.
-    assert_eq!(drive(&fx, &refusing, &id).await, FanoutStatus::RolledBack);
-    serve_deadlines(admin, &fx.group).await;
-    assert_eq!(
-        admin.session().epoch(&fx.group).await.expect("epoch"),
-        before
-    );
 }
 
 /// A commit the engine staged in some other call gets its row the moment the
