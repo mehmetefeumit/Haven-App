@@ -325,6 +325,24 @@ void main() {
     });
   }
 
+  test('an outcome that wraps one, at any depth, counts as one', () {
+    final unit = parseString(
+      content:
+          '''
+${File('lib/src/rust/api.dart').readAsStringSync()}
+class WrappedFfi { final ResumeOutcomeFfi drive; }
+class ListedFfi { final List<WrappedFfi>? drives; }
+abstract class Later { Future<ListedFfi> wrappedDriven(); }
+''',
+      throwIfDiagnostics: false,
+    ).unit;
+    final carriers = _carriers(unit);
+    expect(carriers, containsAll(['WrappedFfi', 'ListedFfi']));
+    final answering = _Answering(carriers);
+    unit.accept(answering);
+    expect(answering.entries, contains('wrappedDriven'));
+  });
+
   test('every bridge entry whose outcome says a relay took a change is one '
       'heard here, and the live plane is the one other source', () {
     final unit = parseString(
@@ -666,15 +684,31 @@ void main() {
   });
 }
 
-/// The classes of [unit] that have a `changeNewlyAccepted` of their own.
+/// The classes of [unit] that have a `changeNewlyAccepted`, or a field that
+/// holds one of them, at any depth.
 Set<String> _carriers(CompilationUnit unit) {
   final fields = _FlagFields();
   unit.accept(fields);
-  return fields.classes;
+  final carriers = {...fields.classes};
+  int before;
+  do {
+    before = carriers.length;
+    for (final MapEntry(key: name, value: types) in fields.types.entries) {
+      if (types.any((t) => _names(t, carriers))) carriers.add(name);
+    }
+  } while (carriers.length > before);
+  return carriers;
 }
 
+/// Whether the type written [source] names one of [types], bare or inside
+/// another type.
+bool _names(String source, Set<String> types) =>
+    types.any((t) => RegExp('\\b$t\\b').hasMatch(source));
+
+/// Every class that declares the flag, and the field types of every class.
 class _FlagFields extends RecursiveAstVisitor<void> {
   final Set<String> classes = {};
+  final Map<String, List<String>> types = {};
   String? _class;
 
   @override
@@ -685,6 +719,8 @@ class _FlagFields extends RecursiveAstVisitor<void> {
 
   @override
   void visitFieldDeclaration(FieldDeclaration node) {
+    final type = node.fields.type;
+    if (type != null) (types[_class!] ??= []).add(type.toSource());
     if (node.fields.variables.any(
       (v) => v.name.lexeme == 'changeNewlyAccepted',
     )) {
@@ -701,11 +737,7 @@ class _Answering extends RecursiveAstVisitor<void> {
   final Set<String> entries = {};
 
   void _note(TypeAnnotation? type, String name) {
-    if (types.any(
-      (t) => type?.toSource().contains(RegExp('\\b$t\\b')) ?? false,
-    )) {
-      entries.add(name);
-    }
+    if (type != null && _names(type.toSource(), types)) entries.add(name);
   }
 
   @override
