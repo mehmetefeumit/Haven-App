@@ -1,15 +1,14 @@
 //! One relay that holds no key forges events on every plane the publish client
 //! reads, and none of them is acted on.
 //!
-//! The relay pool skips verification for an event whose claimed id it has
-//! verified before, so a relay first shows the client some validly signed event
-//! under a subscription nobody opened (the prime) and then answers the real
-//! `REQ` with anything it likes under that id. Two shapes cover what it can
-//! forge: an event "by" any account, built over an event the relay signed
-//! itself ([`forged_as`]), and a rewrite of a genuine event under the genuine
-//! id ([`rewritten`]). Every test below was red before Haven verified each
-//! relay event itself (`relay::verified`); group messages and the live-sync planes
-//! have their own tests in `forged_group_event_e2e.rs`.
+//! An event under an id the pool has verified before is the hardest to refuse,
+//! so a relay first shows the client some validly signed event under a
+//! subscription nobody opened (the prime) and then answers the real `REQ` with
+//! anything it likes under that id. Two shapes cover what it can forge: an event
+//! "by" any account, built over an event the relay signed itself ([`forged_as`]),
+//! and a rewrite of a genuine event under the genuine id ([`rewritten`]). Haven
+//! verifies each relay event itself (`relay::verified`); group messages and the
+//! live-sync planes have their own tests in `forged_group_event_e2e.rs`.
 //!
 //! No test waits on time: every fetch ends on the scripted relay's `EOSE`.
 
@@ -19,27 +18,27 @@ use std::sync::{Arc, OnceLock};
 use haven_core::circle::{
     default_relays, set_default_relays_for_test, CircleManager, ProfileSyncOutcome,
 };
-use haven_core::nostr::mls::SessionManager;
 use haven_core::profile::{
     fetch_profiles_assigned, profile_relay_pool_default, read_own_profile_on_relays,
     set_profile_relays_for_test, CachedProfile, OwnProfileOnRelays, PendingEdits, ProfileMetadata,
     ProfileRelaySalt, ProfileState,
 };
-use haven_core::relay::maintenance::{
-    build_kp_maintenance_events, names_configured_list, probe_verdict, Probed,
-};
+use haven_core::relay::maintenance::{names_configured_list, probe_verdict, Probed};
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{
     discovery_relays, normalize_relay_url, set_discovery_relays_for_test, RelayManager,
 };
 use nostr::prelude::{
-    Event, EventBuilder, Filter, Keys, Kind, Metadata, PublicKey, Tag, Timestamp,
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Metadata, PublicKey, Signature,
+    Tag, Timestamp,
 };
-use nostr::secp256k1::schnorr::Signature;
 use tempfile::TempDir;
 
 mod helpers;
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log, create_key_package_event,
+    haven_core_lines,
+};
 
 /// Injected profile clock (Unix seconds).
 const NOW: i64 = 1_800_000_000;
@@ -48,7 +47,7 @@ fn signed(keys: &Keys, kind: Kind, content: &str, tags: Vec<Tag>, at: u64) -> Ev
     EventBuilder::new(kind, content)
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -69,7 +68,7 @@ fn forged_as(
         kind,
         tags,
         content,
-        Signature::from_slice(&[7; 64]).expect("any 64 bytes parse as a signature"),
+        Signature::from_byte_array([7; 64]),
     );
     (prime, forged)
 }
@@ -373,17 +372,8 @@ async fn a_forgery_under_the_genuine_lists_id_does_not_cost_the_genuine_list() {
 
 async fn minted_key_package(owner: &Keys) -> Event {
     let dir = TempDir::new().expect("temp dir");
-    let session = SessionManager::new_unencrypted(dir.path(), owner).expect("session");
-    build_kp_maintenance_events(
-        &session,
-        owner,
-        &["wss://own.example.com".to_owned()],
-        None,
-        None,
-    )
-    .await
-    .expect("mint a key package")
-    .event
+    let circle = CircleManager::new_unencrypted(dir.path(), owner).expect("manager opens");
+    create_key_package_event(circle.host(), owner, &["wss://own.example.com".to_owned()]).await
 }
 
 /// A superseded package is genuine content, so re-wrapping it as the newest
