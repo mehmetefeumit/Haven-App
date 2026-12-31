@@ -1289,7 +1289,7 @@ pub mod tests {
     fn a_fix(sender: &Party) -> Vec<u8> {
         MarmotAppEvent::new(
             sender.hex(),
-            SystemWallClock.now().0,
+            sender.host.clocks().0.now().0,
             MARMOT_APP_EVENT_KIND_CHAT,
             vec![],
             "a fix".to_owned(),

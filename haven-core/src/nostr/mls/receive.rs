@@ -2682,7 +2682,7 @@ mod tests {
         let before = relay.published().len();
         let payload = MarmotAppEvent::new(
             party.hex(),
-            SystemWallClock.now().0,
+            party.host.clocks().0.now().0,
             u64::from(KIND_LOCATION_UPDATE),
             vec![],
             "{}".to_owned(),
@@ -4688,7 +4688,7 @@ mod tests {
         relay.on_publish(|_| crate::relay::scripted_relay::Verdict::HangUp);
         let payload = MarmotAppEvent::new(
             bob.hex(),
-            SystemWallClock.now().0,
+            bob.host.clocks().0.now().0,
             u64::from(KIND_LOCATION_UPDATE),
             vec![],
             "{}".to_owned(),

@@ -3493,7 +3493,7 @@ mod tests {
     fn a_fix_reading(sender: &Party, content: &str) -> Vec<u8> {
         MarmotAppEvent::new(
             sender.hex(),
-            cgka_traits::WallClock::now(&SystemWallClock).0,
+            sender.host.clocks().0.now().0,
             MARMOT_APP_EVENT_KIND_CHAT,
             vec![],
             content.to_owned(),
