@@ -14459,21 +14459,45 @@ mod maintenance_real_ffi_tests {
         })
     }
 
+    /// A throwaway client of the test's own on `relays`, connecting.
+    ///
+    /// Never the publish pool — so the bare `add_relay` below (which would OR
+    /// `PING` back onto a pooled relay) is harmless here and carries the marker
+    /// `check_engine_client_options.sh` allowlists it by.
+    async fn witness_on(relays: &[&str]) -> nostr_sdk::prelude::Client {
+        let client = nostr_sdk::prelude::Client::builder().build(); // test witness
+        for relay in relays {
+            client.add_relay(*relay).await.expect("add relay"); // e2e helper
+        }
+        client.connect().await;
+        client
+    }
+
+    /// Puts `event` on every relay of `relays` as an outsider would who read
+    /// it off one of them: on a client of the test's own, since no product
+    /// entry sends an event the runtime holds a record of (Security Rule 13).
+    pub(super) async fn copy_to_every(event: &nostr::prelude::Event, relays: &[&str]) {
+        let client = witness_on(relays).await;
+        let longest = Duration::from_mins(1);
+        client.connect().and_wait(longest).await;
+        let sent = client
+            .send_event(event)
+            .to(relays.iter().copied())
+            .ok_timeout(longest)
+            .await
+            .expect("the copy is sent");
+        client.shutdown().await;
+        assert_eq!(sent.success.len(), relays.len(), "every relay takes it");
+    }
+
     /// Fetches every event of `kind` authored by `author` from a single relay,
     /// via a bare publisher client (mirrors the mirror test's `fetch_by_kind`).
-    ///
-    /// Its own throwaway client, never the publish pool — so the bare
-    /// `add_relay` below (which would OR `PING` back onto a pooled relay) is
-    /// harmless here and carries the marker `check_engine_client_options.sh`
-    /// allowlists it by.
     pub(super) async fn fetch_by_kind(
         author: nostr::prelude::PublicKey,
         kind: Kind,
         relay: &str,
     ) -> Vec<nostr::prelude::Event> {
-        let client = nostr_sdk::prelude::Client::builder().build(); // test witness
-        client.add_relay(relay).await.expect("add relay"); // e2e helper
-        client.connect().await;
+        let client = witness_on(&[relay]).await;
         let filter = nostr::prelude::Filter::new()
             .kind(kind)
             .author(author)
