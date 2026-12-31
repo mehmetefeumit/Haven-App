@@ -51,11 +51,13 @@ final circlesProvider = FutureProvider<List<Circle>>((ref) async {
     // Awaited, so the list and the selection restored over it reach the
     // screen together.
     if (current) {
-      // With no circle left no location is sent, so none could end it.
+      // With no circle left nothing is sent to one, so nothing could end a
+      // complaint about it. A circle whose leave is still owed is listed until
+      // the leave ends (its row goes with it), so that one's complaint stands.
       if (circles.isEmpty) {
-        ref
-            .read(clockSkewDetectorProvider)
-            .withdrawComplaint(ClockedSend.location);
+        ref.read(clockSkewDetectorProvider)
+          ..withdrawComplaint(ClockedSend.location)
+          ..withdrawComplaint(ClockedSend.change);
       }
       await ref.read(circleSelectionControllerProvider).restoreOver(circles);
     }

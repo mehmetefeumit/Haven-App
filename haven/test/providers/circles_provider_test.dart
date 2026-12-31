@@ -81,6 +81,27 @@ void main() {
       expect(detector.complaintAbout(ClockedSend.keyPackage), isNotNull);
     });
 
+    test('a complaint about the time on a change stands while a leave is '
+        'owed, and goes when the last leave ends', () async {
+      // The core lists a circle until its leave ends, and deletes its row
+      // with it.
+      final circles = [TestCircleFactory.createCircle()];
+      final container = containerOver(MockCircleService(circles: circles));
+      final detector = container.read(clockSkewDetectorProvider)
+        ..recordRelayRejection(
+          ClockedSend.change,
+          DeviceClockComplaintFfi.ahead,
+        );
+
+      await container.read(circlesProvider.future);
+      expect(detector.complaintAbout(ClockedSend.change), isNotNull);
+
+      circles.clear();
+      container.invalidate(circlesProvider);
+      await container.read(circlesProvider.future);
+      expect(detector.complaintAbout(ClockedSend.change), isNull);
+    });
+
     for (final (left, service) in [
       (
         'a circle is left',
