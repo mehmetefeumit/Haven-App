@@ -2069,7 +2069,8 @@ mod mls_dependent_tests {
                 _ => None,
             })
             .expect("the removal gives a remaining member the post-removal location");
-        assert!(*read.0 == c.alice_keys.public_key().to_hex());
+        let from_alice = *read.0 == c.alice_keys.public_key().to_hex();
+        assert!(from_alice, "the location is another sender's");
         let decoded = haven_core::location::LocationMessage::from_string(read.1).expect("parse");
         assert!((decoded.latitude - 41.0).abs() < 1e-9);
         assert!((decoded.longitude + 71.0).abs() < 1e-9);
