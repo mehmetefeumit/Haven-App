@@ -5947,22 +5947,9 @@ pub mod tests {
             assert!(queue(&alice, &group).is_empty(), "not made");
             // The queued change is kept no more; a made removal is, by its
             // commit, while MDK can still withdraw it.
-            let withdrawable: Vec<_> = alice
-                .host
-                .store()
-                .list_own_commit_intents(Some(&group))
-                .unwrap_or_else(|_| panic!("the intents are read"))
-                .into_iter()
-                .filter(|own| matches!(own.intent, SendIntent::RemoveMembers { .. }))
-                .map(|own| (own.commit_id, vec![bob.id()]))
-                .collect();
+            let withdrawable = withdrawable_removals(&alice, &group);
             assert_eq!(withdrawable.len(), usize::from(!inviting));
-            assert!(notes
-                .asked_changes(&group)
-                .expect("read")
-                .into_iter()
-                .map(|kept| (kept.asked, kept.removes))
-                .eq(withdrawable));
+            assert!(notes.asked_changes(&group).expect("read") == withdrawable);
             assert!(!told(&alice, &group).await);
             assert_eq!(relay.published().len(), sent + 1);
             assert_eq!(lists(&alice, &group, &bob), inviting);
@@ -5987,6 +5974,24 @@ pub mod tests {
                 delivers(&alice, &carol, &relay, &group).await;
             }
         }
+    }
+
+    /// The circle's removals MDK keeps the intent of, each by its commit.
+    fn withdrawable_removals(party: &Party, group: &GroupId) -> Vec<AskedChange> {
+        party
+            .host
+            .store()
+            .list_own_commit_intents(Some(group))
+            .unwrap_or_else(|_| panic!("the intents are read"))
+            .into_iter()
+            .filter_map(|own| match own.intent {
+                SendIntent::RemoveMembers { members, .. } => Some(AskedChange {
+                    asked: own.commit_id,
+                    removes: members,
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Where the newest Welcome to each invitee of the circle stands.
