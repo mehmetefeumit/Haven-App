@@ -1,2048 +1,1732 @@
-//! The durable fanout driver in one process (Security Rule 13).
+//! How a circle's commit leaves this device, and what decides it (Security
+//! Rule 13).
 //!
-//! A commit staged in staging mode gets its durable MDK fanout row inside the
-//! session-lock hold that staged it; [`drive_one`] sends the frozen event,
-//! confirms on the first relay acknowledgement and never before, and rolls
-//! back only when every relay proved it did not take the commit and none was
-//! ever possibly exposed. No path but the driver resolves such a commit or
-//! sends its event.
-//!
-//! Real MDK engines over `SQLCipher` stores; the transport is scripted
-//! ([`ScriptedFanout`]) and sends nothing, so no relay is ever dialled. The
-//! only real time paid is the engine's own announced deadline in the tests
-//! that need a received proposal or commit applied
-//! (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK).
+//! MDK's runtime records a commit before any byte of it can leave, sends the
+//! recorded event through Haven's transport, applies it on the first relay
+//! acknowledgement and undoes it only when no relay can hold it. Every test
+//! drives the calls the app makes, over real stores and loopback relays whose
+//! answers it scripts; time passes on the members' injected clocks.
 
 mod helpers;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
+use cgka_traits::app_components::{
+    encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
+};
+use cgka_traits::OutboundFanoutStorage;
+use cgka_traits::{FanoutMlsState, OutboundFanout};
+use haven_core::circle::{MemberKeyPackage, CIRCLES_DB_FILENAME};
+use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::{
-    set_engine_write_fault_for_test, set_stored_message_write_fault_for_test, EngineWrite,
+    set_engine_write_fault_for_test, set_epoch_anchor_write_fault_for_test, EngineWrite,
 };
 use haven_core::nostr::mls::types::{
-    ConvergedRoster, EpochState, FanoutId, FanoutMls, FanoutProbe, FanoutTargetStatus, GroupId,
-    MessageId, MessageState, PendingStateRef, PublishWork, ScreenedIngest, Staged,
+    AppComponentData, GroupId, LocationMessageResult, MessageState, SendIntent,
 };
-use haven_core::nostr::mls::{SessionManager, StorageConfig};
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::UnrecordedPublisher as _;
-use haven_core::relay::fanout::{
-    disown_for_test, drive_one, is_owned, DriveMode, FanoutClock, FanoutStatus, LocationSeal,
-    SendHeld,
+use haven_core::nostr::mls::ChangeNote;
+use haven_core::relay::fanout::{EvolutionStatus, LocationSeal, SendHeld};
+use haven_core::relay::runtime_transport::DriveMode;
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::{
+    set_discovery_relays_for_test, RelayError, RelayManager, OFFER_ACK_TIMEOUT,
 };
-use haven_core::relay::{RelayError, RelayManager, OFFER_ACK_TIMEOUT};
-use helpers::{assert_no_needles, capture_haven_log, setup_circle, CircleFixture, CircleMember};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Kind, Tag};
+use storage_sqlite::SqliteAccountStorage;
+use tokio::sync::watch;
 
-const JOINER_INBOX: &str = "wss://joiner-inbox.example.com";
-const ONE: &str = "wss://one.fanout-canary7f3a.example.com";
-const TWO: &str = "wss://two.fanout-canary7f3a.example.com";
-const THREE: &str = "wss://three.fanout-canary7f3a.example.com";
+use helpers::drive::{
+    epoch, eviction_due_in, finishes, has_fix, leave_of, make_a_departure_due, ngid, reads,
+    records_of, roster, sealed_by, settle, staged, takes_in, HOUR_MS, MINUTE_MS,
+};
+use helpers::removals::held;
+use helpers::stranded::{co_admin, mls_db, parks, split, state_of};
+use helpers::{
+    assert_no_needles, capture_haven_log, create_key_package_event, haven_core_lines, joins,
+    setup_circle, CircleFixture, CircleMember,
+};
 
-/// A clock a test sets.
-struct Clock(AtomicU64);
+// ── The relays ───────────────────────────────────────────────────────────────
 
-impl FanoutClock for Clock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+/// What a relay does with a commit or a proposal; a location it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// `OK true`.
+    Accepted,
+    /// `OK false`, final.
+    Refused,
+    /// `OK false`, final, and before the relay looked at the event.
+    AuthRequired,
+    /// `OK false`, for now.
+    RateLimited,
+    /// Read, and never answered: the connection ends.
+    Silent,
+    /// `OK false`, with words that classify nothing.
+    Unclear,
+    /// No connection comes about.
+    Unreachable,
+}
+
+/// A loopback relay behind a door: shut, every dial meets a closed socket.
+/// It tells every group message it was handed, whatever it answered.
+struct Relay {
+    behind: ScriptedRelay,
+    way: String,
+    open: watch::Sender<bool>,
+    handed: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Relay {
+    async fn start(answer: Answer) -> Self {
+        let relay = ScriptedRelay::start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("its address").port();
+        let behind = relay.url().trim_start_matches("ws://").to_owned();
+        let (open, opened) = watch::channel(true);
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = listener.accept().await {
+                if !*opened.borrow() {
+                    continue;
+                }
+                let (behind, mut opened) = (behind.clone(), opened.clone());
+                tokio::spawn(async move {
+                    let Ok(mut relay) = tokio::net::TcpStream::connect(behind).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut caller, &mut relay) => {}
+                        _ = opened.wait_for(|open| !open) => {}
+                    }
+                });
+            }
+        });
+        let relay = Self {
+            behind: relay,
+            way: format!("ws://127.0.0.1:{port}"),
+            open,
+            handed: Arc::default(),
+        };
+        relay.answers(answer);
+        relay
+    }
+
+    fn answers(&self, answer: Answer) {
+        let _ = self.open.send(answer != Answer::Unreachable);
+        self.decides(move |_| match answer {
+            Answer::Accepted => Verdict::Keep,
+            Answer::Refused => Verdict::Refuse("blocked: not here".to_owned()),
+            Answer::AuthRequired => Verdict::Refuse("auth-required: who is this".to_owned()),
+            Answer::RateLimited => Verdict::Refuse("rate-limited: slow down".to_owned()),
+            Answer::Unclear => Verdict::Refuse("something went wrong".to_owned()),
+            Answer::Silent | Answer::Unreachable => Verdict::HangUp,
+        });
+    }
+
+    /// Answers every commit and every proposal with `verdict`.
+    fn decides(&self, verdict: impl Fn(&Event) -> Verdict + Send + Sync + 'static) {
+        let handed = Arc::clone(&self.handed);
+        self.behind.on_publish(move |event| {
+            if event.kind != Kind::MlsGroupMessage {
+                return Verdict::Keep;
+            }
+            handed.lock().expect("the record").push(event.clone());
+            if is_a_change(event) {
+                verdict(event)
+            } else {
+                Verdict::Keep
+            }
+        });
+    }
+
+    /// The group messages it was handed since this was last asked.
+    fn taken(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.handed.lock().expect("the record"))
     }
 }
 
-const STAGED_AT: u64 = 1_700_000_000_000;
+/// The process's discovery plane, a loopback relay: a Welcome owed across a
+/// restart has its invitee's inbox looked up there, as the app does.
+static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
+    relay
+});
 
-const fn clock() -> Clock {
-    Clock(AtomicU64::new(STAGED_AT))
-}
-
-/// Stages the removal of the circle's last member in staging mode.
-async fn stage_removal(fx: &CircleFixture) -> FanoutId {
-    let last = fx.members.last().expect("a member").pubkey_hex();
-    let staged = fx
-        .admin()
-        .session()
-        .remove_members_staging(&fx.group, &[last], STAGED_AT)
-        .await
-        .expect("the removal is staged");
-    the_one_fanout(staged)
-}
-
-fn the_one_fanout(staged: Staged) -> FanoutId {
-    assert!(
-        !staged.effects.publish.iter().any(|work| matches!(
-            work,
-            PublishWork::GroupEvolution { .. } | PublishWork::AutoPublish { .. }
-        )),
-        "a staging-mode call handed a commit back as publish work",
-    );
-    let [id] = <[FanoutId; 1]>::try_from(staged.fanouts)
-        .unwrap_or_else(|_| panic!("the call staged exactly one commit"));
-    id
-}
-
-async fn probe(member: &CircleMember, id: &FanoutId) -> Option<FanoutProbe> {
-    member
-        .session()
-        .fanout_probe_for_test(id)
-        .await
-        .expect("the store is read")
-}
-
-async fn row(member: &CircleMember, id: &FanoutId) -> FanoutProbe {
-    probe(member, id).await.expect("the fanout row exists")
-}
-
-async fn staged_ref(member: &CircleMember, group: &GroupId) -> Option<PendingStateRef> {
-    match member.session().epoch_state(group).await {
-        Some(EpochState::PendingPublish(staged)) => Some(staged.pending_ref()),
-        _ => None,
+/// A circle of `size` on `relays`.
+async fn circle_on(size: usize, relays: &[&Relay]) -> CircleFixture {
+    LazyLock::force(&DISCOVERY);
+    let ways: Vec<&str> = relays.iter().map(|relay| relay.way.as_str()).collect();
+    let fx = setup_circle(size, &ways).await;
+    for relay in relays {
+        let _ = relay.taken();
     }
+    fx
 }
 
-async fn commit_row_state(member: &CircleMember, row: &FanoutProbe) -> Option<MessageState> {
-    member
-        .session()
-        .stored_message_record_for_test(&MessageId::new(row.event_id.to_bytes().to_vec()))
-        .await
-        .expect("the store is read")
-        .map(|record| record.state)
+// ── The changes ──────────────────────────────────────────────────────────────
+
+/// A change the user asks for: one that removes nobody, or a removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// The circle's last member becomes an admin.
+    Handoff,
+    /// The circle's last member is removed.
+    Removal,
 }
 
-async fn settled_member_count(member: &CircleMember, group: &GroupId) -> Option<usize> {
-    match member
-        .session()
-        .converged_member_pubkeys(group)
-        .await
-        .expect("the roster is read")
-    {
-        ConvergedRoster::Converged {
-            member_pubkeys_hex, ..
-        } => Some(member_pubkeys_hex.len()),
-        ConvergedRoster::NotConverged | ConvergedRoster::Absent => None,
+async fn asks(fx: &CircleFixture, change: Change) -> EvolutionStatus {
+    let (admin, last) = (fx.admin(), fx.members.last().expect("a member"));
+    match change {
+        Change::Handoff => {
+            admin
+                .circle
+                .admin_handoff_driven(&fx.group, &last.keys.public_key())
+                .await
+        }
+        Change::Removal => {
+            admin
+                .circle
+                .remove_members_driven(&fx.group, &[last.pubkey_hex()])
+                .await
+        }
     }
-}
-
-fn answering(answers: &[(&str, &[Answer])]) -> ScriptedFanout {
-    let transport = ScriptedFanout::default();
-    for (target, script) in answers {
-        transport.answer(target, script.iter().copied());
-    }
-    transport
-}
-
-/// A clock no relay is still waiting on: each one reads an hour after the
-/// last this test took — the longest a relay is ever left alone for — and,
-/// counted per test, stays inside the day after which a record's bound would
-/// end it.
-fn later() -> Clock {
-    thread_local! {
-        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(STAGED_AT) };
-    }
-    const HOUR_MS: u64 = 60 * 60 * 1_000;
-    Clock(AtomicU64::new(NOW.with(|now| {
-        now.set(now.get() + HOUR_MS);
-        now.get()
-    })))
-}
-
-/// One drive, at a time every relay the row still owes is due again.
-async fn drive(fx: &CircleFixture, transport: &ScriptedFanout, id: &FanoutId) -> FanoutStatus {
-    drive_one(
-        &fx.admin().circle,
-        transport,
-        &later(),
-        id,
-        &DriveMode::Full,
-    )
-    .await
-    .expect("the drive runs")
+    .expect("the change is asked for")
     .status
 }
 
-// ── Staging ──────────────────────────────────────────────────────────────────
-
-/// The record is stored before any relay is written to, and each target is
-/// stored `Attempting` before its own write.
-#[tokio::test]
-async fn fanout_record_durable_before_first_write() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-
-    let staged = row(fx.admin(), &id).await;
-    assert_eq!(staged.mls, FanoutMls::Pending);
-    assert_eq!(staged.targets, [ONE, TWO]);
-    assert_eq!(
-        staged.statuses,
-        [FanoutTargetStatus::NotAttempted; 2],
-        "nothing has been attempted, and the row already exists",
-    );
-    assert_eq!(staged.created_at_ms, STAGED_AT);
-    assert!(
-        staged_ref(fx.admin(), &fx.group).await.is_some(),
-        "premise: the engine holds the commit staged",
-    );
-
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    transport.park();
-    let clock = clock();
-    let driving = drive_one(
-        &fx.admin().circle,
-        &transport,
-        &clock,
-        &id,
-        &DriveMode::Full,
-    );
-    tokio::pin!(driving);
-    tokio::select! {
-        biased;
-        _ = &mut driving => panic!("the drive finished while its calls were parked"),
-        () = transport.parked() => {}
-    }
-    assert_eq!(
-        row(fx.admin(), &id).await.statuses,
-        [FanoutTargetStatus::Attempting; 2],
-        "a relay was written to before its target was stored as being attempted",
-    );
-    assert!(
-        staged_ref(fx.admin(), &fx.group).await.is_some(),
-        "the commit was applied before any relay answered",
-    );
-    transport.unpark();
-    assert_eq!(
-        driving.await.expect("the drive runs").status,
-        FanoutStatus::Confirmed
-    );
-    let sent = transport.calls();
-    assert_eq!(sent.len(), 2, "each relay is written to once");
-    assert!(
-        sent.iter()
-            .all(|call| call.event_id == staged.event_id && call.payload == staged.payload),
-        "what was sent is not the frozen event, byte for byte",
-    );
+/// `by` passes, and the app comes to the front.
+async fn later(member: &CircleMember, by_ms: u64) {
+    member.clocks.advance(Duration::from_millis(by_ms));
+    let drive = member.circle.drive_foreground(0).await.expect("a hold");
+    assert!(!drive.resumed.errored, "the drive was refused");
 }
 
-/// The row is written in the lock hold that stages the commit: a reader queued
-/// behind that hold never finds the commit staged without it.
-///
-/// Deterministic by the lock's fairness. The test holds the session lock, the
-/// staging call queues behind it and then the reader behind that; released,
-/// they run in that order. Were the row written in a second hold, the reader
-/// would be served between the two and see the commit with no row.
-#[tokio::test(flavor = "current_thread")]
-async fn a_commit_is_never_staged_without_its_fanout_row() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let session = fx.admin().session();
-    let last = [fx.members[2].pubkey_hex()];
+/// The circle as a member reads it: its epoch, its members and its admins.
+type Read = (u64, Vec<String>, Vec<[u8; 32]>);
 
-    let held = session.hold_session_for_test().await;
-    let (staged, seen_without_row, ()) = tokio::join!(
-        session.remove_members_staging(&fx.group, &last, STAGED_AT),
-        async {
-            (
-                session.staged_without_fanout_for_test(&fx.group).await,
-                session.epoch_state(&fx.group).await,
-            )
-        },
-        async { drop(held) },
-    );
-    the_one_fanout(staged.expect("the removal is staged"));
-    assert!(
-        matches!(seen_without_row.1, Some(EpochState::PendingPublish(_))),
-        "premise: the reader ran after the commit was staged",
-    );
-    assert!(
-        !seen_without_row.0,
-        "a commit was staged in one lock hold and its fanout row written in \
-         another: a kill between them leaves a commit no restart recovers",
-    );
+fn read(member: &CircleMember, group: &GroupId) -> Read {
+    let mut members = roster(member, group);
+    members.sort();
+    let mut admins = member
+        .host()
+        .read_groups(|groups| groups.admin_pubkeys(group))
+        .expect("the admins are read");
+    admins.sort_unstable();
+    (epoch(member, group), members, admins)
 }
 
-/// A commit whose row cannot be written is rolled back in the same hold, and
-/// its own stored row retired: nothing had left the device.
-#[tokio::test]
-async fn a_commit_whose_row_cannot_be_written_is_rolled_back_at_once() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let admin = fx.admin();
-    let key = StorageConfig::test_sqlcipher_key().expect("test key");
-    let db = StorageConfig::new(admin.dir.path()).database_path();
-    let before = admin.session().epoch(&fx.group).await.expect("epoch");
-
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
-    let mut staged = None;
-    let lines = capture_haven_log(async {
-        staged = Some(
-            admin
-                .session()
-                .remove_members_staging(&fx.group, &[fx.members[2].pubkey_hex()], STAGED_AT)
-                .await,
-        );
-    })
-    .await;
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
-
-    let staged = staged
-        .expect("the call ran")
-        .expect("a commit that could not be recorded is undone, not an error");
-    assert!(staged.fanouts.is_empty(), "no row was written");
-    assert!(
-        staged_ref(admin, &fx.group).await.is_none()
-            && !admin
-                .session()
-                .staged_without_fanout_for_test(&fx.group)
-                .await,
-        "the commit was left staged with no row",
-    );
-    assert_eq!(
-        admin.session().epoch(&fx.group).await.expect("epoch"),
-        before
-    );
-    assert_eq!(
-        settled_member_count(admin, &fx.group).await,
-        Some(3),
-        "the removal it carried must not have happened",
-    );
-    let line = lines
-        .iter()
-        .find(|line| {
-            line.message
-                .contains("could not be recorded and is rolled back")
-        })
-        .expect("the undone commit is reported");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &admin.pubkey_hex(),
-            &fx.members[2].pubkey_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
-
-    // The circle is usable again at once: the same removal stages and confirms.
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-    assert_eq!(settled_member_count(admin, &fx.group).await, Some(2));
+/// Nothing of a commit is left: none is staged, and no record holds one.
+async fn nothing_is_left(member: &CircleMember, group: &GroupId) -> bool {
+    staged(member, group).await.is_none() && records_of(member, group).await.is_empty()
 }
 
-/// A relay-list change is frozen for the relays of the epoch it leaves.
-#[tokio::test]
-async fn routing_change_commit_targets_prior_relays() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let moved = "wss://moved.fanout-canary7f3a.example.com";
-    let staged = fx
-        .admin()
-        .session()
-        .update_relays_staging(&fx.group, vec![moved.to_string()], STAGED_AT)
+/// What holds the location `member` asks to send now, or `None` when it was
+/// sealed and sent.
+async fn seal_held(member: &CircleMember, group: &GroupId, mode: DriveMode) -> Option<SendHeld> {
+    let sealed = member
+        .circle
+        .seal_location_driven(group, &LocationMessage::new(51.5, -0.12), mode, 0)
         .await
-        .expect("the relay change is staged");
-    let id = the_one_fanout(staged);
-    assert_eq!(
-        row(fx.admin(), &id).await.targets,
-        [ONE, TWO],
-        "a routing change must reach the members where they are still listening",
-    );
-
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Refused])]);
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-    assert_eq!(
-        fx.admin()
-            .session()
-            .group_relays(&fx.group)
-            .await
-            .expect("relays"),
-        [moved],
-        "premise: the change took effect once confirmed",
-    );
-    // The next commit leaves the new epoch, so it goes to the new relay.
-    let next = the_one_fanout(
-        fx.admin()
-            .session()
-            .update_relays_staging(&fx.group, vec![ONE.to_string()], STAGED_AT)
-            .await
-            .expect("a second relay change is staged"),
-    );
-    assert_eq!(row(fx.admin(), &next).await.targets, [moved]);
+        .expect("the send runs");
+    match sealed.seal {
+        LocationSeal::Sealed { .. } => None,
+        LocationSeal::Deferred(held) => Some(held),
+        LocationSeal::Stopped => panic!("nothing stopped the send"),
+    }
 }
 
-// ── The decision rule ────────────────────────────────────────────────────────
+/// Whether `event` is a commit or a proposal: `h` and no other tag.
+fn is_a_change(event: &Event) -> bool {
+    event
+        .tags
+        .iter()
+        .map(|tag| tag.kind().to_string())
+        .eq(["h".to_owned()])
+}
 
-/// Rolled back only when EVERY relay proved it did not take the commit;
-/// confirmed on the first acknowledgement; otherwise left staged.
-#[tokio::test]
-async fn publish_failed_only_when_no_target_could_accept() {
-    use Answer::{Accepted, NotExposed, RateLimited, Refused, Silent, Unreachable};
-    let cases = [
-        (Refused, Refused, FanoutStatus::RolledBack),
-        (Refused, NotExposed, FanoutStatus::RolledBack),
-        (NotExposed, NotExposed, FanoutStatus::RolledBack),
-        (Refused, Silent, FanoutStatus::Unresolved),
-        (Refused, Unreachable, FanoutStatus::Unresolved),
-        (Refused, RateLimited, FanoutStatus::Unresolved),
-        (Silent, Silent, FanoutStatus::Unresolved),
-        (Unreachable, Unreachable, FanoutStatus::Unresolved),
-        (Accepted, Refused, FanoutStatus::Confirmed),
-        (Silent, Accepted, FanoutStatus::Confirmed),
+fn location(member: &CircleMember, results: &[LocationMessageResult]) -> bool {
+    has_fix(results, member, LATITUDE)
+}
+
+const LATITUDE: f64 = 7.0;
+const MINUTES_5: u64 = 5 * MINUTE_MS;
+const MINUTES_11: u64 = 11 * MINUTE_MS;
+
+// ── The decision rule (Security Rule 13.3) ───────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stands {
+    /// Staged and recorded, sent again.
+    Pending,
+    /// As if it had not been asked for.
+    Undone,
+    Applied,
+}
+
+/// A commit is applied on one acknowledgement, undone when every relay proved
+/// that it does not hold it, and otherwise neither: it stays pending, the
+/// same bytes are sent again, and an acknowledgement still applies it. A
+/// removal is undone on `auth-required:` alone, since whoever refuses one with
+/// any other words may have taken it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_is_undone_only_when_no_relay_can_hold_it() {
+    use Answer::{Accepted, AuthRequired, RateLimited, Refused, Silent, Unreachable};
+    use Stands::{Applied, Pending, Undone};
+    let rows = [
+        // relay 1, relay 2, a change that removes nobody, a removal
+        (Refused, Silent, Pending, Pending),
+        (Refused, Unreachable, Pending, Pending),
+        (Refused, RateLimited, Pending, Pending),
+        (Silent, Silent, Pending, Pending),
+        (Unreachable, Unreachable, Pending, Pending),
+        (Refused, Refused, Undone, Pending),
+        (AuthRequired, AuthRequired, Undone, Undone),
+        (Accepted, Refused, Applied, Applied),
+        (Silent, Accepted, Applied, Applied),
     ];
-    // A rolled-back removal leaves the circle as it was, so those cases share
-    // one; every other outcome uses the circle up.
-    let mut reusable = Some(setup_circle(2, &[ONE, TWO]).await);
-    for (one, two, expected) in cases {
-        let fx = match reusable.take() {
-            Some(fx) => fx,
-            None => setup_circle(2, &[ONE, TWO]).await,
-        };
-        let before = fx.admin().session().epoch(&fx.group).await.expect("epoch");
-        let id = stage_removal(&fx).await;
-        let transport = answering(&[(ONE, &[one]), (TWO, &[two])]);
-
-        let status = drive(&fx, &transport, &id).await;
-        assert_eq!(status, expected, "for answers {one:?} and {two:?}");
-        let staged = staged_ref(fx.admin(), &fx.group).await.is_some();
-        let members = settled_member_count(fx.admin(), &fx.group).await;
-        assert_eq!(transport.calls().len(), 2, "one call per relay, no retry");
-        match expected {
-            FanoutStatus::Confirmed => {
-                assert_eq!(members, Some(1), "the confirmed removal took effect");
-                assert_eq!(
-                    fx.admin().session().epoch(&fx.group).await.expect("epoch"),
-                    before + 1
-                );
-            }
-            FanoutStatus::RolledBack => {
-                assert_eq!(members, Some(2), "the rolled-back removal did not happen");
-                assert!(
-                    probe(fx.admin(), &id).await.is_none(),
-                    "a rolled-back fanout's row is gone",
-                );
-                reusable = Some(fx);
-            }
-            _ => {
-                assert!(staged, "an unresolved commit stays staged");
-                assert_eq!(row(fx.admin(), &id).await.mls, FanoutMls::Pending);
-            }
+    for (one, two, handoff, removal) in rows {
+        for (change, stands) in [(Change::Handoff, handoff), (Change::Removal, removal)] {
+            settles(one, two, change, stands).await;
         }
     }
 }
 
-/// The relay stored the commit and its `OK` was lost. Another relay's proven
-/// refusal must not undo it, and the same bytes sent again are acknowledged.
-#[tokio::test]
+/// Asks for `change` on two relays that answer `one` and `two`, and holds it
+/// to `stands`.
+async fn settles(one: Answer, two: Answer, change: Change, stands: Stands) {
+    let row = format!("{change:?} answered {one:?} and {two:?}");
+    let relays = [Relay::start(one).await, Relay::start(two).await];
+    let fx = circle_on(2, &[&relays[0], &relays[1]]).await;
+    let admin = fx.admin();
+    let before = read(admin, &fx.group);
+
+    let status = asks(&fx, change).await;
+    let sent: Vec<Vec<Event>> = relays.iter().map(Relay::taken).collect();
+    for (handed, answer) in sent.iter().zip([one, two]) {
+        // An acknowledgement ends the call: the other relay may not have been
+        // reached yet, and is sent the same event by a later drive.
+        let calls = usize::from(answer != Answer::Unreachable);
+        assert!(
+            handed.len() == calls || stands == Stands::Applied,
+            "{row}: one call for each relay"
+        );
+    }
+    let mut commits = sent.concat();
+    let commit = commits.pop();
+    assert!(commits.iter().all(|event| Some(event) == commit.as_ref()));
+
+    match stands {
+        Stands::Applied => {
+            assert_eq!(status, EvolutionStatus::Confirmed, "{row}");
+            assert!(staged(admin, &fx.group).await.is_none(), "{row}");
+            assert_eq!(epoch(admin, &fx.group), before.0 + 1, "{row}");
+            assert_took_effect(&fx, change, &row);
+            later(admin, MINUTES_5).await;
+            for (relay, first) in relays.iter().zip(sent) {
+                let handed = [first, relay.taken()].concat();
+                assert!(!handed.is_empty(), "{row}: a relay was left out");
+                assert!(handed.iter().all(|event| Some(event) == commit.as_ref()));
+            }
+        }
+        Stands::Undone => {
+            assert_eq!(status, EvolutionStatus::RolledBack, "{row}");
+            assert!(nothing_is_left(admin, &fx.group).await, "{row}");
+            assert!(read(admin, &fx.group) == before, "{row}: it was applied");
+            for relay in &relays {
+                relay.answers(Answer::Accepted);
+            }
+            later(admin, HOUR_MS).await;
+            assert!(
+                relays.iter().all(|relay| relay.taken().is_empty()),
+                "{row}: an undone commit was sent"
+            );
+        }
+        Stands::Pending => {
+            assert_eq!(status, EvolutionStatus::Unresolved, "{row}");
+            // A relay that may hold it, or can take it yet, is asked again:
+            // five minutes on, and past the ten after which a commit no
+            // relay can hold may be given up.
+            for wait in [MINUTES_5, MINUTES_11, HOUR_MS] {
+                stays_pending(&fx, &before, &row).await;
+                later(admin, wait).await;
+                for (relay, answer) in relays.iter().zip([one, two]) {
+                    let asked = match (answer, change) {
+                        (Answer::Refused, Change::Handoff) | (Answer::Unreachable, _) => 0,
+                        _ => 1,
+                    };
+                    let handed = relay.taken();
+                    assert_eq!(handed.len(), asked, "{row}: {answer:?} on a later drive");
+                    assert!(
+                        handed.iter().all(|event| Some(event) == commit.as_ref()),
+                        "{row}: what was sent again is not the recorded event",
+                    );
+                }
+            }
+            stays_pending(&fx, &before, &row).await;
+            for relay in &relays {
+                relay.answers(Answer::Accepted);
+            }
+            later(admin, 2 * HOUR_MS).await;
+            assert_eq!(
+                epoch(admin, &fx.group),
+                before.0 + 1,
+                "{row}: taken at last"
+            );
+            assert_took_effect(&fx, change, &row);
+        }
+    }
+}
+
+async fn stays_pending(fx: &CircleFixture, before: &Read, row: &str) {
+    let admin = fx.admin();
+    assert!(
+        staged(admin, &fx.group).await.is_some() && records_of(admin, &fx.group).await.len() == 1,
+        "{row}: the commit was given up",
+    );
+    assert_eq!(epoch(admin, &fx.group), before.0, "{row}: it was applied");
+}
+
+fn assert_took_effect(fx: &CircleFixture, change: Change, row: &str) {
+    let (_, members, admins) = read(fx.admin(), &fx.group);
+    let expected = match change {
+        Change::Handoff => (2, 2),
+        Change::Removal => (1, 1),
+    };
+    assert_eq!((members.len(), admins.len()), expected, "{row}");
+}
+
+/// A commit no relay took and none can hold is given up ten minutes after its
+/// first attempt, at the next final refusal by any relay: the others were
+/// never reached. A refusal before that ends only its own relay, and a
+/// removal's refusal proves nothing at any time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_no_relay_was_reached_for_is_given_up_at_a_refusal_after_ten_minutes() {
+    for (change, refused_after, undone) in [
+        (Change::Handoff, MINUTES_5, false),
+        (Change::Handoff, MINUTES_11, true),
+        (Change::Removal, MINUTES_11, false),
+    ] {
+        let row = format!(
+            "{change:?} refused {} minutes on",
+            refused_after / MINUTE_MS
+        );
+        let (one, two) = (
+            Relay::start(Answer::Unreachable).await,
+            Relay::start(Answer::Unreachable).await,
+        );
+        let fx = circle_on(2, &[&one, &two]).await;
+        let admin = fx.admin();
+        let before = read(admin, &fx.group);
+        assert_eq!(asks(&fx, change).await, EvolutionStatus::Unresolved);
+
+        one.answers(Answer::Refused);
+        later(admin, refused_after).await;
+        assert_eq!(one.taken().len(), 1, "{row}: premise: it was refused");
+        if undone {
+            assert!(nothing_is_left(admin, &fx.group).await, "{row}: kept");
+            assert!(read(admin, &fx.group) == before, "{row}");
+            two.answers(Answer::Accepted);
+            later(admin, HOUR_MS).await;
+            assert!(two.taken().is_empty(), "{row}: an undone commit was sent");
+        } else {
+            later(admin, HOUR_MS).await;
+            stays_pending(&fx, &before, &row).await;
+        }
+    }
+}
+
+/// A removal given up that way was not made, and nobody it named may read
+/// what is shared next: the circle is told, and seals nothing, in no mode and
+/// across a restart, until the user has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_given_up_after_ten_minutes_is_told_and_shares_nothing_until_answered() {
+    let (one, two) = (
+        Relay::start(Answer::Unreachable).await,
+        Relay::start(Answer::Unreachable).await,
+    );
+    let fx = circle_on(2, &[&one, &two]).await;
+    let before = read(fx.admin(), &fx.group);
+    assert_eq!(
+        asks(&fx, Change::Removal).await,
+        EvolutionStatus::Unresolved
+    );
+    let (mut admin, others, group) = split(fx);
+
+    one.answers(Answer::AuthRequired);
+    later(&admin, MINUTES_11).await;
+    assert_eq!(one.taken().len(), 1, "premise: the relay refused it");
+    assert!(nothing_is_left(&admin, &group).await, "it was kept");
+    assert!(read(&admin, &group) == before, "the removal took effect");
+
+    one.answers(Answer::Accepted);
+    two.answers(Answer::Accepted);
+    for _ in 0..2 {
+        assert!(
+            admin
+                .circle
+                .change_notice(&group)
+                .notes
+                .contains(&ChangeNote::QueuedRemovalDropped),
+            "the user is not told that the removal was not made"
+        );
+        assert!(held(&admin) == [others[0].pubkey_hex()], "whom it is for");
+        for mode in [DriveMode::Full, DriveMode::FinishOnly] {
+            assert_eq!(
+                seal_held(&admin, &group, mode).await,
+                Some(SendHeld::RemovalUnmade),
+                "what holds the circle's sends"
+            );
+        }
+        later(&admin, HOUR_MS).await;
+        admin = admin.reopen();
+    }
+    assert!(
+        one.taken().is_empty() && two.taken().is_empty(),
+        "a relay was sent the removal, or a location, after it was given up"
+    );
+
+    // The user answers: shares with the circle as it is.
+    let notice = admin.circle.change_notice(&group);
+    assert!(admin
+        .circle
+        .acknowledge_change_notice(&group, &notice)
+        .await
+        .expect("the answer is kept"));
+    assert_eq!(seal_held(&admin, &group, DriveMode::Full).await, None);
+    let [sent] = <[Event; 1]>::try_from(two.taken()).expect("one location");
+    assert!(reads(&others[0], &sent).await, "the circle reads it again");
+}
+
+/// The relay took the commit and its `OK` was lost. Another relay's final
+/// refusal does not undo it, and the same bytes sent again are acknowledged.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lost_ok_is_never_rolled_back_and_the_commit_applies_when_the_ack_arrives() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let frozen = row(fx.admin(), &id).await;
-    let transport = answering(&[
-        (ONE, &[Answer::Silent, Answer::Accepted]),
-        (TWO, &[Answer::Refused]),
-    ]);
+    let (lost, refusing) = (
+        Relay::start(Answer::Silent).await,
+        Relay::start(Answer::Refused).await,
+    );
+    let fx = circle_on(2, &[&lost, &refusing]).await;
+    let admin = fx.admin();
+    let before = epoch(admin, &fx.group);
 
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Unresolved);
-    assert!(staged_ref(fx.admin(), &fx.group).await.is_some());
     assert_eq!(
-        row(fx.admin(), &id).await.statuses,
-        [
-            FanoutTargetStatus::PossiblyExposed,
-            FanoutTargetStatus::Failed
-        ],
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
     );
-    assert_eq!(transport.calls().len(), 2);
+    let [first] = <[Event; 1]>::try_from(lost.taken()).expect("one call");
+    assert_eq!(refusing.taken().len(), 1);
+    assert_eq!(epoch(admin, &fx.group), before);
 
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-    let again = transport.calls();
-    assert_eq!(
-        again.len(),
-        1,
-        "the relay that refused is not written to again"
-    );
-    assert_eq!(again[0].target, ONE);
+    lost.decides(|_| Verdict::KeepSaying("duplicate: already have it".to_owned()));
+    later(admin, MINUTES_5).await;
     assert!(
-        again[0].event_id == frozen.event_id && again[0].payload == frozen.payload,
-        "the retry is not the frozen event, byte for byte",
+        lost.taken() == [first],
+        "not the recorded event, byte for byte"
     );
-    assert_eq!(settled_member_count(fx.admin(), &fx.group).await, Some(1));
     assert!(
-        probe(fx.admin(), &id).await.is_none(),
+        refusing.taken().is_empty(),
+        "a final refusal was asked again"
+    );
+    assert_eq!(epoch(admin, &fx.group), before + 1);
+    assert!(
+        nothing_is_left(admin, &fx.group).await,
         "an applied commit's record outlived its last relay: one took it, the \
          other refused it for good",
     );
 }
 
 /// Exposure is never forgotten: a relay that may hold the commit and LATER
-/// proves a refusal still forbids the rollback, however often it is driven.
-#[tokio::test]
+/// refuses it still forbids the rollback, however often it is asked and
+/// however long after.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_never_retires_a_commit_a_relay_may_hold() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[
-        (ONE, &[Answer::Silent, Answer::Refused]),
-        (TWO, &[Answer::Refused]),
-    ]);
+    let (one, two) = (
+        Relay::start(Answer::Silent).await,
+        Relay::start(Answer::Refused).await,
+    );
+    let fx = circle_on(2, &[&one, &two]).await;
+    let before = read(fx.admin(), &fx.group);
+    assert_eq!(
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let [commit] = <[Event; 1]>::try_from(one.taken()).expect("one call");
+    one.answers(Answer::Refused);
 
-    for _ in 0..4 {
-        assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Unresolved);
-        let stored = row(fx.admin(), &id).await;
-        assert_eq!(stored.mls, FanoutMls::Pending);
+    let (mut admin, _others, group) = split(fx);
+    for wait in [MINUTES_5, MINUTES_11, 24 * HOUR_MS, 24 * HOUR_MS] {
+        later(&admin, wait).await;
         assert!(
-            staged_ref(fx.admin(), &fx.group).await.is_some(),
+            staged(&admin, &group).await.is_some() && records_of(&admin, &group).await.len() == 1,
             "a commit a relay may hold was rolled back",
         );
-        assert_eq!(
-            commit_row_state(fx.admin(), &stored).await,
-            Some(MessageState::Sent),
-            "a commit a relay may hold was retired",
+        assert_eq!(state_of(&admin, &commit), Some(MessageState::Sent));
+        assert!(
+            read(&admin, &group) == before,
+            "the restart changed the circle"
         );
+        admin = admin.reopen();
     }
-    assert_eq!(settled_member_count(fx.admin(), &fx.group).await, None);
+    assert!(
+        !one.taken().is_empty(),
+        "premise: it refused the commit since"
+    );
 }
 
-// ── One sender, one call, every outcome stored ───────────────────────────────
+/// An answer that classifies nothing proves nothing: its relay may hold the
+/// commit, and no later refusal undoes that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outcome_with_no_per_target_classification_is_possibly_exposed() {
+    let (one, two) = (
+        Relay::start(Answer::Unclear).await,
+        Relay::start(Answer::Unclear).await,
+    );
+    let fx = circle_on(2, &[&one, &two]).await;
+    let admin = fx.admin();
+    let before = read(admin, &fx.group);
+    assert_eq!(
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let [record] = <[_; 1]>::try_from(records_of(admin, &fx.group).await).expect("one record");
+    assert!(
+        record.possible_exposure(),
+        "an answer that says nothing of the event was stored as one a rollback may act on",
+    );
 
-/// A drive whose future is dropped mid-call leaves its targets `Attempting`;
-/// the next drive stores them possibly exposed BEFORE it tries again — so
-/// three refusals afterwards prove nothing about the call that never returned.
-#[tokio::test]
+    for relay in [&one, &two] {
+        let _ = relay.taken();
+        relay.answers(Answer::Refused);
+    }
+    for wait in [MINUTES_5, MINUTES_11, HOUR_MS] {
+        later(admin, wait).await;
+        stays_pending(&fx, &before, "refused after an unclear answer").await;
+    }
+    assert!(
+        !one.taken().is_empty() && !two.taken().is_empty(),
+        "premise"
+    );
+}
+
+/// A send the process or its caller dropped before the relay answered may
+/// have been taken: refusals from every relay afterwards prove nothing about
+/// it.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_never_returned_is_possibly_exposed_before_it_is_tried_again() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-    transport.park();
+    let (one, two) = (
+        Relay::start(Answer::Refused).await,
+        Relay::start(Answer::Refused).await,
+    );
+    let fx = circle_on(2, &[&one, &two]).await;
+    let before = read(fx.admin(), &fx.group);
+    let (never, waiting) = watch::channel(false);
+    let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    for relay in [&one, &two] {
+        let (waiting, arrived) = (waiting.clone(), arrived.clone());
+        relay.decides(move |_| {
+            let _ = arrived.send(());
+            Verdict::HoldThen(waiting.clone(), Box::new(Verdict::HangUp))
+        });
+    }
     {
-        let clock = clock();
-        let driving = drive_one(
-            &fx.admin().circle,
-            &transport,
-            &clock,
-            &id,
-            &DriveMode::Full,
-        );
-        tokio::pin!(driving);
-        tokio::select! {
-            biased;
-            _ = &mut driving => panic!("the drive finished while its calls were parked"),
-            () = transport.parked() => {}
-        }
-        // Dropped here, with both calls made and neither answered.
-    }
-    assert_eq!(
-        row(fx.admin(), &id).await.statuses,
-        [FanoutTargetStatus::Attempting; 2],
-        "premise: the dropped drive left its attempts stored as begun",
-    );
-    transport.unpark();
-    let _ = transport.calls();
-
-    let mut status = None;
-    let lines = capture_haven_log(async {
-        status = Some(drive(&fx, &transport, &id).await);
-    })
-    .await;
-    assert_eq!(
-        status,
-        Some(FanoutStatus::Unresolved),
-        "every relay refused the SECOND call, and the commit was rolled back \
-         although the first call's frames were never answered",
-    );
-    let line = lines
-        .iter()
-        .find(|line| line.message.contains("an attempt that never returned"))
-        .expect("an interrupted attempt is reported");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &fx.admin().pubkey_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
-    assert_eq!(
-        row(fx.admin(), &id).await.statuses,
-        [FanoutTargetStatus::PossiblyExposed; 2],
-    );
-    assert!(staged_ref(fx.admin(), &fx.group).await.is_some());
-    assert_eq!(
-        transport.calls().len(),
-        2,
-        "each relay was tried again, once"
-    );
-}
-
-/// No other publish path of any relay manager sends an event that has a
-/// fanout row — while the row exists, and again after a restart.
-#[tokio::test]
-async fn nothing_but_the_driver_sends_an_event_that_has_a_fanout_row() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let frozen = row(fx.admin(), &id).await;
-    let event = nostr::prelude::Event::from_json(&frozen.payload).expect("the frozen event");
-    let targets = [ONE.to_string(), TWO.to_string()];
-    // Every publish path of a fresh relay manager refuses the event and
-    // registers no relay for it.
-    let signer = fx.admin().circle.nip42_signer();
-    let refused = || {
-        let (event, targets, signer) = (event.clone(), targets.clone(), signer.clone());
-        async move {
-            let relays = RelayManager::new();
-            let ladder = relays.publish_event(&event, &targets).await;
-            let profile = relays.publish_profile_event(&event, &targets).await;
-            let location = relays.publish_location_event(&event, &targets).await;
-            let background = relays.publish_event_background(event.clone(), &targets);
-            let legacy_ladder = relays.publish_unrecorded(&event, &targets).await;
-            let resend = relays.publish_authenticated(signer, &event, ONE).await;
-            let offer = relays
-                .offer_event_to(&event, &targets[0], OFFER_ACK_TIMEOUT)
-                .await;
-            matches!(ladder, Err(RelayError::FanoutOwned))
-                && matches!(offer, Err(RelayError::FanoutOwned))
-                && matches!(profile, Err(RelayError::FanoutOwned))
-                && matches!(location, Err(RelayError::FanoutOwned))
-                && matches!(background, Err(RelayError::FanoutOwned))
-                && !legacy_ladder.contains(&haven_core::relay::fanout::UnrecordedAnswer::Accepted)
-                && resend == haven_core::relay::identity::AuthSendOutcome::NotSent
-                && relays.get_relay_status().await.is_empty()
-        }
-    };
-
-    assert!(is_owned(&event.id));
-    assert!(
-        refused().await,
-        "another publish path sent, or registered a relay for, an event that \
-         has a fanout row",
-    );
-
-    // A new process knows nothing until its session opens the store.
-    let mut members = fx.members;
-    let admin = members.remove(0);
-    disown_for_test(&event.id);
-    assert!(!is_owned(&event.id), "premise: the registry was emptied");
-    let admin = admin.reopen();
-    assert!(
-        refused().await,
-        "after a restart the row's event was no longer the driver's alone",
-    );
-
-    // Once the row has ended, the event is nobody's.
-    let transport = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-    let status = drive_one(&admin.circle, &transport, &clock(), &id, &DriveMode::Full)
-        .await
-        .expect("the drive runs")
-        .status;
-    assert_eq!(status, FanoutStatus::RolledBack);
-    assert!(!is_owned(&event.id));
-    assert!(
-        !matches!(
-            RelayManager::new()
-                .publish_location_event(&event, &[])
-                .await,
-            Err(RelayError::FanoutOwned)
-        ),
-        "an event whose row is gone is refused as if it still had one",
-    );
-}
-
-// ── No other path resolves the commit ────────────────────────────────────────
-
-#[tokio::test]
-async fn a_commit_under_a_fanout_is_never_resolved_but_by_the_driver() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let pending = staged_ref(fx.admin(), &fx.group)
-        .await
-        .expect("the commit is staged");
-
-    // The session's own resolvers refuse it, whoever calls them — which is
-    // what keeps the fold's internal rollback from discarding it.
-    let session = fx.admin().session();
-    assert!(matches!(
-        session.confirm_published(pending).await,
-        Err(haven_core::nostr::NostrError::FanoutOwned)
-    ));
-    assert!(matches!(
-        session.publish_failed(pending).await,
-        Err(haven_core::nostr::NostrError::FanoutOwned)
-    ));
-    assert!(matches!(
-        session.publish_failed_on_receive(pending).await,
-        Err(haven_core::nostr::NostrError::FanoutOwned)
-    ));
-    assert_eq!(
-        staged_ref(fx.admin(), &fx.group).await,
-        Some(pending),
-        "a refused resolver changed the commit",
-    );
-    assert_eq!(row(fx.admin(), &id).await.mls, FanoutMls::Pending);
-
-    // The driver still resolves it.
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Silent])]);
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-}
-
-/// A pending row whose commit was resolved behind the driver's back is not a
-/// licence to confirm whatever is staged later. MDK's hydrate binds the first
-/// pending row of a group to the staged commit without matching them — so the
-/// open removes the stale row before the engine hydrates, and the removal a
-/// kill left staged is restored under a row that names it.
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn a_stale_pending_row_is_never_bound_to_a_later_staged_commit_on_reopen() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let group = fx.group.clone();
-    let stale = the_one_fanout(
-        fx.admin()
-            .session()
-            .update_relays_staging(&group, vec![ONE.to_string()], STAGED_AT)
-            .await
-            .expect("a relay change is staged"),
-    );
-    let stale_event = row(fx.admin(), &stale).await.event_id;
-    // Resolved by the engine call directly, past the driver and past both
-    // refusals: the row stays pending.
-    let first = staged_ref(fx.admin(), &group).await.expect("staged");
-    fx.admin()
-        .session()
-        .confirm_published_past_its_fanout_for_test(first)
-        .await
-        .expect("the bypass applies the first commit");
-    assert_eq!(row(fx.admin(), &stale).await.mls, FanoutMls::Pending);
-    let after_first = fx.admin().session().epoch(&group).await.expect("epoch");
-
-    // A second commit, staged with no row of its own, and a kill.
-    let last = fx.members[2].pubkey_hex();
-    let removal = commit_event_id(
-        &fx.admin()
-            .session()
-            .remove_members(&group, &[last])
-            .await
-            .expect("a removal is staged the legacy way"),
-    );
-    let mut members = fx.members;
-    let admin = members.remove(0);
-    let mut reopened = None;
-    let lines = capture_haven_log(async {
-        reopened = Some(admin.reopen());
-    })
-    .await;
-    let admin = reopened.expect("reopened");
-
-    assert_eq!(
-        row(&admin, &stale).await.mls,
-        FanoutMls::Confirmed,
-        "the stale row was still pending at the open, where hydrate binds a \
-         pending row to the removal",
-    );
-    let mut ids = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("ids");
-    ids.retain(|id| *id != stale);
-    let [own] = <[FanoutId; 1]>::try_from(ids)
-        .unwrap_or_else(|_| panic!("the staged removal has exactly one row"));
-    let held = row(&admin, &own).await;
-    assert_eq!(
-        held.event_id, removal,
-        "the staged removal is held under a row that is not its own",
-    );
-    assert_eq!(held.targets, [ONE]);
-    assert!(staged_ref(&admin, &group).await.is_some());
-
-    // The first commit is applied on this device and its record says so: its
-    // relays are sent THAT commit, and their acknowledgements confirm nothing
-    // else.
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    let status = drive_one(
-        &admin.circle,
-        &transport,
-        &clock(),
-        &stale,
-        &DriveMode::Full,
-    )
-    .await
-    .expect("the drive runs")
-    .status;
-    assert_eq!(status, FanoutStatus::Confirmed);
-    assert!(
-        transport
-            .calls()
-            .iter()
-            .all(|call| call.event_id == stale_event),
-        "the applied commit's record sent some other event",
-    );
-    assert!(
-        staged_ref(&admin, &group).await.is_some()
-            && admin.session().epoch(&group).await.expect("epoch") == after_first + 1,
-        "the removal was applied, or discarded, with no relay having answered for it",
-    );
-    for needle in ["was kept for its relays", "was given one"] {
-        let line = lines
-            .iter()
-            .find(|line| line.message.contains(needle))
-            .expect("what the open did to the stored fanouts is reported");
-        assert_no_needles(
-            std::slice::from_ref(line),
-            &[
-                &hex::encode(group.as_slice()),
-                &admin.pubkey_hex(),
-                &stale_event.to_hex(),
-                &removal.to_hex(),
-                "fanout-canary7f3a",
-            ],
-        );
-    }
-
-    // The removal confirms on an acknowledgement of ITS event, and only then.
-    assert_eq!(
-        drive_one(&admin.circle, &transport, &clock(), &own, &DriveMode::Full)
-            .await
-            .expect("the drive runs")
-            .status,
-        FanoutStatus::Confirmed
-    );
-    assert!(transport
-        .calls()
-        .iter()
-        .all(|call| call.event_id == removal));
-    assert_eq!(settled_member_count(&admin, &group).await, Some(2));
-}
-
-/// A confirm that fails is not a publish failure. The error is returned, the
-/// commit is not rolled back, the row keeps its acknowledgement, and the next
-/// drive confirms it without writing to any relay.
-#[tokio::test]
-async fn a_failed_confirm_is_never_a_rollback_and_the_next_drive_confirms_it() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let admin = fx.admin();
-    let id = stage_removal(&fx).await;
-    let key = StorageConfig::test_sqlcipher_key().expect("test key");
-    let db = StorageConfig::new(admin.dir.path()).database_path();
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Silent])]);
-
-    // The confirm's own transaction marks the commit's row; that write fails.
-    set_stored_message_write_fault_for_test(&db, &key, true).expect("arm");
-    let failed = drive_one(&admin.circle, &transport, &clock(), &id, &DriveMode::Full).await;
-    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm");
-
-    assert!(failed.is_err(), "premise: the fault failed the confirm");
-    assert!(
-        staged_ref(admin, &fx.group).await.is_some(),
-        "a failed confirm discarded an acknowledged commit",
-    );
-    let stored = row(admin, &id).await;
-    assert_eq!(stored.mls, FanoutMls::Pending);
-    assert!(
-        stored.statuses.contains(&FanoutTargetStatus::Accepted),
-        "the acknowledgement was stored before the confirm was tried",
-    );
-
-    // The acknowledgement is already stored, so the confirm needs no relay:
-    // it must not wait for the one that never answered.
-    let _ = transport.calls();
-    transport.park();
-    let clock = clock();
-    let confirmed = tokio::select! {
-        biased;
-        outcome = drive_one(&admin.circle, &transport, &clock, &id, &DriveMode::Full) => Some(outcome),
-        () = transport.parked() => None,
-    };
-    assert_eq!(
-        confirmed
-            .expect("the confirm waited on a relay although one had acknowledged")
-            .expect("the drive runs")
-            .status,
-        FanoutStatus::Confirmed
-    );
-    assert_eq!(transport.calls().len(), 0);
-    assert_eq!(settled_member_count(admin, &fx.group).await, Some(1));
-}
-
-// ── Rollback ─────────────────────────────────────────────────────────────────
-
-/// The eviction of a member who left, refused by every relay: rolled back
-/// through the engine, which re-arms it; staged again it gets a new row, and
-/// an acknowledgement then removes the leaver.
-#[tokio::test]
-async fn a_proven_rejection_everywhere_rolls_back_and_re_arms_the_self_remove() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let (admin, leaver) = (fx.admin(), &fx.members[2]);
-    let session = admin.session();
-
-    let leave = leaver
-        .session()
-        .leave_group(&fx.group)
-        .await
-        .expect("the leave is proposed")
-        .expect("a fresh leave");
-    let proposal = SessionManager::proposal_events(&leave.publish)
-        .into_iter()
-        .next()
-        .expect("the leave proposal");
-    assert!(matches!(
-        session.process_event(&proposal).await.expect("ingest"),
-        ScreenedIngest::Ingested(_)
-    ));
-
-    // Serves the deadlines the engine announces until the eviction is staged.
-    let stage_eviction = || async {
-        for _ in 0..8 {
-            let staged = session
-                .advance_for_drive(&fx.group, STAGED_AT)
-                .await
-                .expect("the advance runs");
-            assert!(
-                !staged
-                    .effects
-                    .publish
-                    .iter()
-                    .any(|work| matches!(work, PublishWork::AutoPublish { .. })),
-                "a staging-mode advance handed the eviction back as publish work",
-            );
-            if let Some(id) = staged.fanouts.into_iter().next() {
-                return id;
+        let mut asking = Box::pin(asks(&fx, Change::Handoff));
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                _ = &mut asking => panic!("the call ended before a relay answered"),
+                _ = arrivals.recv() => {}
             }
-            let wait = session
-                .eviction_due_after_for_test(&fx.group)
-                .await
-                .or(session.receive_retick_after(&fx.group).await)
-                .expect("the engine still owes the eviction a deadline");
-            tokio::time::sleep(wait).await;
         }
-        panic!("the eviction was never staged");
+        // Dropped here, both calls made and neither answered.
+    }
+    let _ = (one.taken(), two.taken());
+    for relay in [&one, &two] {
+        relay.answers(Answer::Refused);
+    }
+    let _ = never.send(true);
+
+    let (admin, others, group) = split(fx);
+    let fx = CircleFixture {
+        members: std::iter::once(admin.reopen()).chain(others).collect(),
+        group,
     };
-
-    let first = stage_eviction().await;
-    let frozen = row(admin, &first).await;
+    for wait in [MINUTES_5, MINUTES_11] {
+        later(fx.admin(), wait).await;
+        stays_pending(&fx, &before, "refused after a call that never returned").await;
+    }
     assert!(
-        !session.staged_without_fanout_for_test(&fx.group).await,
-        "the eviction was staged with no row",
+        !one.taken().is_empty() && !two.taken().is_empty(),
+        "premise"
     );
-    let refusing = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-    assert_eq!(
-        drive(&fx, &refusing, &first).await,
-        FanoutStatus::RolledBack
-    );
-    assert!(staged_ref(admin, &fx.group).await.is_none());
-    assert_eq!(settled_member_count(admin, &fx.group).await, Some(3));
-    assert_eq!(
-        commit_row_state(admin, &frozen).await,
-        Some(MessageState::Failed),
-        "the rolled-back commit's own row is retired",
-    );
-
-    let second = stage_eviction().await;
-    assert!(
-        row(admin, &second).await.event_id != frozen.event_id,
-        "the re-armed eviction is a new commit with a row of its own",
-    );
-    let accepting = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Refused])]);
-    assert_eq!(
-        drive(&fx, &accepting, &second).await,
-        FanoutStatus::Confirmed
-    );
-    assert_eq!(settled_member_count(admin, &fx.group).await, Some(2));
 }
 
-// ── W9b tail: one row per commit, bound by its origin ────────────────────────
+// ── The record ───────────────────────────────────────────────────────────────
 
-fn commit_event_id(
-    effects: &haven_core::nostr::mls::types::SessionEffects,
-) -> nostr::prelude::EventId {
-    effects
-        .publish
-        .iter()
-        .find_map(|work| match work {
-            PublishWork::GroupEvolution { msg, .. } | PublishWork::AutoPublish { msg, .. } => {
-                nostr::prelude::EventId::from_slice(msg.id.as_slice()).ok()
-            }
-            _ => None,
+/// How many fanout records `member`'s store holds, read beside its session.
+fn stored_records(db: &std::path::Path, key: &storage_sqlite::SqlCipherKey) -> i64 {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let store = rusqlite::Connection::open(db).expect("the MLS store opens");
+    store
+        .pragma_update(None, "cipher_compatibility", 4_i64)
+        .and_then(|()| store.pragma_update(None, "key", key.as_secret_str()))
+        .expect("the store's key is given");
+    store
+        .query_row("SELECT COUNT(*) FROM cgka_outbound_fanout", [], |row| {
+            row.get(0)
         })
-        .expect("the call staged a commit")
+        .expect("the records are counted")
 }
 
-fn db_of(member: &CircleMember) -> (std::path::PathBuf, storage_sqlite::SqlCipherKey) {
-    (
-        StorageConfig::new(member.dir.path()).database_path(),
-        StorageConfig::test_sqlcipher_key().expect("test key"),
-    )
-}
-
-/// Serves every deadline the engine announces for `group`, as a receive plane
-/// would, so anything a convergence pass can select is selected.
-async fn serve_deadlines(member: &CircleMember, group: &GroupId) {
-    for _ in 0..4 {
-        let Some(after) = member.session().receive_retick_after(group).await else {
-            break;
-        };
-        tokio::time::sleep(after).await;
-        let _ = member.session().advance_convergence(group).await;
+/// The record is on disk before a relay is handed the first byte: read from
+/// the store at the moment each relay reads the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn fanout_record_durable_before_first_write() {
+    let (one, two) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(2, &[&one, &two]).await;
+    let (db, _) = mls_db(fx.admin().dir.path());
+    let found = Arc::new(Mutex::new(Vec::new()));
+    for relay in [&one, &two] {
+        let (db, found) = (db.clone(), Arc::clone(&found));
+        relay.decides(move |_| {
+            let key = haven_core::nostr::mls::StorageConfig::test_sqlcipher_key();
+            let records = stored_records(&db, &key.expect("the test key"));
+            found.lock().expect("the record").push(records);
+            Verdict::Keep
+        });
     }
-    let _ = member.session().advance_convergence(group).await;
+
+    assert_eq!(asks(&fx, Change::Removal).await, EvolutionStatus::Confirmed);
+    later(fx.admin(), MINUTES_5).await;
+    let found = found.lock().expect("the record").clone();
+    assert!(
+        found.len() >= 2 && found.iter().all(|records| *records == 1),
+        "a relay was handed the commit before its record was stored",
+    );
+    let (first, second) = (one.taken(), two.taken());
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "a relay was left out"
+    );
+    assert!(second.iter().chain(&first).all(|event| *event == first[0]));
 }
 
-/// A location `sender` seals for `group`.
-async fn location_from(sender: &CircleMember, group: &GroupId) -> nostr::prelude::Event {
-    sender
-        .circle
-        .seal_location_for_test(
-            group,
-            &haven_core::location::LocationMessage::new(51.5, -0.12),
-        )
-        .await
-        .expect("the sender encrypts")
-        .0
-}
+/// The record is written in the hold that stages the commit: a reader queued
+/// behind that hold never finds the commit staged without it.
+///
+/// Deterministic by the lock's fairness: the change queues for the lock
+/// first, the reader behind it, and released they run in that order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_is_never_staged_without_its_fanout_row() {
+    let relay = Relay::start(Answer::Silent).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let host = fx.admin().host();
+    let removal = SendIntent::RemoveMembers {
+        group_id: fx.group.clone(),
+        members: vec![cgka_traits::MemberId::new(
+            fx.members[2].keys.public_key().to_bytes(),
+        )],
+    };
 
-/// A second circle of `member`'s own, alone in it, on `relays`.
-async fn solo_circle(member: &CircleMember, relays: &[&str]) -> GroupId {
-    let relays: Vec<String> = relays.iter().map(ToString::to_string).collect();
-    member
-        .circle
-        .create_circle(
-            &member.keys,
-            Vec::new(),
-            &haven_core::circle::CircleConfig::new("Solo").with_relays(relays.clone()),
-        )
-        .await
-        .expect("the circle is created")
-        .circle
-        .mls_group_id
-}
-
-/// A stale row never outlives the next commit staged in its circle, so the
-/// two can never sit side by side for a hydrate to mix up: the commit gets
-/// its own row, is restored under it after a kill, and is never rolled back.
-#[tokio::test]
-async fn a_stale_row_never_costs_the_commit_staged_after_it() {
-    for exposed in [Answer::Silent, Answer::Unreachable] {
-        let fx = setup_circle(3, &[ONE, TWO]).await;
-        let group = fx.group.clone();
-        let stale = the_one_fanout(
-            fx.admin()
-                .session()
-                .update_relays_staging(
-                    &group,
-                    vec![ONE.to_string(), TWO.to_string(), THREE.to_string()],
-                    STAGED_AT,
+    let held = host.locked().await;
+    let (made, seen, ()) = tokio::join!(
+        async {
+            let mut drive = host.drive().await.expect("a hold");
+            drive.send_host_change(removal).await
+        },
+        async {
+            let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+            let group = &fx.group;
+            rx.local(None, |rt| {
+                (
+                    rt.pending_commit(group)
+                        .unwrap_or_else(|_| panic!("the circle is read"))
+                        .is_some(),
+                    rt.outbound_fanouts_for_group(group)
+                        .unwrap_or_else(|_| panic!("the records are read"))
+                        .len(),
                 )
-                .await
-                .expect("a relay change is staged"),
-        );
-        let first = staged_ref(fx.admin(), &group).await.expect("staged");
-        fx.admin()
-            .session()
-            .confirm_published_past_its_fanout_for_test(first)
-            .await
-            .expect("the bypass applies the first commit");
-        assert_eq!(row(fx.admin(), &stale).await.mls, FanoutMls::Pending);
-
-        let live = stage_removal(&fx).await;
-        assert_eq!(
-            row(fx.admin(), &stale).await.mls,
-            FanoutMls::Confirmed,
-            "a stale row was left pending beside the row of the commit staged after it",
-        );
-        let transport = answering(&[(ONE, &[exposed]), (TWO, &[exposed]), (THREE, &[exposed])]);
-        assert_eq!(
-            drive(&fx, &transport, &live).await,
-            FanoutStatus::Unresolved
-        );
-        let frozen = row(fx.admin(), &live).await;
-
-        let mut members = fx.members;
-        let admin = members.remove(0).reopen();
-        assert!(
-            staged_ref(&admin, &group).await.is_some(),
-            "the live commit was not restored after the kill",
-        );
-        assert_eq!(
-            commit_row_state(&admin, &frozen).await,
-            Some(MessageState::Sent),
-            "a commit a relay may hold was retired",
-        );
-        let accepting = answering(&[(ONE, &[Answer::Accepted])]);
-        let outcome = drive_one(&admin.circle, &accepting, &later(), &live, &DriveMode::Full)
-            .await
-            .expect("the drive runs");
-        assert_eq!(outcome.status, FanoutStatus::Confirmed);
-        assert!(
-            accepting
-                .calls()
-                .iter()
-                .all(|call| call.event_id == frozen.event_id && call.payload == frozen.payload),
-            "what was sent after the restart is not the frozen event",
-        );
-        assert_eq!(settled_member_count(&admin, &group).await, Some(2));
-    }
+            })
+        },
+        async { drop(held) },
+    );
+    assert!(matches!(made, Ok(Ok(_))), "the removal is asked for");
+    assert!(
+        seen.0,
+        "premise: the reader ran after the commit was staged"
+    );
+    assert_eq!(seen.1, 1, "a commit was staged in one hold, its record not");
 }
 
-/// A row an attempt was begun under, whose commit the engine no longer holds:
-/// a relay may hold a commit this device can neither confirm nor discard. The
-/// row is kept, nothing is sent under it again, and the circle takes no new
-/// change beside it — in this session, across a restart, and whatever number
-/// the next commit's pending ref carries.
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn a_pending_row_a_relay_may_hold_that_is_no_longer_staged_blocks_new_changes() {
-    use haven_core::nostr::mls::types::SendIntent;
-    use haven_core::nostr::NostrError;
-
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let group = fx.group.clone();
-    let id = stage_removal(&fx).await;
-    let frozen = row(fx.admin(), &id).await;
-    let silent = answering(&[(ONE, &[Answer::Silent]), (TWO, &[Answer::Silent])]);
-    assert_eq!(drive(&fx, &silent, &id).await, FanoutStatus::Unresolved);
-    let pending = staged_ref(fx.admin(), &group).await.expect("staged");
-    let (db, key) = db_of(fx.admin());
-    set_stored_message_write_fault_for_test(&db, &key, true).expect("arm");
-    let _ = fx
-        .admin()
-        .session()
-        .publish_failed_past_its_fanout_for_test(pending)
-        .await;
-    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm");
-    assert!(staged_ref(fx.admin(), &group).await.is_none(), "premise");
-
-    // Every relay would acknowledge it: nothing is sent, nothing is removed.
-    let accepting = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    assert_eq!(drive(&fx, &accepting, &id).await, FanoutStatus::Unresolved);
-    assert_eq!(accepting.calls().len(), 0);
-    assert_eq!(row(fx.admin(), &id).await.mls, FanoutMls::Pending);
-
-    // No new change is staged beside it: the legacy call is refused before
-    // the engine is asked, and a staging-mode one is undone in its own hold.
-    let other = [fx.members[1].pubkey_hex()];
-    assert!(matches!(
-        fx.admin().session().remove_members(&group, &other).await,
-        Err(NostrError::EpochNotStable)
-    ));
-    let mut staged = None;
-    let lines = capture_haven_log(async {
-        staged = Some(
-            fx.admin()
-                .session()
-                .remove_members_staging(&group, &other, STAGED_AT)
-                .await
-                .expect("a change that cannot be recorded is undone, not an error"),
-        );
-    })
-    .await;
-    assert!(staged.expect("ran").fanouts.is_empty());
-    assert!(staged_ref(fx.admin(), &group).await.is_none());
-    assert!(lines.iter().any(|line| line
-        .message
-        .contains("could not be recorded and is rolled back")));
-
-    // Across a restart the row is kept and bound to nothing.
-    let mut members = fx.members;
-    let mut reopened = None;
-    let admin = members.remove(0);
-    let lines = capture_haven_log(async {
-        reopened = Some(admin.reopen());
-    })
-    .await;
-    let admin = reopened.expect("reopened");
-    assert_eq!(row(&admin, &id).await.mls, FanoutMls::Pending);
-    assert!(staged_ref(&admin, &group).await.is_none());
-    let line = lines
-        .iter()
-        .find(|line| {
-            line.message
-                .contains("a relay may hold is no longer staged")
-        })
-        .expect("the open reports a record it can no longer resolve");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(group.as_slice()),
-            &frozen.event_id.to_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
-
-    // A commit staged past the refusal, in this circle and in another, takes
-    // the number the old row carries: a new session counts from one again.
-    let elsewhere = solo_circle(&admin, &[ONE]).await;
-    let rename = |group_id: &GroupId| SendIntent::UpdateGroupData {
-        group_id: group_id.clone(),
-        name: Some("renamed".to_string()),
-        description: None,
-    };
-    let foreign = admin
-        .session()
-        .send(rename(&elsewhere))
-        .await
-        .expect("another circle is not blocked");
-    let foreign_ref = staged_ref(&admin, &elsewhere).await.expect("staged");
-    assert!(
-        !matches!(
-            admin.circle.session().publish_failed(foreign_ref).await,
-            Err(haven_core::nostr::NostrError::FanoutOwned)
-        ),
-        "a legacy commit in another circle was refused over a number an old \
-         row of this circle carries",
-    );
-    drop(foreign);
-    // …and in a session of its own the next change of THIS circle is the
-    // first commit staged, as the old row's was in its session.
-    let admin = admin.reopen();
-    admin
-        .session()
-        .send_past_a_pending_fanout_for_test(rename(&group))
-        .await
-        .expect("the bypass stages a change beside the old row");
-    let twin = staged_ref(&admin, &group).await.expect("staged");
-    let epoch = admin.session().epoch(&group).await.expect("epoch");
-
-    let status = drive_one(&admin.circle, &accepting, &later(), &id, &DriveMode::Full)
-        .await
-        .expect("the drive runs")
-        .status;
-    assert_eq!(status, FanoutStatus::Unresolved);
-    assert_eq!(
-        accepting.calls().len(),
-        0,
-        "the old row's event was sent while a different commit was staged",
-    );
-    assert_eq!(
-        staged_ref(&admin, &group).await,
-        Some(twin),
-        "a commit no relay was sent was confirmed or discarded through \
-         another commit's row",
-    );
-    assert_eq!(admin.session().epoch(&group).await.expect("epoch"), epoch);
-
-    // A kill with both in place: the old row is not the staged commit's, so
-    // it is gone before the engine can bind it.
-    let admin = admin.reopen();
-    assert!(
-        probe(&admin, &id).await.is_none(),
-        "a row that no longer describes the staged commit survived the open",
-    );
-    let status = drive_one(&admin.circle, &accepting, &later(), &id, &DriveMode::Full)
-        .await
-        .expect("the drive runs")
-        .status;
-    assert_eq!(status, FanoutStatus::Gone);
-    assert_eq!(accepting.calls().len(), 0);
-}
-
-// ── W9b tail: the row decides, never the engine call's result ────────────────
-
-/// A call that makes no commit — an inputs-only advance, a send's departure
-/// check — never hands on a commit the engine staged beside a pending row a
-/// relay may hold: it is undone in the hold that staged it. No receive plane
-/// can be made to stage one on cue (the engine's own convergence disposes of
-/// the older commit first), so the check is handed a commit staged past the
-/// send's refusal.
-#[tokio::test]
-async fn a_call_that_makes_no_commit_hands_on_none_staged_beside_a_pending_row_a_relay_may_hold() {
-    use haven_core::nostr::mls::types::SendIntent;
-
-    let fx = setup_circle(2, &[ONE]).await;
+/// A commit whose record cannot be written is undone in the same hold:
+/// nothing leaves the device, nothing is held back, and the same change is
+/// made once the store takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_row_cannot_be_written_is_rolled_back_at_once() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
     let admin = fx.admin();
-    let session = admin.session();
-    let id = the_one_fanout(
-        session
-            .update_relays_staging(&fx.group, vec![TWO.to_string()], STAGED_AT)
-            .await
-            .expect("a relay change is staged"),
-    );
-    let silent = answering(&[(ONE, &[Answer::Silent])]);
-    assert_eq!(drive(&fx, &silent, &id).await, FanoutStatus::Unresolved);
-    let pending = staged_ref(admin, &fx.group).await.expect("staged");
-    let (db, key) = db_of(admin);
-    set_stored_message_write_fault_for_test(&db, &key, true).expect("arm");
-    let _ = session
-        .publish_failed_past_its_fanout_for_test(pending)
-        .await;
-    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm");
-    assert_eq!(row(admin, &id).await.mls, FanoutMls::Pending, "premise");
+    let before = read(admin, &fx.group);
+    let (db, key) = mls_db(admin.dir.path());
 
-    let beside = session
-        .send_past_a_pending_fanout_for_test(SendIntent::UpdateGroupData {
-            group_id: fx.group.clone(),
-            name: Some("renamed".to_string()),
-            description: None,
-        })
-        .await
-        .expect("the bypass stages a change beside the old row");
-    let commit = commit_event_id(&beside);
-    assert!(staged_ref(admin, &fx.group).await.is_some(), "premise");
-
-    let mut handed_on = None;
-    let lines = capture_haven_log(async {
-        handed_on = Some(session.unstaged_beside_a_fanout_for_test(beside).await);
-    })
-    .await;
-    let handed_on = handed_on.expect("ran");
-    assert!(
-        !handed_on.publish.iter().any(|work| matches!(
-            work,
-            PublishWork::AutoPublish { .. } | PublishWork::GroupEvolution { .. }
-        )),
-        "a commit staged beside a pending row a relay may hold was handed to \
-         a legacy publisher",
-    );
-    assert!(staged_ref(admin, &fx.group).await.is_none());
-    let line = lines
-        .iter()
-        .find(|line| {
-            line.message
-                .contains("staged beside an unresolved pending one")
-        })
-        .expect("undoing the commit is reported");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &admin.pubkey_hex(),
-            &commit.to_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
-    assert_eq!(row(admin, &id).await.mls, FanoutMls::Pending);
-}
-
-/// A commit the engine staged in some other call gets its row the moment the
-/// staging step is handed it, under the lock — and when it can be neither
-/// recorded nor rolled back it is handed back with its live ref, never
-/// dropped, and the next open gives the removal its record.
-#[tokio::test]
-async fn a_commit_handed_to_the_staging_step_is_recorded_or_handed_back_never_dropped() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let group = fx.group.clone();
-    let last = [fx.members[2].pubkey_hex()];
-
-    // Recorded.
-    let effects = fx
-        .admin()
-        .session()
-        .remove_members(&group, &last)
-        .await
-        .expect("a removal is staged the legacy way");
-    let commit = commit_event_id(&effects);
-    let staged = fx
-        .admin()
-        .session()
-        .stage_commits_for_test(effects, STAGED_AT)
-        .await;
-    let id = the_one_fanout(staged);
-    assert_eq!(row(fx.admin(), &id).await.event_id, commit);
-    assert!(
-        !fx.admin()
-            .session()
-            .staged_without_fanout_for_test(&group)
-            .await
-    );
-    let refusing = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-    assert_eq!(drive(&fx, &refusing, &id).await, FanoutStatus::RolledBack);
-
-    // Neither recorded nor rolled back.
-    let effects = fx
-        .admin()
-        .session()
-        .remove_members(&group, &last)
-        .await
-        .expect("the removal is staged again");
-    let commit = commit_event_id(&effects);
-    let (db, key) = db_of(fx.admin());
     set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::OwnCommitIntentDelete, true)
-        .expect("arm");
-    let mut staged = None;
+    let mut made = None;
     let lines = capture_haven_log(async {
-        staged = Some(
-            fx.admin()
-                .session()
-                .stage_commits_for_test(effects, STAGED_AT)
-                .await,
-        );
+        let last = [fx.members[2].pubkey_hex()];
+        made = Some(admin.circle.remove_members_driven(&fx.group, &last).await);
     })
     .await;
     set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::OwnCommitIntentDelete, false)
-        .expect("disarm");
-    let staged = staged.expect("ran");
-    assert!(staged.fanouts.is_empty());
-    assert_eq!(
-        commit_event_id(&staged.effects),
-        commit,
-        "a commit that could be neither recorded nor rolled back was dropped \
-         from the batch",
-    );
-    assert!(staged_ref(fx.admin(), &group).await.is_some());
-    let line = lines
-        .iter()
-        .find(|line| line.message.contains("neither recorded nor rolled back"))
-        .expect("the hand-back is reported");
-    assert_no_needles(
-        std::slice::from_ref(line),
-        &[
-            &hex::encode(group.as_slice()),
-            &commit.to_hex(),
-            "fanout-canary7f3a",
-        ],
-    );
 
-    // A kill then: the open finds the removal staged with no record.
-    let mut members = fx.members;
-    let admin = members.remove(0).reopen();
-    let ids = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("ids");
-    let [repaired] = <[FanoutId; 1]>::try_from(ids).unwrap_or_else(|_| panic!("one row"));
-    assert_eq!(row(&admin, &repaired).await.event_id, commit);
-    let accepting = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    let status = drive_one(
-        &admin.circle,
-        &accepting,
-        &later(),
-        &repaired,
-        &DriveMode::Full,
-    )
-    .await
-    .expect("the drive runs")
-    .status;
-    assert_eq!(status, FanoutStatus::Confirmed);
-    assert_eq!(settled_member_count(&admin, &group).await, Some(2));
+    let made = made.expect("ran");
+    assert!(made.is_err(), "it was reported as made");
+    assert!(relay.taken().is_empty(), "an unrecorded commit was sent");
+    assert!(
+        nothing_is_left(admin, &fx.group).await,
+        "it was left staged"
+    );
+    assert!(read(admin, &fx.group) == before, "the removal happened");
+    let told = format!("{made:?}");
+    let (group, ways) = (hex::encode(fx.group.as_slice()), relay.way.clone());
+    let needles = [
+        group.as_str(),
+        &admin.pubkey_hex(),
+        &fx.members[2].pubkey_hex(),
+        ways.trim_start_matches("ws://"),
+    ];
+    assert_no_needles(&haven_core_lines(&lines), &needles);
+    assert!(!needles.iter().any(|needle| told.contains(needle)));
+
+    assert_eq!(asks(&fx, Change::Removal).await, EvolutionStatus::Confirmed);
+    assert_eq!(roster(admin, &fx.group).len(), 2);
 }
 
-/// A circle with no relay this device may dial cannot publish a commit at
-/// all. The commit is undone in the hold that staged it: it never sits
-/// pending — holding the circle's sends and its unread traffic — for a drive
-/// that could only roll it back.
-#[tokio::test]
-async fn a_commit_with_no_relay_to_go_to_is_undone_in_the_hold_that_staged_it() {
-    use cgka_traits::app_components::{
-        encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
-    };
-    use haven_core::nostr::mls::types::{AppComponentData, SendIntent};
+/// A change of the circle's relays goes to the relays of the epoch it leaves,
+/// where the members still listen, and the next commit to those of the new.
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_change_commit_targets_prior_relays() {
+    let (one, two, moved) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Refused).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(2, &[&one, &two]).await;
+    let made = fx
+        .admin()
+        .circle
+        .update_circle_relays_driven(&fx.group, std::slice::from_ref(&moved.way))
+        .await
+        .expect("the change is asked for");
+    assert_eq!(made.status, EvolutionStatus::Confirmed);
+    later(fx.admin(), MINUTES_5).await;
+    let (first, second) = (one.taken(), two.taken());
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "a relay was left out"
+    );
+    assert!(second.iter().chain(&first).all(|event| *event == first[0]));
+    assert!(moved.taken().is_empty(), "nobody listens there yet");
 
-    let fx = setup_circle(3, &[ONE]).await;
-    let session = fx.admin().session();
-    // Written straight to the engine, as another client's admin would.
-    let (nostr_group_id, _) = session.group_routing(&fx.group).await.expect("routing");
-    let routing = NostrRoutingV1::new(
-        nostr_group_id,
-        vec!["ws://refused-entry.invalid".to_string()],
-    )
-    .expect("MDK admits ws");
-    let foreign = session
-        .send(SendIntent::UpdateAppComponents {
+    assert_eq!(asks(&fx, Change::Handoff).await, EvolutionStatus::Confirmed);
+    assert_eq!(moved.taken().len(), 1);
+    assert!(one.taken().is_empty() && two.taken().is_empty());
+}
+
+/// The circle's relay list as another client's admin may write it, past what
+/// Haven checks of its own.
+async fn routed_by_another_client(fx: &CircleFixture, relays: Vec<String>) {
+    let routing = NostrRoutingV1::new(ngid(fx.admin(), &fx.group), relays).expect("MDK admits ws");
+    let mut drive = fx.admin().host().drive().await.expect("a hold");
+    let made = drive
+        .send_host_change(SendIntent::UpdateAppComponents {
             group_id: fx.group.clone(),
             updates: vec![AppComponentData {
                 component_id: NOSTR_ROUTING_COMPONENT_ID,
                 data: encode_nostr_routing_v1(&routing).expect("the component encodes"),
             }],
         })
-        .await
-        .expect("the routing change is staged");
-    drop(foreign);
-    let pending = staged_ref(fx.admin(), &fx.group).await.expect("staged");
-    session.confirm_published(pending).await.expect("applied");
+        .await;
+    drop(drive);
+    assert!(matches!(made, Ok(Ok(_))), "premise: the circle was moved");
+}
 
-    let staged = session
-        .remove_members_staging(&fx.group, &[fx.members[2].pubkey_hex()], STAGED_AT)
-        .await
-        .expect("a commit with nowhere to go is undone, not an error");
-    assert!(
-        staged.fanouts.is_empty(),
-        "a row frozen for no relay was written"
+/// A circle with no relay this device may dial can be sent no commit. The
+/// commit is undone in the hold that staged it: it never sits pending,
+/// holding the circle's sends and its unread traffic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_with_no_relay_to_go_to_is_undone_in_the_hold_that_staged_it() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let last = [fx.members[2].pubkey_hex()];
+    routed_by_another_client(&fx, vec!["ws://refused-entry.invalid".to_owned()]).await;
+    let (admin, others, group) = split(fx);
+    let fx = CircleFixture {
+        members: std::iter::once(admin.reopen()).chain(others).collect(),
+        group,
+    };
+    let admin = fx.admin();
+    let before = read(admin, &fx.group);
+    let _ = relay.taken();
+
+    let made = admin.circle.remove_members_driven(&fx.group, &last).await;
+    assert_eq!(
+        made.expect("the removal is asked for").status,
+        EvolutionStatus::RolledBack
     );
     assert!(
-        staged_ref(fx.admin(), &fx.group).await.is_none(),
+        admin.circle.change_notice(&fx.group).notes.len() == 1 || !held(admin).is_empty(),
+        "nobody was told",
+    );
+    assert!(
+        nothing_is_left(admin, &fx.group).await,
         "a commit no relay can be sent was left pending",
     );
-    assert_eq!(settled_member_count(fx.admin(), &fx.group).await, Some(3));
-}
-
-// ── W9b tail: what the driver's commit is to everyone else ───────────────────
-
-/// What the driver sent is a commit a peer applies, and it carries the one
-/// tag a group message may: `h`.
-#[tokio::test]
-async fn a_peer_applies_the_frozen_event_a_confirmed_drive_sent() {
-    let fx = setup_circle(3, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let transport = answering(&[(ONE, &[Answer::Accepted]), (TWO, &[Answer::Accepted])]);
-    assert_eq!(drive(&fx, &transport, &id).await, FanoutStatus::Confirmed);
-
-    let sent = transport.calls();
-    let event = nostr::prelude::Event::from_json(&sent[0].payload).expect("the frozen event");
-    assert!(event.verify().is_ok());
-    let tags: Vec<&str> = event
-        .tags
-        .iter()
-        .map(|tag| tag.as_slice()[0].as_str())
-        .collect();
-    assert_eq!(tags, ["h"], "a commit carries the routing tag and no other");
-
-    let peer = &fx.members[1];
-    peer.session()
-        .process_event_settled_for_test(&event)
-        .await
-        .expect("the peer applies the commit");
-    assert_eq!(
-        peer.session().epoch(&fx.group).await.expect("epoch"),
-        fx.admin().session().epoch(&fx.group).await.expect("epoch"),
-    );
-    assert_eq!(settled_member_count(peer, &fx.group).await, Some(2));
-    // One branch: the peer reads what the committer seals at the new epoch.
-    let from_admin = location_from(fx.admin(), &fx.group).await;
+    assert!(read(admin, &fx.group) == before, "the removal happened");
     assert!(
-        !peer
-            .circle
-            .ingest_for_test(&from_admin)
-            .await
-            .expect("the peer decrypts")
-            .is_empty(),
-        "the peer applied a commit that left it on another branch",
+        relay.taken().is_empty(),
+        "a relay it no longer names was asked"
     );
 }
 
-/// An invite through the driver: its Welcome stays in the commit's row and is
-/// handed to nobody until the commit is applied. The confirm promotes the
-/// engine's own copy to an outstanding delivery, and THAT copy — matched to
-/// the row's by id — is what the drive hands over, once, beside the commit it
-/// belongs to. The record outlives its last relay call for as long as the
-/// Welcome is undelivered. A commit still unacknowledged releases nothing,
-/// and a rolled-back one retires its Welcome for good (Security Rule 3).
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn an_invites_welcome_is_handed_over_by_its_commits_confirm_and_by_nothing_else() {
-    for (answer, expected) in [
-        (Answer::Accepted, FanoutStatus::Confirmed),
-        (Answer::Silent, FanoutStatus::Unresolved),
-        (Answer::Refused, FanoutStatus::RolledBack),
-    ] {
-        let fx = setup_circle(2, &[ONE]).await;
-        let session = fx.admin().session();
-        let joiner = CircleMember::new();
-        let event =
-            helpers::create_key_package_event(joiner.session(), &joiner.keys, &[ONE.to_string()])
-                .await;
-        let before = session
-            .outstanding_welcome_ids_for_test()
-            .await
-            .expect("welcomes");
-        let staged = fx
-            .admin()
-            .circle
-            .add_members_staging(
-                &fx.group,
-                &[haven_core::circle::MemberKeyPackage {
-                    key_package_event: event,
-                    inbox_relays: vec![JOINER_INBOX.to_string()],
-                    nip65_relays: Vec::new(),
-                    nip65_write_relays: Vec::new(),
-                }],
-                STAGED_AT,
-            )
-            .await
-            .expect("the invite is staged");
-        let id = staged.commit.expect("the invite's one commit is recorded");
-        let frozen = row(fx.admin(), &id).await;
-        let [frozen_welcome] = <[MessageId; 1]>::try_from(frozen.welcome_ids.clone())
-            .unwrap_or_else(|_| panic!("the row froze the invite's one Welcome"));
-        assert_eq!(
-            session
-                .outstanding_welcome_ids_for_test()
-                .await
-                .expect("welcomes"),
-            before,
-            "a Welcome was deliverable before its commit was acknowledged",
-        );
+// ── One sender, one resolver ─────────────────────────────────────────────────
 
-        let transport = answering(&[(ONE, &[answer])]);
-        let outcome = drive_one(
-            &fx.admin().circle,
-            &transport,
-            &later(),
-            &id,
-            &DriveMode::Full,
-        )
+/// While a record holds an event, no publish path of any relay manager sends
+/// it or dials a relay for it, in this process and after a restart; once the
+/// record has ended the event is nobody's.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_but_the_driver_sends_an_event_that_has_a_fanout_row() {
+    let relay = Relay::start(Answer::Silent).await;
+    let fx = circle_on(2, &[&relay]).await;
+    assert_eq!(
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let [event] = <[Event; 1]>::try_from(relay.taken()).expect("one call");
+    let targets = [relay.way.clone()];
+    let refused = || async {
+        let relays = RelayManager::new();
+        let ladder = relays.publish_event(&event, &targets).await;
+        let profile = relays.publish_profile_event(&event, &targets).await;
+        let offer = relays
+            .offer_event_to(&event, &targets[0], OFFER_ACK_TIMEOUT)
+            .await;
+        let background = relays.publish_event_background(event.clone(), &targets);
+        matches!(ladder, Err(RelayError::FanoutOwned))
+            && matches!(profile, Err(RelayError::FanoutOwned))
+            && matches!(offer, Err(RelayError::FanoutOwned))
+            && matches!(background, Err(RelayError::FanoutOwned))
+            && relays.get_relay_status().await.is_empty()
+    };
+
+    relay.answers(Answer::Accepted);
+    assert!(
+        refused().await,
+        "another path sent, or dialled for, the event"
+    );
+    let (admin, others, group) = split(fx);
+    let admin = admin.reopen();
+    assert!(refused().await, "after a restart it was no longer refused");
+    assert!(relay.taken().is_empty(), "another path sent the event");
+
+    later(&admin, MINUTES_5).await;
+    assert!(
+        relay.taken() == [event.clone()],
+        "the driver sends it again"
+    );
+    assert!(
+        nothing_is_left(&admin, &group).await,
+        "premise: it has ended"
+    );
+
+    // One whose record this session ended is no longer refused as owned.
+    let removed = admin
+        .circle
+        .remove_members_driven(&group, &[others[0].pubkey_hex()])
         .await
-        .expect("the drive runs");
-        assert_eq!(outcome.status, expected);
-        let sent = transport.calls();
-        assert!(
-            sent.iter()
-                .all(|call| nostr::prelude::Event::from_json(&call.payload)
-                    .is_ok_and(|event| event.kind == nostr::prelude::Kind::Custom(445))),
-            "something other than the commit was sent",
-        );
-        let outstanding = session
-            .outstanding_welcome_ids_for_test()
-            .await
-            .expect("welcomes");
-        match expected {
-            FanoutStatus::Confirmed => {
-                // Handed over to a delivery record of its own — the Welcome
-                // the row froze, beside its commit, owed to its invitee's
-                // inbox — and the engine holds it for delivery.
-                let record = session.welcome_record_for_test(&frozen_welcome).await;
-                assert!(
-                    record.as_ref().is_some_and(|(commit, relays, _)| {
-                        commit.as_slice() == frozen.event_id.as_bytes().as_slice()
-                            && relays == &[JOINER_INBOX.to_string()]
-                    }) && !before.contains(&frozen_welcome)
-                        && outstanding.contains(&frozen_welcome),
-                    "the confirm did not hand the row's Welcome to a delivery record, or the \
-                     engine does not hold it for delivery",
-                );
-                // The row has let go of it and, holding nothing more, ended:
-                // a drive of the row alone writes to no relay.
-                assert!(probe(fx.admin(), &id).await.is_none());
-                let again = drive_one(
-                    &fx.admin().circle,
-                    &transport,
-                    &later(),
-                    &id,
-                    &DriveMode::Full,
-                )
-                .await
-                .expect("the drive runs");
-                assert_eq!(again.status, FanoutStatus::Gone);
-                assert_eq!(transport.calls().len(), 0, "a relay was written to again");
-                assert!(session
-                    .outstanding_welcome_ids_for_test()
-                    .await
-                    .expect("welcomes")
-                    .contains(&frozen_welcome));
-            }
-            FanoutStatus::Unresolved => {
-                assert!(
-                    session
-                        .welcome_record_for_test(&frozen_welcome)
-                        .await
-                        .is_none()
-                        && outstanding == before,
-                    "a Welcome was released for a commit no relay has acknowledged",
-                );
-                assert_eq!(row(fx.admin(), &id).await.held_welcomes, 1);
-            }
-            _ => {
-                assert!(
-                    session
-                        .welcome_record_for_test(&frozen_welcome)
-                        .await
-                        .is_none()
-                        && outstanding == before,
-                    "a rolled-back invite released or left a deliverable Welcome",
-                );
-                assert!(probe(fx.admin(), &id).await.is_none());
-            }
-        }
+        .expect("the removal is asked for");
+    assert_eq!(removed.status, EvolutionStatus::Confirmed);
+    let ended = relay.taken().pop().expect("the removal");
+    assert!(ended != event && nothing_is_left(&admin, &group).await);
+    assert!(
+        !matches!(
+            RelayManager::new().publish_event(&ended, &[]).await,
+            Err(RelayError::FanoutOwned)
+        ),
+        "an event whose record is gone is refused as if it still had one",
+    );
+}
+
+/// Nothing resolves a commit no relay has answered for: not a convergence
+/// pass, not a wake that may send nothing, not another change asked for
+/// beside it, not a restart. An acknowledgement of that commit does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_under_a_fanout_is_never_resolved_but_by_the_driver() {
+    let relay = Relay::start(Answer::Silent).await;
+    let fx = circle_on(2, &[&relay]).await;
+    let before = read(fx.admin(), &fx.group);
+    assert_eq!(
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let [commit] = <[Event; 1]>::try_from(relay.taken()).expect("one call");
+    let stands = |member: Option<marmot_session::PendingCommit>| {
+        member.is_some_and(|pending| pending.message_id.as_slice() == commit.id.as_bytes())
+    };
+
+    let admin = fx.admin();
+    for _ in 0..3 {
+        let _ = settle(admin, &fx.group).await;
     }
+    assert!(stands(staged(admin, &fx.group).await), "a convergence pass");
+    let last = [fx.members[1].pubkey_hex()];
+    let beside = admin.circle.remove_members_driven(&fx.group, &last).await;
+    assert!(beside.is_err(), "it was reported as made");
+    assert!(stands(staged(admin, &fx.group).await), "another change");
+    assert!(
+        read(admin, &fx.group) == before,
+        "the change took effect unanswered"
+    );
+    assert_eq!(records_of(admin, &fx.group).await.len(), 1);
+
+    let (admin, _others, group) = split(fx);
+    let admin = admin.reopen();
+    let _ = finishes(&admin).await;
+    assert!(stands(staged(&admin, &group).await), "a restart");
+    assert!(
+        read(&admin, &group) == before,
+        "the restart applied the change"
+    );
+
+    let _ = relay.taken();
+    relay.answers(Answer::Accepted);
+    later(&admin, MINUTES_5).await;
+    assert!(
+        relay.taken().first() == Some(&commit),
+        "the driver asks again"
+    );
+    assert!(epoch(&admin, &group) > before.0, "and applies it");
+}
+
+/// A confirm that fails is not a failed publish: the commit is not undone,
+/// its record keeps the acknowledgement, and the next drive applies it with
+/// no relay asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_confirm_is_never_a_rollback_and_the_next_drive_confirms_it() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(2, &[&relay]).await;
+    let admin = fx.admin();
+    let before = epoch(admin, &fx.group);
+    let (db, key) = mls_db(admin.dir.path());
+
+    set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, true).expect("arm");
+    let last = [fx.members[1].pubkey_hex()];
+    let failed = admin.circle.remove_members_driven(&fx.group, &last).await;
+    assert!(failed.is_err(), "it was reported as made");
+    assert_eq!(relay.taken().len(), 1, "premise: a relay took it");
+    assert!(
+        staged(admin, &fx.group).await.is_some(),
+        "a failed confirm undid an acknowledged commit",
+    );
+    assert_eq!(epoch(admin, &fx.group), before);
+    let [record] = <[_; 1]>::try_from(records_of(admin, &fx.group).await).expect("one record");
+    assert_eq!(record.outcome().accepted_targets, 1, "the acknowledgement");
+    assert_eq!(
+        seal_held(admin, &fx.group, DriveMode::FinishOnly).await,
+        Some(SendHeld::Acknowledged)
+    );
+    set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, false).expect("disarm");
+
+    // No relay is there to ask, and the next send in the background applies
+    // the commit all the same.
+    relay.answers(Answer::Unreachable);
+    assert_eq!(
+        seal_held(admin, &fx.group, DriveMode::FinishOnly).await,
+        None,
+        "it was not applied",
+    );
+    assert_eq!(epoch(admin, &fx.group), before + 1);
+    assert_eq!(roster(admin, &fx.group).len(), 1);
+    assert!(nothing_is_left(admin, &fx.group).await);
+    assert!(relay.taken().is_empty());
+}
+
+// ── Rollback, and what follows it ────────────────────────────────────────────
+
+/// The eviction of a member who left, refused by every relay, is undone and
+/// owed again: nothing is sealed meanwhile, and the next one is a new commit
+/// that removes the leaver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proven_rejection_everywhere_rolls_back_and_re_arms_the_self_remove() {
+    let (one, two) = (
+        Relay::start(Answer::Refused).await,
+        Relay::start(Answer::Refused).await,
+    );
+    let fx = circle_on(3, &[&one, &two]).await;
+    let admin = fx.admin();
+    let leave = leave_of(&fx, 2).await;
+    make_a_departure_due(admin, &fx.group, &leave).await;
+    let _ = (one.taken(), two.taken());
+    let due = std::slice::from_ref(&fx.group);
+
+    admin.circle.receive_state().owe_advance(due);
+    later(admin, 1).await;
+    let (first, second) = (one.taken(), two.taken());
+    assert!(
+        first.len() == 1 && first == second,
+        "premise: it was refused"
+    );
+    assert!(nothing_is_left(admin, &fx.group).await, "it was kept");
+    assert_eq!(roster(admin, &fx.group).len(), 3, "nobody was removed");
+    assert_eq!(
+        seal_held(admin, &fx.group, DriveMode::FinishOnly).await,
+        Some(SendHeld::DepartureDue)
+    );
+
+    one.answers(Answer::Accepted);
+    admin.circle.receive_state().owe_advance(due);
+    later(admin, HOUR_MS).await;
+    let [again] = <[Event; 1]>::try_from(one.taken()).expect("one commit");
+    assert!(again != first[0], "the undone commit was sent again");
+    assert_eq!(roster(admin, &fx.group).len(), 2, "the leaver is gone");
+    assert_eq!(eviction_due_in(admin, &fx.group).await, None);
+}
+
+/// A pending commit of `change` in a circle of three whose second member is
+/// an admin beside the first, and how to end it: applied, or undone.
+async fn a_pending_commit(applied: bool) -> (CircleFixture, Relay, Relay) {
+    let (one, two) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(3, &[&one, &two]).await;
+    // The first acknowledgement confirms, whichever relay gives it, and the
+    // peers are handed what `one` holds.
+    two.answers(Answer::Unreachable);
+    co_admin(&fx, &one.behind).await;
+    two.answers(Answer::Accepted);
+    later(fx.admin(), MINUTES_5).await;
+    assert!(
+        nothing_is_left(fx.admin(), &fx.group).await,
+        "premise: only the change below is owed to a relay",
+    );
+    one.answers(Answer::Refused);
+    two.answers(if applied {
+        Answer::Silent
+    } else {
+        Answer::Unreachable
+    });
+    assert_eq!(
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let _ = (one.taken(), two.taken());
+    two.answers(if applied {
+        Answer::Accepted
+    } else {
+        Answer::Refused
+    });
+    (fx, one, two)
 }
 
 /// What arrived while the commit was staged is held unread, and is handed
 /// back by whichever way the commit is resolved.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn traffic_buffered_behind_a_pending_commit_is_delivered_by_either_resolution() {
-    for (answer, expected) in [
-        (Answer::Accepted, FanoutStatus::Confirmed),
-        (Answer::Refused, FanoutStatus::RolledBack),
-    ] {
-        let fx = setup_circle(3, &[ONE]).await;
-        let admin = fx.admin();
-        let id = stage_removal(&fx).await;
-        let buffered = location_from(&fx.members[1], &fx.group).await;
+    for applied in [true, false] {
+        let (fx, _one, _two) = a_pending_commit(applied).await;
+        let (admin, peer) = (fx.admin(), &fx.members[1]);
+        let before = epoch(admin, &fx.group);
+        let sealed = sealed_by_to_nobody(peer, &fx.group).await;
         assert!(
-            admin
-                .circle
-                .ingest_for_test(&buffered)
-                .await
-                .expect("the ingest runs")
-                .is_empty(),
+            parks(admin, &sealed).await,
             "premise: a location that arrives behind a pending commit is held",
         );
+        let _ = finishes(admin).await;
+        assert_eq!(state_of(admin, &sealed), Some(MessageState::Retryable));
 
-        let transport = answering(&[(ONE, &[answer])]);
-        let outcome = drive_one(&admin.circle, &transport, &later(), &id, &DriveMode::Full)
-            .await
-            .expect("the drive runs");
-        assert_eq!(outcome.status, expected);
-        let locations = outcome
-            .replayed
-            .results
-            .iter()
-            .filter(|result| {
-                matches!(
-                    result,
-                    haven_core::nostr::mls::types::LocationMessageResult::Location { .. }
-                )
-            })
-            .count();
-        assert_eq!(
-            locations, 1,
+        admin.clocks.advance(Duration::from_millis(MINUTES_5));
+        let drive = admin.circle.drive_foreground(0).await.expect("a hold");
+        assert_eq!(epoch(admin, &fx.group), before + u64::from(applied));
+        assert!(nothing_is_left(admin, &fx.group).await, "premise: resolved");
+        assert!(
+            location(peer, &drive.resumed.replayed),
             "the location held behind the commit was not handed back when the \
-             commit was resolved",
+             commit was resolved (applied: {applied})",
         );
-        assert!(outcome.staged.is_empty());
     }
 }
 
-/// The leaver's eviction a peer committed from `fx`'s current epoch, with the
-/// leave proposal it commits.
-async fn a_peers_eviction(fx: &CircleFixture) -> (nostr::prelude::Event, nostr::prelude::Event) {
-    let (peer, leaver) = (&fx.members[1], &fx.members[2]);
-    let leave = leaver
-        .session()
-        .leave_group(&fx.group)
-        .await
-        .expect("the leave is proposed")
-        .expect("a fresh leave");
-    let proposal = SessionManager::proposal_events(&leave.publish)
-        .into_iter()
-        .next()
-        .expect("the leave proposal");
-    let ingested = peer
-        .session()
-        .process_event(&proposal)
-        .await
-        .expect("ingest");
-    let mut batches = match ingested {
-        ScreenedIngest::Ingested(ingest) => vec![ingest.effects],
-        ScreenedIngest::RejectedBeforeAuth(_) => panic!("rejected"),
-    };
-    for _ in 0..8 {
-        if let Some((commit, pending)) =
-            batches
-                .iter()
-                .flat_map(|batch| &batch.publish)
-                .find_map(|work| match work {
-                    PublishWork::AutoPublish { msg, pending } => Some((
-                        SessionManager::transport_message_to_event(msg).expect("a commit"),
-                        *pending,
-                    )),
-                    _ => None,
-                })
-        {
-            peer.session()
-                .confirm_published(pending)
-                .await
-                .expect("the peer confirms");
-            return (proposal, commit);
-        }
-        let wait = peer
-            .session()
-            .receive_retick_after(&fx.group)
-            .await
-            .expect("the engine owes the eviction a deadline");
-        tokio::time::sleep(wait).await;
-        batches = vec![peer
-            .session()
-            .stage_unrecorded_for_test(&fx.group)
-            .await
-            .expect("advance")];
-    }
-    panic!("the peer never staged the eviction");
-}
-
-/// What the driver's seal answers for `member`'s circle now.
-async fn driver_seal(
-    member: &CircleMember,
-    group: &GroupId,
-) -> Result<nostr::prelude::Event, SendHeld> {
-    let (transport, outbox, clock) = (
-        ScriptedFanout::default(),
-        helpers::drive::Recorder::acking(true),
-        helpers::drive::ManualClock::at(0),
-    );
-    match helpers::drive::through(&transport, &outbox, &clock, &DriveMode::Full)
-        .seal_location(
-            &member.circle,
-            group,
-            &haven_core::location::LocationMessage::new(51.5, -0.12),
-        )
-        .await
-        .expect("the seal runs")
-        .seal
-    {
-        LocationSeal::Sealed { event, .. } => Ok(*event),
-        LocationSeal::Deferred(held) => Err(held),
-    }
+/// A location `sender` seals; what its relays make of it is not asked.
+async fn sealed_by_to_nobody(sender: &CircleMember, group: &GroupId) -> Event {
+    sealed_by(sender, group, LATITUDE).await
 }
 
 /// A commit every relay refused is gone for good, and the circle goes on: a
 /// peer's commit from the same epoch is applied over it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_peers_commit_from_the_same_epoch_applies_after_a_rollback() {
-    let fx = setup_circle(3, &[ONE]).await;
+    let (fx, one, two) = a_pending_commit(false).await;
     let (admin, peer) = (fx.admin(), &fx.members[1]);
-    let id = the_one_fanout(
-        admin
-            .session()
-            .update_relays_staging(&fx.group, vec![TWO.to_string()], STAGED_AT)
-            .await
-            .expect("a relay change is staged"),
-    );
-    let refusing = answering(&[(ONE, &[Answer::Refused])]);
-    assert_eq!(drive(&fx, &refusing, &id).await, FanoutStatus::RolledBack);
+    later(admin, MINUTES_5).await;
+    assert!(nothing_is_left(admin, &fx.group).await, "premise: undone");
+    for relay in [&one, &two] {
+        relay.answers(Answer::Accepted);
+        let _ = relay.taken();
+    }
 
-    // The other member evicts a leaver from the epoch the rollback returned to.
-    let (proposal, commit) = a_peers_eviction(&fx).await;
-
-    let _ = admin
-        .session()
-        .process_event_settled_for_test(&proposal)
-        .await;
-    admin
-        .session()
-        .process_event_settled_for_test(&commit)
-        .await
-        .expect("the peer's commit is ingested");
-    serve_deadlines(admin, &fx.group).await;
-    assert_eq!(
-        admin.session().epoch(&fx.group).await.expect("epoch"),
-        peer.session().epoch(&fx.group).await.expect("epoch"),
-    );
-    assert_eq!(settled_member_count(admin, &fx.group).await, Some(2));
-    let from_peer = location_from(peer, &fx.group).await;
+    let commit = a_peers_removal(&fx, [&one, &two]).await;
+    let _ = takes_in(admin, &fx.group, &[commit]).await;
     assert!(
-        !admin
-            .circle
-            .ingest_for_test(&from_peer)
-            .await
-            .expect("decrypts")
-            .is_empty(),
-        "after a rollback the device did not follow the peer's commit",
+        read(admin, &fx.group) == read(peer, &fx.group),
+        "the two devices differ"
     );
+    assert_eq!(roster(admin, &fx.group).len(), 2);
+    let sealed = sealed_by(peer, &fx.group, LATITUDE).await;
+    assert!(reads(admin, &sealed).await, "it did not follow the peer");
 }
 
-/// A peer's commit buffered behind this device's pending commit, and held
-/// again by a later page that still reads it as current, is released by
-/// either resolution: MDK replays it when the pending commit resolves, and
-/// records it then, so the hold waits on no refetch.
-#[tokio::test]
+/// The second member removes the third, from the epoch it stands on. Either
+/// of the circle's relays may have acknowledged it before the other was
+/// reached.
+async fn a_peers_removal(fx: &CircleFixture, relays: [&Relay; 2]) -> Event {
+    let made = fx.members[1]
+        .circle
+        .remove_members_driven(&fx.group, &[fx.members[2].pubkey_hex()])
+        .await
+        .expect("the removal is asked for");
+    assert_eq!(made.status, EvolutionStatus::Confirmed);
+    let handed: Vec<Event> = relays.into_iter().flat_map(Relay::taken).collect();
+    let commit = handed.first().expect("a relay was handed it");
+    assert!(handed.iter().all(|event| event == commit), "one commit");
+    commit.clone()
+}
+
+/// A peer's commit held unread behind this device's pending commit, and held
+/// again by a page that still reads it as current, is released by either
+/// resolution: MDK reads it when the pending commit resolves, so the circle's
+/// sends wait on no refetch.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_commit_buffered_behind_a_pending_commit_and_held_again_is_released_by_either_resolution()
 {
-    for (answer, expected) in [
-        (Answer::Refused, FanoutStatus::RolledBack),
-        (Answer::Accepted, FanoutStatus::Confirmed),
-    ] {
-        let fx = setup_circle(3, &[ONE]).await;
-        let (admin, peer, leaver) = (fx.admin(), &fx.members[1], &fx.members[2]);
-        let (proposal, eviction) = a_peers_eviction(&fx).await;
-        let id = the_one_fanout(
-            admin
-                .session()
-                .update_relays_staging(&fx.group, vec![TWO.to_string()], STAGED_AT)
-                .await
-                .expect("a relay change is staged"),
-        );
-        for event in [&proposal, &eviction] {
-            let _ = admin
-                .session()
-                .process_event(event)
-                .await
-                .expect("the admin's engine takes the event");
-        }
-        admin
-            .session()
-            .hold_pager_commits_for_test(&fx.group, &[eviction.id]);
-        assert!(
-            !admin.session().engine_processed(&eviction.id)
-                && admin.session().holds_unread_input_for_test(&fx.group),
-            "premise: the peer's commit is held, buffered raw behind the pending commit"
-        );
+    for applied in [true, false] {
+        let (fx, one, two) = a_pending_commit(applied).await;
+        let (admin, peer) = (fx.admin(), &fx.members[1]);
+        // The peer's own way out, while the admin's commit waits.
+        one.answers(Answer::Accepted);
+        let removal = a_peers_removal(&fx, [&one, &two]).await;
+        one.answers(Answer::Refused);
+        let _ = two.taken();
+        assert!(parks(admin, &removal).await, "premise: held unread");
+        let state = admin.circle.receive_state();
+        state.hold_pager_commits(&fx.group, [&removal.id]);
+        assert!(state.holds_unread_input(admin.host(), &fx.group), "premise");
 
-        let resolved = drive(&fx, &answering(&[(ONE, &[answer])]), &id).await;
-        assert_eq!(resolved, expected);
+        later(admin, MINUTES_5).await;
+        assert!(nothing_is_left(admin, &fx.group).await, "premise: resolved");
         assert!(
-            admin.session().engine_processed(&eviction.id),
-            "premise: MDK's replay at the resolution ({resolved:?}) recorded the commit"
+            !state.holds_unread_input(admin.host(), &fx.group),
+            "the hold outlived the read that took the commit in",
         );
-        assert!(
-            !admin.session().holds_unread_input_for_test(&fx.group),
-            "the hold outlived the replay that took the commit in ({resolved:?})"
-        );
-        serve_deadlines(admin, &fx.group).await;
-        let sealed = match driver_seal(admin, &fx.group).await {
-            Err(SendHeld::Nothing) => driver_seal(admin, &fx.group).await,
-            first => first,
+        for _ in 0..2 {
+            let _ = settle(admin, &fx.group).await;
         }
-        .unwrap_or_else(|held| panic!("the seal is held after {resolved:?}: {held:?}"));
-        if answer == Answer::Refused {
-            // The peer's eviction is the only commit from the epoch.
-            assert_eq!(settled_member_count(admin, &fx.group).await, Some(2));
+        one.answers(Answer::Accepted);
+        assert_eq!(seal_held(admin, &fx.group, DriveMode::Full).await, None);
+        // Applied, the admin's own commit is the older of the two rivals;
+        // undone, nothing rivals the peer's.
+        assert_eq!(epoch(admin, &fx.group), epoch(peer, &fx.group));
+        if !applied {
             assert!(
-                !helpers::drive::reads(leaver, &sealed).await
-                    && helpers::drive::reads(peer, &sealed).await,
-                "after the rollback the seal is not on the peer's eviction"
+                read(admin, &fx.group) == read(peer, &fx.group),
+                "the two devices differ"
             );
-        } else {
-            // The admin's relay change is a privileged commit, which outranks
-            // the peer's eviction from the same epoch in MDK's branch
-            // selection: the leaver is still listed, its leave superseded.
-            assert_eq!(settled_member_count(admin, &fx.group).await, Some(3));
         }
     }
 }
 
-// ── The real classifier under the driver ─────────────────────────────────────
+// ── What the commit is to everyone else ──────────────────────────────────────
 
-/// A relay client whose every publish fails as a whole, naming no relay.
-struct NamesNoRelay;
+/// What was sent is a commit a peer applies, and it carries the one tag a
+/// commit may: `h`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_applies_the_frozen_event_a_confirmed_drive_sent() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let (admin, peer) = (fx.admin(), &fx.members[1]);
+    assert_eq!(asks(&fx, Change::Removal).await, EvolutionStatus::Confirmed);
+    let [commit] = <[Event; 1]>::try_from(relay.taken()).expect("one commit");
+    assert!(commit.verify().is_ok() && is_a_change(&commit));
 
-#[async_trait::async_trait]
-impl transport_nostr_adapter::NostrRelayClient for NamesNoRelay {
-    async fn subscribe(
-        &self,
-        _: transport_nostr_adapter::NostrSubscription,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        Err(cgka_traits::TransportAdapterError::Closed)
-    }
-
-    async fn unsubscribe(
-        &self,
-        _: transport_nostr_adapter::NostrSubscription,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        Err(cgka_traits::TransportAdapterError::Closed)
-    }
-
-    async fn unsubscribe_account(
-        &self,
-        _: &cgka_traits::MemberId,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        Err(cgka_traits::TransportAdapterError::Closed)
-    }
-
-    async fn publish_event(
-        &self,
-        _: &[cgka_traits::TransportEndpoint],
-        _: &transport_nostr_peeler::NostrTransportEvent,
-        _: usize,
-    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
-    {
-        Err(cgka_traits::TransportAdapterError::Publish(
-            "publish failed before any relay was named".to_string(),
-        ))
-    }
-}
-
-/// An answer from MDK's relay client that classifies no relay proves nothing:
-/// the driver stores each target possibly exposed, and no later refusal
-/// undoes that. Through the real transport and its classifier; the relay
-/// client is scripted, so the two relays are registered and never dialled.
-#[tokio::test]
-async fn an_outcome_with_no_per_target_classification_is_possibly_exposed() {
-    let fx = setup_circle(2, &[ONE, TWO]).await;
-    let id = stage_removal(&fx).await;
-    let relays = RelayManager::new();
-    let unclassified = relays.fanout_transport_over_for_test(std::sync::Arc::new(NamesNoRelay));
-
-    let status = drive_one(
-        &fx.admin().circle,
-        &unclassified,
-        &clock(),
-        &id,
-        &DriveMode::Full,
-    )
-    .await
-    .expect("the drive runs")
-    .status;
-    assert_eq!(status, FanoutStatus::Unresolved);
-    assert_eq!(
-        row(fx.admin(), &id).await.statuses,
-        [FanoutTargetStatus::PossiblyExposed; 2],
-        "an answer that named no relay was stored as something a rollback may act on",
+    let _ = takes_in(peer, &fx.group, &[commit]).await;
+    assert!(
+        read(peer, &fx.group) == read(admin, &fx.group),
+        "the peer reads another circle"
     );
-
-    let refusing = answering(&[(ONE, &[Answer::Refused]), (TWO, &[Answer::Refused])]);
-    assert_eq!(drive(&fx, &refusing, &id).await, FanoutStatus::Unresolved);
-    assert!(staged_ref(fx.admin(), &fx.group).await.is_some());
+    assert_eq!(roster(peer, &fx.group).len(), 2);
+    let sealed = sealed_by(admin, &fx.group, LATITUDE).await;
+    assert!(reads(peer, &sealed).await, "they stand on two branches");
 }
 
-// ── Targets ──────────────────────────────────────────────────────────────────
-
-/// A peer's relay change that this device has received and not yet applied is
-/// folded by the send that stages the next commit. That commit leaves the
-/// epoch AFTER the change, so it is frozen for the relays the change named —
-/// which a reading taken before the engine call would have missed.
-///
-/// Waits out one convergence window the engine announces, without advancing.
-#[tokio::test]
-async fn a_commit_staged_after_a_folded_peer_routing_change_targets_its_source_epoch_relays() {
-    let g = helpers::setup_two_party_group("fanout_folded_routing").await;
-    let confirm = |effects: haven_core::nostr::mls::types::SessionEffects| {
-        let (msg, pending) = effects
-            .publish
+/// An invite's Welcome is handed to its invitee's inbox relay once its commit
+/// is applied and never before; one whose commit was still unanswered when the
+/// process ended goes out when the commit is taken later, and one whose commit
+/// was undone never does (Security Rule 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invites_welcome_is_handed_over_by_its_commits_confirm_and_by_nothing_else() {
+    for (answer, status) in [
+        (Answer::Accepted, EvolutionStatus::Confirmed),
+        (Answer::Silent, EvolutionStatus::Unresolved),
+        (Answer::Refused, EvolutionStatus::RolledBack),
+    ] {
+        let relay = Relay::start(answer).await;
+        let fx = circle_on(1, &[&relay]).await;
+        let (inbox, joiner) = (ScriptedRelay::start(), CircleMember::new());
+        // What the circle's relay had been handed when the Welcome arrived.
+        let (handed, wraps) = (Arc::clone(&relay.handed), Arc::new(AtomicUsize::new(0)));
+        let early = Arc::new(AtomicUsize::new(0));
+        inbox.on_publish({
+            let (wraps, early) = (Arc::clone(&wraps), Arc::clone(&early));
+            move |event| {
+                assert_eq!(event.kind, Kind::GiftWrap);
+                wraps.fetch_add(1, Ordering::SeqCst);
+                if handed.lock().expect("the record").is_empty() {
+                    early.fetch_add(1, Ordering::SeqCst);
+                }
+                Verdict::Keep
+            }
+        });
+        let inboxes = vec![inbox.url().to_owned()];
+        let list = EventBuilder::new(Kind::InboxRelays, "")
+            .tag(Tag::custom("relay", inboxes.clone()))
+            .finalize(&joiner.keys)
+            .expect("the list is signed");
+        RelayManager::new()
+            .publish_event(&list, &[DISCOVERY.url().to_owned()])
+            .await
+            .expect("the discovery plane takes it");
+        let invitee = MemberKeyPackage {
+            key_package_event: create_key_package_event(joiner.host(), &joiner.keys, &inboxes)
+                .await,
+            inbox_relays: inboxes,
+            nip65_relays: Vec::new(),
+            nip65_write_relays: Vec::new(),
+        };
+        let made = fx
+            .admin()
+            .circle
+            .add_members_driven(&fx.group, &[invitee])
+            .await
+            .expect("the invite is asked for");
+        assert_eq!(made.status, status);
+        assert!(relay
+            .handed
+            .lock()
+            .expect("the record")
             .iter()
-            .find_map(|work| match work {
-                PublishWork::GroupEvolution { msg, pending, .. } => Some((msg.clone(), *pending)),
-                _ => None,
-            })
-            .expect("one commit");
-        let alice = &g.alice;
-        async move {
-            alice.confirm_published(pending).await.expect("confirm");
-            SessionManager::transport_message_to_event(&msg).expect("a commit event")
+            .all(is_a_change));
+
+        let (admin, _, group) = split(fx);
+        let delivered = usize::from(answer == Answer::Accepted);
+        assert_eq!(wraps.load(Ordering::SeqCst), delivered, "{answer:?}");
+        let admin = admin.reopen();
+        let _ = finishes(&admin).await;
+        assert_eq!(wraps.load(Ordering::SeqCst), delivered, "{answer:?}: early");
+
+        relay.answers(Answer::Accepted);
+        later(&admin, MINUTES_5).await;
+        later(&admin, HOUR_MS).await;
+        assert_eq!(
+            early.load(Ordering::SeqCst),
+            0,
+            "{answer:?}: before its commit"
+        );
+        let expected = usize::from(answer != Answer::Refused);
+        assert_eq!(wraps.load(Ordering::SeqCst), expected, "{answer:?}: once");
+        assert_eq!(roster(&admin, &group).len(), 1 + expected);
+        for welcome in inbox.published() {
+            joins(&joiner, &welcome).await;
+            assert!(
+                read(&joiner, &group) == read(&admin, &group),
+                "the invitee reads another circle"
+            );
         }
-    };
+    }
+}
 
-    // Bob becomes an admin, so he can commit at all.
-    let promotion = confirm(
-        g.alice
-            .update_admin_policy(
-                &g.group_id,
-                &[
-                    g.alice_keys.public_key().to_bytes(),
-                    g.bob_keys.public_key().to_bytes(),
-                ],
-            )
-            .await
-            .expect("alice promotes bob"),
-    )
-    .await;
-    g.bob
-        .process_event_settled_for_test(&promotion)
+/// A peer's relay change that this device holds unapplied is applied by the
+/// call that makes its next commit. That commit leaves the epoch AFTER the
+/// change, so it goes to the relays the change named, and to no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_staged_after_a_folded_peer_routing_change_targets_its_source_epoch_relays() {
+    let (old, new) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(3, &[&old]).await;
+    co_admin(&fx, &old.behind).await;
+    let (alice, bob) = (fx.admin(), &fx.members[1]);
+    let _ = old.taken();
+    let moved = alice
+        .circle
+        .update_circle_relays_driven(&fx.group, std::slice::from_ref(&new.way))
         .await
-        .expect("bob applies the promotion");
-    let before = g.bob.group_relays(&g.group_id).await.expect("relays");
+        .expect("the change is asked for");
+    assert_eq!(moved.status, EvolutionStatus::Confirmed);
+    let [commit] = <[Event; 1]>::try_from(old.taken()).expect("one commit");
+    let before = epoch(bob, &fx.group);
+    let _ = bob.circle.ingest_for_test(&commit).await.expect("taken in");
+    bob.clocks.pass_the_window();
+    assert_eq!(epoch(bob, &fx.group), before, "premise: not applied yet");
 
-    // Alice moves the circle; Bob has the commit and has not applied it.
-    let moved = confirm(
-        g.alice
-            .update_relays(&g.group_id, vec![ONE.to_string()])
-            .await
-            .expect("alice moves the circle"),
-    )
-    .await;
-    assert!(matches!(
-        g.bob.process_event(&moved).await.expect("ingest"),
-        ScreenedIngest::Ingested(_)
-    ));
-    let window = g
-        .bob
-        .receive_retick_after(&g.group_id)
+    let made = bob
+        .circle
+        .remove_members_driven(&fx.group, &[fx.members[2].pubkey_hex()])
         .await
-        .expect("the engine announces when the change can be applied");
-    tokio::time::sleep(window).await;
+        .expect("the removal is asked for");
+    assert_eq!(made.status, EvolutionStatus::Confirmed);
+    later(bob, MINUTE_MS).await;
+    assert!(
+        old.taken().is_empty(),
+        "the commit went where its source epoch no longer listens"
+    );
+    assert_eq!(new.taken().len(), 1);
+    assert_eq!(epoch(bob, &fx.group), before + 2);
+    assert_eq!(roster(bob, &fx.group).len(), 2);
+}
+
+// ── A store an earlier release left ──────────────────────────────────────────
+
+/// `member`'s stores as an earlier release may leave them for the first open
+/// after an update: `records` stored beside what is there, and the mark that
+/// the update's open has run gone. `records` were stored first, so they are
+/// taken up first. The process that opens them next.
+fn updated_over(member: CircleMember, records: &[OutboundFanout]) -> CircleMember {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let member = member.closed();
+    let (db, key) = mls_db(member.dir.path());
+    let store = SqliteAccountStorage::open_encrypted(&db, &key).expect("the MLS store opens");
+    let since = store.list_outbound_fanouts().expect("the records are read");
+    for record in &since {
+        store
+            .delete_outbound_fanout(record.message_id())
+            .expect("a record is taken out");
+    }
+    for record in records.iter().chain(&since) {
+        store
+            .put_outbound_fanout(record)
+            .expect("a record is stored");
+    }
+    drop(store);
+    let circles = rusqlite::Connection::open(member.dir.path().join(CIRCLES_DB_FILENAME))
+        .expect("the circle store opens");
+    let cleared = circles
+        .execute(
+            "DELETE FROM user_settings WHERE key = 'mdk_v024_upgraded'",
+            [],
+        )
+        .expect("the mark is cleared");
+    assert_eq!(cleared, 1, "premise: the first open left its mark");
+    drop(circles);
+    member.opened()
+}
+
+/// A pending record whose commit another path applied is no licence to apply
+/// whatever is staged later: after an update the removal staged since is held
+/// under its own record, the older one is owed to its own relays alone, and
+/// an acknowledgement of either says nothing of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_pending_row_is_never_bound_to_a_later_staged_commit_on_reopen() {
+    let relay = Relay::start(Answer::Silent).await;
+    let fx = circle_on(3, &[&relay]).await;
     assert_eq!(
-        g.bob.group_relays(&g.group_id).await.expect("relays"),
-        before,
-        "premise: the peer's change is still unapplied when the send begins",
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let [first] = <[Event; 1]>::try_from(relay.taken()).expect("one call");
+    let stale = records_of(fx.admin(), &fx.group).await;
+    relay.answers(Answer::Accepted);
+    later(fx.admin(), MINUTES_5).await;
+    assert!(
+        nothing_is_left(fx.admin(), &fx.group).await,
+        "premise: applied"
+    );
+    let _ = relay.taken();
+
+    relay.answers(Answer::Silent);
+    let after_first = epoch(fx.admin(), &fx.group);
+    assert_eq!(
+        asks(&fx, Change::Removal).await,
+        EvolutionStatus::Unresolved
+    );
+    let [removal] = <[Event; 1]>::try_from(relay.taken()).expect("one call");
+    let (admin, _others, group) = split(fx);
+    let admin = updated_over(admin, &stale);
+    let records = records_of(&admin, &group).await;
+    let states: Vec<_> = records.iter().map(OutboundFanout::mls_state).collect();
+    assert!(
+        matches!(
+            states[..],
+            [FanoutMlsState::Confirmed, FanoutMlsState::Pending(_)]
+        ),
+        "the older record waits for a commit that is applied",
     );
 
-    let staged = g
-        .bob
-        .update_relays_staging(&g.group_id, vec![TWO.to_string()], STAGED_AT)
-        .await
-        .expect("bob stages his own change");
-    let id = the_one_fanout(staged);
-    let frozen = g
-        .bob
-        .fanout_probe_for_test(&id)
-        .await
-        .expect("the store is read")
-        .expect("the row exists");
-    assert_eq!(
-        frozen.targets,
-        [ONE],
-        "the commit was frozen for relays its source epoch no longer names",
+    // An acknowledgement of the older commit applies nothing.
+    let older = first.id;
+    relay.decides(move |event| {
+        if event.id == older {
+            Verdict::Keep
+        } else {
+            Verdict::HangUp
+        }
+    });
+    later(&admin, HOUR_MS).await;
+    let handed = relay.taken();
+
+    assert!(
+        handed.contains(&first),
+        "the older commit's relay is owed it"
     );
-    g.cleanup();
+    assert!(handed
+        .iter()
+        .all(|event| *event == first || *event == removal));
+    let standing = staged(&admin, &group).await.expect("the removal is staged");
+    assert_eq!(standing.message_id.as_slice(), removal.id.as_bytes());
+    assert_eq!(
+        epoch(&admin, &group),
+        after_first,
+        "it was applied unanswered"
+    );
+
+    relay.answers(Answer::Accepted);
+    later(&admin, 2 * HOUR_MS).await;
+    assert_eq!(epoch(&admin, &group), after_first + 1);
+    assert_eq!(roster(&admin, &group).len(), 2);
+}
+
+/// An older record beside it costs a staged commit nothing: whether a relay
+/// may hold it or none was reached, it survives the update, and the bytes
+/// first recorded are what a relay is then sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_row_never_costs_the_commit_staged_after_it() {
+    for answer in [Answer::Silent, Answer::Unreachable] {
+        let relay = Relay::start(Answer::Silent).await;
+        let fx = circle_on(3, &[&relay]).await;
+        assert_eq!(
+            asks(&fx, Change::Handoff).await,
+            EvolutionStatus::Unresolved
+        );
+        let stale = records_of(fx.admin(), &fx.group).await;
+        relay.answers(Answer::Accepted);
+        later(fx.admin(), MINUTES_5).await;
+
+        relay.answers(answer);
+        assert_eq!(
+            asks(&fx, Change::Removal).await,
+            EvolutionStatus::Unresolved
+        );
+        let (admin, _others, group) = split(fx);
+        let live = staged(&admin, &group).await.expect("staged").message_id;
+        let payload = |records: &[OutboundFanout]| {
+            let record = records.iter().find(|record| *record.message_id() == live);
+            record.map(|record| record.request().message.payload.clone())
+        };
+        let recorded = payload(&records_of(&admin, &group).await);
+        assert!(recorded.is_some(), "premise: the removal is recorded");
+        let _ = relay.taken();
+
+        let admin = updated_over(admin, &stale);
+        let restored = staged(&admin, &group).await.map(|commit| commit.message_id);
+        assert!(restored.as_ref() == Some(&live), "{answer:?}: not restored");
+        assert!(
+            payload(&records_of(&admin, &group).await) == recorded,
+            "the recorded bytes changed"
+        );
+
+        relay.answers(Answer::Accepted);
+        later(&admin, HOUR_MS).await;
+        let handed = relay.taken();
+        let sent = handed
+            .iter()
+            .filter(|event| event.id.as_bytes() == live.as_slice());
+        assert_eq!(sent.count(), 1, "{answer:?}: the removal is sent");
+        assert_eq!(roster(&admin, &group).len(), 2, "{answer:?}");
+    }
+}
+
+/// A record an attempt was begun under, for a commit that is no longer
+/// staged: a relay may hold a commit this device can neither apply nor undo.
+/// The first open after the update tells the circle that it may be out of
+/// step and removes the record, so nothing is sent under it and no later
+/// change waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_row_a_relay_may_hold_that_is_no_longer_staged_is_told_and_blocks_no_change() {
+    let relay = Relay::start(Answer::Unreachable).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let before = read(fx.admin(), &fx.group);
+    assert_eq!(
+        asks(&fx, Change::Handoff).await,
+        EvolutionStatus::Unresolved
+    );
+    let mut begun = records_of(fx.admin(), &fx.group).await;
+    assert!(begun[0].mark_attempt_started(0).expect("its one target"));
+    relay.answers(Answer::Refused);
+    later(fx.admin(), MINUTES_5).await;
+    let old = relay.taken().pop().expect("premise: it was refused");
+    assert!(
+        nothing_is_left(fx.admin(), &fx.group).await,
+        "premise: undone"
+    );
+
+    let (admin, others, group) = split(fx);
+    let mut reopened = None;
+    let lines = capture_haven_log(async { reopened = Some(updated_over(admin, &begun)) }).await;
+    let admin = reopened.expect("reopened");
+    assert_no_needles(
+        &haven_core_lines(&lines),
+        &[
+            &hex::encode(group.as_slice()),
+            &admin.pubkey_hex(),
+            &old.id.to_hex(),
+            relay.way.trim_start_matches("ws://"),
+        ],
+    );
+    assert!(admin
+        .circle
+        .change_notice(&group)
+        .notes
+        .contains(&ChangeNote::MayBeOutOfStep));
+    assert!(nothing_is_left(&admin, &group).await, "the record was kept");
+    assert_eq!(
+        state_of(&admin, &old),
+        Some(MessageState::Sent),
+        "the commit's own row was changed on the record's word",
+    );
+    assert!(
+        read(&admin, &group) == before,
+        "the record changed the circle"
+    );
+
+    relay.answers(Answer::Accepted);
+    later(&admin, HOUR_MS).await;
+    assert!(relay.taken().is_empty(), "something was sent under it");
+    let made = admin
+        .circle
+        .remove_members_driven(&group, &[others[1].pubkey_hex()])
+        .await
+        .expect("the change is asked for");
+    assert_eq!(made.status, EvolutionStatus::Confirmed, "it waited for it");
+    assert!(relay.taken().iter().all(|event| event.id != old.id));
+}
+
+/// A commit that could be neither recorded nor undone is not lost: nothing
+/// of it leaves the device, its circle seals nothing for the member it
+/// removes, and the removal is made once the store answers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_handed_to_the_staging_step_is_recorded_or_handed_back_never_dropped() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let (db, key) = mls_db(fx.admin().dir.path());
+    let faults = [EngineWrite::FanoutPut, EngineWrite::OwnCommitIntentDelete];
+    for fault in faults {
+        set_engine_write_fault_for_test(&db, &key, fault, true).expect("arm");
+    }
+    let last = [fx.members[2].pubkey_hex()];
+    let mut made = None;
+    let lines = capture_haven_log(async {
+        made = Some(
+            fx.admin()
+                .circle
+                .remove_members_driven(&fx.group, &last)
+                .await,
+        );
+    })
+    .await;
+    for fault in faults {
+        set_engine_write_fault_for_test(&db, &key, fault, false).expect("disarm");
+    }
+    assert!(made.expect("ran").is_err(), "it was reported as made");
+    let group_hex = hex::encode(fx.group.as_slice());
+    assert_no_needles(&haven_core_lines(&lines), &[&group_hex, &last[0]]);
+    assert!(relay.taken().is_empty(), "an unrecorded commit was sent");
+    assert!(
+        seal_held(fx.admin(), &fx.group, DriveMode::FinishOnly)
+            .await
+            .is_some(),
+        "a location was sealed for the member it removes",
+    );
+
+    let (admin, _others, group) = split(fx);
+    let admin = admin.reopen();
+    assert!(
+        seal_held(&admin, &group, DriveMode::FinishOnly)
+            .await
+            .is_some(),
+        "a restart sealed a location for the member it removes",
+    );
+    later(&admin, HOUR_MS).await;
+    assert_eq!(roster(&admin, &group).len(), 2, "the removal was dropped");
+}
+
+/// While a commit a relay may hold is pending, a member's leave that arrives
+/// waits behind it: no hold makes its eviction beside the commit, stages
+/// anything or sends anything else, and an acknowledgement applies that one
+/// commit alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_makes_no_commit_hands_on_none_staged_beside_a_pending_row_a_relay_may_hold() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let admin = fx.admin();
+    let leave = leave_of(&fx, 2).await;
+    let _ = relay.taken();
+    let before = epoch(admin, &fx.group);
+    relay.answers(Answer::Silent);
+    let peer = fx.members[1].keys.public_key();
+    let made = admin.circle.admin_handoff_driven(&fx.group, &peer).await;
+    assert_eq!(made.expect("asked for").status, EvolutionStatus::Unresolved);
+    let pending = staged(admin, &fx.group).await.expect("staged").message_id;
+    assert!(parks(admin, &leave).await, "premise: the leave waits");
+    let _ = relay.taken();
+
+    for _ in 0..3 {
+        let _ = settle(admin, &fx.group).await;
+        later(admin, MINUTES_5).await;
+        assert!(seal_held(admin, &fx.group, DriveMode::FinishOnly)
+            .await
+            .is_some());
+        let standing = staged(admin, &fx.group).await.expect("still staged");
+        assert!(
+            standing.message_id == pending,
+            "another commit took its place"
+        );
+        assert_eq!(records_of(admin, &fx.group).await.len(), 1);
+    }
+    let sent = relay.taken();
+    assert!(
+        !sent.is_empty()
+            && sent
+                .iter()
+                .all(|event| event.id.as_bytes() == pending.as_slice()),
+        "something else was sent beside the pending commit",
+    );
+
+    relay.answers(Answer::Accepted);
+    later(admin, HOUR_MS).await;
+    assert_eq!(
+        epoch(admin, &fx.group),
+        before + 1,
+        "one commit was applied"
+    );
+    assert!(nothing_is_left(admin, &fx.group).await);
+    assert!(relay
+        .taken()
+        .iter()
+        .all(|event| event.id.as_bytes() == pending.as_slice()));
 }
