@@ -2540,6 +2540,28 @@ void main() {
         final prefs = await SharedPreferences.getInstance();
         expect(prefs.containsKey(kBackgroundSessionReclaimAtMsKey), isFalse);
       });
+
+      test('clears kChangeTakenKey', () async {
+        SharedPreferences.setMockInitialValues({kChangeTakenKey: true});
+        final mockService = _MockIdentityService(
+          initialIdentity: createdIdentity,
+          deleteClears: true,
+        );
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(mockService),
+            circleServiceProvider.overrideWithValue(MockCircleService()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
+
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.containsKey(kChangeTakenKey), isFalse);
+      });
     },
   );
 

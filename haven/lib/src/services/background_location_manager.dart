@@ -682,13 +682,14 @@ class BackgroundLocationManager {
   /// Clears the background-publish HISTORY timestamps left behind after an
   /// identity is deleted: [kBackgroundLastPublishMsKey] (wall-clock time of
   /// the deleted identity's last location transmission) and
-  /// [kBackgroundSessionReclaimAtMsKey] (last MLS session-reclaim attempt).
+  /// [kBackgroundSessionReclaimAtMsKey] (last MLS session-reclaim attempt);
+  /// and [kChangeTakenKey], the word that a relay took one of its changes.
   ///
   /// Deliberately separate from [disableBackgroundScheduling], which owns
   /// only the cross-isolate COORDINATION keys ([kBackgroundIdleKey] /
   /// [kForegroundActiveAtMsKey]) — those are reset on every disable
   /// (including a mere background-sharing toggle-off) because a resumed
-  /// session needs them neutral. These two are a record of what the DELETED
+  /// session needs them neutral. These are a record of what the DELETED
   /// identity did and must not survive account deletion, but must NOT be
   /// cleared by a toggle-off (the values remain meaningful if the user
   /// re-enables sharing under the SAME identity).
@@ -701,6 +702,7 @@ class BackgroundLocationManager {
     await Future.wait([
       prefs.remove(kBackgroundLastPublishMsKey),
       prefs.remove(kBackgroundSessionReclaimAtMsKey),
+      prefs.remove(kChangeTakenKey),
       // The battery-optimization verdict is a cached OS answer, not identity
       // data, but it is cleared here rather than kept: it is only ever shown
       // while background sharing is on, the next identity re-probes it live on

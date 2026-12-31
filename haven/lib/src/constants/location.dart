@@ -422,6 +422,11 @@ const String kBackgroundSharingKey = 'haven.background_sharing';
 /// the foreground overlap guard seeds correctly on resume.
 const String kBackgroundLastPublishMsKey = 'haven.background_last_publish_ms';
 
+/// SharedPreferences key of the word a background isolate leaves the app that
+/// a relay took a change (`ChangeTakenMark`): present and `true`, or absent.
+/// It holds no circle, time or count.
+const String kChangeTakenKey = 'haven.change_taken';
+
 /// SharedPreferences key signalling that the background isolate is idle
 /// (no in-flight publish cycle). Written by the background task handler
 /// on destroy, read by the foreground to avoid starting a new publish

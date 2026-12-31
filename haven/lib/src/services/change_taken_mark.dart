@@ -9,14 +9,11 @@ library;
 
 import 'dart:async';
 
+import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/rust/api.dart' show RelayManagerFfi;
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-
-/// SharedPreferences key of the mark: present and `true`, or absent. It holds
-/// no circle, time or count.
-const String kChangeTakenKey = 'haven.change_taken';
 
 /// Leaves, drops and answers the mark.
 ///
