@@ -412,17 +412,30 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
         // would leave the user without confirmation of the thing they just
         // did.
         //
+        // "Show who" names whose are still owed, under what was shown.
+        SnackBarAction? showWho(String message) => missedInvitationsAction(
+          navigator: Navigator.of(context),
+          l10n: l10n,
+          message: message,
+          unsent: result.unsentNpubs,
+          sent: sentCount,
+          total: total,
+        );
+
         // An invitation that is not sent again is never "sent so far". Too
         // large comes first: adding that person again would end the same.
         if (result.welcomeTooLarge) {
           report(
             l10n.changeNoteWelcomeTooLarge,
             l10n.changeNoteWelcomeTooLarge,
+            action: showWho(l10n.changeNoteWelcomeTooLarge),
           );
         } else if (result.reinviteOwed) {
+          final message = l10n.addMemberReinviteNeeded(name);
           report(
-            l10n.addMemberReinviteNeeded(name),
+            message,
             l10n.addMemberReinviteNeeded(rawName),
+            action: showWho(message),
           );
         } else if (sentCount < total) {
           debugPrint('[CircleCreate] partial invitation send');
@@ -434,15 +447,7 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
           report(
             message,
             l10n.nameCircleCreatedSentSoFarSnack(rawName, sentCount, total),
-            // "Show who" names whose are still owed.
-            action: missedInvitationsAction(
-              navigator: Navigator.of(context),
-              l10n: l10n,
-              message: message,
-              unsent: result.unsentNpubs,
-              sent: sentCount,
-              total: total,
-            ),
+            action: showWho(message),
           );
         } else {
           messenger.showSnackBar(

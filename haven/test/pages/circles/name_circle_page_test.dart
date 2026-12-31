@@ -646,6 +646,59 @@ void main() {
       });
     }
 
+    for (final tooLarge in [true, false]) {
+      testWidgets('with several invitees, an invitation that is not sent again '
+          '(${tooLarge ? 'too large' : 're-invite owed'}) offers who it was '
+          'for', (tester) async {
+        final missed = 'npub1${'b' * 58}';
+        final container = ProviderContainer(
+          overrides: _overrides(
+            mockCircle: MockCircleService()
+              ..createCircleResult = CircleCreationResult(
+                circle: TestCircleFactory.createCircle(displayName: 'Family'),
+                welcomesSent: 2,
+                welcomesTotal: 3,
+                unsentNpubs: [missed],
+                reinviteOwed: !tooLarge,
+                welcomeTooLarge: tooLarge,
+              ),
+          ),
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          _buildNavApp(
+            container: container,
+            observer: _PopCountingNavigatorObserver(),
+            memberKeyPackages: [_invitee('a'), _invitee('b'), _invitee('c')],
+          ),
+        );
+        final l10n = await _createCircle(tester, name: 'Family');
+        await tester.pump(const Duration(seconds: 1));
+
+        await tester.tap(find.text(l10n.missedInvitationsShowWho));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        Finder inDialog(String text) => find.descendant(
+          of: find.byType(MissedInvitationsDialog),
+          matching: find.text(text),
+        );
+        expect(
+          inDialog(bidiIsolate(NpubValidator.shortenForDisplay(missed))),
+          findsOneWidget,
+        );
+        expect(
+          inDialog(
+            tooLarge
+                ? l10n.changeNoteWelcomeTooLarge
+                : l10n.addMemberReinviteNeeded(bidiIsolate('Family')),
+          ),
+          findsOneWidget,
+          reason: 'the remedy goes with the name',
+        );
+        container.read(joinWatcherProvider.notifier).cancel();
+      });
+    }
+
     testWidgets(
       'partial sending to several people says the count and offers who was '
       'missed',
