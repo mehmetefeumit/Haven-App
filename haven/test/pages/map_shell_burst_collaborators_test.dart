@@ -66,12 +66,12 @@ bool resumeEndsSends(String source) {
     method: '_onResumed',
   );
   const end = 'ref.read(relayServiceProvider).endBackgroundSends()';
-  if (!directStatements(block).contains(end)) return false;
-  final text = block.toSource();
-  final at = text.indexOf(end);
-  final firstAwait = text.indexOf(RegExp(r'\bawait\b'));
-  return (firstAwait < 0 || at < firstAwait) &&
-      at < text.indexOf('setTickSink(');
+  final ends = directStatements(block).where((s) => s.source == end);
+  if (ends.isEmpty) return false;
+  final at = ends.first.offset;
+  final firstAwait = firstToken(block, 'await');
+  final sink = firstToken(block, 'setTickSink');
+  return (firstAwait == null || at < firstAwait) && sink != null && at < sink;
 }
 
 /// The named arguments of the one `<name>(...)` invocation or instance
@@ -730,6 +730,14 @@ class _S {
         'try { a(); } on Object { $end } $sink',
         'final f = () { $end }; $sink',
         'if (b) return; $end $sink',
+        "if (b) throw StateError(''); $end $sink",
+        "throw StateError(''); $end $sink",
+        'try { a(); } on Object { rethrow; } $end $sink',
+        // An end in a closure ahead of the await, the real one after it.
+        'final f = () { $end }; await a(); $end $sink',
+        'final f = () { $end }; $sink $end',
+        'if (b) { $end } await a(); $end $sink',
+        'await for (final x in y) {} $end $sink',
       ]) {
         expect(passes(body), isFalse, reason: body);
       }

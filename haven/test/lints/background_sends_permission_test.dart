@@ -155,9 +155,9 @@ bool _mainRegistersEndsFirst(String source) {
   final direct = directStatements(
     (main.functionExpression.body as BlockFunctionBody).block,
   );
-  final ends = direct.indexOf(_registersEnds);
+  final ends = direct.indexWhere((s) => s.source == _registersEnds);
   final wake = direct.indexWhere(
-    (s) => s.startsWith('registerIosBackgroundCatchupHandler('),
+    (s) => s.source.startsWith('registerIosBackgroundCatchupHandler('),
   );
   return ends >= 0 && ends < wake;
 }
@@ -269,6 +269,9 @@ void main() {
       'try { await a(); } on Object { $_registersEnds; } $wake',
       'final f = () { $_registersEnds; }; $wake',
       'if (a) return; $_registersEnds; $wake',
+      "if (a) throw StateError(''); $_registersEnds; $wake",
+      "throw StateError(''); $_registersEnds; $wake",
+      'try { a(); } on Object { rethrow; } $_registersEnds; $wake',
     ]) {
       expect(passes(body), isFalse, reason: body);
     }
