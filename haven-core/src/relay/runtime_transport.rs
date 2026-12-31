@@ -1751,6 +1751,16 @@ impl HavenAdapter {
                 }),
             }
         }
+        // Haven mines no proof of work, and the runtime does for a Welcome
+        // refused as `pow:`, so it is told of a plain refusal (T-WELCOME-POW).
+        if matches!(request.target, TransportPublishTarget::Inbox { .. }) {
+            for failure in &mut failed {
+                if failure.rejection_category == Some(TransportEndpointRejectionCategory::Pow) {
+                    failure.rejection_category =
+                        Some(TransportEndpointRejectionCategory::Restricted);
+                }
+            }
+        }
         // A removal the user asked for is never undone on a relay's refusal:
         // the member would stay, silently. The same bytes are sent again —
         // except to a relay that asked for authentication, whose refusal no
@@ -1861,7 +1871,9 @@ impl TransportAdapter for HavenAdapter {
         Arc::new(NoKnownLimit)
     }
 
-    /// No proof of work is ever mined.
+    /// None is ever known, so no Welcome is sealed with proof of work: Haven
+    /// mines none, and a relay that demands it is not served that event
+    /// (T-WELCOME-POW).
     fn cached_relay_pow_difficulty(&self, _endpoint: &TransportEndpoint) -> Option<u8> {
         None
     }
@@ -5585,6 +5597,44 @@ mod tests {
         store(&rig, row);
         let refused = failure(rig.adapter.publish_commit(request).await);
         assert_eq!(refused.kind, TerminalRejected);
+    }
+
+    /// The runtime mines for a Welcome whose refusal is named as a demand for
+    /// proof of work, so a Welcome's never is. A circle's event keeps the name
+    /// and the class it is judged by; a removal's is not one that ends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_welcomes_demand_for_proof_of_work_is_kept_from_the_runtime() {
+        use TransportEndpointFailureKind::{PossiblyExposed, TerminalRejected};
+        use TransportEndpointRejectionCategory::{Pow, Restricted};
+        let relay = ScriptedRelay::start();
+        relay.on_publish(|_| Verdict::Refuse("pow: difficulty 28 is required".to_owned()));
+        let told = |failure: TransportEndpointFailure| {
+            assert_eq!(failure.required_pow_difficulty, None);
+            (failure.kind, failure.rejection_category)
+        };
+
+        let rig = rig();
+        let welcome = to_inbox(&welcome_event(rig.clock.secs()), &[relay.url()]);
+        assert_eq!(
+            told(failure(rig.adapter.publish(welcome).await)),
+            (TerminalRejected, Some(Restricted))
+        );
+
+        for (change, kind) in [
+            ("update_group_data", TerminalRejected),
+            ("remove_members", PossiblyExposed),
+        ] {
+            let request = to_circle(&change_event(&rig), &[relay.url()]);
+            let mut row = staged(&request);
+            row.set_host_change(change).expect("a host change");
+            store(&rig, row);
+            assert_eq!(
+                told(failure(rig.adapter.publish_commit(request).await)),
+                (kind, Some(Pow)),
+                "{change}"
+            );
+        }
+        assert_eq!(relay.offers(), 3, "one frame each");
     }
 
     /// A commit drained from a queued change and refused for authentication

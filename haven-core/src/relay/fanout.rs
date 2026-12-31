@@ -3353,7 +3353,9 @@ mod tests {
 
     use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
     use cgka_traits::message::MessageState;
-    use cgka_traits::storage::{GroupStorage, MessageStorage, OutboundFanoutStorage};
+    use cgka_traits::storage::{
+        GroupStorage, MaintenanceStorage, MessageStorage, OutboundFanoutStorage,
+    };
     use cgka_traits::{EventSizeClass, OversizedArtifact, SystemWallClock};
     use nostr::event::FinalizeEvent;
     use nostr::prelude::{EventId, Kind};
@@ -8841,6 +8843,178 @@ mod tests {
             assert_eq!(made.welcome_too_large, too_large, "{answer}");
             assert!(!made.reinvite_owed, "{answer}");
         }
+    }
+
+    /// Every gift wrap `relay` is sent from now on, in order. One that carries
+    /// no proof of work is refused for it, or, with `takes`, kept.
+    fn wraps_sent_to(relay: &ScriptedRelay, takes: bool) -> Arc<Mutex<Vec<nostr::prelude::Event>>> {
+        let sent = Arc::<Mutex<Vec<nostr::prelude::Event>>>::default();
+        let log = Arc::clone(&sent);
+        relay.on_publish(move |event| {
+            log.lock().expect("wraps").push(event.clone());
+            let mined = event.tags.iter().any(|tag| tag.kind() == "nonce");
+            if takes || mined {
+                Verdict::Keep
+            } else {
+                Verdict::Refuse("pow: difficulty 28 is required".to_owned())
+            }
+        });
+        sent
+    }
+
+    /// Whether a second wrap of a Welcome was ever made for a relay that
+    /// asked for proof of work.
+    fn mined(party: &Party) -> bool {
+        let records = party
+            .host
+            .store()
+            .list_transport_fanouts()
+            .unwrap_or_else(|_| panic!("the records are read"));
+        assert_eq!(records.len(), 1, "premise: the Welcome's record");
+        records[0].pow_message.is_some()
+    }
+
+    /// Haven mines no proof of work: a relay that demands it is offered the
+    /// Welcome as it is, once a pass and across a restart, and each hold ends
+    /// with the Welcome still owed. The wrap MDK owes is the one that was
+    /// sent, stamp and all, so what is told of its end
+    /// (`tell_ended_welcomes`) is judged as what is sent is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_a_relay_wants_proof_of_work_for_is_offered_unchanged_once_a_pass() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = || Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let beside = Beside::default();
+        let mut alice = Party::open_beside(clocks(), beside.clone());
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        let route = endpoints(&[&inbox]);
+        alice.host.routing().set_inbox(bob.id(), route.clone());
+        let sent = wraps_sent_to(&inbox, false);
+
+        let group = found(&alice, &[&relay], vec![invited]).await;
+        assert_eq!(sent.lock().expect("wraps").len(), 1, "frames of the create");
+
+        for pass in 2..=4 {
+            if pass == 4 {
+                alice = alice.closed().opened_beside(clocks(), beside.clone());
+                alice.host.routing().set_inbox(bob.id(), route.clone());
+            }
+            // Past MDK's longest wait after a refusal.
+            for _ in 0..90 {
+                moved.pass();
+            }
+            uptime.advance(std::time::Duration::from_mins(90));
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+            let mut d = alice.host.drive().await.expect("a hold");
+            assert!(!p.resume(&mut d).await.errored);
+            assert_eq!(
+                welcome_states(&mut d, &group),
+                [(bob.id(), WelcomeState::Pending)]
+            );
+            let owed = d
+                .local(None, |rt| rt.outstanding_welcome_deliveries())
+                .unwrap_or_else(|_| panic!("the Welcomes owed are read"));
+            drop(d);
+
+            let sent = sent.lock().expect("wraps").clone();
+            assert_eq!(sent.len(), pass, "one frame a pass");
+            assert!(
+                sent.iter().all(|wrap| wrap.id == sent[0].id),
+                "a second wrap was sent"
+            );
+            let [(_, wrap)] = owed.as_slice() else {
+                panic!("one Welcome is owed")
+            };
+            let is_the_one_sent = wrap.id.as_slice() == sent[0].id.as_bytes()
+                && wrap.timestamp.0 == sent[0].created_at.as_secs();
+            assert!(is_the_one_sent, "another wrap is owed than was sent");
+        }
+        assert!(!mined(&alice));
+    }
+
+    /// A Welcome one inbox relay took is delivered, by one wrap: the relay
+    /// that demands proof of work is never sent another, which the invitee
+    /// would be shown as a second invitation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_one_relay_took_reaches_no_other_as_a_second_wrap() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let alice = Party::open_beside(clocks, Beside::default());
+        let bob = Party::open();
+        let (relay, taking, demanding) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let invited = key_package(&bob, &taking).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&demanding, &taking]));
+        let (taken, refused) = (
+            wraps_sent_to(&taking, true),
+            wraps_sent_to(&demanding, false),
+        );
+
+        let group = found(&alice, &[&relay], vec![invited]).await;
+        for _ in 0..90 {
+            moved.pass();
+        }
+        uptime.advance(std::time::Duration::from_mins(90));
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            [(bob.id(), WelcomeState::Sent)]
+        );
+        drop(d);
+
+        let (taken, refused) = (taken.lock().expect("wraps"), refused.lock().expect("wraps"));
+        assert_eq!(taken.len(), 1, "taken once");
+        assert!(!refused.is_empty(), "premise: the other relay was asked");
+        assert!(
+            refused.iter().all(|wrap| wrap.id == taken[0].id),
+            "a second wrap was sent"
+        );
+    }
+
+    /// A stop that lands while a relay demands proof of work for a Welcome
+    /// has nothing to wait for: the hold makes no other wrap and sends no
+    /// other frame, and the Welcome stays owed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_a_demand_for_proof_of_work_finds_nothing_being_mined() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        let gate = Arc::clone(alice.host.gate());
+        inbox.on_publish(move |_| {
+            gate.stop_sends();
+            Verdict::Refuse("pow: difficulty 28 is required".to_owned())
+        });
+
+        let group = found(&alice, &[&relay], vec![invited]).await;
+
+        assert_eq!(inbox.offers(), 1);
+        assert!(!mined(&alice));
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            [(bob.id(), WelcomeState::Pending)]
+        );
     }
 
     /// The call in which an invite is found lost to a peer's longer branch
