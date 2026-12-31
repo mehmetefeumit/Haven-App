@@ -66,6 +66,7 @@ impl Time {
             wall: self.clone(),
             uptime: self.clone(),
             convergence: Some(self.convergence.clone()),
+            ..Clocks::default()
         };
         Party::open_beside(clocks, Beside::default())
     }

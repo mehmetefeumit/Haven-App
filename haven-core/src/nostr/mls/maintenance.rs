@@ -1082,7 +1082,7 @@ mod tests {
             Clocks {
                 wall: self.wall.clone(),
                 uptime: self.uptime.clone(),
-                convergence: None,
+                ..Clocks::default()
             }
         }
 

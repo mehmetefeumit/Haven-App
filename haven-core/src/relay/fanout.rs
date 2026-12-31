@@ -5740,7 +5740,7 @@ mod tests {
         let clocks = Clocks {
             wall: wall.clone(),
             uptime: uptime.clone(),
-            convergence: None,
+            ..Clocks::default()
         };
         let party = Party::open_beside(clocks, Beside::default());
         (party, wall, uptime)

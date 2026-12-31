@@ -1075,6 +1075,8 @@ impl OneRelay {
         dial: Duration,
         mut met: &mut (impl FusedFuture<Output = ()> + Unpin),
     ) -> Result<Relay, Unsent> {
+        #[cfg(any(test, feature = "test-utils"))]
+        let url = &self.pool.dialled(url);
         let ends = tokio::time::Instant::now() + dial;
         loop {
             let relay = fresh_publish_target(&self.client, url)
@@ -3463,6 +3465,33 @@ mod tests {
         rig.clock.advance(AMBIGUOUS_RETRY_BASE);
         assert_eq!(send().await, refused);
         assert_eq!(relay.offers(), 2);
+    }
+
+    /// A test's relay map changes the address dialled and nothing kept per
+    /// relay: a refusal at the mapped address holds the relay under the name
+    /// the record gives it, for the send and for whoever asks how long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_paced_after_a_refusal_stays_paced_under_a_relay_map() {
+        let (named, mapped) = (ScriptedRelay::start(), ScriptedRelay::start());
+        mapped.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
+        let rig = rig();
+        let to = mapped.url().to_owned();
+        rig.relay.pool.dial_through(Arc::new(move |_| to.clone()));
+        let event = change_event(&rig);
+        let checked = Checked::of(&event).expect("a signed event");
+        let endpoint = TransportEndpoint(named.url().to_owned());
+        let send = || rig.relay.send(&endpoint, checked, AMPLE, None);
+        let row = staged(&to_circle(&event, &[named.url()]));
+        let wait = || rig.routing.resend_wait_ms(&row, rig.clock.now_ms());
+
+        assert!(matches!(send().await, Answer::Refused { .. }));
+        assert_eq!(send().await, Answer::NotSent(Unsent::Early));
+        assert_eq!(u128::from(wait()), AMBIGUOUS_RETRY_BASE.as_millis());
+        rig.clock.advance(AMBIGUOUS_RETRY_BASE);
+        assert_eq!(wait(), 0);
+        assert!(matches!(send().await, Answer::Refused { .. }));
+        assert_eq!((named.offers(), mapped.offers()), (0, 2));
+        assert_eq!(named.connections(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

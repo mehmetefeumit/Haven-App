@@ -760,6 +760,8 @@ struct Opening<'a> {
     uptime: Arc<dyn MonotonicClock>,
     entropy: Arc<dyn EntropySource>,
     #[cfg(any(test, feature = "test-utils"))]
+    relay_map: Option<crate::test_seams::RelayMap>,
+    #[cfg(any(test, feature = "test-utils"))]
     convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,
     progress: &'a dyn Fn(OpenProgress),
 }
@@ -784,14 +786,15 @@ pub struct TestOpening<'a> {
     pub marker: Arc<dyn UpgradeMarker>,
     /// The entropy source.
     pub entropy: Arc<dyn EntropySource>,
-    /// What a test may set besides: its clocks.
+    /// What a test may set besides: its clocks and its relay map.
     pub options: TestOpenOptions,
 }
 
 /// What a test sets of the session it opens, each the system's by default.
 ///
-/// Its clocks today, and the place to add a further one: a caller names only
-/// what it sets, over [`Self::default`], so a new field changes no call site.
+/// Its clocks and its relay map, and the place to add a further one: a caller
+/// names only what it sets, over [`Self::default`], so a new field changes no
+/// call site.
 /// (The attribute holds the integration tests and the other crates to that.)
 #[non_exhaustive]
 #[cfg(any(test, feature = "test-utils"))]
@@ -802,6 +805,9 @@ pub struct TestOpenOptions {
     pub uptime: Arc<dyn MonotonicClock>,
     /// MDK's convergence clock; `None` for the system's.
     pub convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,
+    /// Where the session's sends dial each relay; `None` for the relay's own
+    /// address. What is kept per relay stays under that address.
+    pub relay_map: Option<crate::test_seams::RelayMap>,
 }
 
 /// The system's.
@@ -812,6 +818,7 @@ impl Default for TestOpenOptions {
             wall: Arc::new(SystemWallClock),
             uptime: Arc::new(SystemMonotonicClock::default()),
             convergence: None,
+            relay_map: None,
         }
     }
 }
@@ -858,6 +865,8 @@ impl SessionHost {
             // The operating system's, and no parameter of this function can
             // name another.
             entropy: Arc::new(OsEntropy),
+            #[cfg(any(test, feature = "test-utils"))]
+            relay_map: None,
             #[cfg(any(test, feature = "test-utils"))]
             convergence: None,
             progress,
@@ -960,6 +969,7 @@ impl SessionHost {
             wall: opening.options.wall,
             uptime: opening.options.uptime,
             entropy: opening.entropy,
+            relay_map: opening.options.relay_map,
             convergence: opening.options.convergence,
             progress: &|_| {},
         })
@@ -1013,6 +1023,12 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
         Arc::clone(&o.uptime),
         o.latch,
     );
+    // Before the runtime exists, so before its first send. The pool outlives
+    // a session opened anew in place, and its map with it.
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(map) = o.relay_map {
+        transport.relay.pool.dial_through(map);
+    }
     let parts = RuntimeParts {
         keys,
         sealer: Arc::clone(&sealer),
@@ -2653,6 +2669,9 @@ mod tests {
             "pub struct TestOpenOptions {",
             "impl Default for TestOpenOptions",
             "convergence: Option<Arc<dyn cgka_engine::ConvergenceClock>>,\n    progress",
+            "relay_map: Option<crate::test_seams::RelayMap>,\n    #[cfg",
+            "relay_map: None,\n            #[cfg",
+            "if let Some(map) = o.relay_map {",
             "let config = match o.convergence {",
             "pub fn open_for_test(",
             "pub fn open_unencrypted(",

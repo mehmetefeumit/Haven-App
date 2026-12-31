@@ -32,6 +32,8 @@ use super::live_sync::config::RELAY_LIFECYCLE_OP_TIMEOUT_SECS;
 use super::manager::{close_pool, drop_publish_target, statuses, RelayManager};
 use super::runtime_transport::FIRST_SEND_ROOM;
 use super::types::RelayConnectionStatus;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::test_seams::RelayMap;
 
 // The bound above.
 const _: () = assert!(FIRST_SEND_ROOM.as_secs() == 15);
@@ -75,6 +77,9 @@ pub struct SendPool {
     usage: watch::Sender<Use>,
     /// What each waiter reads through.
     seen: watch::Receiver<Use>,
+    /// A test's: where each relay's address is dialled instead.
+    #[cfg(any(test, feature = "test-utils"))]
+    map: std::sync::OnceLock<RelayMap>,
     /// A test's: no close ends by itself.
     #[cfg(test)]
     hangs: std::sync::atomic::AtomicBool,
@@ -87,6 +92,8 @@ impl SendPool {
             client,
             usage,
             seen,
+            #[cfg(any(test, feature = "test-utils"))]
+            map: std::sync::OnceLock::new(),
             #[cfg(test)]
             hangs: false.into(),
         })
@@ -143,6 +150,12 @@ impl SendPool {
             return self.close_when_idle(CloseUntil::Closed).await;
         };
         let dropped = async {
+            // The manager reads over this same client at the address itself,
+            // so under a map a relay can have a socket at each.
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Ok(Some(relay)) = self.client.relay(&self.dialled(url)).await {
+                drop_publish_target(&self.client, &relay).await;
+            }
             if let Ok(Some(relay)) = self.client.relay(url).await {
                 drop_publish_target(&self.client, &relay).await;
             }
@@ -151,6 +164,33 @@ impl SendPool {
             // Cut by its bound: the next attempt out closes the pool instead.
             self.usage.send_modify(|usage| usage.once = true);
         }
+    }
+
+    /// Has every later send dial through `map`. Set once, before the
+    /// session's first send; a later map is ignored.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn dial_through(&self, map: RelayMap) {
+        let _ = self.map.set(map);
+    }
+
+    /// Where a send to the relay `url` is dialled: at `url`, but under a
+    /// test's map. It names a socket and nothing else: what is kept per relay,
+    /// here and in the durable record, stays under `url`.
+    ///
+    /// # Panics
+    ///
+    /// When the map answers an address Haven does not dial.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn dialled(&self, url: &nostr::prelude::RelayUrl) -> nostr::prelude::RelayUrl {
+        self.map.get().map_or_else(
+            || url.clone(),
+            |map| {
+                nostr::prelude::RelayUrl::parse(&map(url.as_str()))
+                    .ok()
+                    .filter(super::url_norm::may_dial)
+                    .expect("a test's relay map answers an address Haven dials")
+            },
+        )
     }
 
     /// Resolves while no close is under way.
@@ -461,6 +501,37 @@ mod tests {
 
         pool.close_ended().await;
         assert!(pool.client.relays().await.is_empty());
+    }
+
+    /// Under a test's relay map a relay has a socket where it is sent to and
+    /// one where the manager read from it: dropping it leaves neither, and
+    /// leaves every other relay.
+    #[tokio::test]
+    async fn a_relay_dropped_under_a_relay_map_leaves_neither_of_its_sockets() {
+        let relays = [
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        ];
+        let [named, mapped, other] = &relays;
+        let pool = connected_to(&[named, mapped, other]).await;
+        let (from, to) = (
+            RelayManager::validate_single_relay_url(named.url()).expect("a relay"),
+            mapped.url().to_owned(),
+        );
+        let asked = from.clone();
+        pool.dial_through(Arc::new(move |url| {
+            assert!(url == asked.as_str(), "asked for another relay");
+            to.clone()
+        }));
+
+        pool.drop_relay(&from).await;
+
+        let left = pool.client.relays().await;
+        assert_eq!(left.len(), 1);
+        let kept = RelayManager::validate_single_relay_url(other.url()).expect("a relay");
+        assert!(left.contains_key(&kept));
+        assert_eq!(connected(&pool).await, 1);
     }
 
     /// Neither an attempt nor an open uses the pool while a close is under
