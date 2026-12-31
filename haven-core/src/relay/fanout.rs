@@ -8988,27 +8988,48 @@ mod tests {
         );
     }
 
-    /// A stop that lands while a relay demands proof of work for a Welcome
-    /// has nothing to wait for: the hold makes no other wrap and sends no
-    /// other frame, and the Welcome stays owed.
+    /// A stop that lands once a relay's demand for proof of work has been read,
+    /// while another relay's silence keeps the hold open, has nothing to wait
+    /// for: the hold makes no other wrap and sends neither relay another
+    /// frame, and the Welcome stays owed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_during_a_demand_for_proof_of_work_finds_nothing_being_mined() {
         let (alice, bob) = (Party::open(), Party::open());
-        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
-        let invited = key_package(&bob, &inbox).await;
+        let (relay, demanding, silent) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let invited = key_package(&bob, &demanding).await;
         alice
             .host
             .routing()
-            .set_inbox(bob.id(), endpoints(&[&inbox]));
-        let gate = Arc::clone(alice.host.gate());
-        inbox.on_publish(move |_| {
+            .set_inbox(bob.id(), endpoints(&[&demanding, &silent]));
+        let _ = wraps_sent_to(&demanding, false);
+        silent.on_publish(|_| Verdict::KeepSilently);
+        let gate = alice.host.gate();
+        let ended = std::sync::atomic::AtomicBool::new(false);
+
+        let create = async {
+            let group = found(&alice, &[&relay], vec![invited]).await;
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            group
+        };
+        // The tally outlasts the hold, so a refusal read is always seen here.
+        let stop = async {
+            let (mut refused, mut over) = (false, false);
+            while !(over || refused && silent.offers() > 0) {
+                tokio::task::yield_now().await;
+                over = ended.load(std::sync::atomic::Ordering::SeqCst);
+                refused |= gate.take_tally().refused;
+            }
             gate.stop_sends();
-            Verdict::Refuse("pow: difficulty 28 is required".to_owned())
-        });
+            refused
+        };
+        let (group, refused) = tokio::join!(create, stop);
 
-        let group = found(&alice, &[&relay], vec![invited]).await;
-
-        assert_eq!(inbox.offers(), 1);
+        assert!(refused, "premise: the demand was read");
+        assert_eq!((demanding.offers(), silent.offers()), (1, 1));
         assert!(!mined(&alice));
         let mut d = alice.host.drive().await.expect("a hold");
         assert_eq!(
