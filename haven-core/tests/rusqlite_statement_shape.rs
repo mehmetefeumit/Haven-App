@@ -1,28 +1,14 @@
-//! Pins the one rusqlite behaviour change the MDK v0.10.4 bump (rusqlite 0.32 →
-//! 0.40.1) made fatal for code that compiles: since 0.35, `execute`,
-//! `prepare`, `prepare_cached` and `query_row` refuse SQL carrying a second
-//! statement at runtime (`MultipleStatement`), where 0.32 silently ran the
-//! first. A u64/usize bind — the other break — no longer compiles without the
-//! opt-in `fallible_uint` feature Haven does not enable, so the compiler
-//! already pins it.
+//! Every SQL literal Haven hands `rusqlite`'s `execute`, `prepare`,
+//! `prepare_cached` or `query_row` holds one statement: they refuse a second
+//! at runtime (`MultipleStatement`), so one compiles and fails on a device.
+//! A single trailing `;` is allowed; several statements go through
+//! `execute_batch`.
 //!
-//! A source scan over every Haven file that talks to `SQLite`: each string
-//! literal handed to one of those calls holds at most one statement (a single
-//! trailing `;` is allowed). Multi-statement SQL goes through `execute_batch`.
+//! A source scan over every Rust file of both shipped crates. A `u64` or
+//! `usize` bind needs no scan: it does not compile without the opt-in
+//! `fallible_uint` feature, which Haven does not enable.
 
-const FILES: [&str; 11] = [
-    "src/circle/storage.rs",
-    "src/circle/storage_contamination.rs",
-    "src/circle/storage_key_packages.rs",
-    "src/circle/storage_member_directory.rs",
-    "src/circle/storage_profile.rs",
-    "src/circle/storage_profile_sync.rs",
-    "src/circle/storage_relay_prefs.rs",
-    "src/circle/manager.rs",
-    "src/tiles/storage.rs",
-    "src/nostr/mls/storage.rs",
-    "src/nostr/mls/manager.rs",
-];
+use std::path::Path;
 
 const SINGLE_STATEMENT_CALLS: [&str; 4] =
     [".execute(", ".prepare(", ".prepare_cached(", ".query_row("];
@@ -52,7 +38,7 @@ fn literal_at(source: &str, at: usize) -> Option<&str> {
 }
 
 /// Every `(file, line, literal)` that carries more than one statement.
-fn multi_statement_literals(files: &[(&str, String)]) -> Vec<(String, usize, String)> {
+fn multi_statement_literals(files: &[(String, String)]) -> Vec<(String, usize, String)> {
     let mut found = Vec::new();
     for (name, source) in files {
         for call in SINGLE_STATEMENT_CALLS {
@@ -66,7 +52,7 @@ fn multi_statement_literals(files: &[(&str, String)]) -> Vec<(String, usize, Str
                 let statement = statement.strip_suffix(';').unwrap_or(statement);
                 if statement.contains(';') {
                     let line = source[..at].matches('\n').count() + 1;
-                    found.push(((*name).to_owned(), line, literal.to_owned()));
+                    found.push((name.clone(), line, literal.to_owned()));
                 }
             }
         }
@@ -74,35 +60,40 @@ fn multi_statement_literals(files: &[(&str, String)]) -> Vec<(String, usize, Str
     found
 }
 
+/// Every `.rs` file under `dir`, with its text.
+fn rust_files(dir: &Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).expect("read a source directory") {
+        let path = entry.expect("a directory entry").path();
+        if path.is_dir() {
+            rust_files(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = std::fs::read_to_string(&path).expect("read a source file");
+            found.push((path.display().to_string(), source));
+        }
+    }
+}
+
 #[test]
 fn haven_sqlite_statements_are_single_and_sign_typed() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files: Vec<(&str, String)> = FILES
-        .iter()
-        .map(|name| {
-            let source = std::fs::read_to_string(root.join(name))
-                .unwrap_or_else(|_| panic!("{name} must exist; update FILES when it moves"));
-            (*name, source)
-        })
-        .collect();
-    let scanned: usize = files
-        .iter()
-        .map(|(_, source)| {
-            SINGLE_STATEMENT_CALLS
-                .iter()
-                .map(|call| source.matches(call).count())
-                .sum::<usize>()
-        })
-        .sum();
-    assert!(
-        scanned > 0,
-        "anti-vacuity: the scan found no SQL call at all"
-    );
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&core.join("src"), &mut files);
+    rust_files(&core.join("../haven/rust_builder/src"), &mut files);
+    // Each store Haven keeps is among what was read, and calls SQLite there.
+    for store in ["circle/storage.rs", "tiles/storage.rs", "mls/storage.rs"] {
+        let scanned = files.iter().any(|(name, source)| {
+            name.ends_with(store)
+                && SINGLE_STATEMENT_CALLS
+                    .iter()
+                    .any(|call| source.contains(call))
+        });
+        assert!(scanned, "anti-vacuity: no SQL call was read in {store}");
+    }
 
     let violations = multi_statement_literals(&files);
     assert!(
         violations.is_empty(),
-        "rusqlite ≥ 0.35 refuses a second statement in these calls at runtime; use \
+        "rusqlite refuses a second statement in these calls at runtime; use \
          `execute_batch`: {violations:?}"
     );
 }
@@ -126,14 +117,14 @@ fn the_scan_catches_a_second_statement_in_every_literal_form() {
     ];
     for (form, source) in &planted {
         assert_eq!(
-            multi_statement_literals(&[("planted.rs", source.clone())]).len(),
+            multi_statement_literals(&[("planted.rs".to_owned(), source.clone())]).len(),
             1,
             "the {form} literal must be caught"
         );
     }
     let fine = r#"conn.execute("DELETE FROM a;", [])?; conn.execute_batch("A; B;")?;"#.to_owned();
     assert!(
-        multi_statement_literals(&[("fine.rs", fine)]).is_empty(),
+        multi_statement_literals(&[("fine.rs".to_owned(), fine)]).is_empty(),
         "one trailing `;` and `execute_batch` are not violations"
     );
 }
