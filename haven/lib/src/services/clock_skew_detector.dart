@@ -80,13 +80,32 @@ enum DeviceClockComplaint {
   unspecified,
 }
 
+/// What Haven sent when a relay judged this device's timestamp.
+///
+/// Each is judged by relays of its own, so an acceptance of one says nothing
+/// about a refusal of another.
+enum ClockedSend {
+  /// A location, sent to its circle's relays.
+  location,
+
+  /// A circle change, a leave or anything else a drive sends.
+  change,
+
+  /// One of the account's own relay lists.
+  relayList,
+
+  /// The account's `KeyPackage`.
+  keyPackage,
+}
+
 /// Which signal, if any, is currently accusing the device clock.
 enum ClockSkewSignal {
   /// No evidence of clock skew.
   none,
 
-  /// No relay accepted a location, and at least one blamed the timestamp.
-  /// Location sharing is not working *right now*.
+  /// A relay blamed the timestamp of something Haven sent, and none has taken
+  /// one of that kind since: sharing, or being invited, is not working
+  /// *right now*.
   relayRejectedTimestamp,
 
   /// Independent, MLS-authenticated circle members consistently report times
@@ -203,7 +222,7 @@ class ClockSkewDetector {
   final StreamController<ClockSkewStatus> _changes =
       StreamController<ClockSkewStatus>.broadcast();
 
-  DeviceClockComplaint? _relayComplaint;
+  final Map<ClockedSend, DeviceClockComplaint> _relayComplaints = {};
   ClockSkewStatus _status = ClockSkewStatus.healthy;
 
   /// The current verdict.
@@ -218,57 +237,63 @@ class ClockSkewDetector {
   // -------------------------------------------------------------------------
 
   /// Records what the one send of a sealed location did, by variant: a send
-  /// a relay took clears the relay signal, and so does one every answering
-  /// relay refused for something other than its time (the relays judged the
-  /// event and blamed nothing about its clock); one no relay took with at
-  /// least one blaming its timestamp raises it in that direction; one no
-  /// relay was reached for, or that was not sent, says nothing either way.
+  /// a relay took clears a location's complaint; one no relay took with at
+  /// least one blaming its timestamp raises it in that direction. A refusal
+  /// for anything else judged no timestamp, and one no relay was reached for,
+  /// or that was not sent, says nothing either way.
   void recordLocationPublish(LocationPublishFfi publish) {
     switch (publish) {
-      case LocationPublishFfi.accepted || LocationPublishFfi.refused:
-        _setRelayComplaint(null);
+      case LocationPublishFfi.accepted:
+        recordRelayAccepted(ClockedSend.location);
       case LocationPublishFfi.clockAhead:
-        _setRelayComplaint(DeviceClockComplaint.ahead);
+        recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.ahead,
+        );
       case LocationPublishFfi.clockBehind:
-        _setRelayComplaint(DeviceClockComplaint.behind);
+        recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.behind,
+        );
       case LocationPublishFfi.clockUnspecified:
-        _setRelayComplaint(DeviceClockComplaint.unspecified);
-      case LocationPublishFfi.unreachable ||
+        recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.unspecified,
+        );
+      case LocationPublishFfi.refused ||
+          LocationPublishFfi.unreachable ||
           LocationPublishFfi.expired ||
-          LocationPublishFfi.superseded ||
-          LocationPublishFfi.ended ||
-          LocationPublishFfi.inFlight:
+          LocationPublishFfi.ended:
         break;
     }
   }
 
-  /// Records what a drive's relays blamed on this device's clock, by variant:
-  /// the core hands it over only when no relay took what the drive sent
-  /// (a seal's, a leave's, a change's, an ingest's or a resume's drives). A
-  /// drive that blamed nothing says nothing either way: it may have sent
-  /// nothing at all.
-  void recordDriveClockRejection(DeviceClockComplaintFfi complaint) {
-    _setRelayComplaint(switch (complaint) {
+  /// Records that a relay blamed this device's clock for refusing a [send].
+  /// The absence of one says nothing: nothing at all may have been sent.
+  void recordRelayRejection(
+    ClockedSend send,
+    DeviceClockComplaintFfi complaint,
+  ) {
+    _relayComplaints[send] = switch (complaint) {
       DeviceClockComplaintFfi.ahead => DeviceClockComplaint.ahead,
       DeviceClockComplaintFfi.behind => DeviceClockComplaint.behind,
       DeviceClockComplaintFfi.unspecified => DeviceClockComplaint.unspecified,
-    });
-  }
-
-  /// Records a change a relay acknowledged: a relay took this device's
-  /// timestamp, so the relay signal clears, as an answered location send
-  /// clears it — a clock that was fixed stops showing the banner even with
-  /// sharing off.
-  void recordDriveAccepted() => _setRelayComplaint(null);
-
-  void _setRelayComplaint(DeviceClockComplaint? complaint) {
-    if (_relayComplaint == complaint) {
-      _recompute();
-      return;
-    }
-    _relayComplaint = complaint;
+    };
     _recompute();
   }
+
+  /// Records that a relay took a [send] with this device's timestamp: it ends
+  /// that kind's complaint and no other's, since the relays that refused the
+  /// other kinds may refuse them still.
+  void recordRelayAccepted(ClockedSend send) {
+    _relayComplaints.remove(send);
+    _recompute();
+  }
+
+  /// What the relays blamed on this device's clock when they last refused a
+  /// [send], while none has taken one since.
+  DeviceClockComplaint? complaintAbout(ClockedSend send) =>
+      _relayComplaints[send];
 
   // -------------------------------------------------------------------------
   // Signal 2 — corroborated peer timestamps (the *behind* direction).
@@ -334,7 +359,7 @@ class ClockSkewDetector {
   /// Forgets all accumulated evidence (identity deletion, sign-out, tests).
   void reset() {
     _peerSamples.clear();
-    _relayComplaint = null;
+    _relayComplaints.clear();
     _recompute();
   }
 
@@ -359,10 +384,14 @@ class ClockSkewDetector {
   }
 
   ClockSkewStatus _evaluate() {
-    // The relay signal outranks the peer signal: it means location sharing is
-    // failing *right now*, whereas the peer signal means it is failing
+    // The relay signal outranks the peer signal: it means something Haven sent
+    // is failing *right now*, whereas the peer signal means it is failing
     // invisibly. Both are worth saying; the more urgent one wins the surface.
-    final relayComplaint = _relayComplaint;
+    // Of several complaints the first kind by [ClockedSend]'s order is shown.
+    final relayComplaint = ClockedSend.values
+        .map(complaintAbout)
+        .nonNulls
+        .firstOrNull;
     if (relayComplaint != null) {
       return ClockSkewStatus(
         signal: ClockSkewSignal.relayRejectedTimestamp,

@@ -434,7 +434,10 @@ class NostrSubscriptionService implements SubscriptionService {
   /// subscription, and a caller that went on to wait for a backlog nobody
   /// requested would spend the whole wait budget to learn nothing.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async {
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async {
     // As the pause does: a session still coming up is not a missing one, and
     // reporting it as a failed open would stamp a receive fault that is not
     // there and send this burst's publish out with no backlog wait.
@@ -444,10 +447,26 @@ class NostrSubscriptionService implements SubscriptionService {
     try {
       return await engine.openBackgroundBurstWithin(
         budgetMs: BigInt.from(budget.inMilliseconds),
+        sendsPermitted: sends?.permitted ?? false,
+        sendsEpoch: sends?.epoch ?? BigInt.zero,
       );
     } on Object catch (e) {
       debugPrint('[Subscription] burst open failed: ${e.runtimeType}');
       throw const SubscriptionServiceException('failed to open burst');
+    }
+  }
+
+  @override
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends}) async {
+    final engine = _engine;
+    if (engine == null || sends == null || !sends.permitted) return;
+    try {
+      await engine.runBurstMaintenance(
+        sendsPermitted: sends.permitted,
+        sendsEpoch: sends.epoch,
+      );
+    } on Object catch (e) {
+      debugPrint('[Subscription] burst maintenance failed: ${e.runtimeType}');
     }
   }
 

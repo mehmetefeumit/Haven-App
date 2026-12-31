@@ -151,10 +151,21 @@ abstract class SubscriptionService {
   ///
   /// [budget] is how long the burst's drives have, from now: no drive the
   /// burst makes begins a relay call it would not have the room to finish.
+  /// [sends] is what the burst may send, read right before the call; `null`,
+  /// or one that does not permit it, begins no change of a circle.
   ///
   /// No session — none installed, or one that has stopped — answers
   /// [BurstOpenFfi.noSession], typed, and opens nothing.
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget);
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  });
+
+  /// The burst's maintenance, for after its location pass: the `KeyPackage`
+  /// and the stored sends, in what is left of the burst. [sends] is read anew
+  /// for this call; `null`, or one that does not permit it, does nothing, as
+  /// does a session that is not in a burst. Never throws.
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends});
 
   /// Starts a session directly into a background burst (decision 190), for a
   /// burst that finds no session: subscribed, making no commit, claiming no

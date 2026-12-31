@@ -9,7 +9,8 @@ import 'package:haven/src/rust/api.dart';
 /// `foreground` on each is the caller's word that the app is in front of its
 /// user; the engine makes a change only then (where a live plane exists it
 /// reads its own claim instead). Never `true` from a background isolate or a
-/// background path.
+/// background path. `background` is what a call away from the foreground may
+/// send, as `BackgroundSendsGate` read it for that call: with none, nothing.
 abstract interface class CircleChangeDriver {
   /// Creates a circle of [members]: a delivery record is written for each
   /// founding Welcome before this returns, and each is sent from it to its
@@ -18,7 +19,6 @@ abstract interface class CircleChangeDriver {
   /// is never the Welcome route.
   Future<CircleCreationOutcomeFfi> createCircle({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     required String circleType,
@@ -67,7 +67,7 @@ abstract interface class CircleChangeDriver {
     required bool foreground,
   });
 
-  /// The epoch-repair rotation.
+  /// Asks for the epoch repair, which a later maintenance pass makes.
   Future<RepairOutcomeFfi> repairRotation({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -91,27 +91,22 @@ abstract interface class CircleChangeDriver {
     required bool foreground,
   });
 
-  /// Drives every stored record that has something due, in every circle: for
-  /// a process the live plane does not drive.
+  /// Drives every stored record that has something due, in every circle; in
+  /// the foreground it also carries the leaves on and makes the re-invites
+  /// MDK owes.
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
     required bool foreground,
-  });
-
-  /// The re-invites MDK owes whose lookup is due, in every circle, and the
-  /// drive of the stored records that follows them.
-  Future<ReinviteDrivenFfi> reinvite({
-    required CircleManagerFfi circle,
-    required bool foreground,
+    required BackgroundSendsFfi? background,
   });
 
   /// Leaves the circle: the intent is written first, and from then nothing
   /// is shared with the circle; the leave is then carried on as [resumeLeave]
-  /// carries it.
+  /// carries it. A circle there is nobody to tell is left at once. The press
+  /// landed in front of the user, so it is taken wherever the app is by now.
   Future<LeaveOutcomeFfi> leave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   });
 
   /// Carries on the leave asked for in the circle, if any: the leave ends on
@@ -120,24 +115,30 @@ abstract interface class CircleChangeDriver {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   });
 
-  /// Seals a fix at [latitude], [longitude] for the circle and records it,
-  /// after its records are driven; the sealed event goes to
-  /// [publishLocation] and nowhere else. Nothing is sealed for a circle
-  /// whose sends something holds, a leave included.
+  /// Seals a fix at [latitude], [longitude] for the circle, after its records
+  /// are driven, and sends it once to each of the circle's relays. Nothing is
+  /// sealed for a circle whose sends something holds, a leave included.
+  ///
+  /// [sendsEpoch] is the latch's token as read before the caller asked
+  /// whether it may share: an end since then stops the send
+  /// (`SendHeldFfi.stopped`). Away from the foreground, naming none throws
+  /// and nothing is sent. A [foreground] call's is read here, at the last
+  /// moment before the call, whatever it names.
   Future<SealOutcomeFfi> sealLocation({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
     required bool foreground,
+    required BigInt? sendsEpoch,
   });
 
-  /// Sends a location [sealLocation] sealed, once, to the relays its record
-  /// names, and ends its record whatever was answered.
+  /// What the relays answered to the location [sealLocation] sealed and sent,
+  /// told once. No relay is asked.
   Future<LocationPublishFfi> publishLocation({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   });
 }

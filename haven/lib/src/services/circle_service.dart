@@ -13,6 +13,7 @@ import 'package:haven/src/rust/api.dart'
     show
         LeaveStatusFfi,
         LocationPublishFfi,
+        OpenFailureFfi,
         PublishStatusFfi,
         RecoveryCauseFfi,
         ReinviteResultFfi,
@@ -87,9 +88,14 @@ class CircleNoLocationRelayException extends CircleServiceException {
     : super('No relay is available for a new circle');
 }
 
-/// Thrown when a create or an invite is refused because a Welcome it would
-/// send is larger than a relay takes: the circle has no room for everyone it
-/// would add. Nothing was sent and nobody was added.
+/// What a log may say of a failed open of the MLS session: the typed kind, or
+/// the error's type (Rule 15).
+String openFailureKind(Object error) =>
+    error is OpenFailureFfi ? error.kind.name : '${error.runtimeType}';
+
+/// Thrown when an invite is refused because a Welcome it would send is larger
+/// than a relay takes: the circle has no room for everyone it would add.
+/// Nothing was sent and nobody was added.
 ///
 /// Its own type because the same request can never succeed as it stands, so
 /// the page shows a definitive refusal, never "try again"; and because the
@@ -133,6 +139,15 @@ class InvitationRejoinConfirmationRequiredException
 class InvitationNotSavedException extends CircleServiceException {
   /// Creates an [InvitationNotSavedException].
   const InvitationNotSavedException() : super('Invitation could not be saved');
+}
+
+/// Thrown when an invitation cannot be accepted yet: a change this device made
+/// to its own copy of the circle still awaits a relay's confirmation. The
+/// invitation stays pending, and is accepted once that change is resolved.
+class InvitationOwnChangeUnresolvedException extends CircleServiceException {
+  /// Creates an [InvitationOwnChangeUnresolvedException].
+  const InvitationOwnChangeUnresolvedException()
+    : super('A change of the held circle is unresolved');
 }
 
 /// A replacement Welcome awaiting the user's consent: joining it discards
@@ -222,6 +237,10 @@ enum CircleRecoveryCause {
   /// full brought back nothing that moves it.
   stalled,
 
+  /// Every relay of the circle refused this device's last send until it
+  /// authenticates, which Haven never does with group traffic.
+  relaysRequireAuth,
+
   /// A removal the user asked for was dropped unmade and a member it named is
   /// still in the circle.
   removalUnmade,
@@ -257,6 +276,8 @@ CircleRecoveryCause circleRecoveryCauseOf(RecoveryCauseFfi cause) =>
       RecoveryCauseFfi.routingCollision => CircleRecoveryCause.routingCollision,
       RecoveryCauseFfi.leaving => CircleRecoveryCause.leaving,
       RecoveryCauseFfi.stalled => CircleRecoveryCause.stalled,
+      RecoveryCauseFfi.relaysRequireAuth =>
+        CircleRecoveryCause.relaysRequireAuth,
       RecoveryCauseFfi.removalUnmade => CircleRecoveryCause.removalUnmade,
       RecoveryCauseFfi.departureDue => CircleRecoveryCause.departureDue,
       RecoveryCauseFfi.awaitsForeground => CircleRecoveryCause.awaitsForeground,
@@ -486,6 +507,8 @@ class CircleCreationResult {
     required this.welcomesSent,
     required this.welcomesTotal,
     this.unsentNpubs = const [],
+    this.reinviteOwed = false,
+    this.welcomeTooLarge = false,
   });
 
   /// The created circle.
@@ -499,9 +522,18 @@ class CircleCreationResult {
   final int welcomesTotal;
 
   /// The invitees (`npub1…`) whose founding Welcome no relay acknowledged
-  /// during the call. Each is still owed: later foreground drives send it
-  /// again from its record, for a day.
+  /// during the call. Each is sent again from its record by later drives,
+  /// for at most 95 hours from its making.
   final List<String> unsentNpubs;
+
+  /// A founding invitation will reach no relay any more: its invitee must be
+  /// removed and added again.
+  final bool reinviteOwed;
+
+  /// Every inbox relay of an invitee refused their Welcome as too large: it
+  /// is not sent again, and inviting them again as things stand would end
+  /// the same.
+  final bool welcomeTooLarge;
 }
 
 /// Result of adding members to an existing circle.
@@ -513,6 +545,7 @@ class AddMemberResult {
     required this.welcomesDelivered,
     required this.welcomesTotal,
     this.reinviteOwed = false,
+    this.welcomeTooLarge = false,
   });
 
   /// What became of the invite's commit.
@@ -529,6 +562,11 @@ class AddMemberResult {
   /// The invite was applied with no Welcome left to deliver: the invitees must
   /// be removed and added again.
   final bool reinviteOwed;
+
+  /// Every inbox relay of an invitee refused their Welcome as too large: it
+  /// is not sent again, and inviting them again as things stand would end
+  /// the same.
+  final bool welcomeTooLarge;
 }
 
 /// What became of a circle change asked of the fanout driver.
@@ -538,8 +576,8 @@ enum ChangeDelivery {
   applied,
 
   /// Not made yet, and not refused: staged and sent again until a relay
-  /// acknowledges it, or queued behind what the circle is still resolving
-  /// (made later, or retired at the next open with a notice). Never an error:
+  /// acknowledges it, or queued behind what the circle is still resolving,
+  /// durably, and made by the first hold that may send. Never an error:
   /// it shows through the circle's deferred-send cause.
   awaitingRelays,
 
@@ -605,21 +643,15 @@ enum LeaveDelivery {
 ///
 /// Exhaustive with no `_`: a status added upstream fails to compile here.
 LeaveDelivery leaveDeliveryOf(LeaveStatusFfi status) => switch (status) {
-  // The circle is not on this device: nothing of it is left to leave.
-  LeaveStatusFfi.completed ||
-  LeaveStatusFfi.circleNotFound => LeaveDelivery.left,
-  // The intent stands, and the next wake carries it on: a proposal no peer
-  // has committed yet, a circle not stable yet or a failure no variant names
-  // (`pending`, no wait named), an admin step only the app in front makes, or
-  // input the engine holds first.
+  LeaveStatusFfi.completed => LeaveDelivery.left,
+  // The intent stands, and the next wake carries it on, whatever stopped the
+  // step due now.
   LeaveStatusFfi.proposed ||
   LeaveStatusFfi.pending ||
   LeaveStatusFfi.foregroundOnly ||
-  LeaveStatusFfi.engineHeld => LeaveDelivery.leaving,
-  // The driver keeps the intent and steps down first itself now, so it no
-  // longer answers `adminMustStepDown`; the bridge still maps the error to it,
-  // so it stays mapped.
   LeaveStatusFfi.adminMustStepDown ||
+  LeaveStatusFfi.circleNotFound ||
+  LeaveStatusFfi.engineHeld => LeaveDelivery.leaving,
   LeaveStatusFfi.notLeaving => LeaveDelivery.notMade,
 };
 
@@ -632,8 +664,6 @@ ChangeDelivery changeDeliveryOf(PublishStatusFfi status) => switch (status) {
   PublishStatusFfi.unresolved ||
   PublishStatusFfi.queued => ChangeDelivery.awaitingRelays,
   PublishStatusFfi.rolledBack ||
-  PublishStatusFfi.stale ||
-  PublishStatusFfi.unrecorded ||
   PublishStatusFfi.refused => ChangeDelivery.rejected,
 };
 
@@ -835,13 +865,14 @@ sealed class LocationSeal {
   final List<LocationEventResult> replayed;
 }
 
-/// Sealed and recorded; [CircleService.publishSealedLocation] sends it.
+/// Sealed, and sent once to each relay of the circle;
+/// [CircleService.publishSealedLocation] tells what they answered.
 @immutable
 final class LocationSealed extends LocationSeal {
   /// Creates a [LocationSealed].
   const LocationSealed(this.sealed, {required super.replayed});
 
-  /// The sealed event, which only the core sends.
+  /// The sealed event, whose answer is told once.
   final SealedLocationFfi sealed;
 }
 
@@ -855,15 +886,23 @@ final class LocationSendHeld extends LocationSeal {
   const LocationSendHeld({required super.replayed});
 }
 
+/// Nothing was sealed: the background sends the call belonged to were ended
+/// after its token was read. No fault and nothing owed: whoever ended them
+/// sends for themselves, or chose that nothing is sent.
+@immutable
+final class LocationSendStopped extends LocationSeal {
+  /// Creates a [LocationSendStopped].
+  const LocationSendStopped({required super.replayed});
+}
+
 /// Abstract interface for circle management services.
 ///
 /// Manages circles (groups of trusted contacts for location sharing).
 abstract class CircleService {
   /// Creates a new circle with the given members.
   ///
-  /// The [identitySecretBytes] are the creator's identity secret bytes
-  /// (32 bytes). The [memberKeyPackages] are the fetched KeyPackage data
-  /// for each member. The [name] is the user-facing display name.
+  /// The [memberKeyPackages] are the fetched KeyPackage data for each
+  /// member. The [name] is the user-facing display name.
   ///
   /// Through the fanout driver: a delivery record is written for each
   /// founding Welcome before this returns, and each is sent from it to its
@@ -883,12 +922,9 @@ abstract class CircleService {
   /// refusal leaves no MLS group and nothing on the wire. Throws
   /// [CircleInviteesUnreachableException] when an invitee has no inbox relay,
   /// [CircleNoLocationRelayException] when, [relays] empty, every relay of
-  /// the location pool is one the creator's identity uses or once used,
-  /// [CircleFullException] when a founding Welcome would be larger than a
-  /// relay takes (nothing is made or sent), and [CircleServiceException] if
-  /// creation fails.
+  /// the location pool is one the creator's identity uses or once used, and
+  /// [CircleServiceException] if creation fails.
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -935,8 +971,10 @@ abstract class CircleService {
   /// `kMaxCirclesPerAccount` circles — checked before the held Welcome is
   /// ingested, so the invitation stays pending and acceptable once the user
   /// leaves a circle. Throws [InvitationNeedsNewInviteException] when the
-  /// invitation can never be accepted on this device (it is declined), and
-  /// [CircleServiceException] if acceptance otherwise fails.
+  /// invitation can never be accepted on this device (it is declined),
+  /// [InvitationOwnChangeUnresolvedException] while a change of this device's
+  /// own copy is unresolved (it stays pending), and [CircleServiceException]
+  /// if acceptance otherwise fails.
   Future<Circle> acceptInvitation(List<int> mlsGroupId);
 
   /// Declines an invitation to join a circle.
@@ -962,8 +1000,10 @@ abstract class CircleService {
   ///
   /// Throws [InvitationRejoinConfirmationRequiredException] when the local
   /// copy moved since [offer] was read — nothing changed; read the offers
-  /// again — [InvitationNeedsNewInviteException] when the offer is gone, and
-  /// [CircleServiceException] if the join otherwise fails.
+  /// again — [InvitationNeedsNewInviteException] when the offer is gone,
+  /// [InvitationOwnChangeUnresolvedException] while a change of the local
+  /// copy is unresolved, and [CircleServiceException] if the join otherwise
+  /// fails.
   Future<Circle> confirmGroupRejoin(List<int> invitationId, RejoinOffer offer);
 
   /// Declines every replacement offer of the invitation [invitationId], and
@@ -977,18 +1017,13 @@ abstract class CircleService {
   /// admin hands the circle on and steps down first; the leave's proposal
   /// follows, and the leave ends on this device once a peer commits it or its
   /// bound passes — carried on at every wake ([LeaveDelivery.leaving]) by the
-  /// leaver backstop, never by a loop here.
+  /// leaver backstop, never by a loop here. A circle there is nobody to tell
+  /// of the leave — one that has ended, one this device is alone in — is left
+  /// at once, and nothing is sent.
   ///
   /// Throws [CircleServiceException] when the driver answers an error that
   /// is no typed status.
   Future<LeaveDelivery> leaveCircle({required List<int> mlsGroupId});
-
-  /// Leaves a circle an admin disbanded ([Circle.isDisbanded]): nothing is
-  /// sent, since no member receives anything for it again, and this device's
-  /// copy is deleted with the disband's record kept.
-  ///
-  /// Throws [CircleServiceException] if the deletion fails.
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId});
 
   /// Removes [memberPubkeyHex] from the circle identified by [mlsGroupId].
   ///
@@ -1047,9 +1082,14 @@ abstract class CircleService {
     required String giftWrapEventJson,
   });
 
-  /// Seals a fix for the circle and records it, after the circle's records
-  /// are driven: from a leave's intent on — or while a change awaits its
-  /// relays, or a departure is owed — nothing is sealed ([LocationSendHeld]).
+  /// Seals a fix for the circle and sends it, after the circle's records are
+  /// driven: from a leave's intent on — or while a change awaits its relays,
+  /// or a departure is owed — nothing is sealed ([LocationSendHeld]).
+  ///
+  /// [sendsEpoch] is a background caller's token of the process's latch, read
+  /// before it read whether it may share: sends ended since are not made
+  /// ([LocationSendStopped]), and a background caller that names none is
+  /// refused. In front of the user it is not used.
   ///
   /// Throws [CircleServiceException] when the driver answers an error that
   /// is no typed outcome.
@@ -1057,6 +1097,7 @@ abstract class CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   });
 
   /// Sends [seal] once, to the relays its record names, and ends its record
@@ -1481,13 +1522,11 @@ sealed class EpochRepairResult {
   const EpochRepairResult();
 }
 
-/// The repair committed: the self-update is published and applied locally.
-///
-/// Peers apply it on their own next epoch pass, so delivery does not recover
-/// the instant this returns — copy must not promise that it does.
-final class EpochRepairApplied extends EpochRepairResult {
-  /// Creates an [EpochRepairApplied].
-  const EpochRepairApplied();
+/// The repair is scheduled: a later maintenance pass makes the self-update,
+/// so nothing is sent or changed yet — copy must not say that it is.
+final class EpochRepairScheduled extends EpochRepairResult {
+  /// Creates an [EpochRepairScheduled].
+  const EpochRepairScheduled();
 }
 
 /// A gate declined the repair; nothing was staged and nothing changed.
@@ -1516,13 +1555,6 @@ final class EpochRepairSkipped extends EpochRepairResult {
     SkipReasonFfi.pendingProposal ||
     SkipReasonFfi.rotatedRecently => true,
   };
-}
-
-/// The repair commit is staged and recorded, sent again until a relay
-/// acknowledges it: not applied yet, and not a failure.
-final class EpochRepairAwaitingRelays extends EpochRepairResult {
-  /// Creates an [EpochRepairAwaitingRelays].
-  const EpochRepairAwaitingRelays();
 }
 
 /// The circle is send-gated, so nothing was staged.

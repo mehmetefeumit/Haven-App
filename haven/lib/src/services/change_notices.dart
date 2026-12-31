@@ -47,14 +47,18 @@ class ChangeNotices {
 
   /// The notice for [mlsGroupId], or `null` when it carries no note.
   Future<NoticeRead?> read(List<int> mlsGroupId) async {
-    final notice = (await _manager()).changeNotice(mlsGroupId: mlsGroupId);
+    final notice = await (await _manager()).changeNotice(
+      mlsGroupId: mlsGroupId,
+    );
     final notes = notice.notes();
     return notes.isEmpty ? null : NoticeRead._(notice, notes);
   }
 
   /// Shows [mlsGroupId]'s notice through [show] — which answers whether the
   /// notes were shown — and acknowledges it only then. A write since the read
-  /// supersedes it: the next notice is read and shown in its turn.
+  /// supersedes it: the next notice is read and shown in its turn. An
+  /// acknowledgement that throws ends the loop, for asking again at once is
+  /// no help: nothing was dropped, and the next notice shows it all again.
   Future<void> showAndAcknowledge(
     List<int> mlsGroupId,
     Future<bool> Function(List<ChangeNoteFfi> notes) show,
@@ -63,7 +67,7 @@ class ChangeNotices {
       final read = await this.read(mlsGroupId);
       if (read == null || !await show(read.notes)) return;
       final manager = await _manager();
-      if (manager.acknowledgeShownNotice(notice: read._notice)) return;
+      if (await manager.acknowledgeShownNotice(notice: read._notice)) return;
     }
   }
 }
