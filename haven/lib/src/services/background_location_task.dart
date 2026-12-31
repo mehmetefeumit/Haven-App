@@ -444,6 +444,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   @visibleForTesting
   BackgroundSendsPermission? overrideSendsPermission;
 
+  /// How long a refused start waits for the bridge to open before it stops.
+  @visibleForTesting
+  Duration refusedStartEndWait = const Duration(seconds: 3);
+
   /// Test-only override for the geolocation service.
   @visibleForTesting
   GeolocatorLocationService? overrideLocationService;
@@ -633,14 +637,19 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// background: the resume rule just answered that Haven may not. The latch
   /// is the process's, but this isolate has built nothing to reach it with
   /// yet; opening the relay service connects to no relay, and is awaited so
-  /// the end is made by the time this returns. A failure must not keep the
-  /// service from stopping.
+  /// the end is made by the time this returns. Neither a failure nor an open
+  /// that never answers may keep the service from stopping, so the wait is
+  /// bounded; an open that answers later still ends them.
   Future<void> _endSendsOfRefusedStart() async {
-    try {
+    Future<void> end() async {
       if (!RustLib.instance.initialized) await RustLib.init();
       final relay = overrideRelayService ?? NostrRelayService();
       await relay.initialize();
       relay.endBackgroundSends();
+    }
+
+    try {
+      await end().timeout(refusedStartEndWait);
     } on Object catch (e) {
       debugPrint('[BackgroundTask] sends not ended: ${e.runtimeType}');
     }
