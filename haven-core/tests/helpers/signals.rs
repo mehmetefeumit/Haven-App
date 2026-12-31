@@ -50,7 +50,9 @@ pub async fn within<T>(what: &str, signal: impl Future<Output = T>) -> T {
 /// come later. So this alone does not prove that nothing was *sent*. Wait for
 /// the drives with `processor().for_test().drives_ended(count, bound)` and
 /// for a follow with `follows_ended_for_test`, or make a drive of the
-/// member's own, and look at the relay then.
+/// member's own, and look at the relay then. Assert what `drives_ended`
+/// answers: `count` is the total since the session began, and it says `false`
+/// when `bound` passes first, so a proof that ignores it can end too early.
 ///
 /// # Panics
 ///

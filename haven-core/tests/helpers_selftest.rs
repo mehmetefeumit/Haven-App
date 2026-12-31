@@ -729,8 +729,9 @@ async fn a_signal_that_never_comes_fails_by_name() {
     within("the answer", std::future::pending::<()>()).await;
 }
 
-/// Over a live session: the sentinel is handed on only once taken in, and
-/// what was sent before it has done whatever it does by then.
+/// Over a live session: by the time the sentinel is handed on, a location sent
+/// before it has been on the bus and an envelope nothing opens has its
+/// deferred row; and a gift wrap is handed on under its own id.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_sentinel_comes_after_what_was_sent_before_it() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
