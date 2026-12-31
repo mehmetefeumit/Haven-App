@@ -11,7 +11,7 @@ const double _kMaxMessageHeightFraction = 0.4;
 /// timeout, so a remedy is never taken away mid-read, by eye or by screen
 /// reader (WCAG 2.2.1). It closes with Dismiss, or — given [action] — with
 /// that action or the close button. [error] paints it in the theme's error
-/// colour.
+/// colour. [onVisible] is called once it is fully on screen.
 ///
 /// At 200% text a two-sentence remedy can be taller than a small phone, and a
 /// snackbar clips what does not fit, so the message scrolls past
@@ -30,6 +30,7 @@ SnackBar longMessageSnackBar(
   String message, {
   bool error = false,
   SnackBarAction? action,
+  VoidCallback? onVisible,
 }) {
   final theme = Theme.of(context);
   return SnackBar(
@@ -41,6 +42,7 @@ SnackBar longMessageSnackBar(
           theme.colorScheme.inversePrimary,
     ),
     persist: true,
+    onVisible: onVisible,
     backgroundColor: error ? theme.colorScheme.error : null,
     showCloseIcon: action != null,
     action: action == null

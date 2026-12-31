@@ -429,6 +429,101 @@ void main() {
       expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
     });
 
+    testWidgets('a second press that joins takes the "not yet" message away '
+        'by itself', (tester) async {
+      final service = _OwnChangeUnresolvedCircleService();
+      final l10n = await pumpList(tester, service);
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(l10n.invitationOwnChangeUnresolvedError),
+        findsOneWidget,
+        reason: 'premise',
+      );
+
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+      expect(service.accepts, 2);
+      expect(find.text(l10n.invitationOwnChangeUnresolvedError), findsNothing);
+      expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+    });
+
+    testWidgets('a second refusal says so once, not twice in a '
+        'row', (tester) async {
+      final service = _OwnChangeUnresolvedCircleService()..refusals = 2;
+      final l10n = await pumpList(tester, service);
+      for (var press = 0; press < 2; press++) {
+        await tester.tap(find.text(l10n.invitationCardAccept));
+        await tester.pumpAndSettle();
+      }
+      expect(service.accepts, 2);
+      final message = find.text(l10n.invitationOwnChangeUnresolvedError);
+      expect(message, findsOneWidget);
+
+      await tester.tap(find.text(l10n.commonDismiss));
+      await tester.pumpAndSettle();
+      expect(message, findsNothing, reason: 'none was queued behind it');
+    });
+
+    testWidgets('declining takes the "not yet" message away', (tester) async {
+      final l10n = await pumpList(tester, _OwnChangeUnresolvedCircleService());
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(l10n.invitationCardDecline));
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.invitationOwnChangeUnresolvedError), findsNothing);
+      expect(find.text(l10n.invitationDeclinedSnack), findsOneWidget);
+    });
+
+    testWidgets('a "not yet" message still up from before the user left the '
+        'list goes when they come back and join', (tester) async {
+      final service = _OwnChangeUnresolvedCircleService();
+      final l10n = await pumpOnOwnRoute(tester, service);
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+      Navigator.of(tester.element(find.byType(InvitationCard))).pop();
+      await tester.pumpAndSettle();
+      expect(
+        find.text(l10n.invitationOwnChangeUnresolvedError),
+        findsOneWidget,
+        reason: 'premise: the message outlives the card',
+      );
+
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.invitationOwnChangeUnresolvedError), findsNothing);
+      expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+    });
+
+    testWidgets("one queued behind another page's message is never shown once "
+        "it is out of date, and that page's message stays", (tester) async {
+      final service = _OwnChangeUnresolvedCircleService();
+      final l10n = await pumpList(tester, service);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(InvitationCard)),
+      ).showSnackBar(
+        const SnackBar(
+          content: Text('a remedy'),
+          persist: true,
+          showCloseIcon: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (var press = 0; press < 2; press++) {
+        await tester.tap(find.text(l10n.invitationCardAccept));
+        await tester.pumpAndSettle();
+      }
+      expect(service.accepts, 2);
+      expect(find.text('a remedy'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.close));
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.invitationOwnChangeUnresolvedError), findsNothing);
+      expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+    });
+
     group(
       'an invitation that would replace a circle already on this phone',
       () {
@@ -1588,18 +1683,21 @@ class _NeedsNewInviteCircleService extends MockCircleService {
   }
 }
 
-/// A circle service whose first accept waits on a change of this device's
-/// own, and whose next joins.
+/// A circle service whose first [refusals] accepts wait on a change of this
+/// device's own, and whose next joins.
 class _OwnChangeUnresolvedCircleService extends MockCircleService {
   int accepts = 0;
+  int refusals = 1;
 
   @override
   Future<List<Invitation>> getPendingInvitations() async =>
-      accepts > 1 ? [] : [_invitation()];
+      accepts > refusals ? [] : [_invitation()];
 
   @override
   Future<Circle> acceptInvitation(List<int> mlsGroupId) async {
-    if (++accepts == 1) throw const InvitationOwnChangeUnresolvedException();
+    if (++accepts <= refusals) {
+      throw const InvitationOwnChangeUnresolvedException();
+    }
     return TestCircleFactory.createCircle(mlsGroupId: mlsGroupId);
   }
 }

@@ -3,6 +3,8 @@
 /// Shows invitation details with accept/decline actions.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -48,6 +50,30 @@ class InvitationCard extends ConsumerStatefulWidget {
 
   @override
   ConsumerState<InvitationCard> createState() => _InvitationCardState();
+}
+
+/// The "can't be accepted yet" snackbar of each invitation that has one, up or
+/// queued. Kept outside the card because it outlives it: the user can leave
+/// the list with the message up, come back and accept.
+final _notYetBarsProvider = Provider<Map<String, _NotYetBar>>((_) => {});
+
+/// One snackbar that has to go when its invitation is answered again.
+class _NotYetBar {
+  late final ScaffoldFeatureController<SnackBar, SnackBarClosedReason> shown;
+  bool _visible = false;
+  bool _withdrawn = false;
+
+  void onVisible() {
+    _visible = true;
+    if (_withdrawn) shown.close();
+  }
+
+  /// Closes it, or, queued behind another, as soon as it comes up: Material
+  /// can close only the snackbar on screen.
+  void withdraw() {
+    _withdrawn = true;
+    if (_visible) shown.close();
+  }
 }
 
 /// Which action the user triggered, for showing the correct loading spinner.
@@ -114,10 +140,16 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
       l10n.invitationNeedsNewInviteError(inviter),
       error: true,
     );
+    final notYetBars = container.read(_notYetBarsProvider);
+    final invitation = _keyDiscriminator;
+    // What the last press was told is no longer so.
+    notYetBars.remove(invitation)?.withdraw();
+    final notYet = _NotYetBar();
     final ownChangeUnresolved = longMessageSnackBar(
       context,
       l10n.invitationOwnChangeUnresolvedError,
       error: true,
+      onVisible: notYet.onVisible,
     );
     setState(() {
       _loadingAction = _LoadingAction.accepting;
@@ -194,7 +226,15 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
     } on InvitationOwnChangeUnresolvedException catch (_) {
       // The invitation is kept, so the card stays and can be pressed again.
       debugPrint('[Accept] own change unresolved');
-      messenger.showSnackBar(ownChangeUnresolved);
+      notYet.shown = messenger.showSnackBar(ownChangeUnresolved);
+      notYetBars[invitation] = notYet;
+      unawaited(
+        notYet.shown.closed.then((_) {
+          if (identical(notYetBars[invitation], notYet)) {
+            notYetBars.remove(invitation);
+          }
+        }),
+      );
     } on CircleRosterFullException catch (_) {
       // A refusal, not a failure: the generic message below tells the user to
       // try again, which can never work here. The held Welcome is untouched, so
@@ -328,6 +368,7 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
     final container = ProviderScope.containerOf(context, listen: false);
     final messenger = ScaffoldMessenger.of(context);
     final errorColor = Theme.of(context).colorScheme.error;
+    container.read(_notYetBarsProvider).remove(_keyDiscriminator)?.withdraw();
     setState(() {
       _loadingAction = _LoadingAction.declining;
     });
