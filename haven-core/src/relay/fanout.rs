@@ -3137,6 +3137,51 @@ impl Publishing<'_> {
         Ok(outcome(verdict, pass, retry_after_ms, clock))
     }
 
+    /// `event` taken in as [`Self::ingest_for_poll`] takes one in a hold that
+    /// only finishes, `step` called, and the circles left owing an advance
+    /// advanced, all in one hold. The engine's answer, and what was folded.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no hold can be taken or an advance is
+    /// refused, and the ingest's or the advance's own.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) async fn ingest_and_settle_for_test(
+        &self,
+        event: &VerifiedEvent,
+        step: impl FnOnce() + Send,
+    ) -> Result<(ScreenedIngest, Vec<LocationMessageResult>), CircleError> {
+        let mut pass = Pass::default();
+        let (mut rx, owed) = plane_hold(self.host, self.state, DriveMode::FinishOnly)
+            .await
+            .map_err(|Held| CircleError::EngineHeld)?;
+        pass.replayed
+            .extend(self.circles.persist(&mut rx, &owed.events));
+        let plane = TransportDeliveryPlane::Group;
+        let screened = ingest(&mut rx, self.host, self.state, event, plane, false).await?;
+        if let ScreenedIngest::Ingested(ingested) = &screened {
+            self.fold_sent(&mut rx, &ingested.effects, &mut pass);
+            step();
+            let advanced = groups_owing_service(ingested);
+            let mut owing = Vec::new();
+            for group in &advanced {
+                let budget = std::time::Duration::from_millis(ROW_BUDGET_MS);
+                let effects = self
+                    .state
+                    .advance(&mut rx, self.host, group, budget)
+                    .await
+                    .map_err(|_| CircleError::EngineHeld)?
+                    .map_err(|e| refusal(&e))?;
+                self.fold_sent(&mut rx, &effects, &mut pass);
+                owing.extend(groups_owing_advance(&effects));
+            }
+            let (next, _wait) = next_receive_retick(&mut rx, self.host, &advanced, owing);
+            owe_unfinished(&mut rx, self.state, next, &advanced);
+        }
+        let _ = self.host.gate().take_tally();
+        Ok((screened, pass.replayed))
+    }
+
     // ── Locations ────────────────────────────────────────────────────────────
 
     /// Seals `payload` for the circle and sends it once to each of its

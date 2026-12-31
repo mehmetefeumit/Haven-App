@@ -747,12 +747,12 @@ enum Backoff {
     RateLimited,
 }
 
-const UNAVAILABLE_RETRY: Duration = Duration::from_secs(5);
-const UNAVAILABLE_PROMPT_CALLS: u32 = 3;
-const AMBIGUOUS_RETRY_BASE: Duration = Duration::from_secs(30);
-const RATE_LIMITED_RETRY_BASE: Duration = Duration::from_mins(1);
-const RATE_LIMITED_JITTER_DIVISOR: u32 = 4;
-const RETRY_MAX: Duration = Duration::from_hours(1);
+pub(crate) const UNAVAILABLE_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const UNAVAILABLE_PROMPT_CALLS: u32 = 3;
+pub(crate) const AMBIGUOUS_RETRY_BASE: Duration = Duration::from_secs(30);
+pub(crate) const RATE_LIMITED_RETRY_BASE: Duration = Duration::from_mins(1);
+pub(crate) const RATE_LIMITED_JITTER_DIVISOR: u32 = 4;
+pub(crate) const RETRY_MAX: Duration = Duration::from_hours(1);
 
 /// How long a relay is left alone after its `calls`-th unresolved call in a
 /// row, the last of which ended as `backoff`. `seed` spreads a rate-limited

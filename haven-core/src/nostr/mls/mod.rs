@@ -81,6 +81,8 @@ pub use key_packages::{
 pub use maintenance::Replacement;
 #[cfg(any(test, feature = "test-utils"))]
 pub use maintenance::{build_kp_maintenance_events, MintedKeyPackage};
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use maintenance::{SELF_UPDATE_GAP_MAX_MS, SELF_UPDATE_GAP_MIN_MS};
 pub use open::{
     app_message_past_epoch_limit, max_rewind_commits, OpenError, OpenProgress, UpgradeMarker,
     DEFAULT_EXPORTER_LABEL, DEFAULT_MAX_PAST_EPOCHS,

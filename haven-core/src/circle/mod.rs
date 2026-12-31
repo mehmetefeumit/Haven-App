@@ -58,6 +58,8 @@ pub use location_pool::{
     production_location_relays, set_location_relays_for_test, PRODUCTION_LOCATION_RELAYS,
     RELAYS_PER_NEW_CIRCLE,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use manager::pending_proposal_in_window;
 pub use manager::CIRCLES_DB_FILENAME;
 pub use manager::{
     CircleCreated, CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile,

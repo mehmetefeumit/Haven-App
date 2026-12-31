@@ -46,8 +46,8 @@ const HOLD_HAS_NO_CLOCK_END: Timestamp = Timestamp(u64::MAX);
 
 /// The gap between a pass that started one circle's self-update and a pass
 /// that may start another's.
-const SELF_UPDATE_GAP_MIN_MS: u64 = 2_000;
-const SELF_UPDATE_GAP_MAX_MS: u64 = 30_000;
+pub const SELF_UPDATE_GAP_MIN_MS: u64 = 2_000;
+pub const SELF_UPDATE_GAP_MAX_MS: u64 = 30_000;
 
 /// How long a self-update the engine holds queued keeps every other
 /// circle's from being started, from when one is first found: the longest gap

@@ -1255,6 +1255,25 @@ impl std::ops::Deref for Reading<'_> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl Reading<'_> {
+    /// The epoch `group` is at and its group-event secret, when the runtime
+    /// can derive it.
+    pub(crate) fn group_secret_for_test(
+        &self,
+        group: &GroupId,
+    ) -> Option<(EpochId, cgka_traits::SecretBytes)> {
+        self.0
+            .exporter_secret_with_epoch(group, super::DEFAULT_EXPORTER_LABEL, 32)
+            .ok()
+    }
+
+    /// Whether the runtime can derive `group`'s current group-event secret.
+    pub(crate) fn holds_group_secret_for_test(&self, group: &GroupId) -> bool {
+        self.group_secret_for_test(group).is_some()
+    }
+}
+
 /// The lock as a receive plane holds it.
 ///
 /// It dereferences to the runtime's [`RuntimeReads`] only. Of the runtime's

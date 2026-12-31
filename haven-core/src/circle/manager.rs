@@ -5077,7 +5077,7 @@ fn not_held(error: &AccountError) -> bool {
 /// carry: one stored unresolved whose epoch is the circle's own or within
 /// the rewind window above it. One whose epoch cannot be read counts: it
 /// cannot be shown to be superseded (tracker T-REPAIR-OVER-PROPOSAL).
-fn pending_proposal_in_window(
+pub fn pending_proposal_in_window(
     store: &SqliteAccountStorage,
     group: &GroupId,
 ) -> StorageResult<bool> {
