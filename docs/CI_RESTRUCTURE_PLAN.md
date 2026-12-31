@@ -1123,7 +1123,18 @@ Every iOS lane is a row of a batch and runs once per run, and `ios-build` is the
 
 **Floors and lists, counted again by hand.** `check_logscan_wired_everywhere.sh`'s `MIN_CAPTURING_JOBS`: 26 less the five old iOS jobs is 21, and the floor is that count. `check_wire_oracle_lane_reachable.sh` loses four exemptions and `e2e_lane_budget.manifest` five lines, the old jobs'; the batches had their own. `ios-batch.sh --self-test` runs 347 cases, the 94 of the comparison fewer.
 
-**Parity (C.6).** The old jobs may go only once it is shown, so this change is written ahead of the evidence and merged after it: five consecutive green main runs with both paths, the diff of every oracle and scan call, and the red drill of each lane class and of `ios-build`. Of the second, the self-test's comparison named above covers each lane's oracles and sinks; a runner's own scans are one script on both paths, given the environment and arguments just compared.
+**Parity (C.6), shown.** (1) Consecutive completed main runs with every old job and its batch green. The attempts of 52781931728 from the third on are full re-runs of one commit (`49bd1dd9`), which the owner let count (2026-12-29 and 2026-12-31).
+
+| Batches | Green runs in a row | Which |
+|---|---|---|
+| core, location | 9 | 52411703706, 52456968957, 52560850548, 52689278962, 52781931728 (attempts 1, 3, 4, 5, 6) |
+| profile, both live-sync background-publish batches | 8 | the same without the first, which did not have them yet |
+| `ios-build` | 6 | 52689278962, 52781931728 (attempts 1, 3, 4, 5, 6) |
+| poll background-publish batch | 5 | 52781931728 (attempts 1, 3, 4, 5, 6) |
+
+Run 52560850548 was red outside these lanes and skipped the old build job, so `ios-build` does not count it. Two jobs got no Mac (failure mode 10) and are counted by their one re-run: the location batch in 52560850548, the old Apple cross-check in 52781931728's first attempt. The poll batch's count starts again after 52689278962, where it failed (163069475299): the app was not in front within 60 s. The old job beside it passed, and so did the batch's re-run, which is not counted. The cause is unknown; that failure now names the app's last state (failure mode 35).
+
+(2) The diff of every oracle and scan call: the self-test's comparison named above covers each lane's oracles and sinks; a runner's own scans are one script on both paths, given the environment and arguments just compared. (3) The red drill of each lane class and of `ios-build`, next.
 
 **The red drills (C.6, part 3), 2026-12-29.** Two throwaway branches over `eda7034b` and the batches' own cold build (`3afcc05a`), never merged and never a pull request: run 52517171038 broke every lane and `ios-build`, run 52508023537 the core lanes a second way, since a failed drive skips the wire oracles on both paths. All 20 Mac jobs were red, and in every lane the old job and the batch for the same planted reason.
 
