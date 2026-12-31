@@ -2929,8 +2929,12 @@ Rule 5 that means:
   relay told: whatever has reached its end is deleted then.
 
 What follows from it. With no relay acknowledging a replacement, a package is
-bounded by its 30 days alone. All of these are instants of the device clock: a
-clock set back postpones a deletion and one set forward hastens it. An
+bounded by its 30 days alone. All of these are instants of the device clock:
+one set forward hastens a deletion, and one set back postpones it, except that
+a replaced package is deleted at the first hold whose clock reads earlier than
+the start of its grace, which ends an invitation still on its way to it. For a
+package kept from its re-staging that start is its successor's own date, which
+can be up to five minutes ahead of the clock, so it can go at once. An
 invitation held unanswered opens until 24 hours after its package was replaced;
 after that it is answered as one that needs a new invitation.
 
@@ -2960,6 +2964,8 @@ KeyPackage pass take turns. A database a migration retired has its keyring key
 destroyed.
 
 Proof: `a_replaced_package_is_deleted_at_the_first_pass_at_or_after_24_hours`,
+`a_clock_set_back_before_a_grace_started_deletes_the_replaced_package`,
+`a_clock_set_back_deletes_no_package_whose_grace_has_not_started`,
 `expired_key_package_material_is_deleted_at_the_next_hold_of_any_plane`,
 `the_current_package_is_deleted_at_its_not_after_and_the_slot_stays`,
 `a_slot_of_another_width_is_given_up_at_the_upgrade_for_a_conformant_one`,
