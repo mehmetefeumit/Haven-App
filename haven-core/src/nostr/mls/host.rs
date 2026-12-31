@@ -36,8 +36,8 @@ use cgka_traits::engine_state::EpochState;
 use cgka_traits::error::EngineError;
 use cgka_traits::maintenance::{KeyPackageLifecycleState, PeriodicMaintenancePolicy};
 use cgka_traits::storage::{
-    ChangeNotDelivered, GroupStorage, OutboundFanoutStorage, OutboundIntentStorage, StorageError,
-    StorageResult,
+    ChangeNotDelivered, GroupStorage, MaintenanceStorage, OutboundFanoutStorage,
+    OutboundIntentStorage, StorageError, StorageResult,
 };
 use cgka_traits::welcome::PendingWelcome;
 use cgka_traits::{FanoutMlsState, Timestamp, TransportDelivery};
@@ -467,19 +467,36 @@ static LIVE_STORES: StdMutex<Vec<(u64, SqliteAccountStorage)>> = StdMutex::new(V
 
 static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
 
-/// The events whose rows a session left when it ended: only a later session's
-/// runtime may send them, so they stay refused for the life of the process.
+/// The events whose records a session left when it ended: only a later
+/// session's runtime may send them, so they stay refused for the life of the
+/// process.
 static LEFT_BEHIND: StdMutex<BTreeSet<Vec<u8>>> = StdMutex::new(BTreeSet::new());
 
-/// Whether the event `id` names, of kind `kind`, has a fanout row in a live
-/// session of this process, so that session's runtime is its only sender
-/// (Security Rule 13.1, the relay layer's half).
+/// Every event `store` has a record of sending: a group message's fanout row,
+/// and a Welcome's delivery record, which names its gift wrap and the one
+/// mined from it for a relay that asked for proof of work.
+fn recorded_sends(store: &SqliteAccountStorage) -> StorageResult<Vec<MessageId>> {
+    let rows = store.list_outbound_fanouts()?;
+    let welcomes = store.list_transport_fanouts()?;
+    Ok(rows
+        .iter()
+        .map(|row| row.message_id().clone())
+        .chain(welcomes.into_iter().flat_map(|record| {
+            std::iter::once(record.id).chain(record.pow_message.map(|wrap| wrap.id))
+        }))
+        .collect())
+}
+
+/// Whether the event `id` names, of kind `kind`, has a record in a live
+/// session of this process ([`recorded_sends`]), so that session's runtime is
+/// its only sender (Security Rule 13.1, the relay layer's half).
 ///
 /// A relay's `OK` names an event and nothing else: a second sender of a
-/// fanout's event would have its answers counted as the fanout's own. Read
-/// from the rows themselves, so a row counts from the moment the runtime
-/// writes it until the moment it is deleted. A store that cannot answer
-/// counts as holding one. A row's event is a kind-445 group message or a
+/// recorded event would have its answers counted as the record's own. Read
+/// from the records themselves, so one counts from the moment the runtime
+/// writes it until the moment it is deleted; a mined gift wrap is written at
+/// the end of the call that first sent it. A store that cannot answer counts
+/// as holding one. A recorded event is a kind-445 group message or a
 /// kind-1059 gift wrap, the only envelopes MDK's transport carries, so any
 /// other kind is answered without a read.
 #[must_use]
@@ -497,7 +514,7 @@ pub fn owns_event(id: &EventId, kind: Kind) -> bool {
         .contains(message.as_slice());
     left || live
         .iter()
-        .any(|(_, store)| !matches!(store.outbound_fanout(&message), Ok(None)))
+        .any(|(_, store)| recorded_sends(store).map_or(true, |sends| sends.contains(&message)))
 }
 
 /// The one live session over an account's MLS store (Security Rule 14).
@@ -543,16 +560,17 @@ impl Drop for SessionHost {
     fn drop(&mut self) {
         let mut live = LIVE_STORES.lock().unwrap_or_else(PoisonError::into_inner);
         // Under the registry's lock, so no read of [`owns_event`] falls
-        // between the store leaving it and its rows being kept. Rows that
-        // cannot be listed keep the store itself in the registry: it owns
-        // everything while it cannot answer, and exactly its rows once it can.
-        let Ok(rows) = self.store.list_outbound_fanouts() else {
+        // between the store leaving it and its records being kept. Records
+        // that cannot be listed keep the store itself in the registry: it owns
+        // everything while it cannot answer, and exactly its records once it
+        // can.
+        let Ok(sends) = recorded_sends(&self.store) else {
             return;
         };
         LEFT_BEHIND
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(rows.iter().map(|row| row.message_id().as_slice().to_vec()));
+            .extend(sends.iter().map(|id| id.as_slice().to_vec()));
         live.retain(|(registered, _)| *registered != self.registered);
     }
 }
@@ -2825,8 +2843,7 @@ pub mod tests {
             "an event whose row is gone is owned"
         );
 
-        // Another account's session of the same process, and either kind a
-        // row's event can be.
+        // Another account's session of the same process.
         let planted = unique_id();
         assert!(!owns_event(&event_id(planted), GROUP_MESSAGE));
         bob.host
@@ -2834,12 +2851,7 @@ pub mod tests {
             .put_outbound_fanout(&row_for(&bobs_circle, planted, 9))
             .unwrap_or_else(|_| panic!("a row is stored"));
         // A kind is its number, however it was built.
-        for kind in [
-            GROUP_MESSAGE,
-            Kind::GiftWrap,
-            Kind::Custom(445),
-            Kind::Custom(1059),
-        ] {
+        for kind in [GROUP_MESSAGE, Kind::Custom(445)] {
             assert!(owns_event(&event_id(planted), kind), "{}", kind.as_u16());
         }
         assert!(!owns_event(&event_id(planted), Kind::Custom(1)));
@@ -2851,6 +2863,82 @@ pub mod tests {
             "a row left behind was released"
         );
         assert!(!owns_event(&event_id(unique_id()), GROUP_MESSAGE));
+    }
+
+    /// An account whose invitee's inbox refused its Welcome, so it goes on
+    /// owing it; the gift wrap that inbox was sent; and whether the event was
+    /// owned as it arrived there.
+    pub async fn owing_a_welcome() -> (Party, nostr::prelude::Event, bool) {
+        let (alice, bob) = (Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        inbox.on_publish(move |event| {
+            let _ = arrived.send((event.clone(), owns_event(&event.id, event.kind)));
+            Verdict::Refuse("blocked: not here".to_owned())
+        });
+        let invited = bob.key_package(&inbox).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        found(&alice, &[&relay], vec![invited]).await;
+        let (wrap, owned) = arrivals.recv().await.expect("the inbox was sent it");
+        (alice, wrap, owned)
+    }
+
+    fn withdraws(drive: &mut Drive<'_>, wrap: &nostr::prelude::Event) {
+        let id = MessageId::new(wrap.id.as_bytes().to_vec());
+        drive
+            .local(None, |rt| rt.withdraw_welcome(&id))
+            .unwrap_or_else(|_| panic!("the Welcome is withdrawn"));
+    }
+
+    /// Security Rule 13.1, the relay layer's half, for a Welcome, which MDK
+    /// records apart from a circle's own events: refused from before its
+    /// first byte leaves until its record is gone, and past the session that
+    /// wrote the record while it is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_welcome_is_refused_to_every_other_sender_while_its_record_stands() {
+        let (alice, wrap, owned_on_arrival) = owing_a_welcome().await;
+        assert!(owned_on_arrival, "sent before it was recorded");
+        for kind in [Kind::GiftWrap, Kind::Custom(1059)] {
+            assert!(owns_event(&wrap.id, kind), "a Welcome still owed");
+        }
+        assert!(!owns_event(&event_id(unique_id()), Kind::GiftWrap));
+
+        // The record can hold a second wrap of the same Welcome.
+        let id = MessageId::new(wrap.id.as_bytes().to_vec());
+        let second = unique_id();
+        let mut record = alice
+            .host
+            .store()
+            .transport_fanout(&id)
+            .unwrap_or_else(|_| panic!("the record is read"))
+            .expect("the Welcome's record");
+        record.pow_message = Some(TransportMessage {
+            id: MessageId::new(second.to_vec()),
+            ..record.exact_message.clone()
+        });
+        let mut drive = alice.host.drive().await.expect("a hold");
+        alice
+            .host
+            .store()
+            .put_transport_fanout(&record)
+            .unwrap_or_else(|_| panic!("the record is stored"));
+        assert!(owns_event(&event_id(second), Kind::GiftWrap));
+
+        withdraws(&mut drive, &wrap);
+        drop(drive);
+        for gone in [wrap.id, event_id(second)] {
+            assert!(!owns_event(&gone, Kind::GiftWrap), "its record is gone");
+        }
+
+        let (alice, wrap, _) = owing_a_welcome().await;
+        drop(alice.closed());
+        assert!(
+            owns_event(&wrap.id, Kind::GiftWrap),
+            "a record left behind was released"
+        );
     }
 
     /// Runs the test `name` of this module alone in a process of its own and
@@ -2932,6 +3020,48 @@ pub mod tests {
         let bob = closed.opened();
         assert_eq!(owns(&event_id(planted)), [false; 4]);
         drop(bob);
+    }
+
+    /// [`a_store_that_cannot_read_its_rows_owns_every_fanout_kind_and_no_other`]
+    /// for the records MDK keeps of Welcomes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_cannot_read_its_welcomes_owns_every_gift_wrap_until_it_can() {
+        if !in_own_process(
+            "a_store_that_cannot_read_its_welcomes_owns_every_gift_wrap_until_it_can",
+        ) {
+            return;
+        }
+        let (alice, wrap, _) = owing_a_welcome().await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let (db, stranger) = (alice.db_path(), event_id(unique_id()));
+        let fault = |on| {
+            set_table_read_fault_for_test(&db, &key, "cgka_transport_fanout", on)
+                .expect("the fault is set or cleared");
+        };
+        let owns = |id: &EventId| {
+            [Kind::GiftWrap, Kind::TextNote, Kind::RelayList].map(|kind| owns_event(id, kind))
+        };
+        assert_eq!(owns(&stranger), [false; 3]);
+
+        fault(true);
+        assert_eq!(
+            owns(&stranger),
+            [true, false, false],
+            "a live store that cannot say"
+        );
+        let closed = alice.closed();
+        assert_eq!(
+            owns(&stranger),
+            [true, false, false],
+            "a store that could not list its Welcomes at its end"
+        );
+
+        fault(false);
+        assert_eq!(owns(&stranger), [false; 3]);
+        assert_eq!(owns(&wrap.id), [true, false, false]);
+        let alice = closed.opened();
+        withdraws(&mut alice.host.drive().await.expect("a hold"), &wrap);
+        assert_eq!(owns(&wrap.id), [false; 3]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

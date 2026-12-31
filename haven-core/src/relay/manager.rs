@@ -761,7 +761,7 @@ impl RelayManager {
         }
     }
 
-    /// Refuses an event that has a durable fanout row: the runtime's
+    /// Refuses an event that has a durable record of its sending: the runtime's
     /// transport is its only sender on any publish pool
     /// ([`owns_event`](crate::nostr::mls::owns_event)).
     fn refuse_fanout_owned(event: &Event) -> RelayResult<()> {
@@ -6718,21 +6718,22 @@ mod tests {
     }
 
     /// The refusal itself, at every entry that publishes a caller's event:
-    /// an event a fanout record owns is refused and its relay never dialled,
-    /// and the same event is taken once nothing owns it.
+    /// an event the runtime holds a record of — a group message or a Welcome
+    /// — is refused and its relay never dialled, and the same event is taken
+    /// once nothing owns it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_publish_entry_refuses_a_fanout_owned_event_and_dials_nothing() {
         use cgka_traits::storage::OutboundFanoutStorage;
 
-        use crate::nostr::mls::host_tests::{found, row_for, Party};
+        use crate::nostr::mls::host_tests::{found, owing_a_welcome, row_for, Party};
         use crate::relay::fanout::DriveMode;
 
         let relay = ScriptedRelay::start();
         let relays = [relay.url().to_string()];
         let manager = RelayManager::new();
-        // A row's event is a group message; a session of this process holds
-        // the row, founded on a relay of its own.
-        let owned = nostr::prelude::EventBuilder::new(Kind::MlsGroupMessage, "owned")
+        // A session of this process holds the group message's row, founded on
+        // a relay of its own, and another owes the Welcome.
+        let message = nostr::prelude::EventBuilder::new(Kind::MlsGroupMessage, "owned")
             .finalize(&nostr::prelude::Keys::generate())
             .expect("sign");
         let holder = Party::open();
@@ -6740,21 +6741,38 @@ mod tests {
         holder
             .host
             .store()
-            .put_outbound_fanout(&row_for(&circle, owned.id.to_bytes(), 9))
+            .put_outbound_fanout(&row_for(&circle, message.id.to_bytes(), 9))
             .unwrap_or_else(|_| panic!("a row is stored"));
+        let (inviter, welcome, _) = owing_a_welcome().await;
 
-        let refusals = [
-            manager.publish_event(&owned, &relays).await.err(),
-            manager.publish_profile_event(&owned, &relays).await.err(),
-            manager.offer_profile_event(&owned, &relays).await.err(),
-            manager
-                .offer_event_to(&owned, relay.url(), wait_budget(30))
-                .await
-                .err(),
-            manager
-                .publish_event_background(owned.clone(), &relays)
-                .err(),
-        ];
+        for owned in [&message, &welcome] {
+            let refusals = [
+                manager.publish_event(owned, &relays).await.err(),
+                manager.publish_profile_event(owned, &relays).await.err(),
+                manager.offer_profile_event(owned, &relays).await.err(),
+                manager
+                    .offer_event_to(owned, relay.url(), wait_budget(30))
+                    .await
+                    .err(),
+                manager
+                    .publish_event_background(owned.clone(), &relays)
+                    .err(),
+            ];
+            for (entry, refusal) in refusals.iter().enumerate() {
+                assert!(
+                    matches!(refusal, Some(RelayError::FanoutOwned)),
+                    "publish entry {entry} took a recorded kind {}",
+                    owned.kind.as_u16(),
+                );
+            }
+        }
+        assert_eq!(
+            (relay.connections(), relay.offers()),
+            (0, 0),
+            "a refused event's relay was dialled",
+        );
+
+        let id = |event: &Event| cgka_traits::MessageId::new(event.id.to_bytes().to_vec());
         {
             let _hold = holder
                 .host
@@ -6764,28 +6782,25 @@ mod tests {
             holder
                 .host
                 .store()
-                .delete_outbound_fanout(&cgka_traits::MessageId::new(owned.id.to_bytes().to_vec()))
+                .delete_outbound_fanout(&id(&message))
                 .unwrap_or_else(|_| panic!("the row is deleted"));
         }
-        for (entry, refusal) in refusals.iter().enumerate() {
-            assert!(
-                matches!(refusal, Some(RelayError::FanoutOwned)),
-                "publish entry {entry} took an event a fanout record owns",
+        inviter
+            .host
+            .drive()
+            .await
+            .unwrap_or_else(|_| panic!("a hold"))
+            .local(None, |rt| rt.withdraw_welcome(&id(&welcome)))
+            .unwrap_or_else(|_| panic!("the Welcome is withdrawn"));
+        for released in [&message, &welcome] {
+            assert_eq!(
+                manager
+                    .offer_event_to(released, relay.url(), wait_budget(30))
+                    .await
+                    .expect("nothing owns the event now"),
+                SendAck::Accepted,
             );
         }
-        assert_eq!(
-            (relay.connections(), relay.offers()),
-            (0, 0),
-            "a refused event's relay was dialled",
-        );
-
-        assert_eq!(
-            manager
-                .offer_event_to(&owned, relay.url(), wait_budget(30))
-                .await
-                .expect("nothing owns the event now"),
-            SendAck::Accepted,
-        );
     }
 
     /// A commented-out call site is not a call site.
