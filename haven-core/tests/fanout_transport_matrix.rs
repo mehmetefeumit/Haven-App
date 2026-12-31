@@ -1,321 +1,272 @@
-//! What Haven's fanout transport returns about ONE relay, for every way a
-//! relay can answer a publish — MDK's relay client on the publish pool, against
-//! an in-process relay, and against a real one for NIP-42.
+//! What a relay's answer to a send of Haven's does, where one classification
+//! alone does not say it: a refusal that follows an attempt the relay never
+//! answered, what Haven itself refuses to hand over, and a real relay that
+//! demands NIP-42. Each single answer's class is the table in
+//! `relay/runtime_transport.rs` (`every_ok_is_classified_as_the_table_says`).
 //!
-//! This is the table the durable fanout's decisions are read from. `Accepted`
-//! confirms. Two answers count towards "every relay proved it did not accept":
-//! `TerminalRejected`, which the transport returns only when the relay's own
-//! `OK` frames show it refused EVERY attempt MDK's client made in the call, and
-//! `NotExposed`, Haven's own refusal before anything was handed over. Nothing
-//! else may ever count towards rolling a commit back. Each case also records
-//! how many `EVENT` frames the relay was sent in the one call, which is MDK's
-//! to decide (`transport-nostr-adapter/src/sdk_client.rs` 733-790, v0.10.4).
-//!
-//! Four cases wait on timers nobody here can inject — the pool's 10 s wait for
-//! an `OK` and the adapter's 20 s ceiling (`sdk_client.rs` 36-49). Their
-//! outcome is fixed; only how long it takes is real: about 20 s each for the
-//! withheld `OK` and the dropped socket, about 11 s for each of the two
-//! timeouts that are then refused. Every other case is answered at once and
-//! pays at most two 600 ms adapter backoffs.
+//! Two answers count towards "no relay can hold it": a relay's own final
+//! refusal and `NotExposed`, Haven's refusal before anything was written.
+//! Nothing else may ever roll a commit back (Security Rule 13).
 
 mod cargo_graph;
+mod helpers;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use haven_core::nostr::mls::types::{
-    TransportEndpointFailureKind, TransportEndpointRejectionCategory, TransportMessage,
+use cgka_traits::maintenance::{MonotonicClock, WallClock};
+use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+use cgka_traits::transport_adapter::{
+    TransportAdapter as _, TransportAdapterError, TransportEndpoint, TransportEndpointFailureKind,
+    TransportPublishReport, TransportPublishRequest, TransportPublishTarget,
 };
-use haven_core::nostr::mls::SessionManager;
-use haven_core::relay::fanout::FanoutTargetOutcome;
+use cgka_traits::{GroupId, MemberId, MessageId, Timestamp};
+use futures::StreamExt as _;
+use haven_core::nostr::mls::StorageConfig;
+use haven_core::relay::fanout::EvolutionStatus;
+use haven_core::relay::runtime_transport::{runtime_transport, DriveMode, RuntimeTransport};
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
-use haven_core::relay::RelayManager;
-use nostr::prelude::{EventBuilder, Filter, Keys, Kind, Tag};
-use nostr_sdk::local_relay::{LocalRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_sdk::prelude::Client;
-use nostr_sdk::ClientOptions;
+use helpers::drive::{
+    epoch, group_messages, records_of, stage_relays, staged, MemberClocks, HOUR_MS,
+};
+use helpers::setup_circle;
+use nostr::prelude::{Event, EventBuilder, EventId, Filter, FinalizeEvent as _, Keys, Kind, Tag};
+use nostr_sdk::authenticator::SignerAuthenticator;
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
+use nostr_sdk::prelude::{Client, ReqTarget};
 
-/// A signed kind-445 event in the shape the engine's are, as the transport
-/// message a fanout row freezes.
-fn fanout_message() -> TransportMessage {
-    fanout_message_signed_at(nostr::prelude::Timestamp::now())
-}
-
-/// [`fanout_message`], signed at `at`: a recorded commit sent again hours
-/// after it was signed carries the instant it was signed.
-fn fanout_message_signed_at(at: nostr::prelude::Timestamp) -> TransportMessage {
-    let event = EventBuilder::new(Kind::Custom(445), "ciphertext")
-        .tag(Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
-        .custom_created_at(at)
-        .sign_with_keys(&Keys::generate())
-        .expect("a locally built event signs");
-    SessionManager::event_to_transport_message(&event).expect("a kind-445 event converts")
-}
-
-async fn publish(target: &str, message: &TransportMessage) -> FanoutTargetOutcome {
-    publish_through(&RelayManager::new(), target, message).await
-}
-
-/// [`publish`] through `manager`'s transport.
-async fn publish_through(
-    manager: &RelayManager,
-    target: &str,
-    message: &TransportMessage,
-) -> FanoutTargetOutcome {
-    let transport = manager.fanout_transport();
-    let taken = transport.take(target).await.expect("the relay is free");
-    transport.publish(target, message, taken).await
-}
-
-/// One publish to a relay that answers every `EVENT` with `OK false` and
-/// `text`: the outcome, and how many frames the relay was sent.
-async fn refused_with(text: &'static str) -> (FanoutTargetOutcome, usize) {
+/// A relay change whose one relay took the commit and never answered, then
+/// answers every later send of it with `text`: it stays the pending commit,
+/// byte for byte, for as long as that lasts, and is confirmed by the relay's
+/// first acknowledgement.
+async fn a_refusal_after_silence_ends_nothing(text: &'static str) {
     let relay = ScriptedRelay::start();
-    relay.on_publish(move |_| Verdict::Refuse(text.to_string()));
-    let outcome = publish(relay.url(), &fanout_message()).await;
-    assert!(
-        relay.published().is_empty(),
-        "a refusing relay keeps nothing"
-    );
-    (outcome, relay.offers())
-}
+    let fx = setup_circle(2, &[relay.url()]).await;
+    let admin = fx.admin();
+    let before = epoch(admin, &fx.group);
+    let moved = [relay.url(), "wss://moved.example.com"];
+    let pending = stage_relays(admin, &fx.group, &relay, &moved).await;
 
-const fn classified(
-    outcome: &FanoutTargetOutcome,
-) -> Option<(
-    TransportEndpointFailureKind,
-    Option<TransportEndpointRejectionCategory>,
-)> {
-    match outcome {
-        FanoutTargetOutcome::Accepted => None,
-        FanoutTargetOutcome::Failed(failure) => {
-            Some((failure.kind(), failure.rejection_category()))
-        }
+    relay.on_publish(move |_| Verdict::Refuse(text.to_owned()));
+    for _ in 0..3 {
+        let asked = relay.offers();
+        admin.clocks.advance(Duration::from_millis(HOUR_MS));
+        let _ = admin.circle.drive_foreground(0).await.expect("a drive");
+        assert!(relay.offers() > asked, "premise: the relay was asked again");
+        let kept = staged(admin, &fx.group).await;
+        assert!(
+            kept.is_some_and(|kept| kept.message_id == pending.message_id),
+            "a refusal that followed an unanswered send ended the commit",
+        );
+        let records = records_of(admin, &fx.group).await;
+        assert!(
+            records.len() == 1 && records[0].target_may_hold_event(0),
+            "the relay that may hold the commit was recorded as not holding it",
+        );
+        assert_eq!(epoch(admin, &fx.group), before, "applied unconfirmed");
     }
-}
 
-/// A machine-readable refusal that proves the relay did not take the event.
-async fn assert_terminal(text: &'static str, category: TransportEndpointRejectionCategory) {
-    let (outcome, frames) = refused_with(text).await;
+    relay.on_publish(|_| Verdict::KeepSaying("duplicate: already have it".to_owned()));
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    let _ = admin.circle.drive_foreground(0).await.expect("a drive");
+    assert!(staged(admin, &fx.group).await.is_none(), "still pending");
+    assert_eq!(epoch(admin, &fx.group), before + 1, "not confirmed");
+    let kept = group_messages(&relay);
     assert!(
-        classified(&outcome)
-            == Some((
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(category)
-            )),
-        "this prefix is no longer a proven rejection in its own category",
-    );
-    // MDK's client re-sends after a classified refusal too; T-ADAPTER-ATTEMPTS.
-    assert!(
-        frames == 3,
-        "the frames sent to a relay that refused have changed"
+        kept.len() == 1 && kept[0].id.as_bytes() == pending.message_id.as_slice(),
+        "another commit than the pending one was sent",
     );
 }
 
-/// The publish client holds no signer and never authenticates, so `auth-required:`
-/// is an answer that cannot change: a refusal of the event, proven on every
-/// attempt. Retrying it would only hand a relay that will not take the event
-/// the device's address again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_ok_false_auth_required_is_a_terminal_rejection() {
-    let (outcome, frames) = refused_with("auth-required: we only accept events from members").await;
-    assert!(
-        classified(&outcome)
-            == Some((
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::AuthRequired)
-            )),
-        "a demand this client can never meet was left retryable",
-    );
-    assert!(
-        frames == 3,
-        "the frames sent to a relay that wants AUTH have changed"
-    );
+/// A refusal proves a relay does not hold an event only where no earlier send
+/// of it went unanswered: `blocked:` afterwards says nothing about the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_blocked_after_an_unanswered_send_stays_pending() {
+    a_refusal_after_silence_ends_nothing("blocked: not any more").await;
 }
 
-/// One publish to a relay that stores the first attempt in silence and answers
-/// every later one `OK false` with `text`: MDK's client reports its LAST
-/// attempt, a relay-spoken refusal of an event the relay holds.
-///
-/// About 11 s: the pool's 10 s wait for the first `OK`, then two refusals.
-async fn stored_then_refused_with(text: &'static str) -> FanoutTargetOutcome {
-    let relay = ScriptedRelay::start();
-    let offered = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&offered);
-    relay.on_publish(move |_| {
-        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-            Verdict::KeepSilently
-        } else {
-            Verdict::Refuse(text.to_string())
-        }
-    });
-    let message = fanout_message();
-    let outcome = publish(relay.url(), &message).await;
-    assert!(
-        relay
-            .published()
-            .iter()
-            .any(|event| event.id.as_bytes() == message.id.as_slice()),
-        "the relay stored the first attempt: that is the case",
-    );
-    assert!(relay.offers() == 3, "MDK's client made its three attempts");
-    outcome
+/// The same one class down: `rate-limited:` alone reads as "nothing was
+/// stored, try later".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_rate_limited_after_an_unanswered_send_stays_pending() {
+    a_refusal_after_silence_ends_nothing("rate-limited: slow down").await;
 }
 
-/// A refusal is a relay's only when the relay answered EVERY attempt with one.
-/// Here the first attempt was stored and never answered, so two `blocked:`
-/// answers prove nothing about it: the event may be held, and a commit a relay
-/// may hold is never rolled back (Security Rule 13).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_timeout_then_blocked_inside_one_call_is_possibly_exposed() {
-    let outcome = stored_then_refused_with("blocked: not any more").await;
-    assert!(
-        matches!(
-            classified(&outcome),
-            Some((TransportEndpointFailureKind::PossiblyExposed, _))
-        ),
-        "a refusal that followed an unanswered attempt was returned as proof \
-         the relay does not hold the event",
-    );
+const ROUTE: [u8; 32] = [0xab; 32];
+
+/// A signed kind-445 event in the shape the engine's are.
+fn group_event() -> Event {
+    EventBuilder::new(Kind::MlsGroupMessage, "ciphertext")
+        .tag(Tag::parse(["h", &hex::encode(ROUTE)]).expect("an h tag"))
+        .finalize(&Keys::generate())
+        .expect("a locally built event signs")
 }
 
-/// The same masking one class down: `rate-limited:` after an unanswered attempt
-/// would read as "nothing was stored, try later", which the never-exposed
-/// bound may roll back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_timeout_then_rate_limited_inside_one_call_is_possibly_exposed() {
-    let outcome = stored_then_refused_with("rate-limited: slow down").await;
-    assert!(
-        matches!(
-            classified(&outcome),
-            Some((TransportEndpointFailureKind::PossiblyExposed, _))
-        ),
-        "a rate limit that followed an unanswered attempt was returned as \
-         proof nothing was stored",
-    );
+fn json(event: &Event) -> serde_json::Value {
+    serde_json::to_value(event).expect("event json")
 }
 
-/// What Haven itself refuses before anything is handed to MDK's client is not
-/// exposed, and says so: a row whose only answer were "possibly exposed" could
-/// never end.
-fn assert_not_exposed(outcome: &FanoutTargetOutcome, relay: &ScriptedRelay) {
+/// The transport a session's runtime sends through, open for a full hold, on
+/// a store of its own.
+fn transport() -> RuntimeTransport {
+    let store = StorageConfig::in_memory_storage().expect("a store");
+    let clocks = MemberClocks::held();
+    let transport = runtime_transport(
+        Client::default(),
+        store,
+        Arc::clone(&clocks) as Arc<dyn WallClock>,
+        clocks as Arc<dyn MonotonicClock>,
+        Arc::default(),
+    );
+    transport.gate.set(DriveMode::Full);
+    transport
+}
+
+/// `payload` handed to the transport for `relay` as the frozen message `id`.
+async fn hand_over(
+    transport: &RuntimeTransport,
+    relay: &ScriptedRelay,
+    id: EventId,
+    payload: Vec<u8>,
+) -> Result<TransportPublishReport, TransportAdapterError> {
+    let request = TransportPublishRequest {
+        account_id: MemberId::new(vec![1; 32]),
+        message: TransportMessage {
+            id: MessageId::new(id.as_bytes().to_vec()),
+            payload,
+            timestamp: Timestamp(nostr::prelude::Timestamp::now().as_secs()),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".to_owned()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: ROUTE.to_vec(),
+            },
+        },
+        target: TransportPublishTarget::Group {
+            group_id: GroupId::new(vec![7; 32]),
+            transport_group_id: ROUTE.to_vec(),
+            endpoints: vec![TransportEndpoint(relay.url().to_owned())],
+        },
+        required_acks: 1,
+    };
+    transport.adapter.publish(request).await
+}
+
+/// `payload` is refused before a relay is dialled, and said to be exposed to
+/// none; the genuine `event` it was made of is then taken, so the refusal was
+/// the payload's.
+async fn assert_never_handed_over(event: &Event, payload: Vec<u8>) {
+    let (relay, transport) = (ScriptedRelay::start(), transport());
+    let refused = hand_over(&transport, &relay, event.id, payload)
+        .await
+        .expect_err("it is refused");
+    let failures = refused.publish_endpoint_failures();
     assert!(
-        classified(outcome) == Some((TransportEndpointFailureKind::NotExposed, None)),
+        failures.len() == 1 && failures[0].kind == TransportEndpointFailureKind::NotExposed,
         "something Haven refused to hand over was not classified as unexposed",
     );
-    assert!(relay.offers() == 0, "what Haven refused reached a relay");
+    assert_eq!(relay.connections(), 0, "a relay was dialled for it");
+
+    let genuine = serde_json::to_vec(event).expect("event json");
+    let taken = hand_over(&transport, &relay, event.id, genuine).await;
     assert!(
-        relay.connections() == 0,
-        "what Haven refused got a relay dialled"
+        taken.is_ok_and(|report| report.accepted_count() == 1)
+            && relay.published() == [event.clone()],
+        "premise: the genuine event is taken",
     );
 }
 
-/// The frozen bytes are sent only as the signed event they are: one whose
-/// signature does not verify is not handed over.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The frozen bytes are sent only as the signed event they are: one that
+/// carries another event's signature is not handed over.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_event_whose_signature_does_not_verify_is_never_handed_over() {
-    let relay = ScriptedRelay::start();
-    let mut forged = fanout_message();
-    let borrowed: serde_json::Value =
-        serde_json::from_slice(&fanout_message().payload).expect("event json");
-    let mut event: serde_json::Value = serde_json::from_slice(&forged.payload).expect("event json");
-    event["sig"] = borrowed["sig"].clone();
-    forged.payload = serde_json::to_vec(&event).expect("event json");
-
-    assert_not_exposed(&publish(relay.url(), &forged).await, &relay);
+    let event = group_event();
+    let mut forged = json(&event);
+    forged["sig"] = json(&group_event())["sig"].clone();
+    assert_never_handed_over(&event, forged.to_string().into_bytes()).await;
 }
 
-/// The transport sends signed bytes and signs nothing. An event that arrives
-/// unsigned is refused by Haven, before MDK's client — which signs an unsigned
-/// event with whatever signer the client it holds has — ever sees it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The transport sends signed bytes and signs nothing.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unsigned_event_is_never_handed_over() {
-    let relay = ScriptedRelay::start();
-    let mut unsigned = fanout_message();
-    let mut event: serde_json::Value =
-        serde_json::from_slice(&unsigned.payload).expect("event json");
-    let fields = event.as_object_mut().expect("an event object");
-    fields.remove("sig");
-    // A gift wrap's kind: the one MDK's client would sign.
-    fields.insert("kind".to_string(), serde_json::json!(1059));
-    unsigned.payload = serde_json::to_vec(&event).expect("event json");
-
-    assert_not_exposed(&publish(relay.url(), &unsigned).await, &relay);
+    let event = group_event();
+    let mut unsigned = json(&event);
+    unsigned.as_object_mut().expect("an object").remove("sig");
+    assert_never_handed_over(&event, unsigned.to_string().into_bytes()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_payload_that_is_not_an_event_is_never_handed_over() {
-    let relay = ScriptedRelay::start();
-    let mut message = fanout_message();
-    message.payload = b"not an event".to_vec();
-
-    assert_not_exposed(&publish(relay.url(), &message).await, &relay);
+    assert_never_handed_over(&group_event(), b"not an event".to_vec()).await;
 }
 
-/// The first fact "can never authenticate" rests on, against a real relay that
-/// demands NIP-42 authentication to write: Haven's publish is refused on every
-/// attempt and the relay keeps nothing — while a client that holds a key and
-/// answers the challenge gets the SAME event stored, so the refusal was the
-/// missing authentication and nothing else.
+/// Against a real relay that demands NIP-42 authentication to write: Haven's
+/// commit is refused and undone and the relay keeps nothing, while a client
+/// that holds a key and answers the challenge gets an event of the same kind
+/// stored, so the refusal was the missing authentication and nothing else.
 ///
-/// Answering would sign a relay's challenge with a key: on this client, the
-/// only key there could ever be is the identity key, bound by that signature
-/// to the group's routing id, the device's address and the time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Answering would sign a relay's challenge with the identity key, bound by
+/// that signature to the group's routing id, the device's address and the
+/// time.
+#[tokio::test(flavor = "multi_thread")]
 async fn the_publish_client_never_answers_a_nip42_challenge() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
+    let relay = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::write())
+        .build();
     relay.run().await.expect("the auth relay runs");
     let url = relay.url().await.to_string();
-    let message = fanout_message();
-    let event = SessionManager::transport_message_to_event(&message).expect("the frozen event");
+    let fx = setup_circle(2, &[&url]).await;
+    let admin = fx.admin();
 
-    let outcome = publish(&url, &message).await;
-    assert!(
-        classified(&outcome)
-            == Some((
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::AuthRequired)
-            )),
+    let moved = [url.clone(), "wss://moved.example.com".to_owned()];
+    let made = admin
+        .circle
+        .update_circle_relays_driven(&fx.group, &moved)
+        .await
+        .expect("the change is asked for");
+    assert_eq!(
+        made.status,
+        EvolutionStatus::RolledBack,
         "the publish client was not refused for want of authentication: it \
          answered the challenge, or the relay never issued one",
     );
 
     let control = Client::builder()
-        .signer(Keys::generate())
-        .opts(ClientOptions::default().automatic_authentication(true))
+        .authenticator(SignerAuthenticator::new(Keys::generate()))
         .build();
     control.add_relay(&url).await.expect("add the relay");
     control.connect().await;
-    assert!(
-        held_copies(&control, &url, event.id).await == 0,
+    assert_eq!(
+        group_events_held(&control, &url).await,
+        0,
         "the relay kept an event from a client that never authenticated",
     );
     let sent = control
-        .send_event_to([url.clone()], &event)
+        .send_event(&group_event())
         .await
         .expect("the control's publish completes");
     assert!(
-        sent.success.len() == 1 && held_copies(&control, &url, event.id).await == 1,
-        "the relay refused the same event from a client that DID authenticate: \
-         the refusal above was not about authentication, so it proves nothing",
+        sent.success.len() == 1 && group_events_held(&control, &url).await == 1,
+        "the relay refused a client that DID authenticate: the refusal above \
+         was not about authentication, so it proves nothing",
     );
     control.shutdown().await;
 }
 
-/// How many events with `id` the relay at `url` serves `client`.
-async fn held_copies(client: &Client, url: &str, id: nostr::prelude::EventId) -> usize {
-    client
-        .fetch_events_from(
-            [url],
-            Filter::new().id(id),
-            std::time::Duration::from_secs(30),
-        )
+/// How many kind-445 events the relay at `url` serves `client`.
+async fn group_events_held(client: &Client, url: &str) -> usize {
+    let held = Filter::new().kind(Kind::MlsGroupMessage);
+    let mut served = client
+        .stream_events(ReqTarget::single(url, [held]))
+        .timeout(Duration::from_secs(30))
         .await
-        .expect("the fetch completes on the relay's EOSE")
-        .len()
+        .expect("the relay is asked");
+    let mut count = 0;
+    while let Some((_, event)) = served.next().await {
+        event.expect("the relay serves its events");
+        count += 1;
+    }
+    count
 }
 
 /// `file` of the MDK crate `package`, from the checkout cargo resolved for
@@ -333,18 +284,13 @@ fn mdk_source(package: &str, file: &str) -> String {
         .expect("read MDK's source")
 }
 
-/// The cargo checkout of MDK's Nostr adapter this crate links.
-fn mdk_relay_client_source() -> String {
-    mdk_source("transport-nostr-adapter", "src/sdk_client.rs")
-}
-
 /// Why an invite's Welcomes can be released by a confirm alone, and what
-/// that rests on at this pin — three things in three codebases, none of
+/// that rests on at this pin — four things in three codebases, none of
 /// which an API promises:
 ///
-/// * MDK stages a plain invite with `OpenMLS`'s `add_members`, whose commit
-///   carries an `UpdatePath`; only an invite that also grants an admin is
-///   built without one;
+/// * MDK stages an invite that grants no admin with a forced `UpdatePath`,
+///   on every suite but a post-quantum one;
+/// * Haven's circles are classical, and are held there;
 /// * Haven's invite grants no admin, anywhere;
 /// * the `OpenMLS` fork refuses to stage an own commit that carries a path
 ///   and is not the pending one, so the engine cannot apply such a commit
@@ -357,12 +303,26 @@ fn mdk_relay_client_source() -> String {
 fn an_invites_commit_is_applied_only_through_a_confirm_at_this_pin() {
     let send = mdk_source("cgka-engine", "src/message_processor/send.rs");
     assert!(
-        send.contains(
-            "let (commit_out, welcome_out) = if granted_admin_ids.is_empty() {
-            let (commit_out, welcome_out, _gi) = mls_group
-                .add_members(&provider, &self.identity.signer, &parsed_kps)"
-        ),
-        "MDK no longer stages an invite that grants no admin with `add_members`",
+        send.contains("!crate::provider::is_post_quantum_ciphersuite(mls_group.ciphersuite())"),
+        "MDK no longer forces a path on every classical invite",
+    );
+    // The staged invite, and the measured one that is never sent.
+    assert_eq!(
+        send.matches("= add_forces_update_path(&mls_group);")
+            .count(),
+        2,
+        "MDK stages an invite somewhere this does not know",
+    );
+    assert_eq!(
+        send.matches(".force_self_update(force_update_path)")
+            .count(),
+        2,
+        "an invite's path is no longer the one its suite decides",
+    );
+    assert_eq!(
+        cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        1,
+        "circles are founded on another suite than RFC 9420's 0x0001",
     );
     let fork = mdk_source("openmls", "src/group/mls_group/processing.rs");
     assert!(
@@ -373,13 +333,9 @@ fn an_invites_commit_is_applied_only_through_a_confirm_at_this_pin() {
         ),
         "the fork no longer refuses an own commit that carries a path",
     );
-    let membership = mdk_source("openmls", "src/group/mls_group/membership.rs");
-    assert!(
-        membership.contains("self.add_members_internal(provider, signer, key_packages, true)"),
-        "`add_members` no longer forces the path its commit is refused by",
-    );
     // An invite is built wherever `SendIntent::Invite` is followed by its
-    // fields rather than matched: each such place grants no admin.
+    // fields rather than matched, in a test as in the product: each such
+    // place grants no admin.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the repository");
@@ -410,12 +366,13 @@ fn an_invites_commit_is_applied_only_through_a_confirm_at_this_pin() {
                 }
                 built += 1;
                 assert!(
-                    fields.contains("initial_admins:Vec::new(),"),
+                    fields.contains("initial_admins:Vec::new(),")
+                        || fields.contains("initial_admins:vec![],"),
                     "{}: an invite grants an admin",
                     path.display()
                 );
             }
         }
     }
-    assert_eq!(built, 1, "Haven builds its invite in one place");
+    assert!(built > 0, "the scan found no invite at all");
 }
