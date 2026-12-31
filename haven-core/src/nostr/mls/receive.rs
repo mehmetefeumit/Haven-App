@@ -44,7 +44,7 @@ use nostr::prelude::{Event, EventId, Kind, PublicKey};
 use storage_sqlite::{TransportReconciliationItem, TransportReconciliationRoute};
 use transport_nostr_peeler::{NostrTransportEvent, NOSTR_SOURCE};
 
-use super::changes::fold_effects;
+use super::changes::{bring_back, fold_effects, settle_owed_holds};
 use super::commit_notes::{ChangeNote, CommitNotes};
 use super::epoch_stall::{BackfillDecision, EpochStallDetector, NoStallEvidence, StallEvidence};
 use super::host::{NotMade, Receive, SessionHost};
@@ -1942,6 +1942,8 @@ pub const MAX_REQUEUE_ATTEMPTS: u32 = 2;
 /// one a withdrawn commit brought back, one a re-adopted commit took out
 /// again.
 fn note_changes(rx: &Receive<'_>, host: &SessionHost, events: &[GroupEvent]) {
+    // Before a target taken out long enough ago is forgotten below.
+    settle_owed_holds(rx, host);
     let notes = host.notes();
     // A member the convergence diff announces as added because this batch
     // withdraws the commit that had taken them out is restored, not
@@ -2008,14 +2010,7 @@ fn note_changes(rx: &Receive<'_>, host: &SessionHost, events: &[GroupEvent]) {
                 group_id,
                 invalidated_commit_id,
                 ..
-            } if notes.bring_back_removal_targets(
-                group_id,
-                invalidated_commit_id,
-                MAX_REQUEUE_ATTEMPTS,
-            ) =>
-            {
-                let _ = notes.note(group_id, ChangeNote::QueuedRemovalDropped);
-            }
+            } => bring_back(host, group_id, invalidated_commit_id),
             _ => {}
         }
     }
@@ -5547,6 +5542,67 @@ mod tests {
             "a withdrawal did not bring back every member taken out, or did not say so, or \
              spent the asks of the one keyed to it, or kept those of one it cannot key",
         );
+    }
+
+    /// A member an applied commit took out, whom a withdrawal brings back
+    /// while no hold can be written, is held for all the same: no location
+    /// is sealed until the hold is written, which the next fold that can
+    /// does, telling it once, and the user's answer then ends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_brought_back_is_held_for_while_the_hold_cannot_be_written() {
+        use super::super::changes::LocationHeld;
+        use super::super::changes::{acknowledge_change_notice, change_notice, send_location};
+        use super::super::host::tests::{a_circle_bob_joined, Beside, UnreadTargets};
+        let notes = Arc::new(UnreadTargets::default());
+        let beside = Beside {
+            notes: notes.clone(),
+            ..Beside::default()
+        };
+        let alice = Party::open_beside(Clocks::default(), beside);
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        let (state, commit) = (a_state(), MessageId::new(vec![0x33; 32]));
+        let a_fix = || {
+            MarmotAppEvent::new(alice.hex(), 1, 9, vec![], "a fix".to_owned())
+                .encode()
+                .expect("a payload")
+        };
+        assert!(
+            notes.note(&group, ChangeNote::QueuedRemovalDropped)
+                && notes.keep_removal_targets(&group, &[bob.id()], 1, 0)
+        );
+        let out = taken_out(&group, &bob.id(), 2, Some(&commit));
+        folded(&alice, &state, vec![out]).await;
+        assert_eq!(notes.removal_targets(&group), Some(Vec::new()), "premise");
+
+        notes.unkept.store(true, Ordering::Release);
+        folded(&alice, &state, vec![withdrawn(&group, &commit)]).await;
+        for _ in 0..2 {
+            let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+            let offered = relay.offers();
+            let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix()).await;
+            assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+            assert_eq!(relay.offers(), offered, "a location was sent");
+            drop(rx);
+            folded(&alice, &state, vec![moved(&group, 2, 2)]).await;
+        }
+
+        notes.unkept.store(false, Ordering::Release);
+        folded(&alice, &state, vec![moved(&group, 2, 2)]).await;
+        assert_eq!(notes.removal_targets(&group), Some(vec![bob.id()]));
+        assert_eq!(notes.peek(&group), [ChangeNote::QueuedRemovalDropped]);
+        let told = notes.notice(&group).seen();
+        folded(&alice, &state, vec![moved(&group, 2, 2)]).await;
+        assert!(notes.notice(&group).seen() == told, "held or told again");
+
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix()).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        let notice = change_notice(&alice.host, &group);
+        let answered = acknowledge_change_notice(&mut rx, &group, &notice).await;
+        assert_eq!(answered.ok(), Some(true));
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix()).await;
+        assert!(matches!(sent, Ok(Ok(_))), "held once Bob was kept");
+        drop(rx);
     }
 
     /// A pass that accepted more than one commit — the epochs it moved and

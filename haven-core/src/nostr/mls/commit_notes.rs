@@ -401,13 +401,13 @@ pub trait CommitNotes: Send + Sync {
     /// branch selection withdrew commit `by`, and a target not keyed to it —
     /// taken out with no commit named, or by another — may have been taken
     /// out by a commit the same reorg undid. Each one not keyed to `by` comes
-    /// back with `unkeyed_asks` spent. Returns whether a target changed.
+    /// back with `unkeyed_asks` spent.
     fn bring_back_removal_targets(
         &self,
         group_id: &GroupId,
         by: &MessageId,
         unkeyed_asks: u32,
-    ) -> bool;
+    ) -> BroughtBack;
 
     /// Spends `asks` of every kept target of the circle that holds: a pass
     /// accepted more than one commit, and the membership it announces is
@@ -523,8 +523,19 @@ pub trait CommitNotes: Send + Sync {
     fn welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
 }
 
-/// A change the user asked for that is not yet made
-/// ([`CommitNotes::keep_asked_change`]).
+/// What [`CommitNotes::bring_back_removal_targets`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroughtBack {
+    /// A target taken out holds again.
+    Somebody,
+    /// No target had been taken out.
+    Nobody,
+    /// The write did not land: whom it would bring back stays taken out.
+    Unwritten,
+}
+
+/// A change the user asked for that is not yet made, or a made removal MDK
+/// can still withdraw ([`CommitNotes::keep_asked_change`]).
 ///
 /// No `Debug`: it carries a commit id and member ids (Security Rule 15).
 #[derive(Clone, PartialEq, Eq)]
@@ -802,7 +813,7 @@ impl CommitNotes for InMemoryCommitNotes {
         group_id: &GroupId,
         by: &MessageId,
         unkeyed_asks: u32,
-    ) -> bool {
+    ) -> BroughtBack {
         let mut changed = false;
         if let Some(kept) = self.held().get_mut(group_id) {
             for (target, gone) in &mut kept.removal_targets {
@@ -815,7 +826,11 @@ impl CommitNotes for InMemoryCommitNotes {
             }
             kept.writes += u64::from(changed);
         }
-        changed
+        if changed {
+            BroughtBack::Somebody
+        } else {
+            BroughtBack::Nobody
+        }
     }
 
     fn spend_removal_asks(&self, group_id: &GroupId, asks: u32) -> bool {
@@ -1152,7 +1167,7 @@ mod tests {
             "a member a commit took out still holds, or was taken out twice",
         );
         assert!(
-            notes.bring_back_removal_targets(&circle, &commit, 2)
+            notes.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Somebody
                 && held(&circle) == [member(3), member(4), member(5)]
                 && asks(4) == Some(0)
                 && asks(5) == Some(2),
@@ -1166,13 +1181,13 @@ mod tests {
         assert!(notes.take_out_removal_targets(&circle, &[member(4)], 12, Some(&other_commit)));
         notes.forget_gone_removal_targets(&circle, 12);
         assert!(
-            notes.bring_back_removal_targets(&circle, &commit, 2)
+            notes.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Somebody
                 && notes.take_out_removal_targets(&circle, &[member(4)], 12, Some(&commit)),
             "a member taken out at the horizon's edge was forgotten",
         );
         notes.forget_gone_removal_targets(&circle, 13);
         assert!(
-            !notes.bring_back_removal_targets(&circle, &commit, 2)
+            notes.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Nobody
                 && held(&circle) == [member(3), member(5)],
             "a member taken out past the horizon was not forgotten",
         );

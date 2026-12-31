@@ -271,6 +271,11 @@ pub struct PublishGate {
     /// says it will be refused again. Kept across holds until the fold that
     /// settles each forgets it; at most one per queued change.
     refused_drains: Mutex<HashMap<MessageId, GroupId>>,
+    /// The holds a removal the user asked for owes its circle that could not
+    /// be written: the member it named, or `None` for everyone a withdrawn
+    /// commit had taken out, whom only the notes name. Kept across holds
+    /// until written; memory only.
+    owed_holds: Mutex<HashSet<(GroupId, Option<MemberId>)>>,
     /// The circles whose engine-made commit a relay refused since the last
     /// acknowledgement of one of theirs. Kept across holds; memory only, as
     /// the auth wall is: the first after a restart learns it again.
@@ -313,6 +318,7 @@ impl PublishGate {
             location: Mutex::new(None),
             cleared: Mutex::new(HashMap::new()),
             refused_drains: Mutex::new(HashMap::new()),
+            owed_holds: Mutex::new(HashSet::new()),
             refused_commits: Mutex::new(HashMap::new()),
             leave_commits: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
@@ -567,6 +573,24 @@ impl PublishGate {
     /// [`refused_drains`](Self::refused_drains): it has been settled.
     pub fn forget_refused_drain(&self, intent: &MessageId) {
         locked(&self.refused_drains).remove(intent);
+    }
+
+    /// Owes `group` the hold for `member` that could not be written; `None`
+    /// for everyone a withdrawn commit had taken out.
+    pub fn owe_hold(&self, group: &GroupId, member: Option<&MemberId>) {
+        locked(&self.owed_holds).insert((group.clone(), member.cloned()));
+    }
+
+    /// The holds owed and not yet written.
+    #[must_use]
+    pub fn owed_holds(&self) -> Vec<(GroupId, Option<MemberId>)> {
+        locked(&self.owed_holds).iter().cloned().collect()
+    }
+
+    /// Ends the hold `group` is owed for `member`: it was written, or there
+    /// is nobody to hold for.
+    pub fn end_owed_hold(&self, group: &GroupId, member: Option<&MemberId>) {
+        locked(&self.owed_holds).remove(&(group.clone(), member.cloned()));
     }
 
     /// The uptime at which the wait ends that a refusal of an engine-made

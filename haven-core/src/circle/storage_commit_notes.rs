@@ -15,8 +15,8 @@ use super::error::{CircleError, Result};
 use super::storage::CircleStorage;
 use crate::nostr::mls::types::{GroupId, MemberId, MessageId};
 use crate::nostr::mls::{
-    AskedChange, ChangeNote, ChangeNotice, CommitNotes, EpochStallEvidence, KeptTarget,
-    StallEvidence,
+    AskedChange, BroughtBack, ChangeNote, ChangeNotice, CommitNotes, EpochStallEvidence,
+    KeptTarget, StallEvidence,
 };
 
 /// Counts a write of a held member for `group_id`'s notice
@@ -885,12 +885,15 @@ impl CommitNotes for CircleStorage {
         group_id: &GroupId,
         by: &MessageId,
         unkeyed_asks: u32,
-    ) -> bool {
-        self.write_removal_targets_back(group_id, by, unkeyed_asks)
-            .unwrap_or_else(|e| {
+    ) -> BroughtBack {
+        match self.write_removal_targets_back(group_id, by, unkeyed_asks) {
+            Ok(true) => BroughtBack::Somebody,
+            Ok(false) => BroughtBack::Nobody,
+            Err(e) => {
                 log::warn!("a removal's targets were not brought back: {}", e.code());
-                false
-            })
+                BroughtBack::Unwritten
+            }
+        }
     }
 
     fn spend_removal_asks(&self, group_id: &GroupId, asks: u32) -> bool {
@@ -1146,6 +1149,7 @@ mod tests {
                 && storage.take_out_removal_targets(&circle, &[member(5)], 12, None)
                 && held(&storage, &circle) == [member(3)]
                 && storage.bring_back_removal_targets(&circle, &other_commit, 2)
+                    == BroughtBack::Somebody
                 && held(&storage, &circle).len() == 3
                 && asks(&storage, 4) == Some(2)
                 && asks(&storage, 5) == Some(2),
@@ -1156,7 +1160,7 @@ mod tests {
             storage.take_out_removal_targets(&circle, &[member(5)], 12, Some(&commit))
                 && storage.spend_removal_asks(&circle, 2)
                 && asks(&storage, 3) == Some(2)
-                && storage.bring_back_removal_targets(&circle, &commit, 2)
+                && storage.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Somebody
                 && held(&storage, &circle).len() == 3,
             "a pass of several commits did not spend every held target's asks, or the \
              withdrawal of the commit a target is keyed to did not bring it back",
@@ -1164,13 +1168,13 @@ mod tests {
         assert!(storage.take_out_removal_targets(&circle, &[member(4)], 12, Some(&commit)));
         storage.forget_gone_removal_targets(&circle, 12);
         assert!(
-            storage.bring_back_removal_targets(&circle, &commit, 2)
+            storage.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Somebody
                 && storage.take_out_removal_targets(&circle, &[member(4)], 12, Some(&commit)),
             "a member taken out at the horizon's edge was forgotten",
         );
         storage.forget_gone_removal_targets(&circle, 13);
         assert!(
-            !storage.bring_back_removal_targets(&circle, &commit, 2)
+            storage.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Nobody
                 && held(&storage, &circle) == [member(3), member(5)],
             "a member taken out past the horizon was not forgotten",
         );
@@ -1215,7 +1219,10 @@ mod tests {
             assert!(storage.removal_targets(&circle).is_none());
             assert!(storage.kept_removals(&circle).is_none());
             assert!(!storage.take_out_removal_targets(&circle, named, 0x5e17, Some(&commit)));
-            assert!(!storage.bring_back_removal_targets(&circle, &commit, 2));
+            assert_eq!(
+                storage.bring_back_removal_targets(&circle, &commit, 2),
+                BroughtBack::Unwritten
+            );
             assert!(!storage.spend_removal_asks(&circle, 2));
             assert!(storage.taken_out_by(&circle, &named[0]).is_none());
             assert!(!storage.spend_target_asks(&circle, named, 2));

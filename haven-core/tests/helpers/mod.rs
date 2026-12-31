@@ -29,8 +29,8 @@ use haven_core::circle::{
 };
 use haven_core::nostr::mls::types::{GroupEvent, GroupId, MemberId, MessageId};
 use haven_core::nostr::mls::{
-    build_kp_maintenance_events, AskedChange, ChangeNote, ChangeNotice, CommitNotes, KeptTarget,
-    OpenError, SessionHost, TestOpening,
+    build_kp_maintenance_events, AskedChange, BroughtBack, ChangeNote, ChangeNotice, CommitNotes,
+    KeptTarget, OpenError, SessionHost, TestOpening,
 };
 use haven_core::relay::RelayManager;
 use nostr::prelude::{Event, Keys, PublicKey, ToBech32 as _};
@@ -736,9 +736,9 @@ impl CommitNotes for BalkyNotes {
         group: &GroupId,
         by: &MessageId,
         unkeyed_asks: u32,
-    ) -> bool {
+    ) -> BroughtBack {
         self.write(|kept| kept.bring_back_removal_targets(group, by, unkeyed_asks))
-            .unwrap_or(false)
+            .unwrap_or(BroughtBack::Unwritten)
     }
 
     fn spend_removal_asks(&self, group: &GroupId, asks: u32) -> bool {

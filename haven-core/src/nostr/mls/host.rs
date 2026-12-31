@@ -2090,12 +2090,13 @@ pub mod tests {
 
     use futures::FutureExt;
 
+    use crate::nostr::mls::changes::tests::ends_with_the_users_answer;
     use crate::nostr::mls::changes::{
         change, change_notice, fold_effects, send_location, unmade_removal_members, ChangeError,
         LocationHeld, Made,
     };
     use crate::nostr::mls::commit_notes::{
-        AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget,
+        AskedChange, BroughtBack, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget,
     };
     pub use crate::nostr::mls::open::TestOpenOptions as Clocks;
     use crate::nostr::mls::open::TestOpening;
@@ -4149,8 +4150,23 @@ pub mod tests {
     impl Race {
         async fn killed(routed: bool) -> Self {
             let kill = Arc::new(KillAfterIntent::default());
-            let clocks = [Moved::new(), Moved::new(), Moved::new()];
-            let alice = Party::open_on(kill.clone());
+            let mut race = Self::joined(Party::open_on(kill.clone()), Moved::new()).await;
+            kill_in(&race.alice, &kill, remove(&race.group, &race.bob)).await;
+            let alice = std::mem::replace(&mut race.alice, Party::open());
+            race.alice = alice.closed().opened_with(race.clocks[0].clocks());
+            if routed {
+                route(&race.alice, &race.group, &[&race.relay]);
+            } else {
+                unroute(&race.alice, &race.group);
+            }
+            race.seen = [race.relay.published().len(); 3];
+            race
+        }
+
+        /// The circle `alice` founded on `moved`'s clocks, Bob and Carol
+        /// joined and nothing sent since.
+        async fn joined(alice: Party, moved: Moved) -> Self {
+            let clocks = [moved, Moved::new(), Moved::new()];
             let bob = Party::open_with(clocks[1].clocks());
             let carol = Party::open_with(clocks[2].clocks());
             let (relay, bobs, carols) = (
@@ -4183,13 +4199,6 @@ pub mod tests {
                     .is_ok());
                 drop(rx);
                 route(party, &group, &[&relay]);
-            }
-            kill_in(&alice, &kill, remove(&group, &bob)).await;
-            let alice = alice.closed().opened_with(clocks[0].clocks());
-            if routed {
-                route(&alice, &group, &[&relay]);
-            } else {
-                unroute(&alice, &group);
             }
             let seen = [relay.published().len(); 3];
             Self {
@@ -4448,6 +4457,113 @@ pub mod tests {
         assert_eq!(relay.offers(), sent, "something was sent");
     }
 
+    /// A removal a relay took and this device applied, which branch
+    /// selection then withdraws, holds the circle while its member is listed
+    /// (decisions 233, 238), whether MDK queues it again or drops it, until
+    /// the user keeps the member or removes them again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_made_removal_a_longer_branch_withdraws_holds_until_the_user_answers() {
+        use cgka_engine::message_processor::MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP as ROOM;
+        use cgka_traits::engine::SupersededIntentOutcome::{Abandoned, Reissued};
+        for (outcome, keeps) in [(Reissued, true), (Reissued, false), (Abandoned, true)] {
+            let moved = Moved::new();
+            let race = Race::joined(Party::open_with(moved.clocks()), moved.clone()).await;
+            let (alice, bob, group) = (&race.alice, &race.bob, &race.group);
+            let mut drive = alice.host.drive().await.expect("a hold");
+            let made = change(&mut drive, &alice.host, remove(group, bob)).await;
+            assert!(matches!(made, Ok((Made::Confirmed, ..))), "premise: made");
+            drop(drive);
+            assert!(!lists(alice, group, bob), "premise: applied");
+
+            // Carol and Bob, who have not read it, build two commits on the
+            // epoch it left.
+            let carols = a_peer_commit(&race.carol, &race.relay, group).await;
+            assert_eq!(takes_in(bob, group, std::slice::from_ref(&carols)).await, 0);
+            race.clocks[1].pass();
+            let mut drive = bob.host.drive().await.expect("a hold");
+            assert!(matches!(
+                drive.advance(group, std::future::pending()).await,
+                Ok(Ok(_))
+            ));
+            drop(drive);
+            let bobs = a_peer_commit(bob, &race.relay, group).await;
+
+            if outcome == Abandoned {
+                // MDK drops a withdrawn change its queue has no room for.
+                for id in 0..ROOM {
+                    alice
+                        .host
+                        .store()
+                        .put_queued_outbound_intent(&cgka_traits::storage::QueuedOutboundIntent {
+                            id: MessageId::new(id.to_be_bytes().repeat(4)),
+                            group_id: group.clone(),
+                            intent: rename(group),
+                            created_at_ms: 1,
+                            reissue_attempts: 0,
+                        })
+                        .unwrap_or_else(|_| panic!("queued"));
+                }
+            }
+            let mut outcomes = Vec::new();
+            for commit in [carols, bobs] {
+                let mut rx = alice
+                    .host
+                    .receive(DriveMode::FinishOnly)
+                    .await
+                    .expect("a hold");
+                let taken = rx
+                    .ingest_delivery(&group_message_for(alice, &commit), Some(group))
+                    .await
+                    .unwrap_or_else(|_| panic!("the commit is taken in"));
+                fold_effects(&rx, &alice.host, &taken.effects);
+                outcomes.extend(taken.effects.superseded_intents);
+                drop(rx);
+            }
+            moved.pass();
+            let effects = advances(alice, group, DriveMode::FinishOnly).await;
+            outcomes.extend(effects.superseded_intents);
+            assert!(
+                outcomes.iter().map(|report| report.outcome).eq([outcome]),
+                "premise: withdrawn"
+            );
+            assert!(lists(alice, group, bob), "premise: Bob is listed again");
+
+            let mut drive = alice.host.drive().await.expect("a hold");
+            let sent = send_location(&mut drive, &alice.host, CIRCLE, group, a_fix(alice)).await;
+            assert!(
+                matches!(sent, Err(LocationHeld::RemovalUnmade)),
+                "{outcome:?}: sealed"
+            );
+            assert_eq!(
+                alice.host.notes().removal_targets(group),
+                Some(vec![bob.id()]),
+                "not held"
+            );
+            let notice = change_notice(&alice.host, group);
+            assert!(notice.notes.contains(&ChangeNote::QueuedRemovalDropped));
+            if keeps {
+                let answered =
+                    super::super::changes::acknowledge_change_notice(&mut drive, group, &notice)
+                        .await;
+                assert_eq!(answered.ok(), Some(true));
+            } else {
+                let made = change(&mut drive, &alice.host, remove(group, bob)).await;
+                assert!(matches!(made, Ok((Made::Confirmed, ..))), "not made again");
+                assert!(!rx_lists(&drive, group, bob), "Bob is still listed");
+            }
+            let sent = send_location(&mut drive, &alice.host, CIRCLE, group, a_fix(alice)).await;
+            assert!(sent.is_ok(), "still held");
+            drop(drive);
+        }
+    }
+
+    fn rx_lists(rx: &Receive<'_>, group: &GroupId, member: &Party) -> bool {
+        rx.members(group)
+            .unwrap_or_else(|_| panic!("the roster is read"))
+            .iter()
+            .any(|listed| listed.id == member.id())
+    }
+
     /// A location is sealed through the receive hold, never sent as an intent.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_drive_sends_no_location() {
@@ -4692,8 +4808,9 @@ pub mod tests {
     }
 
     /// Notes kept in memory, whose removals set aside and left circles
-    /// cannot be read while `unread` is set, and which keep no acknowledgement while `unwritten`
-    /// is, and no removal set aside while `unkept` is.
+    /// cannot be read while `unread` is set, and which keep no
+    /// acknowledgement while `unwritten` is, and neither keep nor bring back
+    /// a removal set aside while `unkept` is.
     #[derive(Default)]
     pub struct UnreadTargets {
         notes: InMemoryCommitNotes,
@@ -4790,7 +4907,10 @@ pub mod tests {
             group: &GroupId,
             by: &MessageId,
             unkeyed_asks: u32,
-        ) -> bool {
+        ) -> BroughtBack {
+            if self.unkept.load(Ordering::Acquire) {
+                return BroughtBack::Unwritten;
+            }
             self.notes
                 .bring_back_removal_targets(group, by, unkeyed_asks)
         }
@@ -5825,7 +5945,24 @@ pub mod tests {
             moved.pass();
             advances(&alice, &group, DriveMode::Full).await;
             assert!(queue(&alice, &group).is_empty(), "not made");
-            assert!(notes.asked_changes(&group).expect("read").is_empty());
+            // The queued change is kept no more; a made removal is, by its
+            // commit, while MDK can still withdraw it.
+            let withdrawable: Vec<_> = alice
+                .host
+                .store()
+                .list_own_commit_intents(Some(&group))
+                .unwrap_or_else(|_| panic!("the intents are read"))
+                .into_iter()
+                .filter(|own| matches!(own.intent, SendIntent::RemoveMembers { .. }))
+                .map(|own| (own.commit_id, vec![bob.id()]))
+                .collect();
+            assert_eq!(withdrawable.len(), usize::from(!inviting));
+            assert!(notes
+                .asked_changes(&group)
+                .expect("read")
+                .into_iter()
+                .map(|kept| (kept.asked, kept.removes))
+                .eq(withdrawable));
             assert!(!told(&alice, &group).await);
             assert_eq!(relay.published().len(), sent + 1);
             assert_eq!(lists(&alice, &group, &bob), inviting);
@@ -6451,6 +6588,7 @@ pub mod tests {
         relay.on_publish(|_| Verdict::Keep);
         assert!(change(&mut drive, &alice.host, rename()).await.is_ok());
         held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
+        ends_with_the_users_answer(&alice, &mut drive, &group).await;
         drop(drive);
     }
 
