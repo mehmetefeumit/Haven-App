@@ -5,149 +5,127 @@
 //! sees to that. What a forgery could do instead is take the genuine event's
 //! place: every id-keyed memory between the socket and the group state (the
 //! pager's seen set, the engine's seen set and its stored deferred row, the
-//! refused-object ledger) recorded the forgery's verdict under the genuine id,
-//! and the genuine event then read as a repeat (Security Rule 12). The catch-up
-//! sweep, the refused-object redelivery and both live planes are driven here
-//! against real MLS circles; every test was red, in at least one of its
-//! shapes, before Haven verified each relay event itself (`relay::verified`).
+//! refused-object ledger) records a verdict under an id, and a forgery's verdict
+//! filed there would make the genuine event read as a repeat (Security Rule 12).
+//! So Haven verifies each relay event itself, before any of them
+//! (`relay::verified`). The catch-up sweep, the refused-object redelivery and
+//! both live planes are driven here against real MLS circles.
 //!
 //! No test waits on time: a sweep ends on its relays' `EOSE`, a live plane is
 //! read after the engine's own backlog settle.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use cgka_traits::maintenance::{SystemWallClock, WallClock};
 use haven_core::circle::{
-    default_relays, set_default_relays_for_test, CircleConfig, CircleManager, MemberKeyPackage,
+    default_relays, set_default_relays_for_test, CircleConfig, CircleManager, CircleStorage,
+    CIRCLES_DB_FILENAME,
 };
-use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::nostr::mls::{REFETCH_SPACING_BASE_SECS, REFETCH_SPACING_CAP_SECS};
+use haven_core::nostr::mls::{
+    RefusedRedeliveryLedger as _, REFETCH_SPACING_BASE_SECS, REFETCH_SPACING_CAP_SECS,
+};
 use haven_core::profile::{profile_relay_pool_default, set_profile_relays_for_test};
-use haven_core::relay::catchup::{run_catchup_all_circles, run_refused_refetch};
+use haven_core::relay::catchup::{run_catchup_in_background, run_refused_refetch};
 use haven_core::relay::live_sync::{BacklogOutcome, CircleSpec, LiveSyncCore, LiveSyncEvent};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::relay::runtime_transport::BackgroundSends;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{
     discovery_relays, normalize_relay_url, set_discovery_relays_for_test, RelayManager,
 };
-use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, Tag};
-use tempfile::TempDir;
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 use tokio::sync::broadcast::error::TryRecvError;
 
 mod helpers;
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
+use helpers::drive::{epoch, is_at, ngid, sealed_by, stored_fix, MemberClocks};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines, invitable,
+    joins, CircleMember,
+};
+
+const LATITUDE: f64 = 52.370_216;
 
 /// Alice (admin) and Bob, real co-members with a store each, in a circle whose
 /// relay list is the test's.
 struct Circle {
-    alice: Arc<CircleManager>,
-    alice_keys: Keys,
-    bob: Arc<CircleManager>,
-    bob_keys: Keys,
-    mls_group_id: GroupId,
-    nostr_group_id: [u8; 32],
-    _dirs: [TempDir; 2],
+    alice: CircleMember,
+    bob: CircleMember,
+    group: GroupId,
 }
 
 /// Alice creates the circle and invites Bob: the circle, and the gift wrap Bob
 /// has yet to open.
-async fn invite(relays: Vec<String>) -> (Circle, Event) {
-    let bob_dir = TempDir::new().expect("temp dir");
-    let bob_keys = Keys::generate();
-    let bob = CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).expect("bob opens");
-    let key_package_event = build_kp_maintenance_events(
-        bob.session(),
-        &bob_keys,
-        &["wss://kp.example.com".to_owned()],
-        None,
-        None,
-    )
-    .await
-    .expect("bob's key package")
-    .event;
-    let member = MemberKeyPackage {
-        key_package_event,
-        inbox_relays: vec!["wss://member-inbox.example.com".to_owned()],
-        nip65_relays: vec![],
-        nip65_write_relays: vec![],
-    };
-
-    let alice_dir = TempDir::new().expect("temp dir");
-    let alice_keys = Keys::generate();
-    let alice = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).expect("alice opens");
-    let config = CircleConfig::new("Forged Event Circle").with_relays(relays.clone());
+async fn invite(alice: CircleMember, relays: &[String]) -> (Circle, Event) {
+    // His convergence window ends by itself: a sweep waits it out in place.
+    let bob = CircleMember::running();
     let created = alice
-        .create_circle(&alice_keys, vec![member], &config)
+        .circle
+        .create_circle(
+            &alice.keys,
+            vec![invitable(&bob).await],
+            &CircleConfig::new("Forged Event Circle").with_relays(relays.to_vec()),
+        )
         .await
         .expect("create the circle");
-    // As the app's driven create leaves it: the founding Welcomes sent from
-    // their records and acknowledged, so no later drive sends them.
-    let _ = alice.land_staged_for_test().await;
     let circle = Circle {
-        alice: Arc::new(alice),
-        alice_keys,
-        bob: Arc::new(bob),
-        bob_keys,
-        mls_group_id: created.circle.mls_group_id.clone(),
-        nostr_group_id: created.circle.nostr_group_id,
-        _dirs: [alice_dir, bob_dir],
+        alice,
+        bob,
+        group: created.circle.mls_group_id,
     };
     (circle, created.welcome_events[0].event.clone())
 }
 
-async fn circle_on(relays: Vec<String>) -> Circle {
-    let (circle, gift_wrap) = invite(relays).await;
-    circle.bob_joins_with(&gift_wrap).await;
+async fn circle_on(relays: &[String]) -> Circle {
+    circle_of(CircleMember::running(), relays).await
+}
+
+async fn circle_of(alice: CircleMember, relays: &[String]) -> Circle {
+    let (circle, gift_wrap) = invite(alice, relays).await;
+    joins(&circle.bob, &gift_wrap).await;
     circle
 }
 
 impl Circle {
-    async fn bob_joins_with(&self, gift_wrap: &Event) {
-        self.bob
-            .process_gift_wrapped_invitation(&self.bob_keys, gift_wrap)
-            .await
-            .expect("bob previews the invitation");
-        self.bob
-            .accept_invitation(&gift_wrap.id)
-            .await
-            .expect("bob accepts it");
-    }
-
     /// The relay Bob's sweep reads first: the first of his stored list.
-    async fn bobs_first_relay(&self) -> String {
-        let circles = self.bob.get_visible_circles().await.expect("bob's circles");
+    fn bobs_first_relay(&self) -> String {
+        let circles = self
+            .bob
+            .circle
+            .get_visible_circles()
+            .expect("bob's circles");
         circles[0].circle.relays[0].clone()
     }
 
-    async fn epoch(&self, member: &CircleManager) -> u64 {
-        member
-            .group_epoch(&self.mls_group_id)
-            .await
-            .expect("the group has an epoch")
+    fn epoch(&self, member: &CircleMember) -> u64 {
+        epoch(member, &self.group)
     }
 
-    /// One confirmed admin commit from Alice (Rule 13), as a relay stores it.
+    /// One confirmed admin commit from Alice (Rule 13), as a relay stores it:
+    /// it adds a relay of this process, which holds nothing, to `relays`.
     async fn alice_commits(&self, relays: &[String]) -> Event {
+        let mut relays = relays.to_vec();
+        relays.push(hermetic()[0].url().to_owned());
         self.alice
-            .update_relays_for_test(&self.mls_group_id, relays)
+            .circle
+            .update_relays_for_test(&self.group, &relays)
             .await
             .expect("alice makes a relay-list commit")
     }
 
-    async fn location_from(&self, member: &CircleManager, latitude: f64) -> Event {
-        member
-            .seal_location_for_test(
-                &self.mls_group_id,
-                &LocationMessage::new(latitude, 4.895_168),
-            )
-            .await
-            .expect("a member encrypts a location")
-            .0
+    /// One catch-up sweep of Bob's, as a background wake runs it.
+    async fn bob_sweeps(&self, relay_mgr: &RelayManager) {
+        let sends = BackgroundSends {
+            permitted: false,
+            window: None,
+            epoch: 0,
+        };
+        let _ = run_catchup_in_background(&self.bob.circle, relay_mgr, 60, sends).await;
     }
 
     fn spec(&self, relay: &ScriptedRelay) -> CircleSpec {
         CircleSpec {
-            group_id_hex: hex::encode(self.nostr_group_id),
+            group_id_hex: hex::encode(ngid(&self.alice, &self.group)),
             relays: vec![relay.url().to_owned()],
         }
     }
@@ -165,8 +143,8 @@ fn other_content(genuine: &Event) -> Event {
 /// so only a signature check tells it apart.
 fn other_signature(genuine: &Event) -> Event {
     let mut forged = genuine.clone();
-    forged.sig = EventBuilder::text_note("another event")
-        .sign_with_keys(&Keys::generate())
+    forged.sig = EventBuilder::new(Kind::TextNote, "another event")
+        .finalize(&Keys::generate())
         .expect("a locally built event signs")
         .sig;
     forged
@@ -220,7 +198,7 @@ async fn relay_that_never_answers() -> String {
 /// binary at relays of its own that hold nothing. No test here means to reach
 /// any of them; every test starts here so that a path which did would find a
 /// relay of this process and never a production host.
-fn hermetic() {
+fn hermetic() -> &'static [ScriptedRelay; 3] {
     static PLANES: OnceLock<[ScriptedRelay; 3]> = OnceLock::new();
     PLANES.get_or_init(|| {
         let relays = [
@@ -237,7 +215,7 @@ fn hermetic() {
         set_discovery_relays_for_test(urls[..1].to_vec()).expect("install the discovery plane");
         set_profile_relays_for_test(urls).expect("install the profile pool");
         relays
-    });
+    })
 }
 
 /// The three relay lists this crate falls back to are production hosts unless
@@ -272,8 +250,8 @@ async fn a_forged_copy_of_a_commit_does_not_cost_the_commit() {
     let mut lost = Vec::new();
     for (shape, forge) in SHAPES {
         let (hostile, honest, relays) = hostile_listed_before_honest();
-        let fx = circle_on(relays.clone()).await;
-        let before = fx.epoch(&fx.bob).await;
+        let fx = circle_on(&relays).await;
+        let before = fx.epoch(&fx.bob);
 
         let commit = fx.alice_commits(&relays).await;
         hostile.answer(
@@ -283,11 +261,11 @@ async fn a_forged_copy_of_a_commit_does_not_cost_the_commit() {
         honest.answer(asks_for_kind(Kind::Custom(445)), frames(None, vec![commit]));
 
         assert!(
-            fx.bobs_first_relay().await == hostile.url(),
+            fx.bobs_first_relay() == hostile.url(),
             "precondition: the sweep reads the hostile relay first"
         );
-        let _ = run_catchup_all_circles(&fx.bob, &RelayManager::new(), 60).await;
-        if fx.epoch(&fx.bob).await != before + 1 {
+        fx.bob_sweeps(&RelayManager::new()).await;
+        if fx.epoch(&fx.bob) != before + 1 {
             lost.push(shape);
         }
     }
@@ -300,29 +278,32 @@ async fn a_forged_copy_of_a_commit_does_not_cost_the_commit() {
 
 /// The durable form. A location sent one epoch ahead is kept by the engine
 /// until its commit arrives. A relay that replays the location under another
-/// signature needs no prime — the honest delivery was the prime — and the
-/// engine filed the forgery's rejection against the kept row, so the location
-/// was never read: not when its commit arrived, and not when it was served
-/// again.
+/// signature needs no prime — the honest delivery was the prime — and were the
+/// forgery's rejection filed against the kept row, the location would never be
+/// read: not when its commit arrives, and not when it is served again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_copy_of_a_held_location_does_not_cost_it_when_its_commit_arrives() {
     hermetic();
     let (hostile, honest, relays) = hostile_listed_before_honest();
-    let fx = circle_on(relays.clone()).await;
+    let fx = circle_on(&relays).await;
     let relay_mgr = RelayManager::new();
     let group_events = || asks_for_kind(Kind::Custom(445));
     let delivered = || {
         fx.bob
-            .snapshot_last_known_for_circle(&fx.nostr_group_id, haven_core::util::unix_now_secs())
+            .circle
+            .snapshot_last_known_for_circle(
+                &ngid(&fx.bob, &fx.group),
+                haven_core::util::unix_now_secs(),
+            )
             .expect("bob's stored peer locations")
     };
 
     let commit = fx.alice_commits(&relays).await;
-    let location = fx.location_from(&fx.alice, 52.370_216).await;
+    let location = sealed_by(&fx.alice, &fx.group, LATITUDE).await;
 
     // The location alone: Bob is an epoch behind and can only keep it.
     honest.answer(group_events(), frames(None, vec![location.clone()]));
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    fx.bob_sweeps(&relay_mgr).await;
     assert!(delivered().is_empty(), "precondition: the location is held");
 
     // The forged copy, from the relay listed first.
@@ -331,18 +312,17 @@ async fn a_forged_copy_of_a_held_location_does_not_cost_it_when_its_commit_arriv
         frames(None, vec![other_signature(&location)]),
     );
     assert!(
-        fx.bobs_first_relay().await == hostile.url(),
+        fx.bobs_first_relay() == hostile.url(),
         "precondition: the sweep reads the hostile relay first"
     );
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    fx.bob_sweeps(&relay_mgr).await;
 
     // The commit at last, and the location served once more beside it.
     honest.answer(group_events(), frames(None, vec![location, commit]));
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    fx.bob_sweeps(&relay_mgr).await;
 
-    let rows = delivered();
     assert!(
-        rows.len() == 1 && rows[0].sender_pubkey == fx.alice_keys.public_key().to_hex(),
+        delivered().len() == 1 && stored_fix(&fx.bob, &fx.group, &fx.alice, LATITUDE),
         "the held location was never delivered: a forged copy of it was filed \
          against the row the engine kept"
     );
@@ -355,42 +335,42 @@ async fn a_forged_copy_of_a_held_location_does_not_cost_it_when_its_commit_arriv
 /// neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_answer_does_not_discharge_a_refused_object() {
-    const START_MS: u64 = 1_790_000_000_000;
     hermetic();
     let hostile = ScriptedRelay::start();
-    let fx = circle_on(vec![
-        hostile.url().to_owned(),
-        relay_that_never_answers().await,
-    ])
-    .await;
+    let fx = circle_on(&[hostile.url().to_owned(), relay_that_never_answers().await]).await;
     let relay_mgr = RelayManager::new();
     let owed = EventBuilder::new(Kind::Custom(445), "b3BhcXVl")
-        .tag(Tag::parse(["h", &hex::encode(fx.nostr_group_id)]).expect("an h tag"))
-        .sign_with_keys(&Keys::generate())
+        .tag(Tag::parse(["h", &hex::encode(ngid(&fx.bob, &fx.group))]).expect("an h tag"))
+        .finalize(&Keys::generate())
         .expect("a locally built event signs");
-    let session = fx.bob.session();
-    // An id a sweep could not discharge is asked for again only after a
-    // wait, so "still owed" is read once that wait is over.
-    session.set_legacy_clock_for_test(START_MS);
-    session.record_refused_for_test(&fx.mls_group_id, &[owed.id]);
+    // The ledger Bob's receive planes keep, written as the engine's refusal
+    // of a delivered event writes it.
+    let ledger = CircleStorage::new(&fx.bob.dir.path().join(CIRCLES_DB_FILENAME), None)
+        .expect("bob's circle store opens");
+    assert!(ledger.record(&fx.group, &[owed.id], haven_core::util::unix_now_secs()));
     let still_owed = || {
-        session
-            .refused_redeliveries(&fx.mls_group_id, 8)
+        fx.bob
+            .circle
+            .receive_state()
+            .refused_redeliveries(&fx.group, 8)
             .contains(&owed.id)
     };
     let asked_by_id = {
         let id = owed.id;
         move |filter: &Filter| filter.ids.as_ref().is_some_and(|ids| ids.contains(&id))
     };
+    assert!(still_owed(), "premise: the refused object is owed");
 
     hostile.answer(asked_by_id, frames(Some(&owed), vec![other_content(&owed)]));
-    let _ = run_refused_refetch(&fx.bob, &relay_mgr, 20).await;
+    let _ = run_refused_refetch(&fx.bob.circle, &relay_mgr, 20).await;
     assert!(
         !still_owed(),
         "premise: an id just asked for is not asked for again at once"
     );
-    let wait_secs = u64::try_from(REFETCH_SPACING_BASE_SECS).expect("a minute");
-    session.set_legacy_clock_for_test(START_MS + wait_secs * 1_000);
+    // An id a sweep could not discharge is asked for again only after a wait,
+    // so "still owed" is read once that wait is over.
+    let wait = Duration::from_secs(REFETCH_SPACING_BASE_SECS.unsigned_abs());
+    fx.bob.clocks.advance(wait);
     assert!(
         still_owed(),
         "a forged answer discharged an object one relay never answered for"
@@ -399,10 +379,10 @@ async fn a_forged_answer_does_not_discharge_a_refused_object() {
     // The object itself does discharge it, so "still owed" above is the
     // forgery's doing and not a ledger that never lets go.
     hostile.answer(asked_by_id, frames(None, vec![owed.clone()]));
-    let _ = run_refused_refetch(&fx.bob, &relay_mgr, 20).await;
+    let _ = run_refused_refetch(&fx.bob.circle, &relay_mgr, 20).await;
     // Read past the longest wait there is: gone, not waiting.
-    let longest_secs = u64::try_from(REFETCH_SPACING_CAP_SECS).expect("a day");
-    session.set_legacy_clock_for_test(START_MS + (wait_secs + 2 * longest_secs) * 1_000);
+    let longest = Duration::from_secs(REFETCH_SPACING_CAP_SECS.unsigned_abs());
+    fx.bob.clocks.advance(2 * longest);
     assert!(!still_owed(), "the redelivered object was not taken");
 }
 
@@ -432,10 +412,7 @@ async fn live_locations(
     answer: Vec<Frame>,
 ) -> Vec<(String, String)> {
     relay.answer(asks_for_kind(Kind::Custom(445)), answer);
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&fx.alice),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = LiveSyncCore::new_local(Arc::clone(&fx.alice.circle));
     let mut bus = engine.bus().subscribe();
     engine
         .start(&[fx.spec(relay)], &[])
@@ -457,8 +434,8 @@ async fn the_live_group_plane_delivers_the_genuine_location_beside_a_forgery_of_
     for (shape, forge) in SHAPES {
         for forgery_first in [true, false] {
             let relay = ScriptedRelay::start();
-            let fx = circle_on(vec![relay.url().to_owned()]).await;
-            let genuine = fx.location_from(&fx.bob, 52.370_216).await;
+            let fx = circle_on(&[relay.url().to_owned()]).await;
+            let genuine = sealed_by(&fx.bob, &fx.group, LATITUDE).await;
             let answer = if forgery_first {
                 frames(Some(&genuine), vec![forge(&genuine), genuine.clone()])
             } else {
@@ -466,9 +443,8 @@ async fn the_live_group_plane_delivers_the_genuine_location_beside_a_forgery_of_
             };
 
             let seen = live_locations(&fx, &relay, answer).await;
-            let genuine_once = seen.len() == 1
-                && seen[0].0 == fx.bob_keys.public_key().to_hex()
-                && seen[0].1.contains("52.370216");
+            let genuine_once =
+                seen.len() == 1 && seen[0].0 == fx.bob.pubkey_hex() && is_at(&seen[0].1, LATITUDE);
             if !genuine_once {
                 wrong.push((shape, forgery_first));
             }
@@ -488,8 +464,8 @@ async fn the_live_group_plane_delivers_the_genuine_location_beside_a_forgery_of_
 async fn a_forgery_on_the_live_plane_leaves_nothing_in_a_log() {
     hermetic();
     let relay = ScriptedRelay::start();
-    let fx = circle_on(vec![relay.url().to_owned()]).await;
-    let genuine = fx.location_from(&fx.bob, 52.370_216).await;
+    let fx = circle_on(&[relay.url().to_owned()]).await;
+    let genuine = sealed_by(&fx.bob, &fx.group, LATITUDE).await;
     let mut forged = genuine.clone();
     forged.content = "canary-forged-content".to_owned();
 
@@ -529,12 +505,10 @@ async fn a_forgery_on_the_live_plane_leaves_nothing_in_a_log() {
 async fn the_live_inbox_plane_delivers_only_the_genuine_gift_wrap() {
     hermetic();
     let relay = ScriptedRelay::start();
-    let dir = TempDir::new().expect("temp dir");
-    let keys = Keys::generate();
-    let manager = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("opens"));
+    let member = CircleMember::new();
     let genuine = EventBuilder::new(Kind::GiftWrap, "b3BhcXVl")
-        .tag(Tag::public_key(keys.public_key()))
-        .sign_with_keys(&Keys::generate())
+        .tag(Tag::public_key(member.keys.public_key()))
+        .finalize(&Keys::generate())
         .expect("a locally built event signs");
     relay.answer(
         asks_for_kind(Kind::GiftWrap),
@@ -544,10 +518,7 @@ async fn the_live_inbox_plane_delivers_only_the_genuine_gift_wrap() {
         ),
     );
 
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&manager),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = LiveSyncCore::new_local(Arc::clone(&member.circle));
     let mut bus = engine.bus().subscribe();
     engine
         .start(&[], &[relay.url().to_owned()])
@@ -580,7 +551,7 @@ async fn the_live_inbox_plane_delivers_only_the_genuine_gift_wrap() {
 async fn an_invitation_with_its_unsigned_welcome_still_arrives_and_is_accepted() {
     hermetic();
     let inbox = ScriptedRelay::start();
-    let (fx, gift_wrap) = invite(vec![inbox.url().to_owned()]).await;
+    let (fx, gift_wrap) = invite(CircleMember::new(), &[inbox.url().to_owned()]).await;
     inbox.answer(
         asks_for_kind(Kind::GiftWrap),
         frames(None, vec![gift_wrap.clone()]),
@@ -588,7 +559,7 @@ async fn an_invitation_with_its_unsigned_welcome_still_arrives_and_is_accepted()
     let relays = [inbox.url().to_owned()];
     let addressed_to_bob = Filter::new()
         .kind(Kind::GiftWrap)
-        .pubkey(fx.bob_keys.public_key());
+        .pubkey(fx.bob.keys.public_key());
 
     let manager = RelayManager::new();
     let pooled = manager
@@ -604,50 +575,73 @@ async fn an_invitation_with_its_unsigned_welcome_still_arrives_and_is_accepted()
         "the gift wrap did not arrive through both reads"
     );
 
-    fx.bob_joins_with(&pooled[0]).await;
-    assert_eq!(fx.epoch(&fx.bob).await, fx.epoch(&fx.alice).await);
+    joins(&fx.bob, &pooled[0]).await;
+    assert_eq!(fx.epoch(&fx.bob), fx.epoch(&fx.alice));
+}
+
+/// A member whose device's clock is two seconds slow, so what it sends is dated
+/// before what a relay is given now.
+fn member_with_a_slow_clock() -> CircleMember {
+    struct Slow;
+    impl WallClock for Slow {
+        fn now(&self) -> cgka_traits::Timestamp {
+            cgka_traits::Timestamp(self.now_ms() / 1_000)
+        }
+
+        fn now_ms(&self) -> u64 {
+            SystemWallClock.now_ms() - 2_000
+        }
+    }
+    let keys = Keys::generate();
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let clocks = MemberClocks::held();
+    let mut options = clocks.options();
+    options.wall = Arc::new(Slow);
+    let circle = CircleManager::new_on_clocks_for_test(
+        dir.path(),
+        &keys,
+        Arc::new(RelayManager::new()),
+        Arc::default(),
+        options,
+    )
+    .expect("the member's stores open");
+    CircleMember {
+        circle: Arc::new(circle),
+        keys,
+        dir,
+        clocks,
+    }
 }
 
 /// The NIP-77 pass asks each relay by id for a commit the pager cannot reach.
 /// The relay listed first answers with a forged copy under the commit's id,
-/// after the pool has already verified that id once: Haven's own check still
-/// drops the forgery before any id-keyed memory (Security Rule 16), and the
-/// genuine copy is the one applied.
+/// after the pool has already verified that id once: the forgery is dropped
+/// before any id-keyed memory (Security Rule 16), and the genuine copy is the
+/// one applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine() {
-    use nostr_memory::MemoryDatabase;
-    use nostr_relay_builder::prelude::MemoryDatabaseOptions;
-    use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
-    use nostr_sdk::prelude::NostrDatabase;
+    use helpers::neg_wire::{Dir, NegPolicy, NegWire};
+    use nostr_sdk::local_relay::MockRelay;
 
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    hermetic();
     let mut backing = Vec::new();
     let mut wires = Vec::new();
     for _ in 0..2 {
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        let relay = LocalRelay::new(RelayBuilder::default().database(db.clone()));
-        relay.run().await.expect("relay");
+        let relay = MockRelay::run().await.expect("relay");
         let url = relay.url().await.to_string();
-        wires.push(
-            helpers::neg_wire::NegWire::in_front_of(&url, helpers::neg_wire::NegPolicy::Forward)
-                .await,
-        );
-        backing.push((relay, db));
+        wires.push(NegWire::in_front_of(&url, NegPolicy::Forward).await);
+        backing.push(relay);
     }
     // The forger is the relay Bob's routing lists first.
-    let order: Vec<usize> = if wires[0].url < wires[1].url {
-        vec![0, 1]
-    } else {
-        vec![1, 0]
+    wires.sort_by(|a, b| a.url.cmp(&b.url));
+    let [forger, honest] = &wires[..] else {
+        panic!("two relays were started")
     };
-    let urls: Vec<String> = order.iter().map(|at| wires[*at].url.clone()).collect();
-    let (forger, honest) = (&wires[order[0]], &wires[order[1]]);
-    let circle = circle_on(urls.clone()).await;
+    let urls = [forger.url.clone(), honest.url.clone()];
+    let circle = circle_of(member_with_a_slow_clock(), &urls).await;
     let commit = circle.alice_commits(&urls).await;
-    let routing = hex::encode(circle.nostr_group_id);
+    let routing = hex::encode(ngid(&circle.bob, &circle.group));
+    // A full page newer than the commit, in one second no pager can split.
     let above = commit.created_at.as_secs() + 1;
     let pile: Vec<Event> = (0..500)
         .map(|i| {
@@ -656,22 +650,21 @@ async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine
                     Tag::parse(["h", &routing]).unwrap(),
                     Tag::parse(["h", &hex::encode([0x11u8; 32])]).unwrap(),
                 ])
-                .custom_created_at(nostr::prelude::Timestamp::from(above))
-                .sign_with_keys(&Keys::generate())
+                .custom_created_at(Timestamp::from(above))
+                .finalize(&Keys::generate())
                 .unwrap()
         })
         .collect();
-    for (_, db) in &backing {
+    assert!(
+        above <= Timestamp::now().as_secs(),
+        "premise: the sweep's window reaches the pile"
+    );
+    for relay in &backing {
         for event in std::iter::once(&commit).chain(&pile) {
-            assert!(db.save_event(event).await.expect("seed").is_success());
+            assert!(relay.add_event(event.clone()).await.is_ok(), "seed");
         }
     }
-    while nostr::prelude::Timestamp::now().as_secs() <= above {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    // The pool has verified the genuine copy once: it checks no later copy
-    // under that id itself (`T-POOL-VERIFY-CACHE`). Haven's verification drops
-    // the forgery, and the screen's id check behind it would too.
+    // The pool has verified and seen the genuine copy once.
     let relay_mgr = RelayManager::new();
     let seen = relay_mgr
         .fetch_events_per_relay(
@@ -686,19 +679,19 @@ async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine
         "premise: the pool saw the genuine copy"
     );
     forger.forge(&[commit.id.to_hex()]);
-    let before = circle.epoch(&circle.bob).await;
+    let before = circle.epoch(&circle.bob);
 
-    let _ = run_catchup_all_circles(&circle.bob, &relay_mgr, 60).await;
+    circle.bob_sweeps(&relay_mgr).await;
 
     assert!(
         forger
-            .frames_of(helpers::neg_wire::Dir::ToClient, "EVENT")
+            .frames_of(Dir::ToClient, "EVENT")
             .iter()
             .any(|frame| frame.text.contains("Zm9yZ2Vk")),
         "premise: the forger served its copy"
     );
     assert_eq!(
-        circle.epoch(&circle.bob).await,
+        circle.epoch(&circle.bob),
         before + 1,
         "the forged copy took the commit's place"
     );
