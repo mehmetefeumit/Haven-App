@@ -473,17 +473,14 @@ static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
 static LEFT_BEHIND: StdMutex<BTreeSet<Vec<u8>>> = StdMutex::new(BTreeSet::new());
 
 /// Every event `store` has a record of sending: a group message's fanout row,
-/// and a Welcome's delivery record, which names its gift wrap and the one
-/// mined from it for a relay that asked for proof of work.
+/// and a Welcome's delivery record, which names its gift wrap.
 fn recorded_sends(store: &SqliteAccountStorage) -> StorageResult<Vec<MessageId>> {
     let rows = store.list_outbound_fanouts()?;
     let welcomes = store.list_transport_fanouts()?;
     Ok(rows
         .iter()
         .map(|row| row.message_id().clone())
-        .chain(welcomes.into_iter().flat_map(|record| {
-            std::iter::once(record.id).chain(record.pow_message.map(|wrap| wrap.id))
-        }))
+        .chain(welcomes.into_iter().map(|record| record.id))
         .collect())
 }
 
@@ -494,8 +491,7 @@ fn recorded_sends(store: &SqliteAccountStorage) -> StorageResult<Vec<MessageId>>
 /// A relay's `OK` names an event and nothing else: a second sender of a
 /// recorded event would have its answers counted as the record's own. Read
 /// from the records themselves, so one counts from the moment the runtime
-/// writes it until the moment it is deleted; a mined gift wrap is written at
-/// the end of the call that first sent it. A store that cannot answer counts
+/// writes it until the moment it is deleted. A store that cannot answer counts
 /// as holding one. A recorded event is a kind-445 group message or a
 /// kind-1059 gift wrap, the only envelopes MDK's transport carries, so any
 /// other kind is answered without a read.
@@ -2906,32 +2902,10 @@ pub mod tests {
         }
         assert!(!owns_event(&event_id(unique_id()), Kind::GiftWrap));
 
-        // The record can hold a second wrap of the same Welcome.
-        let id = MessageId::new(wrap.id.as_bytes().to_vec());
-        let second = unique_id();
-        let mut record = alice
-            .host
-            .store()
-            .transport_fanout(&id)
-            .unwrap_or_else(|_| panic!("the record is read"))
-            .expect("the Welcome's record");
-        record.pow_message = Some(TransportMessage {
-            id: MessageId::new(second.to_vec()),
-            ..record.exact_message.clone()
-        });
         let mut drive = alice.host.drive().await.expect("a hold");
-        alice
-            .host
-            .store()
-            .put_transport_fanout(&record)
-            .unwrap_or_else(|_| panic!("the record is stored"));
-        assert!(owns_event(&event_id(second), Kind::GiftWrap));
-
         withdraws(&mut drive, &wrap);
         drop(drive);
-        for gone in [wrap.id, event_id(second)] {
-            assert!(!owns_event(&gone, Kind::GiftWrap), "its record is gone");
-        }
+        assert!(!owns_event(&wrap.id, Kind::GiftWrap), "its record is gone");
 
         let (alice, wrap, _) = owing_a_welcome().await;
         drop(alice.closed());
