@@ -34,6 +34,7 @@ import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
+import 'package:haven/src/services/relay_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/log_capture.dart';
@@ -98,6 +99,7 @@ void main() {
     LocationService? locationService,
     _SpyHealthNotifier? health,
     PublishStagger? stagger,
+    RelayService? latch,
   }) {
     SharedPreferences.setMockInitialValues({
       if (disclosureAccepted) kLocationDisclosureAcceptedKey: true,
@@ -109,6 +111,7 @@ void main() {
     );
     final container = ProviderContainer(
       overrides: [
+        if (latch != null) relayServiceProvider.overrideWithValue(latch),
         if (health != null) sharingHealthProvider.overrideWith(() => health),
         identityServiceProvider.overrideWithValue(
           _MockIdentityService(identity: identity),
@@ -1933,6 +1936,27 @@ void main() {
         ], reason: "each seal carries the burst's own reading for it");
       },
     );
+
+    test('a burst that could not read the latch names no token, though a '
+        'read made now would answer', () async {
+      final a = TestCircleFactory.createCircle(
+        mlsGroupId: const [1],
+        nostrGroupId: const [10],
+        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+      );
+      final env = build([a], latch: MockRelayService());
+      final notifier = await ready(env.container);
+      final fix = await notifier.openBurstPublishWindow([a]);
+      expect(
+        await env.container.read(backgroundSendsGateProvider).readEpoch(),
+        isNotNull,
+        reason: 'premise',
+      );
+
+      await notifier.publishInBurst(a, fix!, sendsEpoch: null);
+
+      expect(env.mock.sendsEpochs, [null]);
+    });
 
     test('the disclosure gate refuses a burst window too', () async {
       final a = TestCircleFactory.createCircle(

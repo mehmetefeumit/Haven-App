@@ -225,6 +225,7 @@ class _FakeFgs {
 class _GatedSharingNotifier extends BackgroundSharingNotifier {
   _GatedSharingNotifier(Completer<bool> consent)
     : super(
+        endBackgroundSends: () {},
         isAndroid: true,
         isIOS: false,
         iosLocationAuth: _FakeIosLocationAuth(),
@@ -298,6 +299,7 @@ void main() {
       'Android: enable + Granted → state true, prefs true, returns Granted',
       () async {
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubReturning(const EnsurePermissionsGranted()),
         );
         await Future<void>.delayed(Duration.zero); // let _load() complete
@@ -318,6 +320,7 @@ void main() {
       'returns NotificationDenied',
       () async {
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubReturning(
             const EnsurePermissionsNotificationDenied(),
           ),
@@ -344,6 +347,7 @@ void main() {
       'returns BatteryOptDenied (soft warning)',
       () async {
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubReturning(
             const EnsurePermissionsBatteryOptDenied(),
           ),
@@ -377,6 +381,7 @@ void main() {
         kLocationDisclosureBackgroundAcceptedKey: true,
       });
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         ensurePermissions: stubThatThrows(),
       );
       expect(notifier.state, isFalse, reason: 'premise: still loading');
@@ -399,6 +404,7 @@ void main() {
         });
         final arm = Completer<void>();
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
           iosBackgroundSession: _HangingSession(arm.future),
           isIOS: true,
@@ -427,6 +433,7 @@ void main() {
         // stubThatThrows proves the permission check is NOT called when
         // disabling (production code only checks when enabled && _isAndroid).
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero); // let _load() settle
@@ -451,6 +458,7 @@ void main() {
     test('non-Android: enable → state true, prefs true, returns null '
         '(no permission check)', () async {
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         ensurePermissions: stubThatThrows(),
       );
       await Future<void>.delayed(Duration.zero);
@@ -911,6 +919,7 @@ void main() {
         kLocationDisclosureBackgroundAcceptedKey: true});
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
 
@@ -934,6 +943,7 @@ void main() {
         SharedPreferences.setMockInitialValues({});
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -955,6 +965,7 @@ void main() {
         SharedPreferences.setMockInitialValues({kBackgroundSharingKey: false});
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -977,6 +988,7 @@ void main() {
         kLocationDisclosureBackgroundAcceptedKey: true});
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -1015,6 +1027,7 @@ void main() {
 
         // First notifier: starts at false, then enables (non-Android path).
         final firstNotifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -1030,6 +1043,7 @@ void main() {
 
         // Second notifier — simulates a new app session / widget rebuild.
         final secondNotifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -1060,6 +1074,7 @@ void main() {
         SharedPreferences.setMockInitialValues({kBackgroundSharingKey: true});
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -1094,6 +1109,7 @@ void main() {
         });
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
         );
         await Future<void>.delayed(Duration.zero);
@@ -1126,6 +1142,7 @@ void main() {
       test('T9: Android (seam) + enable + Granted → state true, prefs true, '
           'returns EnsurePermissionsGranted', () async {
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubReturning(const EnsurePermissionsGranted()),
           isAndroid: true,
         );
@@ -1166,6 +1183,7 @@ void main() {
       test('T10: Android (seam) + enable + NotificationDenied → '
           'state false, prefs persisted to false (S1 fix)', () async {
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubReturning(
             const EnsurePermissionsNotificationDenied(),
           ),
@@ -1209,6 +1227,7 @@ void main() {
         'state true, prefs true, returns BatteryOptDenied (soft warning)',
         () async {
           final notifier = BackgroundSharingNotifier(
+            endBackgroundSends: () {},
             ensurePermissions: stubReturning(
               const EnsurePermissionsBatteryOptDenied(),
             ),
@@ -1266,6 +1285,7 @@ void main() {
           });
 
           final notifier = BackgroundSharingNotifier(
+            endBackgroundSends: () {},
             ensurePermissions: stubReturning(const EnsurePermissionsGranted()),
             isAndroid: true,
           );
@@ -1294,6 +1314,7 @@ void main() {
         'battery-optimization verdict',
         () async {
           final notifier = BackgroundSharingNotifier(
+            endBackgroundSends: () {},
             ensurePermissions: stubReturning(
               const EnsurePermissionsNotificationDenied(),
             ),
@@ -1324,6 +1345,7 @@ void main() {
         kLocationDisclosureBackgroundAcceptedKey: true});
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           // stubThatThrows verifies the permission fn is never invoked.
           ensurePermissions: stubThatThrows(),
           isAndroid: true,
@@ -1363,6 +1385,7 @@ void main() {
         'returns null', () async {
       final auth = _FakeIosLocationAuth();
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         iosLocationAuth: auth,
         isIOS: true,
       );
@@ -1386,6 +1409,7 @@ void main() {
         '(escalation is non-blocking)', () async {
       final auth = _FakeIosLocationAuth(result: IosAuthStatus.whenInUse);
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         iosLocationAuth: auth,
         isIOS: true,
       );
@@ -1407,6 +1431,7 @@ void main() {
         'still ON', () async {
       final auth = _FakeIosLocationAuth(throwOnRequest: true);
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         iosLocationAuth: auth,
         isIOS: true,
       );
@@ -1425,6 +1450,7 @@ void main() {
     test('iOS (seam) + disable → requestAlways NOT called', () async {
       final auth = _FakeIosLocationAuth();
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         iosLocationAuth: auth,
         isIOS: true,
       );
@@ -1443,6 +1469,7 @@ void main() {
     test('non-iOS + enable → requestAlways NOT called', () async {
       final auth = _FakeIosLocationAuth();
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         iosLocationAuth: auth,
         isIOS: false,
       );
@@ -1490,6 +1517,7 @@ void main() {
           },
         );
         notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           iosBackgroundSession: session,
           isIOS: true,
         );
@@ -1531,6 +1559,7 @@ void main() {
         final auth = _FakeIosLocationAuth(throwOnRequest: true);
         final session = _FakeIosBackgroundSessionService();
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           iosLocationAuth: auth,
           iosBackgroundSession: session,
           isIOS: true,
@@ -1554,6 +1583,7 @@ void main() {
         'called', () async {
       final session = _FakeIosBackgroundSessionService();
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         iosBackgroundSession: session,
         isIOS: true,
       );
@@ -1583,6 +1613,7 @@ void main() {
           onArm: () => stateAtArmTime = notifier.state,
         );
         notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           iosBackgroundSession: session,
           isIOS: true,
         );
@@ -1612,6 +1643,7 @@ void main() {
 
         final session = _FakeIosBackgroundSessionService();
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           iosBackgroundSession: session,
           isIOS: true,
         );
@@ -1637,6 +1669,7 @@ void main() {
 
         final session = _FakeIosBackgroundSessionService();
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           iosBackgroundSession: session,
           isIOS: true,
         );
@@ -1653,6 +1686,7 @@ void main() {
       () async {
         final session = _FakeIosBackgroundSessionService();
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           iosBackgroundSession: session,
           isIOS: false,
         );
@@ -1942,6 +1976,7 @@ void main() {
         // started on, as from a read the load can no longer confirm.
         SharedPreferences.setMockInitialValues({kBackgroundSharingKey: 'on'});
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: stubThatThrows(),
           seed: true,
         );

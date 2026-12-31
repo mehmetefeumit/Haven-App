@@ -218,4 +218,23 @@ void main() {
       );
     }
   });
+
+  // `main()` cannot run under a test (it starts the bridge and the app), and
+  // the registration does nothing off iOS; the handler itself is driven in
+  // `ios_background_session_service_test`.
+  test("main() hands iOS's end calls the app's own latch, ahead of the "
+      'wake that can drive in the background', () {
+    final main = parseString(
+      content: File('lib/main.dart').readAsStringSync(),
+    ).unit.toSource();
+    final registered = main.indexOf(
+      'registerIosBackgroundSendsEndHandler('
+      'container.read(relayServiceProvider))',
+    );
+    expect(registered, isNonNegative);
+    expect(
+      registered,
+      lessThan(main.indexOf('registerIosBackgroundCatchupHandler(')),
+    );
+  });
 }

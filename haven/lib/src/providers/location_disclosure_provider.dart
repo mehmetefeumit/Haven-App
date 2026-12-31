@@ -155,15 +155,13 @@ class LocationDisclosureController
   /// version this platform's resume needs, so the two never disagree.
   /// [endBackgroundSends] is told when the user declines a background step.
   LocationDisclosureController({
+    required void Function() endBackgroundSends,
     bool? isIOS,
-    void Function()? endBackgroundSends,
   }) : _isIOS = isIOS ?? Platform.isIOS,
-       _endBackgroundSends = endBackgroundSends ?? _nothing,
+       _endBackgroundSends = endBackgroundSends,
        super(LocationDisclosureState.none);
 
   final bool _isIOS;
-
-  static void _nothing() {}
 
   /// Ends what a background call already under way may still send.
   final void Function() _endBackgroundSends;

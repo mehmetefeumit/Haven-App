@@ -555,8 +555,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         const SystemStartGate(identityStored: identityStored);
     if (await gate.check(starter) != null) {
       if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
-      // A call of this service still waiting for the session sends nothing.
-      _relayService?.endBackgroundSends();
+      await _endSendsOfRefusedStart();
       return;
     }
 
@@ -627,6 +626,19 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       );
     } on Object catch (e) {
       debugPrint('[BackgroundTask] onStart FAILED: ${e.runtimeType}');
+    }
+  }
+
+  /// Ends what another isolate of this process may still send in the
+  /// background: the resume rule just answered that Haven may not. The latch
+  /// is the process's, but this isolate has built nothing to reach it with
+  /// yet; opening the relay service connects to no relay.
+  Future<void> _endSendsOfRefusedStart() async {
+    try {
+      if (!RustLib.instance.initialized) await RustLib.init();
+      (overrideRelayService ?? NostrRelayService()).endBackgroundSends();
+    } on Object catch (e) {
+      debugPrint('[BackgroundTask] sends not ended: ${e.runtimeType}');
     }
   }
 
@@ -2257,6 +2269,16 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         // The latch's token BEFORE the checks below, so an end that lands
         // while they run stops this send.
         final sendsEpoch = await _sendsGate(_relayService!).readEpoch();
+
+        // The stored choice again, AFTER the token: an "off" since step 3a,
+        // through the drives, the fix wait and the gaps, ended the sends
+        // before that read, so the token already allows for it.
+        await prefs.reload();
+        if (!(prefs.getBool(kBackgroundSharingKey) ?? false)) {
+          await _yieldToForeground();
+          yieldedToForeground = true;
+          break;
+        }
 
         // Fix 4: Re-check before each MLS epoch advance. BREAK, never
         // return: everything below the loop is the cycle's own teardown, and

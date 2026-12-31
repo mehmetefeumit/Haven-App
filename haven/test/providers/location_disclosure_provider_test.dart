@@ -14,9 +14,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/location_disclosure_provider.dart';
+import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../mocks/mock_relay_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -32,7 +35,10 @@ void main() {
     return ProviderScope(
       overrides: [
         locationDisclosureControllerProvider.overrideWith(
-          (_) => LocationDisclosureController(isIOS: isIOS),
+          (_) => LocationDisclosureController(
+            endBackgroundSends: () {},
+            isIOS: isIOS,
+          ),
         ),
       ],
       child: MaterialApp(
@@ -454,6 +460,43 @@ void main() {
     });
   });
 
+  testWidgets("as the app wires it, \"Not now\" moves the process's latch", (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      kBackgroundSharingKey: true,
+      kLocationDisclosureAcceptedKey: true,
+      kLocationDisclosureBackgroundAcceptedKey: true,
+    });
+    final relay = MockRelayService();
+    late WidgetRef app;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [relayServiceProvider.overrideWithValue(relay)],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Consumer(
+            builder: (context, ref, _) {
+              app = ref;
+              return const Scaffold();
+            },
+          ),
+        ),
+      ),
+    );
+    final asked = app
+        .read(locationDisclosureControllerProvider.notifier)
+        .reconfirmBackgroundIfOwed(tester.element(find.byType(Scaffold)));
+    await tester.pumpAndSettle();
+    expect(relay.sendsEnded, 0);
+
+    await tester.tap(find.byKey(WidgetKeys.locationDisclosureNotNow));
+    await tester.pumpAndSettle();
+    expect(await asked, isFalse);
+    expect(relay.sendsEnded, 1);
+  });
+
   group('reconfirmBackgroundIfOwed', () {
     const updateLeadFragment = 'Background sharing has changed since you';
     final v1SharingOn = <String, Object>{
@@ -472,7 +515,7 @@ void main() {
         locationDisclosureControllerProvider.overrideWith(
           (_) => LocationDisclosureController(
             isIOS: isIOS,
-            endBackgroundSends: endBackgroundSends,
+            endBackgroundSends: endBackgroundSends ?? () {},
           ),
         ),
       ],

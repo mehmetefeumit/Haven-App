@@ -194,6 +194,7 @@ void main() {
         });
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: () async {
             throw StateError('must not be called when disabling');
           },

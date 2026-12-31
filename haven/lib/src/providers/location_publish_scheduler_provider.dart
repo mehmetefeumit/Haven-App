@@ -554,7 +554,12 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     final circle = _circles[circleKey];
     if (circle == null) return;
     _lastChainPublishAt = DateTime.now();
-    await _publishCircle(circle, generation, fix: fix).timeout(
+    await _publishCircle(
+      circle,
+      generation,
+      fix: fix,
+      readSendsEpoch: () => ref.read(backgroundSendsGateProvider).readEpoch(),
+    ).timeout(
       _publishLinkTimeout,
       onTimeout: () => debugPrint(
         '[LocationPublishScheduler] per-circle publish exceeded '
@@ -602,14 +607,13 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     Circle circle,
     int generation, {
     required BurstFix fix,
-    BigInt? sendsEpoch,
+    required Future<BigInt?> Function() readSendsEpoch,
   }) async {
     try {
       // The latch's token before the check, so an end of the background's
       // sends landing after it stops this one. Named whatever the lifecycle
       // reads: a tick can fire while the app is on screen and not resumed.
-      final epoch =
-          sendsEpoch ?? await ref.read(backgroundSendsGateProvider).readEpoch();
+      final epoch = await readSendsEpoch();
       if (!_isCurrent(generation) || !_active) return;
       final service = ref.read(locationSharingServiceProvider);
       final outcome = await service.publishLocation(
@@ -771,7 +775,14 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     Circle circle,
     BurstFix fix, {
     required BigInt? sendsEpoch,
-  }) => _publishCircle(circle, _generation, fix: fix, sendsEpoch: sendsEpoch);
+  }) => _publishCircle(
+    circle,
+    _generation,
+    fix: fix,
+    // The burst's own reading, made before its consent check: one it could not
+    // make is no leave to read a newer one here.
+    readSendsEpoch: () async => sendsEpoch,
+  );
 
   // --- Test seams (mirror MaintenanceSchedulerNotifier) --------------------
 

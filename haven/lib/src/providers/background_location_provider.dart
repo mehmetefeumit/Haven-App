@@ -84,12 +84,12 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   /// `true` on iOS: there the state may read on only once the load has armed
   /// the native session.
   BackgroundSharingNotifier({
+    required void Function() endBackgroundSends,
     EnsurePermissionsFn? ensurePermissions,
     bool? isAndroid,
     IosLocationAuthService? iosLocationAuth,
     IosBackgroundSessionService? iosBackgroundSession,
     bool? isIOS,
-    void Function()? endBackgroundSends,
     bool seed = false,
   }) : _ensurePermissions =
            ensurePermissions ?? BackgroundLocationManager.ensurePermissions,
@@ -98,7 +98,7 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
        _iosBackgroundSession =
            iosBackgroundSession ?? createIosBackgroundSessionService(),
        _isIOS = isIOS ?? Platform.isIOS,
-       _endBackgroundSends = endBackgroundSends ?? _nothing,
+       _endBackgroundSends = endBackgroundSends,
        super(seed) {
     unawaited(_load().whenComplete(_markLoaded));
     loaded = _loaded.future;
@@ -141,8 +141,6 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   ///
   /// Overridable in tests via the constructor parameter.
   final bool _isIOS;
-
-  static void _nothing() {}
 
   /// Ends what a background call already under way may still send.
   final void Function() _endBackgroundSends;
@@ -243,6 +241,10 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   ///
   /// When disabling, or on iOS, no permission check is performed and
   /// `null` is returned.
+  ///
+  /// A write the store refuses changes nothing, and the state then goes on
+  /// showing what the store holds: the caller compares it with what it asked
+  /// for before it tells the user the choice was made.
   ///
   /// PRECONDITION (compliance): when [enabled] is `true`, the caller MUST first
   /// show and obtain the BACKGROUND prominent disclosure via

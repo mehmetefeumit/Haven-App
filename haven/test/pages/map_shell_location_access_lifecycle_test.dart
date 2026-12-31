@@ -1958,6 +1958,7 @@ class _MapShellState {
 class _AlwaysOnBackgroundSharingNotifier extends BackgroundSharingNotifier {
   _AlwaysOnBackgroundSharingNotifier()
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,

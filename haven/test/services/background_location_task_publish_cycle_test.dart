@@ -1163,6 +1163,73 @@ void main() {
       });
     });
 
+    for (final off in [true, false]) {
+      test(
+        'sharing ${off ? 'turned off' : 'left on'} while the GPS fix is '
+        'outstanding ${off ? 'seals nothing' : 'seals the circle once'}',
+        () async {
+          final fixRequested = Completer<void>();
+          final fix = Completer<Position>();
+          final harness = await BackgroundTaskHarness.start(
+            circles: [circleFixture(seed: 1)],
+            location: FakeLocationService(
+              fix: () {
+                fixRequested.complete();
+                return fix.future;
+              },
+            ),
+          );
+          final cycle = harness.tick(DateTime.now());
+          await fixRequested.future;
+
+          // The user's choice as the app makes it: stored, then ended. The
+          // service's own stop never lands.
+          if (off) {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setBool(kBackgroundSharingKey, false);
+            harness.relay.endBackgroundSends();
+          }
+          fix.complete(FakeLocationService.defaultFix);
+          await cycle;
+
+          expect(harness.manager.sealCalls, hasLength(off ? 0 : 1));
+          expect(harness.relay.publishedLocations, hasLength(off ? 0 : 1));
+          expect(harness.location.streamListeners, off ? 0 : 1);
+        },
+      );
+    }
+
+    test('sharing turned off as the token is read, its end already in it, '
+        'seals nothing', () async {
+      final fixRequested = Completer<void>();
+      final fix = Completer<Position>();
+      final harness = await BackgroundTaskHarness.start(
+        circles: [circleFixture(seed: 1)],
+        location: FakeLocationService(
+          fix: () {
+            fixRequested.complete();
+            return fix.future;
+          },
+        ),
+      );
+      final cycle = harness.tick(DateTime.now());
+      await fixRequested.future;
+
+      // From here the seal's own token is the only one read.
+      var reads = 0;
+      harness.relay.onEpochRead = () async {
+        reads++;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(kBackgroundSharingKey, false);
+        harness.relay.endBackgroundSends();
+      };
+      fix.complete(FakeLocationService.defaultFix);
+      await cycle;
+
+      expect(reads, 1, reason: 'premise');
+      expect(harness.manager.sealCalls, isEmpty);
+    });
+
     test('a stop while the GPS fix is outstanding abandons the fix', () async {
       final circle = circleFixture(seed: 1);
       final fixRequested = Completer<void>();

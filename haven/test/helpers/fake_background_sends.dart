@@ -17,9 +17,13 @@ mixin FakeSendsLatch implements BackgroundSendsLatch {
   /// When set, a read of the token throws it.
   Object? latchThrows;
 
+  /// Runs inside each read of the token, before it answers.
+  Future<void> Function()? onEpochRead;
+
   @override
   Future<BigInt> backgroundSendsEpoch() async {
     latchCalls.add('epoch');
+    await onEpochRead?.call();
     final error = latchThrows;
     if (error != null) return Future<BigInt>.error(error);
     return sendsEpochNow;

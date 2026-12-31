@@ -7,11 +7,15 @@
 library;
 
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/background_location_provider.dart';
+import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/background_location_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../mocks/mock_relay_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -77,6 +81,23 @@ void main() {
     expect(log, ['write false', 'end', 'returned']);
     expect(store['flutter.$kBackgroundSharingKey'], isFalse);
     expect(notifier.state, isFalse);
+  });
+
+  test("as the app wires it, off moves the process's latch", () async {
+    final relay = MockRelayService();
+    final container = ProviderContainer(
+      overrides: [relayServiceProvider.overrideWithValue(relay)],
+    );
+    addTearDown(container.dispose);
+    await container.read(backgroundSharingLoadedProvider.future);
+    expect(container.read(backgroundSharingProvider), isTrue);
+    expect(relay.sendsEnded, 0);
+
+    await container
+        .read(backgroundSharingProvider.notifier)
+        .setEnabled(enabled: false);
+
+    expect(relay.sendsEnded, 1);
   });
 
   test('on ends nothing', () async {
