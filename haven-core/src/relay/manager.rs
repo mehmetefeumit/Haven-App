@@ -154,8 +154,8 @@ pub const OWN_INBOX_READ_CAP: usize = 1_000;
 /// warm — and republishes the **same** event id, which relays dedupe by id, so
 /// the retry is idempotent and lands on the now-established connection.
 ///
-/// This ladder is worth its cost precisely for what it carries: an event no
-/// fanout record holds, which nothing re-sends once this call gives up. A
+/// This ladder is worth its cost precisely for what it carries: an event the
+/// runtime has no record of, which nothing re-sends once this call gives up. A
 /// kind 445 or a gift wrap never comes here — each leaves only through the
 /// runtime's transport (Security Rule 13).
 ///
@@ -811,12 +811,12 @@ impl RelayManager {
 
     /// Publishes an event to the specified relays, with a retry ladder.
     ///
-    /// The path for a signed event no fanout record holds: the relay-removal
-    /// scrub and the `KeyPackage` slot retraction. Each is lost for good if
-    /// this call gives up, so they pay [`MAX_PUBLISH_ATTEMPTS`]. The account's
-    /// own `KeyPackage` and relay lists are not among them: every maintenance
-    /// pass re-checks each relay and offers them once where they are missing
-    /// ([`offer_event_to`](Self::offer_event_to)). A commit, a proposal, a
+    /// The path for a signed event the runtime has no record of: the
+    /// relay-removal scrub and the `KeyPackage` slot retraction. Each is lost
+    /// for good if this call gives up, so they pay [`MAX_PUBLISH_ATTEMPTS`]. The
+    /// account's own `KeyPackage` and relay lists are not among them: every
+    /// maintenance pass re-checks each relay and offers them once where they
+    /// are missing ([`offer_event_to`](Self::offer_event_to)). A commit, a proposal, a
     /// location or a Welcome never comes here: each leaves only through the
     /// runtime's transport, and an event a record holds is refused (Security
     /// Rule 13).
@@ -1032,8 +1032,8 @@ impl RelayManager {
     ///
     /// # Errors
     ///
-    /// Only before any relay is dialled: an event a fanout record holds, or a
-    /// relay URL that may not be dialled. Otherwise always `Ok`, even when no
+    /// Only before any relay is dialled: an event the runtime has a record of
+    /// sending, a Welcome included, or a relay URL that may not be dialled. Otherwise always `Ok`, even when no
     /// relay accepted.
     pub async fn offer_profile_event(
         &self,
@@ -1072,8 +1072,8 @@ impl RelayManager {
     ///
     /// # Errors
     ///
-    /// Only before the relay is dialled: an event a fanout record holds, or a
-    /// relay URL that may not be dialled.
+    /// Only before the relay is dialled: an event the runtime has a record of
+    /// sending, a Welcome included, or a relay URL that may not be dialled.
     pub async fn offer_event_to(
         &self,
         event: &Event,
