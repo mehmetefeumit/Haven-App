@@ -1223,12 +1223,16 @@ mod mls_dependent_tests {
 
     use super::*;
 
+    use cgka_engine::ManualConvergenceClock;
     use haven_core::nostr::mls::types::LocationMessageResult;
+    use haven_core::nostr::mls::{TestOpenOptions, DEFERRED_PEEL_DRAIN_BUDGET};
     use haven_core::relay::allow_ws_loopback_for_test;
     use haven_core::relay::fanout::{EvolutionOutcome, EvolutionStatus};
     use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveSyncEvent};
     use haven_core::relay::maintenance::build_kp_maintenance_events;
+    use haven_core::relay::runtime_transport::DriveMode;
     use haven_core::relay::scripted_relay::ScriptedRelay;
+    use haven_core::relay::RelayManager;
     use nostr::prelude::{Event, Keys, Kind};
 
     // ── Construction helpers (manager identity == its keys) ───────────────────
@@ -1527,13 +1531,20 @@ mod mls_dependent_tests {
     }
 
     async fn setup_three_party_active_circle(prefix: &str) -> ThreePartyActiveCircle {
+        three_party_active_circle(prefix, make_manager).await
+    }
+
+    /// Each member's manager opened by `open`.
+    async fn three_party_active_circle(
+        prefix: &str,
+        open: impl Fn(&str) -> (Arc<CircleManager>, Keys, PathBuf),
+    ) -> ThreePartyActiveCircle {
         let _ = allow_ws_loopback_for_test();
         let relay = ScriptedRelay::start();
         let relays = vec![relay.url().to_owned()];
-        let (alice_manager, alice_keys, alice_dir) = make_manager(&format!("{prefix}_alice"));
-        let (bob_manager, bob_keys, bob_dir) = make_manager(&format!("{prefix}_bob"));
-        let (charlie_manager, charlie_keys, charlie_dir) =
-            make_manager(&format!("{prefix}_charlie"));
+        let (alice_manager, alice_keys, alice_dir) = open(&format!("{prefix}_alice"));
+        let (bob_manager, bob_keys, bob_dir) = open(&format!("{prefix}_bob"));
+        let (charlie_manager, charlie_keys, charlie_dir) = open(&format!("{prefix}_charlie"));
 
         let bob_kp = kp_event(&bob_manager, &bob_keys, &relays).await;
         let charlie_kp = kp_event(&charlie_manager, &charlie_keys, &relays).await;
@@ -1617,6 +1628,99 @@ mod mls_dependent_tests {
             .expect("plan_leave");
         assert!(matches!(plan, LeavePlan::AdminHandoff { .. }));
         s.cleanup();
+    }
+
+    /// A peer's bare `SelfRemove` PROPOSAL only becomes a removal once a
+    /// remaining member's driving plane makes the eviction the engine owes
+    /// for it, sends it and applies it on a relay's ack. A plane that makes no
+    /// commit takes the proposal in and leaves the eviction due: nothing
+    /// staged, nothing recorded, the leaver still in the roster.
+    ///
+    /// Both side by side, on two independent receivers of the SAME proposal,
+    /// each past the wait MDK puts before an eviction, so neither can be
+    /// misread for the other.
+    #[tokio::test]
+    async fn peer_self_remove_is_made_by_a_driving_plane_and_left_due_by_one_that_makes_none() {
+        let window = ManualConvergenceClock::new(1_000, 1_000);
+        let c = three_party_active_circle("self_remove_autocommit", |prefix| {
+            let (dir, keys) = (unique_temp_dir(prefix), Keys::generate());
+            let mut options = TestOpenOptions::default();
+            options.convergence = Some(Arc::new(window.clone()));
+            let manager = CircleManager::new_on_clocks_for_test(
+                &dir,
+                &keys,
+                Arc::new(RelayManager::new()),
+                Arc::default(),
+                options,
+            )
+            .expect("should create circle manager");
+            (Arc::new(manager), keys, dir)
+        })
+        .await;
+        let bob_hex = c.bob_keys.public_key().to_hex();
+        let proposal = c
+            .bob_manager
+            .propose_leave(&c.group_id)
+            .await
+            .expect("bob proposes leave")
+            .expect("a first leave in this epoch proposes");
+        c.alice_manager
+            .ingest_staging_for_test(&proposal)
+            .await
+            .expect("alice ingests bob's SelfRemove");
+        c.charlie_manager
+            .ingest_for_test(&proposal)
+            .await
+            .expect("charlie ingests the same proposal");
+        window.advance_ms(10_000);
+
+        // Receiver A (Alice): a plane that drives, the circle's relay accepting.
+        let before = c.relay.published().len();
+        advance_in(&c.alice_manager, &c.group_id, DriveMode::Full).await;
+        let sent = c.relay.published().split_off(before);
+        assert_eq!(
+            sent.iter()
+                .filter(|event| event.kind == Kind::MlsGroupMessage)
+                .count(),
+            1,
+            "a driving plane that took in a peer's SelfRemove sent no eviction"
+        );
+        let alice_members = member_hex_set(&c.alice_manager, &c.group_id);
+        assert!(
+            !alice_members.contains(&bob_hex) && alice_members.len() == 2,
+            "after its eviction landed, the leaver is still in the roster",
+        );
+
+        // Receiver B (Charlie): a plane that makes no commit.
+        let before = c.relay.published().len();
+        advance_in(&c.charlie_manager, &c.group_id, DriveMode::FinishOnly).await;
+        let view = c
+            .charlie_manager
+            .host()
+            .view(&c.group_id)
+            .expect("charlie holds the circle");
+        assert!(
+            member_hex_set(&c.charlie_manager, &c.group_id).contains(&bob_hex)
+                && view.stable
+                && !view.staged
+                && view.pending_commit.is_none()
+                && c.relay.published().len() == before,
+            "a plane that makes no commit staged, recorded, sent or applied the eviction",
+        );
+
+        c.cleanup();
+    }
+
+    /// One advance of the circle in a receive plane's hold of `mode`.
+    async fn advance_in(manager: &CircleManager, group_id: &GroupId, mode: DriveMode) {
+        let host = manager.host();
+        let mut hold = host.receive(mode).await.expect("a hold");
+        let advanced = manager
+            .receive_state()
+            .advance(&mut hold, host, group_id, DEFERRED_PEEL_DRAIN_BUDGET)
+            .await;
+        drop(hold);
+        assert!(matches!(advanced, Ok(Ok(_))), "the circle is not advanced");
     }
 
     /// The full `LeavePlan::AdminHandoff` transfer, cross-party: Alice (sole
