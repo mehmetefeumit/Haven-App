@@ -44,9 +44,8 @@ silence the advisory's return.
 ### Resolved
 
 - **The MDK v0.24.0 migration** (lockfiles only where named):
-  - **RUSTSEC-2026-0620** (`curve25519-dalek` AVX-512 backend): every lockfile
-    resolves only 5.1.0, so the ignore and
-    `scripts/ci/check_dalek_avx512_unreachable.sh` were deleted.
+  - **`curve25519-dalek`**: every lockfile resolves only 5.1.0; the 4.x line,
+    fixed for RUSTSEC-2026-0620 on 2026-12-30 (below), is no longer resolved.
   - **RUSTSEC-2026-0330 / -0331** (`libcrux-kem`): 0.0.10 everywhere; ignore
     deleted. **RUSTSEC-2024-0384** (`instant`): no longer resolved; ignore
     deleted.
@@ -64,6 +63,20 @@ silence the advisory's return.
     `SQLITE_VERSION` confirms, in `haven-core`, `haven/rust_builder` and
     `tooling/soak`, so no lockfile matches it and the ignore was deleted
     (`docs/MDK_UPSTREAM_TRACKER.md` T-LIBSQLITE-PATCH).
+- **RUSTSEC-2026-0620** (2026-12-30, lockfile-only) — `curve25519-dalek`'s
+  AVX-512 backend could return a wrong point for a scalar multiplication on an
+  attacker-chosen Edwards or Ristretto point (x86_64 only). 4.1.3 → **4.1.4**,
+  the backported fix, in `haven-core`, `haven/rust_builder` and `tooling/soak`;
+  it served `ed25519-dalek` 2 (the MLS signature key) and `x25519-dalek` 2
+  (HPKE) until the MDK v0.24.0 migration left the 4.x line. The 5.x copy under `x-wing` has been at the fixed 5.1.0 since
+  2026-12-04. No Haven build compiled that backend: 4.x builds it only on a
+  nightly compiler, and 5.0.0, resolved until 2026-12-04, only with AVX-512
+  target features or its own `cfg`, which Haven never set. The `audit.toml`
+  exception and the guard that kept nightly out for it are gone.
+- **RUSTSEC-2026-0729 / -0730** (2026-12-30, lockfile-only) — `tiny_http`
+  0.12.0 → **0.12.2**: header injection and request smuggling. It is only in
+  `tooling/e2e/local-blossom`, the Blossom server the E2E lanes run on
+  loopback, and is never shipped.
 - **The 2026-10-29 batch**, lockfile-only, with no manifest change, in every
   root that resolved each crate:
   - **RUSTSEC-2026-0365** (`negentropy` 0.5.0 / 0.5.1 → 0.5.2; also yanked).
