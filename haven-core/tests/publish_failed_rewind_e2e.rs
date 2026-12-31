@@ -1,202 +1,265 @@
 //! A commit whose publish failed stays unapplied (Security Rule 13).
 //!
-//! MDK v0.10.4's `publish_failed` rewinds the staged commit but keeps the
-//! commit's `Sent` message row, and a later convergence pass selects that row
-//! as a candidate edge and merges the commit — locally, with nothing published:
-//! this device alone moves to an epoch no peer can reach
-//! (`docs/MDK_UPSTREAM_TRACKER.md` T-ROLLBACK-RESURRECT). Haven retires the row
-//! when the rewind completes; this pins that no convergence afterwards, however
-//! long it is served, brings the commit back.
+//! MDK's rollback rewinds the staged commit and keeps the commit's own row,
+//! which no convergence pass takes as input
+//! (`docs/MDK_UPSTREAM_TRACKER.md` T-ROLLBACK-RESURRECT). This pins that none
+//! afterwards, however long it is served and across a restart, applies the
+//! commit: this device alone would stand at an epoch no peer can reach.
 
 mod helpers;
 
-use haven_core::nostr::mls::storage::set_stored_message_write_fault_for_test;
-use haven_core::nostr::mls::types::{EpochState, PublishWork};
-use haven_core::nostr::mls::StorageConfig;
-use helpers::{assert_no_needles, capture_haven_log};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-#[tokio::test]
-async fn a_rolled_back_commit_is_never_merged_by_a_later_convergence() {
-    let g = helpers::setup_two_party_group("rewind_stays").await;
-    let before = g.alice.epoch(&g.group_id).await.expect("epoch");
-    let relays_before = g.alice.group_routing(&g.group_id).await.expect("routing").1;
+use haven_core::nostr::mls::storage::{set_engine_write_fault_for_test, EngineWrite};
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::EvolutionStatus;
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::set_discovery_relays_for_test;
+use helpers::drive::{
+    epoch, has_fix, ngid, records_of, sealed_by, settle, staged, HOUR_MS, MINUTE_MS,
+};
+use helpers::stranded::{mls_db, newest_commit_row, parks, split};
+use helpers::{
+    assert_no_needles, capture_haven_log, haven_core_lines, setup_circle, CircleFixture,
+    CircleMember,
+};
 
-    let effects = g
-        .alice
-        .update_relays(
-            &g.group_id,
-            vec!["wss://never-acked.example.com".to_string()],
-        )
-        .await
-        .expect("alice stages a relay-list commit");
-    let pending = effects
-        .publish
-        .iter()
-        .find_map(|work| match work {
-            PublishWork::GroupEvolution { pending, .. } => Some(*pending),
-            _ => None,
-        })
-        .expect("a relay-list update stages one group evolution");
-    g.alice
-        .publish_failed(pending)
-        .await
-        .expect("no relay acked, so the commit is rolled back");
-
-    // Serve every deadline the engine announces, exactly as a receive plane
-    // would, then advance once more for good measure.
-    for _ in 0..4 {
-        let Some(after) = g.alice.receive_retick_after(&g.group_id).await else {
-            break;
-        };
-        tokio::time::sleep(after).await;
-        g.alice
-            .advance_convergence(&g.group_id)
-            .await
-            .expect("advance");
-    }
-    let last = g
-        .alice
-        .advance_convergence(&g.group_id)
-        .await
-        .expect("advance");
-
-    assert_eq!(
-        g.alice.epoch(&g.group_id).await.expect("epoch"),
-        before,
-        "the rolled-back commit must never be merged: no relay has it, so no \
-         peer will ever reach the epoch it would move this device to"
-    );
-    assert_eq!(
-        g.alice.group_routing(&g.group_id).await.expect("routing").1,
-        relays_before,
-        "and its change must not take effect"
-    );
-    assert!(
-        last.events.is_empty() && last.publish.is_empty(),
-        "nothing is left for a later advance to apply"
-    );
-    g.cleanup();
+/// The way to a relay: shut, every dial meets a closed socket, so nothing a
+/// member sends can have been read.
+struct Door {
+    way: String,
+    open: Arc<AtomicBool>,
 }
 
-/// When the row cannot be retired the rewind still stands, and the failure is
-/// reported — by its kind alone.
-#[tokio::test]
-async fn a_failed_row_retirement_says_so_without_an_identifier() {
-    let g = helpers::setup_two_party_group("rewind_log").await;
-    let effects = g
-        .alice
-        .update_relays(
-            &g.group_id,
-            vec!["wss://never-acked.example.com".to_string()],
-        )
-        .await
-        .expect("alice stages a relay-list commit");
-    let pending = effects
-        .publish
-        .iter()
-        .find_map(|work| match work {
-            PublishWork::GroupEvolution { pending, .. } => Some(*pending),
-            _ => None,
-        })
-        .expect("a relay-list update stages one group evolution");
+impl Door {
+    async fn to(relay: &ScriptedRelay) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("its address").port();
+        let behind = relay.url().trim_start_matches("ws://").to_owned();
+        let open = Arc::new(AtomicBool::new(true));
+        let opened = Arc::clone(&open);
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = listener.accept().await {
+                if !opened.load(Ordering::Acquire) {
+                    continue;
+                }
+                let behind = behind.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut relay) = tokio::net::TcpStream::connect(behind).await {
+                        let _ = tokio::io::copy_bidirectional(&mut caller, &mut relay).await;
+                    }
+                });
+            }
+        });
+        Self {
+            way: format!("ws://127.0.0.1:{port}"),
+            open,
+        }
+    }
 
-    let key = StorageConfig::test_sqlcipher_key().expect("test key");
-    let db = StorageConfig::new(&g.alice_dir).database_path();
-    set_stored_message_write_fault_for_test(&db, &key, true).expect("arm the write fault");
+    fn stands_open(&self, open: bool) {
+        self.open.store(open, Ordering::Release);
+    }
+}
+
+/// The process's discovery plane, a loopback relay: whatever a drive looks up,
+/// it asks nobody else.
+static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
+    relay
+});
+
+async fn circle_at(way: &str) -> CircleFixture {
+    LazyLock::force(&DISCOVERY);
+    setup_circle(2, &[way]).await
+}
+
+/// A circle of two on one relay, that relay, and another to move it to.
+async fn on_a_relay() -> (CircleFixture, ScriptedRelay, ScriptedRelay) {
+    let relay = ScriptedRelay::start();
+    let fx = circle_at(relay.url()).await;
+    (fx, relay, ScriptedRelay::start())
+}
+
+fn refusing(relay: &ScriptedRelay) {
+    relay.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
+}
+
+fn relays_of(member: &CircleMember, group: &GroupId) -> Vec<String> {
+    member
+        .host()
+        .read_groups(|groups| groups.group_routing(group))
+        .expect("the routing is read")
+        .1
+}
+
+/// Every convergence a receive plane and a drive in front could serve, more
+/// often than any deadline the engine keeps.
+async fn converge_for_long(member: &CircleMember, group: &GroupId) {
+    for _ in 0..4 {
+        let _ = settle(member, group).await;
+        member.clocks.advance(Duration::from_millis(HOUR_MS));
+        let drive = member.circle.drive_foreground(0).await.expect("a hold");
+        assert!(!drive.resumed.errored, "the drive was refused");
+    }
+}
+
+/// The circle stands where it stood before the change, and nothing is left
+/// that a later pass could apply or send.
+async fn is_as_it_was(member: &CircleMember, group: &GroupId, before: &(u64, Vec<String>)) {
+    assert_eq!(
+        epoch(member, group),
+        before.0,
+        "the rolled-back commit was merged: no relay has it, so no peer will \
+         ever reach the epoch it moved this device to"
+    );
+    assert!(
+        relays_of(member, group) == before.1,
+        "the undone change took effect"
+    );
+    assert!(
+        staged(member, group).await.is_none() && records_of(member, group).await.is_empty(),
+        "something is left for a later pass"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_commit_is_never_merged_by_a_later_convergence() {
+    let (fx, relay, moved) = on_a_relay().await;
+    let (admin, _, group) = split(fx);
+    let before = (epoch(&admin, &group), relays_of(&admin, &group));
+    let offers = relay.offers();
+    refusing(&relay);
+
+    let made = admin
+        .circle
+        .update_circle_relays_driven(&group, &[moved.url().to_owned()])
+        .await
+        .expect("the change is asked for");
+    assert_eq!(made.status, EvolutionStatus::RolledBack);
+    assert_eq!(relay.offers(), offers + 1, "premise: the relay refused it");
+    assert!(
+        newest_commit_row(&admin, &group).is_some(),
+        "premise: the undone commit's own row is still stored",
+    );
+    is_as_it_was(&admin, &group, &before).await;
+
+    converge_for_long(&admin, &group).await;
+    is_as_it_was(&admin, &group, &before).await;
+    let admin = admin.reopen();
+    converge_for_long(&admin, &group).await;
+    is_as_it_was(&admin, &group, &before).await;
+    assert_eq!(
+        relay.offers(),
+        offers + 1,
+        "the undone commit was sent again"
+    );
+}
+
+/// A rollback the store refuses is not half made: the call fails, by a kind
+/// alone, the commit stays staged and recorded, and the circle's next advance
+/// undoes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_that_cannot_be_stored_says_so_without_an_identifier() {
+    let (fx, relay, moved) = on_a_relay().await;
+    let admin = fx.admin();
+    let before = (epoch(admin, &fx.group), relays_of(admin, &fx.group));
+    let (db, key) = mls_db(admin.dir.path());
+    let offers = relay.offers();
+    refusing(&relay);
+
+    let write = EngineWrite::OwnCommitIntentDelete;
+    set_engine_write_fault_for_test(&db, &key, write, true).expect("arm");
+    let mut made = None;
     let lines = capture_haven_log(async {
-        let _ = g.alice.publish_failed(pending).await;
+        let asked = [moved.url().to_owned()];
+        made = Some(
+            admin
+                .circle
+                .update_circle_relays_driven(&fx.group, &asked)
+                .await,
+        );
     })
     .await;
-    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm the write fault");
+    set_engine_write_fault_for_test(&db, &key, write, false).expect("disarm");
 
+    let refused = made.expect("ran").expect_err("the call fails");
+    let group = hex::encode(fx.group.as_slice());
+    let ngid = hex::encode(ngid(admin, &fx.group));
+    let needles = [
+        group.as_str(),
+        ngid.as_str(),
+        &admin.pubkey_hex(),
+        relay.url().trim_start_matches("ws://"),
+        moved.url().trim_start_matches("ws://"),
+    ];
+    for said in [format!("{refused:?}"), refused.to_string()] {
+        assert!(!needles.iter().any(|needle| said.contains(needle)));
+    }
+    assert_no_needles(&haven_core_lines(&lines), &needles);
     assert!(
-        matches!(
-            g.alice.epoch_state(&g.group_id).await,
-            Some(EpochState::Stable { .. })
-        ),
-        "premise: the engine's rewind completed; only Haven's retirement failed"
+        staged(admin, &fx.group).await.is_some() && records_of(admin, &fx.group).await.len() == 1,
+        "a rollback that was not stored let go of the commit",
     );
-    let warning = lines
-        .iter()
-        .find(|line| {
-            line.message
-                .contains("retiring the rewound commit's row failed")
-        })
-        .expect("a retirement that failed must be reported, not swallowed");
-    assert_no_needles(
-        std::slice::from_ref(warning),
-        &[
-            &hex::encode(g.group_id.as_slice()),
-            &hex::encode(g.nostr_group_id),
-            &g.alice_keys.public_key().to_hex(),
-            &g.bob_keys.public_key().to_hex(),
-            "never-acked.example.com",
-        ],
+    assert_eq!(epoch(admin, &fx.group), before.0);
+
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    let _ = settle(admin, &fx.group).await;
+    is_as_it_was(admin, &fx.group, &before).await;
+    assert_eq!(
+        relay.offers(),
+        offers + 1,
+        "a final refusal was asked again"
     );
-    g.cleanup();
+    assert_eq!(moved.offers(), 0);
 }
 
-/// The same promise when the rollback is the fanout driver's: MDK's fanout
-/// rollback rewinds the commit and stores the fanout `RolledBack`, and it
-/// too leaves the commit's own row `Sent` (v0.10.4 `cgka-engine/src/publish.rs`
-/// 371-537). The driver retires that row by the id the fanout names.
-#[tokio::test]
+/// The same when a later drive undoes the commit, from its record and in
+/// another process, with a peer's location waiting behind it.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_commit_rolled_back_through_its_fanout_is_never_merged_by_a_later_convergence() {
-    use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-    use haven_core::relay::fanout::{drive_one, DriveMode, FanoutStatus, WallClock};
-
-    const RELAY: &str = "wss://never-acked.example.com";
-    let fx = helpers::setup_circle(2, &[RELAY]).await;
-    let session = fx.admin().session();
-    let before = session.epoch(&fx.group).await.expect("epoch");
-    let relays_before = session.group_relays(&fx.group).await.expect("relays");
-
-    let staged = session
-        .update_relays_staging(&fx.group, vec!["wss://moved.example.com".to_string()], 0)
+    let (relay, moved) = (ScriptedRelay::start(), ScriptedRelay::start());
+    let door = Door::to(&relay).await;
+    let (admin, others, group) = split(circle_at(&door.way).await);
+    let before = (epoch(&admin, &group), relays_of(&admin, &group));
+    door.stands_open(false);
+    let made = admin
+        .circle
+        .update_circle_relays_driven(&group, &[moved.url().to_owned()])
         .await
-        .expect("the relay-list commit is staged");
-    let [id] = <[_; 1]>::try_from(staged.fanouts)
-        .unwrap_or_else(|_| panic!("the call staged exactly one commit"));
-    let refusing = ScriptedFanout::default();
-    refusing.answer(RELAY, [Answer::Refused]);
-    let outcome = drive_one(
-        &fx.admin().circle,
-        &refusing,
-        &WallClock,
-        &id,
-        &DriveMode::Full,
-    )
-    .await
-    .expect("the drive runs");
-    assert_eq!(outcome.status, FanoutStatus::RolledBack);
+        .expect("the change is asked for");
+    assert_eq!(made.status, EvolutionStatus::Unresolved);
+    let sealed = sealed_by(&others[0], &group, 7.0).await;
+    assert!(parks(&admin, &sealed).await, "premise: held unread");
 
-    for _ in 0..4 {
-        let Some(after) = session.receive_retick_after(&fx.group).await else {
-            break;
-        };
-        tokio::time::sleep(after).await;
-        session
-            .advance_convergence(&fx.group)
-            .await
-            .expect("advance");
-    }
-    let last = session
-        .advance_convergence(&fx.group)
-        .await
-        .expect("advance");
-
-    assert_eq!(
-        session.epoch(&fx.group).await.expect("epoch"),
-        before,
-        "the rolled-back commit must never be merged: every relay refused it",
-    );
-    assert_eq!(
-        session.group_relays(&fx.group).await.expect("relays"),
-        relays_before,
-        "and its change must not take effect"
-    );
+    let admin = admin.reopen();
+    refusing(&relay);
+    door.stands_open(true);
+    let offers = relay.offers();
+    admin.clocks.advance(Duration::from_millis(5 * MINUTE_MS));
+    let drive = admin.circle.drive_foreground(0).await.expect("a hold");
+    assert_eq!(relay.offers(), offers + 1, "premise: the relay refused it");
+    is_as_it_was(&admin, &group, &before).await;
     assert!(
-        last.events.is_empty() && last.publish.is_empty(),
-        "nothing is left for a later advance to apply"
+        has_fix(&drive.resumed.replayed, &others[0], 7.0),
+        "what waited behind the undone commit was not handed on",
     );
+
+    converge_for_long(&admin, &group).await;
+    is_as_it_was(&admin, &group, &before).await;
+    let admin = admin.reopen();
+    converge_for_long(&admin, &group).await;
+    is_as_it_was(&admin, &group, &before).await;
+    assert_eq!(
+        relay.offers(),
+        offers + 1,
+        "the undone commit was sent again"
+    );
+    assert_eq!(moved.offers(), 0);
 }
