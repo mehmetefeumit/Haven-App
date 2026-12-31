@@ -1397,6 +1397,24 @@ impl Receive<'_> {
         owed_removal(&*self.rt, &self.host.store, group)
     }
 
+    /// Has MDK make one more attempt at `group`'s convergence pass, at the
+    /// circle's next advance, if it parked it. A fault that has cleared since
+    /// then no longer holds the circle, and a pass that fails again is parked
+    /// again at once. Whether it will: never for a circle no advance is made
+    /// for ([`NotMade::RemovalUnsent`]).
+    ///
+    /// MDK keeps the grant until an attempt spends it, in whichever hold that
+    /// is: called immediately before the circle's own advance, and only in
+    /// front of the user, since a retry at every background wake would undo
+    /// the park.
+    pub(crate) fn retry_parked_pass(&mut self, group: &GroupId) -> bool {
+        self.convergence_pass_parked(group).unwrap_or(false)
+            && matches!(self.unsent_removal(group), Ok(None))
+            && self
+                .local(Some(group), |rt| rt.retry_failed_convergence_pass(group))
+                .unwrap_or(false)
+    }
+
     /// Drops what `notice` read of the circle ([`CommitNotes::acknowledge`]),
     /// the one way a notice is acknowledged. A removal set aside unmade
     /// ([`ChangeNote::QueuedRemovalDropped`]) that the circle still owes as

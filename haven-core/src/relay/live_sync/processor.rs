@@ -1819,8 +1819,7 @@ impl EngineProcessor {
 
     /// Says the session has just become the foreground's: its next drive has
     /// each convergence pass MDK parked tried again, once
-    /// ([`CircleManager::retry_parked_passes`]). A pause before that drive
-    /// drops it.
+    /// ([`Receive::retry_parked_pass`]). A pause before that drive drops it.
     pub(super) fn owe_parked_retry(&self) {
         self.parked_retry_owed.store(true, Ordering::SeqCst);
     }
@@ -2014,9 +2013,10 @@ impl EngineProcessor {
     /// sends in the same call.
     ///
     /// In the foreground that is a full hold, which ends with the
-    /// maintenance pass; the first of a foreground entry also has each parked
-    /// convergence pass tried again ([`Self::owe_parked_retry`]). In a background burst, and for a session nobody has
-    /// claimed the foreground for, it is a hold that makes no commit
+    /// maintenance pass; the first of a foreground entry also has the parked
+    /// convergence pass of each circle it comes to tried again
+    /// ([`Self::owe_parked_retry`]). In a background burst, and for a session
+    /// nobody has claimed the foreground for, it is a hold that makes no commit
     /// ([`DriveMode::FinishOnly`]). The maintenance pass waits for the
     /// open's recovery, and runs only where every Welcome owed is one it may
     /// send ([`CircleManager::may_run_maintenance`]). While paused it does
@@ -2065,11 +2065,9 @@ impl EngineProcessor {
             let mut owed = begin_hold(&mut drive, host, state).await;
             drop(sending);
             state.seed_stall_from_retained(&mut drive);
-            if self.parked_retry_owed.swap(false, Ordering::SeqCst) {
-                self.circle.retry_parked_passes(&mut drive);
-            }
+            let retry = self.parked_retry_owed.swap(false, Ordering::SeqCst);
             let (advanced, cut) = self
-                .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
+                .drive_circles(&mut drive, &leash, clock, deadline_ms, retry, &mut owed)
                 .await;
             let sending = self.in_flight.count();
             if leash.mode() == DriveMode::Full
@@ -2102,7 +2100,7 @@ impl EngineProcessor {
             let mut owed = begin_hold(&mut rx, host, state).await;
             drop(sending);
             let (advanced, cut) = self
-                .drive_circles(&mut rx, &leash, clock, deadline_ms, &mut owed)
+                .drive_circles(&mut rx, &leash, clock, deadline_ms, false, &mut owed)
                 .await;
             let (retry, complaint) = drive_ended(&mut rx, host, &advanced, clock.now_ms());
             (owed, cut, retry, complaint)
@@ -2193,7 +2191,7 @@ impl EngineProcessor {
             state.seed_stall_from_retained(&mut drive);
         }
         let (advanced, _) = self
-            .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
+            .drive_circles(&mut drive, &leash, clock, deadline_ms, false, &mut owed)
             .await;
         let (_, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
         drop(drive);
@@ -2300,8 +2298,10 @@ impl EngineProcessor {
 
     /// Advances each circle `rx` holds, one at a time, while the lifecycle
     /// the pass began in stands, the hold is not cut short and `deadline_ms`
-    /// has not come, folding what
-    /// each advance hands back into `owed`; returns the circles advanced, and
+    /// has not come, folding what each advance hands back into `owed`. With
+    /// `retry_parked`, a pass MDK parked is tried again in its circle's
+    /// advance, and one whose circle's turn does not come stays parked.
+    /// Returns the circles advanced, and
     /// whether the deadline came before the rest. One already past, as after
     /// a burst's end, is no pass to go on with: the next would end the same.
     async fn drive_circles(
@@ -2310,6 +2310,7 @@ impl EngineProcessor {
         leash: &impl ModeSource,
         clock: &dyn FanoutClock,
         deadline_ms: u64,
+        retry_parked: bool,
         owed: &mut AccountDeviceEffects,
     ) -> (Vec<GroupId>, bool) {
         let host = self.host();
@@ -2325,6 +2326,9 @@ impl EngineProcessor {
             let sending = self.in_flight.count();
             if !leash.stands() || host.gate().cut_short() {
                 break;
+            }
+            if retry_parked {
+                rx.retry_parked_pass(&group);
             }
             // Held for a removal it owes unsent, or erred: what it holds
             // stays held, and the next drive asks again.
@@ -3620,7 +3624,7 @@ mod tests {
             processor.hold(DriveMode::FinishOnly).await.expect("a hold");
         let standing = StandsFor(AtomicUsize::new(usize::MAX));
         let (mut advanced, _) = processor
-            .drive_circles(&mut rx, &standing, &clock, u64::MAX, &mut owed)
+            .drive_circles(&mut rx, &standing, &clock, u64::MAX, false, &mut owed)
             .await;
         advanced.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
         let mut expected = founded;
@@ -3633,7 +3637,7 @@ mod tests {
         let ends_after_one = StandsFor(AtomicUsize::new(1));
         assert_eq!(
             processor
-                .drive_circles(&mut rx, &ends_after_one, &clock, u64::MAX, &mut owed)
+                .drive_circles(&mut rx, &ends_after_one, &clock, u64::MAX, false, &mut owed)
                 .await
                 .0
                 .len(),
@@ -3643,7 +3647,7 @@ mod tests {
 
         assert!(
             processor
-                .drive_circles(&mut rx, &standing, &clock, 0, &mut owed)
+                .drive_circles(&mut rx, &standing, &clock, 0, false, &mut owed)
                 .await
                 .0
                 .is_empty(),

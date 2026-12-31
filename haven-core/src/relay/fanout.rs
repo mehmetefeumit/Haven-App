@@ -2494,7 +2494,9 @@ impl Publishing<'_> {
     ///
     /// Each circle MDK has something due for — a stored fanout whose relay
     /// is due, an advance the receive side owes it, a leave owed another
-    /// drive, and in a hold that may make changes a change MDK holds queued
+    /// drive, in a hold that may make changes a change MDK holds queued, and
+    /// in a foreground drive's hold a convergence pass MDK parked, tried
+    /// again just before the advance ([`Receive::retry_parked_pass`])
     /// — is advanced and folded. A background hold the latch cuts
     /// short stops between circles and owes the rest; an advance owed and
     /// not made is owed again. The Welcomes nobody wants any more are
@@ -2537,7 +2539,9 @@ impl Publishing<'_> {
                 break;
             }
             let was_owed = owed.contains(group);
+            let parked = gate.in_front() && d.convergence_pass_parked(group).unwrap_or(false);
             let due = was_owed
+                || parked
                 || Self::retry_after_ms(d, group) == Some(0)
                 || d.local(Some(group), |rt| rt.leave_redrive_owed(group))
                     .unwrap_or(false)
@@ -2561,6 +2565,9 @@ impl Publishing<'_> {
                 pass.erred.push(group.clone());
                 false
             } else {
+                if parked {
+                    d.retry_parked_pass(group);
+                }
                 self.advance(d, group, &mut pass).await
             };
             drop(route);

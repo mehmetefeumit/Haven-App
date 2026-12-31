@@ -387,6 +387,13 @@ impl PublishGate {
             })
     }
 
+    /// Whether the hold in progress is a full hold of its own: never a
+    /// background wake's, however much that one may send.
+    #[must_use]
+    pub(crate) fn in_front(&self) -> bool {
+        self.state() == FULL
+    }
+
     /// Whether the background hold in progress has been cut by the latch,
     /// permitted or not: it then sends nothing it had not let go already.
     #[must_use]

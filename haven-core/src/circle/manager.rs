@@ -6102,8 +6102,9 @@ impl CircleManager {
     /// one: the obligation's id is kept in the rows before the hold ends.
     ///
     /// A convergence pass MDK parked is tried again first
-    /// ([`Self::retry_parked_pass`]), and the circle is judged as that left
-    /// it: a pass that applied a commit changed the epoch.
+    /// ([`Receive::retry_parked_pass`]), and the circle is judged as that left
+    /// it, its row included: a pass that applied a commit changed the epoch,
+    /// and may have moved the routing id its rotation state is kept under.
     ///
     /// # Errors
     ///
@@ -6116,13 +6117,15 @@ impl CircleManager {
         group: &GroupId,
         now_secs: u64,
     ) -> Result<RepairOutcome> {
-        let circle = self
-            .storage
-            .get_circle(group)
-            .map_err(|e| redact_storage_error(&e))?
-            .ok_or_else(|| CircleError::NotFound("Circle not found: <redacted>".to_owned()))?;
+        let row = || {
+            self.storage
+                .get_circle(group)
+                .map_err(|e| redact_storage_error(&e))?
+                .ok_or_else(|| CircleError::NotFound("Circle not found: <redacted>".to_owned()))
+        };
+        row()?;
         let mut d = self.full_hold().await?;
-        if Self::retry_parked_pass(&mut d, group) {
+        if d.retry_parked_pass(group) {
             let replayed = self.publishing().settle(&mut d, group).await;
             drop(d);
             self.wake_for_what_is_owed();
@@ -6132,9 +6135,11 @@ impl CircleManager {
             }
             d = self.full_hold().await?;
         }
+        // Read in the hold that decides: another may have moved the routing
+        // id, and the rotation state with it, or ended the circle.
         let state = self
             .storage
-            .circle_rotation_state(&circle.nostr_group_id)
+            .circle_rotation_state(&row()?.nostr_group_id)
             .map_err(|e| redact_storage_error(&e))?;
         // A proposal MDK is about to commit itself, or one a member's
         // commit could still carry; unread, the repair is declined.
@@ -6240,9 +6245,6 @@ impl CircleManager {
     /// `retry_after_ms` and `maintenance_after_ms` say when MDK next has
     /// something due, and the manager holds no drive back on either.
     ///
-    /// A convergence pass MDK parked is tried again in the resume
-    /// ([`Self::retry_parked_pass`]).
-    ///
     /// # Errors
     ///
     /// [`CircleError::EngineHeld`] when no hold can be taken: nothing was
@@ -6252,8 +6254,6 @@ impl CircleManager {
         self.recover_open_outputs().await;
         let publishing = self.publishing();
         let mut d = self.full_hold().await?;
-        // The resume advances what is owed an advance.
-        self.retry_parked_passes(&mut d);
         let resumed = self.resume_in(&mut d).await;
         let left = self.resume_leaves(&mut d, now_ms).await;
         drop(d);
@@ -6277,28 +6277,6 @@ impl CircleManager {
             left,
             reinvited,
         })
-    }
-
-    /// [`Self::retry_parked_pass`] for every live circle, each one retried
-    /// owed an advance: by the resume of a foreground drive, and by the first
-    /// drive of a live session's foreground entry.
-    pub(crate) fn retry_parked_passes(&self, d: &mut Drive<'_>) {
-        for group in d.live_group_ids().unwrap_or_default() {
-            if Self::retry_parked_pass(d, &group) {
-                self.receive.owe_advance(&[group]);
-            }
-        }
-    }
-
-    /// Has MDK make one more attempt at `group`'s convergence pass, at the
-    /// circle's next advance, if it parked it; whether it will. A fault that
-    /// has cleared since then no longer holds the circle, and a pass that
-    /// fails again is parked again at once. For calls made in front of the
-    /// user only: a retry at every background publish would undo the park.
-    fn retry_parked_pass(d: &mut Drive<'_>, group: &GroupId) -> bool {
-        d.convergence_pass_parked(group).unwrap_or(false)
-            && d.local(Some(group), |rt| rt.retry_failed_convergence_pass(group))
-                .unwrap_or(false)
     }
 
     /// What every drive does first in its hold: what Rule 5 says must go is
@@ -22326,7 +22304,7 @@ mod tests {
         alice_keys: Keys,
         alice_clocks: Hands,
         bob: Arc<CircleManager>,
-        _bob_dir: TempDir,
+        bob_dir: TempDir,
         bob_keys: Keys,
         bob_clocks: Hands,
         relay: ScriptedRelay,
@@ -22431,7 +22409,10 @@ mod tests {
             nip65_write_relays: vec![],
         };
         let (mls_group_id, nostr_group_id, welcome) = if on_the_tests_relay {
-            founded_on_the_session(&alice, &relays, bob_member).await
+            let routing_id = [0x2b; 32];
+            let (group, welcome) =
+                founded_on_the_session(&alice, &relays, routing_id, bob_member).await;
+            (group, routing_id, welcome)
         } else {
             let config = CircleConfig::new("Test Circle").with_relays(relays.clone());
             let mut creation = alice
@@ -22457,7 +22438,7 @@ mod tests {
             alice_keys,
             alice_clocks,
             bob: Arc::new(bob),
-            _bob_dir: bob_dir,
+            bob_dir,
             bob_keys,
             bob_clocks,
             relay,
@@ -22474,9 +22455,9 @@ mod tests {
     async fn founded_on_the_session(
         manager: &CircleManager,
         relays: &[String],
+        routing_id: [u8; 32],
         invitee: MemberKeyPackage,
-    ) -> (GroupId, [u8; 32], Event) {
-        let routing_id = [0x2b; 32];
+    ) -> (GroupId, Event) {
         let inbox = ScriptedRelay::start();
         manager.host().routing().set_inbox(
             member_id(&invitee.key_package_event.pubkey),
@@ -22518,7 +22499,7 @@ mod tests {
             .expect("the row is kept");
         let mut wraps = inbox.published();
         assert_eq!(wraps.len(), 1, "premise: one Welcome reached the inbox");
-        (group, routing_id, wraps.remove(0))
+        (group, wraps.remove(0))
     }
 
     #[tokio::test]
@@ -22796,8 +22777,8 @@ mod tests {
         let relay = ScriptedRelay::start();
         let founder = make_member_with_relays(vec!["wss://relay.test.com".into()], vec![]).await;
         let founder_hex = founder.key_package_event.pubkey.to_hex();
-        let (group_id, _, _) =
-            founded_on_the_session(&manager, &[relay.url().to_owned()], founder).await;
+        let (group_id, _) =
+            founded_on_the_session(&manager, &[relay.url().to_owned()], [0x2b; 32], founder).await;
         let before = directory_of(&manager);
         let member = make_member_with_relays(vec!["wss://relay.test.com".into()], vec![]).await;
         let member_hex = member.key_package_event.pubkey.to_hex();
@@ -26055,9 +26036,13 @@ mod tests {
     /// Whether writes of Alice's stored messages fail: what a convergence
     /// pass of hers then ends on.
     fn message_writes_fail(tp: &TwoPartyCircle, on: bool) {
+        message_writes_fail_in(&tp.alice_dir, on);
+    }
+
+    fn message_writes_fail_in(dir: &TempDir, on: bool) {
         use crate::nostr::mls::{storage::set_stored_message_write_fault_for_test, StorageConfig};
         set_stored_message_write_fault_for_test(
-            &StorageConfig::new(tp.alice_dir.path()).database_path(),
+            &StorageConfig::new(dir.path()).database_path(),
             &StorageConfig::test_sqlcipher_key().unwrap(),
             on,
         )
@@ -26066,14 +26051,20 @@ mod tests {
 
     /// MDK's own record of the failed convergence pass Alice holds.
     fn failed_pass(tp: &TwoPartyCircle) -> cgka_traits::ConvergencePassRetry {
+        failed_pass_of(&tp.alice, &tp.mls_group_id).expect("a failed pass")
+    }
+
+    fn failed_pass_of(
+        manager: &CircleManager,
+        group: &GroupId,
+    ) -> Option<cgka_traits::ConvergencePassRetry> {
         use cgka_traits::storage::ConvergencePassStorage as _;
-        tp.alice
+        manager
             .host()
             .store()
-            .convergence_pass(&tp.mls_group_id)
+            .convergence_pass(group)
             .expect("read")
             .and_then(|pass| pass.retry)
-            .expect("a failed pass")
     }
 
     /// Alice holding a commit of Bob's, every pass over which has failed on
@@ -26221,6 +26212,112 @@ mod tests {
         assert_parked_after(&tp, attempts + 2).await;
     }
 
+    /// Bob's circle with a repair charged moments ago, and a commit of
+    /// Alice's that moves its routing id taken in and not yet applied.
+    async fn bob_holds_a_routing_move() -> TwoPartyCircle {
+        let tp = setup_drivable_two_party_circle().await;
+        tp.bob
+            .storage
+            .note_rotation_confirmed(&tp.nostr_group_id, crate::util::unix_now_millis())
+            .expect("charged");
+        let commit = alice_rotates_to(&tp, [0x77; 32]).await;
+        tp.bob.ingest_for_test(&commit).await.expect("taken in");
+        tp
+    }
+
+    /// A repair is judged by the routing id its own retry left the circle
+    /// under: the epoch change and the day's repair are kept under that id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_whose_retry_moves_the_routing_id_is_judged_by_the_new_one() {
+        let tp = bob_holds_a_routing_move().await;
+        message_writes_fail_in(&tp.bob_dir, true);
+        let parked = || failed_pass_of(&tp.bob, &tp.mls_group_id).is_some_and(|f| f.is_parked());
+        for _ in 0..200 {
+            let _none = advances(&tp.bob, &tp.bob_clocks, &tp.mls_group_id).await;
+            if parked() {
+                break;
+            }
+        }
+        assert!(parked(), "premise: the pass is parked");
+        message_writes_fail_in(&tp.bob_dir, false);
+        let owed = obligations(&tp.bob, &tp.mls_group_id).len();
+
+        let asked = tp
+            .bob
+            .repair_epoch_rotation(&tp.mls_group_id, now_secs())
+            .await
+            .expect("answered");
+
+        assert_eq!(
+            tp.bob.nostr_group_id_for(&tp.mls_group_id),
+            Some([0x77; 32]),
+            "premise: the retry applied the move"
+        );
+        assert_eq!(asked, RepairOutcome::Skipped(SkipReason::RecentEpochChange));
+        assert_eq!(obligations(&tp.bob, &tp.mls_group_id).len(), owed);
+    }
+
+    /// The same of a repair that waited for its hold while another moved the
+    /// circle's routing id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_that_waited_out_a_routing_move_is_judged_by_the_new_id() {
+        let tp = bob_holds_a_routing_move().await;
+        tp.bob_clocks.pass();
+        let mut d = tp.bob.host().drive().await.expect("a hold");
+        let mut asked = Box::pin(tp.bob.repair_epoch_rotation(&tp.mls_group_id, now_secs()));
+        assert!(
+            futures::poll!(asked.as_mut()).is_pending(),
+            "premise: the repair waits for the hold"
+        );
+
+        let _applied = tp.bob.publishing().settle(&mut d, &tp.mls_group_id).await;
+        drop(d);
+
+        let asked = asked.await.expect("answered");
+        assert_eq!(
+            tp.bob.nostr_group_id_for(&tp.mls_group_id),
+            Some([0x77; 32]),
+            "premise: the hold it waited for applied the move"
+        );
+        assert_eq!(asked, RepairOutcome::Skipped(SkipReason::RecentEpochChange));
+    }
+
+    /// Alice in three circles with Bob, a commit of his in each: MDK has
+    /// parked her pass over every one, and her writes still fail.
+    async fn three_parked_circles() -> (TwoPartyCircle, Vec<GroupId>) {
+        let mut tp = setup_drivable_two_party_circle().await;
+        let mut groups = vec![tp.mls_group_id.clone()];
+        for id in [[0x2c; 32], [0x2d; 32]] {
+            let invitee = MemberKeyPackage {
+                key_package_event: make_kp_event(&tp.bob, &tp.bob_keys, &tp.relays).await,
+                inbox_relays: tp.relays.clone(),
+                nip65_relays: vec![],
+                nip65_write_relays: vec![],
+            };
+            let (group, welcome) = founded_on_the_session(&tp.alice, &tp.relays, id, invitee).await;
+            tp.bob
+                .process_gift_wrapped_invitation(&tp.bob_keys, &welcome)
+                .await
+                .expect("bob holds the welcome");
+            tp.bob
+                .accept_invitation(&welcome.id)
+                .await
+                .expect("bob accepts it");
+            groups.push(group);
+        }
+        for group in &groups {
+            tp.mls_group_id = group.clone();
+            let commit = bob_self_update(&tp).await;
+            tp.alice.ingest_for_test(&commit).await.expect("taken in");
+        }
+        message_writes_fail(&tp, true);
+        for group in &groups {
+            tp.mls_group_id = group.clone();
+            fails_on(&tp, cgka_traits::ConvergencePassRetry::is_parked).await;
+        }
+        (tp, groups)
+    }
+
     /// The live session over Alice's manager, only started: no drive task, so
     /// a test runs each drive the task would ([`live_drive`]), its passes
     /// paced on a clock that stands still.
@@ -26231,12 +26328,166 @@ mod tests {
                 1_000
             }
         }
+        live_session_on(tp, Arc::new(Standing))
+    }
+
+    fn live_session_on(
+        tp: &TwoPartyCircle,
+        clock: Arc<dyn crate::relay::fanout::FanoutClock>,
+    ) -> crate::relay::live_sync::LiveSyncCore {
         crate::relay::live_sync::LiveSyncCore::new_local_with_driver_for_test(
             Arc::clone(&tp.alice),
-            crate::relay::live_sync::LiveDriver {
-                clock: Arc::new(Standing),
-            },
+            crate::relay::live_sync::LiveDriver { clock },
         )
+    }
+
+    /// A clock that stands still, and at whose reading the app's pause lands
+    /// once a pass has failed again: a drive reads it before each circle, so
+    /// that is right after the first one's advance.
+    struct PausesAfterOneAttempt {
+        alice: Arc<CircleManager>,
+        parked: Vec<(GroupId, cgka_traits::ConvergencePassRetry)>,
+        core: std::sync::OnceLock<Arc<crate::relay::live_sync::LiveSyncCore>>,
+        pause: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    }
+
+    impl crate::relay::fanout::FanoutClock for PausesAfterOneAttempt {
+        fn now_ms(&self) -> u64 {
+            let mut pause = self.pause.lock().unwrap();
+            let tried_again = || {
+                self.parked.iter().any(|(group, before)| {
+                    failed_pass_of(&self.alice, group)
+                        .is_some_and(|now| now.failed_attempts > before.failed_attempts)
+                })
+            };
+            if let Some(core) = self.core.get().filter(|_| pause.is_none() && tried_again()) {
+                let core = Arc::clone(core);
+                let mut landing: futures::future::BoxFuture<'static, ()> =
+                    Box::pin(tokio::task::unconstrained(async move {
+                        core.pause_subscriptions().await.expect("paused");
+                    }));
+                // Its first step ends the foreground; the rest waits for
+                // this drive, and the test awaits it.
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let _ = landing.as_mut().poll(&mut cx);
+                *pause = Some(landing);
+            }
+            1_000
+        }
+    }
+
+    /// A circle is offered its retry at its own turn: one the entry's drive
+    /// never came to, because the user left after the first, stays parked,
+    /// and the burst that follows attempts none of them. The next entry
+    /// offers each its one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_pass_whose_turn_never_came_waits_for_the_next_entry() {
+        use crate::relay::live_sync::Claim;
+        let (tp, groups) = three_parked_circles().await;
+        let passes = || {
+            groups
+                .iter()
+                .map(|group| failed_pass_of(&tp.alice, group).expect("a failed pass"))
+                .collect::<Vec<_>>()
+        };
+        let before = passes();
+        let clock = Arc::new(PausesAfterOneAttempt {
+            alice: Arc::clone(&tp.alice),
+            parked: groups.iter().cloned().zip(before.clone()).collect(),
+            core: std::sync::OnceLock::new(),
+            pause: std::sync::Mutex::new(None),
+        });
+        let core = Arc::new(live_session_on(&tp, Arc::clone(&clock) as _));
+        assert!(clock.core.set(Arc::clone(&core)).is_ok());
+
+        core.claim_foreground(Claim::Foreground).await;
+        live_drive(&core).await;
+        let pause = clock.pause.lock().unwrap().take();
+        pause
+            .expect("premise: the user left during the drive")
+            .await;
+
+        let left = passes();
+        assert!(left
+            .iter()
+            .all(cgka_traits::ConvergencePassRetry::is_parked));
+        assert_eq!(
+            before.iter().zip(&left).filter(|(b, l)| b != l).count(),
+            1,
+            "only the circle whose turn came was tried again"
+        );
+        // It is spent: no pause lands in what follows.
+        *clock.pause.lock().unwrap() = Some(Box::pin(std::future::ready(())));
+        burst_that_may_send(&core).await;
+        assert_eq!(passes(), left, "a background burst attempts none of them");
+
+        core.resume_after_background(Claim::Foreground)
+            .await
+            .expect("opened");
+        live_drive(&core).await;
+        for (left, now) in left.iter().zip(passes()) {
+            assert_eq!(now.failed_attempts, left.failed_attempts + 1);
+            assert!(now.is_parked());
+        }
+        let _ = core.stop().await;
+    }
+
+    /// Nothing un-parks a pass whose circle it will not advance, so no
+    /// background drive finds a retry to make: not a foreground drive when
+    /// the circle's leave has no route to go by, and neither that nor a
+    /// repair while the circle owes an unsent removal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_pass_whose_circle_is_not_advanced_stays_parked() {
+        use crate::nostr::mls::types::SendIntent;
+        use crate::relay::fanout::CircleRows as _;
+        use cgka_traits::storage::{
+            OutboundIntentStorage as _, OwnCommitBaseline, OwnCommitIntent,
+        };
+        let leaving = parked_pass().await;
+        let before = failed_pass(&leaving);
+        assert!(leaving
+            .alice
+            .host()
+            .notes()
+            .note(&leaving.mls_group_id, ChangeNote::RoutingCollision));
+        assert!(leaving
+            .alice
+            .mark_leave(&leaving.mls_group_id, 1, None)
+            .is_ok());
+
+        driven(&leaving.alice).await;
+        assert_eq!(failed_pass(&leaving), before);
+
+        let owing = parked_pass().await;
+        let before = failed_pass(&owing);
+        owing
+            .alice
+            .host()
+            .store()
+            .put_own_commit_intent(&OwnCommitIntent {
+                commit_id: cgka_traits::MessageId::new(vec![7; 32]),
+                group_id: owing.mls_group_id.clone(),
+                source_epoch: cgka_traits::EpochId(epoch_of(&owing.alice, &owing.mls_group_id)),
+                intent: SendIntent::RemoveMembers {
+                    group_id: owing.mls_group_id.clone(),
+                    members: vec![cgka_traits::MemberId::new(vec![9; 32])],
+                },
+                baseline: OwnCommitBaseline::None,
+                reinvite: None,
+                reissue_attempts: 0,
+                created_at_ms: 0,
+            })
+            .expect("the removal is owed");
+
+        driven(&owing.alice).await;
+        assert_eq!(failed_pass(&owing), before);
+        let asked = owing
+            .alice
+            .repair_epoch_rotation(&owing.mls_group_id, past_every_rotation_window())
+            .await
+            .expect("answered");
+        assert_eq!(asked, RepairOutcome::Deferred);
+        assert_eq!(failed_pass(&owing), before);
     }
 
     /// The session's drive task, once.
@@ -26402,10 +26653,7 @@ mod tests {
     async fn a_failed_pass_not_yet_parked_is_left_to_its_own_backoff() {
         let quiet = setup_drivable_two_party_circle().await;
         let mut d = quiet.alice.host().drive().await.expect("a hold");
-        assert!(!CircleManager::retry_parked_pass(
-            &mut d,
-            &quiet.mls_group_id
-        ));
+        assert!(!d.retry_parked_pass(&quiet.mls_group_id));
         drop(d);
 
         let tp = failing_pass(|failed| failed.failed_attempts == 8).await;
@@ -26414,7 +26662,7 @@ mod tests {
 
         // What each site makes its advance on: no retry, no advance.
         let mut d = tp.alice.host().drive().await.expect("a hold");
-        assert!(!CircleManager::retry_parked_pass(&mut d, &tp.mls_group_id));
+        assert!(!d.retry_parked_pass(&tp.mls_group_id));
         drop(d);
         driven(&tp.alice).await;
         assert_eq!(failed_pass(&tp), before);
