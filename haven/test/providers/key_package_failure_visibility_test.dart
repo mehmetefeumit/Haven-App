@@ -104,9 +104,9 @@ KpMaintenanceOutcomeFfi _republishAckedBy(int relaysAcked) {
   );
 }
 
-/// A tick that produced no evidence at all: `decide_kp_maintenance` fails
-/// closed on an empty responder set, so the FFI reports `alreadyHealthy` with
-/// every observation counter at zero.
+/// A tick that produced no evidence at all: `KpMaintenanceOutcome::of_tick`
+/// saw nothing replaced, acknowledged or seeded, so the FFI reports
+/// `alreadyHealthy` with every observation counter at zero.
 ///
 /// [relaysTargeted] is the ONE field that separates "the account has no
 /// `KeyPackage` relays configured" (`0`) from "every configured relay was
@@ -244,7 +244,7 @@ void main() {
   group('a tick that reached no relay at all', () {
     test('brings the next attempt forward too', () {
       fakeAsync((async) {
-        // `decide_kp_maintenance` fails closed with no responders and the FFI
+        // With no responders and nothing sent, `KpMaintenanceOutcome::of_tick`
         // reports `alreadyHealthy` — the literal wording of "nothing to do".
         // Nothing was verified, so the loop must come back sooner, not later.
         //

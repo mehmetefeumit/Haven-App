@@ -250,9 +250,9 @@ void main() {
 
   group('classifyKeyPackageMaintenance — nothing was probed', () {
     test('alreadyHealthy with no responder is a failure, not health', () {
-      // `decide_kp_maintenance` fails closed on an empty responder set and
-      // returns NoOp, which the FFI reports as `alreadyHealthy`. Correct as a
-      // decision ("do not republish on no evidence"); wrong as a verdict.
+      // `KpMaintenanceOutcome::of_tick` reports `alreadyHealthy` whenever the
+      // tick replaced nothing, no relay took anything and no slot was seeded.
+      // Correct as a report of what was done; wrong as a verdict.
       // Relays WERE configured here (`relaysTargeted: 2`) and simply did not
       // answer — the transient half of the two zero-responder cases, and the
       // one this test is named for.

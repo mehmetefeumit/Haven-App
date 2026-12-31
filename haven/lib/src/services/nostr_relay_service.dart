@@ -149,14 +149,16 @@ RelayListCategoryResult mapRelayListCategory(RelayListCategoryOutcomeFfi c) {
 /// existed, every one of those ambiguities resolved to "healthy":
 ///
 /// - `alreadyHealthy` is also what the tick reports when it probed nothing.
-///   `decide_kp_maintenance` fails closed on an empty responder set ("we cannot
-///   confirm a drop, so do nothing"), which is right as a *decision* and wrong
-///   as a *verdict*: a tick that reached no relay confirmed no canonical
-///   either. Only `respondersProbed > 0` makes it health. The same shape is
-///   returned when the account has no `KeyPackage` relays configured at all —
-///   `relaysTargeted` is the only field that separates those two, and their
-///   remedies are opposite (retry the network vs. add a relay), so the split
-///   is made here rather than left to each caller.
+///   MDK decides whether the package is replaced; the core's
+///   `KpMaintenanceOutcome::of_tick` only reports the tick, as
+///   `alreadyHealthy` whenever it seeded no slot, replaced nothing and no
+///   relay took anything. That is no *verdict*: a tick that reached no relay
+///   confirmed no canonical either. Only `respondersProbed > 0` makes it
+///   health. The same shape is returned when the account has no `KeyPackage`
+///   relays configured at all — `relaysTargeted` is the only field that
+///   separates those two, and their remedies are opposite (retry the network
+///   vs. add a relay), so the split is made here rather than left to each
+///   caller.
 /// - `republishedStableD` / `rotatedExpiringMaterial` name the branch, not the
 ///   answer: `relaysHealed` says whether a relay took the package.
 /// - `expiredInitKeyPurged` is true on every tick while the last package a
