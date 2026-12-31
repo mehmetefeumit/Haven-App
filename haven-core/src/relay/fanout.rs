@@ -2540,14 +2540,7 @@ impl Publishing<'_> {
             }
             let was_owed = owed.contains(group);
             let parked = gate.in_front() && d.convergence_pass_parked(group).unwrap_or(false);
-            let due = was_owed
-                || parked
-                || Self::retry_after_ms(d, group) == Some(0)
-                || d.local(Some(group), |rt| rt.leave_redrive_owed(group))
-                    .unwrap_or(false)
-                || (gate.mode() == Some(DriveMode::Full)
-                    && d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
-                        .unwrap_or(false));
+            let due = was_owed || parked || self.advance_due(d, group);
             owed.retain(|other| other != group);
             if !due {
                 continue;
@@ -2624,6 +2617,18 @@ impl Publishing<'_> {
             cut_short,
             clock_rejected: gate.take_tally().clock,
         }
+    }
+
+    /// Whether MDK has something due for `group`: a stored fanout whose relay
+    /// is due, a leave owed another drive, or, in a hold that may make
+    /// changes, one it holds queued.
+    fn advance_due(&self, d: &mut Drive<'_>, group: &GroupId) -> bool {
+        Self::retry_after_ms(d, group) == Some(0)
+            || d.local(Some(group), |rt| rt.leave_redrive_owed(group))
+                .unwrap_or(false)
+            || (self.host.gate().mode() == Some(DriveMode::Full)
+                && d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or(false))
     }
 
     /// Withdraws each Welcome MDK still owes that is no longer wanted
