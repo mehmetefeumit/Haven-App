@@ -482,7 +482,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{Yaklaşık 1 saattir güncelleme yok} other{Yaklaşık {count} saattir güncelleme yok}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{Yaklaşık 1 gündür güncelleme yok} other{Yaklaşık {count} gündür güncelleme yok}}",
   "sharingHealthRepairAction": "Onar",
-  "sharingHealthRepairSent": "Haven bu çevreyi onaracak, ama önce çevrede yapılan başka değişikliklerin gelmediği bir zamanı bekleyecek. Diğer üyelerin telefonları onarımı aldığında onlar da güncel duruma gelecek.",
+  "sharingHealthRepairScheduled": "Haven bu çevreyi onaracak, ama önce çevrede yapılan başka değişikliklerin gelmediği bir zamanı bekleyecek. Diğer üyelerin telefonları onarımı aldığında onlar da güncel duruma gelecek.",
   "sharingHealthRepairNothingToDo": "Şu anda onarılacak bir şey yok. Haven denemeye devam edecek.",
   "sharingHealthRepairUnresolvedAnnouncement": "Konum paylaşımı hâlâ çalışmıyor.",
   "sharingHealthResumedAnnouncement": "Konum paylaşımı yeniden çalışıyor.",

@@ -2203,7 +2203,7 @@ class AppLocalizationsNe extends AppLocalizations {
   String get sharingHealthRepairAction => 'मिलाउनुहोस्';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'यो सर्कलका अरू कुनै परिवर्तन नआइरहेको बेला Haven ले यो सर्कल मिलाउनेछ। अरूका फोनले त्यो मिलाउने परिवर्तन पाएपछि, ती फोनमा पनि यो सर्कल अद्यावधिक हुनेछ।';
 
   @override

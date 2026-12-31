@@ -482,7 +482,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{Aucune mise à jour depuis environ {count} heure} many{Aucune mise à jour depuis environ {count} heures} other{Aucune mise à jour depuis environ {count} heures}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{Aucune mise à jour depuis environ {count} jour} many{Aucune mise à jour depuis environ {count} jours} other{Aucune mise à jour depuis environ {count} jours}}",
   "sharingHealthRepairAction": "Réparer",
-  "sharingHealthRepairSent": "Haven réparera ce cercle lorsque plus aucune autre modification du cercle n'arrivera. Les autres membres suivront lorsque leur téléphone aura reçu la réparation.",
+  "sharingHealthRepairScheduled": "Haven réparera ce cercle lorsque plus aucune autre modification du cercle n'arrivera. Les autres membres suivront lorsque leur téléphone aura reçu la réparation.",
   "sharingHealthRepairNothingToDo": "Rien à réparer pour le moment. Haven continuera d'essayer.",
   "sharingHealthRepairUnresolvedAnnouncement": "Le partage de position ne fonctionne toujours pas.",
   "sharingHealthResumedAnnouncement": "Le partage de position fonctionne à nouveau.",

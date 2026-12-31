@@ -535,7 +535,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, other{約{count}時間、更新なし}}",
   "sharingHealthNoUpdatesDays": "{count, plural, other{約{count}日間、更新なし}}",
   "sharingHealthRepairAction": "修復",
-  "sharingHealthRepairSent": "このサークルへのほかの変更が届き終わるのを待ってから、Haven がこのサークルを修復します。ほかのメンバーには、それぞれの端末が修復を受け取ってから反映されます。",
+  "sharingHealthRepairScheduled": "このサークルへのほかの変更が届き終わるのを待ってから、Haven がこのサークルを修復します。ほかのメンバーには、それぞれの端末が修復を受け取ってから反映されます。",
   "sharingHealthRepairNothingToDo": "今のところ修復は必要ありません。Haven が自動で試し続けます。",
   "sharingHealthRepairUnresolvedAnnouncement": "位置情報の共有はまだ復旧していません",
   "sharingHealthResumedAnnouncement": "位置情報の共有が復旧しました",

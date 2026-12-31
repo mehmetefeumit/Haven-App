@@ -14,6 +14,7 @@ import 'package:haven/src/pages/onboarding/onboarding_scaffold.dart';
 import 'package:haven/src/pages/settings/relay_settings_page.dart';
 import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
+import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/location_disclosure_provider.dart';
 import 'package:haven/src/providers/onboarding_provider.dart';
 import 'package:haven/src/providers/own_profile_provider.dart';
@@ -23,7 +24,10 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/storage_reset_notice_provider.dart';
 import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/identity_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/profile_service.dart';
+import 'package:haven/src/services/relay_service.dart'
+    show KeyPackageMaintenanceAwaitingForeground;
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/theme/theme.dart';
 import 'package:haven/src/utils/anonymous_name_generator.dart';
@@ -119,7 +123,8 @@ class CreateIdentityScreen extends ConsumerStatefulWidget {
       _CreateIdentityScreenState();
 }
 
-class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
+class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen>
+    with WidgetsBindingObserver {
   final _controller = TextEditingController();
   final _focusNode = FocusNode();
   bool _busy = false;
@@ -129,6 +134,12 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
 
   /// The reachability publish timed out or proved a failure: Retry is offered.
   bool _setupFailed = false;
+
+  /// What proved the failure was a relay refusing this phone's clock.
+  bool _clockRefused = false;
+
+  /// Ends the wait for the app to be in front again.
+  Completer<void>? _inFront;
 
   /// The storage-reset notice's answer was not saved, so nothing was
   /// published: Retry asks it again (its own snackbar says why).
@@ -157,6 +168,7 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // Pre-fill synchronously for the common fresh-install case so the field is
     // never briefly empty.
     _controller.text = generateAnonymousName();
@@ -171,7 +183,19 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _endInFrontWait();
+  }
+
+  void _endInFrontWait() {
+    _inFront?.complete();
+    _inFront = null;
+  }
+
+  @override
   void dispose() {
+    _endInFrontWait();
+    WidgetsBinding.instance.removeObserver(this);
     _restoreRetry?.cancel();
     _focusNode
       ..removeListener(_selectAllOnFirstFocus)
@@ -407,7 +431,9 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
     // lists and KeyPackage are where an inviter looks.
     setState(() => _finishing = true);
     final first = publish;
-    var ready = first != null && await _awaitReachable(first);
+    var (ready, clockRefused) = first == null
+        ? (false, false)
+        : await _awaitReachable(first);
     if (!mounted) return;
     // Held for a notice no launch flag announced (an answer whose save
     // failed earlier): answer it, then publish and wait once more.
@@ -419,7 +445,9 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
       await _startPublish(published);
       if (!mounted) return;
       final again = publish;
-      ready = again != null && await _awaitReachable(again);
+      (ready, clockRefused) = again == null
+          ? (false, false)
+          : await _awaitReachable(again);
       if (!mounted) return;
     }
     if (!ready) {
@@ -428,6 +456,7 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
         _finishing = false;
         _resetUnanswered = publish == null;
         _setupFailed = !_resetUnanswered;
+        _clockRefused = clockRefused;
       });
       return;
     }
@@ -468,17 +497,36 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   }
 
   /// Whether [publish] proved others can invite this account within
-  /// [CreateIdentityScreen.finishSetupTimeout]. A timeout leaves the publish
+  /// [CreateIdentityScreen.finishSetupTimeout], and whether what it met instead
+  /// was a relay refusing this phone's clock. A timeout leaves the publish
   /// running; a Retry supersedes it.
-  Future<bool> _awaitReachable(Future<void> publish) async {
-    try {
-      await publish.timeout(widget.finishSetupTimeout);
-    } on TimeoutException {
-      debugPrint('[Onboarding] finishing setup timed out');
-      return false;
+  ///
+  /// A publish the user left behind proved nothing: it runs again once the
+  /// app is back in front.
+  Future<(bool ready, bool clockRefused)> _awaitReachable(
+    Future<void> publish,
+  ) async {
+    var run = publish;
+    while (true) {
+      try {
+        await run.timeout(widget.finishSetupTimeout);
+      } on TimeoutException {
+        debugPrint('[Onboarding] finishing setup timed out');
+        return (false, false);
+      }
+      if (!mounted) return (false, false);
+      final reach = ref.read(ownReachabilityProvider);
+      if (reach.status == OwnReachability.ready) return (true, false);
+      if (ref.read(keyPackagePublisherProvider).valueOrNull
+          is! KeyPackageMaintenanceAwaitingForeground) {
+        return (false, reach.clockRefused);
+      }
+      if (!appIsResumed()) {
+        await (_inFront ??= Completer<void>()).future;
+        if (!mounted) return (false, false);
+      }
+      run = ref.read(ownReachabilityProvider.notifier).republish();
     }
-    if (!mounted) return false;
-    return ref.read(ownReachabilityProvider).status == OwnReachability.ready;
   }
 
   /// Resolves the display name to save + publish.
@@ -633,7 +681,9 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
                   const SizedBox(width: HavenSpacing.sm),
                   Expanded(
                     child: Text(
-                      l10n.onboardingFinishSetupError,
+                      _clockRefused
+                          ? l10n.onboardingFinishSetupClockError
+                          : l10n.onboardingFinishSetupError,
                       style: theme.textTheme.bodyMedium?.copyWith(
                         color: theme.colorScheme.error,
                       ),

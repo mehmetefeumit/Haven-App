@@ -114,6 +114,11 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
       l10n.invitationNeedsNewInviteError(inviter),
       error: true,
     );
+    final ownChangeUnresolved = longMessageSnackBar(
+      context,
+      l10n.invitationOwnChangeUnresolvedError,
+      error: true,
+    );
     setState(() {
       _loadingAction = _LoadingAction.accepting;
     });
@@ -186,6 +191,10 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
       debugPrint('[Accept] invitation needs a new invite');
       messenger.showSnackBar(needsNewInvite);
       container.invalidate(pendingInvitationsProvider);
+    } on InvitationOwnChangeUnresolvedException catch (_) {
+      // The invitation is kept, so the card stays and can be pressed again.
+      debugPrint('[Accept] own change unresolved');
+      messenger.showSnackBar(ownChangeUnresolved);
     } on CircleRosterFullException catch (_) {
       // A refusal, not a failure: the generic message below tells the user to
       // try again, which can never work here. The held Welcome is untouched, so

@@ -535,7 +535,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{حدود {count} ساعت بدون به‌روزرسانی} other{حدود {count} ساعت بدون به‌روزرسانی}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{حدود {count} روز بدون به‌روزرسانی} other{حدود {count} روز بدون به‌روزرسانی}}",
   "sharingHealthRepairAction": "رفع مشکل",
-  "sharingHealthRepairSent": "وقتی دیگر هیچ تغییری برای این حلقه از راه نرسد، Haven مشکل حلقه را رفع خواهد کرد. دیگران وقتی هماهنگ می‌شوند که گوشی‌هایشان پیامِ رفع مشکل را دریافت کرده باشند.",
+  "sharingHealthRepairScheduled": "وقتی دیگر هیچ تغییری برای این حلقه از راه نرسد، Haven مشکل حلقه را رفع خواهد کرد. دیگران وقتی هماهنگ می‌شوند که گوشی‌هایشان پیامِ رفع مشکل را دریافت کرده باشند.",
   "sharingHealthRepairNothingToDo": "فعلاً چیزی برای رفع کردن نیست. Haven به تلاش ادامه می‌دهد.",
   "sharingHealthRepairUnresolvedAnnouncement": "اشتراک‌گذاری موقعیت مکانی هنوز کار نمی‌کند.",
   "sharingHealthResumedAnnouncement": "اشتراک‌گذاری موقعیت مکانی دوباره کار می‌کند.",

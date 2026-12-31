@@ -2222,7 +2222,7 @@ class AppLocalizationsDe extends AppLocalizations {
   String get sharingHealthRepairAction => 'Reparieren';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'Haven wird diesen Kreis reparieren, sobald keine weiteren Änderungen an ihm mehr eintreffen. Die anderen Mitglieder ziehen nach, sobald ihre Telefone die Reparatur empfangen haben.';
 
   @override

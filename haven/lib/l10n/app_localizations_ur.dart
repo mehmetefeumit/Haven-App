@@ -2191,7 +2191,7 @@ class AppLocalizationsUr extends AppLocalizations {
   String get sharingHealthRepairAction => 'ٹھیک کریں';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'جب اس حلقے میں کوئی اور تبدیلی نہ آ رہی ہو، تب Haven اسے ٹھیک کرے گا۔ دوسرے اُس وقت ہم آہنگ ہوں گے جب اُن کے فون حلقہ ٹھیک کرنے کی یہ تبدیلی وصول کر لیں گے۔';
 
   @override

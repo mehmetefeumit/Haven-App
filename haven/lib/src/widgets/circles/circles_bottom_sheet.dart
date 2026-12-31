@@ -1222,17 +1222,13 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
       final forgetLeft = ref.read(forgetLeftCirclesProvider);
       final sharingHealth = ref.read(sharingHealthProvider.notifier);
       final scheduler = ref.read(maintenanceSchedulerProvider.notifier);
-      // Read again after the dialog: the circle can have ended while it was
-      // open, and only a disbanded circle is left by deleting it here.
       final leaving = _liveCircle();
       final key = sharingCircleKey(leaving);
-      // A disbanded circle has no member to tell: only this device's copy
-      // goes, and the leave is over when that returns.
-      final delivery = leaving.isDisbanded
-          ? await circleService
-                .leaveDisbandedCircle(mlsGroupId: leaving.mlsGroupId)
-                .then((_) => LeaveDelivery.left)
-          : await circleService.leaveCircle(mlsGroupId: leaving.mlsGroupId);
+      // Whatever the circle has become since the dialog opened: the core
+      // decides how it is left, a disbanded one included.
+      final delivery = await circleService.leaveCircle(
+        mlsGroupId: leaving.mlsGroupId,
+      );
       switch (delivery) {
         case LeaveDelivery.notMade:
           throw const CircleServiceException('Failed to leave circle');

@@ -2247,7 +2247,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get sharingHealthRepairAction => 'Исправить';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'Haven исправит этот круг, когда другие изменения в нём перестанут поступать. Остальные участники подхватят исправление, когда его получат их телефоны.';
 
   @override

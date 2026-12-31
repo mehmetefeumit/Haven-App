@@ -2182,7 +2182,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get sharingHealthRepairAction => 'Repair';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'Haven will repair this circle once no other changes to it are arriving. The others will catch up when their phones have picked up the repair.';
 
   @override

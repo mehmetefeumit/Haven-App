@@ -482,7 +482,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{करिब १ घण्टादेखि कुनै अपडेट छैन} other{करिब {count} घण्टादेखि कुनै अपडेट छैन}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{करिब १ दिनदेखि कुनै अपडेट छैन} other{करिब {count} दिनदेखि कुनै अपडेट छैन}}",
   "sharingHealthRepairAction": "मिलाउनुहोस्",
-  "sharingHealthRepairSent": "यो सर्कलका अरू कुनै परिवर्तन नआइरहेको बेला Haven ले यो सर्कल मिलाउनेछ। अरूका फोनले त्यो मिलाउने परिवर्तन पाएपछि, ती फोनमा पनि यो सर्कल अद्यावधिक हुनेछ।",
+  "sharingHealthRepairScheduled": "यो सर्कलका अरू कुनै परिवर्तन नआइरहेको बेला Haven ले यो सर्कल मिलाउनेछ। अरूका फोनले त्यो मिलाउने परिवर्तन पाएपछि, ती फोनमा पनि यो सर्कल अद्यावधिक हुनेछ।",
   "sharingHealthRepairNothingToDo": "अहिले मिलाउनुपर्ने केही छैन। Haven ले प्रयास गरिरहनेछ।",
   "sharingHealthRepairUnresolvedAnnouncement": "स्थान साझेदारी अझै चलेको छैन।",
   "sharingHealthResumedAnnouncement": "स्थान साझेदारी फेरि चल्न थालेको छ।",

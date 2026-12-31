@@ -183,6 +183,12 @@ SharingHealthCopy? resolveSharingHealthCopy(
           none,
           body: l10n.sharingHealthBodyStalled,
         ),
+        // Another circle draws other relays; no retry changes these.
+        SharingPausedReason.relaysRequireAuth => copy(
+          l10n.sharingHealthTitleRelaysRequireAuth,
+          SharingHealthRemedy.recreate,
+          body: l10n.sharingHealthBodyRelaysRequireAuth,
+        ),
         // Decided in the change card or the member list, never by Repair.
         SharingPausedReason.removalUnmade => copy(
           l10n.sharingHealthTitleNotSending,
@@ -495,9 +501,9 @@ class _SharingHealthBannerState extends ConsumerState<SharingHealthBanner> {
     // as the verdict on the WHOLE tap.
     if (!isReceiveFault) return null;
     return switch (outcome) {
-      // Applied HERE. Every other member applies it when they next receive,
-      // so this must not say sharing is working again.
-      EpochRepairApplied() => l10n.sharingHealthRepairSent,
+      // Only scheduled: a later pass makes it, and every other member applies
+      // it when they next receive.
+      EpochRepairScheduled() => l10n.sharingHealthRepairScheduled,
       // The standing cause, which the core reads first, says whether the
       // circle is halted: the engine's refusal reads a store that did not
       // answer as halted, so it is no proof of its own, and a quarantined
@@ -512,9 +518,8 @@ class _SharingHealthBannerState extends ConsumerState<SharingHealthBanner> {
       EpochRepairSkipped(
         reason: SkipReasonFfi.rotatedRecently,
       ) => l10n.sharingHealthRepairNothingToDo,
-      // Queued, or awaiting its relays: the circle's standing cause says so.
+      // The circle's standing cause says why.
       EpochRepairDeferred() => null,
-      EpochRepairAwaitingRelays() => null,
       null => null,
     };
   }

@@ -535,7 +535,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{Нет обновлений уже примерно {count} час} few{Нет обновлений уже примерно {count} часа} many{Нет обновлений уже примерно {count} часов} other{Нет обновлений уже примерно {count} часа}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{Нет обновлений уже примерно {count} день} few{Нет обновлений уже примерно {count} дня} many{Нет обновлений уже примерно {count} дней} other{Нет обновлений уже примерно {count} дня}}",
   "sharingHealthRepairAction": "Исправить",
-  "sharingHealthRepairSent": "Haven исправит этот круг, когда другие изменения в нём перестанут поступать. Остальные участники подхватят исправление, когда его получат их телефоны.",
+  "sharingHealthRepairScheduled": "Haven исправит этот круг, когда другие изменения в нём перестанут поступать. Остальные участники подхватят исправление, когда его получат их телефоны.",
   "sharingHealthRepairNothingToDo": "Сейчас исправлять нечего. Haven продолжит попытки.",
   "sharingHealthRepairUnresolvedAnnouncement": "Обмен местоположением всё ещё не работает.",
   "sharingHealthResumedAnnouncement": "Обмен местоположением снова работает.",

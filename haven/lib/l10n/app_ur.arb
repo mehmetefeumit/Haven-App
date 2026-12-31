@@ -482,7 +482,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{تقریباً 1 گھنٹے سے کوئی اپ ڈیٹ نہیں} other{تقریباً {count} گھنٹے سے کوئی اپ ڈیٹ نہیں}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{تقریباً 1 دن سے کوئی اپ ڈیٹ نہیں} other{تقریباً {count} دن سے کوئی اپ ڈیٹ نہیں}}",
   "sharingHealthRepairAction": "ٹھیک کریں",
-  "sharingHealthRepairSent": "جب اس حلقے میں کوئی اور تبدیلی نہ آ رہی ہو، تب Haven اسے ٹھیک کرے گا۔ دوسرے اُس وقت ہم آہنگ ہوں گے جب اُن کے فون حلقہ ٹھیک کرنے کی یہ تبدیلی وصول کر لیں گے۔",
+  "sharingHealthRepairScheduled": "جب اس حلقے میں کوئی اور تبدیلی نہ آ رہی ہو، تب Haven اسے ٹھیک کرے گا۔ دوسرے اُس وقت ہم آہنگ ہوں گے جب اُن کے فون حلقہ ٹھیک کرنے کی یہ تبدیلی وصول کر لیں گے۔",
   "sharingHealthRepairNothingToDo": "ابھی ٹھیک کرنے کو کچھ نہیں ہے۔ Haven خود کوشش کرتا رہے گا۔",
   "sharingHealthRepairUnresolvedAnnouncement": "مقام کی شیئرنگ اب بھی کام نہیں کر رہی۔",
   "sharingHealthResumedAnnouncement": "مقام کی شیئرنگ پھر سے کام کر رہی ہے۔",

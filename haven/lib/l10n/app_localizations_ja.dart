@@ -2107,7 +2107,7 @@ class AppLocalizationsJa extends AppLocalizations {
   String get sharingHealthRepairAction => '修復';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'このサークルへのほかの変更が届き終わるのを待ってから、Haven がこのサークルを修復します。ほかのメンバーには、それぞれの端末が修復を受け取ってから反映されます。';
 
   @override

@@ -2193,7 +2193,7 @@ class AppLocalizationsTr extends AppLocalizations {
   String get sharingHealthRepairAction => 'Onar';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'Haven bu çevreyi onaracak, ama önce çevrede yapılan başka değişikliklerin gelmediği bir zamanı bekleyecek. Diğer üyelerin telefonları onarımı aldığında onlar da güncel duruma gelecek.';
 
   @override

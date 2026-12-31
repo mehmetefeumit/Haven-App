@@ -2251,7 +2251,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get sharingHealthRepairAction => 'Reparar';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'Haven reparará este círculo cuando no esté llegando ningún otro cambio del círculo. Los demás se pondrán al día cuando sus teléfonos hayan recibido la reparación.';
 
   @override

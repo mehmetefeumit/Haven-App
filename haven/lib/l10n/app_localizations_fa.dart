@@ -2187,7 +2187,7 @@ class AppLocalizationsFa extends AppLocalizations {
   String get sharingHealthRepairAction => 'رفع مشکل';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'وقتی دیگر هیچ تغییری برای این حلقه از راه نرسد، Haven مشکل حلقه را رفع خواهد کرد. دیگران وقتی هماهنگ می‌شوند که گوشی‌هایشان پیامِ رفع مشکل را دریافت کرده باشند.';
 
   @override

@@ -2193,7 +2193,7 @@ class AppLocalizationsHi extends AppLocalizations {
   String get sharingHealthRepairAction => 'ठीक करें';
 
   @override
-  String get sharingHealthRepairSent =>
+  String get sharingHealthRepairScheduled =>
       'Haven इस सर्कल को तब ठीक करेगा, जब इसमें कोई और बदलाव न आ रहा हो। जब ठीक करने वाला यह बदलाव दूसरों के फ़ोन को मिल जाएगा, तब वे भी तालमेल में आ जाएँगे।';
 
   @override

@@ -43,6 +43,7 @@ String? changeNoteSentence(ChangeNoteFfi note, AppLocalizations l10n) =>
       ChangeNoteFfi.changeWithdrawn => l10n.changeNoteChangeWithdrawn,
       ChangeNoteFfi.welcomeOwed => l10n.changeNoteWelcomeOwed,
       ChangeNoteFfi.circleFull => l10n.changeNoteCircleFull,
+      ChangeNoteFfi.welcomeTooLarge => l10n.changeNoteWelcomeTooLarge,
       ChangeNoteFfi.unreadChange ||
       ChangeNoteFfi.unreadLocation ||
       ChangeNoteFfi.awaitsForeground ||
@@ -92,6 +93,11 @@ class _ChangeNoticeCardState extends ConsumerState<ChangeNoticeCard> {
   @override
   void didUpdateWidget(ChangeNoticeCard oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!listEquals(oldWidget.circle.mlsGroupId, widget.circle.mlsGroupId)) {
+      // Another circle's notice is nothing to show or acknowledge here.
+      _release();
+      _notes = const [];
+    }
     // A removal made since, or the circle's state moving, changes what is
     // true to show: read the notice again.
     if (!listEquals(oldWidget.circle.mlsGroupId, widget.circle.mlsGroupId) ||
@@ -114,8 +120,9 @@ class _ChangeNoticeCardState extends ConsumerState<ChangeNoticeCard> {
     if (pending != null && !pending.isCompleted) pending.complete(false);
   }
 
+  /// Reads the notice again. What is on screen stays, and can be
+  /// acknowledged, until the read answers: it can wait behind a drive.
   void _start() {
-    _release();
     final generation = ++_generation;
     unawaited(_run(generation));
   }
@@ -131,16 +138,21 @@ class _ChangeNoticeCardState extends ConsumerState<ChangeNoticeCard> {
     } on Object catch (e) {
       debugPrint('[Notice] show failed: ${e.runtimeType}');
     }
-    if (!mounted || generation != _generation) return;
-    if (_shownGeneration != generation && _notes.isNotEmpty) {
+    if (!mounted) return;
+    if (_acknowledged) {
+      _acknowledged = false;
+      ref.invalidate(circleNoticeProvider(sharingCircleKey(widget.circle)));
+      // Read once more: a note written since shows, and what still stands (an
+      // information line) stays on screen. It also overtakes a read begun
+      // before the acknowledgement, which would show the notice again.
+      _start();
+      return;
+    }
+    if (generation != _generation || _shownGeneration == generation) return;
+    if (_notes.isNotEmpty) {
+      _release();
       setState(() => _notes = const []);
     }
-    if (!_acknowledged) return;
-    _acknowledged = false;
-    ref.invalidate(circleNoticeProvider(sharingCircleKey(widget.circle)));
-    // Read once more: a note written since shows, and what still stands (an
-    // information line) stays on screen.
-    _start();
   }
 
   Future<bool> _show(int generation, List<ChangeNoteFfi> notes) async {
@@ -163,6 +175,7 @@ class _ChangeNoticeCardState extends ConsumerState<ChangeNoticeCard> {
     // Nothing to acknowledge: a notice of levels alone shows no card, bar an
     // information line, and is never offered a Dismiss that drops nothing.
     final pending = told.isEmpty ? null : Completer<bool>();
+    _release();
     setState(() {
       _notes = notes;
       _kept = kept;

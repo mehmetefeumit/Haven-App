@@ -2447,10 +2447,10 @@
   },
   "sharingHealthRepairAction": "Repair",
   "@sharingHealthRepairAction": {
-    "description": "Label of the single remedy button on the sharing-health map banner. Keep it short — it sits on one line inside the banner, next to a spinner while it runs. Prefer an imperative verb where the locale forms button labels that way; languages that label buttons with a verbal noun (Japanese 修復, Arabic إصلاح) should use their own convention rather than forcing an imperative. The word must be the same one that appears in sharingHealthRepairSent."
+    "description": "Label of the single remedy button on the sharing-health map banner. Keep it short — it sits on one line inside the banner, next to a spinner while it runs. Prefer an imperative verb where the locale forms button labels that way; languages that label buttons with a verbal noun (Japanese 修復, Arabic إصلاح) should use their own convention rather than forcing an imperative. The word must be the same one that appears in sharingHealthRepairScheduled."
   },
-  "sharingHealthRepairSent": "Haven will repair this circle once no other changes to it are arriving. The others will catch up when their phones have picked up the repair.",
-  "@sharingHealthRepairSent": {
+  "sharingHealthRepairScheduled": "Haven will repair this circle once no other changes to it are arriving. The others will catch up when their phones have picked up the repair.",
+  "@sharingHealthRepairScheduled": {
     "description": "Shown in the sharing status card AND spoken by the screen reader (folded into its live label), Circle details, right after the user presses sharingHealthRepairAction. Nothing has been sent yet: the phone makes the repair, a key update for itself, once no change to the circle has arrived for about a minute, so never say it was sent or made. 'Changes' are to the circle itself (members, relays, keys), not locations or messages. Every other member applies the repair only when they next RECEIVE it, minutes later or longer if a phone is asleep. Must not promise instant recovery — do not translate as 'fixed' or 'sharing restored'. Promise nothing about what was sent before, and never 'secure again', 'locked out' or anything implying past traffic becomes unreadable to anyone. 'Repair' must match sharingHealthRepairAction."
   },
   "sharingHealthRepairNothingToDo": "Nothing to repair right now. Haven will keep trying.",

@@ -535,7 +535,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, one{Sem atualizações há cerca de 1 hora} many{Sem atualizações há cerca de {count} de horas} other{Sem atualizações há cerca de {count} horas}}",
   "sharingHealthNoUpdatesDays": "{count, plural, one{Sem atualizações há cerca de 1 dia} many{Sem atualizações há cerca de {count} de dias} other{Sem atualizações há cerca de {count} dias}}",
   "sharingHealthRepairAction": "Corrigir",
-  "sharingHealthRepairSent": "O Haven vai corrigir este círculo quando não estiver chegando nenhuma outra alteração no círculo. Os outros vão se atualizar quando os telefones deles tiverem recebido a correção.",
+  "sharingHealthRepairScheduled": "O Haven vai corrigir este círculo quando não estiver chegando nenhuma outra alteração no círculo. Os outros vão se atualizar quando os telefones deles tiverem recebido a correção.",
   "sharingHealthRepairNothingToDo": "Nada para corrigir por enquanto. O Haven vai continuar tentando.",
   "sharingHealthRepairUnresolvedAnnouncement": "O compartilhamento de localização ainda não está funcionando.",
   "sharingHealthResumedAnnouncement": "O compartilhamento de localização voltou a funcionar.",

@@ -3261,7 +3261,7 @@ abstract class AppLocalizations {
   /// **'{count, plural, =1{No updates for about 1 day} other{No updates for about {count} days}}'**
   String sharingHealthNoUpdatesDays(int count);
 
-  /// Label of the single remedy button on the sharing-health map banner. Keep it short — it sits on one line inside the banner, next to a spinner while it runs. Prefer an imperative verb where the locale forms button labels that way; languages that label buttons with a verbal noun (Japanese 修復, Arabic إصلاح) should use their own convention rather than forcing an imperative. The word must be the same one that appears in sharingHealthRepairSent.
+  /// Label of the single remedy button on the sharing-health map banner. Keep it short — it sits on one line inside the banner, next to a spinner while it runs. Prefer an imperative verb where the locale forms button labels that way; languages that label buttons with a verbal noun (Japanese 修復, Arabic إصلاح) should use their own convention rather than forcing an imperative. The word must be the same one that appears in sharingHealthRepairScheduled.
   ///
   /// In en, this message translates to:
   /// **'Repair'**
@@ -3271,7 +3271,7 @@ abstract class AppLocalizations {
   ///
   /// In en, this message translates to:
   /// **'Haven will repair this circle once no other changes to it are arriving. The others will catch up when their phones have picked up the repair.'**
-  String get sharingHealthRepairSent;
+  String get sharingHealthRepairScheduled;
 
   /// Shown in the sharing status card AND spoken (folded into its live label), Circle details. Displayed when the repair ran but the key-change step declined for a reason that will clear on its own — the circle changed too recently, it is busy, or it was already repaired recently. It exists so a tap is never SILENT. Must not sound like a failure and must not invite an immediate retry; the second sentence carries that. Keep it short: it is read aloud after the fault line.
   ///

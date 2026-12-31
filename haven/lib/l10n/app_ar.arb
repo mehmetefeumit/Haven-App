@@ -535,7 +535,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, zero{لا تحديثات منذ أقل من ساعة} one{لا تحديثات منذ نحو ساعة واحدة} two{لا تحديثات منذ نحو ساعتين} few{لا تحديثات منذ نحو {count} ساعات} many{لا تحديثات منذ نحو {count} ساعة} other{لا تحديثات منذ نحو {count} ساعة}}",
   "sharingHealthNoUpdatesDays": "{count, plural, zero{لا تحديثات منذ أقل من يوم} one{لا تحديثات منذ نحو يوم واحد} two{لا تحديثات منذ نحو يومين} few{لا تحديثات منذ نحو {count} أيام} many{لا تحديثات منذ نحو {count} يومًا} other{لا تحديثات منذ نحو {count} يوم}}",
   "sharingHealthRepairAction": "إصلاح",
-  "sharingHealthRepairSent": "سيُصلح Haven هذه الدائرة بعد أن ينتهي هذا الهاتف من استقبال أي تغييرات أخرى فيها. وسيلحق الآخرون بذلك بعد أن تستقبل هواتفهم الإصلاح.",
+  "sharingHealthRepairScheduled": "سيُصلح Haven هذه الدائرة بعد أن ينتهي هذا الهاتف من استقبال أي تغييرات أخرى فيها. وسيلحق الآخرون بذلك بعد أن تستقبل هواتفهم الإصلاح.",
   "sharingHealthRepairNothingToDo": "لا شيء يحتاج إلى إصلاح الآن. وسيواصل Haven المحاولة.",
   "sharingHealthRepairUnresolvedAnnouncement": "ما زالت مشاركة الموقع لا تعمل.",
   "sharingHealthResumedAnnouncement": "تعمل مشاركة الموقع من جديد.",

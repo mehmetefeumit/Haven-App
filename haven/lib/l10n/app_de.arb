@@ -482,7 +482,7 @@
   "sharingHealthNoUpdatesHours": "{count, plural, =1{Keine Aktualisierungen seit etwa 1 Stunde} other{Keine Aktualisierungen seit etwa {count} Stunden}}",
   "sharingHealthNoUpdatesDays": "{count, plural, =1{Keine Aktualisierungen seit etwa 1 Tag} other{Keine Aktualisierungen seit etwa {count} Tagen}}",
   "sharingHealthRepairAction": "Reparieren",
-  "sharingHealthRepairSent": "Haven wird diesen Kreis reparieren, sobald keine weiteren Änderungen an ihm mehr eintreffen. Die anderen Mitglieder ziehen nach, sobald ihre Telefone die Reparatur empfangen haben.",
+  "sharingHealthRepairScheduled": "Haven wird diesen Kreis reparieren, sobald keine weiteren Änderungen an ihm mehr eintreffen. Die anderen Mitglieder ziehen nach, sobald ihre Telefone die Reparatur empfangen haben.",
   "sharingHealthRepairNothingToDo": "Gerade gibt es nichts zu reparieren. Haven versucht es weiter.",
   "sharingHealthRepairUnresolvedAnnouncement": "Das Teilen von Standorten funktioniert weiterhin nicht.",
   "sharingHealthResumedAnnouncement": "Das Teilen von Standorten funktioniert wieder.",
