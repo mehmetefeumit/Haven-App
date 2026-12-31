@@ -17,6 +17,9 @@
 /// implementation is a no-op (Android background uses a foreground service,
 /// not CoreLocation sessions).
 ///
+/// Over the same channel iOS tells Dart that a background window is over, or
+/// that Always is gone ([registerIosBackgroundSendsEndHandler]).
+///
 /// The same channel also reports the settings that decide whether iOS starts
 /// Haven in the background, and when it last did ([IosBackgroundLaunchReader]),
 /// for the Diagnostic report and the location settings advisories.
@@ -26,6 +29,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 
 /// Which CoreLocation session objects the native handler currently holds.
 ///
@@ -117,6 +121,29 @@ IosBackgroundSessionService createIosBackgroundSessionService() {
   return Platform.isIOS
       ? const MethodChannelIosBackgroundSessionService()
       : const NoopIosBackgroundSessionService();
+}
+
+/// Registers what iOS's two end calls do: each moves [latch], and nothing
+/// else. Called from `main()`, before anything can drive in the background.
+void registerIosBackgroundSendsEndHandler(BackgroundSendsLatch latch) {
+  if (!Platform.isIOS) return;
+  MethodChannelIosBackgroundSessionService.channel.setMethodCallHandler(
+    (call) => handleIosBackgroundSendsEnd(call, latch),
+  );
+}
+
+/// The handler [registerIosBackgroundSendsEndHandler] installs.
+@visibleForTesting
+Future<void> handleIosBackgroundSendsEnd(
+  MethodCall call,
+  BackgroundSendsLatch latch,
+) async {
+  switch (call.method) {
+    case 'backgroundWindowEnded' || 'alwaysLost':
+      latch.endBackgroundSends();
+    default:
+      throw MissingPluginException();
+  }
 }
 
 /// [MethodChannel]-backed [IosBackgroundSessionService] talking to the native

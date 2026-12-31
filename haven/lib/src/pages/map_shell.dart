@@ -2092,6 +2092,7 @@ class _MapShellState extends ConsumerState<MapShell>
       publisher: scheduler,
       maintenance: ref.read(maintenanceSchedulerProvider.notifier),
       stagger: ref.read(locationPublishStaggerProvider),
+      gate: ref.read(backgroundSendsGateProvider),
       shutdownPublishPool: _shutdownPublishPool,
       // The burst awaits its OWN publishes by structure, but the pool is
       // not the burst's: the motion trigger, a leave's carry-on or a
@@ -3132,7 +3133,7 @@ class _MapShellState extends ConsumerState<MapShell>
     // `liveSyncEnabled == false` builds and would shadow the unified one.
   }
 
-  /// Runs a fork-safe, cursor-anchored receive-only catch-up sweep (M7).
+  /// Runs a fork-safe, cursor-anchored catch-up sweep (M7).
   ///
   /// Replaces the bare background location poll: a commit that arrives while
   /// backgrounded is applied SAFELY (the sweep gates every decrypt on the
@@ -3188,6 +3189,9 @@ class _MapShellState extends ConsumerState<MapShell>
     // foreground, so nothing else cancels a burst that started at the pause
     // instant and is still running 1-3 s later when the user comes back.
     _foregroundOwnsEngine = true;
+    // And what the flag cannot reach: a background call past its last read of
+    // it, waiting for the session, sends nothing new.
+    ref.read(relayServiceProvider).endBackgroundSends();
     // Take the publish ticks back from the burst coordinator. This one line is
     // the whole of "the foreground publishes directly": with no sink a tick is
     // published here and now, over the engine's own standing subscription,

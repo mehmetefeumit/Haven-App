@@ -75,6 +75,9 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   /// services from the `create*` factories and the real [Platform.isIOS]
   /// value.
   ///
+  /// [endBackgroundSends] is told of every end of the user's choice to share in
+  /// the background, once it is stored.
+  ///
   /// [seed] is the state until the load settles it: the stored consent
   /// ([storedBackgroundConsent]) on Android, where [backgroundSharingProvider]
   /// has the preferences `main()` loaded, and `false` everywhere else. Never
@@ -86,6 +89,7 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
     IosLocationAuthService? iosLocationAuth,
     IosBackgroundSessionService? iosBackgroundSession,
     bool? isIOS,
+    void Function()? endBackgroundSends,
     bool seed = false,
   }) : _ensurePermissions =
            ensurePermissions ?? BackgroundLocationManager.ensurePermissions,
@@ -94,6 +98,7 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
        _iosBackgroundSession =
            iosBackgroundSession ?? createIosBackgroundSessionService(),
        _isIOS = isIOS ?? Platform.isIOS,
+       _endBackgroundSends = endBackgroundSends ?? _nothing,
        super(seed) {
     unawaited(_load().whenComplete(_markLoaded));
     loaded = _loaded.future;
@@ -137,6 +142,22 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   /// Overridable in tests via the constructor parameter.
   final bool _isIOS;
 
+  static void _nothing() {}
+
+  /// Ends what a background call already under way may still send.
+  final void Function() _endBackgroundSends;
+
+  /// Stores the consent; false when the store did not take it.
+  Future<bool> _persist({required bool enabled}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return await prefs.setBool(kBackgroundSharingKey, enabled);
+    } on Object catch (e) {
+      debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
+      return false;
+    }
+  }
+
   Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -153,9 +174,9 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
       // The background publisher now refuses to publish without both
       // disclosures (`backgroundPublishDisclosureAccepted`). Left alone, those
       // users would keep a running foreground service and a notification
-      // reading "Haven is sending and receiving location information" while
-      // nothing was ever sent — with no UI signal and no way to recover short
-      // of guessing to toggle off and on again.
+      // reading "Haven is sending and receiving location and circle updates"
+      // while nothing was ever sent — with no UI signal and no way to recover
+      // short of guessing to toggle off and on again.
       //
       // Dropping the toggle to false makes the state visible and fixable: the
       // switch reflects reality, and re-enabling re-shows the disclosure and
@@ -168,7 +189,8 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
           'without an accepted background disclosure (pre-2026-06-07 state). '
           'Re-enable to see the disclosure.',
         );
-        await prefs.setBool(kBackgroundSharingKey, false);
+        await _persist(enabled: false);
+        _endBackgroundSends();
         state = false;
         // The native launch-time arm ran BEFORE this isolate existed and read
         // the stale `true` this reconcile just repudiated, so writing the
@@ -243,12 +265,8 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
         // Fatal: keep toggle OFF and persist false so a prior true from a
         // previous session doesn't survive to the next launch.
         state = false;
-        try {
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.setBool(kBackgroundSharingKey, false);
-        } on Object catch (e) {
-          debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
-        }
+        await _persist(enabled: false);
+        _endBackgroundSends();
         return result;
       }
       // EnsurePermissionsGranted or EnsurePermissionsBatteryOptDenied:
@@ -262,13 +280,9 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
       await BackgroundLocationManager.recordBatteryOptimizationDenied(
         denied: result is EnsurePermissionsBatteryOptDenied,
       );
+      final before = state;
       state = true;
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool(kBackgroundSharingKey, true);
-      } on Object catch (e) {
-        debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
-      }
+      if (!await _persist(enabled: true)) state = before;
       return result;
     }
 
@@ -298,24 +312,23 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
       // arm BEFORE the state flip — flipping state rebuilds the position
       // stream, and the session objects must be held before updates
       // (re)start (Apple's session-before-updates rule).
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool(kBackgroundSharingKey, true);
-      } on Object catch (e) {
-        debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
-      }
+      if (!await _persist(enabled: true)) return null;
       await _iosBackgroundSession.arm();
       state = true;
       return null;
     }
 
     // Disabling (or non-iOS enabling): unconditional.
+    final before = state;
     state = enabled;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(kBackgroundSharingKey, enabled);
-    } on Object catch (e) {
-      debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
+    final stored = await _persist(enabled: enabled);
+    // Before the return, and whether or not the store took it: a call still
+    // waiting for the session must not send under the choice just withdrawn.
+    if (!enabled) _endBackgroundSends();
+    if (!stored) {
+      // Every later wake reads the store, so the toggle shows what it holds.
+      state = before;
+      return null;
     }
 
     // C1 (M7-A): cancel all background scheduling when disabling.
@@ -378,6 +391,8 @@ final backgroundSharingProvider =
       return BackgroundSharingNotifier(
         iosLocationAuth: ref.read(iosLocationAuthServiceProvider),
         iosBackgroundSession: ref.read(iosBackgroundSessionServiceProvider),
+        endBackgroundSends: () =>
+            ref.read(relayServiceProvider).endBackgroundSends(),
         // Read now, from the cache the load reads a turn later.
         seed: launchPrefs != null && storedBackgroundConsent(launchPrefs),
       );
