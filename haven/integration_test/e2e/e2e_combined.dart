@@ -162,7 +162,7 @@ import 'package:haven/src/pages/circles/name_circle_page.dart';
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/invitation_poll_status_provider.dart'
     show
         InvitationPollOutcome,
@@ -203,9 +203,9 @@ import 'package:haven/src/services/live_sync_resubscriber.dart'
 import 'package:haven/src/services/location_sharing_service.dart'
     show
         LocationPublishDeferred,
-        LocationPublishInFlight,
         LocationPublishOutcome,
         LocationPublishSent,
+        LocationPublishStopped,
         MemberLocation;
 import 'package:haven/src/services/nostr_circle_service.dart'
     show NostrCircleService;
@@ -1432,11 +1432,11 @@ void main() {
       // scenario's app pumps the offset-0 aliceSeed identity and its
       // mount-time maintain tick publishes that pubkey's 30443 to this
       // same (un-reset) relay. Reusing the exact seed here would make
-      // this bootstrap ADOPT that stale on-relay slot (action=seededD,
-      // nothing published, relaysHealed=0) and throw — the KeyPackage
-      // private material belongs to the app instance, not this fresh
-      // dataDir. FE-2 only ever references fe2Alice.pubkeyHex
-      // dynamically, so the offset changes nothing it asserts.
+      // this bootstrap publish a SECOND package under the app's own pubkey,
+      // and an inviter could fetch either — the KeyPackage private material
+      // of the app's belongs to that instance, not this fresh dataDir.
+      // FE-2 only ever references fe2Alice.pubkeyHex dynamically, so the
+      // offset changes nothing it asserts.
       fe2Alice = await SyntheticUser.bootstrap(
         role: 'fe2_alice',
         seed: aliceSeed,
@@ -1507,24 +1507,15 @@ void main() {
           );
         }
 
-        final aliceSecret = await fe2Alice.user.getSecretBytes();
-        final DeliveredCircle creationResult;
-        try {
-          creationResult = await createCircleDelivered(
-            manager: fe2Alice.user.circleManager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: <MemberKeyPackageFfi>[daveKp],
-            name: 'FE-2 Circle',
-            circleType: 'location_sharing',
-            relays: const <String>[locationRelayUrl],
-            scenario: 'FE-2',
-          );
-        } finally {
-          for (var i = 0; i < aliceSecret.length; i++) {
-            aliceSecret[i] = 0;
-          }
-        }
+        final creationResult = await createCircleDelivered(
+          manager: fe2Alice.user.circleManager,
+          relayManager: relayManager,
+          members: <MemberKeyPackageFfi>[daveKp],
+          name: 'FE-2 Circle',
+          circleType: 'location_sharing',
+          relays: const <String>[locationRelayUrl],
+          scenario: 'FE-2',
+        );
 
         // FE-2's circle is a circle this run created, so C5.8 must know its id
         // too. Dave never accepts and no location is published into it, but the
@@ -1647,9 +1638,9 @@ void main() {
           reason:
               '[FE-2] the pending invitation must name Alice '
               '(${_pkHandle(fe2Alice.pubkeyHex)}) as the inviter; got '
-              '${_pkHandle(daveInvites.single.inviterPubkey)}. A mismatch means '
-              'the seal-author attribution regressed, and the accept screen '
-              'would attribute the invite to the wrong key.',
+              '${_pkHandle(daveInvites.single.inviterPubkey)}. A mismatch '
+              'means the seal-author attribution regressed, and the accept '
+              'screen would attribute the invite to the wrong key.',
         );
         // Symmetric "did not auto-accept" invariant: Dave's visible set must
         // be EMPTY. `getVisibleCircles` admits Accepted memberships only
@@ -2052,7 +2043,7 @@ void main() {
               await tester.pump(const Duration(milliseconds: 200));
               return switch (await appSends()) {
                 LocationPublishSent(acked: final acked) => acked,
-                LocationPublishDeferred() || LocationPublishInFlight() => false,
+                LocationPublishDeferred() || LocationPublishStopped() => false,
               };
             },
             satisfied: (acked) => acked,
@@ -2697,24 +2688,15 @@ void main() {
           // Bob (a SyntheticUser, no engine) creates a circle inviting Alice;
           // the resulting Welcome carries the NIP-59 back-dated (±48 h)
           // created_at the FFI stamps.
-          final bobSecret = await bob.user.getSecretBytes();
-          final DeliveredCircle creation;
-          try {
-            creation = await createCircleDelivered(
-              manager: bob.user.circleManager,
-              relayManager: relayManager,
-              identitySecretBytes: bobSecret,
-              members: <MemberKeyPackageFfi>[aliceKp],
-              name: 'M11 f Circle',
-              circleType: 'location_sharing',
-              relays: const <String>[locationRelayUrl],
-              scenario: 'M11:f',
-            );
-          } finally {
-            for (var i = 0; i < bobSecret.length; i++) {
-              bobSecret[i] = 0;
-            }
-          }
+          final creation = await createCircleDelivered(
+            manager: bob.user.circleManager,
+            relayManager: relayManager,
+            members: <MemberKeyPackageFfi>[aliceKp],
+            name: 'M11 f Circle',
+            circleType: 'location_sharing',
+            relays: const <String>[locationRelayUrl],
+            scenario: 'M11:f',
+          );
           // Bob is the creator here, but the id is the group's, not the
           // creator's — Alice joins this same group and the engine subscribes
           // to it, so its frames are in the journal C5.8 scans.
@@ -2858,17 +2840,17 @@ void main() {
           );
 
           // The missed location MUST carry a strictly-LATER `created_at` second
-          // than the pre-stop sanity location above. The member-location cache is
-          // timestamp-wins with a STRICT `isAfter`, one slot per sender
+          // than the pre-stop sanity location above. The member-location cache
+          // is timestamp-wins with a STRICT `isAfter`, one slot per sender
           // (location_sharing_service.dart ~605), so a missed location that
           // shares the sanity location's whole second is DISCARDED as not-newer
-          // and never surfaces — the scenario would then time out even though the
-          // engine redelivered it. Earlier runs incidentally spaced the two
+          // and never surfaces — the scenario would then time out even though
+          // the engine redelivered it. Earlier runs incidentally spaced the two
           // publishes apart because the engine `stop()` hung for ~25s; now that
           // stop() completes in ~1ms they would otherwise land in the SAME
-          // second. This short real-time gap restores the realistic spacing this
-          // scenario models (a peer whose position changes over time) and makes
-          // the redelivery assertion deterministic.
+          // second. This short real-time gap restores the realistic spacing
+          // this scenario models (a peer whose position changes over time) and
+          // makes the redelivery assertion deterministic.
           await Future<void>.delayed(const Duration(seconds: 2));
 
           // Bob publishes the "missed" location while Alice's engine is
@@ -3203,24 +3185,15 @@ void main() {
             m11Relay,
             _alicePubkeyHex(),
           );
-          final bobSecret = await bob.user.getSecretBytes();
-          final DeliveredCircle creation;
-          try {
-            creation = await createCircleDelivered(
-              manager: bob.user.circleManager,
-              relayManager: relayManager,
-              identitySecretBytes: bobSecret,
-              members: <MemberKeyPackageFfi>[aliceKp],
-              name: 'M11 g Circle',
-              circleType: 'location_sharing',
-              relays: const <String>[locationRelayUrl],
-              scenario: 'M11:g',
-            );
-          } finally {
-            for (var i = 0; i < bobSecret.length; i++) {
-              bobSecret[i] = 0;
-            }
-          }
+          final creation = await createCircleDelivered(
+            manager: bob.user.circleManager,
+            relayManager: relayManager,
+            members: <MemberKeyPackageFfi>[aliceKp],
+            name: 'M11 g Circle',
+            circleType: 'location_sharing',
+            relays: const <String>[locationRelayUrl],
+            scenario: 'M11:g',
+          );
           // Same reasoning as scenario f: a group Alice joins, so its id is a
           // value C5.8 has to be able to search for.
           await _announceMlsGroupId(
@@ -6768,33 +6741,22 @@ Future<CircleFfi> _m11AliceCreatesCircle({
 
   await settleLiveSession(tester, container);
 
-  // Create on Alice's production manager. Copy the secret into a buffer we own
-  // and zeroize it straight after (Security Rule 9); the identity service owns
-  // the original's lifetime.
-  final secret = Uint8List.fromList(
-    await container.read(identityNotifierProvider.notifier).getSecretBytes(),
-  );
+  // Create on Alice's production manager.
   // Publishes the Welcomes and requires every relay ack: an invitee whose
   // Welcome never landed never joins. See `createCircleDelivered`'s doc.
-  final DeliveredCircle result;
-  try {
-    result = await createCircleDelivered(
-      manager: manager,
-      relayManager: relayManager,
-      identitySecretBytes: secret,
-      members: members,
-      name: name,
-      circleType: 'location_sharing',
-      // The location relay, never the account's inbox relay: a circle's
-      // kind-445s belong on the location plane (C8 holds them there). The
-      // Welcomes go to each invitee's own inbox list, which every synthetic
-      // peer publishes at bootstrap.
-      relays: const <String>[locationRelayUrl],
-      scenario: 'M11',
-    );
-  } finally {
-    secret.fillRange(0, secret.length, 0);
-  }
+  final result = await createCircleDelivered(
+    manager: manager,
+    relayManager: relayManager,
+    members: members,
+    name: name,
+    circleType: 'location_sharing',
+    // The location relay, never the account's inbox relay: a circle's
+    // kind-445s belong on the location plane (C8 holds them there). The
+    // Welcomes go to each invitee's own inbox list, which every synthetic
+    // peer publishes at bootstrap.
+    relays: const <String>[locationRelayUrl],
+    scenario: 'M11',
+  );
 
   // Every M11 circle Alice creates funnels through here, so one announcement
   // at this point covers all of them — including the two the multi-circle
@@ -7178,21 +7140,15 @@ Future<({DeliveredCircle creation, String wrapId})> _invInviteAndOpen(
       );
     }
     final held = await _giftWrapIdSnapshot(relay, _alicePubkeyHex());
-    final bobSecret = await bob.user.getSecretBytes();
-    try {
-      creation = await createCircleDelivered(
-        manager: bob.user.circleManager,
-        relayManager: relayManager,
-        identitySecretBytes: bobSecret,
-        members: <MemberKeyPackageFfi>[aliceKp],
-        name: name,
-        circleType: 'location_sharing',
-        relays: const <String>[locationRelayUrl],
-        scenario: scenario,
-      );
-    } finally {
-      bobSecret.fillRange(0, bobSecret.length, 0);
-    }
+    creation = await createCircleDelivered(
+      manager: bob.user.circleManager,
+      relayManager: relayManager,
+      members: <MemberKeyPackageFfi>[aliceKp],
+      name: name,
+      circleType: 'location_sharing',
+      relays: const <String>[locationRelayUrl],
+      scenario: scenario,
+    );
     sent = (await _giftWrapIdSnapshot(
       relay,
       _alicePubkeyHex(),

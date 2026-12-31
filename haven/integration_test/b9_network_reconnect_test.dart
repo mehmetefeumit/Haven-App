@@ -204,7 +204,7 @@ import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/circles_provider.dart'
     show circlesProvider, selectedCircleIdProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/key_package_provider.dart'
     show keyPackagePublisherProvider;
 import 'package:haven/src/providers/live_sync_provider.dart'
@@ -228,7 +228,6 @@ import 'package:haven/src/rust/api.dart'
     show LocationPublishFfi, MemberKeyPackageFfi, RelayManagerFfi;
 import 'package:haven/src/services/circle_change_driver.dart'
     show CircleChangeDriver;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/network_change_reconnector.dart'
     show NetworkChangeReconnector;
@@ -761,25 +760,19 @@ void main() {
           peerKps.add(kp);
         }
         await settleLiveSession(tester, container);
-        creation = await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes both gift-wrapped Welcomes and requires every relay ack:
-          // an invitee whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: manager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: peerKps,
-            name: 'B9 Network Reconnect Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            // Synthetic peers advertise no inbox relays, so the admin's own
-            // relay is the Welcome-delivery fallback (production admin flow).
-            scenario: 'b9',
-          ),
+        // Publishes both gift-wrapped Welcomes and requires every relay ack:
+        // an invitee whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        creation = await createCircleDelivered(
+          manager: manager,
+          relayManager: relayManager,
+          members: peerKps,
+          name: 'B9 Network Reconnect Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          // Synthetic peers advertise no inbox relays, so the admin's own
+          // relay is the Welcome-delivery fallback (production admin flow).
+          scenario: 'b9',
         );
       } finally {
         await relayManager.shutdown();
@@ -1252,14 +1245,15 @@ void main() {
         // and prove nothing about waking a pool that went idle).
         try {
           // The production driver: seal, then its one send.
-          final driver =
-              container.read(relayServiceProvider) as CircleChangeDriver;
+          final relayService = container.read(relayServiceProvider);
+          final driver = relayService as CircleChangeDriver;
           final seal = await driver.sealLocation(
             circle: manager,
             mlsGroupId: creation.circle.mlsGroupId,
             latitude: _postLatitude,
             longitude: _postLongitude,
             foreground: true,
+            sendsEpoch: await relayService.backgroundSendsEpoch(),
           );
           final sealed = seal.sealed;
           if (sealed == null) {
@@ -1271,10 +1265,7 @@ void main() {
               'about the socket',
             );
           } else {
-            final answer = await driver.publishLocation(
-              circle: manager,
-              sealed: sealed,
-            );
+            final answer = await driver.publishLocation(sealed: sealed);
             if (answer != LocationPublishFfi.accepted) {
               debugPrint('$kPublishAfterIdleDeadMarker reason=unacked');
               failures.add(

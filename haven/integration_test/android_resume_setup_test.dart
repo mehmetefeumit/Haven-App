@@ -132,21 +132,15 @@ void main() {
           '[resume-setup] no KeyPackage found on the relay for the peer.',
         );
       }
-      final aliceSecret = await aliceIdentity.getSecretBytes();
-      try {
-        await createCircleDelivered(
-          manager: aliceManager,
-          relayManager: relayManager,
-          identitySecretBytes: aliceSecret,
-          members: <MemberKeyPackageFfi>[bobKp],
-          name: 'Resume Circle',
-          circleType: 'location_sharing',
-          relays: <String>[defaultStrfryUrl],
-          scenario: 'resume-setup',
-        );
-      } finally {
-        aliceSecret.fillRange(0, aliceSecret.length, 0);
-      }
+      await createCircleDelivered(
+        manager: aliceManager,
+        relayManager: relayManager,
+        members: <MemberKeyPackageFfi>[bobKp],
+        name: 'Resume Circle',
+        circleType: 'location_sharing',
+        relays: <String>[defaultStrfryUrl],
+        scenario: 'resume-setup',
+      );
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);
       expect(bobCircle.members.length, greaterThanOrEqualTo(2));
 

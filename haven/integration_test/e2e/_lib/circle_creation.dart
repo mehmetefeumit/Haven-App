@@ -80,7 +80,6 @@ class DeliveredCircle {
 Future<DeliveredCircle> createCircleDelivered({
   required CircleManagerFfi manager,
   required RelayManagerFfi relayManager,
-  required List<int> identitySecretBytes,
   required List<MemberKeyPackageFfi> members,
   required String name,
   required String circleType,
@@ -89,7 +88,6 @@ Future<DeliveredCircle> createCircleDelivered({
 }) async {
   final outcome = await relayManager.createCircleDriven(
     circle: manager,
-    identitySecretBytes: identitySecretBytes,
     members: members,
     name: name,
     circleType: circleType,
@@ -121,7 +119,6 @@ Future<DeliveredCircle> createCircleDelivered({
 Future<CircleCreationOutcomeFfi> createCircleOwingWelcomes({
   required CircleManagerFfi manager,
   required RelayManagerFfi relayManager,
-  required List<int> identitySecretBytes,
   required List<MemberKeyPackageFfi> members,
   required String name,
   required String circleType,
@@ -130,7 +127,6 @@ Future<CircleCreationOutcomeFfi> createCircleOwingWelcomes({
 }) async {
   final outcome = await relayManager.createCircleDriven(
     circle: manager,
-    identitySecretBytes: identitySecretBytes,
     members: members,
     name: name,
     circleType: circleType,

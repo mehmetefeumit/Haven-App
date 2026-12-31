@@ -55,6 +55,7 @@ import 'package:haven/src/utils/log_alias.dart' show magnitudeBucket;
 import 'package:haven/src/widgets/circles/circles_bottom_sheet.dart';
 import 'package:integration_test/integration_test.dart';
 
+import '../test/helpers/fake_background_sends.dart';
 import 'e2e/_lib/app_lifecycle.dart';
 import 'e2e/_lib/circle_creation.dart'
     show createCircleDelivered, joinDeliveredWelcome;
@@ -84,11 +85,12 @@ class _FixedDataDirectoryProvider implements DataDirectoryProvider {
 ///
 /// Read-side methods throw [UnimplementedError] — `removeMember` should
 /// not exercise them.
-class _RecordingRelayService implements RelayService {
+class _RecordingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -101,7 +103,7 @@ class _RecordingRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -382,7 +384,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobManager,
-          identitySecretBytes: bobSecretBytes,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobPubkeyHex,
@@ -404,7 +406,6 @@ void main() {
         final creation = await createCircleDelivered(
           manager: aliceManager,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecretBytes,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,
@@ -700,7 +701,6 @@ void main() {
       try {
         final aliceIdManager = await NostrIdentityManager.newInstance();
         await aliceIdManager.createIdentity();
-        final aliceSecretBytes = await aliceIdManager.getSecretBytes();
         final alicePubkeyHex = aliceIdManager.pubkeyHex();
 
         final bobIdManager = await NostrIdentityManager.newInstance();
@@ -718,9 +718,8 @@ void main() {
           relayService: relayRecorder,
           changeDriver: NostrRelayService(),
           dataDirectoryProvider: _FixedDataDirectoryProvider(aliceDir.path),
-          // The FFI getter, not a closure over `aliceSecretBytes`: the service
-          // scrubs the buffer the provider hands it, and this test reuses
-          // `aliceSecretBytes` for `createCircle` below.
+          // The FFI getter, not a closure over one buffer: the service scrubs
+          // the buffer the provider hands it.
           identitySecretBytesProvider: aliceIdManager.getSecretBytes,
         );
         await service.initialize();
@@ -737,7 +736,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobManager,
-          identitySecretBytes: bobSecretBytes,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobPubkeyHex,
@@ -748,7 +747,6 @@ void main() {
         await createCircleDelivered(
           manager: aliceManager,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecretBytes,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,

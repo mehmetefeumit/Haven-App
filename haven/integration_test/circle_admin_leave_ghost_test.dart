@@ -131,7 +131,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobCircle,
-          identitySecretBytes: bobSecret,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobPub.pubkeyHex,
@@ -150,7 +150,6 @@ void main() {
         final creation = await createCircleDelivered(
           manager: aliceCircle,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecret,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,

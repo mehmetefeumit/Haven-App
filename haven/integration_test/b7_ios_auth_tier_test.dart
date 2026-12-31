@@ -122,7 +122,7 @@ import 'package:haven/src/providers/background_location_provider.dart'
     show backgroundSharingProvider;
 import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
     show locationPublishSchedulerProvider;
 import 'package:haven/src/providers/onboarding_provider.dart'
@@ -142,7 +142,6 @@ import 'package:haven/src/providers/service_providers.dart'
         locationServiceProvider;
 import 'package:haven/src/rust/api.dart'
     show CircleManagerFfi, MemberKeyPackageFfi, RelayManagerFfi;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/ios_background_session_service.dart'
     show IosBackgroundSessionService, IosBackgroundSessionStatus;
 import 'package:haven/src/services/ios_location_auth_service.dart'
@@ -735,28 +734,20 @@ void main() {
             'KeyPackage was not found on the relay.',
           );
         }
-        // `withFreshSecret` owns the fetch → validate-32-bytes →
-        // scrub-in-`finally` contract (Security Rule 9).
         await settleLiveSession(tester, container);
-        creation = await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
-          // an invitee whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: aliceManager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: <MemberKeyPackageFfi>[bobKp],
-            name: 'B7 iOS Auth Tier Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            // Bob advertises no inbox relays, so the Welcome-delivery cascade
-            // needs the admin's own relay as a fallback.
-            scenario: 'b7',
-          ),
+        // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
+        // an invitee whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        creation = await createCircleDelivered(
+          manager: aliceManager,
+          relayManager: relayManager,
+          members: <MemberKeyPackageFfi>[bobKp],
+          name: 'B7 iOS Auth Tier Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          // Bob advertises no inbox relays, so the Welcome-delivery cascade
+          // needs the admin's own relay as a fallback.
+          scenario: 'b7',
         );
       } finally {
         await relayManager.shutdown();

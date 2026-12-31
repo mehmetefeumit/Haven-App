@@ -123,10 +123,9 @@ class SyntheticUser {
   /// [seedOffset] deterministically varies the trailing seed byte so
   /// callers that bootstrap several users from the SAME base seed onto a
   /// relay that is not reset between tests get a DISTINCT identity each
-  /// time. Reusing a pubkey on a still-populated relay makes the
-  /// maintenance tick ADOPT the earlier instance's on-relay 30443 slot
-  /// (action=seededD, nothing published) instead of publishing this
-  /// instance's KeyPackage — see the `relaysHealed` gate below.
+  /// time. Reusing a pubkey on a still-populated relay leaves two
+  /// KeyPackages under it, one of them with no key on this instance, and an
+  /// inviter may fetch either.
   ///
   /// Throws if the relay rejects an event (an indicator of a
   /// strfry misconfiguration or a malformed event).
@@ -183,23 +182,18 @@ class SyntheticUser {
       try {
         final outcome = await relayManager.maintainKeyPackage(
           circle: user.circleManager,
-          identitySecretBytes: secret,
+          foreground: true,
         );
         if (outcome.relaysHealed < 1) {
           // Test-runner diagnostic: name the usual culprit per action so a
           // CI log alone pinpoints the cause. `seededD` with zero heals
-          // means the relay ALREADY serves a canonical 30443 for this
-          // pubkey; the tick adopted that `d` slot and published nothing —
-          // but the on-relay KeyPackage belongs to an EARLIER bootstrap of
-          // the same seed (its MLS private key lives in that instance's
-          // disposed storage), so this instance is NOT discoverable.
+          // means the device was given its slot and no relay took the
+          // package made for it.
           final hint = switch (outcome.action) {
             KpMaintenanceActionFfi.seededD =>
-              ' Hint: action=seededD means a 30443 for this pubkey already '
-                  'exists on the relay — usually an earlier test in this '
-                  'process bootstrapped the SAME seed onto a relay that is '
-                  'not reset between tests. Pass a distinct seedOffset so '
-                  'each bootstrap owns its identity.',
+              ' Hint: action=seededD means the slot was chosen and no relay '
+                  'took the package: the relay refused it or stopped '
+                  'answering between the read and the publish.',
             // The "tracked slot served everywhere" reading needs an ALREADY
             // tracked `d`, which a fresh data dir does not have — so on a
             // fresh dir this outcome can only be the zero-responder branch.

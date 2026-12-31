@@ -117,7 +117,7 @@ import 'package:haven/main.dart';
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/location_sharing_provider.dart'
     show locationPublisherProvider;
 import 'package:haven/src/providers/onboarding_provider.dart'
@@ -131,7 +131,6 @@ import 'package:haven/src/providers/service_providers.dart'
     show circleServiceProvider, locationServiceProvider;
 import 'package:haven/src/rust/api.dart'
     show MemberKeyPackageFfi, RelayManagerFfi;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/geolocator_location_service.dart'
     show GeolocatorLocationService;
 import 'package:haven/src/services/location_service.dart'
@@ -423,23 +422,17 @@ void main() {
           );
         }
         await settleLiveSession(tester, container);
-        await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes Bob's Welcome and requires every relay ack: an invitee
-          // whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: aliceManager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: <MemberKeyPackageFfi>[bobKp],
-            name: 'B3 Real GPS Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            scenario: 'b3',
-          ),
+        // Publishes Bob's Welcome and requires every relay ack: an invitee
+        // whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        await createCircleDelivered(
+          manager: aliceManager,
+          relayManager: relayManager,
+          members: <MemberKeyPackageFfi>[bobKp],
+          name: 'B3 Real GPS Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          scenario: 'b3',
         );
       } finally {
         await relayManager.shutdown();

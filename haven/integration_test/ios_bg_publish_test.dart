@@ -296,7 +296,7 @@ import 'package:haven/src/providers/background_location_provider.dart'
 import 'package:haven/src/providers/circles_provider.dart'
     show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/live_sync_provider.dart'
     show liveSyncEnabled;
 import 'package:haven/src/providers/location_provider.dart'
@@ -328,7 +328,6 @@ import 'package:haven/src/services/background_burst_coordinator.dart'
     show burstBound;
 import 'package:haven/src/services/circle_service.dart'
     show Circle, CircleService, DecryptedLocation;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/geolocator_location_service.dart'
     show GeolocatorLocationService;
 import 'package:haven/src/services/ios_background_session_service.dart'
@@ -1353,28 +1352,20 @@ void main() {
             'KeyPackage was not found on the relay.',
           );
         }
-        // `withFreshSecret` owns the fetch → validate-32-bytes →
-        // scrub-in-`finally` contract (Security Rule 9).
         await settleLiveSession(tester, container);
-        creation = await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
-          // an invitee whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: aliceManager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: <MemberKeyPackageFfi>[bobKp],
-            name: 'iOS BG Publish Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            // Bob advertises no inbox relays, so the Welcome-delivery cascade
-            // needs the admin's own relay as a fallback.
-            scenario: 'bg-publish',
-          ),
+        // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
+        // an invitee whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        creation = await createCircleDelivered(
+          manager: aliceManager,
+          relayManager: relayManager,
+          members: <MemberKeyPackageFfi>[bobKp],
+          name: 'iOS BG Publish Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          // Bob advertises no inbox relays, so the Welcome-delivery cascade
+          // needs the admin's own relay as a fallback.
+          scenario: 'bg-publish',
         );
       } finally {
         await relayManager.shutdown();

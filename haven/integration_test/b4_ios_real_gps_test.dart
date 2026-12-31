@@ -117,7 +117,7 @@ import 'package:haven/main.dart';
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/location_sharing_provider.dart'
     show locationPublisherProvider;
 import 'package:haven/src/providers/onboarding_provider.dart'
@@ -135,7 +135,6 @@ import 'package:haven/src/rust/api.dart'
         CircleWithMembersFfi,
         MemberKeyPackageFfi,
         RelayManagerFfi;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/geolocator_location_service.dart'
     show GeolocatorLocationService;
 import 'package:haven/src/services/location_service.dart'
@@ -407,29 +406,21 @@ void main() {
               'KeyPackage was not found on the relay.',
             );
           }
-          // withFreshSecret owns the fetch -> validate-32-bytes ->
-          // scrub-in-finally contract (Security Rule 9).
           await settleLiveSession(tester, container);
-          creation = await withFreshSecret(
-            () => container
-                .read(identityNotifierProvider.notifier)
-                .getSecretBytes(),
-            // Publishes Bob's Welcome and requires every relay ack: an invitee
-            // whose Welcome never landed never joins. See
-            // `createCircleDelivered`'s doc.
-            (aliceSecret) => createCircleDelivered(
-              manager: aliceManager,
-              relayManager: relayManager,
-              identitySecretBytes: aliceSecret,
-              members: <MemberKeyPackageFfi>[bobKp],
-              name: 'B4 Real GPS Circle',
-              circleType: 'location_sharing',
-              relays: <String>[defaultStrfryUrl],
-              // Bob (a SyntheticUser) advertises no inbox relays, so the
-              // Welcome-delivery cascade needs the admin's own relay as a
-              // fallback (mirrors the production admin flow).
-              scenario: 'b4',
-            ),
+          // Publishes Bob's Welcome and requires every relay ack: an invitee
+          // whose Welcome never landed never joins. See
+          // `createCircleDelivered`'s doc.
+          creation = await createCircleDelivered(
+            manager: aliceManager,
+            relayManager: relayManager,
+            members: <MemberKeyPackageFfi>[bobKp],
+            name: 'B4 Real GPS Circle',
+            circleType: 'location_sharing',
+            relays: <String>[defaultStrfryUrl],
+            // Bob (a SyntheticUser) advertises no inbox relays, so the
+            // Welcome-delivery cascade needs the admin's own relay as a
+            // fallback (mirrors the production admin flow).
+            scenario: 'b4',
           );
         } finally {
           await relayManager.shutdown();

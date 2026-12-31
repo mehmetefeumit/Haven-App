@@ -357,7 +357,7 @@ void main() {
           final relayMgr = await RelayManagerFfi.newInstance();
           final kpOutcome = await relayMgr.maintainKeyPackage(
             circle: manager,
-            identitySecretBytes: secretBytes,
+            foreground: true,
           );
           expect(
             kpOutcome.relayErrors,
@@ -694,7 +694,6 @@ void main() {
             final creation = await createCircleDelivered(
               manager: aliceManager,
               relayManager: relayMgrForKp,
-              identitySecretBytes: secretBytes,
               members: [
                 MemberKeyPackageFfi(
                   keyPackageJson: bobKpJson!,
@@ -933,11 +932,10 @@ void main() {
       try {
         // Distinct Bob identity (seedOffset) so this circle's
         // nostrGroupId differs from the one in FFI-445-POS, making the R2
-        // negative-control filter unambiguous — AND so the maintenance
-        // tick actually publishes: FFI-445-POS already put the base-seed
-        // Bob's 30443 on R1, and reusing that pubkey would make this
-        // bootstrap ADOPT the stale slot (action=seededD, nothing
-        // published) instead of publishing bob_neg's own KeyPackage.
+        // negative-control filter unambiguous — AND so the
+        // package Alice fetches is bob_neg's own: FFI-445-POS already put
+        // the base-seed Bob's 30443 on R1, and reusing that pubkey would
+        // leave two packages under it, one with no key on this device.
         // Bootstrapping publishes it via `maintainKeyPackage` (Dark
         // Matter's ONE publish path), so Alice can fetch it from R1 below.
         final bob = await SyntheticUser.bootstrap(
@@ -962,7 +960,6 @@ void main() {
             final creation = await createCircleDelivered(
               manager: aliceManager,
               relayManager: relayMgrForKp,
-              identitySecretBytes: secretBytes,
               members: [
                 MemberKeyPackageFfi(
                   keyPackageJson: bobKpJson!,
@@ -1138,9 +1135,8 @@ void main() {
 
       try {
         // Distinct Bob identity (seedOffset 2 — base is FFI-445-POS,
-        // offset 1 is bob_neg) so the maintenance tick publishes this
-        // instance's KeyPackage instead of adopting a stale on-relay slot
-        // for a reused pubkey (action=seededD, nothing published).
+        // offset 1 is bob_neg) so the only KeyPackage under this pubkey is
+        // this instance's own.
         // Bootstrapping publishes it via `maintainKeyPackage` (Dark
         // Matter's ONE publish path), so Alice can fetch it from R1 below.
         final bob = await SyntheticUser.bootstrap(
@@ -1165,7 +1161,6 @@ void main() {
             final creation = await createCircleDelivered(
               manager: aliceManager,
               relayManager: relayMgrForKp,
-              identitySecretBytes: secretBytes,
               members: [
                 MemberKeyPackageFfi(
                   keyPackageJson: bobKpJson!,
@@ -1347,7 +1342,6 @@ void main() {
             final creation = await createCircleDelivered(
               manager: aliceManager,
               relayManager: relayMgr,
-              identitySecretBytes: secretBytes,
               members: [
                 MemberKeyPackageFfi(
                   keyPackageJson: bobKpJson!,

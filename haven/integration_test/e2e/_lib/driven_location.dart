@@ -13,14 +13,22 @@ import 'package:haven/src/rust/api.dart';
 
 /// A sealed location: what the driver sends, and the signed event it holds.
 class SealedForTest {
-  /// Pairs [sealed] with the event it carries.
-  const SealedForTest(this.sealed, this.eventJson);
+  /// Pairs [sealed] with the event it carries, `null` when it holds none.
+  const SealedForTest(this.sealed, this._eventJson);
 
   /// The handle `publishLocationDriven` sends.
   final SealedLocationFfi sealed;
 
-  /// The signed kind-445, as JSON.
-  final String eventJson;
+  final String? _eventJson;
+
+  /// The signed kind-445, as JSON. Fails the test when the send left none:
+  /// only a test that looks for the event needs one.
+  String get eventJson =>
+      _eventJson ??
+      fail(
+        'the sealed location holds no event: its send ended before it had '
+        'one, or this build has no debug assertions',
+      );
 
   /// The event's id.
   String get eventId =>
@@ -73,12 +81,18 @@ Future<SealedForTest> sealLocationForTest({
         mlsGroupId: mlsGroupId,
         location: fix,
         foreground: true,
+        sendsEpoch: relay.backgroundSendsEpoch(),
       );
     } finally {
       fix.dispose();
     }
     final sealed = seal.sealed;
-    if (sealed != null) return _sealedForTest(sealed);
+    if (sealed != null) {
+      return SealedForTest(
+        sealed,
+        sealedLocationEventJsonForTest(sealed: sealed),
+      );
+    }
     final held = seal.heldBy;
     // `nothing`: what deferred the send was resolved in the call, and the
     // next one is sealed.
@@ -114,18 +128,6 @@ Future<SealedForTest> sealLocationForTest({
   }
 }
 
-SealedForTest _sealedForTest(SealedLocationFfi sealed) {
-  final eventJson = sealedLocationEventJsonForTest(sealed: sealed);
-  expect(
-    eventJson,
-    isNotNull,
-    reason:
-        'the sealed-event accessor answers only in a build with debug '
-        'assertions',
-  );
-  return SealedForTest(sealed, eventJson!);
-}
-
 /// Seals a fix and sends it once to the relays its record names; fails the
 /// test unless a relay accepted it.
 Future<SealedForTest> publishLocationForTest({
@@ -142,10 +144,7 @@ Future<SealedForTest> publishLocationForTest({
     latitude: latitude,
     longitude: longitude,
   );
-  final answer = await relay.publishLocationDriven(
-    circle: circle,
-    sealed: sealed.sealed,
-  );
+  final answer = await relay.publishLocationDriven(sealed: sealed.sealed);
   expect(answer, LocationPublishFfi.accepted);
   return sealed;
 }

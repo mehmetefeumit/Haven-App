@@ -64,10 +64,7 @@ String? checkFastClockRejectionClassified(
     LocationPublishFfi.refused =>
       'the send answered `refused` with no device-clock classification: the '
           'refusal was read, and its timestamp blame dropped.',
-    LocationPublishFfi.expired ||
-    LocationPublishFfi.superseded ||
-    LocationPublishFfi.ended ||
-    LocationPublishFfi.inFlight =>
+    LocationPublishFfi.expired || LocationPublishFfi.ended =>
       'the sealed location was not sent (${publish.name}), so the lane '
           'cannot judge the classification of a refusal.',
   };

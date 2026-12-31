@@ -263,7 +263,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobManager,
-          identitySecretBytes: bobSecretBytes,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobIdManager.pubkeyHex(),
@@ -283,7 +283,6 @@ void main() {
         final creationResult = await createCircleDelivered(
           manager: aliceManager,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecretBytes,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,
@@ -723,7 +722,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobManager,
-          identitySecretBytes: bobSecretBytes,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobIdManager.pubkeyHex(),
@@ -741,7 +740,6 @@ void main() {
         final creation = await createCircleDelivered(
           manager: aliceManager,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecretBytes,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,

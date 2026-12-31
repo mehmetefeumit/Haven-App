@@ -173,28 +173,20 @@ void main() {
         );
       }
 
-      final aliceSecret = await aliceIdentity.getSecretBytes();
       // Publishes the Welcomes and requires every relay ack: an invitee whose
       // Welcome never landed never joins. See `createCircleDelivered`'s doc.
-      try {
-        await createCircleDelivered(
-          manager: aliceManager,
-          relayManager: relayManager,
-          identitySecretBytes: aliceSecret,
-          members: <MemberKeyPackageFfi>[bobKp],
-          name: 'M7 Catch-up Circle',
-          circleType: 'location_sharing',
-          relays: <String>[defaultStrfryUrl],
-          // Bob (a SyntheticUser) advertises no inbox relays, so the
-          // Welcome-delivery cascade needs the admin's own relay as a fallback
-          // (mirrors the production admin flow / the FE-2 scenario).
-          scenario: 'm7-setup',
-        );
-      } finally {
-        for (var i = 0; i < aliceSecret.length; i++) {
-          aliceSecret[i] = 0;
-        }
-      }
+      await createCircleDelivered(
+        manager: aliceManager,
+        relayManager: relayManager,
+        members: <MemberKeyPackageFfi>[bobKp],
+        name: 'M7 Catch-up Circle',
+        circleType: 'location_sharing',
+        relays: <String>[defaultStrfryUrl],
+        // Bob (a SyntheticUser) advertises no inbox relays, so the
+        // Welcome-delivery cascade needs the admin's own relay as a fallback
+        // (mirrors the production admin flow / the FE-2 scenario).
+        scenario: 'm7-setup',
+      );
 
       // Bob accepts (Welcome → MDK state) — now at the shared MLS epoch.
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);

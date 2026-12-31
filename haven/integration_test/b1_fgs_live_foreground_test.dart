@@ -294,7 +294,7 @@ import 'package:haven/src/providers/background_location_provider.dart'
     show backgroundSharingProvider;
 import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/onboarding_provider.dart'
     show
         OnboardingController,
@@ -308,7 +308,6 @@ import 'package:haven/src/rust/api.dart'
     show CircleManagerFfi, MemberKeyPackageFfi, RelayManagerFfi;
 import 'package:haven/src/services/background_location_manager.dart'
     show BackgroundLocationManager;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/nostr_circle_service.dart'
     show NostrCircleService;
 import 'package:haven/src/utils/log_alias.dart' show LogOrigin, relativeSecs;
@@ -682,32 +681,21 @@ void main() {
           );
         }
 
-        // `withFreshSecret` rather than a hand-rolled fetch/zero pair
-        // (Security Rule 9): it owns the fetch → validate-32-bytes →
-        // scrub-in-`finally` contract, and it is one of the two forms the
-        // repo's planned Rule-9 lint recognises, so this site stays
-        // compliant by construction instead of by inspection.
         await settleLiveSession(tester, container);
-        creation = await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
-          // an invitee whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: aliceManager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: <MemberKeyPackageFfi>[bobKp],
-            name: 'B1 FGS Publish Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            // Bob (a SyntheticUser) advertises no inbox relays, so the
-            // Welcome-delivery cascade needs the admin's own relay as a
-            // fallback (mirrors the production admin flow).
-            scenario: 'b1',
-          ),
+        // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
+        // an invitee whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        creation = await createCircleDelivered(
+          manager: aliceManager,
+          relayManager: relayManager,
+          members: <MemberKeyPackageFfi>[bobKp],
+          name: 'B1 FGS Publish Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          // Bob (a SyntheticUser) advertises no inbox relays, so the
+          // Welcome-delivery cascade needs the admin's own relay as a
+          // fallback (mirrors the production admin flow).
+          scenario: 'b1',
         );
       } finally {
         await relayManager.shutdown();

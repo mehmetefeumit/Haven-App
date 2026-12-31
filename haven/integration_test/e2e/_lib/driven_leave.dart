@@ -25,11 +25,7 @@ Future<void> proposeLeaveForTest({
 }) async {
   // Monotonic: the clock-skew lane moves the device's wall clock.
   final elapsed = Stopwatch()..start();
-  var leave = await relay.leaveDriven(
-    circle: circle,
-    mlsGroupId: mlsGroupId,
-    foreground: true,
-  );
+  var leave = await relay.leaveDriven(circle: circle, mlsGroupId: mlsGroupId);
   while (leave.status == LeaveStatusFfi.pending ||
       leave.status == LeaveStatusFfi.engineHeld) {
     final named = leave.retryAfterMs;

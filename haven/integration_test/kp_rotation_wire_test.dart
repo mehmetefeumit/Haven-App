@@ -792,7 +792,6 @@ void main() {
         }
 
         final DeliveredCircle creation;
-        final bobSecret = await bob.user.getSecretBytes();
         try {
           // Publishes Alice's Welcome and requires every relay ack: an invitee
           // whose Welcome never landed never joins. See
@@ -800,7 +799,6 @@ void main() {
           creation = await createCircleDelivered(
             manager: bob.user.circleManager,
             relayManager: relayManager,
-            identitySecretBytes: bobSecret,
             members: <MemberKeyPackageFfi>[rotatedKp],
             name: 'KPR Rotation Circle',
             circleType: 'location_sharing',
@@ -813,11 +811,6 @@ void main() {
           // rethrowing so the shell attributes it correctly.
           debugPrint(kWelcomeFailedMarker);
           rethrow;
-        } finally {
-          // Security Rule 9: minimise the Dart-side secret's lifetime.
-          for (var i = 0; i < bobSecret.length; i++) {
-            bobSecret[i] = 0;
-          }
         }
 
         final CircleWithMembersFfi aliceCircle;
@@ -877,13 +870,13 @@ void main() {
         //
         // Nothing about the relays changed since the heal: both serve the
         // tracked event, the material is days from its rotation point. The
-        // only new fact is that somebody used the package. `republishedStableD`
-        // alone would not prove a replacement — a heal reports the same
-        // action — so the verdict is read off the relay, as in phase 5: new
-        // material, in the same slot.
+        // only new fact is that somebody used the package. The action says a
+        // relay took a replacement; the verdict is read off the relay too, as
+        // in phase 5: new material, in the same slot.
         // -------------------------------------------------------------------
         final replacement = await _runMaintenance(alice, relayManager);
-        if (replacement.action != KpMaintenanceActionFfi.republishedStableD) {
+        if (replacement.action !=
+            KpMaintenanceActionFfi.rotatedExpiringMaterial) {
           debugPrint(
             '$kConsumptionIgnoredMarker reason=declined '
             'action=${replacement.action.name}',
@@ -987,25 +980,13 @@ void main() {
 }
 
 /// Runs the production KeyPackage maintenance tick for [user].
-///
-/// Re-fetches the identity secret per call and scrubs the Dart-side buffer in
-/// a `finally` (Security Rule 9) — the same posture `MaintenanceService` uses.
 Future<KpMaintenanceOutcomeFfi> _runMaintenance(
   SyntheticUser user,
   RelayManagerFfi relayManager,
-) async {
-  final secret = await user.user.getSecretBytes();
-  try {
-    return await relayManager.maintainKeyPackage(
-      circle: user.user.circleManager,
-      identitySecretBytes: secret,
-    );
-  } finally {
-    for (var i = 0; i < secret.length; i++) {
-      secret[i] = 0;
-    }
-  }
-}
+) => relayManager.maintainKeyPackage(
+  circle: user.user.circleManager,
+  foreground: true,
+);
 
 /// Asks the shell servo to restore true time and waits for the app-visible
 /// wall clock to jump forward by at least [minJump].

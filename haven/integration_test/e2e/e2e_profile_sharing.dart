@@ -1285,7 +1285,6 @@ void main() {
         await createCircleDelivered(
           manager: aliceManager,
           relayManager: relayManager,
-          identitySecretBytes: Uint8List.fromList(aliceSeed),
           members: <MemberKeyPackageFfi>[bobKp],
           name: _circleName,
           circleType: 'location_sharing',
