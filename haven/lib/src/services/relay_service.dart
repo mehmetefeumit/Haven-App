@@ -379,9 +379,12 @@ enum RelayListMaintenanceAction {
   /// A republish was needed and no relay acknowledged it.
   unacknowledged,
 
-  /// The tick reached no verdict: it threw, its local read failed, or it was
-  /// away from the user with nothing the background may send.
+  /// The tick reached no verdict: it threw, or its local read failed.
   failed,
+
+  /// Nothing published: the tick was away from the user with nothing the
+  /// background may send. Not a failure, and no verdict either.
+  awaitingForeground,
 }
 
 /// Presence-only per-category tally of an M8 relay-list maintenance tick.
@@ -438,6 +441,8 @@ class RelayListCategoryResult {
     RelayListMaintenanceAction.alreadyCurrent ||
     RelayListMaintenanceAction.republished ||
     RelayListMaintenanceAction.unacknowledged => !ownConfirmed,
+    // The return to the foreground runs it, not a timer.
+    RelayListMaintenanceAction.awaitingForeground => false,
     RelayListMaintenanceAction.suppressed ||
     RelayListMaintenanceAction.awaitingResetAcknowledgement ||
     RelayListMaintenanceAction.nothingConfigured => false,
@@ -478,6 +483,11 @@ class RelayListMaintenanceResult {
   /// ([RelayListCategoryResult.needsPromptRetry]).
   bool get needsPromptRetry =>
       inbox.needsPromptRetry || keyPackage.needsPromptRetry;
+
+  /// Whether either category waits for the app to be back in front.
+  bool get awaitsForeground =>
+      inbox.action == RelayListMaintenanceAction.awaitingForeground ||
+      keyPackage.action == RelayListMaintenanceAction.awaitingForeground;
 
   /// What the relays that refused a list this tick blamed on this device's
   /// clock, whichever list it was.

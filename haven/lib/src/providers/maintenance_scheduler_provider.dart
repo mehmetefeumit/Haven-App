@@ -307,6 +307,15 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       _cancelAll();
     });
 
+    // A publisher's list pass that waited for the app to be back in front and
+    // ended after it was: the return re-armed before that was known.
+    ref.listen(
+      ownReachabilityProvider.select((own) => own.listsAwaitForeground),
+      (_, waits) {
+        if (waits && appIsResumed()) _armRelayList(Duration.zero, generation);
+      },
+    );
+
     // Fire-on-start: arm each task's first tick at its initial settle delay.
     _armKeyPackage(_keyPackageInitialDelay, generation);
     _armRelayList(_relayListInitialDelay, generation);
@@ -657,9 +666,9 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   /// Relay list and health take their NORMAL jittered delays, never the short
   /// initial settle: a resume must not become a relay-probe burst, and a fixed
   /// post-resume delay would be a Haven-shaped signature to a passive relay
-  /// observer. The `KeyPackage` tick and the maintenance wake keep the
-  /// deadline they had: nothing runs either while the app is away, so one
-  /// overdue runs now.
+  /// observer. A relay list that waited for this return runs now. The
+  /// `KeyPackage` tick and the maintenance wake keep the deadline they had:
+  /// nothing runs either while the app is away, so one overdue runs now.
   void rearmForForeground() {
     if (_disposed) return;
     final generation = _generation;
@@ -668,7 +677,12 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     if (wakeDueAt != null) {
       _startMaintenanceWake(_untilDue(wakeDueAt), generation);
     }
-    _armRelayList(_jittered(relayListMaintenanceInterval), generation);
+    _armRelayList(
+      ref.read(ownReachabilityProvider).listsAwaitForeground
+          ? Duration.zero
+          : _jittered(relayListMaintenanceInterval),
+      generation,
+    );
     _armHealth(_jittered(subscriptionHealthInterval), generation);
   }
 
@@ -925,6 +939,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     }
     _relayListInFlight = true;
     RelayListMaintenanceResult? result;
+    var begunInFront = false;
     try {
       if (!_relayListAwaitedLoginPublish) {
         _relayListAwaitedLoginPublish = true;
@@ -935,6 +950,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       // for the gift-wrap read's identity connections (P4); a burst's fold
       // claims nothing, whatever the lifecycle reads.
       final maintenance = ref.read(maintenanceServiceProvider);
+      begunInFront = burst == null && appIsResumed();
       result = burst != null
           ? await maintenance.maintainRelayList(
               foreground: false,
@@ -956,7 +972,18 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
           ref.read(ownReachabilityProvider.notifier).recordRelayLists(result);
           _withdrawUnpublishedLists(result);
         }
-        _armRelayList(_nextRelayListDelay(result), generation);
+        // One that waited is run by the return ([rearmForForeground]), or now
+        // if that came while it was in flight. Until then a burst asks at the
+        // nominal pace, since what it may send can change.
+        final waited = result?.awaitsForeground ?? false;
+        _armRelayList(
+          !waited
+              ? _nextRelayListDelay(result)
+              : !begunInFront && appIsResumed()
+              ? Duration.zero
+              : _jittered(relayListMaintenanceInterval),
+          generation,
+        );
       }
     }
   }

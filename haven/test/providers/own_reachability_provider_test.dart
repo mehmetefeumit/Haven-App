@@ -293,6 +293,73 @@ void main() {
       );
     });
 
+    test('a list pass that waited for the foreground leaves each verdict as '
+        'it was, a not ready over the clock included', () {
+      const waited = RelayListCategoryResult(
+        action: RelayListMaintenanceAction.awaitingForeground,
+        ownConfirmed: false,
+      );
+      const waitedPass = RelayListMaintenanceResult(
+        inbox: waited,
+        keyPackage: waited,
+      );
+      for (final earlier in [
+        relayListsCurrent,
+        _offlineLists,
+        _lists(RelayListMaintenanceAction.awaitingResetAcknowledgement),
+        _lists(RelayListMaintenanceAction.nothingConfigured),
+        _lists(
+          RelayListMaintenanceAction.unacknowledged,
+          respondersProbed: 1,
+          clockRejected: DeviceClockComplaintFfi.ahead,
+        ),
+      ]) {
+        final c = container();
+        final own = c.read(ownReachabilityProvider.notifier)
+          ..recordKeyPackage(_healthyCurrent)
+          ..recordRelayLists(earlier);
+        final before = c.read(ownReachabilityProvider);
+        own.recordRelayLists(waitedPass);
+        final after = c.read(ownReachabilityProvider);
+        expect(after.status, before.status);
+        expect(after.clockRefused, before.clockRefused);
+        expect(after.relayLists!.inbox, same(earlier.inbox));
+        expect(after.relayLists!.keyPackage, same(earlier.keyPackage));
+        expect(after.listsAwaitForeground, isTrue);
+
+        own.recordRelayLists(relayListsCurrent);
+        expect(c.read(ownReachabilityProvider).listsAwaitForeground, isFalse);
+      }
+    });
+
+    test('a pass that waited for one list still counts what it found out '
+        'about the other', () {
+      const waited = RelayListCategoryResult(
+        action: RelayListMaintenanceAction.awaitingForeground,
+        ownConfirmed: false,
+      );
+      final refused = _lists(
+        RelayListMaintenanceAction.unacknowledged,
+        respondersProbed: 1,
+        clockRejected: DeviceClockComplaintFfi.ahead,
+      );
+      final c = container();
+      c.read(ownReachabilityProvider.notifier)
+        ..recordKeyPackage(_healthyCurrent)
+        ..recordRelayLists(refused)
+        ..recordRelayLists(
+          RelayListMaintenanceResult(
+            inbox: relayListsCurrent.inbox,
+            keyPackage: waited,
+          ),
+        );
+      final state = c.read(ownReachabilityProvider);
+      expect(state.relayLists!.inbox, same(relayListsCurrent.inbox));
+      expect(state.relayLists!.keyPackage, same(refused.keyPackage));
+      expect(state.status, OwnReachability.notReady);
+      expect(state.clockRefused, isTrue);
+    });
+
     test('a logout drops everything the last identity learnt', () {
       final c = container();
       c.read(ownReachabilityProvider.notifier)

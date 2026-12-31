@@ -517,8 +517,9 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen>
       if (!mounted) return (false, false);
       final reach = ref.read(ownReachabilityProvider);
       if (reach.status == OwnReachability.ready) return (true, false);
-      if (ref.read(keyPackagePublisherProvider).valueOrNull
-          is! KeyPackageMaintenanceAwaitingForeground) {
+      if (!reach.listsAwaitForeground &&
+          ref.read(keyPackagePublisherProvider).valueOrNull
+              is! KeyPackageMaintenanceAwaitingForeground) {
         return (false, reach.clockRefused);
       }
       if (!appIsResumed()) {

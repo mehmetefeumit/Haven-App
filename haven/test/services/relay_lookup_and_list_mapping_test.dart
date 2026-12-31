@@ -102,7 +102,7 @@ void main() {
         RelayListActionFfi.unacknowledged:
             RelayListMaintenanceAction.unacknowledged,
         RelayListActionFfi.awaitingForeground:
-            RelayListMaintenanceAction.failed,
+            RelayListMaintenanceAction.awaitingForeground,
       };
       expect(expected.keys, containsAll(RelayListActionFfi.values));
       for (final MapEntry(:key, :value) in expected.entries) {
@@ -125,7 +125,11 @@ void main() {
         _category(RelayListActionFfi.awaitingForeground, ownConfirmed: true),
       );
       expect(waited.ownConfirmed, isFalse);
-      expect(waited.needsPromptRetry, isTrue);
+      expect(
+        waited.needsPromptRetry,
+        isFalse,
+        reason: 'it waits for the return, not for a timer',
+      );
       final lists = RelayListMaintenanceResult(
         inbox: waited,
         keyPackage: waited,
@@ -135,7 +139,7 @@ void main() {
         respondersProbed: 1,
         publishedCurrent: true,
       );
-      expect(reachabilityOf(served, lists), OwnReachability.cantCheck);
+      expect(reachabilityOf(served, lists), OwnReachability.checking);
 
       final container = ProviderContainer();
       addTearDown(container.dispose);

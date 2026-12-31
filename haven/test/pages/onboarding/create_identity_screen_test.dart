@@ -922,6 +922,29 @@ void main() {
     expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsOneWidget);
   });
 
+  testWidgets('away at the relay lists and back by the KeyPackage shows no '
+      'failure, and the setup completes', (tester) async {
+    final maintenance = _FakeMaintenance(MockRelayPreferencesService())
+      ..listAnswers.add(_waitedLists);
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(
+        service: _RecordingIdentityService(),
+        maintenance: maintenance,
+      ),
+      settle: false,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+    await pumpFrames(tester);
+
+    expect(maintenance.calls, ['relayList', 'kp', 'relayList', 'kp']);
+    expect(find.text(setupError), findsNothing);
+    expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsOneWidget);
+  });
+
   testWidgets(
     'a proven failure shows the error at once, not after the full wait',
     (tester) async {
@@ -2325,8 +2348,11 @@ class _FakeMaintenance extends MaintenanceService {
         keyPackage: _heldList,
       );
     }
-    return lists;
+    return listAnswers.isEmpty ? lists : listAnswers.removeAt(0);
   }
+
+  /// What successive relay-list steps answer; [lists] once these run out.
+  final List<RelayListMaintenanceResult> listAnswers = [];
 
   /// What the relay-list step answers.
   RelayListMaintenanceResult lists = relayListsCurrent;
@@ -2353,6 +2379,16 @@ const _refusedList = RelayListCategoryResult(
   ownConfirmed: false,
   respondersProbed: 1,
   clockRejected: DeviceClockComplaintFfi.ahead,
+);
+
+const _waitedList = RelayListCategoryResult(
+  action: RelayListMaintenanceAction.awaitingForeground,
+  ownConfirmed: false,
+);
+
+const _waitedLists = RelayListMaintenanceResult(
+  inbox: _waitedList,
+  keyPackage: _waitedList,
 );
 
 const _heldList = RelayListCategoryResult(

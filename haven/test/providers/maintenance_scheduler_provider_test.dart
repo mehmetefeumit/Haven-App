@@ -2295,6 +2295,139 @@ void main() {
       });
     });
 
+    group('a relay-list pass that waited for the foreground', () {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      tearDown(
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      const waited = RelayListCategoryResult(
+        action: RelayListMaintenanceAction.awaitingForeground,
+        ownConfirmed: false,
+      );
+      const waitedPass = RelayListMaintenanceResult(
+        inbox: waited,
+        keyPackage: waited,
+      );
+
+      test("a burst's is made again on the return, at once, and no burst "
+          'asks for it meanwhile', () {
+        fakeAsync((async) {
+          final start = DateTime.utc(2026);
+          DateTime now() => start.add(async.elapsed);
+          final fake = _FakeMaintenanceService();
+          final container = _containerWith(fake, clock: now);
+          final notifier = container.read(
+            maintenanceSchedulerProvider.notifier,
+          );
+          _timeToNextRelayListTick(async, fake);
+          final before = container.read(ownReachabilityProvider);
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          notifier.suspendForBackground();
+          fake.relayListOutcome = waitedPass;
+          async.elapse(const Duration(minutes: 40));
+          for (var i = 0; i < 10; i++) {
+            unawaited(notifier.runRelayListIfDue(now(), _burstSends));
+            async.elapse(const Duration(minutes: 2));
+          }
+          expect(fake.relayListClaims.skip(1), [
+            false,
+          ], reason: 'one burst asked; the wait is no timer loop');
+          final after = container.read(ownReachabilityProvider);
+          expect(after.status, before.status);
+          expect(after.relayLists!.inbox, same(before.relayLists!.inbox));
+
+          fake.relayListOutcome = relayListsCurrent;
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          notifier.rearmForForeground();
+          async
+            ..elapse(Duration.zero)
+            ..flushMicrotasks();
+          expect(fake.relayListClaims.skip(1), [false, true]);
+
+          // Answered: the next return is an ordinary one again.
+          notifier
+            ..suspendForBackground()
+            ..rearmForForeground();
+          expect(
+            _timeToNextRelayListTick(async, fake),
+            _withinJitterOf(relayListMaintenanceInterval),
+          );
+          container.dispose();
+        });
+      });
+
+      test("the publisher's, answered after the return, is made here at once; "
+          'one answered while away is not', () {
+        for (final returned in [true, false]) {
+          fakeAsync((async) {
+            final start = DateTime.utc(2026);
+            DateTime now() => start.add(async.elapsed);
+            final fake = _FakeMaintenanceService();
+            final container = _containerWith(fake, clock: now);
+            final notifier = container.read(
+              maintenanceSchedulerProvider.notifier,
+            );
+            _timeToNextRelayListTick(async, fake);
+            binding.handleAppLifecycleStateChanged(
+              returned ? AppLifecycleState.resumed : AppLifecycleState.paused,
+            );
+            container
+                .read(ownReachabilityProvider.notifier)
+                .recordRelayLists(waitedPass);
+            // Away, the next burst does not ask it again either.
+            if (!returned) {
+              unawaited(notifier.runRelayListIfDue(now(), _burstSends));
+            }
+            async
+              ..elapse(Duration.zero)
+              ..flushMicrotasks();
+            expect(fake.relayListClaims.skip(1), [if (returned) true]);
+            container.dispose();
+          });
+        }
+      });
+
+      test('one that answers after the return is made again at once', () {
+        fakeAsync((async) {
+          final start = DateTime.utc(2026);
+          DateTime now() => start.add(async.elapsed);
+          final fake = _FakeMaintenanceService();
+          final container = _containerWith(fake, clock: now);
+          final notifier = container.read(
+            maintenanceSchedulerProvider.notifier,
+          );
+          _timeToNextRelayListTick(async, fake);
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          notifier.suspendForBackground();
+          async.elapse(const Duration(minutes: 40));
+          final gate = Completer<void>();
+          fake
+            ..relayListOutcome = waitedPass
+            ..relayListGate = gate;
+          unawaited(notifier.runRelayListIfDue(now(), _burstSends));
+          async.flushMicrotasks();
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          notifier.rearmForForeground();
+          async.elapse(Duration.zero);
+          expect(fake.relayListCalls, 2, reason: 'premise: still in flight');
+
+          gate.complete();
+          async.flushMicrotasks();
+          fake
+            ..relayListGate = null
+            ..relayListOutcome = relayListsCurrent;
+          async
+            ..elapse(Duration.zero)
+            ..flushMicrotasks();
+          expect(fake.relayListClaims.skip(1), [false, true]);
+          container.dispose();
+        });
+      });
+    });
+
     test(
       'in the background a failed fold keeps the nominal deadline',
       () async {

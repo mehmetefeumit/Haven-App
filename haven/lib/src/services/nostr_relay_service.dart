@@ -120,9 +120,8 @@ RelayListCategoryResult mapRelayListCategory(RelayListCategoryOutcomeFfi c) {
       RelayListMaintenanceAction.nothingConfigured,
     RelayListActionFfi.unacknowledged =>
       RelayListMaintenanceAction.unacknowledged,
-    // Neither a setting nor a refusal: nothing was found out, and the pass in
-    // front of the user that can is still to come.
-    RelayListActionFfi.awaitingForeground => RelayListMaintenanceAction.failed,
+    RelayListActionFfi.awaitingForeground =>
+      RelayListMaintenanceAction.awaitingForeground,
   };
   return RelayListCategoryResult(
     action: action,
