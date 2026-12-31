@@ -10,17 +10,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
+use cgka_traits::engine::KeyPackage;
+use cgka_traits::storage::MaintenanceStorage as _;
 use futures::{SinkExt, StreamExt};
-use haven_core::nostr::mls::types::{KeyPackageAdmission, KeyPackageAdmissionRule};
-use haven_core::nostr::mls::SessionManager;
-use haven_core::relay::maintenance::{
-    build_kp_maintenance_events, build_kp_maintenance_events_reusing, names_configured_list,
-    probe_verdict, Probed,
-};
+use haven_core::circle::{CircleManager, RelayType};
+use haven_core::nostr::mls::storage::StorageConfig;
+use haven_core::nostr::mls::types::{GroupId, KeyPackageAdmission, KeyPackageAdmissionRule};
+use haven_core::nostr::mls::{build_kp_maintenance_events, MintedKeyPackage};
+use haven_core::relay::maintenance::{names_configured_list, probe_verdict, Probed};
+use haven_core::relay::scripted_relay::ScriptedRelay;
 use haven_core::relay::{
     allow_ws_loopback_for_test, set_discovery_relays_for_test, MemberLookup, RelayManager,
+    VerifiedEvent,
 };
-use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag, Timestamp};
+use nostr::prelude::{
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey, Tag, Timestamp,
+};
+use storage_sqlite::SqliteAccountStorage;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -28,6 +34,7 @@ mod helpers;
 use helpers::twin_key_packages::{
     expired_lifetime, mint_unowned_like, pre_migration, Minted, Twin,
 };
+use helpers::{found_circle, stranded, CircleMember};
 
 /// The relay set the 30443 template requires and never renders.
 const OWN_RELAY: &str = "wss://own.example.com";
@@ -123,7 +130,7 @@ fn signed(keys: &Keys, kind: Kind, content: &str, tags: Vec<Tag>, at: u64) -> Ev
     EventBuilder::new(kind, content)
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -155,11 +162,16 @@ async fn key_package(owner: &Keys, signer: &Keys, at: u64) -> Event {
 /// `owner`'s own published 30443 and the wire bytes of the package it carries.
 async fn minted_key_package(owner: &Keys) -> (Event, Vec<u8>) {
     let dir = tempfile::TempDir::new().unwrap();
-    let session = SessionManager::new_unencrypted(dir.path(), owner).expect("session");
-    let built = build_kp_maintenance_events(&session, owner, &[OWN_RELAY.to_owned()], None, None)
-        .await
-        .expect("mint a key package");
+    let circle = CircleManager::new_unencrypted(dir.path(), owner).expect("manager");
+    let built = minted_by(&circle, owner, OWN_RELAY).await;
     (built.event, built.key_package.bytes().to_vec())
+}
+
+/// What `owner`'s own session mints for `relay`: signed, and sent nowhere.
+async fn minted_by(circle: &CircleManager, owner: &Keys, relay: &str) -> MintedKeyPackage {
+    build_kp_maintenance_events(circle.host(), owner, &[relay.to_owned()], None, None)
+        .await
+        .expect("mint a key package")
 }
 
 /// `event` with its tag named `name` replaced by `values`.
@@ -617,46 +629,37 @@ fn labelled(keys: &Keys, event: &Event, at: u64) -> Event {
     signed(keys, Kind::Custom(30443), &event.content, tags, at)
 }
 
-/// An inviter's session, and what it requires of a package for a new circle
-/// and for one it already has.
+/// An inviter, and a circle it already has.
 struct Inviter {
-    session: SessionManager,
-    _dir: tempfile::TempDir,
+    member: CircleMember,
+    existing: GroupId,
 }
 
 impl Inviter {
-    fn new() -> Self {
-        let dir = tempfile::TempDir::new().unwrap();
-        let session =
-            SessionManager::new_unencrypted(dir.path(), &Keys::generate()).expect("session");
-        Self { session, _dir: dir }
+    async fn new() -> Self {
+        let member = CircleMember::new();
+        let existing = found_circle(&member, &[&CircleMember::new()], &[OWN_RELAY]).await;
+        Self { member, existing }
     }
 
-    /// The rule for a new circle, and the rule of an existing one.
+    /// The rule for a new circle, and the rule of the existing one.
     async fn rules(&self) -> [KeyPackageAdmissionRule; 2] {
-        let (member, _) = minted_key_package(&Keys::generate()).await;
-        let config = haven_core::nostr::mls::LocationGroupConfig::new("Existing")
-            .with_relay(OWN_RELAY)
-            .with_admin(self.session.identity_pubkey().to_hex());
-        let created = self
-            .session
-            .create_group(
-                vec![SessionManager::key_package_from_event(&member).expect("parse")],
-                config,
-            )
-            .await
-            .expect("an existing circle");
-        [
-            self.session
-                .key_package_admission_rule(None)
+        let rule = |group| async move {
+            self.member
+                .circle
+                .key_package_admission_rule(group)
                 .await
-                .expect("the rule for a new circle"),
-            self.session
-                .key_package_admission_rule(Some(&created.group_id))
-                .await
-                .expect("the rule of the existing circle"),
-        ]
+                .expect("the target's rule")
+        };
+        [rule(None).await, rule(Some(&self.existing)).await]
     }
+}
+
+/// Whether `inviter` can invite `event`'s package into a new circle, the event
+/// checked as every relay event is.
+async fn admission(inviter: &CircleMember, event: &Event) -> KeyPackageAdmission {
+    let event = VerifiedEvent::verify(event.clone()).expect("a genuine event");
+    inviter.circle.key_package_admission(&event, None).await
 }
 
 /// The id of the package selected for `asked` from the discovery plane: for
@@ -704,7 +707,7 @@ async fn a_fresher_package_the_circle_cannot_admit_never_beats_an_older_one_it_c
         1_000,
     );
     let fresher = retentionless(&invitee, &own, &bytes, 2, 9_000);
-    let asking = Inviter::new();
+    let asking = Inviter::new().await;
     let rules = asking.rules().await;
     let asked = invitee.public_key().to_hex();
 
@@ -715,7 +718,7 @@ async fn a_fresher_package_the_circle_cannot_admit_never_beats_an_older_one_it_c
         "anti-vacuity: with no target the fresher package is a valid candidate and wins"
     );
     assert_eq!(
-        asking.session.key_package_admission(&fresher, None).await,
+        admission(&asking.member, &fresher).await,
         KeyPackageAdmission::Unusable,
         "anti-vacuity: and a Haven circle cannot admit it"
     );
@@ -745,7 +748,7 @@ async fn an_unlabelled_package_the_circle_cannot_admit_never_beats_a_labelled_on
     let (own, bytes) = minted_key_package(&invitee).await;
     let other_app = labelled(&invitee, &own, 1_000);
     let unlabelled = retentionless(&invitee, &own, &bytes, 2, 9_000);
-    let asking = Inviter::new();
+    let asking = Inviter::new().await;
     let rules = asking.rules().await;
 
     for order in [
@@ -781,7 +784,7 @@ async fn an_admissible_unlabelled_package_beats_a_fresher_admissible_labelled_on
         1_000,
     );
     let other_app = labelled(&invitee, &second, 9_000);
-    let asking = Inviter::new();
+    let asking = Inviter::new().await;
 
     relay.answer(&invitee, vec![other_app, unlabelled.clone()]);
     for rule in &asking.rules().await {
@@ -866,10 +869,9 @@ async fn a_peer_with_only_a_pre_migration_package_needs_to_update() {
         .expect("the fetch runs")
         .expect("the pre-migration package is handed back");
     assert_eq!(picked.id, own_legacy.id);
-    let dir = tempfile::TempDir::new().unwrap();
-    let asking = SessionManager::new_unencrypted(dir.path(), &other).expect("session");
+    let asking = CircleMember::new();
     assert_eq!(
-        asking.key_package_admission(&picked, None).await,
+        admission(&asking, &picked).await,
         KeyPackageAdmission::NeedsUpdate
     );
 
@@ -897,21 +899,67 @@ async fn a_peer_with_only_a_pre_migration_package_needs_to_update() {
         .expect("the current package is found");
     assert_eq!(picked.id, current.id);
     assert_eq!(
-        asking.key_package_admission(&picked, None).await,
+        admission(&asking, &picked).await,
         KeyPackageAdmission::Admissible
     );
 }
 
-/// Haven signs and publishes Current-profile packages only.
-#[test]
-fn kp_publish_refuses_legacy_bytes() {
-    let keys = Keys::generate();
-    assert!(build_kp_maintenance_events_reusing(
-        &keys,
-        &pre_migration(&keys),
-        &[OWN_RELAY.to_owned()],
-        &"a".repeat(64),
-        None,
+/// Haven signs and publishes Current-profile packages only: a pre-migration
+/// package its store holds as the next one to publish is never signed, and no
+/// relay is sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kp_publish_refuses_legacy_bytes() {
+    // The pass reads the own relay it is configured with, and may fall back to
+    // the discovery plane, which must be this process's.
+    discovery();
+    let relay = ScriptedRelay::start();
+    for legacy in [false, true] {
+        let member = CircleMember::new();
+        member
+            .circle
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("the own relay is stored");
+        minted_by(&member.circle, &member.keys, relay.url()).await;
+        let (member, held) = with_unsigned_pending(member, legacy);
+        let _ = member.circle.maintain_key_package().await;
+
+        let held = base64::engine::general_purpose::STANDARD.encode(held);
+        assert_eq!(
+            relay.published().iter().any(|sent| sent.content == held),
+            !legacy,
+            "the package held to be published is sent when it is a Current one, \
+             and never otherwise (legacy: {legacy})"
+        );
+    }
+}
+
+/// `member`, whose store holds the package it minted as not signed yet and, if
+/// `legacy`, a pre-migration one of the same account in its place; and the
+/// bytes of the package held.
+fn with_unsigned_pending(member: CircleMember, legacy: bool) -> (CircleMember, Vec<u8>) {
+    let member = member.closed();
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (db, key) = stranded::mls_db(member.dir.path());
+    let store = SqliteAccountStorage::open_encrypted_with_options(
+        &db,
+        &key,
+        StorageConfig::test_storage_options(),
     )
-    .is_err());
+    .expect("the MLS store opens");
+    let suite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    let mut record = store
+        .key_package_lifecycle(suite)
+        .expect("the record is read")
+        .expect("a record");
+    let pending = record.pending_replacement.as_mut().expect("a minted one");
+    pending.signed_event = None;
+    if legacy {
+        pending.key_package = KeyPackage::new(pre_migration(&member.keys));
+    }
+    let held = pending.key_package.bytes().to_vec();
+    store
+        .put_key_package_lifecycle(suite, &record)
+        .expect("the record is written");
+    drop(store);
+    (member.opened(), held)
 }
