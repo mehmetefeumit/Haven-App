@@ -21569,6 +21569,25 @@ mod receive_tests {
         }
     }
 
+    /// Whether `bob` seals for `group` with the kept row standing: nothing
+    /// Haven reads holds the sends while the engine's store is full, and once
+    /// that store is emptied a location is sealed.
+    ///
+    /// Not sealed over the full store: MDK tries what it could not open, and
+    /// reads all of it again before each send, in budgets of the system's
+    /// clock that no test can move, and this fixture's are megabytes
+    /// (T-FOREGROUND-PEEL).
+    async fn seals_past_the_kept_row(bob: &Device, group: &GroupId) -> bool {
+        assert_eq!(kept_rows(bob), 1, "premise: the row stands");
+        assert_eq!(
+            seal_held(bob, group, DriveMode::Full).await,
+            SendHeld::Nothing,
+            "the engine's answer to the kept row was not marked"
+        );
+        room_is_made(bob, group);
+        seals(bob, group).await
+    }
+
     /// An event the engine has no room for keeps its row and is owed a
     /// refetch by id (Security Rule 12), and the circle's locations go out
     /// all the same: nobody outside it can stop them. Once there is room it
@@ -21586,13 +21605,8 @@ mod receive_tests {
             .receive_state()
             .refused_owes(&group)
             .contains(&kept.id));
-        assert_eq!(
-            seal_held(&bob, &group, DriveMode::Full).await,
-            SendHeld::Nothing
-        );
-        assert!(seals(&bob, &group).await);
+        assert!(seals_past_the_kept_row(&bob, &group).await);
 
-        room_is_made(&bob, &group);
         let bob = restarted(bob);
         plane_starts(&bob).await;
 
@@ -21616,8 +21630,7 @@ mod receive_tests {
                 .contains(&kept.id),
             "premise"
         );
-        assert_eq!(kept_rows(&bob), 1);
-        assert!(seals(&bob, &group).await);
+        assert!(seals_past_the_kept_row(&bob, &group).await);
     }
 
     /// The `asked = 1` a release wrote is no answer of this version's: the
@@ -21630,8 +21643,7 @@ mod receive_tests {
 
         plane_starts(&bob).await;
 
-        assert_eq!(kept_rows(&bob), 1);
-        assert!(seals(&bob, &group).await);
+        assert!(seals_past_the_kept_row(&bob, &group).await);
     }
 
     /// What the engine had no room for holds no send in the next process
@@ -21663,8 +21675,7 @@ mod receive_tests {
         allow(&bob.manager, "UPDATE", "kept_input");
         plane_starts(&bob).await;
 
-        assert_eq!(kept_rows(&bob), 1);
-        assert!(seals(&bob, &group).await);
+        assert!(seals_past_the_kept_row(&bob, &group).await);
     }
 
     /// The mark is the engine's last answer: an event it had no room for and
@@ -21674,8 +21685,10 @@ mod receive_tests {
         use crate::nostr::mls::storage::set_new_stored_message_fault_naming_for_test;
         let (bob, group, kept) = kept_with_no_room().await;
         plane_starts(&bob).await;
-        assert!(seals(&bob, &group).await, "premise: marked");
-        room_is_made(&bob, &group);
+        assert!(
+            seals_past_the_kept_row(&bob, &group).await,
+            "premise: marked"
+        );
         let (db, key) = mls_store(&bob);
         set_new_stored_message_fault_naming_for_test(&db, &key, kept.id.as_bytes(), true)
             .expect("the fault");
@@ -21840,7 +21853,6 @@ mod receive_tests {
     async fn the_kept_input_lines_name_no_circle_and_no_event() {
         let (alice, bob, _relay, group) = pair().await;
         let fix = fix_from(&alice, &group).await;
-        fills(&bob).await;
         let unread = undecryptable();
         keeps(&bob, &group, &fix);
         keeps(&bob, &group, &unread);
@@ -21849,8 +21861,11 @@ mod receive_tests {
         let lines = Box::pin(crate::test_log::capture_log_lines(async {
             exec(&bob.manager, "ALTER TABLE kept_input RENAME TO unread;");
             plane_starts(&bob).await;
+            // Before the engine's store is filled: a seal that finds events
+            // there still to be tried does not get as far as this table.
             assert!(!seals(&bob, &group).await);
             exec(&bob.manager, "ALTER TABLE unread RENAME TO kept_input;");
+            fills(&bob).await;
             refuse(&bob.manager, "UPDATE", "kept_input");
             refuse(&bob.manager, "DELETE", "kept_input");
             plane_starts(&bob).await;
@@ -21865,7 +21880,7 @@ mod receive_tests {
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(reached)),
-                "premise: the line was reached"
+                "premise: the line was reached: {reached}"
             );
         }
         let planted = [
