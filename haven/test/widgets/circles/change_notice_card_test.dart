@@ -333,6 +333,89 @@ void main() {
     });
   });
 
+  group('a read that waits behind a drive', () {
+    /// Has the header's read hand over [notes], which starts the card's own
+    /// read of the same; that one waits on the returned completer.
+    Future<Completer<void>> cardReadWaits(
+      WidgetTester tester,
+      _Harness h,
+      List<ChangeNoteFfi> notes,
+    ) async {
+      final gate = Completer<void>();
+      var reads = 0;
+      h.notices.notesFor = (_) {
+        if (++reads == 2) h.notices.readGate = gate;
+        return notes;
+      };
+      h.container.invalidate(circleNoticeProvider(sharingCircleKey(_circle())));
+      await tester.pumpAndSettle();
+      expect(reads, 2, reason: "premise: the card's read is the one waiting");
+      return gate;
+    }
+
+    testWidgets('leaves the last content on screen and Leave usable, and '
+        'then shows what it read', (tester) async {
+      final h = _Harness(notes: const [ChangeNoteFfi.changeUndone]);
+      final l10n = await h.open(tester);
+      final gate = await cardReadWaits(tester, h, const [
+        ChangeNoteFfi.mayBeOutOfStep,
+      ]);
+
+      expect(find.text(l10n.changeNoteChangeUndone), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(
+        find.byKey(WidgetKeys.leaveCircleCta).hitTestable(),
+        findsOneWidget,
+      );
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.changeNoteMayBeOutOfStep), findsOneWidget);
+      expect(find.text(l10n.changeNoteChangeUndone), findsNothing);
+    });
+
+    testWidgets('a Dismiss meanwhile is taken, and the read begun before it '
+        'does not bring the notice back', (tester) async {
+      final h = _Harness(notes: const [ChangeNoteFfi.changeUndone]);
+      await h.open(tester);
+      // It holds what the circle carried before the Dismiss.
+      final late = await cardReadWaits(tester, h, const [
+        ChangeNoteFfi.changeUndone,
+        ChangeNoteFfi.mayBeOutOfStep,
+      ]);
+
+      h.notices
+        ..readGate = null
+        ..notesFor = null
+        ..notes = const [];
+      await tester.tap(_dismiss);
+      await tester.pumpAndSettle();
+      expect(h.notices.acknowledgedNotes, [
+        [ChangeNoteFfi.changeUndone],
+      ]);
+      expect(_card, findsNothing);
+
+      late.complete();
+      await tester.pumpAndSettle();
+      expect(_card, findsNothing, reason: 'the late answer is an old one');
+      expect(h.notices.acknowledged, hasLength(1));
+    });
+
+    testWidgets('an acknowledgement that fails is not asked again by itself, '
+        'and the notice stays to be pressed again', (tester) async {
+      final h = _Harness(notes: const [ChangeNoteFfi.changeUndone]);
+      await h.open(tester);
+      h.notices.ackError = StateError('store down');
+      await tester.tap(_dismiss);
+      await tester.pumpAndSettle();
+      final reads = h.notices.reads;
+      await tester.pump(const Duration(minutes: 5));
+      expect(h.notices.acknowledged, hasLength(1));
+      expect(h.notices.reads, reads, reason: 'no loop');
+      expect(_dismiss, findsOneWidget);
+    });
+  });
+
   group('a dropped removal that may still hold someone', () {
     for (final cause in const [
       null,

@@ -4,6 +4,8 @@
 // Rust's (`rust_builder` api.rs
 // `a_seal_and_a_leave_carry_their_drives_clock_evidence`,
 // `a_change_an_ingest_and_a_drive_carry_their_drives_clock_evidence`).
+import 'dart:typed_data';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -11,6 +13,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 
 /// A pool whose every driver entry answers with [clock].
@@ -27,6 +30,7 @@ class _Pool implements RelayManagerFfi {
     welcomesDelivered: 0,
     welcomesTotal: 0,
     reinviteOwed: false,
+    welcomeTooLarge: false,
     replayed: const [],
     clockRejected: clock,
   );
@@ -74,13 +78,6 @@ class _Pool implements RelayManagerFfi {
   }) async => _change;
 
   @override
-  Future<RepairOutcomeFfi> repairRotationDriven({
-    required CircleManagerFfi circle,
-    required List<int> mlsGroupId,
-    required bool foreground,
-  }) async => RepairOutcomeFfi(kind: RepairKindFfi.rotated, rotated: _change);
-
-  @override
   Future<IngestOutcomeFfi> ingestDriven({
     required CircleManagerFfi circle,
     required String eventJson,
@@ -96,13 +93,11 @@ class _Pool implements RelayManagerFfi {
   Future<ResumeOutcomeFfi> resumeDriven({
     required CircleManagerFfi circle,
     required bool foreground,
-  }) async => ResumeOutcomeFfi(
-    withdrawn: const [],
-    requeued: const [],
-    replayed: const [],
-    errored: false,
-    clockRejected: clock,
-  );
+    BackgroundSendsFfi? background,
+  }) async => driveOutcome(clockRejected: clock);
+
+  @override
+  BigInt backgroundSendsEpoch() => BigInt.zero;
 
   @override
   Future<SealOutcomeFfi> sealLocationDriven({
@@ -110,6 +105,7 @@ class _Pool implements RelayManagerFfi {
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   }) async {
     if (sealThrows) throw StateError('seal failed');
     return SealOutcomeFfi(
@@ -119,11 +115,59 @@ class _Pool implements RelayManagerFfi {
     );
   }
 
+  bool newlyAccepted = false;
+  bool publishedCurrent = false;
+  int relaysHealed = 0;
+
+  @override
+  Future<KpMaintenanceOutcomeFfi> maintainKeyPackage({
+    required CircleManagerFfi circle,
+    required bool foreground,
+  }) async => KpMaintenanceOutcomeFfi(
+    action: KpMaintenanceActionFfi.alreadyHealthy,
+    canonicalOnRelays: 1,
+    relaysTargeted: 1,
+    respondersProbed: 1,
+    relaysHealed: relaysHealed,
+    relayErrors: 0,
+    expiredInitKeyPurged: false,
+    publishedCurrent: publishedCurrent,
+    newlyAccepted: newlyAccepted,
+    clockRejected: clock,
+  );
+
+  RelayListActionFfi inbox = RelayListActionFfi.alreadyCurrent;
+  RelayListActionFfi packageList = RelayListActionFfi.alreadyCurrent;
+
+  /// Whether the inbox list, not the package's, carries [clock].
+  bool inboxRefused = false;
+
+  RelayListCategoryOutcomeFfi _list(
+    RelayListActionFfi action, {
+    required bool refused,
+  }) => RelayListCategoryOutcomeFfi(
+    action: action,
+    respondersProbed: 1,
+    relaysHealed: 0,
+    relayErrors: 0,
+    ownConfirmed: false,
+    clockRejected: refused ? clock : null,
+  );
+
+  @override
+  Future<RelayListMaintenanceOutcomeFfi> maintainRelayList({
+    required CircleManagerFfi circle,
+    required List<int> identitySecretBytes,
+    required bool foreground,
+  }) async => RelayListMaintenanceOutcomeFfi(
+    inbox: _list(inbox, refused: inboxRefused),
+    keyPackage: _list(packageList, refused: !inboxRefused),
+  );
+
   @override
   Future<LeaveOutcomeFfi> leaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) async => _leave;
 
   @override
@@ -131,6 +175,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) async => _leave;
 
   @override
@@ -173,8 +218,8 @@ class _Fix implements LocationMessage {
 
 void main() {
   late _Pool pool;
-  late List<DeviceClockComplaintFfi> heard;
-  late int accepted;
+  late List<(ClockedSend, DeviceClockComplaintFfi)> heard;
+  late List<ClockedSend> accepted;
   late _Fix fix;
   late NostrRelayService service;
   final m = _Manager();
@@ -183,12 +228,12 @@ void main() {
   setUp(() {
     pool = _Pool();
     heard = [];
-    accepted = 0;
+    accepted = [];
     fix = _Fix();
     service = NostrRelayService(
       openPool: () async => pool,
-      onClockRejected: heard.add,
-      onRelayAccepted: () => accepted++,
+      onClockRejected: (send, complaint) => heard.add((send, complaint)),
+      onRelayAccepted: accepted.add,
       fixOf: (_, _) async => fix,
     );
   });
@@ -220,20 +265,23 @@ void main() {
     ),
     'selfDemote': (s) =>
         s.selfDemote(circle: m, mlsGroupId: g, foreground: true),
-    'repairRotation': (s) =>
-        s.repairRotation(circle: m, mlsGroupId: g, foreground: true),
     'ingest': (s) => s.ingest(circle: m, eventJson: '{}', foreground: true),
-    'resume': (s) => s.resume(circle: m, foreground: true),
+    'resume': (s) => s.resume(circle: m, foreground: true, background: null),
     'sealLocation': (s) => s.sealLocation(
       circle: m,
       mlsGroupId: g,
       latitude: 1,
       longitude: 2,
       foreground: true,
+      sendsEpoch: BigInt.zero,
     ),
-    'leave': (s) => s.leave(circle: m, mlsGroupId: g, foreground: true),
-    'resumeLeave': (s) =>
-        s.resumeLeave(circle: m, mlsGroupId: g, foreground: true),
+    'leave': (s) => s.leave(circle: m, mlsGroupId: g),
+    'resumeLeave': (s) => s.resumeLeave(
+      circle: m,
+      mlsGroupId: g,
+      foreground: true,
+      background: null,
+    ),
   };
 
   for (final MapEntry(key: name, value: call) in entries.entries) {
@@ -246,7 +294,10 @@ void main() {
       pool.clock = null;
       await call(service);
 
-      expect(heard, DeviceClockComplaintFfi.values);
+      expect(heard, [
+        for (final complaint in DeviceClockComplaintFfi.values)
+          (ClockedSend.change, complaint),
+      ]);
     });
   }
 
@@ -256,7 +307,6 @@ void main() {
     'updateCircleRelays',
     'adminHandoff',
     'selfDemote',
-    'repairRotation',
   };
   test(
     'a change a relay acknowledged says so, and nothing else does',
@@ -264,13 +314,13 @@ void main() {
       for (final MapEntry(key: name, value: call) in entries.entries) {
         for (final status in PublishStatusFfi.values) {
           pool.status = status;
-          accepted = 0;
+          accepted.clear();
           await call(service);
           expect(
             accepted,
             changes.contains(name) && status == PublishStatusFfi.confirmed
-                ? 1
-                : 0,
+                ? [ClockedSend.change]
+                : isEmpty,
             reason: '$name answering ${status.name}',
           );
         }
@@ -287,15 +337,114 @@ void main() {
       for (final name in changes) {
         await entries[name]!(service);
       }
-      expect(accepted, 0, reason: 'no relay was asked, so none took the clock');
+      expect(
+        accepted,
+        isEmpty,
+        reason: 'no relay was asked, so none took the clock',
+      );
 
       pool.alreadySo = false;
       for (final name in changes) {
         await entries[name]!(service);
       }
-      expect(accepted, changes.length);
+      expect(accepted, hasLength(changes.length));
     },
   );
+
+  group("the account's own publications", () {
+    Future<void> keyPackage() =>
+        service.maintainKeyPackage(circle: m, foreground: true);
+    Future<void> relayLists() => service.maintainRelayList(
+      circle: m,
+      identitySecretBytes: Uint8List(32),
+      foreground: true,
+    );
+
+    test('a package refused over the clock is a complaint about packages, '
+        'even while the one served stays current', () async {
+      pool
+        ..clock = DeviceClockComplaintFfi.ahead
+        ..publishedCurrent = true;
+      await keyPackage();
+      expect(heard, [(ClockedSend.keyPackage, DeviceClockComplaintFfi.ahead)]);
+      expect(accepted, isEmpty);
+    });
+
+    test('a package a relay took, or one put back on a relay, ends it; one '
+        'merely still served does not', () async {
+      pool.publishedCurrent = true;
+      await keyPackage();
+      expect(accepted, isEmpty, reason: 'served says nothing about a refusal');
+
+      pool.newlyAccepted = true;
+      await keyPackage();
+      expect(accepted, [ClockedSend.keyPackage]);
+
+      pool
+        ..newlyAccepted = false
+        ..relaysHealed = 1;
+      await keyPackage();
+      expect(accepted, [ClockedSend.keyPackage, ClockedSend.keyPackage]);
+      expect(heard, isEmpty);
+    });
+
+    for (final inbox in [false, true]) {
+      test('a refused ${inbox ? 'inbox' : 'package'} list is a complaint about '
+          'lists, though the other one was taken', () async {
+        pool
+          ..clock = DeviceClockComplaintFfi.behind
+          ..inboxRefused = inbox
+          ..inbox = RelayListActionFfi.republished
+          ..packageList = RelayListActionFfi.republished;
+        await relayLists();
+        expect(heard, [
+          (ClockedSend.relayList, DeviceClockComplaintFfi.behind),
+        ]);
+        expect(accepted, isEmpty);
+      });
+    }
+
+    test('a list a relay took ends it; any other answer does not', () async {
+      for (final action in RelayListActionFfi.values) {
+        accepted.clear();
+        pool.inbox = action;
+        await relayLists();
+        expect(
+          accepted,
+          action == RelayListActionFfi.republished
+              ? [ClockedSend.relayList]
+              : isEmpty,
+          reason: action.name,
+        );
+      }
+    });
+  });
+
+  test('a refused package shows the clock banner to an account with no '
+      'circle, and only a package taken ends it', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final relay = container.read(relayServiceProvider) as NostrRelayService
+      ..hearClockEvidenceForTest(
+        ClockedSend.keyPackage,
+        DeviceClockComplaintFfi.ahead,
+      );
+    ClockSkewSignal signal() =>
+        container.read(clockSkewDetectorProvider).status.signal;
+    expect(signal(), ClockSkewSignal.relayRejectedTimestamp);
+
+    for (final other in ClockedSend.values) {
+      if (other == ClockedSend.keyPackage) continue;
+      relay.hearRelayAcceptedForTest(other);
+      expect(
+        signal(),
+        ClockSkewSignal.relayRejectedTimestamp,
+        reason: '$other',
+      );
+    }
+    relay.hearRelayAcceptedForTest(ClockedSend.keyPackage);
+    expect(signal(), ClockSkewSignal.none);
+  });
 
   test('a seal holds its fix no longer than the seal that reads it', () async {
     await entries['sealLocation']!(service);
@@ -313,7 +462,10 @@ void main() {
     addTearDown(container.dispose);
 
     (container.read(relayServiceProvider) as NostrRelayService)
-        .hearClockEvidenceForTest(DeviceClockComplaintFfi.behind);
+        .hearClockEvidenceForTest(
+          ClockedSend.change,
+          DeviceClockComplaintFfi.behind,
+        );
 
     expect(
       container.read(clockSkewDetectorProvider).status.complaint,
@@ -370,10 +522,13 @@ void main() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final relay = container.read(relayServiceProvider) as NostrRelayService
-      ..hearClockEvidenceForTest(DeviceClockComplaintFfi.ahead);
+      ..hearClockEvidenceForTest(
+        ClockedSend.change,
+        DeviceClockComplaintFfi.ahead,
+      );
     expect(container.read(clockSkewDetectorProvider).status.isSkewed, isTrue);
 
-    relay.hearRelayAcceptedForTest();
+    relay.hearRelayAcceptedForTest(ClockedSend.change);
 
     expect(container.read(clockSkewDetectorProvider).status.isSkewed, isFalse);
   });
@@ -383,6 +538,8 @@ void main() {
 /// a relay URL, which no log line may repeat.
 class _UnreachableDetector extends ClockSkewDetector {
   @override
-  void recordDriveClockRejection(DeviceClockComplaintFfi complaint) =>
-      throw StateError('group ${'cd' * 32} at wss://planted.example');
+  void recordRelayRejection(
+    ClockedSend send,
+    DeviceClockComplaintFfi complaint,
+  ) => throw StateError('group ${'cd' * 32} at wss://planted.example');
 }

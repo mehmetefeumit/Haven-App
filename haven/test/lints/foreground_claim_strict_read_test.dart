@@ -57,17 +57,19 @@ import 'package:flutter_test/flutter_test.dart';
 /// someone has to say where its claim comes from.
 const _claimSites = <String, List<String>>{
   // The publisher's relay-list pass asks the own-inbox gift-wrap read only in
-  // front of the user (P4).
+  // front of the user (P4), and its `KeyPackage` pass does nothing elsewhere.
   'lib/src/providers/key_package_provider.dart': [
     'maintainRelayList(foreground: appIsResumed())',
+    'maintainKeyPackage(foreground: appIsResumed())',
   ],
   'lib/src/providers/maintenance_scheduler_provider.dart': [
+    'driveOwed(foreground: appIsResumed())',
+    'maintainKeyPackage(foreground: appIsResumed())',
     // A burst's fold of the relay-list task claims nothing; the timer's tick
     // claims the strict read.
     'maintainRelayList(foreground: false)',
     'maintainRelayList(foreground: appIsResumed())',
     'maintainSubscriptionHealth(foreground: appIsResumed())',
-    'reinviteOwed(foreground: appIsResumed())',
   ],
   // The Android service's cycle drives its stored records claiming nothing.
   'lib/src/services/background_location_task.dart': [
@@ -80,7 +82,8 @@ const _claimSites = <String, List<String>>{
     'resumeLeave(foreground: inFront?.call() ?? false)',
   ],
   'lib/src/services/maintenance_service.dart': [
-    'reinvite(foreground: foreground)',
+    'resume(foreground: foreground)',
+    'maintainKeyPackage(foreground: foreground)',
     'maintainRelayList(foreground: foreground)',
     'maintainSubscriptionHealth(foreground: foreground)',
   ],
@@ -88,8 +91,6 @@ const _claimSites = <String, List<String>>{
   // live session has settled its own claim (`_foreground`, pinned below).
   'lib/src/services/nostr_circle_service.dart': [
     'createCircle(foreground: await _foreground())',
-    // The press of Leave waits for no claim: the core takes it regardless.
-    'leave(foreground: _appInFront())',
     'removeMembers(foreground: await _foreground())',
     'addMembers(foreground: await _foreground())',
     'updateCircleRelays(foreground: await _foreground())',
@@ -101,6 +102,7 @@ const _claimSites = <String, List<String>>{
     'circleRecovery(foreground: _appInFront())',
   ],
   'lib/src/services/nostr_relay_service.dart': [
+    'maintainKeyPackage(foreground: foreground)',
     'maintainRelayList(foreground: foreground)',
     'maintainSubscriptionHealth(foreground: foreground)',
     'createCircleDriven(foreground: foreground)',
@@ -113,9 +115,7 @@ const _claimSites = <String, List<String>>{
     'circleRecovery(foreground: foreground)',
     'ingestDriven(foreground: foreground)',
     'resumeDriven(foreground: foreground)',
-    'reinviteDriven(foreground: foreground)',
     'sealLocationDriven(foreground: foreground)',
-    'leaveDriven(foreground: foreground)',
     'resumeLeaveDriven(foreground: foreground)',
   ],
   'lib/src/services/nostr_subscription_service.dart': [
@@ -128,13 +128,17 @@ const _claimSites = <String, List<String>>{
 
 /// Every `inFront:` argument in `lib/`, by file: what a caller hands a leave's
 /// carry-on as its lifecycle read, which the backstop then claims from at
-/// each call (`leaver_backstop.dart`). Two spellings are allowed: a tear-off
-/// of the strict read, and a parameter named `inFront` handed on untouched.
+/// each call (`leaver_backstop.dart`), and what a sweep in front of the user
+/// may send by (`sweepSendsInFront`). Three spellings are allowed: a tear-off
+/// of the strict read, a parameter named `inFront` handed on untouched, and
+/// a service's own field, which is the strict read or a constant `false`
+/// (pinned below).
 const _inFrontSites = <String, List<String>>{
   'lib/src/pages/map_shell.dart': ['carryOnLeavesNow(inFront: appIsResumed)'],
   // The single-flight carry-on records each caller's read in an ask (a record
   // built from the parameter, or merged from another ask) and hands it on.
   'lib/src/providers/maintenance_scheduler_provider.dart': [
+    '_carryOn(inFront: inFront)',
     '?(inFront: inFront)',
     '_carryOnOnce(inFront: next.inFront)',
     '?(inFront: ask.inFront)',
@@ -147,6 +151,12 @@ const _inFrontSites = <String, List<String>>{
     'carryOnLeavesNow(inFront: appIsResumed)',
   ],
   'lib/src/services/maintenance_service.dart': ['carryOn(inFront: inFront)'],
+  'lib/src/services/catchup_service.dart': [
+    'sweepSendsInFront(inFront: _inFront)',
+  ],
+  'lib/src/services/nostr_circle_service.dart': [
+    'sweepSendsInFront(inFront: _appInFront)',
+  ],
 };
 
 class _InFrontCollector extends RecursiveAstVisitor<void> {
@@ -686,7 +696,10 @@ void main() {
           continue;
         }
         expect(
-          _inFrontRewritesIn(File(entry.key).readAsStringSync()),
+          // A default that is the strict read is the strict read.
+          _inFrontRewritesIn(
+            File(entry.key).readAsStringSync(),
+          ).where((rewrite) => !rewrite.endsWith('inFront = appIsResumed')),
           isEmpty,
           reason:
               '${entry.key} hands an `inFront` on: nothing may be put in '

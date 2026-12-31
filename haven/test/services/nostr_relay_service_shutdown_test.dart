@@ -42,6 +42,7 @@ class _Pool implements RelayManagerFfi {
       welcomesDelivered: 0,
       welcomesTotal: 0,
       reinviteOwed: false,
+      welcomeTooLarge: false,
       replayed: [],
     );
   }

@@ -40,6 +40,7 @@ import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/relay_service.dart' show CatchupResult;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/mock_relay_service.dart';
 
 // ---------------------------------------------------------------------------
@@ -54,6 +55,7 @@ class _CountingRelayService extends MockRelayService {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async {
     catchupCalls++;
@@ -93,6 +95,7 @@ void main() {
 
       final relay = _CountingRelayService();
       final service = CatchupService(
+        gate: fakeSendsGate(),
         relayService: relay,
         circleManagerFactory: () async => _FakeCircleManager(),
         ownPubkeyHex: () async => 'test_pubkey',
@@ -138,6 +141,7 @@ void main() {
 
         final relay = _CountingRelayService();
         final service = CatchupService(
+          gate: fakeSendsGate(),
           relayService: relay,
           circleManagerFactory: () async => _FakeCircleManager(),
           ownPubkeyHex: () async => 'test_pubkey',

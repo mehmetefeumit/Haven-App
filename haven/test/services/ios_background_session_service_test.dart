@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/services/ios_background_session_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 
 void main() {
@@ -134,6 +135,25 @@ void main() {
       expect(status.backgroundActivitySessionHeld, isFalse);
       expect(status.serviceSessionHeld, isFalse);
       expect(status.armed, isFalse);
+    });
+  });
+
+  group("iOS's end calls", () {
+    for (final method in ['backgroundWindowEnded', 'alwaysLost']) {
+      test('$method moves the latch', () async {
+        final latch = FakeLatch();
+        await handleIosBackgroundSendsEnd(MethodCall(method), latch);
+        expect(latch.latchCalls, ['end']);
+      });
+    }
+
+    test('any other call moves nothing, and reads as unanswered', () async {
+      final latch = FakeLatch();
+      await expectLater(
+        handleIosBackgroundSendsEnd(const MethodCall('other'), latch),
+        throwsA(isA<MissingPluginException>()),
+      );
+      expect(latch.latchCalls, isEmpty);
     });
   });
 

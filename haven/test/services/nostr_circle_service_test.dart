@@ -29,6 +29,7 @@ import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_change_driver.dart';
 import '../helpers/log_capture.dart';
 
@@ -40,11 +41,12 @@ import '../helpers/log_capture.dart';
 ///
 /// All methods throw [UnimplementedError] — they are never reached during
 /// the [NostrCircleService.initialize] path that these tests exercise.
-class _StubRelayService implements RelayService {
+class _StubRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -57,7 +59,7 @@ class _StubRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -1285,7 +1287,9 @@ class _RemovalManager implements CircleManagerFfi {
   List<int>? askedFor;
 
   @override
-  List<String> unmadeRemovalMembers({required List<int> mlsGroupId}) {
+  Future<List<String>> unmadeRemovalMembers({
+    required List<int> mlsGroupId,
+  }) async {
     askedFor = mlsGroupId;
     final failure = error;
     if (failure != null) Error.throwWithStackTrace(failure, StackTrace.current);
@@ -1349,7 +1353,6 @@ void _publishResolutionTests() {
       List<KeyPackageData> invited = const [],
       List<String>? relays,
     }) => service.createCircle(
-      identitySecretBytes: List<int>.filled(32, 7),
       memberKeyPackages: invited,
       name: 'Founded',
       circleType: CircleType.locationSharing,
@@ -1441,6 +1444,8 @@ void _publishResolutionTests() {
         welcomesSent: 1,
         welcomesTotal: 2,
         unsentRecipients: ['bb' * 32],
+        reinviteOwed: false,
+        welcomeTooLarge: false,
       );
 
       final result = await create(
@@ -1561,9 +1566,9 @@ void _publishResolutionTests() {
       // whatever the claim says, and one still waiting would be lost with the
       // process.
       for (final front in [true, false]) {
-        test('leave reaches the driver at once, handing on the lifecycle as '
-            'it reads (in front: $front), however long the session takes to '
-            'settle its claim', () async {
+        test('leave reaches the driver at once, in front of the user or not '
+            '(in front: $front), however long the session takes to settle its '
+            'claim', () async {
           final driver = FakeChangeDriver();
           var settles = 0;
           final service = inFront(
@@ -1584,7 +1589,6 @@ void _publishResolutionTests() {
           await pumpEventQueue();
 
           expect(driver.calls, ['leave']);
-          expect(driver.foregrounds, [front]);
           expect(settles, 0);
           expect(answered, LeaveDelivery.leaving);
         });
@@ -1645,10 +1649,11 @@ void _publishResolutionTests() {
           welcomesSent: 0,
           welcomesTotal: 1,
           unsentRecipients: ['cd' * 32],
+          reinviteOwed: false,
+          welcomeTooLarge: false,
         );
         await expectLater(
           t.service.createCircle(
-            identitySecretBytes: List<int>.filled(32, 7),
             memberKeyPackages: [
               KeyPackageData(
                 pubkey: 'npub1planted',
@@ -1670,7 +1675,8 @@ void _publishResolutionTests() {
                 isA<CircleInviteesUnreachableException>(),
               RefusalFfi.noLocationRelay =>
                 isA<CircleNoLocationRelayException>(),
-              RefusalFfi.circleFull => isA<CircleFullException>(),
+              // A circle being made has no size to run out of, so this one is
+              // told as any failed create.
               _ =>
                 isA<CircleServiceException>()
                     .having(
@@ -1808,7 +1814,6 @@ void _publishResolutionTests() {
         ReceiveVerdictFfi.applied: false,
         ReceiveVerdictFfi.deferred_: true,
         ReceiveVerdictFfi.noEvidence: false,
-        ReceiveVerdictFfi.stranded: false,
       });
       expect(t.driver.foregrounds, everyElement(isFalse));
     });
@@ -1874,7 +1879,7 @@ void _publishResolutionTests() {
       // Every hold, a routing collision included, is a hold: nothing sealed,
       // and every plane treats it as a deferral.
       for (final cause in SendHeldFfi.values.where(
-        (cause) => cause != SendHeldFfi.nothing,
+        (cause) => cause != SendHeldFfi.nothing && cause != SendHeldFfi.stopped,
       )) {
         t.driver.sealOutcome = SealOutcomeFfi(
           heldBy: cause,
@@ -1888,6 +1893,21 @@ void _publishResolutionTests() {
         );
         expect(held, isA<LocationSendHeld>(), reason: cause.name);
       }
+
+      // An end of the background's sends is no hold: nothing holds the circle.
+      t.driver.sealOutcome = const SealOutcomeFfi(
+        heldBy: SendHeldFfi.stopped,
+        replayed: [],
+        errored: false,
+      );
+      expect(
+        await t.service.sealLocation(
+          mlsGroupId: groupId,
+          latitude: 1,
+          longitude: 2,
+        ),
+        isA<LocationSendStopped>(),
+      );
 
       t.driver.sealOutcome = const SealOutcomeFfi(
         refusal: RefusalFfi.leaveInProgress,
@@ -1965,15 +1985,13 @@ void _publishResolutionTests() {
         {for (final s in LeaveStatusFfi.values) s: leaveDeliveryOf(s)},
         {
           LeaveStatusFfi.completed: LeaveDelivery.left,
-          // The circle is not on this device: nothing of it is left to leave.
-          LeaveStatusFfi.circleNotFound: LeaveDelivery.left,
-          // The intent stands, and the next wake carries it on.
+          // The leave stands, and the next wake carries it on.
           LeaveStatusFfi.proposed: LeaveDelivery.leaving,
           LeaveStatusFfi.pending: LeaveDelivery.leaving,
           LeaveStatusFfi.foregroundOnly: LeaveDelivery.leaving,
           LeaveStatusFfi.engineHeld: LeaveDelivery.leaving,
-          // Refused for good, the intent ended.
-          LeaveStatusFfi.adminMustStepDown: LeaveDelivery.notMade,
+          LeaveStatusFfi.adminMustStepDown: LeaveDelivery.leaving,
+          LeaveStatusFfi.circleNotFound: LeaveDelivery.leaving,
           LeaveStatusFfi.notLeaving: LeaveDelivery.notMade,
         },
       );
@@ -2032,80 +2050,58 @@ void _publishResolutionTests() {
       );
     });
 
-    test(
-      'a repair maps each kind it can answer, none awaiting as made',
-      () async {
-        final t = build();
-        Future<EpochRepairResult> repairWith(RepairOutcomeFfi outcome) {
-          t.driver.repair = outcome;
-          return t.service.repairCircleEpoch(
-            _circleOf(groupId),
-            selfPubkeyHex: 'aa',
-          );
-        }
+    test('a repair maps each kind it can answer, and none as made', () async {
+      final t = build();
+      Future<EpochRepairResult> repairWith(RepairOutcomeFfi outcome) {
+        t.driver.repair = outcome;
+        return t.service.repairCircleEpoch(
+          _circleOf(groupId),
+          selfPubkeyHex: 'aa',
+        );
+      }
 
-        expect(
-          await repairWith(
-            RepairOutcomeFfi(
-              kind: RepairKindFfi.rotated,
-              rotated: evolutionOutcome(PublishStatusFfi.confirmed),
-            ),
+      expect(
+        await repairWith(const RepairOutcomeFfi(kind: RepairKindFfi.scheduled)),
+        isA<EpochRepairScheduled>(),
+      );
+      expect(
+        await repairWith(
+          const RepairOutcomeFfi(
+            kind: RepairKindFfi.skipped,
+            skipped: SkipReasonFfi.pendingProposal,
           ),
-          isA<EpochRepairApplied>(),
-        );
-        expect(
-          await repairWith(
-            RepairOutcomeFfi(
-              kind: RepairKindFfi.rotated,
-              rotated: evolutionOutcome(PublishStatusFfi.unresolved),
-            ),
-          ),
-          isA<EpochRepairAwaitingRelays>(),
-        );
-        expect(
-          await repairWith(
-            const RepairOutcomeFfi(
-              kind: RepairKindFfi.skipped,
-              skipped: SkipReasonFfi.pendingProposal,
-            ),
-          ),
-          isA<EpochRepairSkipped>(),
-        );
-        expect(
-          await repairWith(
-            const RepairOutcomeFfi(
-              kind: RepairKindFfi.refused,
-              refusal: RefusalFfi.routingCollision,
-            ),
-          ),
-          isA<EpochRepairDeferred>(),
-          reason: 'a collided circle is held, as its sends are',
-        );
-        expect(
-          await repairWith(
-            const RepairOutcomeFfi(kind: RepairKindFfi.deferred_),
-          ),
-          isA<EpochRepairDeferred>(),
-        );
-        for (final notMade in [
-          RepairOutcomeFfi(
-            kind: RepairKindFfi.rotated,
-            rotated: evolutionOutcome(PublishStatusFfi.rolledBack),
-          ),
+        ),
+        isA<EpochRepairSkipped>(),
+      );
+      expect(
+        await repairWith(
           const RepairOutcomeFfi(
             kind: RepairKindFfi.refused,
-            refusal: RefusalFfi.foregroundOnly,
+            refusal: RefusalFfi.routingCollision,
           ),
-          const RepairOutcomeFfi(kind: RepairKindFfi.rotated),
-        ]) {
-          await expectLater(
-            repairWith(notMade),
-            throwsA(isA<CircleServiceException>()),
-            reason: '$notMade was answered as a repair',
-          );
-        }
-      },
-    );
+        ),
+        isA<EpochRepairDeferred>(),
+        reason: 'a collided circle is held, as its sends are',
+      );
+      expect(
+        await repairWith(const RepairOutcomeFfi(kind: RepairKindFfi.deferred_)),
+        isA<EpochRepairDeferred>(),
+      );
+      for (final notMade in const [
+        RepairOutcomeFfi(
+          kind: RepairKindFfi.refused,
+          refusal: RefusalFfi.foregroundOnly,
+        ),
+        // MDK refused to schedule it, and says no more.
+        RepairOutcomeFfi(kind: RepairKindFfi.refused),
+      ]) {
+        await expectLater(
+          repairWith(notMade),
+          throwsA(isA<CircleServiceException>()),
+          reason: '$notMade was answered as a repair',
+        );
+      }
+    });
   });
 }
 
@@ -2648,10 +2644,9 @@ void _handoffTests() {
 /// only actor left is this one — and only when the handover has ESTABLISHED
 /// that the service is not the holder.
 ///
-/// The open itself cannot succeed here (`CircleManagerFfi.newInstance` needs
-/// the Rust bridge and throws a `StateError` without it), which is exactly the
-/// failing open these seams hang off. Open ATTEMPTS are counted through the
-/// identity-secret provider, which `withFreshSecret` calls once per open.
+/// Every open fails here, with the bridge's typed answer: it is thrown by the
+/// identity-secret provider, which `withFreshSecret` calls once per open
+/// inside the same `try`, so open ATTEMPTS are counted there too.
 void _orphanedGuardRecoveryTests() {
   /// One `initialize()` against a scripted set of seams.
   ///
@@ -2662,6 +2657,7 @@ void _orphanedGuardRecoveryTests() {
     bool guardHeld = true,
     bool guardReadThrows = false,
     bool forceReleaseThrows = false,
+    OpenFailureKindFfi failure = OpenFailureKindFfi.sessionHeld,
     ForceReleaseOutcomeFfi releaseOutcome = ForceReleaseOutcomeFfi.drained,
   }) async {
     var opens = 0;
@@ -2675,8 +2671,7 @@ void _orphanedGuardRecoveryTests() {
       keyringInitializer: () async {},
       identitySecretBytesProvider: () async {
         opens++;
-        // A fresh buffer per call: `withFreshSecret` scrubs what it is given.
-        return List<int>.filled(32, 7);
+        throw OpenFailureFfi(kind: failure);
       },
       sessionHandover: handover == null
           ? null
@@ -2773,6 +2768,23 @@ void _orphanedGuardRecoveryTests() {
       expect(r.forceReleases, 0);
       expect(r.opens, 1);
     });
+  });
+
+  test('an open that failed for any other cause starts no recovery: nobody '
+      'is asked to let go, and nothing is released', () async {
+    for (final failure in OpenFailureKindFfi.values) {
+      if (failure == OpenFailureKindFfi.sessionHeld) continue;
+      for (final handover in [
+        HandoverOutcome.released,
+        HandoverOutcome.timedOut,
+      ]) {
+        final r = await run(handover: handover, failure: failure);
+        expect(r.handovers, 0, reason: failure.name);
+        expect(r.guardReads, 0, reason: failure.name);
+        expect(r.forceReleases, 0, reason: failure.name);
+        expect(r.opens, 1, reason: failure.name);
+      }
+    }
   });
 
   group('the handover already settled it', () {
@@ -2975,16 +2987,12 @@ void _rejoinAndDisbandTests() {
       );
     });
 
-    test('a decline declines through the core, and the disbanded leave '
-        "deletes this device's copy through the core", () async {
+    test('a decline declines through the core', () async {
       final manager = _RejoinManager();
       final service = serviceOver(manager);
 
       await service.declineGroupRejoin(wrapId);
       expect(manager.declinedWrap, wrapId);
-
-      await service.leaveDisbandedCircle(mlsGroupId: groupId);
-      expect(manager.completedLeave, groupId);
     });
 
     test('an engine error on any of them fails with fixed text, and no log '
@@ -3016,10 +3024,6 @@ void _rejoinAndDisbandTests() {
       await expectLater(
         service.declineGroupRejoin(wrapId),
         fixed('Failed to decline invitation'),
-      );
-      await expectLater(
-        service.leaveDisbandedCircle(mlsGroupId: groupId),
-        fixed('Failed to leave circle'),
       );
       capture.assertNoNeedles([
         _hexOf(groupId),
@@ -3141,7 +3145,6 @@ class _RejoinManager implements CircleManagerFfi {
   List<int>? askedWrap;
   List<int>? confirmedToken;
   List<int>? declinedWrap;
-  List<int>? completedLeave;
 
   static final planted = StateError(
     'group ${'09' * 3} welcomer ${'ab' * 32} at wss://planted.example',
@@ -3185,12 +3188,6 @@ class _RejoinManager implements CircleManagerFfi {
   Future<void> declineGroupRejoin({required List<int> giftWrapId}) async {
     if (throws) throw planted;
     declinedWrap = giftWrapId.toList();
-  }
-
-  @override
-  Future<void> completeLeave({required List<int> mlsGroupId}) async {
-    if (throws) throw planted;
-    completedLeave = mlsGroupId.toList();
   }
 
   @override

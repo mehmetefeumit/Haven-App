@@ -69,7 +69,7 @@ void main() {
           l.invitationOwnChangeUnresolvedError,
       'relaySettingsLegendKeyPackageClock':
           l.relaySettingsLegendKeyPackageClock,
-      'sharingHealthRepairSent': l.sharingHealthRepairSent,
+      'sharingHealthRepairScheduled': l.sharingHealthRepairScheduled,
       'sharingHealthBodyRelaysRequireAuth':
           l.sharingHealthBodyRelaysRequireAuth,
     }.entries) {

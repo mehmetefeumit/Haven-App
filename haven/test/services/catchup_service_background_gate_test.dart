@@ -21,6 +21,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/mock_relay_service.dart';
 
 // ---------------------------------------------------------------------------
@@ -36,6 +37,7 @@ class _CountingRelay extends MockRelayService {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async {
     calls++;
@@ -61,6 +63,7 @@ CatchupService _makeService({
   required bool sharingEnabled,
 }) {
   return CatchupService(
+    gate: fakeSendsGate(),
     relayService: relay,
     circleManagerFactory: () async => _FakeCircleManager(),
     ownPubkeyHex: () async => 'test_pubkey_hex',
@@ -71,6 +74,7 @@ CatchupService _makeService({
 /// Creates a [CatchupService] whose `isBackgroundSharingEnabled` throws.
 CatchupService _makeServiceWithThrowingCheck(_CountingRelay relay) {
   return CatchupService(
+    gate: fakeSendsGate(),
     relayService: relay,
     circleManagerFactory: () async => _FakeCircleManager(),
     ownPubkeyHex: () async => 'test_pubkey_hex',

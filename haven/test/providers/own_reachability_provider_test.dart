@@ -7,14 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
+import 'package:haven/src/rust/api.dart' show DeviceClockComplaintFfi;
 import 'package:haven/src/services/relay_service.dart';
 
 import '../mocks/mock_relay_service.dart' show relayListsCurrent;
 
-const _published = KeyPackageMaintenancePublished(
-  relaysAcked: 1,
-  isFreshSlotMinted: true,
-);
+const _published = KeyPackageMaintenancePublished(relaysAcked: 1);
 
 const _healthyCurrent = KeyPackageMaintenanceHealthy(
   canonicalOnRelays: 1,
@@ -37,11 +35,13 @@ RelayListMaintenanceResult _lists(
   RelayListMaintenanceAction action, {
   bool ownConfirmed = false,
   int respondersProbed = 0,
+  DeviceClockComplaintFfi? clockRejected,
 }) {
   final c = RelayListCategoryResult(
     action: action,
     ownConfirmed: ownConfirmed,
     respondersProbed: respondersProbed,
+    clockRejected: clockRejected,
   );
   return RelayListMaintenanceResult(inbox: c, keyPackage: c);
 }
@@ -174,6 +174,74 @@ void main() {
         );
       },
     );
+
+    group('a relay refusing this account over the clock', () {
+      const blamed = KeyPackageMaintenanceHealthy(
+        canonicalOnRelays: 1,
+        respondersProbed: 1,
+        publishedCurrent: true,
+        clockRejected: DeviceClockComplaintFfi.ahead,
+      );
+      RelayListMaintenanceResult refused(RelayListMaintenanceAction action) =>
+          _lists(action, clockRejected: DeviceClockComplaintFfi.behind);
+
+      test('is not ready, whatever is still served', () {
+        expect(
+          reachabilityOf(blamed, relayListsCurrent),
+          OwnReachability.notReady,
+        );
+        expect(
+          reachabilityOf(
+            _healthyCurrent,
+            refused(RelayListMaintenanceAction.unacknowledged),
+          ),
+          OwnReachability.notReady,
+        );
+        // With nothing else proven either way.
+        expect(reachabilityOf(blamed, _offlineLists), OwnReachability.notReady);
+      });
+
+      test('comes after the reset notice, then no relays', () {
+        const clock = DeviceClockComplaintFfi.ahead;
+        expect(
+          reachabilityOf(
+            const KeyPackageMaintenanceFailed(
+              KeyPackageFailureKind.awaitingResetAcknowledgement,
+              clockRejected: clock,
+            ),
+            _lists(RelayListMaintenanceAction.nothingConfigured),
+          ),
+          OwnReachability.awaitingReset,
+        );
+        expect(
+          reachabilityOf(
+            blamed,
+            _lists(RelayListMaintenanceAction.nothingConfigured),
+          ),
+          OwnReachability.noRelaysConfigured,
+        );
+      });
+
+      test('takes a ready back at that tick, and gives it back at the first '
+          'one without it', () {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final notifier = container.read(ownReachabilityProvider.notifier)
+          ..recordRelayLists(relayListsCurrent)
+          ..recordKeyPackage(_healthyCurrent);
+        OwnReachabilityState state() => container.read(ownReachabilityProvider);
+        expect(state().status, OwnReachability.ready);
+        expect(state().clockRefused, isFalse);
+
+        notifier.recordKeyPackage(blamed);
+        expect(state().status, OwnReachability.notReady);
+        expect(state().clockRefused, isTrue);
+
+        notifier.recordKeyPackage(_healthyCurrent);
+        expect(state().status, OwnReachability.ready);
+        expect(state().clockRefused, isFalse);
+      });
+    });
 
     test('a list the stored setting suppresses does not hold back ready', () {
       expect(

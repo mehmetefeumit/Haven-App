@@ -172,6 +172,7 @@ void main() {
         latitude: 1,
         longitude: 2,
         foreground: false,
+        sendsEpoch: BigInt.zero,
       );
       await pumpEventQueue();
       expect(pool.parked, ['seal'], reason: 'premise: inside its drive');
@@ -199,6 +200,7 @@ void main() {
         circle: _Opaque(),
         mlsGroupId: const [1],
         foreground: false,
+        background: BackgroundSendsFfi(permitted: true, epoch: BigInt.zero),
       );
       await pumpEventQueue();
       expect(pool.parked, ['resumeLeave']);
@@ -341,6 +343,7 @@ class _ParkedPool implements RelayManagerFfi {
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   }) async {
     parked.add('seal');
     await _gate.future;
@@ -352,6 +355,7 @@ class _ParkedPool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) async {
     parked.add('resumeLeave');
     await _gate.future;

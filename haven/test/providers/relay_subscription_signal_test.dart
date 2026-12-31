@@ -521,11 +521,12 @@ class _StubMaintenanceService extends MaintenanceService {
   }) async => relayListsCurrent;
 
   @override
-  Future<KeyPackageMaintenanceOutcome> maintainKeyPackage() async =>
-      const KeyPackageMaintenanceHealthy(
-        canonicalOnRelays: 1,
-        respondersProbed: 1,
-      );
+  Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
+    required bool foreground,
+  }) async => const KeyPackageMaintenanceHealthy(
+    canonicalOnRelays: 1,
+    respondersProbed: 1,
+  );
 }
 
 /// [_Harness] plus the real `maintenanceSchedulerProvider`, so the health tick

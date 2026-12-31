@@ -68,7 +68,7 @@ class _FfiShapedRelay extends MockRelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async {
     kpCalls++;
     return classifyKeyPackageMaintenance(ffiOutcome);
@@ -81,17 +81,17 @@ final _testIdentity = Identity(
   createdAt: DateTime(2024),
 );
 
-/// A tick that republished into a fresh slot and was acked by [relaysAcked]
-/// relays. `relaysHealed == 0` is what `RelayManagerFfi` reports when
-/// `publish_event` came back `AllRelaysFailed` — the event went out and no
-/// relay accepted it.
+/// A tick that sent the package its slot was first given, acked by
+/// [relaysAcked] relays: with none, the core reports the slot alone.
 ///
 /// `relaysTargeted` matches `respondersProbed`: a publish branch is only
 /// reachable once relays are configured AND at least one answered the probe,
 /// so a zero here would describe a tick the Rust side cannot produce.
 KpMaintenanceOutcomeFfi _republishAckedBy(int relaysAcked) {
   return KpMaintenanceOutcomeFfi(
-    action: KpMaintenanceActionFfi.republishedFreshD,
+    action: relaysAcked == 0
+        ? KpMaintenanceActionFfi.seededD
+        : KpMaintenanceActionFfi.republishedStableD,
     canonicalOnRelays: 0,
     relaysTargeted: 2,
     respondersProbed: 2,
@@ -99,7 +99,7 @@ KpMaintenanceOutcomeFfi _republishAckedBy(int relaysAcked) {
     relayErrors: relaysAcked == 0 ? 1 : 0,
     expiredInitKeyPurged: false,
     publishedCurrent: relaysAcked > 0,
-    retiredMalformedSlot: false,
+    newlyAccepted: false,
   );
 }
 
@@ -122,7 +122,7 @@ KpMaintenanceOutcomeFfi _unprobedTick({required int relaysTargeted}) {
     relayErrors: 0,
     expiredInitKeyPurged: false,
     publishedCurrent: false,
-    retiredMalformedSlot: false,
+    newlyAccepted: false,
   );
 }
 
@@ -273,7 +273,7 @@ void main() {
             relayErrors: 0,
             expiredInitKeyPurged: false,
             publishedCurrent: true,
-            retiredMalformedSlot: false,
+            newlyAccepted: false,
           ),
         );
         final container = _containerFor(relay)

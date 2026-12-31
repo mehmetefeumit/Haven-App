@@ -76,9 +76,7 @@ void main() {
       for (final publish in [
         LocationPublishFfi.accepted,
         LocationPublishFfi.expired,
-        LocationPublishFfi.superseded,
         LocationPublishFfi.ended,
-        LocationPublishFfi.inFlight,
         null,
       ]) {
         expect(

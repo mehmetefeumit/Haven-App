@@ -158,6 +158,8 @@ LiveEventRouter _loggingRouter(
   onStatus: (reason) => log.add('status ${reason.name}'),
 );
 
+final _sends = BackgroundSendsFfi(permitted: true, epoch: BigInt.from(7));
+
 void main() {
   group('NostrSubscriptionService', () {
     test('isRunning reflects the engine session', () async {
@@ -919,7 +921,8 @@ void main() {
       },
     );
 
-    test('a SECOND stop still reports the guard the first one left held', () async {
+    test('a SECOND stop still reports the guard the first one left '
+        'held', () async {
       // [stop] clears `_engine` before it returns, so the next stop finds
       // nothing to stop. Answering `idle` there — "nothing was holding
       // anything" — while the wedged core Rust reinstalled into `SESSION` still
@@ -1178,7 +1181,10 @@ void main() {
     test('a burst open hands the engine its budget', () async {
       final (service, engine) = await started();
 
-      await service.openBackgroundBurstWithin(const Duration(seconds: 42));
+      await service.openBackgroundBurstWithin(
+        const Duration(seconds: 42),
+        sends: _sends,
+      );
 
       expect(engine.burstOpenBudgets, [BigInt.from(42000)]);
     });
@@ -1223,7 +1229,10 @@ void main() {
         // never applied — so the distinction is only real if it is pinned here.
         final (service, engine) = await started();
 
-        await service.openBackgroundBurstWithin(const Duration(seconds: 30));
+        await service.openBackgroundBurstWithin(
+          const Duration(seconds: 30),
+          sends: _sends,
+        );
 
         expect(engine.burstOpenCalls, 1);
         expect(
@@ -1258,7 +1267,10 @@ void main() {
         );
 
         await expectLater(
-          () => service.openBackgroundBurstWithin(const Duration(seconds: 30)),
+          () => service.openBackgroundBurstWithin(
+            const Duration(seconds: 30),
+            sends: _sends,
+          ),
           throwsA(
             isA<SubscriptionServiceException>().having(
               (e) => e.message,
@@ -1281,7 +1293,10 @@ void main() {
       );
 
       expect(
-        await service.openBackgroundBurstWithin(const Duration(seconds: 30)),
+        await service.openBackgroundBurstWithin(
+          const Duration(seconds: 30),
+          sends: _sends,
+        ),
         BurstOpenFfi.noSession,
       );
     });
@@ -1293,12 +1308,18 @@ void main() {
         engine.burstOpenAnswer = BurstOpenFfi.noSession;
 
         expect(
-          await service.openBackgroundBurstWithin(const Duration(seconds: 30)),
+          await service.openBackgroundBurstWithin(
+            const Duration(seconds: 30),
+            sends: _sends,
+          ),
           BurstOpenFfi.noSession,
         );
         engine.burstOpenAnswer = BurstOpenFfi.opened;
         expect(
-          await service.openBackgroundBurstWithin(const Duration(seconds: 30)),
+          await service.openBackgroundBurstWithin(
+            const Duration(seconds: 30),
+            sends: _sends,
+          ),
           BurstOpenFfi.opened,
         );
       },
@@ -1408,7 +1429,10 @@ void main() {
             'silently re-open standing REQs in the background',
       );
 
-      await service.openBackgroundBurstWithin(const Duration(seconds: 30));
+      await service.openBackgroundBurstWithin(
+        const Duration(seconds: 30),
+        sends: _sends,
+      );
       expect(service.isPaused, isFalse);
     });
 
@@ -1447,7 +1471,10 @@ void main() {
       expect(failing.isPaused, isTrue);
 
       await expectLater(
-        () => failing.openBackgroundBurstWithin(const Duration(seconds: 30)),
+        () => failing.openBackgroundBurstWithin(
+          const Duration(seconds: 30),
+          sends: _sends,
+        ),
         throwsA(isA<SubscriptionServiceException>()),
       );
       expect(failing.isPaused, isFalse);
@@ -1456,11 +1483,12 @@ void main() {
     test(
       'the pool count reports the REQs, where isPaused reports the intent',
       () async {
-        // The two observables the background-burst promise can be read from, and
-        // the whole reason the count exists: the core raises `paused` as the
-        // FIRST statement of its pause and drops the REQs after it, so there is
-        // a real state — pause entered, subscriptions still registered — in which
-        // an `isPaused` oracle answers "nothing is standing" while something is.
+        // The two observables the background-burst promise can be read from,
+        // and the whole reason the count exists: the core raises `paused` as
+        // the FIRST statement of its pause and drops the REQs after it, so
+        // there is a real state — pause entered, subscriptions still registered
+        // — in which an `isPaused` oracle answers "nothing is standing" while
+        // something is.
         final (service, engine) = await started();
         engine.poolSubscriptions = 3;
 
@@ -2481,7 +2509,7 @@ void main() {
       Object? openError;
       var opened = false;
       final opening = service
-          .openBackgroundBurstWithin(const Duration(seconds: 30))
+          .openBackgroundBurstWithin(const Duration(seconds: 30), sends: _sends)
           .then<void>(
             (_) => opened = true,
             onError: (Object e) => openError = e,

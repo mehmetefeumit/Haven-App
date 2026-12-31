@@ -648,6 +648,88 @@ void main() {
     );
 
     testWidgets(
+      '6b. an invitation too large for that person says so, in full and '
+      'aloud, and never that adding them again or waiting helps',
+      (tester) async {
+        final announcements = captureAccessibilityAnnouncements(tester);
+        final mockRelay = MockRelayService(
+          keyPackageResult: _makeKp(_newMemberHex),
+        );
+        final mockCircle = MockCircleService()
+          ..addMemberResult = const AddMemberResult(
+            delivery: ChangeDelivery.applied,
+            welcomesDelivered: 0,
+            welcomesTotal: 1,
+            // Both facts: adding them again as things stand ends the same.
+            reinviteOwed: true,
+            welcomeTooLarge: true,
+          );
+        final circle = _makeCircle();
+
+        final container = ProviderContainer(
+          overrides: _overrides(mockRelay: mockRelay, mockCircle: mockCircle),
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              theme: ThemeData(
+                useMaterial3: false,
+                splashFactory: InkSplash.splashFactory,
+              ),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => ElevatedButton(
+                    onPressed: () => Navigator.of(ctx).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => AddMemberPage(circle: circle),
+                      ),
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+
+        await _addMember(tester, _newMemberNpub);
+        await tester.pumpAndSettle();
+
+        // Pump individual frames to avoid pumpAndSettle hanging on
+        // JoinWatcher's long-lived timers.
+        await tester.tap(find.byKey(WidgetKeys.addMemberConfirm));
+        await tester.pump();
+        await tester.pump(Duration.zero);
+        await tester.pump(Duration.zero);
+
+        final l10n = AppLocalizations.of(tester.element(find.text('Open')));
+        const isolated = '\u2068Test Circle\u2069';
+        expect(find.text(l10n.changeNoteWelcomeTooLarge), findsOneWidget);
+        expect(announcements, contains(l10n.changeNoteWelcomeTooLarge));
+        expect(find.text(l10n.addMemberReinviteNeeded(isolated)), findsNothing);
+        expect(
+          find.text(l10n.addMemberSentSoFar(0, 1, isolated)),
+          findsNothing,
+        );
+        for (final snack in tester.widgetList<SnackBar>(
+          find.byType(SnackBar),
+        )) {
+          expect(snack.persist, isTrue, reason: 'a remedy stays until read');
+        }
+        container.read(joinWatcherProvider.notifier).cancel();
+      },
+    );
+
+    testWidgets(
       '6b. Welcomes the driver is still sending: the snack says how many '
       'were sent so far and that the rest are sent again, a screen reader '
       'hears it, and the page hands back a partial outcome',

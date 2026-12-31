@@ -186,8 +186,8 @@ void main() {
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
-    testWidgets("leaving a disbanded circle deletes only this device's copy: "
-        'no leave is sent, and it is left at once', (tester) async {
+    testWidgets('leaving a disbanded circle is the same one leave, which the '
+        'core ends at once', (tester) async {
       setTallViewport(tester);
       final disbanded = TestCircleFactory.createCircle(
         displayName: 'Family',
@@ -204,14 +204,7 @@ void main() {
       await tester.tap(find.text('Leave'));
       await tester.pumpAndSettle();
 
-      expect(service.leaveDisbandedCalledWith, [disbanded.mlsGroupId]);
-      expect(
-        service.methodCalls,
-        isNot(contains('leaveCircle')),
-        reason:
-            'no member receives anything for a disbanded circle, so no '
-            'leave proposal is staged or sent',
-      );
+      expect(service.leaveCircleCalledWith, [disbanded.mlsGroupId]);
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
@@ -234,7 +227,6 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(service.methodCalls, contains('leaveCircle'));
-      expect(service.leaveDisbandedCalledWith, isEmpty);
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
@@ -685,11 +677,8 @@ void main() {
       expect(tester.widget<OutlinedButton>(leave).onPressed, isNotNull);
     });
 
-    testWidgets('a circle that ends while its details are open is left as an '
-        'ended circle', (tester) async {
-      // The sheet reads the live circle for its actions (AM-D2-4): a leave
-      // pressed after the disband must not go down the driver path the
-      // driver refuses for an ended circle.
+    testWidgets('a circle that ends while its details are open is left all '
+        'the same', (tester) async {
       setTallViewport(tester);
       final circle = circleWith(selfAdmin: false, withOthers: true);
       final service = MockCircleService(circles: [circle]);
@@ -710,8 +699,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Leave'));
       await tester.pumpAndSettle();
-      expect(service.leaveDisbandedCalledWith, [circle.mlsGroupId]);
-      expect(service.methodCalls, isNot(contains('leaveCircle')));
+      expect(service.leaveCircleCalledWith, [circle.mlsGroupId]);
+      expect(find.text('Left circle successfully'), findsOneWidget);
     });
   });
 }

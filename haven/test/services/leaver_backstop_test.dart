@@ -65,42 +65,41 @@ void main() {
     expect(driver.foregrounds, [true]);
   });
 
-  test(
-    'a leave refused until an admin steps down ends unmade: never asked '
-    'for again, never handed back as left, and said with fixed text',
-    () async {
-      final capture = LogCapture.install();
+  test('a leave the core could not carry on now still stands: asked for again '
+      'at the next wake, and never handed back as left', () async {
+    for (final status in [
+      LeaveStatusFfi.adminMustStepDown,
+      LeaveStatusFfi.circleNotFound,
+      LeaveStatusFfi.foregroundOnly,
+      LeaveStatusFfi.engineHeld,
+    ]) {
       final t = build();
       t.driver.resumeLeaveOutcomes = {
-        a.join(','): const LeaveOutcomeFfi(
-          status: LeaveStatusFfi.adminMustStepDown,
-        ),
+        a.join(','): LeaveOutcomeFfi(status: status),
       };
 
-      final carried = await t.backstop.carryOn(
+      Future<LeaveCarryOn> wake() => t.backstop.carryOn(
         manager: t.manager,
         driver: t.driver,
         inFront: () => true,
       );
+      final carried = await wake();
+      expect(carried.left, isEmpty, reason: status.name);
+      expect(carried.standing, isTrue, reason: status.name);
 
-      expect(carried.left, isEmpty);
-      expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
-      capture
-        ..assertContains('[Leave] carry-on ended unmade')
-        ..assertNoNeedles([
-          _hex(a),
-          _hex(_nostrIdOf(a)),
-          'wss://circle.example',
-        ]);
-    },
-  );
+      await wake();
+      expect(
+        t.driver.groupIds.where((id) => id!.join(',') == a.join(',')),
+        hasLength(2),
+        reason: status.name,
+      );
+    }
+  });
 
-  test('a leave that ended, or whose circle is gone, is handed back by its '
-      'public id', () async {
+  test('a leave that ended is handed back by its public id', () async {
     final t = build();
     t.driver.resumeLeaveOutcomes = {
       a.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.completed),
-      b.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.circleNotFound),
     };
 
     final carried = await t.backstop.carryOn(
@@ -109,11 +108,9 @@ void main() {
       inFront: () => true,
     );
 
-    expect(carried.left.map((c) => c.mlsGroupId), [a, b]);
-    expect(carried.left.map((c) => c.nostrGroupId), [
-      _nostrIdOf(a),
-      _nostrIdOf(b),
-    ]);
+    expect(carried.left.map((c) => c.mlsGroupId), [a]);
+    expect(carried.left.map((c) => c.nostrGroupId), [_nostrIdOf(a)]);
+    expect(carried.standing, isFalse);
   });
 
   test('a standing leave is asked again at the next wake, never twice in one, '
@@ -285,6 +282,7 @@ class _FailingFor extends FakeChangeDriver {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) {
     if (mlsGroupId.join(',') == failing.join(',')) {
       return Future.error(StateError(planted));
@@ -293,6 +291,7 @@ class _FailingFor extends FakeChangeDriver {
       circle: circle,
       mlsGroupId: mlsGroupId,
       foreground: foreground,
+      background: background,
     );
   }
 }
@@ -308,12 +307,14 @@ class _OnCall extends FakeChangeDriver {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) {
     onCall();
     return super.resumeLeave(
       circle: circle,
       mlsGroupId: mlsGroupId,
       foreground: foreground,
+      background: background,
     );
   }
 }

@@ -30,8 +30,14 @@ import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/rust/api.dart'
-    show BacklogOutcomeFfi, BurstOpenFfi, FfiGroupSpec, LiveLifecycleFfi;
+    show
+        BackgroundSendsFfi,
+        BacklogOutcomeFfi,
+        BurstOpenFfi,
+        FfiGroupSpec,
+        LiveLifecycleFfi;
 import 'package:haven/src/services/background_burst_coordinator.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart'
     show Circle, CircleServiceException;
@@ -41,6 +47,7 @@ import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/relay_service.dart' show CatchupResult;
 import 'package:haven/src/services/subscription_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/mock_circle_service.dart';
 import 'map_shell_burst_collaborators_test.dart' show methodSource;
 
@@ -148,8 +155,15 @@ class _RecordingEngine implements SubscriptionService {
   // Nothing else is reachable from the opt-out edge; a call would be the test
   // silently exercising a different path.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async =>
-      throw UnimplementedError();
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
 
   @override
   Future<void> startIntoBurst({
@@ -242,8 +256,15 @@ class _ResumeEngine implements SubscriptionService {
   Future<void> pauseSubscriptions() async => throw UnimplementedError();
 
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async =>
-      throw UnimplementedError();
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
 
   @override
   Future<void> startIntoBurst({
@@ -291,7 +312,15 @@ class _BurstEngine implements SubscriptionService {
   int pauses = 0;
 
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async {
+  Future<void> runBurstMaintenance({
+    required BackgroundSendsFfi? sends,
+  }) async {}
+
+  @override
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async {
     opens++;
     return BurstOpenFfi.opened;
   }
@@ -382,20 +411,21 @@ class _BurstPublisher implements BurstPublisher {
       throw UnimplementedError();
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) async {
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) async {
     published.add(circle.displayName);
   }
 }
 
 class _NoMaintenance implements BurstMaintenance {
   @override
-  Future<void> runKeyPackageIfDue(DateTime now) async {}
-
-  @override
   Future<void> runRelayListIfDue(DateTime now) async {}
 
   @override
-  Future<void> carryOnLeaves() async {}
+  Future<void> carryOnLeaves(BackgroundSendsRead background) async {}
 }
 
 /// In-memory [CircleHealthService] — the persisted half of the health model.
@@ -688,9 +718,9 @@ void main() {
     test(
       'with no burst in flight it pauses the engine and shuts the pool',
       () async {
-        // The C4 branch as it runs on a quiet background window: the toggle goes
-        // off between two publish ticks, so nothing is open but the engine is
-        // still subscribed from the last burst.
+        // The C4 branch as it runs on a quiet background window: the toggle
+        // goes off between two publish ticks, so nothing is open but the engine
+        // is still subscribed from the last burst.
         final engine = _RecordingEngine();
         var shutdowns = 0;
 
@@ -713,9 +743,9 @@ void main() {
     test(
       'a burst in flight reaches its own settle before the engine pauses',
       () async {
-        // Pausing underneath a running burst would cut its ingest mid-replay and
-        // truncate the settle that exists to keep a commit between SEND and OK
-        // from losing its ack (Security Rule 13). So the edge WAITS.
+        // Pausing underneath a running burst would cut its ingest mid-replay
+        // and truncate the settle that exists to keep a commit between SEND and
+        // OK from losing its ack (Security Rule 13). So the edge WAITS.
         final engine = _RecordingEngine();
         final burst = Completer<void>();
         var shutdowns = 0;
@@ -1399,6 +1429,7 @@ void main() {
           publisher: publisher,
           maintenance: _NoMaintenance(),
           stagger: PublishStagger.none(),
+          gate: fakeSendsGate(),
           shutdownPublishPool: () async {},
           burstEnabled: () => true,
           onOpenOutcome: (_) {},

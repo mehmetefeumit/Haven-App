@@ -34,6 +34,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/tile_prefetch_provider.dart';
 import 'package:haven/src/rust/api.dart'
     show
+        BackgroundSendsFfi,
         BacklogOutcomeFfi,
         BurstOpenFfi,
         FfiGroupSpec,
@@ -666,8 +667,9 @@ void main() {
       expect(pool.otherCalls, isEmpty);
     });
 
-    /// Logs in through [login] over a pool that records its shutdown.
-    Future<void> loginShutsThePool(
+    /// Logs in through [login], which must shut the pool once: how many
+    /// identities had been provisioned when it did.
+    Future<int?> provisionedAtTheShutdown(
       Future<void> Function(IdentityNotifier notifier) login,
     ) async {
       // Whatever the last identity left on the pool — a publish, a fetch, a
@@ -695,21 +697,19 @@ void main() {
       await login(container.read(identityNotifierProvider.notifier));
 
       expect(pool.shutdownCalls, 1, reason: 'the pool was left open');
-      expect(provisionedAtShutdown, 0, reason: 'shut after provisioning');
       expect(relay.poolOpenForTest, isFalse);
+      return provisionedAtShutdown;
     }
 
-    test(
-      'createIdentity shuts the publish pool before the identity is '
-      'provisioned',
-      () => loginShutsThePool((n) => n.createIdentity()),
-    );
+    test('createIdentity shuts the publish pool before the identity is '
+        'provisioned', () async {
+      expect(await provisionedAtTheShutdown((n) => n.createIdentity()), 0);
+    });
 
-    test(
-      'importFromNsec shuts the publish pool before the identity is '
-      'provisioned',
-      () => loginShutsThePool((n) => n.importFromNsec('x')),
-    );
+    test('importFromNsec shuts the publish pool before the identity is '
+        'provisioned', () async {
+      expect(await provisionedAtTheShutdown((n) => n.importFromNsec('x')), 0);
+    });
 
     test('the clock reset comes after the stops: a sample recorded while the '
         'first is out is gone', () {
@@ -3279,7 +3279,13 @@ class _RecordingSubscriptionService implements SubscriptionService {
   // no-op'ing means a future change that routes teardown through a burst fails
   // here instead of silently passing on a fake that did nothing.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) =>
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends}) =>
       throw UnimplementedError();
 
   @override

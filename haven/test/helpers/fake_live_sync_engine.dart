@@ -285,15 +285,37 @@ class FakeLiveSyncEngine implements LiveSyncFfi {
   /// The budget each burst open was handed, in milliseconds, in call order.
   final List<BigInt> burstOpenBudgets = [];
 
+  /// What each burst open and burst maintenance was told it may send.
+  final List<({bool permitted, BigInt epoch})> burstSends = [];
+
+  /// How many burst maintenance passes were asked for, and what one throws.
+  int burstMaintenanceCalls = 0;
+  Object? burstMaintenanceThrows;
+
+  @override
+  Future<void> runBurstMaintenance({
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  }) async {
+    burstMaintenanceCalls++;
+    calls.add('burstMaintenance');
+    burstSends.add((permitted: sendsPermitted, epoch: sendsEpoch));
+    final error = burstMaintenanceThrows;
+    if (error != null) return Future<void>.error(error);
+  }
+
   /// What a burst open answers when it does not throw.
   BurstOpenFfi burstOpenAnswer = BurstOpenFfi.opened;
 
   @override
   Future<BurstOpenFfi> openBackgroundBurstWithin({
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) async {
     burstOpenCalls++;
     burstOpenBudgets.add(budgetMs);
+    burstSends.add((permitted: sendsPermitted, epoch: sendsEpoch));
     _paused = false;
     if (failBurstOpen) {
       throw Exception('boom for mls group deadbeefcafef00ddeadbeefcafef00d');

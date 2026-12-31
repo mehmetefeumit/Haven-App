@@ -72,51 +72,30 @@ class _RecordingHealth extends SharingHealthNotifier {
 
 void main() {
   group('the epoch-repair leg', () {
-    test('a repair awaiting its relays shows through the deferred-send cause, '
-        'as every change awaiting them does', () async {
-      // Before: `EpochRepairAwaitingRelays` recorded no cause, so the banner
-      // said nothing while the rotation waited.
-      final health = _RecordingHealth();
-      final selected = _circle('picked');
+    test(
+      'a scheduled repair records no deferred send: nothing was sent',
+      () async {
+        final health = _RecordingHealth();
+        final service = MockCircleService()
+          ..repairCircleEpochResult = const EpochRepairScheduled();
+        final container = _container(
+          service: service,
+          selected: _circle('picked'),
+          health: () => health,
+        );
+        addTearDown(container.dispose);
+        await container.read(identityProvider.future);
+
+        await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+
+        expect(health.deferred, isEmpty);
+      },
+    );
+
+    test('runs against the SELECTED circle, with this device '
+        'identity', () async {
       final service = MockCircleService()
-        ..repairCircleEpochResult = const EpochRepairAwaitingRelays();
-      final container = _container(
-        service: service,
-        selected: selected,
-        health: () => health,
-      );
-      addTearDown(container.dispose);
-      await container.read(identityProvider.future);
-
-      final result = await repairSelectedCircleEpoch(
-        container.read(Provider((r) => r)),
-      );
-
-      expect(result, isA<EpochRepairAwaitingRelays>());
-      expect(health.deferred, [sharingCircleKey(selected)]);
-      expect(health.byUser, [true], reason: "the user's own action");
-    });
-
-    test('a repair made records no deferred send', () async {
-      final health = _RecordingHealth();
-      final service = MockCircleService()
-        ..repairCircleEpochResult = const EpochRepairApplied();
-      final container = _container(
-        service: service,
-        selected: _circle('picked'),
-        health: () => health,
-      );
-      addTearDown(container.dispose);
-      await container.read(identityProvider.future);
-
-      await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
-
-      expect(health.deferred, isEmpty);
-    });
-
-    test('runs against the SELECTED circle, with this device identity', () async {
-      final service = MockCircleService()
-        ..repairCircleEpochResult = const EpochRepairApplied();
+        ..repairCircleEpochResult = const EpochRepairScheduled();
       final container = _container(
         service: service,
         selected: _circle('picked'),
@@ -131,7 +110,7 @@ void main() {
         container.read(Provider((r) => r)),
       );
 
-      expect(result, isA<EpochRepairApplied>());
+      expect(result, isA<EpochRepairScheduled>());
       expect(service.repairCircleEpochCalls, hasLength(1));
       final call = service.repairCircleEpochCalls.single;
       expect(call.circle.displayName, 'picked');

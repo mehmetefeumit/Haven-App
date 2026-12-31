@@ -97,7 +97,8 @@ import 'package:flutter_test/flutter_test.dart';
 ///   ways a staged MLS commit is RESOLVED. A resolution that is abandoned
 ///   half-way leaves the group in `PendingPublish`, where every later send
 ///   fails.
-/// * the thirteen `*Driven` entries — each sends what its circle owes, waits
+/// * `runBurstMaintenance`, which sends as they do, and the twelve `*Driven`
+///   entries — each sends what its circle owes, waits
 ///   for a relay's acknowledgement and resolves it inside the one call. A
 ///   bound cuts no Rust future; it lets the caller go on to a teardown that
 ///   shuts the pool under the drive, which leaves its sends to the next wake
@@ -114,11 +115,11 @@ const _criticalMethods = {
   'ingestDriven',
   'leaveDriven',
   'publishLocationDriven',
-  'reinviteDriven',
   'removeMembersDriven',
   'repairRotationDriven',
   'resumeDriven',
   'resumeLeaveDriven',
+  'runBurstMaintenance',
   'sealLocationDriven',
   'selfDemoteDriven',
   'updateCircleRelaysDriven',
@@ -166,10 +167,12 @@ const _criticalFutures = {
 /// in the same change — which is the point: someone has to say so.
 const _teardownOwners = <String, Set<String>>{
   'lib/src/services/background_burst_coordinator.dart': {
+    'runBurstMaintenance',
     'settleBeforePause',
     'pauseSubscriptions',
   },
   'lib/src/services/nostr_subscription_service.dart': {
+    'runBurstMaintenance',
     'settleBeforePause',
     'pauseSubscriptions',
   },
@@ -185,7 +188,6 @@ const _teardownOwners = <String, Set<String>>{
     'ingestDriven',
     'leaveDriven',
     'publishLocationDriven',
-    'reinviteDriven',
     'removeMembersDriven',
     'repairRotationDriven',
     'resumeDriven',
@@ -1067,7 +1069,7 @@ class _S {
   });
 
   group('the derivation fires on the real coordinator (anti-vacuity)', () {
-    test('_closeBurst is derived critical, and _runBurst through it', () {
+    test('_closeBurst is derived critical, and _runBurst through a helper', () {
       final wrappers = criticalWrappersIn(
         parseString(
           content: _read(_coordinator),
@@ -1084,7 +1086,8 @@ class _S {
       );
       expect(
         wrappers['_runBurst'],
-        contains('_closeBurst()'),
+        // The first of its two critical helpers, in source order.
+        contains('_foldMaintenance() → runBurstMaintenance()'),
         reason: 'the transitive hop must still close over the real file',
       );
     });
@@ -1172,7 +1175,6 @@ class _S {
         ('addMembers', 'addMembersDriven'),
         ('ingest', 'ingestDriven'),
         ('resume', 'resumeDriven'),
-        ('reinvite', 'reinviteDriven'),
         ('sealLocation', 'sealLocationDriven'),
         ('publishLocation', 'publishLocationDriven'),
         ('leave', 'leaveDriven'),

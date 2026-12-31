@@ -112,9 +112,7 @@ void main() {
       for (final answer in [
         LocationPublishFfi.unreachable,
         LocationPublishFfi.expired,
-        LocationPublishFfi.superseded,
         LocationPublishFfi.ended,
-        LocationPublishFfi.inFlight,
       ]) {
         circleService.publishAnswers = [answer];
 

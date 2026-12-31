@@ -17,8 +17,6 @@ void main() {
         // Not made: made later, or retired at the next open with a notice.
         PublishStatusFfi.queued: ChangeDelivery.awaitingRelays,
         PublishStatusFfi.rolledBack: ChangeDelivery.rejected,
-        PublishStatusFfi.stale: ChangeDelivery.rejected,
-        PublishStatusFfi.unrecorded: ChangeDelivery.rejected,
         PublishStatusFfi.refused: ChangeDelivery.rejected,
       },
     );

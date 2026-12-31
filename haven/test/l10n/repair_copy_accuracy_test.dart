@@ -223,7 +223,7 @@ const _forbidden = <String, _Forbidden>{
 /// Every string this guard covers, for one locale.
 List<(String, String)> _repairStrings(AppLocalizations l) => [
   ('sharingHealthRepairAction', l.sharingHealthRepairAction),
-  ('sharingHealthRepairSent', l.sharingHealthRepairSent),
+  ('sharingHealthRepairScheduled', l.sharingHealthRepairScheduled),
   ('sharingHealthBodyUnrecoverable', l.sharingHealthBodyUnrecoverable),
   ('sharingHealthRepairNothingToDo', l.sharingHealthRepairNothingToDo),
   ('sharingHealthRepairHintAnyMember', l.sharingHealthRepairHintAnyMember),
@@ -297,11 +297,11 @@ void main() {
 
       test('does not claim sharing is working again', () {
         expect(
-          violations(l.sharingHealthRepairSent, forbidden.restored),
+          violations(l.sharingHealthRepairScheduled, forbidden.restored),
           isEmpty,
           reason:
               '$code: the others only apply the repair when they next RECEIVE '
-              'it — "${l.sharingHealthRepairSent}"',
+              'it — "${l.sharingHealthRepairScheduled}"',
         );
       });
 
@@ -340,8 +340,8 @@ void main() {
     // pass. English only: the translations still carry the older sentence.
     final sent = RegExp(r'\b(sent|made|done)\b', caseSensitive: false);
     final l = lookupAppLocalizations(const Locale('en'));
-    expect(l.sharingHealthRepairSent, isNot(matches(sent)));
-    expect(l.sharingHealthRepairSent, startsWith('Haven will repair'));
+    expect(l.sharingHealthRepairScheduled, isNot(matches(sent)));
+    expect(l.sharingHealthRepairScheduled, startsWith('Haven will repair'));
     expect('Repair sent. The others will catch up', matches(sent));
   });
 

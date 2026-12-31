@@ -33,6 +33,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/rust/api.dart' show FfiRelayEvent, FfiRelayEventKind;
 import 'package:haven/src/services/background_burst_coordinator.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/data_directory_provider.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
@@ -44,6 +45,7 @@ import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/subscription_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_live_sync_engine.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_circle_service.dart';
@@ -1252,6 +1254,7 @@ void main() {
         maintenance: _NothingToMaintain(),
         stagger: PublishStagger.none(),
         shutdownPublishPool: () async {},
+        gate: fakeSendsGate(),
         burstEnabled: () => true,
         onOpenOutcome: (_) {},
       );
@@ -1529,17 +1532,18 @@ class _NothingToPublish implements BurstPublisher {
   void recordBurstPublishSkipped(Iterable<Circle> circles) {}
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) async {}
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) async {}
 }
 
 /// A burst's maintenance, with nothing due.
 class _NothingToMaintain implements BurstMaintenance {
   @override
-  Future<void> runKeyPackageIfDue(DateTime now) async {}
-
-  @override
   Future<void> runRelayListIfDue(DateTime now) async {}
 
   @override
-  Future<void> carryOnLeaves() async {}
+  Future<void> carryOnLeaves(BackgroundSendsRead background) async {}
 }

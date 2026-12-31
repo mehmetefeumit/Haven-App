@@ -86,7 +86,7 @@ void main() {
 
   group('publish signal', () {
     test(
-      "a drive's clock evidence raises the relay signal in its direction",
+      "a refusal's clock evidence raises the relay signal in its direction",
       () {
         for (final (evidence, complaint) in [
           (DeviceClockComplaintFfi.ahead, DeviceClockComplaint.ahead),
@@ -99,7 +99,7 @@ void main() {
           final detector = ClockSkewDetector();
           addTearDown(detector.dispose);
 
-          detector.recordDriveClockRejection(evidence);
+          detector.recordRelayRejection(ClockedSend.change, evidence);
 
           expect(
             detector.status.signal,
@@ -140,45 +140,78 @@ void main() {
       addTearDown(detector.dispose);
 
       detector
-        ..recordDriveClockRejection(DeviceClockComplaintFfi.ahead)
-        ..recordDriveAccepted();
+        ..recordRelayRejection(
+          ClockedSend.change,
+          DeviceClockComplaintFfi.ahead,
+        )
+        ..recordRelayAccepted(ClockedSend.change);
       expect(detector.status.signal, ClockSkewSignal.none);
 
-      detector.recordDriveClockRejection(DeviceClockComplaintFfi.behind);
+      detector.recordRelayRejection(
+        ClockedSend.change,
+        DeviceClockComplaintFfi.behind,
+      );
       expect(detector.status.complaint, DeviceClockComplaint.behind);
     });
 
-    test('a send a relay took, or one every relay refused for something '
-        'else, clears a raised signal', () {
-      for (final publish in [
-        LocationPublishFfi.accepted,
-        LocationPublishFfi.refused,
-      ]) {
-        final detector = ClockSkewDetector();
-        addTearDown(detector.dispose);
+    test('a location a relay took clears the signal a location raised', () {
+      final detector = ClockSkewDetector();
+      addTearDown(detector.dispose);
 
-        detector
-          ..recordLocationPublish(LocationPublishFfi.clockAhead)
-          ..recordLocationPublish(publish);
+      detector
+        ..recordLocationPublish(LocationPublishFfi.clockAhead)
+        ..recordLocationPublish(LocationPublishFfi.accepted);
 
-        expect(
-          detector.status.signal,
-          ClockSkewSignal.none,
-          reason: '$publish',
-        );
-      }
+      expect(detector.status.signal, ClockSkewSignal.none);
     });
 
-    test('a send no relay was reached for, or that was not sent, does not '
-        'clear a raised signal', () {
-      // A dropped connection says nothing either way about the clock; letting
-      // it clear the verdict would hide a clock that is still wrong.
+    test(
+      'an acceptance ends the complaint of its own kind and of no other',
+      () {
+        for (final refused in ClockedSend.values) {
+          for (final taken in ClockedSend.values) {
+            final detector = ClockSkewDetector();
+            addTearDown(detector.dispose);
+
+            detector
+              ..recordRelayRejection(refused, DeviceClockComplaintFfi.ahead)
+              ..recordRelayAccepted(taken);
+
+            expect(
+              detector.status.signal,
+              refused == taken
+                  ? ClockSkewSignal.none
+                  : ClockSkewSignal.relayRejectedTimestamp,
+              reason: 'refused ${refused.name}, taken ${taken.name}',
+            );
+          }
+        }
+      },
+    );
+
+    test('the signal stands until the last kind refused is taken', () {
+      final detector = ClockSkewDetector();
+      addTearDown(detector.dispose);
+      for (final kind in ClockedSend.values) {
+        detector.recordRelayRejection(kind, DeviceClockComplaintFfi.ahead);
+      }
+      for (final kind in ClockedSend.values) {
+        expect(detector.status.signal, ClockSkewSignal.relayRejectedTimestamp);
+        detector.recordRelayAccepted(kind);
+      }
+      expect(detector.status.signal, ClockSkewSignal.none);
+    });
+
+    test('a send refused for something else, that reached no relay, or that '
+        'was not sent, does not clear a raised signal', () {
+      // Neither a dropped connection nor a refusal for another reason (a
+      // sign-in, say) took a timestamp; letting it clear the verdict would
+      // hide a clock that is still wrong.
       for (final publish in [
+        LocationPublishFfi.refused,
         LocationPublishFfi.unreachable,
         LocationPublishFfi.expired,
-        LocationPublishFfi.superseded,
         LocationPublishFfi.ended,
-        LocationPublishFfi.inFlight,
       ]) {
         final detector = ClockSkewDetector();
         addTearDown(detector.dispose);

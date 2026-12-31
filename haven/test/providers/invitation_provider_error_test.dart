@@ -20,6 +20,7 @@ import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/circle_service_retention_stubs.dart';
 import '../mocks/mock_relay_preferences_service.dart';
 
@@ -206,11 +207,12 @@ class _MockIdentityService implements IdentityService {
 }
 
 /// Mock relay service for testing.
-class _MockRelayService implements RelayService {
+class _MockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -223,7 +225,7 @@ class _MockRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -311,7 +313,6 @@ class _MockCircleServiceThrowsErrorOnProcess
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -353,6 +354,7 @@ class _MockCircleServiceThrowsErrorOnProcess
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -387,7 +389,6 @@ class _MockCircleServiceThrowsOnFirst
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -443,6 +444,7 @@ class _MockCircleServiceThrowsOnFirst
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -477,7 +479,6 @@ class _MockCircleServiceMixedErrors
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -536,6 +537,7 @@ class _MockCircleServiceMixedErrors
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override

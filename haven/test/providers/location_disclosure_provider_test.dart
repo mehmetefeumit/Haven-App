@@ -466,10 +466,14 @@ void main() {
       ValueNotifier<bool?> result, {
       bool force = false,
       bool isIOS = false,
+      void Function()? endBackgroundSends,
     }) => ProviderScope(
       overrides: [
         locationDisclosureControllerProvider.overrideWith(
-          (_) => LocationDisclosureController(isIOS: isIOS),
+          (_) => LocationDisclosureController(
+            isIOS: isIOS,
+            endBackgroundSends: endBackgroundSends,
+          ),
         ),
       ],
       child: MaterialApp(
@@ -526,6 +530,33 @@ void main() {
       expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
       expect(result.value, isNull, reason: 'asked twice');
     });
+
+    for (final (answer, ends) in [
+      (WidgetKeys.locationDisclosureNotNow, 1),
+      (WidgetKeys.locationDisclosureAgree, 0),
+    ]) {
+      testWidgets("${ends == 1 ? 'Not now ends' : 'Agree keeps'} what a "
+          'background call under way may still send, once the answer is '
+          'stored', (tester) async {
+        SharedPreferences.setMockInitialValues(v1SharingOn);
+        final prefs = await SharedPreferences.getInstance();
+        final promptedAtEnd = <int?>[];
+        await tester.pumpWidget(
+          host(
+            ValueNotifier<bool?>(null),
+            endBackgroundSends: () => promptedAtEnd.add(
+              prefs.getInt(kLocationDisclosureBackgroundPromptedVersionKey),
+            ),
+          ),
+        );
+        await trigger(tester);
+        await tester.tap(find.byKey(answer));
+        await tester.pumpAndSettle();
+        expect(promptedAtEnd, [
+          for (var i = 0; i < ends; i++) kBackgroundDisclosureVersion,
+        ]);
+      });
+    }
 
     testWidgets('Agree records the current version', (tester) async {
       SharedPreferences.setMockInitialValues(v1SharingOn);
@@ -705,7 +736,17 @@ void main() {
     late _FakeAllTime allTime;
     late List<bool> resumedReads;
 
+    late int ended;
+
     Widget host(ValueNotifier<bool?> result) => ProviderScope(
+      overrides: [
+        locationDisclosureControllerProvider.overrideWith(
+          (_) => LocationDisclosureController(
+            isIOS: false,
+            endBackgroundSends: () => ended++,
+          ),
+        ),
+      ],
       child: MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
@@ -739,7 +780,10 @@ void main() {
     const leadFragment = 'Background sharing has changed since you';
     const stepFragment = 'Next, on the screen Android opens';
 
-    setUp(() => resumedReads = []);
+    setUp(() {
+      resumedReads = [];
+      ended = 0;
+    });
 
     testWidgets('Android 11+ with an older acceptance: ONE dialog, carrying '
         'the all-time step; Agree records the current version, then requests', (
@@ -763,6 +807,7 @@ void main() {
 
       expect(find.byType(AlertDialog), findsNothing, reason: 'a 2nd dialog');
       expect(allTime.requests, 1);
+      expect(ended, 0, reason: 'an agreement ends nothing');
       final prefs = await SharedPreferences.getInstance();
       expect(
         prefs.getInt(kLocationDisclosureBackgroundVersionKey),
@@ -811,6 +856,7 @@ void main() {
       await tester.tap(find.byKey(WidgetKeys.locationDisclosureNotNow));
       await tester.pumpAndSettle();
       expect(allTime.requests, 0);
+      expect(ended, 1, reason: 'declining ends the background sends');
 
       await step(tester);
       expect(find.byType(AlertDialog), findsNothing, reason: 're-nagged');

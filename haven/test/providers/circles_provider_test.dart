@@ -541,7 +541,6 @@ class _ThrowingCircleService implements CircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -575,9 +574,6 @@ class _ThrowingCircleService implements CircleService {
       LeaveDelivery.left;
 
   @override
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {}
-
-  @override
   Future<List<RejoinOffer>> rejoinOffersForInvitation(
     List<int> invitationId,
   ) async => const [];
@@ -608,6 +604,7 @@ class _ThrowingCircleService implements CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -682,7 +679,7 @@ class _ThrowingCircleService implements CircleService {
   Future<EpochRepairResult> repairCircleEpoch(
     Circle circle, {
     required String selfPubkeyHex,
-  }) async => const EpochRepairApplied();
+  }) async => const EpochRepairScheduled();
 
   @override
   Future<ChangeDelivery> updateCircleRelays({
@@ -753,7 +750,6 @@ class _ThrowingErrorCircleService implements CircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -787,9 +783,6 @@ class _ThrowingErrorCircleService implements CircleService {
       LeaveDelivery.left;
 
   @override
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {}
-
-  @override
   Future<List<RejoinOffer>> rejoinOffersForInvitation(
     List<int> invitationId,
   ) async => const [];
@@ -820,6 +813,7 @@ class _ThrowingErrorCircleService implements CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -894,7 +888,7 @@ class _ThrowingErrorCircleService implements CircleService {
   Future<EpochRepairResult> repairCircleEpoch(
     Circle circle, {
     required String selfPubkeyHex,
-  }) async => const EpochRepairApplied();
+  }) async => const EpochRepairScheduled();
 
   @override
   Future<ChangeDelivery> updateCircleRelays({

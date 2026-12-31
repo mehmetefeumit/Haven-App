@@ -405,6 +405,30 @@ void main() {
       },
     );
 
+    testWidgets('an accept waiting on an own change says so and keeps the '
+        'invitation, and a second press joins', (tester) async {
+      final service = _OwnChangeUnresolvedCircleService();
+      final l10n = await pumpList(tester, service);
+
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(l10n.invitationOwnChangeUnresolvedError),
+        findsOneWidget,
+      );
+      expect(find.text(l10n.invitationAcceptError), findsNothing);
+      expectLongDismissibleSnack(tester, l10n);
+      expect(find.byType(InvitationCard), findsOneWidget);
+
+      await tester.tap(find.text(l10n.commonDismiss));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(l10n.invitationCardAccept));
+      await tester.pumpAndSettle();
+      expect(service.accepts, 2);
+      expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+    });
+
     group(
       'an invitation that would replace a circle already on this phone',
       () {
@@ -738,6 +762,37 @@ void main() {
           expect(service.confirmedOffers, hasLength(2));
           expect(find.text(l10n.invitationAcceptError), findsOneWidget);
           expect(find.byType(InvitationCard), findsOneWidget);
+        });
+
+        testWidgets('a confirmation waiting on an own change says so and keeps '
+            'the invitation, and pressing again joins', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ]
+            ..rejoinConfirms = [
+              const InvitationOwnChangeUnresolvedException(),
+              TestCircleFactory.createCircle(mlsGroupId: offer.mlsGroupId),
+            ];
+          final l10n = await pumpRejoin(tester, service);
+
+          await tapAccept(tester, l10n);
+          await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
+          await tester.pumpAndSettle();
+          expect(
+            find.text(l10n.invitationOwnChangeUnresolvedError),
+            findsOneWidget,
+          );
+          expect(find.text(l10n.invitationAcceptError), findsNothing);
+          expect(find.byType(InvitationCard), findsOneWidget);
+
+          await tester.tap(find.text(l10n.commonDismiss));
+          await tester.pumpAndSettle();
+          await tapAccept(tester, l10n);
+          await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
+          await tester.pumpAndSettle();
+          expect(service.confirmedOffers, [offer, offer]);
+          expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
         });
 
         testWidgets('an offer the core declined (written by someone other than '
@@ -1530,6 +1585,22 @@ class _NeedsNewInviteCircleService extends MockCircleService {
     methodCalls.add('acceptInvitation');
     _resolved = true;
     throw const InvitationNeedsNewInviteException();
+  }
+}
+
+/// A circle service whose first accept waits on a change of this device's
+/// own, and whose next joins.
+class _OwnChangeUnresolvedCircleService extends MockCircleService {
+  int accepts = 0;
+
+  @override
+  Future<List<Invitation>> getPendingInvitations() async =>
+      accepts > 1 ? [] : [_invitation()];
+
+  @override
+  Future<Circle> acceptInvitation(List<int> mlsGroupId) async {
+    if (++accepts == 1) throw const InvitationOwnChangeUnresolvedException();
+    return TestCircleFactory.createCircle(mlsGroupId: mlsGroupId);
   }
 }
 

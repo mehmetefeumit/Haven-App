@@ -109,7 +109,6 @@ class _CreateCountingDriver extends FakeChangeDriver {
   @override
   Future<CircleCreationOutcomeFfi> createCircle({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     required String circleType,
@@ -137,7 +136,6 @@ final Matcher _reachesTheCore = throwsA(
 
 Future<CircleCreationResult> _create(NostrCircleService service) =>
     service.createCircle(
-      identitySecretBytes: List<int>.filled(32, 7),
       memberKeyPackages: const [],
       name: 'New Circle',
       circleType: CircleType.locationSharing,
@@ -207,8 +205,8 @@ void main() {
     test(
       'counts only accepted memberships, never pending invitations',
       () async {
-        // A pending invitation publishes nothing, so it occupies no burst slot —
-        // counting it would refuse a create the coverage argument allows.
+        // A pending invitation publishes nothing, so it occupies no burst slot
+        // — counting it would refuse a create the coverage argument allows.
         final manager = _FakeManager(
           visible: [
             ..._rows(kMaxCirclesPerAccount + 5, status: 'pending'),

@@ -8,6 +8,7 @@ import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 import 'package:haven/src/utils/log_alias.dart';
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/circle_service_retention_stubs.dart';
 import '../mocks/mock_circle_service.dart';
@@ -326,7 +327,7 @@ void main() {
             LocationPublishSent(acked: true) => 'acked',
             LocationPublishSent(acked: false) => 'not acked',
             LocationPublishDeferred() => 'held',
-            LocationPublishInFlight() => 'in flight',
+            LocationPublishStopped() => 'stopped',
           };
         }
 
@@ -339,9 +340,7 @@ void main() {
           LocationPublishFfi.clockUnspecified: 'not acked',
           // Not sent: nothing reached a relay.
           LocationPublishFfi.expired: 'held',
-          LocationPublishFfi.superseded: 'held',
           LocationPublishFfi.ended: 'held',
-          LocationPublishFfi.inFlight: 'in flight',
         });
       });
 
@@ -356,6 +355,24 @@ void main() {
         );
 
         expect(outcome, isA<LocationPublishDeferred>());
+        expect(
+          mockCircleService.methodCalls,
+          isNot(contains('publishSealedLocation')),
+        );
+      });
+
+      test('a seal the end of the background sends stopped is returned typed '
+          'and sends nothing', () async {
+        mockCircleService.stopSeals = true;
+
+        final outcome = await service.publishLocation(
+          mlsGroupId: [1, 2, 3],
+          nostrGroupId: [4, 5, 6],
+          latitude: 1,
+          longitude: 2,
+        );
+
+        expect(outcome, isA<LocationPublishStopped>());
         expect(
           mockCircleService.methodCalls,
           isNot(contains('publishSealedLocation')),
@@ -3358,6 +3375,7 @@ class _ThrowOnFirstDecryptService
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -3366,7 +3384,6 @@ class _ThrowOnFirstDecryptService
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -3417,11 +3434,12 @@ class _ThrowOnFirstDecryptService
 }
 
 /// A mock relay service that allows adding messages between fetches.
-class _MutableMockRelayService implements RelayService {
+class _MutableMockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -3434,7 +3452,7 @@ class _MutableMockRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -3524,11 +3542,12 @@ class _MutableMockRelayService implements RelayService {
 /// incremented before the `await` in `fetchMemberLocations` resumes — the
 /// fence check that immediately follows the relay await will then observe
 /// the mismatch and abort.
-class _PauseRacingRelayService implements RelayService {
+class _PauseRacingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -3541,7 +3560,7 @@ class _PauseRacingRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -3622,11 +3641,12 @@ class _PauseRacingRelayService implements RelayService {
 /// `fetchGroupMessages` call. Used to assert that `_lastFetchTime` is
 /// retained across `onAppPaused`, so the post-resume fetch issues an
 /// incremental query rather than pulling full history.
-class _SinceCapturingRelayService implements RelayService {
+class _SinceCapturingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -3639,7 +3659,7 @@ class _SinceCapturingRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,

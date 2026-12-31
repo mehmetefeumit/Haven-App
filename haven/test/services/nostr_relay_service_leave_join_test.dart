@@ -26,7 +26,6 @@ class _Pool implements RelayManagerFfi {
   Future<LeaveOutcomeFfi> leaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) => _parked('leave');
 
   @override
@@ -34,6 +33,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => _parked('resumeLeave');
 
   @override
@@ -74,9 +74,13 @@ void main() {
   });
 
   Future<LeaveOutcomeFfi> press(List<int> group) =>
-      service.leave(circle: manager, mlsGroupId: group, foreground: true);
-  Future<LeaveOutcomeFfi> carryOn(List<int> group) =>
-      service.resumeLeave(circle: manager, mlsGroupId: group, foreground: true);
+      service.leave(circle: manager, mlsGroupId: group);
+  Future<LeaveOutcomeFfi> carryOn(List<int> group) => service.resumeLeave(
+    circle: manager,
+    mlsGroupId: group,
+    foreground: true,
+    background: null,
+  );
 
   test('a leave asked for twice at once is one leave', () async {
     final first = press(_a);

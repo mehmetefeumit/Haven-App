@@ -3,6 +3,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/mock_relay_service.dart';
 
 /// A relay service that records `runCatchup` and returns a known result.
@@ -15,6 +16,7 @@ class _RecordingRelay extends MockRelayService {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async {
     calls++;
@@ -38,6 +40,7 @@ void main() {
       () async {
         final relay = _RecordingRelay();
         final service = CatchupService(
+          gate: fakeSendsGate(),
           relayService: relay,
           circleManagerFactory: () async => _FakeCircleManager(),
           ownPubkeyHex: () async => 'deadbeef_pubkey',
@@ -56,6 +59,7 @@ void main() {
     test('no-ops (no relay call) when there is no identity', () async {
       final relay = _RecordingRelay();
       final service = CatchupService(
+        gate: fakeSendsGate(),
         relayService: relay,
         circleManagerFactory: () async => _FakeCircleManager(),
         ownPubkeyHex: () async => null,
@@ -70,6 +74,7 @@ void main() {
     test('returns empty (never throws) when a dependency throws', () async {
       final relay = _RecordingRelay();
       final service = CatchupService(
+        gate: fakeSendsGate(),
         relayService: relay,
         circleManagerFactory: () async =>
             throw StateError('manager unavailable'),

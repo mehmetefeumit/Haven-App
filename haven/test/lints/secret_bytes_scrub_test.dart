@@ -362,7 +362,7 @@ class _S {
         const source = '''
 class _S {
   Future<void> go(List<int> identitySecretBytes) async {
-    await ffi.createCircle(
+    await ffi.loadFromBytes(
       identitySecretBytes: Uint8List.fromList(identitySecretBytes),
     );
   }

@@ -688,6 +688,21 @@ class _S {
       );
     });
 
+    test('a resume ends the background sends in its first synchronous run', () {
+      // What the flag cannot reach: a background call past its last read of
+      // it, waiting for the session.
+      final resume = methodSource(
+        source,
+        className: '_MapShellState',
+        method: '_onResumed',
+      );
+      final end = resume.indexOf('.endBackgroundSends()');
+      expect(end, isNonNegative);
+      final firstAwait = resume.indexOf(RegExp(r'\bawait\b'));
+      if (firstAwait >= 0) expect(end, lessThan(firstAwait));
+      expect(end, lessThan(resume.indexOf('setTickSink(')));
+    });
+
     test('the remaining collaborators are the real ones', () {
       // Each is read ONCE here, and each has exactly one production source.
       // A double built in their place would be a burst that publishes over
@@ -706,6 +721,7 @@ class _S {
         args['maintenance'],
         'ref.read(maintenanceSchedulerProvider.notifier)',
       );
+      expect(args['gate'], 'ref.read(backgroundSendsGateProvider)');
       expect(args['stagger'], 'ref.read(locationPublishStaggerProvider)');
       expect(
         args['shutdownPublishPool'],

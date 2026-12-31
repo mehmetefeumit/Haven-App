@@ -49,6 +49,7 @@ import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/background_task_fakes.dart';
 
@@ -267,13 +268,7 @@ void main() {
         circles: [circleFixture(seed: 1)],
         events: FakeLocationEventService(jitteredSecs: 100),
       );
-      harness.relay.driveOutcome = ResumeOutcomeFfi(
-        withdrawn: const [],
-        requeued: const [],
-        replayed: const [],
-        retryAfterMs: BigInt.from(600000),
-        errored: false,
-      );
+      harness.relay.nextDrive = driveOutcome(retryAfterMs: BigInt.from(600000));
       // The cycle's schedule is kept on the wall clock, as every cycle test
       // here keeps it; the drive's wait is read against each tick's instant.
       final at = DateTime.now();
@@ -286,6 +281,42 @@ void main() {
       expect(harness.relay.drives, hasLength(2));
     });
 
+    test('a drive cut short is asked again at the next cycle, whatever wait '
+        'it names', () async {
+      final harness = await BackgroundTaskHarness.start(
+        circles: [circleFixture(seed: 1)],
+        events: FakeLocationEventService(jitteredSecs: 100),
+      );
+      harness.relay.nextDrive = driveOutcome(
+        cutShort: true,
+        retryAfterMs: BigInt.from(600000),
+      );
+      final at = DateTime.now();
+
+      await harness.tick(at);
+      await harness.tick(at.add(const Duration(minutes: 9)));
+      expect(harness.relay.drives, hasLength(2));
+    });
+
+    test('every drive and leave names what it may send, read in its own '
+        'cycle', () async {
+      final harness = await BackgroundTaskHarness.start(
+        circles: [circleFixture(seed: 1)],
+        events: FakeLocationEventService(jitteredSecs: 100),
+      );
+      final at = DateTime.now();
+      await harness.tick(at);
+      harness.relay.endBackgroundSends();
+      await harness.tick(at.add(const Duration(minutes: 9)));
+      // The stored-record drive and the leave carry-on, each cycle.
+      expect(harness.relay.backgrounds.map((b) => b?.epoch), [
+        BigInt.zero,
+        BigInt.zero,
+        BigInt.one,
+        BigInt.one,
+      ]);
+    });
+
     test('no drive log line names a circle, a relay or a group', () async {
       final logs = LogCapture.install();
       final circle = circleFixture(seed: 1);
@@ -293,9 +324,7 @@ void main() {
           'circle ${hexOf(circle.circle.mlsGroupId)} at '
           'wss://planted.relay.example';
       final errored = await BackgroundTaskHarness.start(circles: [circle]);
-      errored.relay.driveOutcome = ResumeOutcomeFfi(
-        withdrawn: const [],
-        requeued: const [],
+      errored.relay.nextDrive = driveOutcome(
         replayed: [
           LocationMessageResultFfi(
             kind: LocationMessageResultKindFfi.location,
@@ -335,9 +364,7 @@ void main() {
     test('a fix the drive replays is filed under its own circle', () async {
       final circle = circleFixture(seed: 1);
       final harness = await BackgroundTaskHarness.start(circles: [circle]);
-      harness.relay.driveOutcome = ResumeOutcomeFfi(
-        withdrawn: const [],
-        requeued: const [],
+      harness.relay.nextDrive = driveOutcome(
         replayed: [
           LocationMessageResultFfi(
             kind: LocationMessageResultKindFfi.location,
@@ -353,7 +380,6 @@ void main() {
             epoch: BigInt.zero,
           ),
         ],
-        errored: false,
       );
 
       await harness.tick(DateTime.utc(2026, 10, 16, 12));
@@ -720,7 +746,7 @@ void main() {
             null,
           ),
           (null, LocationPublishFfi.clockAhead),
-          (null, LocationPublishFfi.superseded),
+          (null, LocationPublishFfi.ended),
         ]) {
           final harness = await BackgroundTaskHarness.start(circles: [circle]);
           if (seal != null) harness.manager.sealOutcome = (_) => seal;
@@ -1114,15 +1140,24 @@ void main() {
         },
       );
 
-      test('between the seal and the send: nothing is sent', () async {
+      test("inside the seal, which sends: the background's sends are ended "
+          'where the stop lands, so the core sends nothing under what this '
+          'cycle read before it', () async {
+        int? endedAtStop;
         harness.manager.sealOutcome = (mlsGroupId) {
           stop();
-          return harness.manager.sealedOutcomeFor(mlsGroupId);
+          endedAtStop = harness.relay.sendsEnded;
+          return const SealOutcomeFfi(
+            heldBy: SendHeldFfi.stopped,
+            replayed: [],
+            errored: false,
+          );
         };
 
         await harness.tick(DateTime.now());
 
         expect(harness.manager.sealCalls, hasLength(1), reason: 'premise');
+        expect(endedAtStop, 1);
         expect(harness.relay.publishedLocations, isEmpty);
         await finish();
       });

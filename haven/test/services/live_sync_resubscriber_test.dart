@@ -206,7 +206,13 @@ class _RecordingEngine implements SubscriptionService {
   // silently instead of failing loudly, and every "does this path respect a
   // paused engine" question answered itself in the negative.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) =>
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends}) =>
       throw UnimplementedError();
 
   @override
@@ -1320,10 +1326,11 @@ void main() {
         // was subscribed"), and that reading was wrong: the engine's inbox REQ
         // (kind 1059 gift wraps) is how INVITATIONS arrive and exists
         // independently of any circle. Refusing to start an empty set therefore
-        // left the one account guaranteed to have no circles — a brand-new one —
-        // with no live invitation delivery and no way back from a failed start.
-        // It is also what made this the entry point for `MapShell`'s FIRST start,
-        // so that every start in the app goes through one serialized chain.
+        // left the one account guaranteed to have no circles — a brand-new one
+        // — with no live invitation delivery and no way back from a failed
+        // start. It is also what made this the entry point for `MapShell`'s
+        // FIRST start, so that every start in the app goes through one
+        // serialized chain.
         final engine = _RecordingEngine();
         final resub = _resub(engine, const []);
         await engine.stop();
@@ -1368,17 +1375,17 @@ void main() {
         // `_signature` unconditionally when it finishes, so if a heal holding a
         // STALE snapshot ran concurrently with a delta that adds a circle, the
         // last writer would win — and if that is the heal, the bookkeeping ends
-        // up describing a smaller set than the engine is actually running. Every
-        // later identical snapshot then looks "changed", re-issuing subscribes
-        // forever.
+        // up describing a smaller set than the engine is actually running.
+        // Every later identical snapshot then looks "changed", re-issuing
+        // subscribes forever.
         final startGate = Completer<void>();
         final engine = _RecordingEngine(startGate: startGate.future);
         final before = [_circle(tag: 1)];
         final after = [_circle(tag: 1), _circle(tag: 2)];
         final resub = _resub(engine, before, debounce: Duration.zero);
 
-        // Kill the engine, then start an apply that will restart with the LARGER
-        // set. It suspends inside `start()` on the gate.
+        // Kill the engine, then start an apply that will restart with the
+        // LARGER set. It suspends inside `start()` on the gate.
         await engine.stop();
         engine.startCalls.clear();
         resub.onCirclesChanged(after);

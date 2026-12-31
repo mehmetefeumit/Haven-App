@@ -65,14 +65,13 @@ class _RecordingRelay extends MockRelayService {
 
   KeyPackageMaintenanceOutcome kpResult = const KeyPackageMaintenancePublished(
     relaysAcked: 2,
-    isFreshSlotMinted: true,
     respondersProbed: 2,
   );
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async {
     kpCalls++;
     calls.add('kp');
@@ -303,10 +302,7 @@ void main() {
 
     test('surfaces a published tick as published', () async {
       final relay = _RecordingRelay()
-        ..kpResult = const KeyPackageMaintenancePublished(
-          relaysAcked: 1,
-          isFreshSlotMinted: true,
-        );
+        ..kpResult = const KeyPackageMaintenancePublished(relaysAcked: 1);
       final container = ProviderContainer(
         overrides: [
           identityServiceProvider.overrideWithValue(
@@ -437,7 +433,6 @@ void main() {
         final relay = _RecordingRelay()
           ..kpResult = const KeyPackageMaintenancePublished(
             relaysAcked: 7,
-            isFreshSlotMinted: true,
             respondersProbed: 7,
             relayErrors: 7,
           );

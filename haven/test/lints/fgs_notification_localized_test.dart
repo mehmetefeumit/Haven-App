@@ -292,7 +292,9 @@ void main() {
       final code = _code(_read('lib/src/providers/service_providers.dart'));
 
       expect(
-        RegExp('notificationText: [A-Za-z0-9_.()]*$_sharingKey').hasMatch(code),
+        RegExp(
+          'notificationText: [A-Za-z0-9_.()\\s]*$_sharingKey',
+        ).hasMatch(code),
         isTrue,
         reason:
             'restarting the service after a session handover rebuilds the '

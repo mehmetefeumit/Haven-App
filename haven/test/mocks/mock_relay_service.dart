@@ -7,6 +7,8 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
+
 /// A relay-list tick that confirmed both lists on one of the user's own
 /// relays — spelled out for the reason [MockRelayService.keyPackageOutcome]
 /// is.
@@ -24,11 +26,12 @@ const relayListsCurrent = RelayListMaintenanceResult(
 );
 
 /// A mock [RelayService] for testing.
-class MockRelayService implements RelayService {
+class MockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -54,7 +57,7 @@ class MockRelayService implements RelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => keyPackageOutcome;
 
   @override

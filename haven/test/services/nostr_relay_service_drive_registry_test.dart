@@ -17,6 +17,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
+
 /// A pool whose every driver entry parks on a gate of its own.
 class _Pool implements RelayManagerFfi {
   final List<Completer<void>> gates = [];
@@ -33,6 +35,7 @@ class _Pool implements RelayManagerFfi {
     welcomesDelivered: 0,
     welcomesTotal: 0,
     reinviteOwed: false,
+    welcomeTooLarge: false,
     replayed: [],
   );
   static const _leave = LeaveOutcomeFfi(status: LeaveStatusFfi.proposed);
@@ -81,7 +84,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
-  }) => _park(const RepairOutcomeFfi(kind: RepairKindFfi.rotated));
+  }) => _park(const RepairOutcomeFfi(kind: RepairKindFfi.scheduled));
 
   @override
   Future<RecoveryCauseFfi?> circleRecovery({
@@ -107,30 +110,11 @@ class _Pool implements RelayManagerFfi {
   Future<ResumeOutcomeFfi> resumeDriven({
     required CircleManagerFfi circle,
     required bool foreground,
-  }) => _park(
-    const ResumeOutcomeFfi(
-      withdrawn: [],
-      requeued: [],
-      replayed: [],
-      errored: false,
-    ),
-  );
+    BackgroundSendsFfi? background,
+  }) => _park(driveOutcome());
 
   @override
-  Future<ReinviteDrivenFfi> reinviteDriven({
-    required CircleManagerFfi circle,
-    required bool foreground,
-  }) => _park(
-    const ReinviteDrivenFfi(
-      reinvites: [],
-      drive: ResumeOutcomeFfi(
-        withdrawn: [],
-        requeued: [],
-        replayed: [],
-        errored: false,
-      ),
-    ),
-  );
+  BigInt backgroundSendsEpoch() => BigInt.zero;
 
   @override
   Future<SealOutcomeFfi> sealLocationDriven({
@@ -138,11 +122,11 @@ class _Pool implements RelayManagerFfi {
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   }) => _park(const SealOutcomeFfi(replayed: [], errored: false));
 
   @override
   Future<LocationPublishFfi> publishLocationDriven({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   }) => _park(LocationPublishFfi.accepted);
 
@@ -150,7 +134,6 @@ class _Pool implements RelayManagerFfi {
   Future<LeaveOutcomeFfi> leaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) => _park(_leave);
 
   @override
@@ -158,6 +141,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => _park(_leave);
 
   @override
@@ -239,19 +223,23 @@ void main() {
     'circleRecovery': (s) =>
         s.circleRecovery(circle: o, mlsGroupId: g, foreground: true),
     'ingest': (s) => s.ingest(circle: o, eventJson: '{}', foreground: true),
-    'resume': (s) => s.resume(circle: o, foreground: true),
-    'reinvite': (s) => s.reinvite(circle: o, foreground: true),
+    'resume': (s) => s.resume(circle: o, foreground: true, background: null),
     'sealLocation': (s) => s.sealLocation(
       circle: o,
       mlsGroupId: g,
       latitude: 1,
       longitude: 2,
       foreground: true,
+      sendsEpoch: BigInt.zero,
     ),
-    'publishLocation': (s) => s.publishLocation(circle: o, sealed: o),
-    'leave': (s) => s.leave(circle: o, mlsGroupId: g, foreground: true),
-    'resumeLeave': (s) =>
-        s.resumeLeave(circle: o, mlsGroupId: g, foreground: true),
+    'publishLocation': (s) => s.publishLocation(sealed: o),
+    'leave': (s) => s.leave(circle: o, mlsGroupId: g),
+    'resumeLeave': (s) => s.resumeLeave(
+      circle: o,
+      mlsGroupId: g,
+      foreground: true,
+      background: null,
+    ),
   };
 
   const locationDrives = {'sealLocation', 'publishLocation'};

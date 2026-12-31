@@ -628,7 +628,8 @@ void main() {
       );
       final carryOn = source.indexOf(
         'if (await consented()) { await LeaverBackstop().carryOn( '
-        'manager: circleManager, driver: relayService, ); }',
+        'manager: circleManager, driver: relayService, '
+        'background: gate.read, ); }',
       );
       expect(sweep, isNonNegative, reason: 'the sweep is gone');
       expect(carryOn, greaterThan(sweep));

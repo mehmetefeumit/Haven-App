@@ -24,14 +24,12 @@ mixin CircleServiceRetentionStubs {
 
   Future<void> declineGroupRejoin(List<int> invitationId) async {}
 
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {}
-
   /// The epoch repair is a foreground user action no retention-surface fake
   /// exercises; a fake that DOES care overrides this.
   Future<EpochRepairResult> repairCircleEpoch(
     Circle circle, {
     required String selfPubkeyHex,
-  }) async => const EpochRepairApplied();
+  }) async => const EpochRepairScheduled();
 
   Future<void> upsertLastKnownLocation({
     required List<int> nostrGroupId,

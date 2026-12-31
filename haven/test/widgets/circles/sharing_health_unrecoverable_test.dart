@@ -67,15 +67,16 @@ Future<void> _openDetails(
   WidgetTester tester,
   Circle circle, {
   ThemeData? theme,
+  CircleRecoveryCause? cause,
 }) async {
   tester.view.physicalSize = const Size(800, 5000);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
   final service = MockCircleService(circles: [circle])
-    ..recoveryCause = circle.isUnrecoverable
-        ? CircleRecoveryCause.unrecoverable
-        : null;
+    ..recoveryCause =
+        cause ??
+        (circle.isUnrecoverable ? CircleRecoveryCause.unrecoverable : null);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -174,6 +175,31 @@ void main() {
         _circle(engineState: CircleEngineState.live, mlsGroupId: [8, 8, 8]),
       );
       expect(find.byKey(WidgetKeys.addMemberCta), findsOneWidget);
+    });
+
+    testWidgets('a live circle whose relays all ask for a sign-in says so, '
+        'offers a new circle and no Repair, and keeps what still works', (
+      tester,
+    ) async {
+      await _openDetails(
+        tester,
+        _circle(engineState: CircleEngineState.live, mlsGroupId: [8, 8, 8]),
+        cause: CircleRecoveryCause.relaysRequireAuth,
+      );
+      final l10n = _l10n(tester);
+      expect(
+        find.text(l10n.sharingHealthTitleRelaysRequireAuth),
+        findsOneWidget,
+      );
+      expect(
+        find.text(l10n.sharingHealthBodyRelaysRequireAuth),
+        findsOneWidget,
+      );
+      expect(find.byKey(WidgetKeys.sharingHealthRepairButton), findsNothing);
+      expect(find.byKey(WidgetKeys.leaveCircleCta), findsOneWidget);
+      await tester.tap(find.byKey(WidgetKeys.sharingHealthRecreateCta));
+      await tester.pumpAndSettle();
+      expect(find.byType(CreateCirclePage), findsOneWidget);
     });
 
     testWidgets('its one remedy is Re-create, pre-filled with the name, and '

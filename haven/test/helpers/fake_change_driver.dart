@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/circle_change_driver.dart';
 
+import 'fake_background_sends.dart';
+
 /// An [EvolutionOutcomeFfi] in [status], with nothing else to report unless
 /// given.
 EvolutionOutcomeFfi evolutionOutcome(
@@ -11,6 +13,9 @@ EvolutionOutcomeFfi evolutionOutcome(
   int welcomesDelivered = 0,
   int welcomesTotal = 0,
   bool reinviteOwed = false,
+  bool welcomeTooLarge = false,
+  bool? alreadySo,
+  DeviceClockComplaintFfi? clockRejected,
   List<LocationMessageResultFfi> replayed = const [],
 }) => EvolutionOutcomeFfi(
   status: status,
@@ -18,6 +23,9 @@ EvolutionOutcomeFfi evolutionOutcome(
   welcomesDelivered: welcomesDelivered,
   welcomesTotal: welcomesTotal,
   reinviteOwed: reinviteOwed,
+  welcomeTooLarge: welcomeTooLarge,
+  alreadySo: alreadySo,
+  clockRejected: clockRejected,
   replayed: replayed,
 );
 
@@ -28,20 +36,8 @@ class FakeChangeDriver implements CircleChangeDriver {
   EvolutionOutcomeFfi outcome = evolutionOutcome(PublishStatusFfi.confirmed);
 
   /// What [repairRotation] answers.
-  RepairOutcomeFfi repair = RepairOutcomeFfi(
-    kind: RepairKindFfi.rotated,
-    rotated: evolutionOutcome(PublishStatusFfi.confirmed),
-  );
-
-  /// What [reinvite] answers.
-  List<ReinviteFfi> reinvites = const [];
-
-  /// The drive [reinvite] answers with.
-  ResumeOutcomeFfi reinviteDrive = const ResumeOutcomeFfi(
-    withdrawn: [],
-    requeued: [],
-    replayed: [],
-    errored: false,
+  RepairOutcomeFfi repair = const RepairOutcomeFfi(
+    kind: RepairKindFfi.scheduled,
   );
 
   /// What [ingest] answers, for each event in turn; once spent, the last.
@@ -58,12 +54,7 @@ class FakeChangeDriver implements CircleChangeDriver {
   final List<String> ingestedEvents = [];
 
   /// What [resume] answers.
-  ResumeOutcomeFfi resumeOutcome = const ResumeOutcomeFfi(
-    withdrawn: [],
-    requeued: [],
-    replayed: [],
-    errored: false,
-  );
+  ResumeOutcomeFfi resumeOutcome = driveOutcome();
 
   /// What [leave] answers.
   LeaveOutcomeFfi leaveOutcome = const LeaveOutcomeFfi(
@@ -85,6 +76,12 @@ class FakeChangeDriver implements CircleChangeDriver {
 
   /// The `foreground` word each call carried, in order.
   final List<bool> foregrounds = [];
+
+  /// What each [resume] and [resumeLeave] was told it may send, in order.
+  final List<BackgroundSendsFfi?> backgrounds = [];
+
+  /// The token each [sealLocation] named, in order.
+  final List<BigInt?> sendsEpochs = [];
 
   /// The circle manager each call was handed, in order.
   final List<CircleManagerFfi> managers = [];
@@ -118,11 +115,12 @@ class FakeChangeDriver implements CircleChangeDriver {
     welcomesSent: 0,
     welcomesTotal: 0,
     unsentRecipients: const [],
+    reinviteOwed: false,
+    welcomeTooLarge: false,
   );
 
   /// What the last [createCircle] was handed.
   ({
-    List<int> identitySecretBytes,
     List<MemberKeyPackageFfi> members,
     String name,
     String? description,
@@ -135,11 +133,11 @@ class FakeChangeDriver implements CircleChangeDriver {
     String call,
     CircleManagerFfi circle,
     List<int>? mlsGroupId,
-    bool foreground,
+    bool? foreground,
     T Function() answer,
   ) async {
     calls.add(call);
-    foregrounds.add(foreground);
+    if (foreground != null) foregrounds.add(foreground);
     managers.add(circle);
     groupIds.add(mlsGroupId);
     await hold;
@@ -151,7 +149,6 @@ class FakeChangeDriver implements CircleChangeDriver {
   @override
   Future<CircleCreationOutcomeFfi> createCircle({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     required String circleType,
@@ -160,7 +157,6 @@ class FakeChangeDriver implements CircleChangeDriver {
     String? description,
   }) {
     created = (
-      identitySecretBytes: identitySecretBytes,
       members: members,
       name: name,
       description: description,
@@ -246,18 +242,6 @@ class FakeChangeDriver implements CircleChangeDriver {
     required bool foreground,
   }) => _answer('repairRotation', circle, mlsGroupId, foreground, () => repair);
 
-  @override
-  Future<ReinviteDrivenFfi> reinvite({
-    required CircleManagerFfi circle,
-    required bool foreground,
-  }) => _answer(
-    'reinvite',
-    circle,
-    null,
-    foreground,
-    () => ReinviteDrivenFfi(reinvites: reinvites, drive: reinviteDrive),
-  );
-
   /// What [circleRecovery] answers.
   RecoveryCauseFfi? recovery;
 
@@ -285,29 +269,36 @@ class FakeChangeDriver implements CircleChangeDriver {
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
     required bool foreground,
-  }) => _answer('resume', circle, null, foreground, () => resumeOutcome);
+    required BackgroundSendsFfi? background,
+  }) {
+    backgrounds.add(background);
+    return _answer('resume', circle, null, foreground, () => resumeOutcome);
+  }
 
   @override
   Future<LeaveOutcomeFfi> leave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-  }) => _answer('leave', circle, mlsGroupId, foreground, () => leaveOutcome);
+  }) => _answer('leave', circle, mlsGroupId, null, () => leaveOutcome);
 
   @override
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
-  }) => _answer(
-    'resumeLeave',
-    circle,
-    mlsGroupId,
-    foreground,
-    () =>
-        resumeLeaveOutcomes[mlsGroupId.join(',')] ??
-        const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving),
-  );
+    required BackgroundSendsFfi? background,
+  }) {
+    backgrounds.add(background);
+    return _answer(
+      'resumeLeave',
+      circle,
+      mlsGroupId,
+      foreground,
+      () =>
+          resumeLeaveOutcomes[mlsGroupId.join(',')] ??
+          const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving),
+    );
+  }
 
   /// What [sealLocation] answers.
   SealOutcomeFfi sealOutcome = const SealOutcomeFfi(
@@ -331,7 +322,9 @@ class FakeChangeDriver implements CircleChangeDriver {
     required double latitude,
     required double longitude,
     required bool foreground,
+    required BigInt? sendsEpoch,
   }) {
+    sendsEpochs.add(sendsEpoch);
     sealedFixes.add((latitude: latitude, longitude: longitude));
     return _answer(
       'sealLocation',
@@ -344,11 +337,14 @@ class FakeChangeDriver implements CircleChangeDriver {
 
   @override
   Future<LocationPublishFfi> publishLocation({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
-  }) {
+  }) async {
+    calls.add('publishLocation');
     publishedSeals.add(sealed);
-    return _answer('publishLocation', circle, null, false, () => publishAnswer);
+    await hold;
+    final error = throws;
+    if (error != null) return Future<LocationPublishFfi>.error(error);
+    return publishAnswer;
   }
 }
 

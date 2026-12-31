@@ -119,14 +119,14 @@ void main() {
 
   test('the epoch leg runs LAST, after the cheap local remedies', () async {
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult = const EpochRepairApplied();
+      ..repairCircleEpochResult = const EpochRepairScheduled();
     final container = _container(service: service);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);
 
     final result = await container.read(sharingRepairProvider)();
 
-    expect(result, isA<EpochRepairApplied>());
+    expect(result, isA<EpochRepairScheduled>());
     // Re-anchor and re-publish FIRST — a dropped REQ must never end up
     // authoring a commit — and re-derive the verdict only once everything has
     // had its turn.
@@ -175,14 +175,14 @@ void main() {
     // no relay accepts is a receive-side fault's most common companion, and
     // it is precisely when the epoch leg needs to run.
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult = const EpochRepairApplied();
+      ..repairCircleEpochResult = const EpochRepairScheduled();
     final container = _container(service: service, throwOnPublish: true);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);
 
     final result = await container.read(sharingRepairProvider)();
 
-    expect(result, isA<EpochRepairApplied>());
+    expect(result, isA<EpochRepairScheduled>());
     expect(_log, contains('publish'));
     expect(_log.where((e) => e == 'epoch'), hasLength(1));
     expect(_log.indexOf('epoch'), greaterThan(_log.lastIndexOf('publish')));

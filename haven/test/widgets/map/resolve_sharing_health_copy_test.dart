@@ -89,6 +89,12 @@ void main() {
       none,
       true,
     ),
+    SharingPausedReason.relaysRequireAuth: (
+      l10n.sharingHealthTitleRelaysRequireAuth,
+      l10n.sharingHealthBodyRelaysRequireAuth,
+      SharingHealthRemedy.recreate,
+      true,
+    ),
     SharingPausedReason.removalUnmade: (
       l10n.sharingHealthTitleNotSending,
       l10n.sharingHealthBodyRemovalUnmade,
@@ -163,7 +169,8 @@ void main() {
   });
 
   test('no remedy on a false premise: a stall, a leave and a removal not '
-      'made offer no Repair, and a halted circle offers Re-create', () {
+      'made offer no Repair, and a circle no retry can help offers '
+      'Re-create', () {
     SharingHealthRemedy remedyOf(SharingPausedReason reason) =>
         resolveSharingHealthCopy(
           SharingHealth.paused(reason, since),
@@ -183,10 +190,12 @@ void main() {
     ]) {
       expect(remedyOf(reason), none, reason: '$reason');
     }
-    expect(
-      remedyOf(SharingPausedReason.circleUnrecoverable),
-      SharingHealthRemedy.recreate,
-    );
+    for (final reason in const [
+      SharingPausedReason.circleUnrecoverable,
+      SharingPausedReason.relaysRequireAuth,
+    ]) {
+      expect(remedyOf(reason), SharingHealthRemedy.recreate, reason: '$reason');
+    }
   });
 
   test('an age is shown only when a delivery proves it', () {

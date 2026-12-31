@@ -112,7 +112,7 @@ class A {
       const source = '''
 void drive() {
   Timer.periodic(d, (_) {
-    unawaited(maintenance.reinviteOwed(foreground: true));
+    unawaited(maintenance.driveOwed(foreground: true));
   });
 }
 ''';
@@ -143,8 +143,8 @@ void _c() => service.runCatchup();
 ''';
       const prose = '''
 void drive() {
-  // Timer.periodic must never call reinviteOwed.
-  Timer.periodic(d, (_) => log('reinviteOwed is not called here'));
+  // Timer.periodic must never call driveOwed.
+  Timer.periodic(d, (_) => log('driveOwed is not called here'));
 }
 ''';
       expect(timerSites(threeHops, 'f.dart').single.reachesEngine, isFalse);
@@ -240,6 +240,7 @@ const _allowedSites = <String, int>{
   '$_maintenance._armHealth': 1,
   '$_maintenance._armKeyPackage': 1,
   '$_maintenance._armLeaveFollowUp': 1,
+  '$_maintenance._startMaintenanceWake': 1,
   '$_maintenance._armProfileAntiEntropy': 1,
   '$_maintenance._armRelayList': 1,
   // The own-profile publish retry: armed only while the app is resumed and
@@ -309,7 +310,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 52;
+const _allowedTotal = 53;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through
@@ -332,11 +333,16 @@ const _engineWakes = <String>{
   'lib/src/services/jittered_scheduler.dart#JitteredScheduler._rearm',
   _publishTick,
   'lib/src/providers/location_sharing_provider.dart#locationPublisherProvider',
-  // The health tick (drives, re-invites, leave carry-ons), the KeyPackage
-  // tick, and a leave's follow-up.
+  // The health tick (drives, leave carry-ons), the KeyPackage tick, and a
+  // leave's follow-up.
   '$_maintenance._armHealth',
   '$_maintenance._armKeyPackage',
   '$_maintenance._armLeaveFollowUp',
+  // A NEW wake, owner decision M6 (`maintenance_after_ms`): the drive MDK's
+  // maintenance is next due by, at most once a minute. Armed only in front of
+  // the user and cancelled at a pause, which
+  // `maintenance_scheduler_provider_test.dart` drives.
+  '$_maintenance._startMaintenanceWake',
   // A background burst's gaps between seals.
   _burstPass,
   // The Android service cycle's gaps between seals, and its liveness gap
@@ -353,16 +359,17 @@ const _engineWakes = <String>{
 };
 
 /// Names whose call is engine work: a drive of the fanout records, a leave
-/// carry-on, a re-invite lookup, a catch-up or refetch sweep, a live-sync
-/// start, heal, resume or health tick, a seal or a publish of a location, an
-/// ingest, or a fetch for a circle.
+/// carry-on, a session or `KeyPackage` maintenance, a catch-up or refetch
+/// sweep, a live-sync start, heal, resume or health tick, a seal or a publish
+/// of a location, an ingest, or a fetch for a circle.
 const _engineCalls = {
   'resume',
   'carryOnLeaves',
   'carryOn',
   'resumeLeave',
-  'reinviteOwed',
-  'reinvite',
+  'driveOwed',
+  'maintainKeyPackage',
+  'runBurstMaintenance',
   'runCatchup',
   'runRefusedRefetch',
   'maintainSubscriptionHealth',

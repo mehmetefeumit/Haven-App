@@ -20,14 +20,21 @@ import 'package:haven/src/pages/map_shell.dart' show MapShell;
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
     show kPublishLinkTimeout;
 import 'package:haven/src/rust/api.dart'
-    show BacklogOutcomeFfi, BurstOpenFfi, FfiGroupSpec, LiveLifecycleFfi;
+    show
+        BackgroundSendsFfi,
+        BacklogOutcomeFfi,
+        BurstOpenFfi,
+        FfiGroupSpec,
+        LiveLifecycleFfi;
 import 'package:haven/src/services/background_burst_coordinator.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/subscription_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_live_sync_engine.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_circle_service.dart';
@@ -90,6 +97,29 @@ class _RecordingEngine implements SubscriptionService {
   /// The budget each open was handed.
   final List<Duration> openBudgets = [];
 
+  /// What each open was told of the background's sends.
+  final List<BackgroundSendsFfi?> openSends = [];
+
+  /// What each [runBurstMaintenance] was told of them.
+  final List<BackgroundSendsFfi?> maintenanceSends = [];
+
+  /// Fails [runBurstMaintenance]: it must not take the teardown with it.
+  bool throwOnMaintenance = false;
+
+  /// Runs inside the maintenance, i.e. AFTER the burst's publish pass has
+  /// closed.
+  Future<void> Function()? duringMaintenance;
+
+  @override
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends}) async {
+    maintenanceSends.add(sends);
+    log.add('maintenance');
+    final hook = duringMaintenance;
+    duringMaintenance = null;
+    await hook?.call();
+    if (throwOnMaintenance) throw StateError('maintenance boom');
+  }
+
   /// Fails [startIntoBurst], with identifiers in the error.
   bool throwOnStart = false;
 
@@ -116,9 +146,13 @@ class _RecordingEngine implements SubscriptionService {
   BurstOpenFfi openAnswer = BurstOpenFfi.opened;
 
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async {
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async {
     opens++;
     openBudgets.add(budget);
+    openSends.add(sends);
     log.add('open');
     // Faithful to the engine: `paused` is cleared BEFORE anything touches a
     // socket, because every gate reads it and a burst that connected while
@@ -223,6 +257,9 @@ class _RecordingPublisher implements BurstPublisher {
   /// Circle display names, in publish order.
   final List<String> published = [];
 
+  /// The token each publish was handed, in the same order.
+  final List<BigInt?> epochs = [];
+
   /// One entry per [openBurstPublishWindow] call: the circles it was opened
   /// for.
   final List<List<String>> windows = [];
@@ -270,7 +307,12 @@ class _RecordingPublisher implements BurstPublisher {
   }
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) async {
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) async {
+    epochs.add(sendsEpoch);
     published.add(circle.displayName);
     log.add('publish:${circle.displayName}');
     if (duringPublish != null) {
@@ -287,27 +329,7 @@ class _RecordingMaintenance implements BurstMaintenance {
   _RecordingMaintenance(this.log);
 
   final List<String> log;
-  final List<DateTime> keyPackageAt = [];
   final List<DateTime> relayListAt = [];
-
-  /// When true the KeyPackage fold throws — a maintenance failure must not
-  /// take the burst's teardown with it.
-  bool throwOnKeyPackage = false;
-
-  /// Runs inside the fold, i.e. AFTER the burst's publish pass has closed.
-  Future<void> Function()? duringFold;
-
-  @override
-  Future<void> runKeyPackageIfDue(DateTime now) async {
-    keyPackageAt.add(now);
-    log.add('kp');
-    if (duringFold != null) {
-      final hook = duringFold;
-      duringFold = null;
-      await hook!();
-    }
-    if (throwOnKeyPackage) throw StateError('kp boom');
-  }
 
   @override
   Future<void> runRelayListIfDue(DateTime now) async {
@@ -322,9 +344,13 @@ class _RecordingMaintenance implements BurstMaintenance {
   /// When set, the leave carry-on throws it.
   Error? carryOnThrows;
 
+  /// What the read each carry-on was handed answered.
+  final List<BackgroundSendsFfi?> leaveSends = [];
+
   @override
-  Future<void> carryOnLeaves() async {
+  Future<void> carryOnLeaves(BackgroundSendsRead background) async {
     leavesAfter.add(List.of(log));
+    leaveSends.add(await background());
     final boom = carryOnThrows;
     if (boom != null) throw boom;
   }
@@ -413,6 +439,7 @@ void main() {
     Future<BurstStart?> Function(Duration budget)? prepareStartIntoBurst,
     Future<bool> Function()? receiveWithoutSession,
     void Function()? onStalled,
+    BackgroundSendsGate? gate,
   }) {
     final log = <String>[];
     final engine = _RecordingEngine(log);
@@ -425,6 +452,7 @@ void main() {
       publisher: publisher,
       maintenance: maintenance,
       stagger: stagger ?? PublishStagger.none(),
+      gate: gate ?? fakeSendsGate(),
       shutdownPublishPool: () async {
         shutdowns[0]++;
         log.add('shutdown');
@@ -476,7 +504,7 @@ void main() {
         'backlog',
         'window',
         'publish:a',
-        'kp',
+        'maintenance',
         'relayList',
         'settle',
         'pause',
@@ -917,7 +945,7 @@ void main() {
         final b = _circle('b', 2);
 
         Future<void>? late;
-        env.maintenance.duringFold = () async {
+        env.engine.duringMaintenance = () async {
           late = tick(env, b);
         };
         await tick(env, a);
@@ -1268,10 +1296,10 @@ void main() {
       // replay for every glance, forever.
       var handbackReads = 0;
       final env = build(
-        // The burst's own gate reads it once before the pass; the teardown
-        // re-reads it before each of its links.
+        // The burst reads it once before the pass and once behind its read of
+        // what it may send; the teardown re-reads it before each of its links.
         foregrounded: () {
-          if (++handbackReads > 1) throw StateError('handback read boom');
+          if (++handbackReads > 2) throw StateError('handback read boom');
           return false;
         },
       );
@@ -1280,7 +1308,7 @@ void main() {
 
       expect(
         env.log,
-        ['open', 'backlog', 'window', 'publish:a', 'kp', 'relayList'],
+        ['open', 'backlog', 'window', 'publish:a', 'maintenance', 'relayList'],
         reason:
             'anti-vacuity: the throw landed in the teardown, before the '
             'settle',
@@ -1289,7 +1317,7 @@ void main() {
     });
 
     test('a maintenance fold that throws still lets the burst close', () async {
-      final env = build()..maintenance.throwOnKeyPackage = true;
+      final env = build()..engine.throwOnMaintenance = true;
 
       await tick(env, _circle('a', 1));
 
@@ -1297,22 +1325,19 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test(
-      'a KeyPackage fold that throws does not cost the relay list its fold',
-      () async {
-        // Two independent publishes of the user's own reachability. Guarded
-        // together, one bad KeyPackage relay silently skips the relay-list fold
-        // — and the next chance at it is 30 minutes away, so a device whose
-        // relay list is stale stays unreachable that much longer for no reason
-        // anyone can see.
-        final env = build()..maintenance.throwOnKeyPackage = true;
+    test('stored-record maintenance that throws does not cost the relay '
+        'list its fold', () async {
+      // Two independent pieces of work. Guarded together, one drive that
+      // failed silently skips the relay-list fold — and the next chance at it
+      // is 30 minutes away, so a device whose relay list is stale stays
+      // unreachable that much longer for no reason anyone can see.
+      final env = build()..engine.throwOnMaintenance = true;
 
-        await tick(env, _circle('a', 1));
+      await tick(env, _circle('a', 1));
 
-        expect(env.maintenance.relayListAt, hasLength(1));
-        expect(env.engine.pauses, 1);
-      },
-    );
+      expect(env.maintenance.relayListAt, hasLength(1));
+      expect(env.engine.pauses, 1);
+    });
 
     test('a failed open skips the backlog wait, still publishes, and still '
         'pauses', () async {
@@ -1527,9 +1552,35 @@ void main() {
 
       await tick(env, _circle('a', 1));
 
-      expect(env.maintenance.keyPackageAt, isEmpty);
+      expect(env.engine.maintenanceSends, isEmpty);
       expect(env.maintenance.relayListAt, isEmpty);
       expect(env.engine.pauses, 1);
+    });
+
+    test('nor when consent is withdrawn while its own permission is '
+        'read', () async {
+      var enabled = true;
+      var published = false;
+      final env = build(
+        burstEnabled: () => enabled,
+        gate: BackgroundSendsGate(
+          latch: FakeLatch(),
+          permission: FakeSendsPermission(
+            onRead: () async {
+              if (published) enabled = false;
+            },
+          ),
+        ),
+      );
+      env.publisher.duringPublish = () async {
+        published = true;
+      };
+
+      await tick(env, _circle('a', 1));
+
+      expect(enabled, isFalse, reason: 'premise: read after the publish');
+      expect(env.engine.maintenanceSends, isEmpty);
+      expect(env.maintenance.relayListAt, isEmpty);
     });
   });
 
@@ -1542,18 +1593,21 @@ void main() {
 
         await tick(env, _circle('a', 1));
 
-        expect(env.maintenance.keyPackageAt, [at]);
+        expect(env.engine.maintenanceSends, hasLength(1));
         expect(env.maintenance.relayListAt, [at]);
         expect(
-          env.log.indexOf('kp'),
+          env.log.indexOf('maintenance'),
           greaterThan(env.log.indexOf('publish:a')),
           reason: 'the fold rides the pool the publish just warmed',
         );
         expect(
           env.log.indexOf('relayList'),
-          greaterThan(env.log.indexOf('kp')),
+          greaterThan(env.log.indexOf('maintenance')),
         );
-        expect(env.log.indexOf('kp'), lessThan(env.log.indexOf('settle')));
+        expect(
+          env.log.indexOf('maintenance'),
+          lessThan(env.log.indexOf('settle')),
+        );
       },
     );
 
@@ -1564,7 +1618,7 @@ void main() {
 
       await tick(env, _circle('a', 1));
 
-      expect(env.log.where((e) => e == 'kp'), hasLength(1));
+      expect(env.log.where((e) => e == 'maintenance'), hasLength(1));
       expect(env.log.where((e) => e == 'relayList'), hasLength(1));
     });
   });
@@ -1911,7 +1965,8 @@ void main() {
       expect(env.publisher.published, ['c']);
     });
 
-    test('a circle dropped by a refusal is published on its next tick', () async {
+    test('a circle dropped by a refusal is published on its next '
+        'tick', () async {
       // Dropping is not forgetting: the refusal belongs to the device, and the
       // circle's own cadence re-queues it. A transient refusal (a one-shot fix
       // that timed out) therefore costs one cadence, not a publish.
@@ -1929,7 +1984,8 @@ void main() {
   });
 
   group('a failed open is evidence, not just a log line', () {
-    test('a run of failed opens is reported, and a success clears it', () async {
+    test('a run of failed opens is reported, and a success clears '
+        'it', () async {
       // A failed open leaves the burst with no subscription: it publishes and
       // ingests nothing. Persist it and the device publishes every 72-168 s
       // while peers' commits pile up — past the engine's retained past epochs
@@ -2049,8 +2105,8 @@ void main() {
     test(
       'a burst is NOT reported for time its maintenance fold spent',
       () async {
-        // The fold publishes through the commit ladder (≈49 s per task) and a
-        // generation's first KeyPackage tick waits up to a minute for the login
+        // The fold publishes through the commit ladder (≈49 s) and a
+        // generation's first relay-list tick waits up to a minute for the login
         // publish first, so a burst that folds a due task is legitimately much
         // longer than any bound on its own links. Measuring the report through
         // it — or through the teardown after it — makes the report fire on a
@@ -2060,13 +2116,13 @@ void main() {
 
         var clock = DateTime(2026, 9, 7, 12);
         final env = build(now: () => clock)
-          ..maintenance.duringFold = () async {
+          ..engine.duringMaintenance = () async {
             clock = clock.add(const Duration(minutes: 5));
           };
 
         await tick(env, _circle('a', 1));
 
-        expect(env.maintenance.keyPackageAt, hasLength(1), reason: 'it folded');
+        expect(env.engine.maintenanceSends, hasLength(1), reason: 'it folded');
         expect(
           logs.lines.where((l) => l != null && l.contains('over budget')),
           isEmpty,
@@ -2369,7 +2425,8 @@ void main() {
       });
     });
 
-    test('an unwired coordinator tears down exactly as it did before', () async {
+    test('an unwired coordinator tears down exactly as it did '
+        'before', () async {
       // Both new reads default to "nothing to drain, still backgrounded", so
       // a caller that has not wired them gets the behaviour it had. A default
       // that failed the other way would turn a missing line in `MapShell` into
@@ -2384,6 +2441,7 @@ void main() {
         publisher: publisher,
         maintenance: _RecordingMaintenance(log),
         stagger: PublishStagger.none(),
+        gate: fakeSendsGate(),
         shutdownPublishPool: () async => log.add('shutdown'),
         burstEnabled: () => true,
         onOpenOutcome: (_) {},
@@ -2398,7 +2456,7 @@ void main() {
         'backlog',
         'window',
         'publish:a',
-        'kp',
+        'maintenance',
         'relayList',
         'settle',
         'pause',
@@ -2669,7 +2727,8 @@ void main() {
       expect(env.shutdownCount, 0);
     });
 
-    test('the pool shutdown waits, unbounded, for a ladder in flight', () async {
+    test('the pool shutdown waits, unbounded, for a ladder in '
+        'flight', () async {
       // Security Rule 13, on the path a pause now takes MOST often: the motion
       // trigger keeps running while backgrounded and publishes over the SAME
       // pool, unawaited by and invisible to this coordinator. Cutting the
@@ -2726,7 +2785,7 @@ void main() {
         'backlog',
         'window',
         'publish:a',
-        'kp',
+        'maintenance',
         'relayList',
         'settle',
         'pause',
@@ -2792,7 +2851,7 @@ void main() {
         'backlog',
         'window',
         'publish:a',
-        'kp',
+        'maintenance',
         'relayList',
         'settle',
         'pause',
@@ -2804,13 +2863,14 @@ void main() {
       'a throw from the teardown neither escapes nor latches the flag',
       () async {
         // The teardown's handback read is caller-supplied and deliberately
-        // unguarded (there is no safe answer to an unreadable one), so it is the
-        // one thing that can still throw out of `_closeBurst`. Two consequences
-        // if this close does not absorb it: an unhandled async error on a
-        // lifecycle path (`unawaited(coordinator.closeIdle())`), and a
-        // `_bursting` left latched — after which `runningBurst` answers non-null
-        // forever and every resume takes the burst-in-flight bypass, spending a
-        // pool reconnect and a 96 h `#p` gift-wrap replay per glance.
+        // unguarded (there is no safe answer to an unreadable one), so it is
+        // the one thing that can still throw out of `_closeBurst`. Two
+        // consequences if this close does not absorb it: an unhandled async
+        // error on a lifecycle path (`unawaited(coordinator.closeIdle())`), and
+        // a `_bursting` left latched — after which `runningBurst` answers
+        // non-null forever and every resume takes the burst-in-flight bypass,
+        // spending a pool reconnect and a 96 h `#p` gift-wrap replay per
+        // glance.
         final env = build(
           foregrounded: () => throw StateError('handback read boom'),
         );
@@ -2842,7 +2902,7 @@ void main() {
         'backlog',
         'window',
         'publish:a',
-        'kp',
+        'maintenance',
         'relayList',
         'settle',
         'pause',
@@ -2955,6 +3015,7 @@ void main() {
         publisher: _RecordingPublisher(log),
         maintenance: _RecordingMaintenance(log),
         stagger: PublishStagger.none(),
+        gate: fakeSendsGate(),
         shutdownPublishPool: () async => shutdowns++,
         burstEnabled: () => true,
         foregrounded: () => foregroundOwnsEngine,
@@ -3100,6 +3161,7 @@ void main() {
           publisher: _RecordingPublisher(log),
           maintenance: _RecordingMaintenance(log),
           stagger: PublishStagger.none(),
+          gate: fakeSendsGate(),
           shutdownPublishPool: () async => shutdowns++,
           burstEnabled: () => true,
           onOpenOutcome: (_) {},
@@ -3348,17 +3410,17 @@ void main() {
       );
     });
 
-    test('a lane superseded inside its KeyPackage fold makes no further fold '
+    test('a lane superseded inside its maintenance makes no further fold '
         'step and no pool use when it wakes', () async {
       var clock = DateTime(2026, 9, 7, 12);
       final env = build(now: () => clock);
-      final keyPackage = Completer<void>();
-      env.maintenance.duringFold = () => keyPackage.future;
+      final parked = Completer<void>();
+      env.engine.duringMaintenance = () => parked.future;
       final a = _circle('a', 1);
 
       unawaited(tick(env, a));
       await pumpEventQueue();
-      expect(env.maintenance.keyPackageAt, hasLength(1));
+      expect(env.engine.maintenanceSends, hasLength(1));
       expect(env.maintenance.relayListAt, isEmpty);
 
       clock = clock.add(ceiling(1) + const Duration(seconds: 1));
@@ -3368,7 +3430,7 @@ void main() {
       expect(env.maintenance.leavesAfter, hasLength(1));
       expect(env.shutdownCount, 1);
 
-      keyPackage.complete();
+      parked.complete();
       await pumpEventQueue();
       expect(
         env.maintenance.relayListAt,
@@ -3520,14 +3582,14 @@ void main() {
       expect(
         kBurstStallAllowance,
         const Duration(seconds: kLoginPublishSettleSecs) +
-            const Duration(seconds: kCommitLadderSecs) * 3 +
+            const Duration(seconds: kCommitLadderSecs) * 2 +
             const Duration(seconds: kBurstSettleCapSecs) +
             const Duration(seconds: kRelayLifecycleOpSecs) *
                 kPauseBoundedSteps +
             const Duration(seconds: kBurstChangeSendSecs) +
             const Duration(seconds: kCommitLadderSecs),
       );
-      expect(kBurstStallAllowance, const Duration(seconds: 329));
+      expect(kBurstStallAllowance, const Duration(seconds: 280));
     });
   });
 }

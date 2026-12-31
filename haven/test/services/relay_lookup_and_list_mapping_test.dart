@@ -142,16 +142,17 @@ void main() {
       KpMaintenanceActionFfi action, {
       required bool publishedCurrent,
       int relaysHealed = 0,
+      int canonicalOnRelays = 1,
     }) => KpMaintenanceOutcomeFfi(
       action: action,
-      canonicalOnRelays: 1,
+      canonicalOnRelays: canonicalOnRelays,
       respondersProbed: 1,
       relaysTargeted: 1,
       relaysHealed: relaysHealed,
       relayErrors: 0,
       expiredInitKeyPurged: false,
       publishedCurrent: publishedCurrent,
-      retiredMalformedSlot: false,
+      newlyAccepted: false,
     );
 
     test('an adopt-only tick is healthy bookkeeping, never current', () {
@@ -172,7 +173,7 @@ void main() {
     test('an acknowledged publish is current', () {
       final o = classifyKeyPackageMaintenance(
         ffi(
-          KpMaintenanceActionFfi.republishedFreshD,
+          KpMaintenanceActionFfi.republishedStableD,
           publishedCurrent: true,
           relaysHealed: 1,
         ),
@@ -183,7 +184,11 @@ void main() {
 
     test('a publish nobody acknowledged is never current', () {
       final o = classifyKeyPackageMaintenance(
-        ffi(KpMaintenanceActionFfi.republishedFreshD, publishedCurrent: true),
+        ffi(
+          KpMaintenanceActionFfi.seededD,
+          publishedCurrent: false,
+          canonicalOnRelays: 0,
+        ),
       );
       expect(o, isA<KeyPackageMaintenanceFailed>());
       expect(o.publishedCurrent, isFalse);

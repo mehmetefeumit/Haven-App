@@ -209,14 +209,14 @@ void main() {
         final gate = Completer<void>();
         env.mock.encryptGate = gate;
 
-        // Two ticks — a burst plus the motion-driven one that can land on top of
-        // it — enqueued without awaiting.
+        // Two ticks — a burst plus the motion-driven one that can land on top
+        // of it — enqueued without awaiting.
         unawaited(notifier.triggerTickForTest());
         final second = notifier.triggerTickForTest();
         await pumpEventQueue();
 
-        // Only the FIRST publish of the FIRST burst has started; everything else
-        // is queued behind it.
+        // Only the FIRST publish of the FIRST burst has started; everything
+        // else is queued behind it.
         expect(
           env.mock.encryptedMlsGroupIds.length,
           1,
@@ -239,9 +239,9 @@ void main() {
           reason:
               'both bursts complete, each reaching BOTH circles, once the '
               'first publish releases — a count alone would pass a chain that '
-              'published one circle four times and left the other silent, which '
-              'is the failure a serialization bug actually produces; the ORDER '
-              'is CSPRNG-permuted, so only the multiset is asserted',
+              'published one circle four times and left the other silent, '
+              'which is the failure a serialization bug actually produces; the '
+              'ORDER is CSPRNG-permuted, so only the multiset is asserted',
         );
         expect(
           env.mock.encryptConcurrencyPeak,
@@ -313,8 +313,8 @@ void main() {
           greaterThanOrEqualTo((gap - slack).inMilliseconds),
           reason: i == 1
               ? 'separation ${i + 1} is the BURST BOUNDARY, and it measured '
-                    '${separations[i]} ms — two circles of two different bursts '
-                    'inside one whole-second created_at'
+                    '${separations[i]} ms — two circles of two different '
+                    'bursts inside one whole-second created_at'
               : 'separation ${i + 1} fell inside the sampled gap: '
                     '$separations',
         );
@@ -1438,6 +1438,29 @@ void main() {
       );
     });
 
+    test('a send the end of the background sends stopped is neither a fault '
+        'nor a deferral, and is not tried again', () async {
+      final a = TestCircleFactory.createCircle(
+        mlsGroupId: const [1],
+        nostrGroupId: const [10],
+        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+      );
+      final spy = _SpyHealthNotifier();
+      final env = build([a], health: spy);
+      final notifier = await ready(env.container);
+      env.mock.stopSeals = true;
+
+      await notifier.triggerTickForTest();
+
+      expect(
+        env.mock.methodCalls.where((c) => c == 'sealLocation'),
+        hasLength(1),
+      );
+      expect(env.mock.methodCalls, isNot(contains('publishSealedLocation')));
+      expect(spy.deferredKeys, isEmpty);
+      expect(spy.publishOutcomes, isEmpty);
+    });
+
     test('the held line names no circle', () async {
       final logs = LogCapture.install();
       final a = TestCircleFactory.createCircle(
@@ -1754,7 +1777,8 @@ void main() {
       });
     });
 
-    test('the tick watchdog reports a slow burst but never cancels it', () async {
+    test('the tick watchdog reports a slow burst but never cancels '
+        'it', () async {
       // `Future.timeout` does not cancel the future it wraps. If this chain
       // treated the bound as a cancellation, a burst that ran long would be
       // abandoned with the engine still live and its sockets still open — for
@@ -1840,9 +1864,9 @@ void main() {
     test(
       'a circle blocked after its tick stops being an eligible target',
       () async {
-        // The engine flags a circle Unrecoverable while it sits in a burst's due
-        // set. Sending to it is the one thing `CircleService` says must never
-        // happen, and nothing else would ever take it out of that set.
+        // The engine flags a circle Unrecoverable while it sits in a burst's
+        // due set. Sending to it is the one thing `CircleService` says must
+        // never happen, and nothing else would ever take it out of that set.
         final a = TestCircleFactory.createCircle(
           mlsGroupId: const [1],
           nostrGroupId: const [10],
@@ -1896,13 +1920,17 @@ void main() {
 
         final fix = await notifier.openBurstPublishWindow([a, b]);
         expect(fix, isNotNull);
-        await notifier.publishInBurst(a, fix!);
-        await notifier.publishInBurst(b, fix);
+        await notifier.publishInBurst(a, fix!, sendsEpoch: BigInt.one);
+        await notifier.publishInBurst(b, fix, sendsEpoch: BigInt.two);
 
         expect(env.mock.encryptedMlsGroupIds, [
           const [1],
           const [2],
         ]);
+        expect(env.mock.sendsEpochs, [
+          BigInt.one,
+          BigInt.two,
+        ], reason: "each seal carries the burst's own reading for it");
       },
     );
 
@@ -2002,7 +2030,7 @@ void main() {
       env.mock.holdNextSeal = true;
 
       final fix = await notifier.openBurstPublishWindow([a]);
-      await notifier.publishInBurst(a, fix!);
+      await notifier.publishInBurst(a, fix!, sendsEpoch: BigInt.one);
 
       expect(env.mock.methodCalls, isNot(contains('publishSealedLocation')));
       expect(spy.deferredKeys, [

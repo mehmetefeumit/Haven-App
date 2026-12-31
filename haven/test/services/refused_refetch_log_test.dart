@@ -7,6 +7,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_relay_service.dart';
 
@@ -50,6 +51,7 @@ void main() {
   test('a refetch whose circle manager fails logs its type alone', () async {
     final logs = LogCapture.install();
     final service = CatchupService(
+      gate: fakeSendsGate(),
       relayService: MockRelayService(),
       circleManagerFactory: () async => throw _planted,
       ownPubkeyHex: () async => 'pk',

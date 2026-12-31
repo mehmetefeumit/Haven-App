@@ -159,7 +159,6 @@ class MockCircleService implements CircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -303,18 +302,6 @@ class MockCircleService implements CircleService {
 
   /// When set, [leaveCircle] answers only once it completes.
   Completer<void>? leaveCircleGate;
-
-  /// Group ids passed to [leaveDisbandedCircle], in order.
-  final List<List<int>> leaveDisbandedCalledWith = [];
-
-  @override
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {
-    methodCalls.add('leaveDisbandedCircle');
-    leaveDisbandedCalledWith.add(List<int>.of(mlsGroupId));
-    if (shouldThrowOnLeaveCircle) {
-      throw CircleServiceException(errorMessage);
-    }
-  }
 
   /// What [leaveCircle] returns when it does not throw.
   LeaveDelivery leaveCircleDelivery = LeaveDelivery.left;
@@ -503,6 +490,13 @@ class MockCircleService implements CircleService {
   /// and the field is cleared: the core holding the circle's sends.
   bool holdNextSeal = false;
 
+  /// The token each [sealLocation] named, in order.
+  final List<BigInt?> sendsEpochs = [];
+
+  /// When true, every [sealLocation] answers that the background's sends were
+  /// ended before it.
+  bool stopSeals = false;
+
   /// What the next [sealLocation] call's drives hand back, then cleared.
   List<LocationEventResult> sealReplays = const [];
 
@@ -518,7 +512,9 @@ class MockCircleService implements CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async {
+    sendsEpochs.add(sendsEpoch);
     encryptedMlsGroupIds.add(mlsGroupId);
     encryptCallTimes.add(DateTime.now());
     methodCalls.add('sealLocation');
@@ -543,6 +539,7 @@ class MockCircleService implements CircleService {
       sealReplays = const [];
       // Consumed once, so a test can make exactly one publish cycle held and
       // the next seal.
+      if (stopSeals) return LocationSendStopped(replayed: replayed);
       if (holdNextSeal) {
         holdNextSeal = false;
         return LocationSendHeld(replayed: replayed);
@@ -1008,7 +1005,7 @@ class MockCircleService implements CircleService {
       [];
 
   /// What [repairCircleEpoch] returns when it does not throw.
-  EpochRepairResult repairCircleEpochResult = const EpochRepairApplied();
+  EpochRepairResult repairCircleEpochResult = const EpochRepairScheduled();
 
   /// When set, [repairCircleEpoch] throws this instead of returning.
   Object? repairCircleEpochError;

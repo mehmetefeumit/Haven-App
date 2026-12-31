@@ -312,7 +312,8 @@ void main() {
     test(
       'one unacked publish inside the confirmation window stays quiet',
       () async {
-        // A single failed publish is a transient; only a run of them is a fault.
+        // A single failed publish is a transient; only a run of them is a
+        // fault.
         final h = _Harness()
           ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
         h.notifier.recordPublishOutcome('010203', acked: false);
@@ -456,10 +457,10 @@ void main() {
       'a background pause never becomes a relayDisconnected verdict',
       () async {
         // A burst closes its sockets on purpose and the gap to the next burst
-        // can exceed the confirmation window many times over. Background sharing
-        // working exactly as designed must never tell the user it had stopped —
-        // a deliberate, user-visible suppression, so it needs a test that fails
-        // when it goes.
+        // can exceed the confirmation window many times over. Background
+        // sharing working exactly as designed must never tell the user it had
+        // stopped — a deliberate, user-visible suppression, so it needs a test
+        // that fails when it goes.
         final h = _Harness();
         await h.settle();
         // A burst pauses only while the app is away.
@@ -504,8 +505,8 @@ void main() {
         // (`sharing_health_banner.dart`), so a verdict that clears itself on a
         // pause tells a screen-reader user the outage is over. Nothing
         // recovered: the app stopped looking. One relay of the pool can be down
-        // for hours while the others keep acking publishes, which is exactly the
-        // state that reaches here with the banner already up.
+        // for hours while the others keep acking publishes, which is exactly
+        // the state that reaches here with the banner already up.
         final h = _Harness();
         await h.settle();
         final status = h.container.read(syncStatusProvider.notifier)
@@ -1213,6 +1214,7 @@ void main() {
       for (final cause in const [
         CircleRecoveryCause.leaving,
         CircleRecoveryCause.stalled,
+        CircleRecoveryCause.relaysRequireAuth,
         CircleRecoveryCause.unrecoverable,
         CircleRecoveryCause.removed,
       ]) {
@@ -1311,6 +1313,21 @@ void main() {
         reason:
             'a collision stops receiving too: the newer ack must not '
             'shorten the outage',
+      );
+    });
+
+    test('relays that take nothing without a sign-in date by the last send '
+        'one took', () async {
+      final acked = _t0.subtract(const Duration(hours: 2));
+      final h = _Harness()
+        ..service.recoveryCause = CircleRecoveryCause.relaysRequireAuth
+        ..health.stored = CircleHealthTimestamps(
+          lastPublishAckedAt: acked,
+          lastPeerEventAt: _t0.subtract(const Duration(minutes: 1)),
+        );
+      expect(
+        await h.settle(),
+        SharingHealth.paused(SharingPausedReason.relaysRequireAuth, acked),
       );
     });
 
@@ -1525,7 +1542,8 @@ void main() {
   });
 
   group('clearing semantics', () {
-    test('an acknowledged publish clears a held send for that circle', () async {
+    test('an acknowledged publish clears a held send for that '
+        'circle', () async {
       // An ACK is proof nothing held the circle's sends, so a held send clears
       // itself instead of relying on a caller remembering to: the cause the
       // core still reads is dated afresh, and waits out the window again.

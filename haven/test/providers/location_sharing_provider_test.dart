@@ -20,6 +20,7 @@ import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
@@ -613,6 +614,42 @@ void main() {
       },
     );
 
+    test('a circle whose seal the end of the background sends stopped is '
+        'neither published nor a fault', () async {
+      SharedPreferences.setMockInitialValues({
+        kLocationDisclosureAcceptedKey: true,
+      });
+      final circle = TestCircleFactory.createCircle(
+        mlsGroupId: const [1],
+        nostrGroupId: const [10],
+        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+      );
+      final mock = MockCircleService(circles: [circle])..stopSeals = true;
+      final spy = _SpyHealthNotifier();
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            _MockIdentityService(identity: _gateIdentity),
+          ),
+          locationServiceProvider.overrideWithValue(_FixedLocationService()),
+          circleServiceProvider.overrideWithValue(mock),
+          sharingHealthProvider.overrideWith(() => spy),
+          locationSharingServiceProvider.overrideWithValue(
+            LocationSharingService(
+              circleService: mock,
+              relayService: MockRelayService(),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      expect(await container.read(locationPublisherProvider.future), 0);
+      expect(mock.methodCalls, contains('sealLocation'), reason: 'premise');
+      expect(mock.methodCalls, isNot(contains('publishSealedLocation')));
+      expect(spy.records, isEmpty);
+    });
+
     test(
       'returns 0 and never calls getCurrentLocation when disclosure flag is absent',
       () async {
@@ -1105,4 +1142,20 @@ class _FixedLocationService implements LocationService {
   @override
   Future<LocationPermissionStatus> checkPermission() async =>
       LocationPermissionStatus.always;
+}
+
+/// Counts what a publish tells the sharing-health model.
+class _SpyHealthNotifier extends SharingHealthNotifier {
+  final List<String> records = [];
+
+  @override
+  SharingHealth build() => SharingHealth.healthy;
+
+  @override
+  void recordPublishOutcome(String circleKey, {required bool acked}) =>
+      records.add('publish');
+
+  @override
+  void recordDeferredSend(String circleKey, {bool byUser = false}) =>
+      records.add('deferred');
 }
