@@ -31,6 +31,7 @@ import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/background_sends_permission.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/change_notices.dart';
+import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
@@ -401,6 +402,11 @@ final changeNoticesProvider = Provider<ChangeNotices>(
   ),
 );
 
+/// What Android's background isolates leave word of for the clock check.
+final changeTakenMarkProvider = Provider<ChangeTakenMark>(
+  (_) => ChangeTakenMark(),
+);
+
 /// Provides the device-clock skew detector singleton.
 ///
 /// A singleton because its whole value is corroboration across sources: the
@@ -408,7 +414,9 @@ final changeNoticesProvider = Provider<ChangeNotices>(
 /// different circles and different receive planes, and one detector per caller
 /// would never accumulate two of them.
 final clockSkewDetectorProvider = Provider<ClockSkewDetector>((ref) {
-  final detector = ClockSkewDetector();
+  final detector = ClockSkewDetector(
+    onChangeRefused: ref.watch(changeTakenMarkProvider).refused,
+  );
   ref.onDispose(detector.dispose);
   return detector;
 });

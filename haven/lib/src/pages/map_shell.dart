@@ -1447,6 +1447,14 @@ class _MapShellState extends ConsumerState<MapShell>
   /// detach branch and [dispose] reach them without `ref`.
   late final SystemActivityExcursions _excursions;
 
+  /// Hears what a background isolate left word of: a relay took a change, so
+  /// an earlier refusal of one over the clock is answered.
+  void _settleChangeTakenMark() => unawaited(
+    ref
+        .read(changeTakenMarkProvider)
+        .settle(ref.read(clockSkewDetectorProvider)),
+  );
+
   @override
   void initState() {
     super.initState();
@@ -1470,6 +1478,7 @@ class _MapShellState extends ConsumerState<MapShell>
     // The foreground stamp, or — mounted under `paused` — the pause the mount
     // missed, which cancels what `_startTimers` just armed.
     gateMount();
+    if (appIsResumed()) _settleChangeTakenMark();
     // The re-subscriber's running set holds the previous identity's circles:
     // kept across a logout, the next identity's first delta would unsubscribe
     // them on its own session. The next heal installs a fresh one.
@@ -3291,6 +3300,10 @@ class _MapShellState extends ConsumerState<MapShell>
         _lastPublishTime = bgLastPublish;
       }
     }
+
+    // After the wait above, so a cycle the service was finishing has left its
+    // word.
+    _settleChangeTakenMark();
 
     // End the pause-time MLS handoff before the debounce and before the heal
     // below. Everything that follows — the heal's engine restart, the

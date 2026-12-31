@@ -64,6 +64,7 @@ import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/background_resume_gate.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/background_sends_permission.dart';
+import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart'
     show Circle, LocationEventKind, LocationEventResult, openFailureKind;
@@ -1427,7 +1428,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // unused: the teardown latched and shuts only the service it found.
     if (_shuttingDown) return;
     if (_relayService == null) {
-      final relay = overrideRelayService ?? NostrRelayService();
+      final relay = overrideRelayService ?? markingRelayService();
       // Assign only after a successful initialize, so a failed attempt leaves
       // the field null and the next cycle retries rather than reusing a
       // half-initialised service.

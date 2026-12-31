@@ -100,6 +100,7 @@ import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/background_sends_permission.dart';
 import 'package:haven/src/services/catchup_service.dart';
+import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
@@ -600,7 +601,7 @@ Future<void> _runCatchupViaWorkerBootstrap() async {
   //    still reaches the teardown below — otherwise it would strand the
   //    just-opened circleManager, leaving the Rule-14 session slot held for the
   //    rest of the process's life (see the finally).
-  final relayService = NostrRelayService();
+  final relayService = markingRelayService();
   try {
     await relayService.initialize();
     debugPrint(kCatchupWorkerBootstrapOkMarker);

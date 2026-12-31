@@ -204,7 +204,14 @@ class ClockSkewDetector {
   ///
   /// [now] is injectable so tests can drive the sample-expiry logic without
   /// sleeping.
-  ClockSkewDetector({DateTime Function() now = DateTime.now}) : _now = now;
+  ///
+  /// [onChangeRefused] hears each refusal of a [ClockedSend.change], whoever
+  /// recorded it.
+  ClockSkewDetector({
+    DateTime Function() now = DateTime.now,
+    void Function()? onChangeRefused,
+  }) : _now = now,
+       _onChangeRefused = onChangeRefused;
 
   /// Distinct MLS-authenticated members that must independently agree before
   /// the peer signal fires — whenever that many members are *available* to
@@ -233,6 +240,7 @@ class ClockSkewDetector {
   static const int maxTrackedSources = 64;
 
   final DateTime Function() _now;
+  final void Function()? _onChangeRefused;
   final Map<String, _PeerSample> _peerSamples = <String, _PeerSample>{};
   final StreamController<ClockSkewStatus> _changes =
       StreamController<ClockSkewStatus>.broadcast();
@@ -294,6 +302,7 @@ class ClockSkewDetector {
       DeviceClockComplaintFfi.behind => DeviceClockComplaint.behind,
       DeviceClockComplaintFfi.unspecified => DeviceClockComplaint.unspecified,
     };
+    if (send == ClockedSend.change) _onChangeRefused?.call();
     _recompute();
   }
 
