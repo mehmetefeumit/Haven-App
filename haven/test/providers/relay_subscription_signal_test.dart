@@ -25,6 +25,7 @@ import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/rust/api.dart' show FfiSyncStatusReason;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart' show Circle;
 import 'package:haven/src/services/identity_service.dart';
@@ -518,6 +519,7 @@ class _StubMaintenanceService extends MaintenanceService {
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
     required bool foreground,
+    BackgroundSendsRead? background,
   }) async => relayListsCurrent;
 
   @override

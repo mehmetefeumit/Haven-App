@@ -4,8 +4,12 @@
 // Rust's (`rust_builder` api.rs
 // `a_seal_and_a_leave_carry_their_drives_clock_evidence`,
 // `a_change_an_ingest_and_a_drive_carry_their_drives_clock_evidence`).
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:analyzer/dart/analysis/utilities.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -15,6 +19,7 @@ import 'package:haven/src/services/nostr_relay_service.dart';
 
 import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
+import '../mocks/background_task_fakes.dart' show FakeSealedLocation;
 
 /// A pool whose every driver entry answers with [clock].
 class _Pool implements RelayManagerFfi {
@@ -22,21 +27,29 @@ class _Pool implements RelayManagerFfi {
   bool sealThrows = false;
 
   PublishStatusFfi status = PublishStatusFfi.unresolved;
-  bool? alreadySo;
+
+  /// Whether each outcome says a relay took a change.
+  bool changeTaken = false;
+
+  /// The fix a seal answers, if any.
+  SealedLocationFfi? sealed;
 
   EvolutionOutcomeFfi get _change => EvolutionOutcomeFfi(
     status: status,
-    alreadySo: alreadySo,
     welcomesDelivered: 0,
     welcomesTotal: 0,
     reinviteOwed: false,
     welcomeTooLarge: false,
     replayed: const [],
     clockRejected: clock,
+    changeNewlyAccepted: changeTaken,
   );
 
-  LeaveOutcomeFfi get _leave =>
-      LeaveOutcomeFfi(status: LeaveStatusFfi.proposed, clockRejected: clock);
+  LeaveOutcomeFfi get _leave => LeaveOutcomeFfi(
+    status: LeaveStatusFfi.proposed,
+    clockRejected: clock,
+    changeNewlyAccepted: changeTaken,
+  );
 
   @override
   Future<EvolutionOutcomeFfi> addMembersDriven({
@@ -87,6 +100,7 @@ class _Pool implements RelayManagerFfi {
     replayed: const [],
     errored: false,
     clockRejected: clock,
+    changeNewlyAccepted: changeTaken,
   );
 
   @override
@@ -94,7 +108,8 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required bool foreground,
     BackgroundSendsFfi? background,
-  }) async => driveOutcome(clockRejected: clock);
+  }) async =>
+      driveOutcome(clockRejected: clock, changeNewlyAccepted: changeTaken);
 
   @override
   BigInt backgroundSendsEpoch() => BigInt.zero;
@@ -109,9 +124,11 @@ class _Pool implements RelayManagerFfi {
   }) async {
     if (sealThrows) throw StateError('seal failed');
     return SealOutcomeFfi(
+      sealed: sealed,
       replayed: const [],
       errored: false,
       clockRejected: clock,
+      changeNewlyAccepted: changeTaken,
     );
   }
 
@@ -159,10 +176,17 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
-  }) async => RelayListMaintenanceOutcomeFfi(
-    inbox: _list(inbox, refused: inboxRefused),
-    keyPackage: _list(packageList, refused: !inboxRefused),
-  );
+    BackgroundSendsFfi? background,
+  }) async {
+    listSends.add(background);
+    return RelayListMaintenanceOutcomeFfi(
+      inbox: _list(inbox, refused: inboxRefused),
+      keyPackage: _list(packageList, refused: !inboxRefused),
+    );
+  }
+
+  /// What each relay-list pass was told the background may send.
+  final List<BackgroundSendsFfi?> listSends = [];
 
   @override
   Future<LeaveOutcomeFfi> leaveDriven({
@@ -301,53 +325,89 @@ void main() {
     });
   }
 
-  const changes = {
-    'addMembers',
-    'removeMembers',
-    'updateCircleRelays',
-    'adminHandoff',
-    'selfDemote',
-  };
-  test(
-    'a change a relay acknowledged says so, and nothing else does',
-    () async {
-      for (final MapEntry(key: name, value: call) in entries.entries) {
-        for (final status in PublishStatusFfi.values) {
-          pool.status = status;
-          accepted.clear();
-          await call(service);
-          expect(
-            accepted,
-            changes.contains(name) && status == PublishStatusFfi.confirmed
-                ? [ClockedSend.change]
-                : isEmpty,
-            reason: '$name answering ${status.name}',
-          );
-        }
-      }
-    },
-  );
+  test('every bridge entry whose outcome says a relay took a change is one '
+      'heard here, and the live plane is the one other source', () {
+    final unit = parseString(
+      content: File('lib/src/rust/api.dart').readAsStringSync(),
+      throwIfDiagnostics: false,
+    ).unit;
+    final carriers = _carriers(unit);
+    expect(carriers, {
+      'EvolutionOutcomeFfi',
+      'IngestOutcomeFfi',
+      'ResumeOutcomeFfi',
+      'SealOutcomeFfi',
+      'LeaveOutcomeFfi',
+      'FfiRelayEvent',
+    });
+    final answering = _Answering(carriers.difference({'FfiRelayEvent'}));
+    unit.accept(answering);
+    expect(answering.entries, {
+      for (final name in entries.keys) '${name}Driven',
+    });
+  });
 
-  test(
-    'a change the core found already so is no relay acknowledgement',
-    () async {
-      pool
-        ..status = PublishStatusFfi.confirmed
-        ..alreadySo = true;
-      for (final name in changes) {
-        await entries[name]!(service);
+  // The clock check itself, behind the app's own wiring: a complaint about a
+  // change ends when an outcome says a relay took one, and on nothing less.
+  for (final MapEntry(key: name, value: call) in entries.entries) {
+    test('$name ends the complaint about a change when its outcome says a '
+        'relay took one, and only then', () async {
+      final detector = ClockSkewDetector();
+      final wired = NostrRelayService(
+        openPool: () async => pool,
+        onClockRejected: detector.recordRelayRejection,
+        onRelayAccepted: detector.recordRelayAccepted,
+        fixOf: (_, _) async => fix,
+      );
+      for (final send in ClockedSend.values) {
+        detector.recordRelayRejection(send, DeviceClockComplaintFfi.ahead);
+      }
+
+      // No other word of an outcome ends it, a confirmed change's included.
+      for (final status in PublishStatusFfi.values) {
+        pool.status = status;
+        await call(wired);
       }
       expect(
-        accepted,
-        isEmpty,
-        reason: 'no relay was asked, so none took the clock',
+        detector.complaintAbout(ClockedSend.change),
+        isNotNull,
+        reason: 'nothing said a relay took a change',
       );
 
-      pool.alreadySo = false;
-      for (final name in changes) {
-        await entries[name]!(service);
-      }
-      expect(accepted, hasLength(changes.length));
+      pool
+        ..status = PublishStatusFfi.unresolved
+        ..changeTaken = true;
+      await call(wired);
+      expect(
+        {
+          for (final send in ClockedSend.values)
+            if (detector.complaintAbout(send) == null) send,
+        },
+        {ClockedSend.change},
+      );
+    });
+  }
+
+  test(
+    'a seal that answers a fix still says a relay took a change, and '
+    'keeps the complaint, which may be about the fix, to its caller',
+    () async {
+      final seal = entries['sealLocation']!;
+      pool.sealed = FakeSealedLocation(eventJson: '{}', relays: const []);
+
+      await seal(service);
+      expect(accepted, isEmpty);
+
+      pool.changeTaken = true;
+      await seal(service);
+      expect(accepted, [ClockedSend.change]);
+
+      pool
+        ..changeTaken = false
+        ..clock = DeviceClockComplaintFfi.ahead;
+      await seal(service);
+      expect(heard, isEmpty);
+      expect(accepted, hasLength(1));
     },
   );
 
@@ -358,7 +418,21 @@ void main() {
       circle: m,
       identitySecretBytes: Uint8List(32),
       foreground: true,
+      background: null,
     );
+
+    test('a relay-list pass hands on what the background may send', () async {
+      final sends = BackgroundSendsFfi(permitted: true, epoch: BigInt.two);
+      for (final background in [sends, null]) {
+        await service.maintainRelayList(
+          circle: m,
+          identitySecretBytes: Uint8List(32),
+          foreground: false,
+          background: background,
+        );
+      }
+      expect(pool.listSends, [sends, null]);
+    });
 
     test('a package refused over the clock is a complaint about packages, '
         'even while the one served stays current', () async {
@@ -518,6 +592,7 @@ void main() {
           const FfiRelayEvent(
             kind: FfiRelayEventKind.status,
             clockRejected: DeviceClockComplaintFfi.ahead,
+            changeNewlyAccepted: false,
           ),
         );
 
@@ -537,6 +612,7 @@ void main() {
           const FfiRelayEvent(
             kind: FfiRelayEventKind.status,
             clockRejected: DeviceClockComplaintFfi.behind,
+            changeNewlyAccepted: false,
           ),
         );
 
@@ -544,6 +620,33 @@ void main() {
       container.read(clockSkewDetectorProvider).status.complaint,
       DeviceClockComplaint.behind,
     );
+  });
+
+  test("a change a relay took, said by the app's live plane, ends the "
+      'complaint about one; the same event without it does not', () async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final detector = container.read(clockSkewDetectorProvider);
+    for (final send in ClockedSend.values) {
+      detector.recordRelayRejection(send, DeviceClockComplaintFfi.ahead);
+    }
+    Set<ClockedSend> ended() => {
+      for (final send in ClockedSend.values)
+        if (detector.complaintAbout(send) == null) send,
+    };
+    Future<void> status({required bool taken}) => container
+        .read(liveEventRouterProvider)
+        .handleEvent(
+          FfiRelayEvent(
+            kind: FfiRelayEventKind.status,
+            changeNewlyAccepted: taken,
+          ),
+        );
+
+    await status(taken: false);
+    expect(ended(), isEmpty);
+    await status(taken: true);
+    expect(ended(), {ClockedSend.change});
   });
 
   test("the app's relay service clears the clock check on an acknowledged "
@@ -561,6 +664,57 @@ void main() {
 
     expect(container.read(clockSkewDetectorProvider).status.isSkewed, isFalse);
   });
+}
+
+/// The classes of [unit] that have a `changeNewlyAccepted` of their own.
+Set<String> _carriers(CompilationUnit unit) {
+  final fields = _FlagFields();
+  unit.accept(fields);
+  return fields.classes;
+}
+
+class _FlagFields extends RecursiveAstVisitor<void> {
+  final Set<String> classes = {};
+  String? _class;
+
+  @override
+  void visitClassDeclaration(ClassDeclaration node) {
+    _class = RegExp(r'\bclass (\w+)').firstMatch(node.toSource())?.group(1);
+    super.visitClassDeclaration(node);
+  }
+
+  @override
+  void visitFieldDeclaration(FieldDeclaration node) {
+    if (node.fields.variables.any(
+      (v) => v.name.lexeme == 'changeNewlyAccepted',
+    )) {
+      classes.add(_class!);
+    }
+  }
+}
+
+/// Every method and function that answers one of the given types.
+class _Answering extends RecursiveAstVisitor<void> {
+  _Answering(this.types);
+
+  final Set<String> types;
+  final Set<String> entries = {};
+
+  void _note(TypeAnnotation? type, String name) {
+    if (types.any(
+      (t) => type?.toSource().contains(RegExp('\\b$t\\b')) ?? false,
+    )) {
+      entries.add(name);
+    }
+  }
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) =>
+      _note(node.returnType, node.name.lexeme);
+
+  @override
+  void visitFunctionDeclaration(FunctionDeclaration node) =>
+      _note(node.returnType, node.name.lexeme);
 }
 
 /// A clock check that cannot take a verdict: the throw carries a group id and

@@ -130,12 +130,18 @@ class _FakeMaintenanceService extends MaintenanceService {
   /// The foreground claim each relay-list tick carried, in call order.
   final List<bool> relayListClaims = [];
 
+  /// What the background read each relay-list tick was handed answered;
+  /// `null` for one handed none (the timer's) and for a refused read.
+  final List<BackgroundSendsFfi?> relayListSends = [];
+
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
     required bool foreground,
+    BackgroundSendsRead? background,
   }) async {
     relayListCalls++;
     relayListClaims.add(foreground);
+    relayListSends.add(await background?.call());
     if (relayListGate != null) await _gated(relayListGate!);
     return relayListOutcome;
   }
@@ -2309,7 +2315,7 @@ void main() {
         final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
         now = t0.add(const Duration(minutes: 1));
-        await notifier.runRelayListIfDue(now);
+        await notifier.runRelayListIfDue(now, _burstSends);
         expect(fake.relayListCalls, 1);
 
         // Bursts at the ladder's every rung, and a little past its cap.
@@ -2318,7 +2324,7 @@ void main() {
           reachabilityRetryMaxDelay * 1.25,
           const Duration(minutes: 22),
         ]) {
-          await notifier.runRelayListIfDue(now.add(later));
+          await notifier.runRelayListIfDue(now.add(later), _burstSends);
         }
         expect(
           fake.relayListCalls,
@@ -2326,7 +2332,10 @@ void main() {
           reason: 'no background fold before the nominal deadline',
         );
 
-        await notifier.runRelayListIfDue(now.add(const Duration(minutes: 38)));
+        await notifier.runRelayListIfDue(
+          now.add(const Duration(minutes: 38)),
+          _burstSends,
+        );
         expect(fake.relayListCalls, 2, reason: 'and one once it is due');
       },
     );
@@ -2941,6 +2950,7 @@ void main() {
             FfiRelayEvent(
               kind: FfiRelayEventKind.groupUpdate,
               nostrGroupId: Uint8List.fromList(const [8, 8]),
+              changeNewlyAccepted: false,
             ),
           );
       await pumpEventQueue();
@@ -2975,6 +2985,7 @@ void main() {
             FfiRelayEvent(
               kind: FfiRelayEventKind.groupUpdate,
               nostrGroupId: Uint8List.fromList(const [8, 8]),
+              changeNewlyAccepted: false,
             ),
           );
       await pumpEventQueue();
@@ -3089,7 +3100,10 @@ void main() {
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
       // Initial deadline: +1 min.
-      await notifier.runRelayListIfDue(t0.add(const Duration(seconds: 59)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(seconds: 59)),
+        _burstSends,
+      );
 
       expect(fake.relayListCalls, 0);
     });
@@ -3106,10 +3120,36 @@ void main() {
 
       await container
           .read(maintenanceSchedulerProvider.notifier)
-          .runRelayListIfDue(t0.add(const Duration(minutes: 1)));
+          .runRelayListIfDue(t0.add(const Duration(minutes: 1)), _burstSends);
 
       expect(binding.lifecycleState, AppLifecycleState.resumed);
       expect(fake.relayListClaims, [false]);
+      expect(fake.relayListSends, [
+        _permitted,
+      ], reason: "the pass reads the burst's own word");
+    });
+
+    test("the timer's own relay-list tick names nothing the background may "
+        'send', () async {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      addTearDown(
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      final fake = _FakeMaintenanceService();
+      final container = _containerWith(fake, clock: () => t0);
+      addTearDown(container.dispose);
+      final scheduler = container.read(maintenanceSchedulerProvider.notifier);
+
+      for (final state in [
+        AppLifecycleState.resumed,
+        AppLifecycleState.paused,
+      ]) {
+        binding.handleAppLifecycleStateChanged(state);
+        await scheduler.triggerRelayListTickForTest();
+      }
+
+      expect(fake.relayListClaims, [true, false]);
+      expect(fake.relayListSends, [null, null]);
     });
 
     test('a task whose deadline has passed is folded in', () async {
@@ -3117,7 +3157,10 @@ void main() {
       final container = _containerWith(fake, clock: () => t0);
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 1)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(minutes: 1)),
+        _burstSends,
+      );
 
       expect(fake.relayListCalls, 1);
       expect(
@@ -3138,16 +3181,16 @@ void main() {
         final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
         now = t0.add(const Duration(minutes: 2));
-        await notifier.runRelayListIfDue(now);
+        await notifier.runRelayListIfDue(now, _burstSends);
         expect(fake.relayListCalls, 1);
 
         // Two more bursts, one publish interval apart. The re-armed nominal
         // deadline is 30 min ± 25 %, so 168 s later is inside it whatever the
         // jitter sampled.
         now = now.add(const Duration(seconds: 168));
-        await notifier.runRelayListIfDue(now);
+        await notifier.runRelayListIfDue(now, _burstSends);
         now = now.add(const Duration(seconds: 168));
-        await notifier.runRelayListIfDue(now);
+        await notifier.runRelayListIfDue(now, _burstSends);
 
         expect(
           fake.relayListCalls,
@@ -3166,7 +3209,10 @@ void main() {
       final container = _containerWith(fake, clock: () => t0);
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 30)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(minutes: 30)),
+        _burstSends,
+      );
 
       expect(fake.relayListCalls, 1);
       expect(fake.healthCalls, 0);
@@ -3210,7 +3256,10 @@ void main() {
         // for the whole of this window the engine is UNPAUSED and its health
         // gate is down.
         unawaited(
-          notifier.runRelayListIfDue(t0.add(const Duration(minutes: 2))),
+          notifier.runRelayListIfDue(
+            t0.add(const Duration(minutes: 2)),
+            _burstSends,
+          ),
         );
         async.flushMicrotasks();
         expect(
@@ -3265,7 +3314,10 @@ void main() {
           reason: 'anti-vacuity: a backgrounded launch arms none of them',
         );
 
-        await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 2)));
+        await notifier.runRelayListIfDue(
+          t0.add(const Duration(minutes: 2)),
+          _burstSends,
+        );
 
         expect(fake.relayListCalls, 1);
         expect(
@@ -3285,11 +3337,15 @@ void main() {
 
       final first = notifier.runRelayListIfDue(
         t0.add(const Duration(minutes: 2)),
+        _burstSends,
       );
       await pumpEventQueue();
       expect(fake.relayListCalls, 1);
 
-      await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 2)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(minutes: 2)),
+        _burstSends,
+      );
       expect(
         fake.relayListCalls,
         1,
@@ -3307,7 +3363,10 @@ void main() {
         ..suspendForBackground();
       container.dispose();
 
-      await notifier.runRelayListIfDue(t0.add(const Duration(hours: 1)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(hours: 1)),
+        _burstSends,
+      );
 
       expect(fake.relayListCalls, 0);
     });

@@ -383,11 +383,14 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   /// no background Dart timer. A burst is never the foreground, so the fold
   /// asks no inbox relay for gift wraps.
   @override
-  Future<void> runRelayListIfDue(DateTime now) async {
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {
     if (_disposed) return;
     final dueAt = _relayListDueAt;
     if (dueAt == null || now.isBefore(dueAt)) return;
-    await _runRelayListTick(_generation, burst: true);
+    await _runRelayListTick(_generation, burst: sends);
   }
 
   /// A burst's leave carry-on: a burst is never the foreground.
@@ -910,7 +913,12 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
 
   // --- Relay-list task ------------------------------------------------------
 
-  Future<void> _runRelayListTick(int generation, {bool burst = false}) async {
+  /// [burst] is a burst's read of what it may send; `null` for the timer's
+  /// tick, which claims from its lifecycle read alone.
+  Future<void> _runRelayListTick(
+    int generation, {
+    BackgroundSendsRead? burst,
+  }) async {
     if (!_isCurrent(generation)) return;
     if (_relayListInFlight) {
       return;
@@ -927,8 +935,11 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       // for the gift-wrap read's identity connections (P4); a burst's fold
       // claims nothing, whatever the lifecycle reads.
       final maintenance = ref.read(maintenanceServiceProvider);
-      result = burst
-          ? await maintenance.maintainRelayList(foreground: false)
+      result = burst != null
+          ? await maintenance.maintainRelayList(
+              foreground: false,
+              background: burst,
+            )
           : await maintenance.maintainRelayList(foreground: appIsResumed());
       debugPrint(
         '[Maintenance] relay-list tick: inbox=${result.inbox.action.name}, '

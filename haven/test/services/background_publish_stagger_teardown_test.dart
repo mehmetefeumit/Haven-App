@@ -347,7 +347,11 @@ class _ParkedPool implements RelayManagerFfi {
   }) async {
     parked.add('seal');
     await _gate.future;
-    return const SealOutcomeFfi(replayed: [], errored: false);
+    return const SealOutcomeFfi(
+      replayed: [],
+      errored: false,
+      changeNewlyAccepted: false,
+    );
   }
 
   @override
@@ -359,7 +363,10 @@ class _ParkedPool implements RelayManagerFfi {
   }) async {
     parked.add('resumeLeave');
     await _gate.future;
-    return const LeaveOutcomeFfi(status: LeaveStatusFfi.proposed);
+    return const LeaveOutcomeFfi(
+      status: LeaveStatusFfi.proposed,
+      changeNewlyAccepted: false,
+    );
   }
 
   @override

@@ -27,6 +27,7 @@ EvolutionOutcomeFfi evolutionOutcome(
   alreadySo: alreadySo,
   clockRejected: clockRejected,
   replayed: replayed,
+  changeNewlyAccepted: false,
 );
 
 /// A [CircleChangeDriver] that records what it is asked and answers what the
@@ -46,6 +47,7 @@ class FakeChangeDriver implements CircleChangeDriver {
       verdict: ReceiveVerdictFfi.applied,
       replayed: [],
       errored: false,
+      changeNewlyAccepted: false,
     ),
   ];
   int _ingested = 0;
@@ -59,6 +61,7 @@ class FakeChangeDriver implements CircleChangeDriver {
   /// What [leave] answers.
   LeaveOutcomeFfi leaveOutcome = const LeaveOutcomeFfi(
     status: LeaveStatusFfi.proposed,
+    changeNewlyAccepted: false,
   );
 
   /// What [resumeLeave] answers for a circle, by its group id's bytes joined;
@@ -296,7 +299,10 @@ class FakeChangeDriver implements CircleChangeDriver {
       foreground,
       () =>
           resumeLeaveOutcomes[mlsGroupId.join(',')] ??
-          const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving),
+          const LeaveOutcomeFfi(
+            status: LeaveStatusFfi.notLeaving,
+            changeNewlyAccepted: false,
+          ),
     );
   }
 
@@ -304,6 +310,7 @@ class FakeChangeDriver implements CircleChangeDriver {
   SealOutcomeFfi sealOutcome = const SealOutcomeFfi(
     replayed: [],
     errored: false,
+    changeNewlyAccepted: false,
   );
 
   /// The fixes [sealLocation] was handed, in order.

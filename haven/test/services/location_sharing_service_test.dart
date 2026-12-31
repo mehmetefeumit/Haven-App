@@ -3463,6 +3463,7 @@ class _MutableMockRelayService with FakeSendsLatch implements RelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async => relayListsCurrent;
 
   @override
@@ -3571,6 +3572,7 @@ class _PauseRacingRelayService with FakeSendsLatch implements RelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async => relayListsCurrent;
 
   @override
@@ -3670,6 +3672,7 @@ class _SinceCapturingRelayService with FakeSendsLatch implements RelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async => relayListsCurrent;
 
   @override

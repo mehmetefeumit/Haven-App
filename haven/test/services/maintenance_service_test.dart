@@ -32,6 +32,9 @@ class _RecordingRelay extends MockRelayService {
   /// The foreground claim each relay-list tick carried, in call order.
   final List<bool> relayListClaims = [];
 
+  /// What each relay-list tick was told the background may send.
+  final List<BackgroundSendsFfi?> relayListSends = [];
+
   KeyPackageMaintenanceOutcome kpResult = const KeyPackageMaintenancePublished(
     relaysAcked: 2,
     respondersProbed: 2,
@@ -58,10 +61,12 @@ class _RecordingRelay extends MockRelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async {
     relayListCalls++;
     capturedRelayListSecret = identitySecretBytes;
     relayListClaims.add(foreground);
+    relayListSends.add(background);
     return const RelayListMaintenanceResult(
       inbox: RelayListCategoryResult(
         action: RelayListMaintenanceAction.republished,
@@ -394,6 +399,45 @@ void main() {
       expect(relay.relayListClaims, [true, false]);
     });
 
+    test(
+      'a background read is asked at the call, after everything the call '
+      'waits for, and its answer handed on; without one nothing is',
+      () async {
+        final relay = _RecordingRelay();
+        final order = <String>[];
+        final service = MaintenanceService(
+          relayService: relay,
+          circleManagerFactory: () async {
+            order.add('session');
+            return _FakeCircleManager();
+          },
+          identitySecretBytes: () async {
+            order.add('secret');
+            return [1, 2, 3];
+          },
+        );
+        final sends = BackgroundSendsFfi(
+          permitted: true,
+          epoch: BigInt.from(7),
+          windowMs: BigInt.from(900),
+        );
+        for (final answer in [sends, null]) {
+          await service.maintainRelayList(
+            foreground: false,
+            background: () async {
+              order.add('read');
+              return answer;
+            },
+          );
+        }
+        await service.maintainRelayList(foreground: true);
+
+        expect(relay.relayListSends, [sends, null, null]);
+        expect(order.take(3), ['session', 'secret', 'read']);
+        expect(relay.relayListCalls, 3, reason: 'the core decides, not this');
+      },
+    );
+
     test('scrubs the secret buffer after the call', () async {
       final relay = _RecordingRelay();
       final service = MaintenanceService(
@@ -539,6 +583,7 @@ void main() {
           '1,1': LeaveOutcomeFfi(
             status: LeaveStatusFfi.proposed,
             retryAfterMs: BigInt.from(60000),
+            changeNewlyAccepted: false,
           ),
         };
       final service = MaintenanceService(
@@ -574,6 +619,7 @@ void main() {
             '1,1': LeaveOutcomeFfi(
               status: LeaveStatusFfi.proposed,
               retryAfterMs: BigInt.from(60000),
+              changeNewlyAccepted: false,
             ),
           };
         final service = MaintenanceService(

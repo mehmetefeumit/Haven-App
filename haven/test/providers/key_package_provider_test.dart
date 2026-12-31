@@ -60,6 +60,9 @@ class _RecordingRelay extends MockRelayService {
   /// The foreground claim each relay-list tick carried, in call order.
   final List<bool> relayListClaims = [];
 
+  /// What each relay-list tick was told the background may send.
+  final List<BackgroundSendsFfi?> relayListSends = [];
+
   /// When set, the relay-list task parks on it.
   Completer<void>? relayListGate;
 
@@ -83,10 +86,12 @@ class _RecordingRelay extends MockRelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async {
     relayListCalls++;
     calls.add('relayList');
     relayListClaims.add(foreground);
+    relayListSends.add(background);
     await relayListGate?.future;
     return relayListsCurrent;
   }
@@ -211,6 +216,7 @@ void main() {
 
         expect(relay.kpCalls, 1);
         expect(relay.relayListCalls, 1);
+        expect(relay.relayListSends, [null]);
       },
     );
 

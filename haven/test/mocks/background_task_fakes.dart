@@ -132,6 +132,7 @@ class FakeCircleManager implements CircleManagerFfi {
       ),
       replayed: const [],
       errored: false,
+      changeNewlyAccepted: false,
     );
   }
 
@@ -435,7 +436,10 @@ class FakeNostrRelayService extends Fake
     leaveCarryOns.add((groupId: groupId, foreground: foreground));
     await onResumeLeave?.call();
     return leaveOutcomes[groupId] ??
-        const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving);
+        const LeaveOutcomeFfi(
+          status: LeaveStatusFfi.notLeaving,
+          changeNewlyAccepted: false,
+        );
   }
 }
 

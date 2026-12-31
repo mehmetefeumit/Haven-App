@@ -352,10 +352,21 @@ class _RecordingMaintenance implements BurstMaintenance {
   final List<DateTime> relayListAt = [];
 
   @override
-  Future<void> runRelayListIfDue(DateTime now) async {
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {
     relayListAt.add(now);
     log.add('relayList');
+    await beforeRelayListRead?.call();
+    relayListSends.add(await sends());
   }
+
+  /// Runs inside each relay-list fold, before it reads what it may send.
+  Future<void> Function()? beforeRelayListRead;
+
+  /// What the read each relay-list fold was handed answered.
+  final List<BackgroundSendsFfi?> relayListSends = [];
 
   /// The burst's log as each leave carry-on began: kept apart from [log] so
   /// the order every other test pins is untouched.
@@ -1708,6 +1719,56 @@ void main() {
 
       expect(env.log.where((e) => e == 'maintenance'), hasLength(1));
       expect(env.log.where((e) => e == 'relayList'), hasLength(1));
+    });
+  });
+
+  group('relay-list fold', () {
+    test('reads what it may send for its own call, with what is left of the '
+        'burst as its window', () async {
+      var clock = DateTime(2026, 9, 7, 12);
+      final latch = FakeLatch();
+      final permission = FakeSendsPermission();
+      final env = build(
+        now: () => clock,
+        gate: BackgroundSendsGate(latch: latch, permission: permission),
+      );
+      env.maintenance.beforeRelayListRead = () async {
+        // The choice changes after the session's own maintenance read it.
+        latch.endBackgroundSends();
+        permission.answer = false;
+        clock = clock.add(const Duration(seconds: 1));
+      };
+
+      await tick(env, _circle('a', 1));
+
+      final session = env.engine.maintenanceSends.single!;
+      final list = env.maintenance.relayListSends.single!;
+      expect((session.epoch, session.permitted), (BigInt.zero, true));
+      expect((list.epoch, list.permitted), (BigInt.one, false));
+      expect(
+        list.windowMs,
+        session.windowMs! - BigInt.from(1000),
+        reason: 'measured from the start of the burst',
+      );
+    });
+
+    test('a permission that cannot be read leaves it nothing', () async {
+      var published = false;
+      final env = build(
+        gate: BackgroundSendsGate(
+          latch: FakeLatch(),
+          permission: FakeSendsPermission(
+            onRead: () async {
+              if (published) throw StateError('unreadable');
+            },
+          ),
+        ),
+      );
+      env.publisher.duringPublish = () async => published = true;
+
+      await tick(env, _circle('a', 1));
+
+      expect(env.maintenance.relayListSends, [null]);
     });
   });
 

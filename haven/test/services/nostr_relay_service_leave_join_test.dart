@@ -59,7 +59,10 @@ class _Manager implements CircleManagerFfi {
       throw UnimplementedError('unexpected call: ${invocation.memberName}');
 }
 
-const _proposed = LeaveOutcomeFfi(status: LeaveStatusFfi.proposed);
+const _proposed = LeaveOutcomeFfi(
+  status: LeaveStatusFfi.proposed,
+  changeNewlyAccepted: false,
+);
 const _a = [1, 1];
 const _b = [2, 2];
 
@@ -125,7 +128,10 @@ void main() {
       expect(pool.calls, ['resumeLeave'], reason: 'the press ran beside it');
 
       pool.gates.single.complete(
-        const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving),
+        const LeaveOutcomeFfi(
+          status: LeaveStatusFfi.notLeaving,
+          changeNewlyAccepted: false,
+        ),
       );
       await carried;
       await pumpEventQueue();

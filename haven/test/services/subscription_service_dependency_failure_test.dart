@@ -106,6 +106,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
               senderPubkey: 'peer',
               content: '{}',
+              changeNewlyAccepted: false,
             ),
           );
 
@@ -135,6 +136,7 @@ void main() {
           FfiRelayEvent(
             kind: FfiRelayEventKind.groupUpdate,
             nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+            changeNewlyAccepted: false,
           ),
         );
 
@@ -165,6 +167,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
               senderPubkey: 'peer',
               content: '{}',
+              changeNewlyAccepted: false,
             ),
           ),
           completes,
@@ -202,6 +205,7 @@ void main() {
             FfiRelayEvent(
               kind: FfiRelayEventKind.groupUpdate,
               nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+              changeNewlyAccepted: false,
             ),
           ),
           completes,
@@ -242,6 +246,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
               senderPubkey: 'peer',
               content: 'garbage',
+              changeNewlyAccepted: false,
             ),
           ),
           completes,
@@ -275,6 +280,7 @@ void main() {
             FfiRelayEvent(
               kind: FfiRelayEventKind.groupUpdate,
               nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+              changeNewlyAccepted: false,
             ),
           ),
           completes,
@@ -311,6 +317,7 @@ void main() {
             FfiRelayEvent(
               kind: FfiRelayEventKind.groupUpdate,
               nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+              changeNewlyAccepted: false,
             ),
           ),
           completes,
@@ -342,6 +349,7 @@ void main() {
           const FfiRelayEvent(
             kind: FfiRelayEventKind.status,
             statusReason: FfiSyncStatusReason.connected,
+            changeNewlyAccepted: false,
           ),
         ),
         completes,

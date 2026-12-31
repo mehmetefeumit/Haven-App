@@ -70,6 +70,7 @@ class _StubRelayService with FakeSendsLatch implements RelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async => const RelayListMaintenanceResult.failed();
 
   @override
@@ -1800,6 +1801,7 @@ void _publishResolutionTests() {
         verdict: verdict,
         replayed: [unrecoverable(groupId)],
         errored: false,
+        changeNewlyAccepted: false,
       );
       t.driver.ingests = [for (final v in ReceiveVerdictFfi.values) answer(v)];
 
@@ -1826,6 +1828,7 @@ void _publishResolutionTests() {
             verdict: ReceiveVerdictFfi.applied,
             replayed: [unrecoverable(groupId)],
             errored: true,
+            changeNewlyAccepted: false,
           ),
         ];
 
@@ -1865,6 +1868,7 @@ void _publishResolutionTests() {
         sealed: sealed,
         replayed: [unrecoverable(groupId)],
         errored: false,
+        changeNewlyAccepted: false,
       );
       final made = await t.service.sealLocation(
         mlsGroupId: groupId,
@@ -1885,6 +1889,7 @@ void _publishResolutionTests() {
           heldBy: cause,
           replayed: const [],
           errored: false,
+          changeNewlyAccepted: false,
         );
         final held = await t.service.sealLocation(
           mlsGroupId: groupId,
@@ -1899,6 +1904,7 @@ void _publishResolutionTests() {
         heldBy: SendHeldFfi.stopped,
         replayed: [],
         errored: false,
+        changeNewlyAccepted: false,
       );
       expect(
         await t.service.sealLocation(
@@ -1913,6 +1919,7 @@ void _publishResolutionTests() {
         refusal: RefusalFfi.leaveInProgress,
         replayed: [],
         errored: false,
+        changeNewlyAccepted: false,
       );
       final refused = await t.service.sealLocation(
         mlsGroupId: groupId,
@@ -1931,6 +1938,7 @@ void _publishResolutionTests() {
           heldBy: SendHeldFfi.awaitingRelays,
           replayed: [],
           errored: true,
+          changeNewlyAccepted: false,
         );
       await t.service.sealLocation(
         mlsGroupId: groupId,
@@ -2015,7 +2023,10 @@ void _publishResolutionTests() {
       );
       t.driver
         ..throws = null
-        ..leaveOutcome = const LeaveOutcomeFfi(status: LeaveStatusFfi.proposed)
+        ..leaveOutcome = const LeaveOutcomeFfi(
+          status: LeaveStatusFfi.proposed,
+          changeNewlyAccepted: false,
+        )
         ..repair = const RepairOutcomeFfi(
           kind: RepairKindFfi.refused,
           refusal: RefusalFfi.foregroundOnly,
@@ -2037,7 +2048,10 @@ void _publishResolutionTests() {
       final capture = LogCapture.install();
       final t = build();
       for (final status in LeaveStatusFfi.values) {
-        t.driver.leaveOutcome = LeaveOutcomeFfi(status: status);
+        t.driver.leaveOutcome = LeaveOutcomeFfi(
+          status: status,
+          changeNewlyAccepted: false,
+        );
         await t.service.leaveCircle(mlsGroupId: groupId);
       }
 

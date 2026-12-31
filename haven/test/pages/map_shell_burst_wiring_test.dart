@@ -422,7 +422,10 @@ class _BurstPublisher implements BurstPublisher {
 
 class _NoMaintenance implements BurstMaintenance {
   @override
-  Future<void> runRelayListIfDue(DateTime now) async {}
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {}
 
   @override
   Future<void> carryOnLeaves(BackgroundSendsRead background) async {}

@@ -1474,6 +1474,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
               senderPubkey: 'a-peer-of-the-first-identity',
               content: '{}',
+              changeNewlyAccepted: false,
             ),
           );
         async.flushMicrotasks();
@@ -1497,6 +1498,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
               senderPubkey: 'another-peer-of-the-first-identity',
               content: '{}',
+              changeNewlyAccepted: false,
             ),
           );
         }
@@ -1851,6 +1853,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
           senderPubkey: 'a-peer-of-the-first-identity',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       await pumpEventQueue();
@@ -1927,6 +1930,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
           senderPubkey: 'a-peer-of-the-first-identity',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       await pumpEventQueue();
@@ -2131,6 +2135,7 @@ void main() {
           const FfiRelayEvent(
             kind: FfiRelayEventKind.welcome,
             giftWrapJson: '{}',
+            changeNewlyAccepted: false,
           ),
         );
 

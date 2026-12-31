@@ -189,9 +189,11 @@ class MaintenanceService {
   /// throws, and never a value that reads as a current list.
   ///
   /// [foreground] is the caller's claim, handed on untouched: see
-  /// [RelayService.maintainRelayList].
+  /// [RelayService.maintainRelayList]. [background] is a burst's read of what
+  /// it may send, asked at the call.
   Future<RelayListMaintenanceResult> maintainRelayList({
     required bool foreground,
+    BackgroundSendsRead? background,
   }) async {
     // Own the fetched buffer so the `finally` can scrub it: Dart has no
     // `zeroize`. Ownership only — not `withFreshSecret`, whose 32-byte
@@ -204,6 +206,7 @@ class MaintenanceService {
         circle: circle,
         identitySecretBytes: secretBuffer,
         foreground: foreground,
+        background: await background?.call(),
       );
     } on Object catch (e) {
       debugPrint('[Maintenance] relay-list tick failed: ${e.runtimeType}');

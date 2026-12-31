@@ -379,7 +379,8 @@ enum RelayListMaintenanceAction {
   /// A republish was needed and no relay acknowledged it.
   unacknowledged,
 
-  /// The tick reached no verdict: it threw, or its local read failed.
+  /// The tick reached no verdict: it threw, its local read failed, or it was
+  /// away from the user with nothing the background may send.
   failed,
 }
 
@@ -896,12 +897,18 @@ abstract class RelayService implements BackgroundSendsLatch {
   /// own, for the Relays page's refusal warning; without it the board keeps
   /// the last answers.
   ///
+  /// [background] is what a pass away from the user may send, as
+  /// `CircleChangeDriver.resume` takes it: `null` from the foreground, and
+  /// from the background when it could not be read — a list is then not
+  /// published.
+  ///
   /// Best-effort — returns [RelayListMaintenanceResult.failed] on failure
   /// rather than throwing.
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   });
 
   /// Runs an M8 subscription-health maintenance tick (engine-coupled).

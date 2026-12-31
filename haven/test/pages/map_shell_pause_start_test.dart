@@ -1291,6 +1291,7 @@ void main() {
       nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
       senderPubkey: sender,
       content: '{}',
+      changeNewlyAccepted: false,
     );
 
     /// A running session whose streamed locations are ingested by a real
@@ -1542,7 +1543,10 @@ class _NothingToPublish implements BurstPublisher {
 /// A burst's maintenance, with nothing due.
 class _NothingToMaintain implements BurstMaintenance {
   @override
-  Future<void> runRelayListIfDue(DateTime now) async {}
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {}
 
   @override
   Future<void> carryOnLeaves(BackgroundSendsRead background) async {}

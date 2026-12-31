@@ -715,6 +715,12 @@ final liveEventRouterProvider = Provider<LiveEventRouter>((ref) {
           .recordRelayRejection(ClockedSend.change, complaint),
       'clockSkew',
     ),
+    onChangeNewlyAccepted: () => _safeInvalidate(
+      () => ref
+          .read(clockSkewDetectorProvider)
+          .recordRelayAccepted(ClockedSend.change),
+      'clockSkew',
+    ),
   );
 });
 

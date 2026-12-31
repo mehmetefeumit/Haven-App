@@ -120,6 +120,9 @@ RelayListCategoryResult mapRelayListCategory(RelayListCategoryOutcomeFfi c) {
       RelayListMaintenanceAction.nothingConfigured,
     RelayListActionFfi.unacknowledged =>
       RelayListMaintenanceAction.unacknowledged,
+    // Neither a setting nor a refusal: nothing was found out, and the pass in
+    // front of the user that can is still to come.
+    RelayListActionFfi.awaitingForeground => RelayListMaintenanceAction.failed,
   };
   return RelayListCategoryResult(
     action: action,
@@ -337,24 +340,16 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     }
   }
 
-  /// Hands a drive's clock evidence on, then [outcome].
-  T _heard<T>(T outcome, DeviceClockComplaintFfi? complaint) {
-    _hear(ClockedSend.change, complaint: complaint);
+  /// Hands a drive's clock evidence on, then [outcome]: its [complaint], and
+  /// whether a relay took a change ([accepted], its `changeNewlyAccepted`).
+  /// The core says the latter once, so every outcome that has it comes here.
+  T _heard<T>(
+    T outcome, {
+    required DeviceClockComplaintFfi? complaint,
+    required bool accepted,
+  }) {
+    _hear(ClockedSend.change, complaint: complaint, accepted: accepted);
     return outcome;
-  }
-
-  /// As [_heard], for a change: one a relay acknowledged (`confirmed`) was
-  /// taken with this device's timestamp — not one the core found already so,
-  /// which no relay was asked about.
-  EvolutionOutcomeFfi _heardChange(EvolutionOutcomeFfi change) {
-    _hear(
-      ClockedSend.change,
-      complaint: change.clockRejected,
-      accepted:
-          change.status == PublishStatusFfi.confirmed &&
-          change.alreadySo != true,
-    );
-    return change;
   }
 
   final _DriveRegistry _drives = _DriveRegistry();
@@ -724,6 +719,7 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async {
     // Best-effort: never throws. Secret bytes consumed + zeroized Rust-side.
     try {
@@ -732,6 +728,7 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
         circle: circle,
         identitySecretBytes: identitySecretBytes,
         foreground: foreground,
+        background: background,
       );
       for (final (send, list) in [
         (ClockedSend.inboxRelayList, r.inbox),
@@ -911,7 +908,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       members: members,
       foreground: foreground,
     );
-    return _heardChange(outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -927,7 +928,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       memberPubkeys: memberPubkeys,
       foreground: foreground,
     );
-    return _heardChange(outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -943,7 +948,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       relays: relays,
       foreground: foreground,
     );
-    return _heardChange(outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -959,7 +968,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       successor: successor,
       foreground: foreground,
     );
-    return _heardChange(outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -973,7 +986,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       mlsGroupId: mlsGroupId,
       foreground: foreground,
     );
-    return _heardChange(outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -1013,7 +1030,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       eventJson: eventJson,
       foreground: foreground,
     );
-    return _heard(outcome, outcome.clockRejected);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -1027,7 +1048,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       foreground: foreground,
       background: background,
     );
-    return _heard(outcome, outcome.clockRejected);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -1057,8 +1082,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       );
       // A sealed fix was sent too, so the complaint may be the location's,
       // whose verdict [publishLocation] tells: one another relay took is none.
-      if (outcome.sealed != null) return outcome;
-      return _heard<SealOutcomeFfi>(outcome, outcome.clockRejected);
+      return _heard<SealOutcomeFfi>(
+        outcome,
+        complaint: outcome.sealed == null ? outcome.clockRejected : null,
+        accepted: outcome.changeNewlyAccepted,
+      );
     } finally {
       // The exact coordinates: held no longer than the seal that read them.
       fix.dispose();
@@ -1111,7 +1139,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
             circle: circle,
             mlsGroupId: mlsGroupId,
           );
-          return _heard(outcome, outcome.clockRejected);
+          return _heard(
+            outcome,
+            complaint: outcome.clockRejected,
+            accepted: outcome.changeNewlyAccepted,
+          );
         }).whenComplete(() {
           _leavePresses.remove(key);
         });
@@ -1135,7 +1167,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
             foreground: foreground,
             background: background,
           );
-          return _heard(outcome, outcome.clockRejected);
+          return _heard(
+            outcome,
+            complaint: outcome.clockRejected,
+            accepted: outcome.changeNewlyAccepted,
+          );
         }).whenComplete(() {
           _leaveCarryOns.remove(key);
         });

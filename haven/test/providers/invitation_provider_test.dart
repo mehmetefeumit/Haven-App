@@ -924,6 +924,7 @@ class _MockRelayService with FakeSendsLatch implements RelayService {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    required BackgroundSendsFfi? background,
   }) async => const RelayListMaintenanceResult.failed();
 
   @override

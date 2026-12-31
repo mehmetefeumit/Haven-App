@@ -359,8 +359,9 @@ abstract class BurstPublisher {
 /// subscription model, and a burst folds it in at the one moment there is
 /// nothing to probe.
 abstract class BurstMaintenance {
-  /// Runs a relay-list maintenance tick if one is due at [now]. Never throws.
-  Future<void> runRelayListIfDue(DateTime now);
+  /// Runs a relay-list maintenance tick if one is due at [now], claiming no
+  /// foreground and reading [sends] before its call. Never throws.
+  Future<void> runRelayListIfDue(DateTime now, BackgroundSendsRead sends);
 
   /// Carries on every leave this device asked for, claiming no foreground and
   /// reading [sends] before each circle's call. Never throws.
@@ -1183,7 +1184,10 @@ class _BurstLane {
     }
     if (!_live()) return;
     try {
-      await _maintenance.runRelayListIfDue(_now());
+      await _maintenance.runRelayListIfDue(
+        _now(),
+        _sendsRead(budget, startedAt),
+      );
     } on Object catch (e) {
       debugPrint('[BackgroundBurst] relay-list fold failed: ${e.runtimeType}');
     }

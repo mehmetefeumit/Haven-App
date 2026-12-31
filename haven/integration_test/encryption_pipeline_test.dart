@@ -1052,6 +1052,7 @@ void main() {
         nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
         senderPubkey: senderPubkey,
         content: content,
+        changeNewlyAccepted: false,
       );
 
       await expectLater(router.handleEvent(event('')), completes);

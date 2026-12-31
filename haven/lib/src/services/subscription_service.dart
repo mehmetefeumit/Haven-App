@@ -303,6 +303,7 @@ class LiveEventRouter {
     required this.onInvitationReceived,
     required this.onStatus,
     this.onClockRejected,
+    this.onChangeNewlyAccepted,
   });
 
   /// The circle service, read at each use (invitation processing, resolving
@@ -352,6 +353,10 @@ class LiveEventRouter {
   /// What a live drive's relays blamed on this device's clock: the clock
   /// check's evidence, as a bridge driver entry's outcome carries it.
   final void Function(DeviceClockComplaintFfi complaint)? onClockRejected;
+
+  /// A relay took a change of this device's: what ends an earlier
+  /// [onClockRejected], as a bridge driver entry's `changeNewlyAccepted` does.
+  final void Function()? onChangeNewlyAccepted;
 
   /// Per-process log-alias handle for a `nostr_group_id` (Security Rule 15 —
   /// even the pseudonymous `nostr_group_id` may not reach a log, full or
@@ -579,12 +584,14 @@ class LiveEventRouter {
     // Neither a session reason nor a circle's (it never carries one): it
     // says nothing about the connection.
     final clock = event.clockRejected;
-    if (clock != null) {
-      try {
+    try {
+      if (clock != null) {
         onClockRejected?.call(clock);
-      } on Object catch (e) {
-        debugPrint('[Subscription] clock callback failed: ${e.runtimeType}');
+      } else if (event.changeNewlyAccepted) {
+        onChangeNewlyAccepted?.call();
       }
+    } on Object catch (e) {
+      debugPrint('[Subscription] clock callback failed: ${e.runtimeType}');
     }
     final reason = event.statusReason;
     if (reason == null) return;

@@ -102,17 +102,25 @@ FfiRelayEvent _location(String sender) => FfiRelayEvent(
   nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
   senderPubkey: sender,
   content: '{}',
+  changeNewlyAccepted: false,
 );
 
-FfiRelayEvent _status(FfiSyncStatusReason reason) =>
-    FfiRelayEvent(kind: FfiRelayEventKind.status, statusReason: reason);
+FfiRelayEvent _status(FfiSyncStatusReason reason) => FfiRelayEvent(
+  kind: FfiRelayEventKind.status,
+  statusReason: reason,
+  changeNewlyAccepted: false,
+);
 
-FfiRelayEvent _giftWrap(String json) =>
-    FfiRelayEvent(kind: FfiRelayEventKind.welcome, giftWrapJson: json);
+FfiRelayEvent _giftWrap(String json) => FfiRelayEvent(
+  kind: FfiRelayEventKind.welcome,
+  giftWrapJson: json,
+  changeNewlyAccepted: false,
+);
 
 FfiRelayEvent _groupUpdate() => FfiRelayEvent(
   kind: FfiRelayEventKind.groupUpdate,
   nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+  changeNewlyAccepted: false,
 );
 
 /// A real [LiveEventRouter] over [circleService] that logs, as they happen,

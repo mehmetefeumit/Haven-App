@@ -241,8 +241,13 @@ class SyntheticUser {
         final lists = await relayManager.maintainRelayList(
           circle: user.circleManager,
           identitySecretBytes: secret,
-          // A peer with no Relays page has no refusal to warn of.
+          // A peer with no Relays page has no refusal to warn of; it is no
+          // app the user could have sent away, so its own latch lets it send.
           foreground: false,
+          background: BackgroundSendsFfi(
+            permitted: true,
+            epoch: relayManager.backgroundSendsEpoch(),
+          ),
         );
         final inbox = lists.inbox;
         final inboxServed =

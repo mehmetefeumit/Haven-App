@@ -75,7 +75,10 @@ void main() {
     ]) {
       final t = build();
       t.driver.resumeLeaveOutcomes = {
-        a.join(','): LeaveOutcomeFfi(status: status),
+        a.join(','): LeaveOutcomeFfi(
+          status: status,
+          changeNewlyAccepted: false,
+        ),
       };
 
       Future<LeaveCarryOn> wake() => t.backstop.carryOn(
@@ -99,7 +102,10 @@ void main() {
   test('a leave that ended is handed back by its public id', () async {
     final t = build();
     t.driver.resumeLeaveOutcomes = {
-      a.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.completed),
+      a.join(','): const LeaveOutcomeFfi(
+        status: LeaveStatusFfi.completed,
+        changeNewlyAccepted: false,
+      ),
     };
 
     final carried = await t.backstop.carryOn(
@@ -122,10 +128,12 @@ void main() {
       a.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.pending,
         retryAfterMs: BigInt.zero,
+        changeNewlyAccepted: false,
       ),
       b.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.proposed,
         retryAfterMs: BigInt.from(30000),
+        changeNewlyAccepted: false,
       ),
     };
     Future<void> wake() => t.backstop.carryOn(
@@ -158,6 +166,7 @@ void main() {
       a.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.proposed,
         retryAfterMs: BigInt.from(60000),
+        changeNewlyAccepted: false,
       ),
     };
     await t.backstop.carryOn(manager: t.manager, driver: t.driver);
@@ -186,8 +195,12 @@ void main() {
       a.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.proposed,
         retryAfterMs: BigInt.from(60000),
+        changeNewlyAccepted: false,
       ),
-      b.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.pending),
+      b.join(','): const LeaveOutcomeFfi(
+        status: LeaveStatusFfi.pending,
+        changeNewlyAccepted: false,
+      ),
     };
 
     final first = await t.backstop.carryOn(
@@ -225,7 +238,10 @@ void main() {
     final driver = _FailingFor(a);
     t.driver.resumeLeaveOutcomes = {};
     driver.resumeLeaveOutcomes = {
-      b.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.completed),
+      b.join(','): const LeaveOutcomeFfi(
+        status: LeaveStatusFfi.completed,
+        changeNewlyAccepted: false,
+      ),
     };
 
     final carried = await t.backstop.carryOn(

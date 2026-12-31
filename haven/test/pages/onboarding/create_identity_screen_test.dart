@@ -29,6 +29,7 @@ import 'package:haven/src/providers/storage_reset_notice_provider.dart';
 import 'package:haven/src/rust/api.dart'
     show DeviceClockComplaintFfi, NostrIdentityManager, PublicIdentity;
 import 'package:haven/src/services/android_background_location.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/maintenance_service.dart';
@@ -2312,6 +2313,7 @@ class _FakeMaintenance extends MaintenanceService {
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
     required bool foreground,
+    BackgroundSendsRead? background,
   }) async {
     calls.add('relayList');
     seededAtFirstPublish ??= _prefs.didSeed;

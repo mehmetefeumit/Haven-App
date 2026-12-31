@@ -83,6 +83,7 @@ ResumeOutcomeFfi driveOutcome({
   bool cutShort = false,
   bool errored = false,
   DeviceClockComplaintFfi? clockRejected,
+  bool changeNewlyAccepted = false,
 }) => ResumeOutcomeFfi(
   replayed: replayed,
   reinvites: reinvites,
@@ -92,4 +93,5 @@ ResumeOutcomeFfi driveOutcome({
   cutShort: cutShort,
   errored: errored,
   clockRejected: clockRejected,
+  changeNewlyAccepted: changeNewlyAccepted,
 );

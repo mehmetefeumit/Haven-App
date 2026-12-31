@@ -131,6 +131,7 @@ void main() {
         )] = LeaveOutcomeFfi(
           status: LeaveStatusFfi.proposed,
           retryAfterMs: BigInt.from(600000),
+          changeNewlyAccepted: false,
         );
         final at = DateTime.now();
         var now = at;
@@ -225,8 +226,12 @@ void main() {
     test('a circle a leave ended for is forgotten', () async {
       final left = circleFixture(seed: 1);
       final harness = await BackgroundTaskHarness.start(circles: [left]);
-      harness.relay.leaveOutcomes[hexOf(left.circle.mlsGroupId)] =
-          const LeaveOutcomeFfi(status: LeaveStatusFfi.completed);
+      harness.relay.leaveOutcomes[hexOf(
+        left.circle.mlsGroupId,
+      )] = const LeaveOutcomeFfi(
+        status: LeaveStatusFfi.completed,
+        changeNewlyAccepted: false,
+      );
 
       await harness.tick(DateTime.now());
 
@@ -596,6 +601,7 @@ void main() {
                   heldBy: cause,
                   replayed: const [],
                   errored: false,
+                  changeNewlyAccepted: false,
                 )
               : harness.manager.sealedOutcomeFor(id);
           return harness;
@@ -742,6 +748,7 @@ void main() {
               heldBy: SendHeldFfi.departureDue,
               replayed: [],
               errored: true,
+              changeNewlyAccepted: false,
             ),
             null,
           ),
@@ -803,7 +810,11 @@ void main() {
       );
       final oneHex = hexOf(one.circle.mlsGroupId);
       harness.manager.sealOutcome = (id) => hexOf(id) == oneHex
-          ? const SealOutcomeFfi(replayed: [], errored: false)
+          ? const SealOutcomeFfi(
+              replayed: [],
+              errored: false,
+              changeNewlyAccepted: false,
+            )
           : harness.manager.sealedOutcomeFor(id);
 
       final base = DateTime.now();
@@ -1151,6 +1162,7 @@ void main() {
             heldBy: SendHeldFfi.stopped,
             replayed: [],
             errored: false,
+            changeNewlyAccepted: false,
           );
         };
 
@@ -1326,9 +1338,11 @@ void main() {
     for (final (why, setUp) in <(String, void Function(BackgroundTaskHarness))>[
       (
         'every due circle held by the core',
-        (h) =>
-            h.manager.sealOutcome = (_) =>
-                const SealOutcomeFfi(replayed: [], errored: false),
+        (h) => h.manager.sealOutcome = (_) => const SealOutcomeFfi(
+          replayed: [],
+          errored: false,
+          changeNewlyAccepted: false,
+        ),
       ),
       (
         'no relay reached',
@@ -1378,8 +1392,11 @@ void main() {
         );
         expect(harness.sharing.fetched, hasLength(1));
 
-        harness.manager.sealOutcome = (_) =>
-            const SealOutcomeFfi(replayed: [], errored: false);
+        harness.manager.sealOutcome = (_) => const SealOutcomeFfi(
+          replayed: [],
+          errored: false,
+          changeNewlyAccepted: false,
+        );
         harness.handler.dueTrackerForTest.markBurstPublished([
           scheduleKeyOf(circle),
         ], DateTime.now());

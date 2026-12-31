@@ -37,8 +37,12 @@ class _Pool implements RelayManagerFfi {
     reinviteOwed: false,
     welcomeTooLarge: false,
     replayed: [],
+    changeNewlyAccepted: false,
   );
-  static const _leave = LeaveOutcomeFfi(status: LeaveStatusFfi.proposed);
+  static const _leave = LeaveOutcomeFfi(
+    status: LeaveStatusFfi.proposed,
+    changeNewlyAccepted: false,
+  );
 
   @override
   Future<EvolutionOutcomeFfi> addMembersDriven({
@@ -103,6 +107,7 @@ class _Pool implements RelayManagerFfi {
       verdict: ReceiveVerdictFfi.applied,
       replayed: [],
       errored: false,
+      changeNewlyAccepted: false,
     ),
   );
 
@@ -123,7 +128,13 @@ class _Pool implements RelayManagerFfi {
     required LocationMessage location,
     required bool foreground,
     required BigInt sendsEpoch,
-  }) => _park(const SealOutcomeFfi(replayed: [], errored: false));
+  }) => _park(
+    const SealOutcomeFfi(
+      replayed: [],
+      errored: false,
+      changeNewlyAccepted: false,
+    ),
+  );
 
   @override
   Future<LocationPublishFfi> publishLocationDriven({

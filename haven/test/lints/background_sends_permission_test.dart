@@ -23,11 +23,6 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../helpers/direct_statements.dart';
 
-/// Calls that claim no foreground and have nothing to be told: the relay-list
-/// pass sends the account's own lists, which is no circle's traffic, and only
-/// withholds its inbox read.
-const _tellsNothing = {'maintainRelayList'};
-
 /// Every `background:` argument in `lib/`, by file and call. `null` belongs to
 /// the one drive made only in front of the user.
 const _backgroundSites = <String, List<String>>{
@@ -37,6 +32,7 @@ const _backgroundSites = <String, List<String>>{
     '_carryOnOnce(background: next.background)',
     '?(background: ask.background)',
     'carryOnLeaves(background: background)',
+    'maintainRelayList(background: burst)',
   ],
   'lib/src/services/background_catchup_worker.dart': [
     'carryOn(background: gate.read)',
@@ -49,8 +45,10 @@ const _backgroundSites = <String, List<String>>{
   'lib/src/services/maintenance_service.dart': [
     'carryOn(background: background)',
     'resume(background: null)',
+    'maintainRelayList(background: await background?.call())',
   ],
   'lib/src/services/nostr_relay_service.dart': [
+    'maintainRelayList(background: background)',
     'resumeDriven(background: background)',
     'resumeLeaveDriven(background: background)',
   ],
@@ -123,7 +121,6 @@ List<String> _unnamed(String source) => [
   for (final a in _argumentsIn(source).found)
     if (a.name == 'foreground' &&
         a.value == 'false' &&
-        !_tellsNothing.contains(a.call) &&
         !a.named.contains('background') &&
         !a.named.contains('sendsEpoch'))
       a.call,
@@ -171,6 +168,9 @@ void main() {
   test('the finders see what they are for', () {
     expect(_unnamed('f() => d.resume(circle: c, foreground: false);'), [
       'resume',
+    ]);
+    expect(_unnamed('f() => m.maintainRelayList(foreground: false);'), [
+      'maintainRelayList',
     ]);
     expect(
       _unnamed('f() => d.resume(foreground: false, background: s);'),
