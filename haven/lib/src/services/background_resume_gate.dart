@@ -152,6 +152,7 @@ class SystemStartGate {
     required this.identityStored,
     this.channel = const BackgroundResumeChannel(),
     this.stopService = _stopService,
+    this.endSends,
   });
 
   /// Whether an identity is stored (presence only; nothing is decoded).
@@ -163,12 +164,26 @@ class SystemStartGate {
   /// Stops the service this task runs in.
   final Future<void> Function() stopService;
 
+  /// Ends the background's sends; must not throw. Run BEFORE [stopService],
+  /// which has the plugin destroy this isolate's engine.
+  final Future<void> Function()? endSends;
+
+  /// This gate, ending the background's sends by [endSends].
+  SystemStartGate endingSends(Future<void> Function() endSends) =>
+      SystemStartGate(
+        identityStored: identityStored,
+        channel: channel,
+        stopService: stopService,
+        endSends: endSends,
+      );
+
   static Future<void> _stopService() async {
     await FlutterForegroundTask.stopService();
   }
 
   /// Returns the refusal for a start by [starter], having already posted the
-  /// notice (when owed) and asked the service to stop; `null` lets it run.
+  /// notice (when owed), ended the background's sends and asked the service
+  /// to stop; `null` lets it run.
   ///
   /// A system start it lets run first has its notification repainted: a
   /// sticky restart shows the last text the UI saved, "Haven is open" or
@@ -191,6 +206,7 @@ class SystemStartGate {
     if (refusal == SystemStartRefusal.notPermitted) {
       await channel.postResumeNotice();
     }
+    await endSends?.call();
     await stopService();
     return refusal;
   }

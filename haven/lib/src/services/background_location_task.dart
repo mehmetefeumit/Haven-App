@@ -551,11 +551,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // the service, and the shutdown signal keeps every cycle a no-op until
     // the stop lands.
     final gate =
-        overrideSystemStartGate ??
-        const SystemStartGate(identityStored: identityStored);
+        (overrideSystemStartGate ??
+                const SystemStartGate(identityStored: identityStored))
+            .endingSends(_endSendsOfRefusedStart);
     if (await gate.check(starter) != null) {
       if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
-      await _endSendsOfRefusedStart();
       return;
     }
 
@@ -632,11 +632,15 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// Ends what another isolate of this process may still send in the
   /// background: the resume rule just answered that Haven may not. The latch
   /// is the process's, but this isolate has built nothing to reach it with
-  /// yet; opening the relay service connects to no relay.
+  /// yet; opening the relay service connects to no relay, and is awaited so
+  /// the end is made by the time this returns. A failure must not keep the
+  /// service from stopping.
   Future<void> _endSendsOfRefusedStart() async {
     try {
       if (!RustLib.instance.initialized) await RustLib.init();
-      (overrideRelayService ?? NostrRelayService()).endBackgroundSends();
+      final relay = overrideRelayService ?? NostrRelayService();
+      await relay.initialize();
+      relay.endBackgroundSends();
     } on Object catch (e) {
       debugPrint('[BackgroundTask] sends not ended: ${e.runtimeType}');
     }
