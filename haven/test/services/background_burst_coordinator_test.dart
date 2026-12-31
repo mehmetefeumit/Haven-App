@@ -13,10 +13,17 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/services.dart' show MethodCall;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart'
-    show kLocationPublishMaxInterval;
+    show
+        kBackgroundSharingKey,
+        kLocationDisclosureAcceptedKey,
+        kLocationDisclosureBackgroundAcceptedKey,
+        kLocationPublishMaxInterval;
 import 'package:haven/src/pages/map_shell.dart' show MapShell;
+import 'package:haven/src/providers/background_location_provider.dart'
+    show BackgroundSharingNotifier;
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
     show kPublishLinkTimeout;
 import 'package:haven/src/rust/api.dart'
@@ -29,10 +36,13 @@ import 'package:haven/src/rust/api.dart'
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/ios_background_session_service.dart'
+    show handleIosBackgroundSendsEnd;
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/subscription_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_live_sync_engine.dart';
@@ -260,6 +270,13 @@ class _RecordingPublisher implements BurstPublisher {
   /// The token each publish was handed, in the same order.
   final List<BigInt?> epochs = [];
 
+  /// The latch the core judges each publish's token by.
+  FakeSendsLatch? latch;
+
+  /// The publishes whose location the core began to seal: judged once the
+  /// session is held, after [duringPublish].
+  final List<String> begun = [];
+
   /// One entry per [openBurstPublishWindow] call: the circles it was opened
   /// for.
   final List<List<String>> windows = [];
@@ -321,6 +338,9 @@ class _RecordingPublisher implements BurstPublisher {
       await hook!();
     }
     if (throwOnPublish) throw StateError('publish boom');
+    if (latch?.mayBeginLocation(sendsEpoch) ?? true) {
+      begun.add(circle.displayName);
+    }
   }
 }
 
@@ -1542,6 +1562,74 @@ void main() {
         );
       },
     );
+
+    group('a location seal', () {
+      late FakeLatch latch;
+      late BackgroundSharingNotifier sharing;
+
+      setUp(() async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        SharedPreferences.setMockInitialValues({
+          kBackgroundSharingKey: true,
+          kLocationDisclosureAcceptedKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        });
+        latch = FakeLatch();
+        sharing = BackgroundSharingNotifier(
+          endBackgroundSends: latch.endBackgroundSends,
+        );
+        addTearDown(sharing.dispose);
+        await sharing.loaded;
+      });
+
+      _Env burst() {
+        final env = build(
+          burstEnabled: () => sharing.state,
+          gate: fakeSendsGate(latch: latch),
+        );
+        env.publisher.latch = latch;
+        return env;
+      }
+
+      test('is made while nothing was chosen against it', () async {
+        final env = burst();
+        await tick(env, _circle('a', 1));
+        expect(env.publisher.begun, ['a']);
+      });
+
+      test('is not made once the toggle is off, turned off as its token is '
+          'read', () async {
+        final env = burst();
+        // After the window, the seal's own token is the first one read.
+        latch.onEpochRead = () async {
+          if (env.log.contains('window') && sharing.state) {
+            await sharing.setEnabled(enabled: false);
+          }
+        };
+        await tick(env, _circle('a', 1));
+        expect(sharing.state, isFalse, reason: 'premise');
+        expect(env.publisher.published, isEmpty);
+      });
+
+      for (final (choice, make) in <(String, Future<void> Function())>[
+        ('the toggle turned off', () => sharing.setEnabled(enabled: false)),
+        (
+          'Always lost',
+          () => handleIosBackgroundSendsEnd(
+            const MethodCall('alwaysLost'),
+            latch,
+          ),
+        ),
+      ]) {
+        test('waiting for the session begins nothing after $choice', () async {
+          final env = burst();
+          env.publisher.duringPublish = make;
+          await tick(env, _circle('a', 1));
+          expect(env.publisher.published, ['a'], reason: 'premise');
+          expect(env.publisher.begun, isEmpty);
+        });
+      }
+    });
 
     test('maintenance is not folded once consent is withdrawn', () async {
       var enabled = true;

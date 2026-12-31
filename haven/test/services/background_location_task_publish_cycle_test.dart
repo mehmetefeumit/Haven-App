@@ -1199,6 +1199,19 @@ void main() {
       );
     }
 
+    test('with no "Allow all the time" the running service still shares: '
+        'that grant is about starting again, never about a location', () async {
+      final harness = await BackgroundTaskHarness.start(
+        circles: [circleFixture(seed: 1)],
+        permission: FakeSendsPermission(answer: false),
+      );
+
+      await harness.tick(DateTime.now());
+
+      expect(harness.manager.sealCalls, hasLength(1));
+      expect(harness.relay.publishedLocations, hasLength(1));
+    });
+
     test('sharing turned off as the token is read, its end already in it, '
         'seals nothing', () async {
       final fixRequested = Completer<void>();

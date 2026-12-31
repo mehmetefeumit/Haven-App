@@ -14,6 +14,14 @@ mixin FakeSendsLatch implements BackgroundSendsLatch {
   /// The token a read made now answers.
   BigInt get sendsEpochNow => BigInt.from(sendsEnded);
 
+  /// Whether the core would begin a location seal handed [epoch] now: only
+  /// under a token no end has passed.
+  bool mayBeginLocation(BigInt? epoch) => epoch == sendsEpochNow;
+
+  /// Whether it would begin a change handed [sends] now.
+  bool mayBegin(BackgroundSendsFfi sends) =>
+      sends.permitted && mayBeginLocation(sends.epoch);
+
   /// When set, a read of the token throws it.
   Object? latchThrows;
 
