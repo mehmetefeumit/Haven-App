@@ -422,20 +422,25 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
           total: total,
         );
 
+        // A remedy for one person goes with a name only when it can be about
+        // nobody else: the core names who is unsent, not why.
+        SnackBarAction? showWhoAlone(String message) =>
+            result.unsentNpubs.length == 1 ? showWho(message) : null;
+
         // An invitation that is not sent again is never "sent so far". Too
         // large comes first: adding that person again would end the same.
         if (result.welcomeTooLarge) {
           report(
             l10n.changeNoteWelcomeTooLarge,
             l10n.changeNoteWelcomeTooLarge,
-            action: showWho(l10n.changeNoteWelcomeTooLarge),
+            action: showWhoAlone(l10n.changeNoteWelcomeTooLarge),
           );
         } else if (result.reinviteOwed) {
           final message = l10n.addMemberReinviteNeeded(name);
           report(
             message,
             l10n.addMemberReinviteNeeded(rawName),
-            action: showWho(message),
+            action: showWhoAlone(message),
           );
         } else if (sentCount < total) {
           debugPrint('[CircleCreate] partial invitation send');

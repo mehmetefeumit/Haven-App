@@ -699,6 +699,48 @@ void main() {
       });
     }
 
+    for (final tooLarge in [true, false]) {
+      testWidgets('with several unsent, the remedy for one '
+          '(${tooLarge ? 'too large' : 're-invite owed'}) names nobody: one '
+          'invitation may only still be going out', (tester) async {
+        final container = ProviderContainer(
+          overrides: _overrides(
+            mockCircle: MockCircleService()
+              ..createCircleResult = CircleCreationResult(
+                circle: TestCircleFactory.createCircle(displayName: 'Family'),
+                welcomesSent: 1,
+                welcomesTotal: 3,
+                unsentNpubs: ['npub1${'b' * 58}', 'npub1${'c' * 58}'],
+                reinviteOwed: !tooLarge,
+                welcomeTooLarge: tooLarge,
+              ),
+          ),
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          _buildNavApp(
+            container: container,
+            observer: _PopCountingNavigatorObserver(),
+            memberKeyPackages: [_invitee('a'), _invitee('b'), _invitee('c')],
+          ),
+        );
+        final l10n = await _createCircle(tester, name: 'Family');
+        await tester.pump(const Duration(seconds: 1));
+
+        expect(
+          find.text(
+            tooLarge
+                ? l10n.changeNoteWelcomeTooLarge
+                : l10n.addMemberReinviteNeeded(bidiIsolate('Family')),
+          ),
+          findsOneWidget,
+          reason: 'the remedy is still told',
+        );
+        expect(find.text(l10n.missedInvitationsShowWho), findsNothing);
+        container.read(joinWatcherProvider.notifier).cancel();
+      });
+    }
+
     testWidgets(
       'partial sending to several people says the count and offers who was '
       'missed',
