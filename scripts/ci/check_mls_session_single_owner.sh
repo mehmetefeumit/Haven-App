@@ -101,6 +101,7 @@ readonly RUST_DOORS=(
   haven-core/src/relay/catchup.rs
   haven-core/src/relay/manager.rs
   haven-core/src/relay/negentropy.rs
+  haven-core/tests/mls_store_memory_security_on.rs
   haven-core/tests/shipped_open_reports_progress.rs
   haven-core/tests/sqlcipher_first_use_gate.rs
 )
