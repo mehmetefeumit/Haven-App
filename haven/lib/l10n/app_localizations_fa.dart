@@ -1036,14 +1036,6 @@ class AppLocalizationsFa extends AppLocalizations {
       'Haven نمی‌تواند این حلقه را بسازد: همهٔ رله‌هایی که برای حلقه‌ها به کار می‌برد، در فهرست‌های رلهٔ خودت هستند یا زمانی بوده‌اند، پس به‌روزرسانی‌های این حلقه از هیچ‌کدامشان نمی‌توانند بگذرند.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'یک حلقهٔ تازه نمی‌تواند با همهٔ کسانی که انتخاب کردی شروع شود. چیزی فرستاده نشد و هیچ حلقه‌ای ساخته نشد. ممکن است شروع با افراد کمتر کمک کند.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'یک حلقهٔ تازه نمی‌تواند با این شخص شروع شود. چیزی فرستاده نشد و هیچ حلقه‌ای ساخته نشد.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'افزودن به $circleName';
   }

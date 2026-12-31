@@ -216,8 +216,6 @@
   "nameCircleCreateError": "No se pudo crear el círculo. Inténtalo de nuevo.",
   "nameCircleRosterFullError": "Solo puedes estar en {limit} círculos a la vez. Sal de un círculo para poder crear uno nuevo.",
   "circleCreateRefusedNoLocationRelay": "Haven no puede crear este círculo: todos los relés que usa para los círculos están, o estuvieron alguna vez, en tus propias listas de relés, así que no puede usar ninguno.",
-  "circleCreateRefusedCircleFull": "Un círculo nuevo no puede empezar con todas las personas que elegiste. No se ha enviado nada y no se ha creado ningún círculo. Puede que ayude empezar con menos personas.",
-  "circleCreateRefusedCircleFullOne": "Un círculo nuevo no puede empezar con esta persona. No se ha enviado nada y no se ha creado ningún círculo.",
   "addMemberTitle": "Añadir a {circleName}",
   "addMemberInfo": "En cuanto acepte, verá la ubicación de todos a partir de ese momento, nunca nada de lo enviado antes de que se uniera. También verá las claves públicas de todas las personas que ya están en este círculo.",
   "addMemberAlreadyInCircle": "Ya está en este círculo",

@@ -1037,14 +1037,6 @@ class AppLocalizationsHi extends AppLocalizations {
       'Haven यह सर्कल नहीं बना सकता: सर्कलों के लिए वह जिन रिले का इस्तेमाल करता है, वे सभी आपकी अपनी रिले सूचियों में हैं या कभी रह चुके हैं, इसलिए इनमें से कोई भी इस सर्कल के लिए इस्तेमाल नहीं हो सकता।';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'नया सर्कल आपके चुने हुए सभी लोगों के साथ शुरू नहीं हो सकता। कुछ भी नहीं भेजा गया, और कोई सर्कल नहीं बनाया गया। हो सकता है कि कम लोगों के साथ शुरू करने से मदद मिले।';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'नया सर्कल इस व्यक्ति के साथ शुरू नहीं हो सकता। कुछ भी नहीं भेजा गया, और कोई सर्कल नहीं बनाया गया।';
-
-  @override
   String addMemberTitle(String circleName) {
     return '$circleName में जोड़ें';
   }

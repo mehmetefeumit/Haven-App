@@ -269,8 +269,6 @@
   "nameCircleCreateError": "Falha ao criar o círculo. Tente de novo.",
   "nameCircleRosterFullError": "Você pode fazer parte de no máximo {limit} círculos ao mesmo tempo. Saia de um círculo para abrir espaço para um novo.",
   "circleCreateRefusedNoLocationRelay": "Não é possível criar este círculo: todos os relays que o Haven usa para círculos estão, ou já estiveram, nas suas próprias listas de relays, por isso nenhum deles pode ser usado.",
-  "circleCreateRefusedCircleFull": "Não é possível começar um novo círculo com todas as pessoas que você escolheu. Nada foi enviado e nenhum círculo foi criado. Começar com menos pessoas pode ajudar.",
-  "circleCreateRefusedCircleFullOne": "Não é possível começar um novo círculo com esta pessoa. Nada foi enviado e nenhum círculo foi criado.",
   "addMemberTitle": "Adicionar a {circleName}",
   "addMemberInfo": "Assim que a pessoa aceitar, ela verá a localização de todos a partir daquele momento, e nunca nada que tenha sido enviado antes de ela entrar. Ela também verá as chaves públicas de todos que já estão neste círculo.",
   "addMemberAlreadyInCircle": "Já está neste círculo",

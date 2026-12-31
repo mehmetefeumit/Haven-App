@@ -998,14 +998,6 @@ class AppLocalizationsJa extends AppLocalizations {
       'Haven はこのサークルを作成できません。Haven がサークルに使うリレーはすべて、あなた自身のリレーのリストに現在含まれているか、以前に含まれていたため、どのリレーもこのサークルを中継できません。';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      '選んだ全員で新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。選ぶ人を減らして始めると、うまくいくかもしれません。';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'この人と新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。';
-
-  @override
   String addMemberTitle(String circleName) {
     return '$circleName に追加';
   }

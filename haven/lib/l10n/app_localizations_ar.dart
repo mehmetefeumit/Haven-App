@@ -1067,14 +1067,6 @@ class AppLocalizationsAr extends AppLocalizations {
       'لا يستطيع Haven إنشاء هذه الدائرة، فكل المُرحِّلات التي يستخدمها للدوائر موجودة في قوائم مُرحِّلاتك الخاصة أو كانت فيها من قبل، ولذلك لا يصلح أيٌّ منها لنقلها.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'لا يمكن بدء دائرة جديدة مع كل من اخترتهم. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة. وقد يفيد البدء بعدد أقل من الأشخاص.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'لا يمكن بدء دائرة جديدة مع هذا الشخص. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'إضافة إلى $circleName';
   }

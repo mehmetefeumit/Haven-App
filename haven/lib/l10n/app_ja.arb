@@ -269,8 +269,6 @@
   "nameCircleCreateError": "サークルを作成できませんでした。もう一度お試しください。",
   "nameCircleRosterFullError": "同時に参加できるサークルは{limit}個までです。新しく作るには、いずれかのサークルを退出してください。",
   "circleCreateRefusedNoLocationRelay": "Haven はこのサークルを作成できません。Haven がサークルに使うリレーはすべて、あなた自身のリレーのリストに現在含まれているか、以前に含まれていたため、どのリレーもこのサークルを中継できません。",
-  "circleCreateRefusedCircleFull": "選んだ全員で新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。選ぶ人を減らして始めると、うまくいくかもしれません。",
-  "circleCreateRefusedCircleFullOne": "この人と新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。",
   "addMemberTitle": "{circleName} に追加",
   "addMemberInfo": "相手が承認すると、その時点から先の全員の位置情報が見えるようになります。参加前に送られたものが見えることはありません。また、このサークルにすでにいる全員の公開鍵も見えるようになります。",
   "addMemberAlreadyInCircle": "すでにこのサークルのメンバーです",

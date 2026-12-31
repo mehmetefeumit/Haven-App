@@ -1167,15 +1167,7 @@
     "description": "Error shown on the naming step when creating a circle is refused because every relay Haven can carry a new circle over is one the user's own relay lists name, or named in the past: Haven never puts a circle on a relay that has seen the user's public key, and a relay that once sat on the inbox or key-package list stays excluded even after it is removed, while a profile-list entry counts only while it is listed — so no remedy is reliable enough to promise, and the copy promises none (an earlier draft said 'remove one and try again', which is false for a removed relay). The fixed copy for the core's typed refusal (RefusalFfi.noLocationRelay) — Haven never shows the underlying error. It must read as definitive, never as a transient failure. Never name a relay or say how many."
   },
 
-  "circleCreateRefusedCircleFull": "A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.",
-  "@circleCreateRefusedCircleFull": {
-    "description": "Error shown on the naming step when creating a circle with two or more people is refused because the invitation that starts it would be too large to be carried. Haven made nothing and sent nothing. Fewer people usually fit, but not always (one person's invitation alone can be too large), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim a circle can never have this many people, and never claim the number of people is the cause. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'."
-  },
 
-  "circleCreateRefusedCircleFullOne": "A new circle can’t start with this person. Nothing was sent, and no circle was created.",
-  "@circleCreateRefusedCircleFullOne": {
-    "description": "Error shown on the naming step when creating a circle with exactly one other person is refused because the invitation that starts it would be too large to be carried: this person's invitation is unusually large. Haven made nothing and sent nothing. Nothing the user can change fixes it, so give no advice and never suggest trying again; the only advice is the one in the English text (none). It is nobody's fault: never blame the person. 'This person' is gender-neutral. Never state a number, never mention relays or servers, and never say 'delivered'."
-  },
 
   "addMemberTitle": "Add to {circleName}",
   "@addMemberTitle": {
@@ -2410,7 +2402,7 @@
   },
   "clockSkewDisagreementResolvedAnnouncement": "The clock warning is gone.",
   "@clockSkewDisagreementResolvedAnnouncement": {
-    "description": "Screen-reader announcement spoken once when the ONE-OTHER-MEMBER clock banner clears. Separate from clockSkewResolvedAnnouncement because that one says Haven 'is sharing your location again', which would be an over-claim here: in this case sharing may never have stopped at all (see clockSkewBodyDisagreement). It must ALSO not claim the clocks now agree: the banner can clear because a second member was heard and re-attributed the outlier, while the disagreeing sample is still live. So it states only that the WARNING is gone \u2014 the one thing that is certainly true \u2014 and says nothing about circles or clocks agreeing. Spoken, never read; keep it one short sentence and offer no action \u2014 there is nothing left to do."
+    "description": "Screen-reader announcement spoken once when the ONE-OTHER-MEMBER clock banner clears. Also spoken when any other clock banner clears only because what the relays had complained about no longer exists (the last circle was left, or a relay was taken off a list). Separate from clockSkewResolvedAnnouncement because that one says Haven 'is sharing your location again', which would be an over-claim here: in this case sharing may never have stopped at all (see clockSkewBodyDisagreement). It must ALSO not claim the clocks now agree: the banner can clear because a second member was heard and re-attributed the outlier, while the disagreeing sample is still live. So it states only that the WARNING is gone \u2014 the one thing that is certainly true \u2014 and says nothing about circles or clocks agreeing. Spoken, never read; keep it one short sentence and offer no action \u2014 there is nothing left to do."
   },
   "sharingHealthTitleStopped": "Location sharing has stopped",
   "@sharingHealthTitleStopped": {

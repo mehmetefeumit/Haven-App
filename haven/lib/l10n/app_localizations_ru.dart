@@ -1058,14 +1058,6 @@ class AppLocalizationsRu extends AppLocalizations {
       'Haven не может создать этот круг: все реле, которые он использует для кругов, входят или раньше входили в ваши собственные списки реле, поэтому ни одно из них не годится для нового круга.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'Новый круг не получится создать сразу со всеми, кого вы выбрали. Ничего не отправлено, и круг не создан. Возможно, поможет начать с меньшего числа людей.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'Новый круг не получится создать с этим человеком. Ничего не отправлено, и круг не создан.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'Добавить в круг «$circleName»';
   }

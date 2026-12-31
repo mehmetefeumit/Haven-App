@@ -1061,14 +1061,6 @@ class AppLocalizationsEs extends AppLocalizations {
       'Haven no puede crear este círculo: todos los relés que usa para los círculos están, o estuvieron alguna vez, en tus propias listas de relés, así que no puede usar ninguno.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'Un círculo nuevo no puede empezar con todas las personas que elegiste. No se ha enviado nada y no se ha creado ningún círculo. Puede que ayude empezar con menos personas.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'Un círculo nuevo no puede empezar con esta persona. No se ha enviado nada y no se ha creado ningún círculo.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'Añadir a $circleName';
   }

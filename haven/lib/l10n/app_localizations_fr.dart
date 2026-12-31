@@ -1053,14 +1053,6 @@ class AppLocalizationsFr extends AppLocalizations {
       'Haven ne peut pas créer ce cercle : tous les relais qu\'il utilise pour les cercles figurent, ou ont figuré, dans vos propres listes de relais, si bien qu\'aucun ne peut accueillir ce cercle.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'Un nouveau cercle ne peut pas commencer avec toutes les personnes que vous avez choisies. Rien n\'a été envoyé et aucun cercle n\'a été créé. Commencer avec moins de personnes pourrait aider.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'Un nouveau cercle ne peut pas commencer avec cette personne. Rien n\'a été envoyé et aucun cercle n\'a été créé.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'Ajouter à $circleName';
   }

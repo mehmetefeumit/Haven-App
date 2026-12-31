@@ -1047,14 +1047,6 @@ class AppLocalizationsDe extends AppLocalizations {
       'Haven kann diesen Kreis nicht erstellen: Alle Relays, die Haven für Kreise nutzt, stehen auf deinen eigenen Relay-Listen oder standen früher dort, deshalb kann keines davon den Kreis übertragen.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'Ein neuer Kreis kann nicht mit allen starten, die du ausgewählt hast. Es wurde nichts gesendet und kein Kreis erstellt. Vielleicht hilft es, mit weniger Personen zu starten.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'Ein neuer Kreis kann nicht mit dieser Person starten. Es wurde nichts gesendet und kein Kreis erstellt.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'Zu $circleName hinzufügen';
   }

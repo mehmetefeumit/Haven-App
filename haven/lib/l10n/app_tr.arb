@@ -216,8 +216,6 @@
   "nameCircleCreateError": "Çevre oluşturulamadı. Lütfen tekrar deneyin.",
   "nameCircleRosterFullError": "Aynı anda en fazla {limit} çevrede olabilirsiniz. Yenisine yer açmak için bir çevreden ayrılın.",
   "circleCreateRefusedNoLocationRelay": "Haven bu çevreyi oluşturamaz: çevreler için kullandığı aktarıcıların her biri şu anda ya da daha önce kendi aktarıcı listelerinizde bulunduğu için hiçbiri bu çevreyi taşıyamaz.",
-  "circleCreateRefusedCircleFull": "Yeni çevre, seçtiğiniz kişilerin hepsiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı. Daha az kişiyle başlamak işe yarayabilir.",
-  "circleCreateRefusedCircleFullOne": "Yeni çevre bu kişiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı.",
   "addMemberTitle": "{circleName} çevresine ekle",
   "addMemberInfo": "Daveti kabul ettikleri andan itibaren herkesin konumunu görürler; katılmadan önce gönderilmiş hiçbir şeyi göremezler. Ayrıca bu çevrede halihazırda bulunan herkesin açık anahtarını da görürler.",
   "addMemberAlreadyInCircle": "Zaten bu çevrede",

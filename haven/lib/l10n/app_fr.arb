@@ -216,8 +216,6 @@
   "nameCircleCreateError": "Échec de la création du cercle. Veuillez réessayer.",
   "nameCircleRosterFullError": "Vous ne pouvez faire partie que de {limit} cercles à la fois. Quittez un cercle pour en créer un nouveau.",
   "circleCreateRefusedNoLocationRelay": "Haven ne peut pas créer ce cercle : tous les relais qu'il utilise pour les cercles figurent, ou ont figuré, dans vos propres listes de relais, si bien qu'aucun ne peut accueillir ce cercle.",
-  "circleCreateRefusedCircleFull": "Un nouveau cercle ne peut pas commencer avec toutes les personnes que vous avez choisies. Rien n'a été envoyé et aucun cercle n'a été créé. Commencer avec moins de personnes pourrait aider.",
-  "circleCreateRefusedCircleFullOne": "Un nouveau cercle ne peut pas commencer avec cette personne. Rien n'a été envoyé et aucun cercle n'a été créé.",
   "addMemberTitle": "Ajouter à {circleName}",
   "addMemberInfo": "Une fois l'invitation acceptée, la personne verra la position de chacun à partir de ce moment-là, jamais rien de ce qui a été envoyé avant son arrivée. Elle verra aussi les clés publiques de toutes les personnes déjà présentes dans ce cercle.",
   "addMemberAlreadyInCircle": "Déjà dans ce cercle",

@@ -1054,14 +1054,6 @@ class AppLocalizationsPt extends AppLocalizations {
       'Não é possível criar este círculo: todos os relays que o Haven usa para círculos estão, ou já estiveram, nas suas próprias listas de relays, por isso nenhum deles pode ser usado.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'Não é possível começar um novo círculo com todas as pessoas que você escolheu. Nada foi enviado e nenhum círculo foi criado. Começar com menos pessoas pode ajudar.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'Não é possível começar um novo círculo com esta pessoa. Nada foi enviado e nenhum círculo foi criado.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'Adicionar a $circleName';
   }

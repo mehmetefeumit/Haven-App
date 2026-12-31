@@ -1038,14 +1038,6 @@ class AppLocalizationsTr extends AppLocalizations {
       'Haven bu çevreyi oluşturamaz: çevreler için kullandığı aktarıcıların her biri şu anda ya da daha önce kendi aktarıcı listelerinizde bulunduğu için hiçbiri bu çevreyi taşıyamaz.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'Yeni çevre, seçtiğiniz kişilerin hepsiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı. Daha az kişiyle başlamak işe yarayabilir.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'Yeni çevre bu kişiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı.';
-
-  @override
   String addMemberTitle(String circleName) {
     return '$circleName çevresine ekle';
   }

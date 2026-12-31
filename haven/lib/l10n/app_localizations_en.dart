@@ -1031,14 +1031,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
-
-  @override
   String addMemberTitle(String circleName) {
     return 'Add to $circleName';
   }

@@ -1033,14 +1033,6 @@ class AppLocalizationsUr extends AppLocalizations {
       'Haven یہ حلقہ نہیں بنا سکتا۔ جو ریلے Haven حلقوں کے لیے استعمال کرتا ہے، وہ سب آپ کی اپنی ریلے فہرستوں میں شامل ہیں یا کبھی شامل رہے ہیں، اس لیے ان میں سے کوئی بھی اس حلقے کا ٹریفک نہیں لے جا سکتا۔';
 
   @override
-  String get circleCreateRefusedCircleFull =>
-      'نیا حلقہ آپ کے چنے ہوئے سب لوگوں کے ساتھ شروع نہیں ہو سکتا۔ کچھ بھی نہیں بھیجا گیا، اور کوئی حلقہ نہیں بنایا گیا۔ ہو سکتا ہے کم لوگوں کے ساتھ شروع کرنے سے مدد ملے۔';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'نیا حلقہ اس شخص کے ساتھ شروع نہیں ہو سکتا۔ کچھ بھی نہیں بھیجا گیا، اور کوئی حلقہ نہیں بنایا گیا۔';
-
-  @override
   String addMemberTitle(String circleName) {
     return '$circleName میں شامل کریں';
   }

@@ -216,8 +216,6 @@
   "nameCircleCreateError": "Kreis konnte nicht erstellt werden. Bitte versuche es erneut.",
   "nameCircleRosterFullError": "Du kannst gleichzeitig in höchstens {limit} Kreisen sein. Verlasse einen Kreis, um Platz für einen neuen zu schaffen.",
   "circleCreateRefusedNoLocationRelay": "Haven kann diesen Kreis nicht erstellen: Alle Relays, die Haven für Kreise nutzt, stehen auf deinen eigenen Relay-Listen oder standen früher dort, deshalb kann keines davon den Kreis übertragen.",
-  "circleCreateRefusedCircleFull": "Ein neuer Kreis kann nicht mit allen starten, die du ausgewählt hast. Es wurde nichts gesendet und kein Kreis erstellt. Vielleicht hilft es, mit weniger Personen zu starten.",
-  "circleCreateRefusedCircleFullOne": "Ein neuer Kreis kann nicht mit dieser Person starten. Es wurde nichts gesendet und kein Kreis erstellt.",
   "addMemberTitle": "Zu {circleName} hinzufügen",
   "addMemberInfo": "Sobald die Person annimmt, sieht sie ab diesem Zeitpunkt die Standorte aller, nie aber etwas, das vor ihrem Beitritt gesendet wurde. Sie sieht außerdem die öffentlichen Schlüssel aller, die bereits in diesem Kreis sind.",
   "addMemberAlreadyInCircle": "Bereits in diesem Kreis",

@@ -1671,18 +1671,6 @@ abstract class AppLocalizations {
   /// **'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.'**
   String get circleCreateRefusedNoLocationRelay;
 
-  /// Error shown on the naming step when creating a circle with two or more people is refused because the invitation that starts it would be too large to be carried. Haven made nothing and sent nothing. Fewer people usually fit, but not always (one person's invitation alone can be too large), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim a circle can never have this many people, and never claim the number of people is the cause. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
-  ///
-  /// In en, this message translates to:
-  /// **'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.'**
-  String get circleCreateRefusedCircleFull;
-
-  /// Error shown on the naming step when creating a circle with exactly one other person is refused because the invitation that starts it would be too large to be carried: this person's invitation is unusually large. Haven made nothing and sent nothing. Nothing the user can change fixes it, so give no advice and never suggest trying again; the only advice is the one in the English text (none). It is nobody's fault: never blame the person. 'This person' is gender-neutral. Never state a number, never mention relays or servers, and never say 'delivered'.
-  ///
-  /// In en, this message translates to:
-  /// **'A new circle can’t start with this person. Nothing was sent, and no circle was created.'**
-  String get circleCreateRefusedCircleFullOne;
-
   /// Title of the add-member page (AppBar), naming the circle members are being added to. {circleName} is the user-chosen circle name.
   ///
   /// In en, this message translates to:
@@ -3219,7 +3207,7 @@ abstract class AppLocalizations {
   /// **'This phone\'s clock and another member\'s disagree by two minutes or more. If this phone\'s is the wrong one, the locations it sends can expire before anyone sees them. Turn on automatic date and time in system settings to make sure this phone is not the one that is wrong.'**
   String get clockSkewBodyDisagreement;
 
-  /// Screen-reader announcement spoken once when the ONE-OTHER-MEMBER clock banner clears. Separate from clockSkewResolvedAnnouncement because that one says Haven 'is sharing your location again', which would be an over-claim here: in this case sharing may never have stopped at all (see clockSkewBodyDisagreement). It must ALSO not claim the clocks now agree: the banner can clear because a second member was heard and re-attributed the outlier, while the disagreeing sample is still live. So it states only that the WARNING is gone — the one thing that is certainly true — and says nothing about circles or clocks agreeing. Spoken, never read; keep it one short sentence and offer no action — there is nothing left to do.
+  /// Screen-reader announcement spoken once when the ONE-OTHER-MEMBER clock banner clears. Also spoken when any other clock banner clears only because what the relays had complained about no longer exists (the last circle was left, or a relay was taken off a list). Separate from clockSkewResolvedAnnouncement because that one says Haven 'is sharing your location again', which would be an over-claim here: in this case sharing may never have stopped at all (see clockSkewBodyDisagreement). It must ALSO not claim the clocks now agree: the banner can clear because a second member was heard and re-attributed the outlier, while the disagreeing sample is still live. So it states only that the WARNING is gone — the one thing that is certainly true — and says nothing about circles or clocks agreeing. Spoken, never read; keep it one short sentence and offer no action — there is nothing left to do.
   ///
   /// In en, this message translates to:
   /// **'The clock warning is gone.'**
