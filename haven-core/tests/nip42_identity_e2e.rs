@@ -1,105 +1,66 @@
-//! The identity's NIP-42 connections (`relay::identity`), against real and
-//! scripted relays behind a frame recorder.
+//! The identity's NIP-42 connections (`relay::identity` and the live plane's
+//! inbox socket), behind a frame recorder.
 //!
 //! What is promised: an identity connection answers a relay's challenge, and
-//! no second one, with exactly the answer NIP-42 asks for, under the identity
-//! key and nothing else, and is then served what the relay gates — while the
-//! anonymous client on the same relay is not; it sends a signed event at most
-//! once after it authenticated, reads the outcome off the relay's own `OK`
-//! frames, carries no REQ when it is registered to write, and closes its
-//! socket whether its call finishes or is dropped mid-wait.
+//! no second one, with exactly the answer NIP-42 asks for, and is then served
+//! what the relay gates, while the anonymous client on the same relay is not;
+//! it reads and nothing else, so nothing Haven publishes is ever sent on a
+//! connection that answered a challenge (owner-directed 2026-12-19); and it
+//! closes its socket whether its call finishes or is dropped mid-wait.
 
 mod helpers;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
-use haven_core::circle::CircleManager;
-use haven_core::relay::identity::{
-    send_signed_once_authenticated, with_identity_relay, AuthSendOutcome, IdentityUse, NotDialled,
-    AUTH_WAIT,
-};
-use haven_core::relay::nip42::Nip42Signer;
-use haven_core::relay::recording_front::RecordingFront;
-use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
+use futures::StreamExt as _;
+use haven_core::circle::MemberKeyPackage;
+use haven_core::relay::fanout::EvolutionStatus;
+use haven_core::relay::identity::{with_identity_relay, NotDialled};
+use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore};
+use haven_core::relay::recording_front::{Gate, RecordedFrame, RecordingFront};
+use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::RelayManager;
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
-use nostr::prelude::{
-    ClientMessage, Event, EventBuilder, Filter, Keys, Kind, PublicKey, RelayUrl, SubscriptionId,
-    Tag, Timestamp,
+use helpers::drive::{ngid, sealed_by};
+use helpers::signals::within;
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log_here, create_key_package_event,
+    haven_core_lines, invitable, nip42_signer_of, setup_circle, CircleMember,
 };
-use nostr_sdk::local_relay::{LocalRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_sdk::prelude::{Client, RelayNotification, ReqExitPolicy};
-use tempfile::TempDir;
-
-/// The `OK` window every send here is given.
-const ACK: Duration = Duration::from_secs(5);
-
-/// The longest anything here may take to reach the recorder, unscaled.
-const WAIT: Duration = Duration::from_secs(20);
-
-fn budget() -> Duration {
-    WAIT * std::env::var("HAVEN_TEST_WAIT_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|s| *s >= 1)
-        .unwrap_or(1)
-}
-
-/// The identity, and the signer the circle manager built from it.
-struct Identity {
-    keys: Keys,
-    signer: Arc<Nip42Signer>,
-    _dir: TempDir,
-}
-
-fn identity() -> Identity {
-    let keys = Keys::generate();
-    let dir = TempDir::new().expect("temp dir");
-    let circle = CircleManager::new_unencrypted(dir.path(), &keys).expect("a circle manager");
-    let signer = circle.nip42_signer();
-    Identity {
-        keys,
-        signer,
-        _dir: dir,
-    }
-}
+use nostr::prelude::{
+    ClientMessage, Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey,
+    RelayUrl, SubscriptionId, Tag, Timestamp,
+};
+use nostr_sdk::prelude::RelayNotification;
 
 fn url(raw: &str) -> RelayUrl {
     RelayUrl::parse(raw).expect("a relay url")
 }
 
-/// Each recorded text frame on `conn`, parsed.
-fn frames_on(front: &RecordingFront, conn: usize) -> Vec<serde_json::Value> {
+/// Each recorded frame, parsed, with its connection.
+fn frames(front: &RecordingFront) -> Vec<(usize, serde_json::Value)> {
     front
         .frames()
         .into_iter()
-        .filter(|frame| frame.conn == conn && !frame.binary)
-        .map(|frame| serde_json::from_str(&frame.text).expect("a client frame is JSON"))
+        .map(|frame| {
+            assert!(!frame.binary, "a binary frame was sent");
+            let parsed = serde_json::from_str(&frame.text).expect("a client frame is JSON");
+            (frame.conn, parsed)
+        })
         .collect()
 }
 
-/// The verbs of the frames on `conn`, in order.
-fn verbs_on(front: &RecordingFront, conn: usize) -> Vec<String> {
-    frames_on(front, conn)
-        .iter()
-        .map(|frame| frame[0].as_str().expect("a verb").to_owned())
-        .collect()
-}
-
-/// The events of the `EVENT` frames on `conn`.
-fn events_on(front: &RecordingFront, conn: usize) -> Vec<Event> {
-    frames_on(front, conn)
+/// The connections that carried a frame with `verb`.
+fn carried(front: &RecordingFront, verb: &str) -> BTreeSet<usize> {
+    frames(front)
         .into_iter()
-        .filter(|frame| frame[0] == "EVENT")
-        .map(|frame| Event::from_json(frame[1].to_string()).expect("an event"))
+        .filter(|(_, frame)| frame[0] == verb)
+        .map(|(conn, _)| conn)
         .collect()
 }
 
-fn auth_frames(front: &RecordingFront) -> usize {
-    front
-        .frames()
+fn auths(recorded: &[RecordedFrame]) -> usize {
+    recorded
         .iter()
         .filter(|frame| frame.text.starts_with(r#"["AUTH""#))
         .count()
@@ -109,10 +70,10 @@ fn auth_frames(front: &RecordingFront) -> usize {
 /// the `challenge` tag then the `relay` tag naming the address dialled, signed
 /// by `identity` just now. Returns the challenge it answered.
 fn the_one_answer(front: &RecordingFront, conn: usize, identity: PublicKey) -> String {
-    let answers: Vec<Event> = frames_on(front, conn)
+    let answers: Vec<Event> = frames(front)
         .into_iter()
-        .filter(|frame| frame[0] == "AUTH")
-        .map(|frame| Event::from_json(frame[1].to_string()).expect("an AUTH event"))
+        .filter(|(on, frame)| *on == conn && frame[0] == "AUTH")
+        .map(|(_, frame)| Event::from_json(frame[1].to_string()).expect("an AUTH event"))
         .collect();
     assert_eq!(answers.len(), 1, "one challenge, one answer");
     let answer = &answers[0];
@@ -121,95 +82,59 @@ fn the_one_answer(front: &RecordingFront, conn: usize, identity: PublicKey) -> S
         "the answer's id or signature is wrong"
     );
     assert_eq!(answer.kind, Kind::Authentication);
-    assert_eq!(answer.content, "");
-    assert_eq!(answer.pubkey, identity, "the answer is not the identity's");
-    let tags: Vec<Vec<String>> = answer
-        .tags
-        .iter()
-        .map(|tag| tag.as_slice().to_vec())
-        .collect();
+    assert!(answer.content.is_empty());
+    assert!(
+        answer.pubkey == identity,
+        "the answer is not the identity's"
+    );
+    let tags: Vec<Vec<String>> = answer.tags.iter().map(|tag| tag.clone().to_vec()).collect();
     assert_eq!(
         tags.len(),
         2,
         "the answer carries a tag besides challenge and relay"
     );
     assert_eq!(tags[0][0], "challenge");
-    assert_eq!(
-        tags[1],
-        ["relay".to_owned(), url(front.url()).to_string()],
+    assert!(
+        tags[1] == ["relay".to_owned(), url(front.url()).to_string()],
         "the relay tag is not the address dialled"
     );
-    let skew = answer
-        .created_at
-        .as_secs()
-        .abs_diff(Timestamp::now().as_secs());
+    let now = Timestamp::now().as_secs();
+    let skew = answer.created_at.as_secs().abs_diff(now);
     assert!(skew <= 60, "the answer is dated {skew}s away from now");
     tags[0][1].clone()
 }
 
-/// A fresh event, signed by a key of its own as a kind 445 is.
-fn one_time_event() -> Event {
-    EventBuilder::text_note("signed once, sent as it is")
-        .sign_with_keys(&Keys::generate())
-        .expect("a locally built event signs")
+/// A gift wrap to `to`, opaque to everything here.
+fn wrap_to(to: &Keys) -> Event {
+    EventBuilder::new(Kind::GiftWrap, "sealed")
+        .tag(Tag::public_key(to.public_key()))
+        .finalize(&Keys::generate())
+        .expect("a wrap signs")
 }
 
-/// A relay that holds a kind 1059 for `identity` and serves it only to that
-/// identity, once it has authenticated (`nostr-relay-builder`'s `auth_dm`,
-/// damus's inbox rule): Haven's own inbox reads, which the anonymous client
-/// cannot make.
+/// A relay that holds a kind 1059 for the identity and serves it only to that
+/// identity, once it has authenticated: Haven's own inbox reads, which the
+/// anonymous client cannot make.
 #[tokio::test(flavor = "current_thread")]
 async fn an_identity_read_is_served_the_gift_wrap_an_anonymous_read_is_refused() {
-    let me = identity();
-    let relay = LocalRelay::new(RelayBuilder::default().auth_dm(true));
-    relay.run().await.expect("the relay runs");
-    let relay_url = relay.url().await.to_string();
-    let wrap = EventBuilder::new(Kind::GiftWrap, "sealed")
-        .tag(Tag::public_key(me.keys.public_key()))
-        .sign_with_keys(&Keys::generate())
-        .expect("a wrap signs");
-    let sender = Client::builder().build();
-    sender.add_relay(&relay_url).await.expect("add the relay");
-    sender.connect().await;
-    sender
-        .send_event_to([relay_url.as_str()], &wrap)
-        .await
-        .expect("the relay takes the wrap");
-    sender.shutdown().await;
+    let me = Keys::generate();
+    let (signer, _dir) = nip42_signer_of(&me);
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    let wrap = wrap_to(&me);
+    let manager = RelayManager::new();
+    store(relay.url(), &wrap).await;
+    let front = RecordingFront::start_gating(relay.url());
+    let inbox = [front.url().to_owned()];
 
-    let front = RecordingFront::start(&relay_url);
-    let filter = Filter::new()
-        .kind(Kind::GiftWrap)
-        .pubkey(me.keys.public_key());
-    let front_url = url(front.url());
     let mut served = Vec::new();
     let mut anonymous = Vec::new();
     let lines = capture_haven_log_here(async {
-        served = with_identity_relay(
-            Arc::clone(&me.signer),
-            &front_url,
-            IdentityUse::Read,
-            |read| {
-                let filter = filter.clone();
-                async move {
-                    read.relay
-                        .fetch_events(filter, budget(), ReqExitPolicy::ExitOnEOSE)
-                        .await
-                        .expect("the read completes once authenticated")
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                }
-            },
-        )
-        .await
-        .expect("the relay is dialled");
-        tokio::time::timeout(budget(), front.wait_closed(1))
-            .await
-            .expect("the identity connection is closed when its call returns");
-
-        let manager = RelayManager::new();
+        served = RelayManager::read_own_inbox_per_relay(&signer, None, 10, &inbox).await;
+        within("the read's socket's end", front.wait_closed(1)).await;
+        let filter = Filter::new().kind(Kind::GiftWrap).pubkey(me.public_key());
         anonymous = manager
-            .fetch_events_per_relay(filter.clone(), &[front.url().to_owned()])
+            .fetch_events_per_relay(filter, &inbox)
             .await
             .expect("the per-relay fetch never fails as a whole");
         manager.shutdown().await;
@@ -217,211 +142,215 @@ async fn an_identity_read_is_served_the_gift_wrap_an_anonymous_read_is_refused()
     .await;
 
     assert!(
-        served == [wrap],
+        served.len() == 1 && served[0].drained && served[0].events == [wrap],
         "the identity read was not served the wrap"
     );
     assert!(
         anonymous.len() == 1 && anonymous[0].events.is_empty() && !anonymous[0].drained,
         "the anonymous client was served, or took the refusal for a whole answer"
     );
-    let challenge = the_one_answer(&front, 0, me.keys.public_key());
-    assert!(
-        !verbs_on(&front, 0).contains(&"EVENT".to_owned()),
-        "a read-only identity connection sent an event"
-    );
-    assert!(
-        !verbs_on(&front, 1).contains(&"AUTH".to_owned()),
-        "the anonymous client answered the challenge"
-    );
+    let challenge = the_one_answer(&front, 0, me.public_key());
+    assert_eq!(carried(&front, "AUTH"), [0].into(), "an anonymous answer");
+    assert!(carried(&front, "EVENT").is_empty());
 
     let lines = haven_core_lines(&lines);
     assert_some_line_from(&lines, "haven_core");
     assert_no_needles(
         &lines,
         &[
-            challenge.as_str(),
+            &challenge,
             front.url(),
-            relay_url.as_str(),
-            me.keys.public_key().to_hex().as_str(),
+            relay.url(),
+            &me.public_key().to_hex(),
         ],
     );
 }
 
-/// The challenge and `auth-required:` a gated relay answers an anonymous
-/// write with.
-fn gate(event: &Event) -> Verdict {
-    Verdict::Frames(vec![
-        serde_json::json!(["AUTH", "scripted-challenge-91c2"]).to_string(),
-        serde_json::json!(["OK", event.id, false, "auth-required: sign in"]).to_string(),
-    ])
+/// Stores `event` on the relay at `url`, as a peer of this device would.
+async fn store(url: &str, event: &Event) {
+    let client = nostr_sdk::prelude::Client::default();
+    client.add_relay(url).await.expect("a relay url");
+    client.connect().await;
+    let sent = client.send_event(event).await.expect("the relay answers");
+    assert_eq!(sent.success.len(), 1, "the relay did not take the event");
+    client.shutdown().await;
+}
+
+/// One relay in every role it can have for a device — the circle's, an
+/// invitee's inbox, the device's own inbox and `KeyPackage` relay — that
+/// challenges every connection the moment it opens. The device answers on the
+/// connections that read its own inbox, live and by a poll, and sends a
+/// location, a commit, a Welcome and a `KeyPackage`: none on one of those.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_connection_that_answered_a_challenge_ever_carried_an_event() {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    let front = RecordingFront::start_gating_with(
+        relay.url(),
+        Gate {
+            challenge_on_connect: true,
+            ..Gate::default()
+        },
+    );
+    let here = [front.url().to_owned()];
+    let fx = setup_circle(2, &[front.url()]).await;
+    let device = fx.admin();
+    let core = LiveSyncCore::new_local(Arc::clone(&device.circle));
+    let circle = CircleSpec {
+        group_id_hex: hex::encode(ngid(device, &fx.group)),
+        relays: here.to_vec(),
+    };
+    core.start(&[circle], &here).await.expect("starts");
+    within(
+        "the inbox socket's answer",
+        front.wait_for(|f| auths(f) == 1),
+    )
+    .await;
+
+    let _ = sealed_by(device, &fx.group, 7.0).await;
+    let carol = CircleMember::new();
+    let invited = MemberKeyPackage {
+        inbox_relays: here.to_vec(),
+        ..invitable(&carol).await
+    };
+    let made = device
+        .circle
+        .add_members_driven(&fx.group, &[invited])
+        .await
+        .expect("the invite is asked for");
+    assert_eq!(made.status, EvolutionStatus::Confirmed);
+    assert_eq!(made.welcomes_sent, 1);
+    let package = create_key_package_event(device.host(), &device.keys, &here).await;
+    let manager = RelayManager::new();
+    manager
+        .publish_event(&package, &here)
+        .await
+        .expect("the relay takes the key package");
+    let signer = device.circle.nip42_signer();
+    let read = RelayManager::read_own_inbox_per_relay(&signer, None, 10, &here).await;
+    assert!(read[0].drained && !read[0].refused, "the poll was refused");
+    let _ = sealed_by(device, &fx.group, 8.0).await;
+    let _ = core.stop().await;
+    manager.shutdown().await;
+
+    let sent: Vec<u16> = relay
+        .published()
+        .iter()
+        .map(|event| event.kind.as_u16())
+        .collect();
+    for kind in [445, 1059, 30443] {
+        assert!(sent.contains(&kind), "premise: no kind {kind} was sent");
+    }
+    let (answered, sending) = (carried(&front, "AUTH"), carried(&front, "EVENT"));
+    assert_eq!(answered.len(), 2, "the live inbox and the poll, each once");
+    assert!(
+        answered.is_disjoint(&sending),
+        "an event was sent on a connection that authenticated"
+    );
+    let verbs: BTreeSet<String> = frames(&front)
+        .into_iter()
+        .filter(|(conn, _)| answered.contains(conn))
+        .map(|(_, frame)| frame[0].as_str().expect("a verb").to_owned())
+        .collect();
+    assert!(
+        verbs
+            .iter()
+            .all(|verb| ["AUTH", "REQ", "CLOSE"].contains(&verb.as_str())),
+        "an authenticated connection carried something besides its reads"
+    );
+    assert!(
+        frames(&front)
+            .iter()
+            .filter(|(conn, _)| answered.contains(conn))
+            .all(|(_, frame)| !frame.to_string().contains(r##""#h""##)),
+        "a circle was asked for on a connection that authenticated"
+    );
+}
+
+/// The challenge and the refusal a gated relay answers every `REQ` with.
+fn challenged() -> Vec<Frame> {
+    vec![
+        Frame::Text(serde_json::json!(["AUTH", "scripted-challenge-0b7e"]).to_string()),
+        Frame::Closed("auth-required: sign in".to_owned()),
+    ]
 }
 
 /// The call dropped while it waits on the relay's verdict on its answer — a
-/// wake's budget ending mid-retry — still closes the authenticated socket,
-/// and nothing dials or answers again. Haven adds nothing for this: the pool's
-/// last handle shuts it down when dropped (`atomic_destructor`), and this is
-/// what goes red the day an SDK bump stops doing so.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_send_dropped_mid_wait_still_closes_its_identity_socket() {
-    let me = identity();
+/// wake's budget ending mid-read — still closes the authenticated socket, and
+/// nothing dials or answers again. Haven adds nothing for this: the pool's
+/// last handle shuts it down when dropped, and this is what goes red the day
+/// an SDK bump stops doing so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_dropped_mid_wait_still_closes_its_identity_socket() {
+    let (signer, _dir) = nip42_signer_of(&Keys::generate());
     let relay = ScriptedRelay::start();
-    relay.on_publish(gate);
+    relay.answer(|_| true, challenged());
     let front = RecordingFront::start(relay.url());
-    let target = url(front.url());
-    let event = one_time_event();
+    let inbox = [front.url().to_owned()];
 
-    let answered = front.wait_for(|frames| frames.iter().any(|f| f.text.starts_with(r#"["AUTH""#)));
     tokio::select! {
-        outcome = send_signed_once_authenticated(Arc::clone(&me.signer), &target, &event, ACK) => {
-            panic!("the send finished before its answer was refused: {outcome:?}")
+        _ = RelayManager::read_own_inbox_per_relay(&signer, None, 10, &inbox) => {
+            panic!("the read ended before the relay judged its answer")
         }
-        () = answered => {}
+        () = within("the answer", front.wait_for(|frames| auths(frames) == 1)) => {}
     }
 
-    tokio::time::timeout(budget(), front.wait_closed(1))
-        .await
-        .expect("the dropped call's identity connection was left open");
+    within("the dropped read's socket's end", front.wait_closed(1)).await;
     assert_eq!(front.connections(), 1, "the identity client dialled again");
-    assert_eq!(auth_frames(&front), 1, "the identity client answered again");
+    assert_eq!(auths(&front.frames()), 1, "the identity answered again");
 }
 
 /// A connection answers one challenge, whatever the relay sends after it: a
 /// relay that challenges at every REQ and accepts every answer is answered
 /// once, and its second challenge fails inside the pool — so the pool, which
 /// resends a refused REQ after every `Authenticated`, can never resend twice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_identity_connection_answers_one_challenge() {
-    let me = identity();
+    let me = Keys::generate();
+    let (signer, _dir) = nip42_signer_of(&me);
     let relay = ScriptedRelay::start();
     relay.accept_auth();
-    relay.answer(
-        |_| true,
-        vec![
-            Frame::Text(serde_json::json!(["AUTH", "scripted-challenge-0b7e"]).to_string()),
-            Frame::Closed("auth-required: sign in".to_owned()),
-        ],
-    );
+    relay.answer(|_| true, challenged());
     let front = RecordingFront::start(relay.url());
-    let target = url(front.url());
 
-    let verdicts = with_identity_relay(
-        Arc::clone(&me.signer),
-        &target,
-        IdentityUse::Read,
-        |mut conn| async move {
-            let mut verdicts = Vec::new();
-            for id in ["first", "second"] {
-                conn.relay
-                    .send_msg(ClientMessage::req(SubscriptionId::new(id), Filter::new()))
-                    .expect("the REQ is handed to the socket");
-                let verdict = loop {
-                    match conn.notifications.recv().await {
-                        Ok(RelayNotification::Authenticated) => break true,
-                        Ok(RelayNotification::AuthenticationFailed) => break false,
-                        Ok(_) => {}
-                        Err(error) => panic!("the relay's notifications ended: {error}"),
-                    }
-                };
-                verdicts.push(verdict);
-            }
-            verdicts
-        },
-    );
-    let verdicts = tokio::time::timeout(budget(), verdicts)
+    let target = url(front.url());
+    let verdicts = with_identity_relay(signer, &target, |mut conn| async move {
+        let mut verdicts = Vec::new();
+        for id in ["first", "second"] {
+            let asked = ClientMessage::req(SubscriptionId::new(id), vec![Filter::new()]);
+            conn.relay
+                .send_msg(asked)
+                .await
+                .expect("the REQ is handed to the socket");
+            let verdict = loop {
+                match conn.notifications.next().await {
+                    Some(Ok(RelayNotification::Authenticated)) => break true,
+                    Some(Ok(RelayNotification::AuthenticationFailed)) => break false,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => panic!("the relay's notifications ended"),
+                }
+            };
+            verdicts.push(verdict);
+        }
+        verdicts
+    });
+    let verdicts = within("a verdict on each challenge", verdicts)
         .await
-        .expect("each challenge was neither answered nor refused")
         .expect("the relay is dialled");
 
-    assert_eq!(
-        verdicts,
-        [true, false],
-        "the second challenge was answered: authenticated twice on one connection"
-    );
-    tokio::time::timeout(budget(), front.wait_closed(1))
-        .await
-        .expect("the identity connection is closed when its call returns");
-    the_one_answer(&front, 0, me.keys.public_key());
+    assert_eq!(verdicts, [true, false], "the second challenge was answered");
+    within("the identity socket's end", front.wait_closed(1)).await;
+    the_one_answer(&front, 0, me.public_key());
 }
 
-/// A write-only connection holds no READ flag, so it can carry no REQ; a
-/// read-only one holds no WRITE flag.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_direction_is_registered_alone() {
-    let me = identity();
-    let relay = ScriptedRelay::start();
-    let target = url(relay.url());
-
-    let (read, write, fetched) = with_identity_relay(
-        Arc::clone(&me.signer),
-        &target,
-        IdentityUse::Write,
-        |conn| async move {
-            let fetched = conn
-                .relay
-                .fetch_events(Filter::new(), ACK, ReqExitPolicy::ExitOnEOSE)
-                .await;
-            (
-                conn.relay.flags().has_read(),
-                conn.relay.flags().has_write(),
-                fetched.is_ok(),
-            )
-        },
-    )
-    .await
-    .expect("the relay is dialled");
-    assert!(
-        !read && write && !fetched,
-        "a write-only connection can read"
-    );
-
-    let (read, write) = with_identity_relay(
-        Arc::clone(&me.signer),
-        &target,
-        IdentityUse::Read,
-        |conn| async move {
-            (
-                conn.relay.flags().has_read(),
-                conn.relay.flags().has_write(),
-            )
-        },
-    )
-    .await
-    .expect("the relay is dialled");
-    assert!(read && !write, "a read-only connection can write");
-}
-
-/// A relay Haven does not dial is not dialled: nothing is sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A relay Haven does not dial is not dialled: nothing is asked of it.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_relay_haven_does_not_dial_is_sent_nothing() {
-    let me = identity();
+    let (signer, _dir) = nip42_signer_of(&Keys::generate());
     let plaintext = url("ws://relay.example.com");
-    assert_eq!(
-        with_identity_relay(
-            Arc::clone(&me.signer),
-            &plaintext,
-            IdentityUse::Read,
-            |_| async {}
-        )
-        .await,
-        Err(NotDialled)
-    );
-    assert_eq!(
-        send_signed_once_authenticated(me.signer, &plaintext, &one_time_event(), ACK).await,
-        AuthSendOutcome::NotSent
-    );
-}
-
-#[tokio::test]
-async fn the_signer_refuses_a_profile_event() {
-    use nostr::signer::NostrSigner as _;
-
-    let me = identity();
-    let mut unsigned =
-        EventBuilder::auth("challenge", url("wss://relay.example.com")).build(me.keys.public_key());
-    unsigned.kind = Kind::Metadata;
-    unsigned.id = None;
-    assert!(
-        me.signer.sign_event(unsigned).await.is_err(),
-        "a kind-0 event was signed under the identity key"
-    );
+    let asked = with_identity_relay(signer, &plaintext, |_| async {
+        panic!("a relay Haven does not dial was connected")
+    })
+    .await;
+    assert_eq!(asked, Err::<(), _>(NotDialled));
 }
