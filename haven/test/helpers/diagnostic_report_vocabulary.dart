@@ -121,6 +121,7 @@ const Map<CircleRecoveryCause, String> diagCauses = {
   CircleRecoveryCause.routingCollision: 'routing-collision',
   CircleRecoveryCause.leaving: 'leaving',
   CircleRecoveryCause.stalled: 'stalled',
+  CircleRecoveryCause.relaysRequireAuth: 'relays-require-auth',
   CircleRecoveryCause.removalUnmade: 'removal-unmade',
   CircleRecoveryCause.departureDue: 'departure-due',
   CircleRecoveryCause.awaitsForeground: 'awaits-foreground',
