@@ -769,6 +769,9 @@ pub struct EngineProcessor {
     /// Whether a foreground entry is owed its one NIP-77 pass
     /// ([`Self::owe_negentropy`]).
     negentropy_owed: AtomicBool,
+    /// Whether a foreground entry is owed its one retry of the convergence
+    /// passes MDK parked ([`Self::owe_parked_retry`]).
+    parked_retry_owed: AtomicBool,
     /// How many foreground passes the drive task has begun waiting for, and
     /// how many it has then run or given up (tests only).
     #[cfg(any(test, feature = "test-utils"))]
@@ -859,6 +862,7 @@ impl EngineProcessor {
             drive_wanted: Notify::new(),
             come_back_owed: AtomicBool::new(false),
             negentropy_owed: AtomicBool::new(false),
+            parked_retry_owed: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
             negentropy_steps: (AtomicUsize::new(0), AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1813,6 +1817,14 @@ impl EngineProcessor {
         self.negentropy_owed.store(true, Ordering::SeqCst);
     }
 
+    /// Says the session has just become the foreground's: its next drive has
+    /// each convergence pass MDK parked tried again, once
+    /// ([`CircleManager::retry_parked_passes`]). A pause before that drive
+    /// drops it.
+    pub(super) fn owe_parked_retry(&self) {
+        self.parked_retry_owed.store(true, Ordering::SeqCst);
+    }
+
     /// Takes the pass a foreground entry is owed, if any.
     pub(super) fn take_negentropy_owed(&self) -> bool {
         // Raised before the take, so a waiter never reads "nothing owed"
@@ -2002,7 +2014,8 @@ impl EngineProcessor {
     /// sends in the same call.
     ///
     /// In the foreground that is a full hold, which ends with the
-    /// maintenance pass. In a background burst, and for a session nobody has
+    /// maintenance pass; the first of a foreground entry also has each parked
+    /// convergence pass tried again ([`Self::owe_parked_retry`]). In a background burst, and for a session nobody has
     /// claimed the foreground for, it is a hold that makes no commit
     /// ([`DriveMode::FinishOnly`]). The maintenance pass waits for the
     /// open's recovery, and runs only where every Welcome owed is one it may
@@ -2052,6 +2065,9 @@ impl EngineProcessor {
             let mut owed = begin_hold(&mut drive, host, state).await;
             drop(sending);
             state.seed_stall_from_retained(&mut drive);
+            if self.parked_retry_owed.swap(false, Ordering::SeqCst) {
+                self.circle.retry_parked_passes(&mut drive);
+            }
             let (advanced, cut) = self
                 .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
                 .await;
@@ -2440,9 +2456,11 @@ impl EngineProcessor {
         self.forget_what_only_the_foreground_does();
     }
 
-    /// Drops the drive timer's instant: it waits for a drive the next
-    /// lifecycle runs for itself.
+    /// Drops the drive timer's instant, which waits for a drive the next
+    /// lifecycle runs for itself, and a retry of the parked passes no drive
+    /// has made.
     fn forget_what_only_the_foreground_does(&self) {
+        self.parked_retry_owed.store(false, Ordering::SeqCst);
         *self
             .drive_due_at_ms
             .lock()

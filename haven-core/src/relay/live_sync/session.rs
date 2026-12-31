@@ -1876,6 +1876,7 @@ impl LiveSyncCore {
     /// (`CircleEngineState::Unrecoverable`), so nothing is named here.
     fn serve_the_foreground(&self) {
         self.processor.owe_negentropy();
+        self.processor.owe_parked_retry();
         self.processor.request_drive();
     }
 
