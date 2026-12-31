@@ -681,7 +681,14 @@ void main() {
         }),
       );
       await tester.pump(kPlatformResumedWithin);
-      expect(failure, isA<TestFailure>());
+      expect(
+        failure,
+        isA<TestFailure>().having(
+          (e) => e.message,
+          'message',
+          contains('last lifecycle state: AppLifecycleState.detached'),
+        ),
+      );
     });
 
     testWidgets('returns at once off iOS', (tester) async {

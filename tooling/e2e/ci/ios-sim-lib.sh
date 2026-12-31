@@ -16,7 +16,8 @@
 #
 # The three wrappers that build on the host before they install
 # (run-b7-ios-auth-tier.sh, run-b4-ios-real-gps.sh, run-ios-bg-publish.sh) call
-# `ios_sim_checkpoint` between that build and the install. At the JOB's first
+# `ios_sim_checkpoint` between that build and the install; launch-gate-ios.yml
+# calls it once, between its build and the launch gate. At the JOB's first
 # checkpoint nothing of ours has run on the simulator, so one that is not
 # Booted is infrastructure: it is booted again, once per job, with every step
 # bounded by wall clock and the sum priced into the lanes' overhead

@@ -241,15 +241,16 @@ app_uids() {
     }' <<<"$1" | sort -u
 }
 
-# pm_refusal <guest reply> — why pm's listing failed: its exit code and, from a
-# closed list, what it said. pm's own text is never printed (Rule 15).
+# pm_refusal <guest reply> — why pm's listing failed: its exit code and a fixed
+# phrase, or the class of the first platform exception it named. The rest of
+# pm's text is never printed (Rule 15).
 pm_refusal() {
   local said why=""
   said="$(section "$1" @pm @pm-rc)"
   case "${said}" in
     *"Can't find service"*) why="no package service" ;;
     *"Failure calling service"*) why="the call to the package service failed" ;;
-    *) why="$(grep -m1 -oE '(java|android)(\.[a-z]+)+\.[A-Z][A-Za-z]*(Exception|Error)' <<<"${said}" || true)" ;;
+    *) why="$(grep -m1 -oE '(java|android)(\.[a-z]+)+\.[A-Z][A-Za-z]*(Exception|Error)' <<<"${said}" | head -n 1 || true)" ;;
   esac
   echo "pm exit $(marker "$1" @pm-rc), ${why:-no known reason}"
 }
@@ -659,6 +660,7 @@ EOF
   cat > "${gb}/pm" <<'EOF'
 #!/bin/sh
 [ -f "${FAKE}/pm-refuses" ] && { cat "${FAKE}/pm-refuses" >&2; exit 255; }
+[ -f "${FAKE}/pm-warns" ] && cat "${FAKE}/pm-warns" >&2
 cat "${FAKE}/pm.out"
 EOF
   # iptables: -N/-A probes, -S read-back from what restore installed, -nvxL
@@ -896,8 +898,14 @@ COMMIT'
   run_case "uid not resolvable" 3 'package UIDs could not be resolved' no_uids
   # pm's own words carry a package and a UID here: only the exception's class
   # may be printed (run_case refuses the rest).
-  pm_throws() { printf '%s\n' "Exception occurred while executing 'list':" 'java.lang.NullPointerException: com.example.planted.vendor 10121' > "$1/pm-refuses"; }
-  run_case "pm throws" 3 "package list could not be read \(pm exit 255, java\.lang\.NullPointerException\)" pm_throws
+  pm_throws() { printf '%s\n' "Exception occurred while executing 'list':" 'java.lang.RuntimeException: android.os.DeadSystemException: com.example.planted.vendor 10121' > "$1/pm-refuses"; }
+  run_case "pm throws" 3 "package list could not be read \(pm exit 255, java\.lang\.RuntimeException\)\. Infra" pm_throws
+  pm_warns() { echo 'WARNING: com.example.planted.vendor uid:10199' > "$1/pm-warns"; }
+  run_case "pm warns and lists" 0 'clean: the app.s 40 packet' pm_warns
+  if [[ "$(cat "${LAST_DIR}/restored-iptables")" != "${judged_head}${allowed4}${classes_tail}" ]]; then
+    echo "SELF-TEST FAIL (pm warns and lists): a line that is no package row changed the judged UIDs" >&2
+    fail=1
+  fi
   no_service() { echo "cmd: Can't find service: package" > "$1/pm-refuses"; }
   run_case "no package service" 3 'could not be read \(pm exit 255, no package service\)' no_service
   call_fails() { echo 'cmd: Failure calling service package: Failed transaction (2147483646)' > "$1/pm-refuses"; }

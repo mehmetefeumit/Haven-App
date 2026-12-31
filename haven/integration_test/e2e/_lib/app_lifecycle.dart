@@ -83,9 +83,8 @@ Future<void> awaitPlatformResumed({bool? isIOS}) async {
         onTimeout: () => fail(
           'the platform did not put the app in front within '
           '${kPlatformResumedWithin.inSeconds} s (last lifecycle state: '
-          '${binding.lifecycleState?.name ?? 'none'}, view sized: '
-          '${sized()}): no scene connected, or its view controller never '
-          'sent `resumed`',
+          '${binding.lifecycleState}, view sized: ${sized()}): no scene '
+          'connected, or its view controller never sent `resumed`',
         ),
       );
     }
