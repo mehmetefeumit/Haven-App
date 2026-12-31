@@ -58,6 +58,7 @@ use haven_local_relay::planes::frame::Frame;
 use haven_local_relay::planes::judge::{judge, Class, Finding, Judgement, Observed};
 use haven_local_relay::planes::policy::{Plane, Row, Verb};
 use haven_local_relay::planes::table::{List, PlaneTable, RelayIx, RelayMatch, RoutingEnd};
+use helpers::drive::MemberClocks;
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
 use nostr::prelude::{
     Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey, SingleLetterTag, Tag,
@@ -361,6 +362,8 @@ struct Device {
     circle: Arc<CircleManager>,
     keys: Keys,
     pool: RelayManager,
+    /// Real time until the test steps it.
+    clocks: Arc<MemberClocks>,
     _dir: TempDir,
 }
 
@@ -368,9 +371,18 @@ impl Device {
     fn new() -> Self {
         let dir = TempDir::new().expect("temp dir");
         let keys = Keys::generate();
-        let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("circle"));
+        let clocks = MemberClocks::running();
+        let circle = CircleManager::new_on_clocks_for_test(
+            dir.path(),
+            &keys,
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            clocks.options(),
+        )
+        .expect("circle");
         Self {
-            circle,
+            circle: Arc::new(circle),
+            clocks,
             keys,
             pool: RelayManager::new(),
             _dir: dir,
@@ -1059,6 +1071,12 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         let judgement = w.judge();
         let mut found: Vec<Seen> = judgement.findings.iter().map(seen).collect();
         found.sort();
+        if ordinal == 7 {
+            // A copy given up at another relay's acknowledgement may have been
+            // written, and is offered again: the crossing counts, not how
+            // often it was made.
+            found.dedup();
+        }
         assert!(
             found == expected,
             "plant {ordinal} ({what}): expected [{}], the judge reported [{}]",
@@ -1215,9 +1233,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
     // declared), and his NIP-65 write set names the profile relay; his ground
     // truth is the shared seed alone. The product follows the lists: the
     // key-package lookup asks the profile relay, and the Welcome goes to every
-    // relay of the list at once — the location relay and the profile relay
-    // among them. When the drop rule lands, this set becomes empty: the
-    // lookup falls to discovery and the Welcome goes to the seed inbox alone.
+    // relay of the inbox list, those two among them.
     let step = w.next();
     let dave = Device::new();
     needles.push(dave.hex());
@@ -1246,25 +1262,14 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         invited.status == EvolutionStatus::Confirmed && invited.welcomes_sent == 1,
         "premise: dave's invitation was acknowledged",
     );
-    // The invite ends at the first inbox relay's acknowledgement, which may
-    // come before the last one was sent its copy.
-    for role in [R::LocA, R::P0, R::AInbox] {
-        within(
-            "dave's welcome reaches every relay of his list",
-            w.front(role).wait_for(|frames| {
-                let to_dave = |event: Event| {
-                    event.kind == Kind::GiftWrap
-                        && event
-                            .tags
-                            .public_keys()
-                            .any(|pk| pk == dave.keys.public_key())
-                };
-                frames
-                    .iter()
-                    .any(|frame| sent_event(frame).is_some_and(to_dave))
-            }),
-        )
-        .await;
+    // The invite ends at the first inbox relay's acknowledgement, whether or
+    // not the others were sent their copy, and so does each later pass over
+    // what is left: two drives, each past the relays' wait, reach all three.
+    for _ in 0..2 {
+        alice.clocks.advance(Duration::from_mins(5));
+        let _ = Box::pin(alice.circle.drive_foreground(0))
+            .await
+            .expect("alice's drive runs");
     }
     plant(
         &mut w,
