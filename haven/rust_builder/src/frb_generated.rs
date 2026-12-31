@@ -8483,6 +8483,8 @@ fn wire__crate__api__RelayManagerFfi_maintain_relay_list_impl(
             >>::sse_decode(&mut deserializer);
             let api_identity_secret_bytes = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_foreground = <bool>::sse_decode(&mut deserializer);
+            let api_background =
+                <Option<crate::api::BackgroundSendsFfi>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
@@ -8522,6 +8524,7 @@ fn wire__crate__api__RelayManagerFfi_maintain_relay_list_impl(
                             &*api_circle_guard,
                             api_identity_secret_bytes,
                             api_foreground,
+                            api_background,
                         )
                         .await?;
                         Ok(output_ok)
@@ -11400,6 +11403,7 @@ impl SseDecode for crate::api::EvolutionOutcomeFfi {
         let mut var_clockRejected =
             <Option<crate::api::DeviceClockComplaintFfi>>::sse_decode(deserializer);
         let mut var_alreadySo = <Option<bool>>::sse_decode(deserializer);
+        let mut var_changeNewlyAccepted = <bool>::sse_decode(deserializer);
         return crate::api::EvolutionOutcomeFfi {
             status: var_status,
             refusal: var_refusal,
@@ -11411,6 +11415,7 @@ impl SseDecode for crate::api::EvolutionOutcomeFfi {
             replayed: var_replayed,
             clock_rejected: var_clockRejected,
             already_so: var_alreadySo,
+            change_newly_accepted: var_changeNewlyAccepted,
         };
     }
 }
@@ -11448,6 +11453,7 @@ impl SseDecode for crate::api::FfiRelayEvent {
         let mut var_unrecoverableNostrGroupId = <Option<Vec<u8>>>::sse_decode(deserializer);
         let mut var_clockRejected =
             <Option<crate::api::DeviceClockComplaintFfi>>::sse_decode(deserializer);
+        let mut var_changeNewlyAccepted = <bool>::sse_decode(deserializer);
         return crate::api::FfiRelayEvent {
             kind: var_kind,
             nostr_group_id: var_nostrGroupId,
@@ -11458,6 +11464,7 @@ impl SseDecode for crate::api::FfiRelayEvent {
             status_reason: var_statusReason,
             unrecoverable_nostr_group_id: var_unrecoverableNostrGroupId,
             clock_rejected: var_clockRejected,
+            change_newly_accepted: var_changeNewlyAccepted,
         };
     }
 }
@@ -11575,6 +11582,7 @@ impl SseDecode for crate::api::IngestOutcomeFfi {
         let mut var_refusal = <Option<crate::api::RefusalFfi>>::sse_decode(deserializer);
         let mut var_clockRejected =
             <Option<crate::api::DeviceClockComplaintFfi>>::sse_decode(deserializer);
+        let mut var_changeNewlyAccepted = <bool>::sse_decode(deserializer);
         return crate::api::IngestOutcomeFfi {
             verdict: var_verdict,
             replayed: var_replayed,
@@ -11582,6 +11590,7 @@ impl SseDecode for crate::api::IngestOutcomeFfi {
             errored: var_errored,
             refusal: var_refusal,
             clock_rejected: var_clockRejected,
+            change_newly_accepted: var_changeNewlyAccepted,
         };
     }
 }
@@ -11697,10 +11706,12 @@ impl SseDecode for crate::api::LeaveOutcomeFfi {
         let mut var_retryAfterMs = <Option<u64>>::sse_decode(deserializer);
         let mut var_clockRejected =
             <Option<crate::api::DeviceClockComplaintFfi>>::sse_decode(deserializer);
+        let mut var_changeNewlyAccepted = <bool>::sse_decode(deserializer);
         return crate::api::LeaveOutcomeFfi {
             status: var_status,
             retry_after_ms: var_retryAfterMs,
             clock_rejected: var_clockRejected,
+            change_newly_accepted: var_changeNewlyAccepted,
         };
     }
 }
@@ -12921,6 +12932,7 @@ impl SseDecode for crate::api::RelayListActionFfi {
             3 => crate::api::RelayListActionFfi::AwaitingResetAcknowledgement,
             4 => crate::api::RelayListActionFfi::NothingConfigured,
             5 => crate::api::RelayListActionFfi::Unacknowledged,
+            6 => crate::api::RelayListActionFfi::AwaitingForeground,
             _ => unreachable!("Invalid variant for RelayListActionFfi: {}", inner),
         };
     }
@@ -13028,6 +13040,7 @@ impl SseDecode for crate::api::ResumeOutcomeFfi {
         let mut var_errored = <bool>::sse_decode(deserializer);
         let mut var_clockRejected =
             <Option<crate::api::DeviceClockComplaintFfi>>::sse_decode(deserializer);
+        let mut var_changeNewlyAccepted = <bool>::sse_decode(deserializer);
         return crate::api::ResumeOutcomeFfi {
             replayed: var_replayed,
             reinvites: var_reinvites,
@@ -13037,6 +13050,7 @@ impl SseDecode for crate::api::ResumeOutcomeFfi {
             cut_short: var_cutShort,
             errored: var_errored,
             clock_rejected: var_clockRejected,
+            change_newly_accepted: var_changeNewlyAccepted,
         };
     }
 }
@@ -13053,6 +13067,7 @@ impl SseDecode for crate::api::SealOutcomeFfi {
         let mut var_errored = <bool>::sse_decode(deserializer);
         let mut var_clockRejected =
             <Option<crate::api::DeviceClockComplaintFfi>>::sse_decode(deserializer);
+        let mut var_changeNewlyAccepted = <bool>::sse_decode(deserializer);
         return crate::api::SealOutcomeFfi {
             sealed: var_sealed,
             held_by: var_heldBy,
@@ -13061,6 +13076,7 @@ impl SseDecode for crate::api::SealOutcomeFfi {
             retry_after_ms: var_retryAfterMs,
             errored: var_errored,
             clock_rejected: var_clockRejected,
+            change_newly_accepted: var_changeNewlyAccepted,
         };
     }
 }
@@ -14736,6 +14752,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::EvolutionOutcomeFfi {
             self.replayed.into_into_dart().into_dart(),
             self.clock_rejected.into_into_dart().into_dart(),
             self.already_so.into_into_dart().into_dart(),
+            self.change_newly_accepted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -14782,6 +14799,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::FfiRelayEvent {
                 .into_into_dart()
                 .into_dart(),
             self.clock_rejected.into_into_dart().into_dart(),
+            self.change_newly_accepted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -14932,6 +14950,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::IngestOutcomeFfi {
             self.errored.into_into_dart().into_dart(),
             self.refusal.into_into_dart().into_dart(),
             self.clock_rejected.into_into_dart().into_dart(),
+            self.change_newly_accepted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -15075,6 +15094,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::LeaveOutcomeFfi {
             self.status.into_into_dart().into_dart(),
             self.retry_after_ms.into_into_dart().into_dart(),
             self.clock_rejected.into_into_dart().into_dart(),
+            self.change_newly_accepted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -15952,6 +15972,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::RelayListActionFfi {
             Self::AwaitingResetAcknowledgement => 3.into_dart(),
             Self::NothingConfigured => 4.into_dart(),
             Self::Unacknowledged => 5.into_dart(),
+            Self::AwaitingForeground => 6.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -16098,6 +16119,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::ResumeOutcomeFfi {
             self.cut_short.into_into_dart().into_dart(),
             self.errored.into_into_dart().into_dart(),
             self.clock_rejected.into_into_dart().into_dart(),
+            self.change_newly_accepted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -16121,6 +16143,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::SealOutcomeFfi {
             self.retry_after_ms.into_into_dart().into_dart(),
             self.errored.into_into_dart().into_dart(),
             self.clock_rejected.into_into_dart().into_dart(),
+            self.change_newly_accepted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -16872,6 +16895,7 @@ impl SseEncode for crate::api::EvolutionOutcomeFfi {
         <Vec<crate::api::LocationMessageResultFfi>>::sse_encode(self.replayed, serializer);
         <Option<crate::api::DeviceClockComplaintFfi>>::sse_encode(self.clock_rejected, serializer);
         <Option<bool>>::sse_encode(self.already_so, serializer);
+        <bool>::sse_encode(self.change_newly_accepted, serializer);
     }
 }
 
@@ -16902,6 +16926,7 @@ impl SseEncode for crate::api::FfiRelayEvent {
         <Option<crate::api::FfiSyncStatusReason>>::sse_encode(self.status_reason, serializer);
         <Option<Vec<u8>>>::sse_encode(self.unrecoverable_nostr_group_id, serializer);
         <Option<crate::api::DeviceClockComplaintFfi>>::sse_encode(self.clock_rejected, serializer);
+        <bool>::sse_encode(self.change_newly_accepted, serializer);
     }
 }
 
@@ -17031,6 +17056,7 @@ impl SseEncode for crate::api::IngestOutcomeFfi {
         <bool>::sse_encode(self.errored, serializer);
         <Option<crate::api::RefusalFfi>>::sse_encode(self.refusal, serializer);
         <Option<crate::api::DeviceClockComplaintFfi>>::sse_encode(self.clock_rejected, serializer);
+        <bool>::sse_encode(self.change_newly_accepted, serializer);
     }
 }
 
@@ -17120,6 +17146,7 @@ impl SseEncode for crate::api::LeaveOutcomeFfi {
         <crate::api::LeaveStatusFfi>::sse_encode(self.status, serializer);
         <Option<u64>>::sse_encode(self.retry_after_ms, serializer);
         <Option<crate::api::DeviceClockComplaintFfi>>::sse_encode(self.clock_rejected, serializer);
+        <bool>::sse_encode(self.change_newly_accepted, serializer);
     }
 }
 
@@ -18209,6 +18236,7 @@ impl SseEncode for crate::api::RelayListActionFfi {
                 crate::api::RelayListActionFfi::AwaitingResetAcknowledgement => 3,
                 crate::api::RelayListActionFfi::NothingConfigured => 4,
                 crate::api::RelayListActionFfi::Unacknowledged => 5,
+                crate::api::RelayListActionFfi::AwaitingForeground => 6,
                 _ => {
                     unimplemented!("");
                 }
@@ -18302,6 +18330,7 @@ impl SseEncode for crate::api::ResumeOutcomeFfi {
         <bool>::sse_encode(self.cut_short, serializer);
         <bool>::sse_encode(self.errored, serializer);
         <Option<crate::api::DeviceClockComplaintFfi>>::sse_encode(self.clock_rejected, serializer);
+        <bool>::sse_encode(self.change_newly_accepted, serializer);
     }
 }
 
@@ -18315,6 +18344,7 @@ impl SseEncode for crate::api::SealOutcomeFfi {
         <Option<u64>>::sse_encode(self.retry_after_ms, serializer);
         <bool>::sse_encode(self.errored, serializer);
         <Option<crate::api::DeviceClockComplaintFfi>>::sse_encode(self.clock_rejected, serializer);
+        <bool>::sse_encode(self.change_newly_accepted, serializer);
     }
 }
 

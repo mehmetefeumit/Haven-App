@@ -72,8 +72,8 @@ pub(crate) use epoch_stall::{EpochStallEvidence, StallEvidence};
 #[cfg(test)]
 pub(crate) use host::tests as host_tests;
 pub use host::{
-    owns_event, CircleView, Drive, Held, Locked, NotMade, Reading, Receive, Runtime, RuntimeReads,
-    SealHeld, SessionHost, Standing, UnsentRemoval,
+    owns_event, CircleView, Drive, Held, HoldGate, Locked, NotMade, Reading, Receive, Runtime,
+    RuntimeReads, SealHeld, SessionHost, Standing, UnsentRemoval,
 };
 #[cfg(test)]
 pub(crate) use key_packages::ready_to_publish;

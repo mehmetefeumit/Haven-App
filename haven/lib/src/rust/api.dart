@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `answer_press`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `bare`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `drive_hold`, `drive_mode`, `drive_now_ms`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `in_front`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `made`, `maintain_relay_list_category`, `max_log_level`, `member_key_packages`, `no_network`, `now_ms`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `run_blocking`, `sends_latch`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `unknown`, `usable_profile_pool`
+// These functions are ignored because they are not marked as `pub`: `answer_press`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `bare`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `drive_hold`, `drive_mode`, `drive_now_ms`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `in_front`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `made`, `maintain_relay_list_category`, `max_log_level`, `member_key_packages`, `newly_accepted`, `no_network`, `now_ms`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `run_blocking`, `sends_latch`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `told`, `unknown`, `usable_profile_pool`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InMemoryStorage`, `ProfileStampLists`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `delete`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `exists`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `retrieve`, `store`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
@@ -1892,8 +1892,9 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// own, read after `sends_epoch`
   /// ([`RelayManagerFfi::background_sends_epoch`]). When it is, the burst's
   /// first drive makes what the circles owe in the room the budget leaves;
-  /// when it is not, or an end landed since the token was read, the burst
-  /// begins no change.
+  /// when it is not, the burst begins no change and sends again only one a
+  /// relay was already sent. Once an end has landed since the token was
+  /// read, no hold of the burst sends anything.
   ///
   /// # Errors
   ///
@@ -2321,8 +2322,13 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// way.
   Future<void> disconnectRelay({required String url});
 
-  /// Ends every background send of the process, in every session: no call
-  /// given a token read before this sends anything after it. For the user's
+  /// Ends the background sends of the process, in every session. No call
+  /// given a token read before this begins a send after it, not even to send
+  /// again a change a relay was already sent. A hold that is running may
+  /// finish the one attempt under way, and still writes a commit it had
+  /// already let go: the engine counts on that commit's answer (Security
+  /// Rule 13). A call that only receives and takes no token may send again a
+  /// change a relay was already sent, and nothing else. For the user's
   /// choice (background sharing turned off, "Not now", coming back to the
   /// app) and for the end of an operating system's window. It waits for
   /// nothing, and counts though no session is open.
@@ -2548,6 +2554,13 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// last answers. A foreground request joining a pass that has not begun
   /// still gets its read.
   ///
+  /// Away from the foreground a list is published only while `background`
+  /// allows it, asked before the first relay is and again before each
+  /// publish: permitted, not ended since its token was read, and with a
+  /// send's room left of its window. Otherwise the list answers
+  /// [`RelayListActionFfi::AwaitingForeground`] and the board keeps what it
+  /// has.
+  ///
   /// Returns a presence-only [`RelayListMaintenanceOutcomeFfi`].
   ///
   /// [`build_relay_list_event`]: haven_core::relay::build_relay_list_event
@@ -2556,6 +2569,7 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   /// Creates a new relay manager.
@@ -2642,7 +2656,8 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   ///
   /// Best-effort + deadline-bounded, through the single process-global
   /// session (Rule 14). Without `sends.permitted` it begins no change of a
-  /// circle: what was begun is finished. `sends.window_ms` runs from the
+  /// circle: what was begun is finished. Once an end has landed since
+  /// `sends.epoch` was read, it sends nothing. `sends.window_ms` runs from the
   /// call and bounds that hold; a caller in front of its user names
   /// `max_duration_secs`' own length, so the session is free for the user's
   /// next action, and only a caller the operating system leaves unbounded
@@ -2668,7 +2683,8 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   ///
   /// `sends_epoch` is [`Self::background_sends_epoch`], read before the
   /// caller read whether it may share; in the foreground, immediately
-  /// before the call. An end that lands after that read stops the send
+  /// before the call. An end that lands after that read stops the send, and
+  /// with it every change the circle owes a relay
   /// ([`SendHeldFfi::Stopped`]).
   Future<SealOutcomeFfi> sealLocationDriven({
     required CircleManagerFfi circle,
@@ -3604,6 +3620,9 @@ class EvolutionOutcomeFfi {
   /// so it is no relay's acknowledgement. `None` otherwise.
   final bool? alreadySo;
 
+  /// See [`ResumeOutcomeFfi::change_newly_accepted`].
+  final bool changeNewlyAccepted;
+
   const EvolutionOutcomeFfi({
     required this.status,
     this.refusal,
@@ -3615,6 +3634,7 @@ class EvolutionOutcomeFfi {
     required this.replayed,
     this.clockRejected,
     this.alreadySo,
+    required this.changeNewlyAccepted,
   });
 
   @override
@@ -3628,7 +3648,8 @@ class EvolutionOutcomeFfi {
       retryAfterMs.hashCode ^
       replayed.hashCode ^
       clockRejected.hashCode ^
-      alreadySo.hashCode;
+      alreadySo.hashCode ^
+      changeNewlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3644,7 +3665,8 @@ class EvolutionOutcomeFfi {
           retryAfterMs == other.retryAfterMs &&
           replayed == other.replayed &&
           clockRejected == other.clockRejected &&
-          alreadySo == other.alreadySo;
+          alreadySo == other.alreadySo &&
+          changeNewlyAccepted == other.changeNewlyAccepted;
 }
 
 /// A circle to subscribe the live-sync engine to. `nostr_group_id` is the raw
@@ -3731,6 +3753,10 @@ class FfiRelayEvent {
   /// this is `Some`.
   final DeviceClockComplaintFfi? clockRejected;
 
+  /// The live plane's [`ResumeOutcomeFfi::change_newly_accepted`] (Status),
+  /// on an event of its own: `status_reason` is `None` when it is set.
+  final bool changeNewlyAccepted;
+
   const FfiRelayEvent({
     required this.kind,
     this.nostrGroupId,
@@ -3741,6 +3767,7 @@ class FfiRelayEvent {
     this.statusReason,
     this.unrecoverableNostrGroupId,
     this.clockRejected,
+    required this.changeNewlyAccepted,
   });
 
   @override
@@ -3753,7 +3780,8 @@ class FfiRelayEvent {
       giftWrapJson.hashCode ^
       statusReason.hashCode ^
       unrecoverableNostrGroupId.hashCode ^
-      clockRejected.hashCode;
+      clockRejected.hashCode ^
+      changeNewlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3768,7 +3796,8 @@ class FfiRelayEvent {
           giftWrapJson == other.giftWrapJson &&
           statusReason == other.statusReason &&
           unrecoverableNostrGroupId == other.unrecoverableNostrGroupId &&
-          clockRejected == other.clockRejected;
+          clockRejected == other.clockRejected &&
+          changeNewlyAccepted == other.changeNewlyAccepted;
 }
 
 /// Discriminator for [`FfiRelayEvent`] (struct-of-discriminant, like
@@ -3940,6 +3969,9 @@ class IngestOutcomeFfi {
   /// evidence for the clock check, never the relay's words.
   final DeviceClockComplaintFfi? clockRejected;
 
+  /// See [`ResumeOutcomeFfi::change_newly_accepted`].
+  final bool changeNewlyAccepted;
+
   const IngestOutcomeFfi({
     required this.verdict,
     required this.replayed,
@@ -3947,6 +3979,7 @@ class IngestOutcomeFfi {
     required this.errored,
     this.refusal,
     this.clockRejected,
+    required this.changeNewlyAccepted,
   });
 
   @override
@@ -3956,7 +3989,8 @@ class IngestOutcomeFfi {
       retryAfterMs.hashCode ^
       errored.hashCode ^
       refusal.hashCode ^
-      clockRejected.hashCode;
+      clockRejected.hashCode ^
+      changeNewlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3968,7 +4002,8 @@ class IngestOutcomeFfi {
           retryAfterMs == other.retryAfterMs &&
           errored == other.errored &&
           refusal == other.refusal &&
-          clockRejected == other.clockRejected;
+          clockRejected == other.clockRejected &&
+          changeNewlyAccepted == other.changeNewlyAccepted;
 }
 
 /// Pending invitation to join a circle (FFI-friendly).
@@ -4118,7 +4153,9 @@ class KpMaintenanceOutcomeFfi {
   /// Whether a relay has taken a new package of this device's since the last
   /// tick that said so, in this tick or in any drive before it: what ends an
   /// earlier tick's `clock_rejected`. With one set beside it, the refusal is
-  /// the later word.
+  /// the later word. A crash or a failed write before it is stored loses it
+  /// and never makes it up: the complaint then stays until the next
+  /// acceptance.
   final bool newlyAccepted;
 
   const KpMaintenanceOutcomeFfi({
@@ -4254,15 +4291,22 @@ class LeaveOutcomeFfi {
   /// What a relay's refusal during the call blamed on this device's clock.
   final DeviceClockComplaintFfi? clockRejected;
 
+  /// See [`ResumeOutcomeFfi::change_newly_accepted`].
+  final bool changeNewlyAccepted;
+
   const LeaveOutcomeFfi({
     required this.status,
     this.retryAfterMs,
     this.clockRejected,
+    required this.changeNewlyAccepted,
   });
 
   @override
   int get hashCode =>
-      status.hashCode ^ retryAfterMs.hashCode ^ clockRejected.hashCode;
+      status.hashCode ^
+      retryAfterMs.hashCode ^
+      clockRejected.hashCode ^
+      changeNewlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -4271,7 +4315,8 @@ class LeaveOutcomeFfi {
           runtimeType == other.runtimeType &&
           status == other.status &&
           retryAfterMs == other.retryAfterMs &&
-          clockRejected == other.clockRejected;
+          clockRejected == other.clockRejected &&
+          changeNewlyAccepted == other.changeNewlyAccepted;
 }
 
 /// Where a leave stands (FFI mirror of `haven_core::relay::fanout::LeaveStatus`).
@@ -5566,6 +5611,10 @@ enum RelayListActionFfi {
   /// it, or it could not be built. Either way a retry may succeed, which no
   /// other action says.
   unacknowledged,
+
+  /// Nothing was published: the app was not in front of its user, and the
+  /// call was given nothing the background may send, or that has ended.
+  awaitingForeground,
 }
 
 /// Presence-only per-category tally of an M8-1 relay-list maintenance tick.
@@ -5795,6 +5844,16 @@ class ResumeOutcomeFfi {
   /// evidence for the clock check, never the relay's words.
   final DeviceClockComplaintFfi? clockRejected;
 
+  /// Whether a relay has acknowledged a change of this device's — a commit,
+  /// a leave's proposal, or a Welcome when a Welcome was what the clock was
+  /// blamed for — since the last outcome that said so, in this call or in
+  /// one before it: what ends an earlier `clock_rejected` of a change.
+  /// Never set beside one: the refusal is then the later word, and what a
+  /// relay took is said by the next outcome that has none. Held in memory: a
+  /// restart loses it and never makes it up, and a complaint still standing
+  /// then stays until the next acknowledgement.
+  final bool changeNewlyAccepted;
+
   const ResumeOutcomeFfi({
     required this.replayed,
     required this.reinvites,
@@ -5804,6 +5863,7 @@ class ResumeOutcomeFfi {
     required this.cutShort,
     required this.errored,
     this.clockRejected,
+    required this.changeNewlyAccepted,
   });
 
   @override
@@ -5815,7 +5875,8 @@ class ResumeOutcomeFfi {
       maintenanceAfterMs.hashCode ^
       cutShort.hashCode ^
       errored.hashCode ^
-      clockRejected.hashCode;
+      clockRejected.hashCode ^
+      changeNewlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5829,7 +5890,8 @@ class ResumeOutcomeFfi {
           maintenanceAfterMs == other.maintenanceAfterMs &&
           cutShort == other.cutShort &&
           errored == other.errored &&
-          clockRejected == other.clockRejected;
+          clockRejected == other.clockRejected &&
+          changeNewlyAccepted == other.changeNewlyAccepted;
 }
 
 /// What [`RelayManagerFfi::seal_location_driven`] made of a fix.
@@ -5856,6 +5918,9 @@ class SealOutcomeFfi {
   /// device's clock.
   final DeviceClockComplaintFfi? clockRejected;
 
+  /// See [`ResumeOutcomeFfi::change_newly_accepted`].
+  final bool changeNewlyAccepted;
+
   const SealOutcomeFfi({
     this.sealed,
     this.heldBy,
@@ -5864,6 +5929,7 @@ class SealOutcomeFfi {
     this.retryAfterMs,
     required this.errored,
     this.clockRejected,
+    required this.changeNewlyAccepted,
   });
 
   @override
@@ -5874,7 +5940,8 @@ class SealOutcomeFfi {
       replayed.hashCode ^
       retryAfterMs.hashCode ^
       errored.hashCode ^
-      clockRejected.hashCode;
+      clockRejected.hashCode ^
+      changeNewlyAccepted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5887,7 +5954,8 @@ class SealOutcomeFfi {
           replayed == other.replayed &&
           retryAfterMs == other.retryAfterMs &&
           errored == other.errored &&
-          clockRejected == other.clockRejected;
+          clockRejected == other.clockRejected &&
+          changeNewlyAccepted == other.changeNewlyAccepted;
 }
 
 /// What holds a circle's location sends (FFI mirror of

@@ -287,6 +287,9 @@ pub enum RelayListAction {
     /// it, or it could not be built. Either way a retry may succeed, which no
     /// other action says.
     Unacknowledged,
+    /// Nothing was published: the app was not in front of its user, and the
+    /// call may send nothing away from it.
+    AwaitingForeground,
 }
 
 /// Presence-only tally of a relay-list maintenance tick, per category (one for

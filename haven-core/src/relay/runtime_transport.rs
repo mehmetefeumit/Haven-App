@@ -111,6 +111,20 @@ pub struct BackgroundSends {
     pub epoch: u64,
 }
 
+impl BackgroundSends {
+    /// What the hold of a call given the token `epoch` may send while it only
+    /// receives: again what a relay was already sent, and nothing once the
+    /// latch has moved past the token.
+    #[must_use]
+    pub const fn receive_only(epoch: u64) -> Self {
+        Self {
+            permitted: false,
+            window: None,
+            epoch,
+        }
+    }
+}
+
 /// Ends every background hold's sends.
 ///
 /// The user turned background sharing off, answered "Not now", came back to
@@ -192,6 +206,20 @@ pub struct CallTally {
     pub clock: Option<DeviceClockComplaint>,
 }
 
+/// What relays have said of this device's changes since an outcome last told
+/// the app one was acknowledged. Kept across holds: a sweep has no outcome
+/// that says so.
+#[derive(Default)]
+struct ChangeWord {
+    /// A relay acknowledged one, and none has been refused over the clock
+    /// since.
+    accepted: bool,
+    /// The last word on a commit or a proposal was a refusal over the clock.
+    change_refused: bool,
+    /// The same of a Welcome.
+    welcome_refused: bool,
+}
+
 /// One location send in progress: what its relays share.
 pub(crate) struct LocationSend {
     /// The circle's transport group id.
@@ -251,6 +279,7 @@ pub struct PublishGate {
     /// has since had a sending hold offer; `None` until it has.
     leave_commits: Mutex<HashMap<GroupId, Option<MessageId>>>,
     tally: Mutex<CallTally>,
+    change_word: Mutex<ChangeWord>,
     /// What refusals of each `KeyPackage` publication of this hold said about
     /// this device's clock. Apart from the tally, which [`crate::relay::fanout`]
     /// reads as a change's own.
@@ -261,8 +290,7 @@ pub struct PublishGate {
 
 /// The room a background hold must have left to begin a first transmission:
 /// one change attempt, the longest single send.
-pub(crate) const FIRST_SEND_ROOM: Duration =
-    CHANGE_BUDGET.dial.saturating_add(CHANGE_BUDGET.answer);
+pub const FIRST_SEND_ROOM: Duration = CHANGE_BUDGET.dial.saturating_add(CHANGE_BUDGET.answer);
 const _: () = assert!(
     FIRST_SEND_ROOM.as_millis()
         >= LOCATION_BUDGET
@@ -288,6 +316,7 @@ impl PublishGate {
             refused_commits: Mutex::new(HashMap::new()),
             leave_commits: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
+            change_word: Mutex::new(ChangeWord::default()),
             key_package_clocks: Mutex::new(HashMap::new()),
             maintenance_stopped: Mutex::new(None),
         })
@@ -456,6 +485,48 @@ impl PublishGate {
     #[must_use]
     pub fn take_tally(&self) -> CallTally {
         std::mem::take(&mut *locked(&self.tally))
+    }
+
+    /// Whether a relay has acknowledged a commit or a proposal of this
+    /// device's since this was last asked, or a Welcome when a Welcome was
+    /// what the clock was blamed for, with nothing refused over the clock
+    /// after it: what ends a complaint about the clock.
+    #[must_use]
+    pub fn take_change_accepted(&self) -> bool {
+        std::mem::take(&mut locked(&self.change_word).accepted)
+    }
+
+    /// Keeps what one send of a change's says for
+    /// [`Self::take_change_accepted`]. A refusal over the clock beside an
+    /// acknowledgement stands.
+    fn note_change_word(&self, class: Class, taken: bool, clock_refused: bool) {
+        let mut word = locked(&self.change_word);
+        match class {
+            Class::Location { .. } => {}
+            // A wrap is dated up to two days back, so a relay that takes one
+            // says nothing of the clock but to what a Welcome was refused for.
+            Class::Welcome => {
+                if taken && std::mem::take(&mut word.welcome_refused) && !word.change_refused {
+                    word.accepted = true;
+                }
+                if clock_refused {
+                    word.accepted = false;
+                    word.welcome_refused = true;
+                }
+            }
+            Class::Commit | Class::Proposal => {
+                if taken {
+                    *word = ChangeWord {
+                        accepted: true,
+                        ..ChangeWord::default()
+                    };
+                }
+                if clock_refused {
+                    word.accepted = false;
+                    word.change_refused = true;
+                }
+            }
+        }
     }
 
     fn note_key_package_clock(&self, publication: EventId, complaint: DeviceClockComplaint) {
@@ -1580,10 +1651,15 @@ impl HavenAdapter {
         }
     }
 
-    /// One answer per endpoint of `request`, in its order.
-    async fn answers(&self, request: &TransportPublishRequest, commit: bool) -> Vec<Answer> {
+    /// One answer per endpoint of `request`, in its order, and what was sent;
+    /// `None` when nothing could be.
+    async fn answers(
+        &self,
+        request: &TransportPublishRequest,
+        commit: bool,
+    ) -> (Option<Class>, Vec<Answer>) {
         let endpoints = request.target.endpoints();
-        let every = |answer: Answer| vec![answer; endpoints.len()];
+        let every = |answer: Answer| (None, vec![answer; endpoints.len()]);
         let Some(event) = Self::event_of(request) else {
             return every(Answer::NotSent(Unsent::Barred));
         };
@@ -1616,7 +1692,7 @@ impl HavenAdapter {
         };
         let quorum = quorum.as_deref();
 
-        join_all(endpoints.iter().map(|endpoint| async move {
+        let answers = join_all(endpoints.iter().map(|endpoint| async move {
             // Another client chose a circle's relays and an invitee's inbox.
             if !foreign_relay_dialable(endpoint.as_str()) {
                 return Answer::NotSent(Unsent::Barred);
@@ -1627,16 +1703,21 @@ impl HavenAdapter {
             }
             answer
         }))
-        .await
+        .await;
+        (Some(class), answers)
     }
 
-    /// Adds what `answers` say to the hold's tally.
-    fn tally(&self, answers: &[Answer], age_secs: u64) {
+    /// Adds what `answers` say to the hold's tally, and to what is known of
+    /// this device's changes.
+    fn tally(&self, class: Option<Class>, answers: &[Answer], age_secs: u64) {
+        let mut taken = false;
+        let mut clock_refused = false;
         self.gate.note(|tally| {
             for answer in answers {
                 let complaint = match *answer {
                     Answer::Accepted { .. } => {
                         tally.accepted = true;
+                        taken = true;
                         None
                     }
                     Answer::Refused { clock, .. } => {
@@ -1659,9 +1740,13 @@ impl HavenAdapter {
                 };
                 if let Some(complaint) = complaint.and_then(|c| on_this_clock(c, age_secs)) {
                     tally.clock = Some(tally.clock.map_or(complaint, |held| held.merge(complaint)));
+                    clock_refused = true;
                 }
             }
         });
+        if let Some(class) = class {
+            self.gate.note_change_word(class, taken, clock_refused);
+        }
     }
 
     /// [`TransportAdapter::commit_size_refusals`] at one endpoint, as MDK
@@ -1736,9 +1821,9 @@ impl HavenAdapter {
         request: TransportPublishRequest,
         commit: bool,
     ) -> Result<TransportPublishReport, TransportAdapterError> {
-        let answers = self.answers(&request, commit).await;
+        let (class, answers) = self.answers(&request, commit).await;
         let age_secs = self.now_secs().saturating_sub(request.message.timestamp.0);
-        self.tally(&answers, age_secs);
+        self.tally(class, &answers, age_secs);
         if matches!(request.target, TransportPublishTarget::Inbox { .. }) {
             self.gate.note(|tally| {
                 tally.welcome_expired |= answers.contains(&Answer::NotSent(Unsent::Expired));
@@ -3136,6 +3221,119 @@ mod tests {
             Some(&"the read ends here")
         );
         assert_eq!(named(), own);
+    }
+
+    /// Every sequence of answers about one device's sends, and what is told of
+    /// its changes after each: only a relay's `OK` to a commit or a proposal
+    /// says one was acknowledged, once; a refusal over the clock after it, or
+    /// beside it, stands; and a Welcome's `OK` ends what a Welcome was refused
+    /// for and nothing else, a location's nothing at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_acknowledged_change_says_the_clock_is_believed_again() {
+        #[derive(Clone, Copy, Debug)]
+        enum Sent {
+            Commit,
+            Proposal,
+            Welcome,
+            Location,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Said {
+            Taken,
+            Clock,
+            Blocked,
+            HungUp,
+            Nothing,
+        }
+        use Said::{Blocked, Clock, HungUp, Nothing, Taken};
+        use Sent::{Commit, Location, Proposal, Welcome};
+
+        for (steps, told) in [
+            (vec![(Commit, Taken)], true),
+            (vec![(Proposal, Taken)], true),
+            (vec![(Commit, Clock), (Commit, Taken)], true),
+            (vec![(Commit, Taken), (Commit, Clock)], false),
+            (vec![(Commit, Blocked)], false),
+            (vec![(Commit, HungUp)], false),
+            (vec![(Commit, Nothing)], false),
+            (vec![(Location, Taken)], false),
+            (vec![(Commit, Clock), (Location, Taken)], false),
+            (vec![(Commit, Taken), (Location, Clock)], true),
+            (vec![(Welcome, Taken)], false),
+            (vec![(Welcome, Blocked), (Welcome, Taken)], false),
+            (vec![(Welcome, Clock), (Welcome, Taken)], true),
+            (vec![(Commit, Taken), (Welcome, Clock)], false),
+            (vec![(Commit, Clock), (Welcome, Taken)], false),
+            (
+                vec![(Commit, Clock), (Welcome, Clock), (Welcome, Taken)],
+                false,
+            ),
+            (vec![(Welcome, Clock), (Commit, Taken)], true),
+        ] {
+            let mut rig = rig();
+            let said = format!("{steps:?}");
+            for (sent, answer) in steps {
+                let relay = ScriptedRelay::start();
+                relay.on_publish(move |_| match answer {
+                    Taken => Verdict::Keep,
+                    Clock => {
+                        Verdict::Refuse("invalid: event creation date is in the future".to_owned())
+                    }
+                    Blocked => Verdict::Refuse("blocked: not here".to_owned()),
+                    HungUp => Verdict::HangUp,
+                    Nothing => Verdict::KeepSilently,
+                });
+                if matches!(answer, Nothing) {
+                    rig.adapter.change = SILENT;
+                }
+                // Each in a hold of its own, as a sweep's and a drive's are.
+                rig.gate.set(DriveMode::Full);
+                let urls = [relay.url()];
+                let _ = match sent {
+                    Commit => {
+                        let event = change_event(&rig);
+                        rig.adapter.publish_commit(to_circle(&event, &urls)).await
+                    }
+                    Proposal => {
+                        let event = change_event(&rig);
+                        rig.adapter.publish(to_circle(&event, &urls)).await
+                    }
+                    Location => {
+                        let event = location_event(&rig, rig.clock.secs() + 228);
+                        rig.adapter.publish(to_circle(&event, &urls)).await
+                    }
+                    Welcome => {
+                        let event = welcome_event(rig.clock.secs());
+                        rig.adapter.publish(to_inbox(&event, &urls)).await
+                    }
+                };
+                assert_eq!(relay.offers(), 1, "premise: {said} reached its relay");
+            }
+            assert_eq!(rig.gate.take_change_accepted(), told, "{said}");
+            assert!(!rig.gate.take_change_accepted(), "told once: {said}");
+        }
+    }
+
+    /// One commit two relays answer at once, one taking it and one blaming the
+    /// clock: the refusal stands until a relay takes a change again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_over_the_clock_beside_an_acknowledgement_stands() {
+        let rig = rig();
+        let relays = [ScriptedRelay::start(), ScriptedRelay::start()];
+        relays[1].on_publish(|_| {
+            Verdict::Refuse("invalid: event creation date is in the future".to_owned())
+        });
+        rig.gate.set(DriveMode::Full);
+        let both = change_event(&rig);
+        let urls = [relays[0].url(), relays[1].url()];
+        let sent = rig.adapter.publish_commit(to_circle(&both, &urls)).await;
+        assert_eq!(sent.expect("one took it").accepted.len(), 1, "premise");
+        assert!(!rig.gate.take_change_accepted());
+
+        let again = change_event(&rig);
+        let sent = rig.adapter.publish_commit(to_circle(&again, &urls[..1]));
+        sent.await.expect("it took it");
+        assert!(rig.gate.take_change_accepted());
     }
 
     /// A `KeyPackage` refused for its stamp is told by its own id and never in

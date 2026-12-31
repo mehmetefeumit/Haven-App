@@ -73,7 +73,7 @@ use crate::nostr::mls::types::{
 };
 use crate::nostr::mls::{
     fold_effects, groups_owing_advance, groups_owing_service, ingest, order_for_ingest, Drive,
-    Receive, ReceiveState, SessionHost, DEFERRED_PEEL_DRAIN_BUDGET,
+    HoldGate, Receive, ReceiveState, SessionHost, DEFERRED_PEEL_DRAIN_BUDGET,
 };
 pub(super) use crate::relay::fanout::BurstEnd;
 use crate::relay::fanout::{
@@ -797,6 +797,9 @@ pub struct EngineProcessor {
     /// ([`Self::set_burst_end`]); `None` outside a burst and for one whose
     /// opener gave no budget.
     burst_end: Mutex<Option<BurstEnd>>,
+    /// The token the last open's caller read ([`Self::set_burst_token`]);
+    /// `None` when it was given none.
+    burst_token: Mutex<Option<u64>>,
     /// How long after the last drive there is next something to do for a
     /// stored record, as that drive reported it. Relative, and never logged.
     drive_retry_after_ms: Mutex<Option<u64>>,
@@ -879,6 +882,7 @@ impl EngineProcessor {
             #[cfg(any(test, feature = "test-utils"))]
             drives_ended: (std::sync::atomic::AtomicU64::new(0), Notify::new()),
             burst_end: Mutex::new(None),
+            burst_token: Mutex::new(None),
             drive_retry_after_ms: Mutex::new(None),
             drive_due_at_ms: Mutex::new(None),
             network_woken_at_ms: Mutex::new(None),
@@ -1757,9 +1761,20 @@ impl EngineProcessor {
         }
     }
 
+    /// The gate of a hold that makes no commit: cut by the latch once it has
+    /// moved past the token the burst was opened with, when it was given one.
+    fn finishing(&self) -> HoldGate {
+        self.burst_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(HoldGate::Mode(DriveMode::FinishOnly), |epoch| {
+                BackgroundSends::receive_only(epoch).into()
+            })
+    }
+
     /// A hold of the session host for one of this plane's runtime calls, in
-    /// `mode` — or [`DriveMode::FinishOnly`] once the foreground has ended —
-    /// and what the hold owed before the call
+    /// `mode` — or one that only finishes once the foreground has ended
+    /// ([`Self::finishing`]) — and what the hold owed before the call
     /// ([`begin_hold`](crate::relay::retick::begin_hold)).
     ///
     /// Counted as a call that may send until the count is dropped, from the
@@ -1781,11 +1796,14 @@ impl EngineProcessor {
         let mut rx = host
             .receive_with(|| {
                 sending = Some(self.in_flight.count());
-                Some(if self.lifecycle.get().receives() == DriveMode::Full {
-                    mode
-                } else {
-                    DriveMode::FinishOnly
-                })
+                Some(
+                    if mode == DriveMode::Full && self.lifecycle.get().receives() == DriveMode::Full
+                    {
+                        HoldGate::Mode(mode)
+                    } else {
+                        self.finishing()
+                    },
+                )
             })
             .await?;
         // A stop closes the gate only on a hold it finds: one that begins
@@ -1798,15 +1816,24 @@ impl EngineProcessor {
         Ok((sending, rx, owed))
     }
 
+    /// Puts on the bus what a hold's relays said of this device's clock, or,
+    /// when they said nothing, that a change was acknowledged since an
+    /// outcome last said so.
+    fn tell_clock(&self, complaint: Option<DeviceClockComplaint>) {
+        if let Some(complaint) = complaint {
+            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
+        } else if self.host().gate().take_change_accepted() {
+            self.bus.send(LiveSyncEvent::ChangeNewlyAccepted);
+        }
+    }
+
     /// Releases a hold of this plane's. What a relay's refusal in it said of
     /// this device's clock goes on the bus, as a drive's does: a call that
     /// advances a circle first sends what it has due.
     fn release(&self, rx: Receive<'_>) {
         let complaint = self.host().gate().take_tally().clock;
         drop(rx);
-        if let Some(complaint) = complaint {
-            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
-        }
+        self.tell_clock(complaint);
     }
 
     /// Asks for a drive. The session's drive task runs
@@ -2106,7 +2133,7 @@ impl EngineProcessor {
             let Ok(mut rx) = host
                 .receive_with(|| {
                     sending = Some(self.in_flight.count());
-                    leash.stands().then_some(DriveMode::FinishOnly)
+                    leash.stands().then(|| self.finishing())
                 })
                 .await
             else {
@@ -2122,9 +2149,7 @@ impl EngineProcessor {
         };
         // The live plane has no caller to answer: its evidence goes on the
         // bus, where the clock check reads it.
-        if let Some(complaint) = complaint {
-            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
-        }
+        self.tell_clock(complaint);
         // Still inside the pass, which a settle counts.
         self.note_commits(&owed);
         // A drive has no source event: the local clock, as for the session's
@@ -2303,9 +2328,7 @@ impl EngineProcessor {
         owed: &AccountDeviceEffects,
         complaint: Option<DeviceClockComplaint>,
     ) {
-        if let Some(complaint) = complaint {
-            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
-        }
+        self.tell_clock(complaint);
         self.note_commits(owed);
         let directory = self.take_in(owed, now_secs()).await;
         self.reconcile(directory).await;
@@ -2444,6 +2467,16 @@ impl EngineProcessor {
             .burst_end
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = ends;
+    }
+
+    /// Sets the token the caller of the open under way was given, or that it
+    /// was given none. It outlives the burst: a pause does not make an ended
+    /// token send again.
+    pub(super) fn set_burst_token(&self, token: Option<u64>) {
+        *self
+            .burst_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token;
     }
 
     /// Records that the session has been started, and that nobody has yet
@@ -3562,6 +3595,46 @@ mod tests {
             Some(DriveMode::FinishOnly),
             "a hold was widened past what its caller asked"
         );
+    }
+
+    /// A burst opened with a token is held to it in every hold: once the
+    /// latch has moved past it the hold is cut, in the burst and in the pause
+    /// after it. One opened with none is a hold no latch cuts (K1.4), and so
+    /// is the foreground's.
+    #[tokio::test]
+    async fn every_hold_of_a_burst_is_held_to_the_token_it_was_opened_with() {
+        let dir = TempDir::new().unwrap();
+        let latch = Arc::new(crate::relay::runtime_transport::SendsLatch::default());
+        let circle = Arc::new(
+            CircleManager::new_with_relays_for_test(
+                dir.path(),
+                &Keys::generate(),
+                Arc::new(crate::relay::RelayManager::new()),
+                Arc::clone(&latch),
+            )
+            .unwrap(),
+        );
+        let processor = EngineProcessor::new(circle, EventBus::new());
+        let cut = || async {
+            let (_sending, rx, _owed) = processor.hold(DriveMode::Full).await.expect("a hold");
+            let cut = processor.host().gate().cut_short();
+            drop(rx);
+            cut
+        };
+
+        processor.set_burst_token(Some(latch.epoch()));
+        processor.set_background_burst(true);
+        assert!(!cut().await, "the token stands");
+        latch.end();
+        assert!(cut().await, "in the burst");
+        processor.leave_foreground();
+        assert!(cut().await, "in the pause after it");
+
+        processor.set_burst_token(None);
+        for burst in [true, false] {
+            processor.set_background_burst(burst);
+            assert!(!cut().await, "opened with no token");
+        }
     }
 
     /// A mode source whose pass stands for `n` reads, and not after.

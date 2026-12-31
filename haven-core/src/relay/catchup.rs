@@ -355,7 +355,7 @@ use crate::nostr::mls::types::{
 };
 use crate::nostr::mls::{
     fold_effects, groups_owing_advance, groups_owing_service, ingest, order_for_ingest, Drive,
-    Held, IngestClass, NotMade, RangePass, Receive, ReceiveState, SessionHost,
+    Held, HoldGate, IngestClass, NotMade, RangePass, Receive, ReceiveState, SessionHost,
     DEFERRED_PEEL_DRAIN_BUDGET,
 };
 use crate::relay::cursor::{since_for_stream, SubscribePhase};
@@ -987,14 +987,14 @@ pub(crate) fn hold_backs(classified: &[(i64, ReceiveOnlyOutcome)]) -> Vec<i64> {
 }
 
 /// What a sweep fetches through and how it takes its holds: every ingest and
-/// advance runs in a hold of the runtime's in [`Self::mode`], whose gate
+/// advance runs in a hold of the runtime's through [`Self::gate`], which
 /// decides at each call what the runtime may stage and send.
 ///
 /// No derived formatter: it holds a relay manager.
 struct Plane<'a> {
     relays: &'a RelayManager,
-    /// The mode of every hold the sweep receives in.
-    mode: DriveMode,
+    /// The gate of every hold the sweep receives in.
+    gate: HoldGate,
     /// The end of the sweep's budget: no retick is waited out past it.
     deadline: Instant,
     /// How many REQs of refused ids this sweep has sent, per circle
@@ -1007,10 +1007,10 @@ struct Plane<'a> {
 }
 
 impl<'a> Plane<'a> {
-    const fn new(relays: &'a RelayManager, mode: DriveMode, deadline: Instant) -> Self {
+    fn new(relays: &'a RelayManager, gate: impl Into<HoldGate>, deadline: Instant) -> Self {
         Self {
             relays,
-            mode,
+            gate: gate.into(),
             deadline,
             refetch_reqs: std::sync::Mutex::new(Vec::new()),
             refetching: AtomicBool::new(false),
@@ -1044,7 +1044,7 @@ impl<'a> Plane<'a> {
         &self,
         circle_mgr: &'h CircleManager,
     ) -> Result<(Receive<'h>, AccountDeviceEffects), Held> {
-        plane_hold(circle_mgr.host(), circle_mgr.receive_state(), self.mode).await
+        plane_hold(circle_mgr.host(), circle_mgr.receive_state(), self.gate).await
     }
 
     /// `events`, one circle's stored batch, in the order the runtime is to
@@ -1139,7 +1139,7 @@ async fn ingest_judged(
         state,
         &event,
         TransportDeliveryPlane::Group,
-        plane.mode == DriveMode::Full,
+        plane.gate.is_full(),
     )
     .await;
     let ingested = match screened {
@@ -1382,9 +1382,10 @@ async fn refetch_at_a_new_epoch(
 /// Runs a cursor-anchored catch-up sweep over every visible circle from a
 /// background wake.
 ///
-/// The sweep receives in holds that make no commit ([`DriveMode::FinishOnly`]),
-/// then advances every circle in one hold that may send what `sends` allows,
-/// and runs the maintenance pass in it while that hold may still send in full.
+/// The sweep receives in holds that make no commit and are cut once the latch
+/// has moved past `sends.epoch` ([`BackgroundSends::receive_only`]), then
+/// advances every circle in one hold that may send what `sends` allows, and
+/// runs the maintenance pass in it while that hold may still send in full.
 ///
 /// Best-effort and deadline-bounded. Runs through the SAME process-global
 /// session as the foreground (Rule 14 — see the module docs). Fails closed:
@@ -1404,7 +1405,7 @@ pub async fn run_catchup_in_background(
     let entered = host.uptime();
     let plane = Plane::new(
         relay_mgr,
-        DriveMode::FinishOnly,
+        BackgroundSends::receive_only(sends.epoch),
         sweep_deadline(max_duration_secs),
     );
     let mut out = sweep_all_circles(circle_mgr, &plane).await;
@@ -1835,7 +1836,7 @@ pub async fn run_refused_refetch(
 /// The plane a refused-object refetch receives through: its caller may be a
 /// background one that sharing may not resume in, so every hold is
 /// [`DriveMode::FinishOnly`] (K1.1).
-const fn refetch_plane(relay_mgr: &RelayManager, deadline: Instant) -> Plane<'_> {
+fn refetch_plane(relay_mgr: &RelayManager, deadline: Instant) -> Plane<'_> {
     Plane::new(relay_mgr, DriveMode::FinishOnly, deadline)
 }
 
@@ -2822,7 +2823,7 @@ mod tests {
     }
 
     /// [`plane`], ending at `deadline`.
-    const fn plane_until(
+    fn plane_until(
         relays: &crate::relay::RelayManager,
         deadline: std::time::Instant,
     ) -> super::Plane<'_> {
@@ -4591,18 +4592,18 @@ mod tests {
         async fn a_refetch_sends_no_eviction_it_owes() {
             let relays = crate::relay::RelayManager::new();
             let plane = refetch_plane(&relays, Instant::now() + Duration::from_mins(10));
-            for (mode, sent) in [(plane.mode, 0), (DriveMode::Full, 1)] {
+            for (gate, sent) in [(plane.gate, 0), (DriveMode::Full.into(), 1)] {
                 let uptime = Arc::new(HandUptime::default());
                 let (alice, relay, group) = an_owed_eviction(uptime.clone()).await;
                 let state = state_on(&uptime);
                 let before = relay.published().len();
-                let (mut rx, _) = plane_hold(&alice.host, &state, mode).await.expect("a hold");
+                let (mut rx, _) = plane_hold(&alice.host, &state, gate).await.expect("a hold");
                 let advanced = state
                     .advance(&mut rx, &alice.host, &group, DEFERRED_PEEL_DRAIN_BUDGET)
                     .await;
-                assert!(matches!(advanced, Ok(Ok(_))), "{mode:?}");
+                assert!(matches!(advanced, Ok(Ok(_))), "{sent}");
                 drop(rx);
-                assert_eq!(group_frames(&relay, before), sent, "{mode:?}");
+                assert_eq!(group_frames(&relay, before), sent);
             }
         }
     }

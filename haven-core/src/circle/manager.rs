@@ -824,6 +824,13 @@ impl CircleManager {
         Ok(live)
     }
 
+    /// Whether a relay has acknowledged a change of this device's since this
+    /// was last asked ([`crate::relay::runtime_transport::PublishGate::take_change_accepted`]).
+    #[must_use]
+    pub fn take_change_accepted(&self) -> bool {
+        self.host().gate().take_change_accepted()
+    }
+
     /// The session: every hold of the engine, and every snapshot read.
     #[must_use]
     pub fn host(&self) -> &SessionHost {
@@ -6087,9 +6094,11 @@ impl CircleManager {
     /// [`LocationSeal::Deferred`], with nothing sealed and nothing kept.
     ///
     /// `sends_epoch` is the token of the process's [`SendsLatch`], read
-    /// before the caller read whether it may share: a stop that lands while
-    /// the call waits, for the session or for a relay, sends nothing and is
-    /// told as [`LocationSeal::Stopped`].
+    /// before the caller read whether it may share. The whole hold is held to
+    /// it, whatever `mode` allows: a stop that lands before the call, or while
+    /// it waits for the session, sends nothing, a change the circle owes a
+    /// relay included, and is told as [`LocationSeal::Stopped`]; one that
+    /// lands later begins no send after it.
     ///
     /// # Errors
     ///
@@ -6128,7 +6137,11 @@ impl CircleManager {
         .map_err(|_| CircleError::Mls("Failed to encode location".to_owned()))?;
         let mut rx = self
             .host
-            .receive(mode)
+            .receive(BackgroundSends {
+                permitted: mode == DriveMode::Full,
+                window: None,
+                epoch: sends_epoch,
+            })
             .await
             .map_err(|_| CircleError::EngineHeld)?;
         // The relays a circle's routing names are entered in the

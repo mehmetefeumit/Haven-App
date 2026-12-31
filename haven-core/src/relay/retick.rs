@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::nostr::mls::types::{AccountDeviceEffects, GroupId};
 use crate::nostr::mls::{
-    fold_effects, receive_retick_after, still_owes_advance, ChangeNote, Held, Receive,
+    fold_effects, receive_retick_after, still_owes_advance, ChangeNote, Held, HoldGate, Receive,
     ReceiveState, SessionHost,
 };
 use crate::relay::runtime_transport::DriveMode;
@@ -111,7 +111,7 @@ pub fn owe_unfinished(
     state.owe_advance(&pending);
 }
 
-/// A receive plane's hold in `mode`, and what the hold owed before the
+/// A receive plane's hold through `gate`, and what the hold owed before the
 /// plane's own calls (see [`begin_hold`]).
 ///
 /// # Errors
@@ -120,9 +120,9 @@ pub fn owe_unfinished(
 pub async fn plane_hold<'h>(
     host: &'h SessionHost,
     state: &ReceiveState,
-    mode: DriveMode,
+    gate: impl Into<HoldGate> + Send,
 ) -> Result<(Receive<'h>, AccountDeviceEffects), Held> {
-    let mut rx = host.receive(mode).await?;
+    let mut rx = host.receive(gate).await?;
     let owed = begin_hold(&mut rx, host, state).await;
     Ok((rx, owed))
 }

@@ -794,6 +794,7 @@ abstract class RustLibApi extends BaseApi {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<RelayManagerFfi> crateApiRelayManagerFfiNewInstance();
@@ -6638,6 +6639,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -6653,6 +6655,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_list_prim_u_8_loose(identitySecretBytes, serializer);
           sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -6665,7 +6671,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiMaintainRelayListConstMeta,
-        argValues: [that, circle, identitySecretBytes, foreground],
+        argValues: [that, circle, identitySecretBytes, foreground, background],
         apiImpl: this,
       ),
     );
@@ -6674,7 +6680,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiMaintainRelayListConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_maintain_relay_list",
-        argNames: ["that", "circle", "identitySecretBytes", "foreground"],
+        argNames: [
+          "that",
+          "circle",
+          "identitySecretBytes",
+          "foreground",
+          "background",
+        ],
       );
 
   @override
@@ -9267,8 +9279,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   EvolutionOutcomeFfi dco_decode_evolution_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return EvolutionOutcomeFfi(
       status: dco_decode_publish_status_ffi(arr[0]),
       refusal: dco_decode_opt_box_autoadd_refusal_ffi(arr[1]),
@@ -9282,6 +9294,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         arr[8],
       ),
       alreadySo: dco_decode_opt_box_autoadd_bool(arr[9]),
+      changeNewlyAccepted: dco_decode_bool(arr[10]),
     );
   }
 
@@ -9307,8 +9320,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiRelayEvent dco_decode_ffi_relay_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return FfiRelayEvent(
       kind: dco_decode_ffi_relay_event_kind(arr[0]),
       nostrGroupId: dco_decode_opt_list_prim_u_8_strict(arr[1]),
@@ -9321,6 +9334,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[8],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[9]),
     );
   }
 
@@ -9384,8 +9398,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   IngestOutcomeFfi dco_decode_ingest_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return IngestOutcomeFfi(
       verdict: dco_decode_receive_verdict_ffi(arr[0]),
       replayed: dco_decode_list_location_message_result_ffi(arr[1]),
@@ -9395,6 +9409,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[5],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[6]),
     );
   }
 
@@ -9471,14 +9486,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   LeaveOutcomeFfi dco_decode_leave_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return LeaveOutcomeFfi(
       status: dco_decode_leave_status_ffi(arr[0]),
       retryAfterMs: dco_decode_opt_box_autoadd_u_64(arr[1]),
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[2],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[3]),
     );
   }
 
@@ -10355,8 +10371,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ResumeOutcomeFfi dco_decode_resume_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return ResumeOutcomeFfi(
       replayed: dco_decode_list_location_message_result_ffi(arr[0]),
       reinvites: dco_decode_list_reinvite_ffi(arr[1]),
@@ -10368,6 +10384,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[7],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[8]),
     );
   }
 
@@ -10375,8 +10392,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SealOutcomeFfi dco_decode_seal_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return SealOutcomeFfi(
       sealed:
           dco_decode_opt_box_autoadd_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSealedLocationFfi(
@@ -10390,6 +10407,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[6],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[7]),
     );
   }
 
@@ -11484,6 +11502,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
     var var_alreadySo = sse_decode_opt_box_autoadd_bool(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return EvolutionOutcomeFfi(
       status: var_status,
       refusal: var_refusal,
@@ -11495,6 +11514,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       replayed: var_replayed,
       clockRejected: var_clockRejected,
       alreadySo: var_alreadySo,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -11529,6 +11549,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     );
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return FfiRelayEvent(
       kind: var_kind,
       nostrGroupId: var_nostrGroupId,
@@ -11539,6 +11560,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       statusReason: var_statusReason,
       unrecoverableNostrGroupId: var_unrecoverableNostrGroupId,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -11623,6 +11645,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_refusal = sse_decode_opt_box_autoadd_refusal_ffi(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return IngestOutcomeFfi(
       verdict: var_verdict,
       replayed: var_replayed,
@@ -11630,6 +11653,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       errored: var_errored,
       refusal: var_refusal,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -11734,10 +11758,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_retryAfterMs = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return LeaveOutcomeFfi(
       status: var_status,
       retryAfterMs: var_retryAfterMs,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -12984,6 +13010,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_errored = sse_decode_bool(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return ResumeOutcomeFfi(
       replayed: var_replayed,
       reinvites: var_reinvites,
@@ -12993,6 +13020,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       cutShort: var_cutShort,
       errored: var_errored,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -13012,6 +13040,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_errored = sse_decode_bool(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return SealOutcomeFfi(
       sealed: var_sealed,
       heldBy: var_heldBy,
@@ -13020,6 +13049,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       retryAfterMs: var_retryAfterMs,
       errored: var_errored,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -14134,6 +14164,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       serializer,
     );
     sse_encode_opt_box_autoadd_bool(self.alreadySo, serializer);
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14173,6 +14204,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14257,6 +14289,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14338,6 +14371,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -15479,6 +15513,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -15500,6 +15535,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -17067,8 +17103,9 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// own, read after `sends_epoch`
   /// ([`RelayManagerFfi::background_sends_epoch`]). When it is, the burst's
   /// first drive makes what the circles owe in the room the budget leaves;
-  /// when it is not, or an end landed since the token was read, the burst
-  /// begins no change.
+  /// when it is not, the burst begins no change and sends again only one a
+  /// relay was already sent. Once an end has landed since the token was
+  /// read, no hold of the burst sends anything.
   ///
   /// # Errors
   ///
@@ -17678,8 +17715,13 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   Future<void> disconnectRelay({required String url}) => RustLib.instance.api
       .crateApiRelayManagerFfiDisconnectRelay(that: this, url: url);
 
-  /// Ends every background send of the process, in every session: no call
-  /// given a token read before this sends anything after it. For the user's
+  /// Ends the background sends of the process, in every session. No call
+  /// given a token read before this begins a send after it, not even to send
+  /// again a change a relay was already sent. A hold that is running may
+  /// finish the one attempt under way, and still writes a commit it had
+  /// already let go: the engine counts on that commit's answer (Security
+  /// Rule 13). A call that only receives and takes no token may send again a
+  /// change a relay was already sent, and nothing else. For the user's
   /// choice (background sharing turned off, "Not now", coming back to the
   /// app) and for the end of an operating system's window. It waits for
   /// nothing, and counts though no session is open.
@@ -17944,6 +17986,13 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   /// last answers. A foreground request joining a pass that has not begun
   /// still gets its read.
   ///
+  /// Away from the foreground a list is published only while `background`
+  /// allows it, asked before the first relay is and again before each
+  /// publish: permitted, not ended since its token was read, and with a
+  /// send's room left of its window. Otherwise the list answers
+  /// [`RelayListActionFfi::AwaitingForeground`] and the board keeps what it
+  /// has.
+  ///
   /// Returns a presence-only [`RelayListMaintenanceOutcomeFfi`].
   ///
   /// [`build_relay_list_event`]: haven_core::relay::build_relay_list_event
@@ -17952,11 +18001,13 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiRelayManagerFfiMaintainRelayList(
     that: this,
     circle: circle,
     identitySecretBytes: identitySecretBytes,
     foreground: foreground,
+    background: background,
   );
 
   /// Publishes a signed event that is neither a group message nor a gift
@@ -18068,7 +18119,8 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   ///
   /// Best-effort + deadline-bounded, through the single process-global
   /// session (Rule 14). Without `sends.permitted` it begins no change of a
-  /// circle: what was begun is finished. `sends.window_ms` runs from the
+  /// circle: what was begun is finished. Once an end has landed since
+  /// `sends.epoch` was read, it sends nothing. `sends.window_ms` runs from the
   /// call and bounds that hold; a caller in front of its user names
   /// `max_duration_secs`' own length, so the session is free for the user's
   /// next action, and only a caller the operating system leaves unbounded
@@ -18103,7 +18155,8 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   ///
   /// `sends_epoch` is [`Self::background_sends_epoch`], read before the
   /// caller read whether it may share; in the foreground, immediately
-  /// before the call. An end that lands after that read stops the send
+  /// before the call. An end that lands after that read stops the send, and
+  /// with it every change the circle owes a relay
   /// ([`SendHeldFfi::Stopped`]).
   Future<SealOutcomeFfi> sealLocationDriven({
     required CircleManagerFfi circle,

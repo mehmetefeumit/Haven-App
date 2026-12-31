@@ -39,7 +39,7 @@ use crate::relay::cursor::{since_for_stream, SubscribePhase, STREAM_INBOX_1059};
 use crate::relay::fanout::RESUME_BUDGET_MS;
 use crate::relay::negentropy;
 use crate::relay::nip42::Nip42Signer;
-use crate::relay::runtime_transport::FIRST_SEND_ROOM;
+use crate::relay::runtime_transport::{BackgroundSends, FIRST_SEND_ROOM};
 use crate::relay::send_pool::CloseUntil;
 use crate::relay::verified::{identity_client, verified_client, VerifiedOptions};
 use crate::relay::RelayManager;
@@ -1640,7 +1640,7 @@ impl LiveSyncCore {
         // Before any socket or REQ, as a burst open sets it: nothing this start
         // delivers is taken in under another lifecycle.
         if burst {
-            self.enter_burst(BurstKind::Background, ends)?;
+            self.enter_burst(BurstKind::Background, ends, None)?;
         }
         // A follow a kill or an error missed is made before anything is
         // issued, and each listed id is put on every relay it stands on: a
@@ -2694,7 +2694,9 @@ impl LiveSyncCore {
     /// background drive, before any other drive of the burst: what a circle
     /// owes — an eviction, a queued change — goes in the room the budget
     /// leaves for a first send, and none of it is declined first by a drive
-    /// that may only receive.
+    /// that may only receive. Permitted or not, every hold of the burst is
+    /// cut once the latch has moved past `sends_epoch`: it then sends nothing,
+    /// not even again what a relay was already sent.
     ///
     /// # Errors
     ///
@@ -2712,7 +2714,11 @@ impl LiveSyncCore {
             BurstKind::Background,
             INBOX_BURSTS_PER_REQ,
             ends,
-            sends_permitted.then_some(sends_epoch),
+            Some(BackgroundSends {
+                permitted: sends_permitted,
+                window: None,
+                epoch: sends_epoch,
+            }),
         )
         .await
     }
@@ -2792,7 +2798,7 @@ impl LiveSyncCore {
         kind: BurstKind,
         inbox_every: u32,
         ends: Option<BurstEnd>,
-        sends_epoch: Option<u64>,
+        sends: Option<BackgroundSends>,
     ) -> LiveSyncResult<()> {
         // Close the window BEFORE anything that can fail. Everything below —
         // the shutdown checks, and `register_and_subscribe`'s short-circuit on
@@ -2834,8 +2840,10 @@ impl LiveSyncCore {
         // burst's lifecycle is written, so no drive of the burst — the drive
         // task's, a come-back — runs ahead of it and declines what it owes.
         // On the publish pool; this open's sockets are not needed for it.
-        if let Some(epoch) = sends_epoch {
-            self.processor.drive_burst_open(true, epoch, ends).await;
+        if let Some(sends) = sends.filter(|sends| sends.permitted) {
+            self.processor
+                .drive_burst_open(true, sends.epoch, ends)
+                .await;
         }
         let was_paused = self.paused.swap(false, Ordering::AcqRel);
         self.radio_off.store(false, Ordering::Release);
@@ -2848,7 +2856,7 @@ impl LiveSyncCore {
         let issues_inbox = self.issues_inbox(kind, inbox_every);
         // Set before any REQ is issued, so no event this open delivers can be
         // resolved under the previous open's lifecycle.
-        self.enter_burst(kind, ends)?;
+        self.enter_burst(kind, ends, sends.map(|sends| sends.epoch))?;
 
         let active = self.active.read().await.clone();
         if let Some(active) = &active {
@@ -3002,8 +3010,14 @@ impl LiveSyncCore {
     /// written over, and the session read as the foreground's until the
     /// check after the connect wait. The pause is put back here, before a
     /// socket is touched, so with nothing to unwind.
-    fn enter_burst(&self, kind: BurstKind, ends: Option<BurstEnd>) -> LiveSyncResult<()> {
+    fn enter_burst(
+        &self,
+        kind: BurstKind,
+        ends: Option<BurstEnd>,
+        token: Option<u64>,
+    ) -> LiveSyncResult<()> {
         self.processor.set_burst_end(ends);
+        self.processor.set_burst_token(token);
         self.processor
             .set_background_burst(matches!(kind, BurstKind::Background));
         if self.shutdown.load(Ordering::Acquire) {
@@ -10105,7 +10119,7 @@ mod tests {
         for kind in [BurstKind::Foreground, BurstKind::Background] {
             let (core, _dir) = build_core();
             core.paused.store(false, Ordering::Release);
-            core.enter_burst(kind, None)
+            core.enter_burst(kind, None, None)
                 .expect("control: no stop, the open goes on");
             assert_eq!(
                 core.processor.lifecycle() == Lifecycle::Foreground,
@@ -10117,7 +10131,7 @@ mod tests {
             core.shutdown.store(true, Ordering::Release);
             core.processor.leave_foreground();
             assert!(matches!(
-                core.enter_burst(kind, None),
+                core.enter_burst(kind, None, None),
                 Err(LiveSyncError::NoSession)
             ));
             assert_eq!(

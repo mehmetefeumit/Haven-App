@@ -18,7 +18,9 @@ use cgka_traits::{
 use marmot_session::MonotonicClock;
 use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
 
-use super::{CircleSpec, EngineProcessor, EventBus, LiveDriver, LiveSyncCore, StopOutcome};
+use super::{
+    CircleSpec, EngineProcessor, EventBus, LiveDriver, LiveSyncCore, LiveSyncEvent, StopOutcome,
+};
 use crate::circle::{
     CircleConfig, CircleManager, DriveHold, MemberKeyPackage, RelayType, RepairOutcome,
 };
@@ -249,6 +251,7 @@ struct Device {
     more: Vec<Party>,
     manager: Arc<CircleManager>,
     processor: EngineProcessor,
+    bus: EventBus,
     relays: [Watched; 2],
     group: GroupId,
 }
@@ -311,7 +314,8 @@ impl Device {
         let driver = LiveDriver {
             clock: time.clone(),
         };
-        let processor = EngineProcessor::with_driver(Arc::clone(&manager), EventBus::new(), driver);
+        let bus = EventBus::new();
+        let processor = EngineProcessor::with_driver(Arc::clone(&manager), bus.clone(), driver);
         Self {
             time,
             me,
@@ -320,6 +324,7 @@ impl Device {
             more,
             manager,
             processor,
+            bus,
             relays,
             group,
         }
@@ -1804,6 +1809,50 @@ async fn a_circles_wait_after_a_refusal_holds_no_other_circle() {
         device.changes() == before,
         "control: the first circle waits"
     );
+}
+
+/// A live drive whose owed change the relays blame on the clock says so on the
+/// bus, one they refuse otherwise or never answer says nothing, and the one
+/// that sees it taken says that, once.
+#[tokio::test]
+async fn a_live_drive_says_when_a_relay_takes_the_change_it_owed() {
+    let device = Device::new(true).await;
+    device.processor.set_background_burst(false);
+    let mut bus = device.bus.subscribe();
+    let mut heard = || {
+        let mut heard = Vec::new();
+        while let Ok(event) = bus.try_recv() {
+            match event {
+                LiveSyncEvent::ClockRejected { .. } => heard.push("clock"),
+                LiveSyncEvent::ChangeNewlyAccepted => heard.push("taken"),
+                _ => {}
+            }
+        }
+        heard
+    };
+    device.owes_an_eviction().await;
+    let _ = heard();
+
+    for (answer, said) in [
+        (REFUSALS[0], &[][..]),
+        (
+            Answer::Refuses("invalid: event creation date is in the future"),
+            &["clock"][..],
+        ),
+        (Answer::Silent, &[][..]),
+        (Answer::Takes, &["taken"][..]),
+    ] {
+        device.relays_answer(answer);
+        // Past every wait after a refusal.
+        device.time.pass(Duration::from_hours(2));
+        let before = device.changes();
+        device.processor.drive_due().await;
+        assert!(device.changes() != before, "premise: it was offered");
+        assert_eq!(heard(), said);
+    }
+    device.time.pass(Duration::from_hours(2));
+    device.processor.drive_due().await;
+    assert!(heard().is_empty(), "told again with nothing owed");
 }
 
 /// An acknowledgement ends the wait whatever length it had: the next refusal

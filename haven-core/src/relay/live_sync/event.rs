@@ -146,6 +146,11 @@ pub enum LiveSyncEvent {
         /// Which way the relays said the clock is off.
         complaint: crate::relay::clock_skew::DeviceClockComplaint,
     },
+    /// A relay has acknowledged a change of this device's since an outcome or
+    /// this event last said so, and no hold of the live plane's own has a
+    /// refusal over the clock to say instead: what ends an earlier
+    /// [`Self::ClockRejected`].
+    ChangeNewlyAccepted,
 }
 
 impl std::fmt::Debug for LiveSyncEvent {
@@ -178,6 +183,7 @@ impl std::fmt::Debug for LiveSyncEvent {
                 .debug_struct("ClockRejected")
                 .field("complaint", complaint)
                 .finish(),
+            Self::ChangeNewlyAccepted => f.write_str("ChangeNewlyAccepted"),
         }
     }
 }
@@ -232,6 +238,10 @@ mod tests {
         );
         assert!(format!("{group_update:?}").starts_with("GroupUpdate"));
         assert!(format!("{status:?}").contains("Connected"));
+        assert_eq!(
+            format!("{:?}", LiveSyncEvent::ChangeNewlyAccepted),
+            "ChangeNewlyAccepted"
+        );
         crate::assert_debug_redacted!(
             location,
             "LiveSyncEvent",

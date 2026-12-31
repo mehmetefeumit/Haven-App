@@ -436,9 +436,32 @@ fn view_of(
 
 /// How a hold opens the gate.
 #[derive(Clone, Copy)]
-enum Gate {
+pub enum HoldGate {
+    /// In this mode for the whole hold.
     Mode(DriveMode),
+    /// For a call that was given a token: decided at every send, and cut when
+    /// the latch moves past the token.
     Background(BackgroundSends),
+}
+
+impl HoldGate {
+    /// Whether the hold may begin new work whatever happens in it.
+    #[must_use]
+    pub const fn is_full(self) -> bool {
+        matches!(self, Self::Mode(DriveMode::Full))
+    }
+}
+
+impl From<DriveMode> for HoldGate {
+    fn from(mode: DriveMode) -> Self {
+        Self::Mode(mode)
+    }
+}
+
+impl From<BackgroundSends> for HoldGate {
+    fn from(sends: BackgroundSends) -> Self {
+        Self::Background(sends)
+    }
 }
 
 /// Which circles a hold may have changed.
@@ -729,7 +752,7 @@ impl SessionHost {
         self.pass.outrun_for_test();
     }
 
-    /// The lock for a receive plane, the gate set to `mode` before any
+    /// The lock for a receive plane, the gate set to `gate` before any
     /// runtime call of the hold. Before the caller's first call, the hold
     /// asks again for each removal the open found staged with no record
     /// ([`Self::take_asked_again`]).
@@ -737,24 +760,24 @@ impl SessionHost {
     /// # Errors
     ///
     /// [`Held`] while the open's pass over the store is unfinished.
-    pub async fn receive(&self, mode: DriveMode) -> Result<Receive<'_>, Held> {
-        self.receive_with(|| Some(mode)).await
+    pub async fn receive(&self, gate: impl Into<HoldGate> + Send) -> Result<Receive<'_>, Held> {
+        self.receive_with(|| Some(gate)).await
     }
 
-    /// [`Self::receive`] in the mode `mode` answers once the lock is held, so
+    /// [`Self::receive`] with the gate `gate` answers once the lock is held, so
     /// what a caller reads to decide it — a lifecycle a pause may end — is
     /// read after the wait and not before it.
     ///
     /// # Errors
     ///
-    /// [`Held`] when `mode` answers `None`, or as [`Self::receive`].
-    pub async fn receive_with(
+    /// [`Held`] when `gate` answers `None`, or as [`Self::receive`].
+    pub async fn receive_with<G: Into<HoldGate>>(
         &self,
-        mode: impl FnOnce() -> Option<DriveMode> + Send,
+        gate: impl FnOnce() -> Option<G> + Send,
     ) -> Result<Receive<'_>, Held> {
         let rt = runtime_of(self.runtime.lock().await)?;
-        let mode = mode().ok_or(Held)?;
-        let rx = self.hold(rt, Gate::Mode(mode))?;
+        let gate = gate().ok_or(Held)?.into();
+        let rx = self.hold(rt, gate)?;
         Ok(self.asked_again(rx).await)
     }
 
@@ -766,7 +789,7 @@ impl SessionHost {
     /// may ask again for now, or as [`Self::receive`].
     pub fn try_receive(&self, mode: DriveMode) -> Result<Receive<'_>, Held> {
         let rt = runtime_of(self.runtime.try_lock().map_err(|_| Held)?)?;
-        let rx = self.hold(rt, Gate::Mode(mode))?;
+        let rx = self.hold(rt, HoldGate::Mode(mode))?;
         if self.asks_owed.load(Ordering::Acquire)
             && rx
                 .removals_to_ask()
@@ -859,14 +882,14 @@ impl SessionHost {
     fn hold<'a>(
         &'a self,
         rt: MappedMutexGuard<'a, Runtime>,
-        gate: Gate,
+        gate: HoldGate,
     ) -> Result<Receive<'a>, Held> {
         // Before any runtime call of this hold, and with the lock held: the
         // open's pass over the store is finished, or the hold is refused.
         self.pass.finish(&self.store, self.notes.as_ref(), &rt)?;
         match gate {
-            Gate::Mode(mode) => self.gate.set(mode),
-            Gate::Background(sends) => self.gate.set_background(sends),
+            HoldGate::Mode(mode) => self.gate.set(mode),
+            HoldGate::Background(sends) => self.gate.set_background(sends),
         }
         // In every hold, whatever it may send: the sweep sends nothing.
         Ok(Receive {
@@ -1257,7 +1280,7 @@ impl<'a> Locked<'a> {
         };
         let rx = self
             .host
-            .hold(runtime_of(self.rt)?, Gate::Background(sends))?;
+            .hold(runtime_of(self.rt)?, HoldGate::Background(sends))?;
         Ok(Drive(self.host.asked_again(rx).await))
     }
 }

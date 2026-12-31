@@ -3213,7 +3213,9 @@ impl Publishing<'_> {
     ///
     /// Sends ended since `sends_epoch` was read
     /// ([`SendsLatch::end`](super::runtime_transport::SendsLatch::end)) stop
-    /// it twice: before it is encrypted, and before each relay is written to.
+    /// it twice: before it is encrypted, whatever else holds the circle, and
+    /// before each relay is written to. That the advance sends nothing either
+    /// is the hold's: its caller takes it for the same token.
     /// It is [`LocationSeal::Stopped`] only when no relay was: what a relay
     /// may hold is told as the send it was.
     ///
@@ -3252,6 +3254,9 @@ impl Publishing<'_> {
             errored: pass.errored,
             clock_rejected: clock,
         };
+        if self.host.gate().ended_since(sends_epoch) {
+            return Ok(outcome(LocationSeal::Stopped, pass, rx, before.clock));
+        }
         // A move whose note could not be written left its route behind.
         reroute(
             &**rx,
@@ -3272,9 +3277,6 @@ impl Publishing<'_> {
                 rx,
                 before.clock,
             ));
-        }
-        if self.host.gate().ended_since(sends_epoch) {
-            return Ok(outcome(LocationSeal::Stopped, pass, rx, before.clock));
         }
         let sent = send_location_read(rx, self.host, circle, group, payload, sends_epoch).await;
         let (effects, event) = match sent {

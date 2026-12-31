@@ -169,7 +169,7 @@ fn every_arm_of_every_bridged_enum_crosses_as_itself() {
         }
         RelayListActionFfi {
             Suppressed AlreadyCurrent Republished AwaitingResetAcknowledgement
-            NothingConfigured Unacknowledged
+            NothingConfigured Unacknowledged AwaitingForeground
         }
         RelayTypeFfi {
             Inbox Nip65 Profile
