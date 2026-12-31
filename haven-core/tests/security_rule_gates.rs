@@ -1566,7 +1566,12 @@ fn a_fanout_is_the_only_way_a_commit_leaves_the_device() {
     // One client writes an event that has a record; every other write of an
     // event sits behind the refusal of one.
     assert_eq!(
-        (callers("write_event("), callers(".send_event(")),
+        (
+            callers("write_event("),
+            callers("send_event("),
+            callers("send_event_to("),
+            callers("send_msg"),
+        ),
         (
             vec![
                 "haven-core/src/relay/manager.rs: offer_event_to".to_owned(),
@@ -1576,6 +1581,12 @@ fn a_fanout_is_the_only_way_a_commit_leaves_the_device() {
             vec![
                 "haven-core/src/relay/manager.rs: publish_event_background".to_owned(),
                 "haven-core/src/relay/manager.rs: try_publish_once".to_owned(),
+            ],
+            vec![],
+            // A frame of any verb: one `EVENT`, and the `CLOSE` a fetch ends with.
+            vec![
+                "haven-core/src/relay/manager.rs: read_one_relays_answer".to_owned(),
+                "haven-core/src/relay/manager.rs: write_event".to_owned(),
             ],
         ),
         "an event is written to a relay from somewhere new",
@@ -1845,10 +1856,31 @@ fn nothing_shipped_code_sends_goes_out_on_a_connection_that_authenticated() {
         "{ build(None, opts, monitor) }",
         "the client everything is sent on can answer a relay's challenge",
     );
-    assert!(
-        squash(fn_body(&verified, "fn build(").expect("verified.rs: build"))
-            .contains("VerifiedEvents{answers_auth:authenticator.is_some(),}"),
-        "a client built without an authenticator admits an answer to a challenge",
+    assert_body(
+        &verified,
+        "fn build(",
+        "{ let mut builder = Client::builder().admit_policy(VerifiedEvents {
+            answers_auth: authenticator.is_some(), });
+            builder.authenticator = authenticator; builder.monitor = monitor;
+            if let Some(size) = opts.notification_channel_size {
+                builder.notification_channel_size = size; }
+            builder.build() }",
+        "a client answers a challenge its constructor gave it no authenticator for",
+    );
+    // `build` is private to its file; the use in it is `builder.build()`.
+    assert_eq!(
+        callers("build(")
+            .iter()
+            .filter_map(|site| site.strip_prefix("haven-core/src/relay/verified.rs: "))
+            .collect::<Vec<_>>(),
+        ["build", "identity_client", "verified_client"],
+        "{why}",
+    );
+    assert_body(
+        &production("haven-core/src/relay/manager.rs"),
+        "const fn publish_client(",
+        "{ &self.client }",
+        "what is sent on is not the client `verified_client` built",
     );
     // What sends names nothing that could answer.
     for file in [
@@ -3627,8 +3659,11 @@ fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
 /// Pinned: a change is asked for only over a hold that may begin one, by the
 /// one road that keeps what it was asked before it asks; what the engine
 /// answers crosses to the app as a typed outcome that has a `Queued`; a full
-/// hold's resume and the live plane's drive reach a circle with a queue; and
-/// each deletion from the queue comes after the note that tells it.
+/// hold's resume counts a circle with a queue as due, and the live plane's
+/// drive starts from every live circle; and each deletion from the queue comes
+/// after the note that tells it. That the drive then advances each of them is
+/// `live_sync::processor`'s
+/// `a_drive_begins_no_circle_once_its_lifecycle_has_ended_or_its_deadline_has_come`.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn no_product_path_leaves_a_group_change_queued() {
@@ -3812,14 +3847,20 @@ fn no_product_path_leaves_a_group_change_queued() {
     );
 
     // The queue is made by the next full hold: a resume counts a circle that
-    // has one as due, and the live plane's drive and the sweep take every
-    // circle.
+    // has one as due, and the live plane's drive starts from every circle.
     assert!(
         squash(fn_body(&fanout, "pub async fn resume(").expect("resume")).contains(
             "||(gate.mode()==Some(DriveMode::Full)\
              &&d.local(Some(group),|rt|rt.has_queued_outbound_intents(group)).unwrap_or(false));"
         ),
         "a full resume passes over a circle whose change is queued",
+    );
+    let live = production("haven-core/src/relay/live_sync/processor.rs");
+    let drive = squash(fn_body(&live, "async fn drive_circles(").expect("drive_circles"));
+    assert!(
+        drive.contains("letgroups=rx.live_group_ids().unwrap_or_default();")
+            && drive.contains("forgroupingroups{"),
+        "the live plane's drive passes over a circle whose change may be queued",
     );
 
     // Nothing leaves the queue untold.
@@ -4288,8 +4329,13 @@ fn production(path: &str) -> String {
 /// function built for tests alone is left out, and so is the token's own
 /// definition.
 fn callers(token: &str) -> Vec<String> {
+    callers_in(token, shipped_sources())
+}
+
+/// [`callers`] in `sources`, each a [`production_text`] and its name.
+fn callers_in(token: &str, sources: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
-    for (name, source) in shipped_sources() {
+    for (name, source) in sources {
         let lines: Vec<&str> = source.lines().collect();
         for (at, _) in source.match_indices(token) {
             let line = source[..at].matches('\n').count();
@@ -4355,9 +4401,14 @@ fn declares_fn(line: &str) -> Option<&str> {
     (qualifiers && end > 0).then(|| &name[..end])
 }
 
-/// Whether the function declared at `lines[header]`, or the `impl` or module
-/// around it, is built for tests alone: a `#[cfg(test)]` or a
-/// `#[cfg(any(test, …))]` among the attributes directly above it.
+/// Whether the function declared at `lines[header]`, or an `impl`, trait or
+/// module around it, is built for tests alone: `#[cfg(test)]` or the
+/// `test-utils` gate among the attributes directly above it.
+///
+/// Those two conditions and no other: a build with `test-utils` and without
+/// debug assertions does not compile, while code under
+/// `any(test, debug_assertions)` is in every debug build of the app, so it is
+/// read as shipped.
 fn built_for_tests(lines: &[&str], header: usize) -> bool {
     let indent = |line: &str| line.len() - line.trim_start().len();
     let gated = |at: usize| {
@@ -4370,17 +4421,32 @@ fn built_for_tests(lines: &[&str], header: usize) -> bool {
             })
             .any(|line| {
                 let line = line.trim_start();
-                line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(any(test")
+                line.starts_with("#[cfg(test)]")
+                    || line.starts_with("#[cfg(any(test, feature = \"test-utils\"))]")
             })
     };
-    let around = (0..header).rev().find(|i| {
-        let line = lines[*i];
-        indent(line) < indent(lines[header])
-            && (line.trim_start().starts_with("impl")
-                || line.trim_start().starts_with("mod ")
-                || line.trim_start().starts_with("pub mod "))
-    });
-    gated(header) || around.is_some_and(gated)
+    // A block that opened above and has not closed.
+    let around = |at: usize| {
+        let line = lines[at].trim();
+        let opens = ["impl", "trait ", "unsafe impl", "mod "]
+            .iter()
+            .any(|block| unqualified(line).starts_with(block));
+        opens
+            && !line.ends_with([';', '}'])
+            && indent(lines[at]) < indent(lines[header])
+            && !lines[at + 1..header]
+                .iter()
+                .any(|line| indent(line) == indent(lines[at]) && line.trim_start().starts_with('}'))
+    };
+    gated(header) || (0..header).any(|at| around(at) && gated(at))
+}
+
+/// `line` without the visibility it opens with.
+fn unqualified(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((word, rest)) if word.starts_with("pub") => rest,
+        _ => line,
+    }
 }
 
 /// The Rust sources the driver gates read: the core, the bridge, and the
@@ -4498,6 +4564,17 @@ fn production_text(src: &str, name: &str) -> String {
             && trimmed.ends_with('{')
             && module.iter().any(|module| trimmed.starts_with(module))
         {
+            // Its attributes go with it: one left standing would gate whatever
+            // ships directly below the module.
+            let attributes = out
+                .lines()
+                .rev()
+                .take_while(|line| line.trim_start().starts_with("#["));
+            let (lines, length) = attributes.fold((0, 0), |(lines, length), line| {
+                (lines + 1, length + line.len() + 1)
+            });
+            out.truncate(out.len() - length);
+            out.push_str(&"\n".repeat(lines));
             skipped = Some((format!("{}}}", &line[..depth]), depth, index + 1));
             previous_gated = false;
             out.push('\n');
@@ -4540,6 +4617,74 @@ fn the_gate_reader_skips_a_test_module_however_it_is_declared() {
     );
     assert!(!read.contains("hidden"));
     assert!(read.contains("static CLOCK") && read.contains("fn read()"));
+}
+
+/// A caller list that leaves shipped code out says nothing about it, so what
+/// follows a skipped module must be read, whatever the module's shape.
+#[test]
+fn the_gate_reader_counts_shipped_code_directly_below_a_skipped_test_module() {
+    let seen = |above: &str, below: &str| {
+        let source = format!("{above}pub fn shipped() {{\n    act(1);\n}}\n{below}");
+        callers_in(
+            "act(",
+            &[("case".to_owned(), production_text(&source, "case"))],
+        )
+    };
+    let module = "#[cfg(test)]\nmod tests {\n    fn hidden() {\n        act(2);\n    }\n}\n";
+    for above in [
+        module,
+        "#[cfg(test)]\n#[allow(clippy::all)]\nmod tests {\n    fn hidden() {}\n}\n\n",
+        "#[allow(clippy::all)]\n#[cfg(test)]\npub mod tests {\n    fn hidden() {}\n}\n",
+        "#[cfg(any(test, feature = \"test-utils\"))]\n#[cfg(test)]\nmod tests {\n}\n",
+    ] {
+        for below in ["", module] {
+            assert_eq!(
+                seen(above, below),
+                ["case: shipped"],
+                "shipped code below a test module is not read:\n{above}",
+            );
+        }
+    }
+    // Control: a function under the attribute itself is left out.
+    assert_eq!(
+        seen("#[cfg(test)]\n", ""),
+        [] as [&str; 0],
+        "a function built for tests alone is read as shipped",
+    );
+}
+
+/// What is left out of a caller list is what no build of the app holds.
+#[test]
+fn the_gate_reader_leaves_out_only_what_is_built_for_tests_alone() {
+    let seen = |source: &str| {
+        callers_in(
+            "act(",
+            &[("case".to_owned(), production_text(source, "case"))],
+        )
+    };
+    let gated = "#[cfg(any(test, feature = \"test-utils\"))]\n";
+    let method = "    fn run(&self) {\n        act(1);\n    }\n}\n";
+    for source in [
+        format!("{gated}fn run() {{\n    act(1);\n}}\n"),
+        format!("#[cfg(test)]\nimpl Seam {{\n{method}"),
+        format!("{gated}pub trait Seam {{\n{method}"),
+        format!("{gated}pub(crate) mod seam {{\n    fn run() {{\n        act(1);\n    }}\n}}\n"),
+    ] {
+        assert!(seen(&source).is_empty(), "read as shipped:\n{source}");
+    }
+    let closed = "#[cfg(test)]\nimpl Seam {\n    fn seen(&self) {}\n}\n\n";
+    for source in [
+        // In every debug build of the app.
+        "#[cfg(any(test, debug_assertions))]\nfn run() {\n    act(1);\n}\n".to_owned(),
+        "#[cfg(debug_assertions)]\nfn run() {\n    act(1);\n}\n".to_owned(),
+        "#[cfg(any(test, target_os = \"ios\"))]\nfn run() {\n    act(1);\n}\n".to_owned(),
+        // Below a block that has closed.
+        format!("{closed}pub trait Ends {{\n{method}"),
+        format!("{closed}impl Ends {{\n{method}"),
+        format!("#[cfg(test)]\nimpl Seam for Ends {{}}\npub trait Ends {{\n{method}"),
+    ] {
+        assert_eq!(seen(&source), ["case: run"], "not read:\n{source}");
+    }
 }
 
 #[test]
