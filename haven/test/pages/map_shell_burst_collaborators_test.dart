@@ -51,10 +51,28 @@ import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../helpers/direct_statements.dart';
 // ONE method-body detector for `map_shell.dart`, not two. It lives next door
 // because that file's guards needed it first; a second copy here would be a
 // second thing to keep correct about the same source.
 import 'map_shell_location_access_lifecycle_test.dart' show methodBlock;
+
+/// Whether `_onResumed` in [source] always ends the background's sends before
+/// its first `await` and before it takes the publish ticks back.
+bool resumeEndsSends(String source) {
+  final block = methodBlock(
+    source,
+    className: '_MapShellState',
+    method: '_onResumed',
+  );
+  const end = 'ref.read(relayServiceProvider).endBackgroundSends()';
+  if (!directStatements(block).contains(end)) return false;
+  final text = block.toSource();
+  final at = text.indexOf(end);
+  final firstAwait = text.indexOf(RegExp(r'\bawait\b'));
+  return (firstAwait < 0 || at < firstAwait) &&
+      at < text.indexOf('setTickSink(');
+}
 
 /// The named arguments of the one `<name>(...)` invocation or instance
 /// creation inside [source]'s [className].[method], rendered as source.
@@ -691,16 +709,30 @@ class _S {
     test('a resume ends the background sends in its first synchronous run', () {
       // What the flag cannot reach: a background call past its last read of
       // it, waiting for the session.
-      final resume = methodSource(
-        source,
-        className: '_MapShellState',
-        method: '_onResumed',
+      expect(resumeEndsSends(source), isTrue);
+    });
+
+    test('an end a resume may not reach, or reaches late, is refused', () {
+      const end = 'ref.read(relayServiceProvider).endBackgroundSends();';
+      const sink = 's.setTickSink(null);';
+      bool passes(String body) => resumeEndsSends(
+        'class _MapShellState { Future<void> _onResumed() async { $body } }',
       );
-      final end = resume.indexOf('.endBackgroundSends()');
-      expect(end, isNonNegative);
-      final firstAwait = resume.indexOf(RegExp(r'\bawait\b'));
-      if (firstAwait >= 0) expect(end, lessThan(firstAwait));
-      expect(end, lessThan(resume.indexOf('setTickSink(')));
+
+      expect(passes('$end $sink await a();'), isTrue);
+      for (final body in [
+        sink,
+        '$sink $end',
+        'await a(); $end $sink',
+        'final x = await a(); $end $sink',
+        'if (1 > 2) { $end } $sink',
+        'if (1 > 2) $end $sink',
+        'try { a(); } on Object { $end } $sink',
+        'final f = () { $end }; $sink',
+        'if (b) return; $end $sink',
+      ]) {
+        expect(passes(body), isFalse, reason: body);
+      }
     });
 
     test('the remaining collaborators are the real ones', () {

@@ -21,6 +21,8 @@ import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../helpers/direct_statements.dart';
+
 /// Calls that claim no foreground and have nothing to be told: the relay-list
 /// pass sends the account's own lists, which is no circle's traffic, and only
 /// withholds its inbox read.
@@ -142,6 +144,27 @@ Map<String, String> _lib() => {
       file.path: file.readAsStringSync(),
 };
 
+const _registersEnds =
+    'registerIosBackgroundSendsEndHandler('
+    'container.read(relayServiceProvider))';
+
+/// Whether `main()` in [source] always registers iOS's end calls over the
+/// app's own latch, before the wake that can drive in the background.
+bool _mainRegistersEndsFirst(String source) {
+  final unit = parseString(content: source, throwIfDiagnostics: false).unit;
+  final main = unit.declarations.whereType<FunctionDeclaration>().singleWhere(
+    (f) => f.name.lexeme == 'main',
+  );
+  final direct = directStatements(
+    (main.functionExpression.body as BlockFunctionBody).block,
+  );
+  final ends = direct.indexOf(_registersEnds);
+  final wake = direct.indexWhere(
+    (s) => s.startsWith('registerIosBackgroundCatchupHandler('),
+  );
+  return ends >= 0 && ends < wake;
+}
+
 void main() {
   final lib = _lib();
 
@@ -224,17 +247,30 @@ void main() {
   // `ios_background_session_service_test`.
   test("main() hands iOS's end calls the app's own latch, ahead of the "
       'wake that can drive in the background', () {
-    final main = parseString(
-      content: File('lib/main.dart').readAsStringSync(),
-    ).unit.toSource();
-    final registered = main.indexOf(
-      'registerIosBackgroundSendsEndHandler('
-      'container.read(relayServiceProvider))',
-    );
-    expect(registered, isNonNegative);
     expect(
-      registered,
-      lessThan(main.indexOf('registerIosBackgroundCatchupHandler(')),
+      _mainRegistersEndsFirst(File('lib/main.dart').readAsStringSync()),
+      isTrue,
     );
+  });
+
+  test('a registration main() may not reach, or reaches late, is '
+      'refused', () {
+    const wake = 'registerIosBackgroundCatchupHandler(catchupService: c);';
+    bool passes(String body) =>
+        _mainRegistersEndsFirst('void main() async { $body }');
+
+    expect(passes('$_registersEnds; $wake'), isTrue);
+    for (final body in [
+      wake,
+      '$wake $_registersEnds;',
+      'if (1 > 2) { $_registersEnds; $wake }',
+      'if (1 > 2) { $_registersEnds; } $wake',
+      'if (1 > 2) $_registersEnds; $wake',
+      'try { await a(); } on Object { $_registersEnds; } $wake',
+      'final f = () { $_registersEnds; }; $wake',
+      'if (a) return; $_registersEnds; $wake',
+    ]) {
+      expect(passes(body), isFalse, reason: body);
+    }
   });
 }
