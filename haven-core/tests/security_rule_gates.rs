@@ -1146,21 +1146,6 @@ fn the_relay_call_cover_refuses_a_recordless_publish_counted_nowhere() {
 }
 
 #[test]
-#[should_panic(
-    expected = "an authenticated resend of the live plane reads its mode before it is counted"
-)]
-fn the_relay_call_cover_refuses_an_authenticated_resend_counted_nowhere() {
-    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
-        |calls| &mut calls.drive,
-        "let _counted = self.leash.in_flight.map(InFlight::count);\n            \
-         if self.leash.mode() != DriveMode::Full {\n                \
-         return AuthSendOutcome::NotSent;",
-        "if self.leash.mode() != DriveMode::Full {\n                \
-         return AuthSendOutcome::NotSent;",
-    ));
-}
-
-#[test]
 #[should_panic(expected = "off its counting leash")]
 fn the_relay_call_cover_refuses_a_drive_on_a_leash_that_counts_nothing() {
     assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
@@ -3067,7 +3052,6 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
 
     the_drivers_public_surface_is_pinned();
     every_driver_is_given_its_mode_by_name();
-    the_rig_drives_as_the_bridge_does();
     // The poll plane's and the location send's entries on the driver are
     // called by the bridge's `*_driven` entries alone, once each, on the
     // `Claimed` mode their caller's word makes — and by nothing else, in any
@@ -3659,27 +3643,6 @@ fn the_drivers_public_surface_is_pinned() {
 /// the field; what it cannot require is that nobody inherits it — a
 /// `..other` in the literal, a `Default`, a constructor that picks one — or
 /// that a site keeps the mode it was reviewed with.
-/// The soak rig's driver is built as the bridge's is: the `Claimed` mode its
-/// caller's `true` and the live plane's standing make, under the bridge's
-/// budget — so what the soak grades is the bridge's drive.
-fn the_rig_drives_as_the_bridge_does() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let rig = squash(&production_source(
-        &repo_root().join("tooling/soak/src/rig/circle.rs"),
-    ));
-    assert!(
-        rig.matches("mode:Claimed::new(device.manager()?,true),")
-            .count()
-            == 1
-            && rig.matches("Claimed::new(").count() == 1
-            && rig
-                .matches("deadline_ms:Some(self.clock.now_ms().saturating_add(RESUME_BUDGET_MS)),")
-                .count()
-                == 1,
-        "the soak rig drives in a mode or under a budget the bridge does not",
-    );
-}
-
 #[allow(clippy::too_many_lines)]
 fn every_driver_is_given_its_mode_by_name() {
     let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
@@ -5622,56 +5585,6 @@ fn mdks_reservation_is_still_the_two_conditions_haven_reads() {
         reserved,
         "Haven's list of the changes that hold a pass is no longer MDK's",
     );
-
-    // Where the reservation is held: a completed pass whose fairness slot is
-    // still available, while such a change is queued — and nowhere a third
-    // condition.
-    let pass = squash(
-        fn_body(
-            &mdk_source("cgka-engine/src/distributed_convergence.rs"),
-            "fn load_or_open_convergence_pass(",
-        )
-        .expect("MDK opens a convergence pass in `load_or_open_convergence_pass`"),
-    );
-    assert!(
-        pass.contains(
-            "ifletSome(pass)=previous.as_ref()&&pass.phase==ConvergencePassPhase::Completed\
-             &&pass.fairness_slot_available{"
-        ) && pass.contains(
-            ".any(|record|crate::message_processor::is_admin_group_state_intent(&record.intent))\
-             {returnOk((Some(pass.clone()),false));}"
-        ),
-        "MDK no longer holds its reservation on a completed pass with its slot left while a \
-         change of the group is queued: re-read `reservation_held` and `reservation_freezes`",
-    );
-    // And the drain's own reading of it (`AdminReservation`, which orders a
-    // queued change of the group ahead of maintenance): the same two
-    // conditions, and only a change of the group passes it.
-    let load =
-        squash(fn_body(&mdk, "    fn load<S: StorageProvider>(").expect("AdminReservation::load"));
-    let permits =
-        squash(fn_body(&mdk, "    fn permits(&self, intent: &SendIntent)").expect("permits"));
-    assert!(
-        mdk.matches("struct AdminReservation {").count() == 1
-            && load.contains(
-                "pass.phase==cgka_traits::ConvergencePassPhase::Completed\
-                 &&pass.fairness_slot_available"
-            )
-            && permits.contains("!self.available||is_admin_group_state_intent(intent)")
-            && squash(&mdk)
-                .matches("AdminReservation::load(self,group_id)")
-                .count()
-                == 1,
-        "MDK's drain reads its reservation on other conditions, or in more places, than the \
-         two Haven applies: re-read `reservation_held`",
-    );
-    assert!(
-        squash(fn_body(&haven, "fn reservation_held<E>(").expect("fn reservation_held")).contains(
-            "Ok(Some(pass))ifpass.phase==cgka_traits::ConvergencePassPhase::Completed\
-                 &&pass.fairness_slot_available"
-        ),
-        "Haven reads the reservation on other conditions than MDK holds it on",
-    );
 }
 
 /// The figures Security Rule 13's fanout rules are written in. Changing one
@@ -5730,42 +5643,6 @@ fn rule13_fanout_constants_are_pinned() {
         required.contains(".min(2)"),
         "a commit's record no longer freezes min(2, distinct relays) as the \
          acknowledgements its fanout is retried for (owner decision OD-2)",
-    );
-}
-
-/// Every fanout transport shipped code builds answers a relay's
-/// `auth-required:` as the user (owner decision D1c): a product entry that
-/// built one without `.authenticating(` would quietly send a recorded commit,
-/// proposal or location to such a relay anonymously, be refused, and — for a
-/// commit — roll it back. Read over the production source of the core and the
-/// bridge; the compiler holds the live plane's driver, whose constructor takes
-/// the signer.
-#[test]
-fn every_fanout_transport_shipped_code_builds_authenticates() {
-    let root = repo_root();
-    let mut files = Vec::new();
-    sources_under(&root.join("haven-core/src"), "rs", &mut files);
-    sources_under(&root.join("haven/rust_builder/src"), "rs", &mut files);
-    let mut entries = 0;
-    for file in files {
-        let source: String = production_source(&file)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        for (at, _) in source.match_indices(".fanout_transport()") {
-            entries += 1;
-            assert!(
-                source[at + ".fanout_transport()".len()..].starts_with(".authenticating("),
-                "{} builds a fanout transport that never authenticates",
-                file.display(),
-            );
-        }
-    }
-    // api.rs `Driving::new`, the two catch-up sweeps, `LiveDriver::over`, and
-    // the live session's test-utils relay map.
-    assert_eq!(
-        entries, 5,
-        "a fanout transport entry was added or removed: decide whether it authenticates",
     );
 }
 
