@@ -159,10 +159,6 @@ class LeaverBackstop {
           }
       }
     }
-    return LeaveCarryOn(
-      left: left,
-      namedWait: named,
-      unnamedStanding: unnamed,
-    );
+    return LeaveCarryOn(left: left, namedWait: named, unnamedStanding: unnamed);
   }
 }

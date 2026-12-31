@@ -1372,7 +1372,6 @@ class _MapShellState extends ConsumerState<MapShell>
   /// glance after a real gap.
   DateTime? _lastReanchorAt;
 
-
   // ---- Motion-triggered publish state ----
   //
   // Piggybacks on the GPS stream that the map page already consumes
@@ -1474,17 +1473,17 @@ class _MapShellState extends ConsumerState<MapShell>
     // The re-subscriber's running set holds the previous identity's circles:
     // kept across a logout, the next identity's first delta would unsubscribe
     // them on its own session. The next heal installs a fresh one.
-    _identitySub = ref.listenManual<AsyncValue<Identity?>>(
-      identityProvider,
-      (previous, next) {
-        if (MapShell.identityEnded(
-          before: previous?.valueOrNull?.pubkeyHex,
-          after: next.valueOrNull?.pubkeyHex,
-        )) {
-          _forgetLiveSyncInstall();
-        }
-      },
-    );
+    _identitySub = ref.listenManual<AsyncValue<Identity?>>(identityProvider, (
+      previous,
+      next,
+    ) {
+      if (MapShell.identityEnded(
+        before: previous?.valueOrNull?.pubkeyHex,
+        after: next.valueOrNull?.pubkeyHex,
+      )) {
+        _forgetLiveSyncInstall();
+      }
+    });
     // Pre-warm relay service, then fire startup tasks.
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       // Defence in depth: the AppRouter gate should never mount MapShell
@@ -2088,43 +2087,38 @@ class _MapShellState extends ConsumerState<MapShell>
   /// it.
   BackgroundBurstCoordinator _installBurstCoordinator() {
     final scheduler = ref.read(locationPublishSchedulerProvider.notifier);
-    final coordinator =
-        _burstCoordinator ??= BackgroundBurstCoordinator(
-          engine: ref.read(subscriptionServiceProvider),
-          publisher: scheduler,
-          maintenance: ref.read(maintenanceSchedulerProvider.notifier),
-          stagger: ref.read(locationPublishStaggerProvider),
-          shutdownPublishPool: _shutdownPublishPool,
-          // The burst awaits its OWN publishes by structure, but the pool is
-          // not the burst's: the motion trigger, a leave's carry-on or a
-          // drive keeps running while backgrounded on iOS over the same one,
-          // unawaited by the coordinator, and `shutdownPublishPool`
-          // disconnects with no drain. The core forks nothing under it
-          // (`NostrRelayService.inFlightDrives`), but the drive is cut short;
-          // this read lets the teardown wait for every driver entry in
-          // flight. Read off the pool the shutdown closes, so it reads no
-          // provider and holds after an unmount.
-          pendingCommitCritical: () => _publishPool?.inFlightDrives,
-          burstEnabled: () => mounted && ref.read(backgroundSharingProvider),
-          foregrounded: () => _foregroundOwnsEngine,
-          prepareStartIntoBurst: _prepareStartIntoBurst,
-          receiveWithoutSession: liveSyncEnabled
-              ? null
-              : _receiveBeforeBurstSeal,
-          onOpenOutcome: (failures) {
-            if (!mounted) return;
-            MapShell.recordBurstOpenOutcome(
-              ref.read(sharingHealthProvider.notifier),
-              failures,
-            );
-          },
-          onStalled: () {
-            if (!mounted) return;
-            MapShell.recordBurstStalled(
-              ref.read(sharingHealthProvider.notifier),
-            );
-          },
+    final coordinator = _burstCoordinator ??= BackgroundBurstCoordinator(
+      engine: ref.read(subscriptionServiceProvider),
+      publisher: scheduler,
+      maintenance: ref.read(maintenanceSchedulerProvider.notifier),
+      stagger: ref.read(locationPublishStaggerProvider),
+      shutdownPublishPool: _shutdownPublishPool,
+      // The burst awaits its OWN publishes by structure, but the pool is
+      // not the burst's: the motion trigger, a leave's carry-on or a
+      // drive keeps running while backgrounded on iOS over the same one,
+      // unawaited by the coordinator, and `shutdownPublishPool`
+      // disconnects with no drain. The core forks nothing under it
+      // (`NostrRelayService.inFlightDrives`), but the drive is cut short;
+      // this read lets the teardown wait for every driver entry in
+      // flight. Read off the pool the shutdown closes, so it reads no
+      // provider and holds after an unmount.
+      pendingCommitCritical: () => _publishPool?.inFlightDrives,
+      burstEnabled: () => mounted && ref.read(backgroundSharingProvider),
+      foregrounded: () => _foregroundOwnsEngine,
+      prepareStartIntoBurst: _prepareStartIntoBurst,
+      receiveWithoutSession: liveSyncEnabled ? null : _receiveBeforeBurstSeal,
+      onOpenOutcome: (failures) {
+        if (!mounted) return;
+        MapShell.recordBurstOpenOutcome(
+          ref.read(sharingHealthProvider.notifier),
+          failures,
         );
+      },
+      onStalled: () {
+        if (!mounted) return;
+        MapShell.recordBurstStalled(ref.read(sharingHealthProvider.notifier));
+      },
+    );
     _burstScheduler = scheduler;
     // Backgrounded again, whether this built the coordinator or reused it: one
     // instance serves every pause of the mount, so the handback flag has to be

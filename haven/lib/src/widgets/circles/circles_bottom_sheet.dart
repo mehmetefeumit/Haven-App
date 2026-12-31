@@ -1260,15 +1260,11 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
       // Close the details sheet itself — the circle no longer exists — unless
       // clearing the selection already did.
       if (ModalRoute.of(context)?.isCurrent ?? false) sheetNavigator.pop();
-      messenger.showSnackBar(
-        SnackBar(content: Text(l10n.leaveCircleSuccess)),
-      );
+      messenger.showSnackBar(SnackBar(content: Text(l10n.leaveCircleSuccess)));
     } on Object catch (e) {
       debugPrint('[Leave] UI caught failure: ${e.runtimeType}');
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(content: Text(l10n.leaveCircleError)),
-      );
+      messenger.showSnackBar(SnackBar(content: Text(l10n.leaveCircleError)));
     } finally {
       if (mounted) {
         setState(() => _isLeaving = false);
@@ -1444,10 +1440,7 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
             ),
             const SizedBox(height: HavenSpacing.sm),
             if (circle.relays.isEmpty)
-              Text(
-                l10n.circleDetailsNoRelays,
-                style: theme.textTheme.bodySmall,
-              )
+              Text(l10n.circleDetailsNoRelays, style: theme.textTheme.bodySmall)
             else
               // Dense and flush on purpose, and load-bearing: these rows are
               // read-only, so their default 56 dp interactive height and the
@@ -1477,10 +1470,7 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
                             ),
                           ),
                           if (i < circle.relays.length - 1)
-                            const Divider(
-                              height: 1,
-                              indent: HavenSpacing.base,
-                            ),
+                            const Divider(height: 1, indent: HavenSpacing.base),
                         ],
                       ),
                   ],

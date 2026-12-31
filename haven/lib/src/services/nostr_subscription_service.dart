@@ -5,8 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart'
     show kLiveSyncRestartBudget;
-import 'package:haven/src/services/mls_session_handover.dart'
-    show appIsResumed;
+import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/subscription_service.dart';
 
 /// The Rust-backed [SubscriptionService]: builds a [LiveSyncFfi] engine, starts
@@ -183,15 +182,16 @@ class NostrSubscriptionService implements SubscriptionService {
         );
       });
     }
-    return _starting ??= _startEngine(
-      groups: groups,
-      inboxRelays: inboxRelays,
-      burstBudget: burstBudget,
-    ).whenComplete(() {
-      _starting = null;
-      _startAdopted = false;
-      _startEnded = false;
-    });
+    return _starting ??=
+        _startEngine(
+          groups: groups,
+          inboxRelays: inboxRelays,
+          burstBudget: burstBudget,
+        ).whenComplete(() {
+          _starting = null;
+          _startAdopted = false;
+          _startEnded = false;
+        });
   }
 
   /// Whether a stop has ended the start in flight ([_starting]).
@@ -365,9 +365,7 @@ class NostrSubscriptionService implements SubscriptionService {
   void _enqueue(FfiRelayEvent event) {
     final identityEnded = _router.identityEndedSince();
     Future<void> after(Future<void> previous) => previous
-        .then(
-          (_) => _router.handleEvent(event, identityEnded: identityEnded),
-        )
+        .then((_) => _router.handleEvent(event, identityEnded: identityEnded))
         .catchError((Object e) {
           debugPrint('[Subscription] event handler error: ${e.runtimeType}');
         });
@@ -638,9 +636,7 @@ class NostrSubscriptionService implements SubscriptionService {
   }) {
     _stopsAsked++;
     _stoppingByCaller = (_stopping != null && _stoppingByCaller) || byCaller;
-    final stopping = _stopping ??= _stop().whenComplete(
-      () => _stopping = null,
-    );
+    final stopping = _stopping ??= _stop().whenComplete(() => _stopping = null);
     if (givenUp == null) return stopping;
     return Future.any([stopping, givenUp.then((_) => _giveUp(stopping))]);
   }

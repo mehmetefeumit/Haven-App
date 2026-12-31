@@ -827,9 +827,7 @@ class MockCircleService implements CircleService {
     methodCalls.add('reconcileMemberDirectory');
     reconcileMemberDirectoryCallCount++;
     if (shouldThrowOnReconcileMemberDirectory) {
-      throw const CircleServiceException(
-        'Mock reconcileMemberDirectory error',
-      );
+      throw const CircleServiceException('Mock reconcileMemberDirectory error');
     }
     reconcileMemberDirectoryEffect?.call(this);
     return reconcileMemberDirectoryResult;
@@ -1005,7 +1003,6 @@ class MockCircleService implements CircleService {
   /// Whether [updateCircleRelays] should throw an exception.
   bool shouldThrowOnUpdateCircleRelays = false;
 
-
   /// Recorded [repairCircleEpoch] invocations, in order.
   final List<({Circle circle, String selfPubkeyHex})> repairCircleEpochCalls =
       [];
@@ -1022,10 +1019,7 @@ class MockCircleService implements CircleService {
     required String selfPubkeyHex,
   }) async {
     methodCalls.add('repairCircleEpoch');
-    repairCircleEpochCalls.add((
-      circle: circle,
-      selfPubkeyHex: selfPubkeyHex,
-    ));
+    repairCircleEpochCalls.add((circle: circle, selfPubkeyHex: selfPubkeyHex));
     if (repairCircleEpochError != null) throw repairCircleEpochError!;
     return repairCircleEpochResult;
   }

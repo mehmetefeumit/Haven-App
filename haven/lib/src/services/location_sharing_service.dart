@@ -468,8 +468,10 @@ class LocationSharingService {
     try {
       circle = await _circleService.getCircle(mlsGroupId);
     } on Object catch (e) {
-      debugPrint('[LocationService] seal replay: circle lookup failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationService] seal replay: circle lookup failed: '
+        '${e.runtimeType}',
+      );
     }
     if (circle == null) return;
     await _ingestResults(
@@ -1161,9 +1163,7 @@ class LocationSharingService {
         // peer's `SelfRemove` included — is recorded and driven in Rust. One
         // outer event can still hand back SEVERAL results (the engine may
         // release buffered inbound after it), each routed by its own group.
-        final ingested = await _circleService.ingestEvent(
-          eventJson: eventJson,
-        );
+        final ingested = await _circleService.ingestEvent(eventJson: eventJson);
         if (_pauseGeneration != startGen) {
           debugPrint('[LocationService] fetch aborted — paused mid-ingest');
           return const LocationFetchResult(locations: []);
@@ -1182,9 +1182,7 @@ class LocationSharingService {
         final results = ingested.results;
         if (results.isEmpty) {
           decryptNull++;
-          debugPrint(
-            '[LocationService] evt=${_evtHandle(eventId)} → empty',
-          );
+          debugPrint('[LocationService] evt=${_evtHandle(eventId)} → empty');
           continue;
         }
 

@@ -63,12 +63,11 @@ class _RecordingRelay extends MockRelayService {
   /// When set, the relay-list task parks on it.
   Completer<void>? relayListGate;
 
-  KeyPackageMaintenanceOutcome kpResult =
-      const KeyPackageMaintenancePublished(
-        relaysAcked: 2,
-        isFreshSlotMinted: true,
-        respondersProbed: 2,
-      );
+  KeyPackageMaintenanceOutcome kpResult = const KeyPackageMaintenancePublished(
+    relaysAcked: 2,
+    isFreshSlotMinted: true,
+    respondersProbed: 2,
+  );
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
@@ -236,8 +235,7 @@ void main() {
       final binding = TestWidgetsFlutterBinding.ensureInitialized();
 
       tearDown(
-        () =>
-            binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
       );
 
       Future<List<bool>> runIn(AppLifecycleState? state) async {
@@ -331,84 +329,71 @@ void main() {
       expect((result as KeyPackageMaintenancePublished).relaysAcked, 1);
     });
 
-    test(
-      'surfaces a confirmed-healthy tick as healthy',
-      () async {
-        final relay = _RecordingRelay()
-          ..kpResult = const KeyPackageMaintenanceHealthy(
-            canonicalOnRelays: 3,
-            respondersProbed: 2,
-          );
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(
-              _MockIdentityService(identityExists: true),
+    test('surfaces a confirmed-healthy tick as healthy', () async {
+      final relay = _RecordingRelay()
+        ..kpResult = const KeyPackageMaintenanceHealthy(
+          canonicalOnRelays: 3,
+          respondersProbed: 2,
+        );
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            _MockIdentityService(identityExists: true),
+          ),
+          maintenanceServiceProvider.overrideWithValue(
+            MaintenanceService(
+              relayService: relay,
+              circleManagerFactory: () async => _FakeCircleManager(),
+              identitySecretBytes: () async => List.generate(32, (i) => i),
             ),
-            maintenanceServiceProvider.overrideWithValue(
-              MaintenanceService(
-                relayService: relay,
-                circleManagerFactory: () async => _FakeCircleManager(),
-                identitySecretBytes: () async => List.generate(32, (i) => i),
-              ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final result = await container.read(keyPackagePublisherProvider.future);
+
+      expect(result, isA<KeyPackageMaintenanceHealthy>());
+      expect((result as KeyPackageMaintenanceHealthy).canonicalOnRelays, 3);
+    });
+
+    test('a hard orchestration failure is NOT reported as healthy', () async {
+      // The regression this whole change exists for. A circle-manager
+      // factory that throws used to collapse into
+      // `KeyPackageMaintenanceResult.empty()` — action `alreadyHealthy`,
+      // zero counters — which is exactly the value a genuinely-nothing-to-do
+      // tick produced. The provider then reported it as a non-failure.
+      final relay = _RecordingRelay();
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            _MockIdentityService(identityExists: true),
+          ),
+          maintenanceServiceProvider.overrideWithValue(
+            MaintenanceService(
+              relayService: relay,
+              circleManagerFactory: () async =>
+                  throw StateError('circle manager unavailable'),
+              identitySecretBytes: () async => List.generate(32, (i) => i),
             ),
-          ],
-        );
-        addTearDown(container.dispose);
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
 
-        final result = await container.read(
-          keyPackagePublisherProvider.future,
-        );
+      final result = await container.read(keyPackagePublisherProvider.future);
 
-        expect(result, isA<KeyPackageMaintenanceHealthy>());
-        expect(
-          (result as KeyPackageMaintenanceHealthy).canonicalOnRelays,
-          3,
-        );
-      },
-    );
-
-    test(
-      'a hard orchestration failure is NOT reported as healthy',
-      () async {
-        // The regression this whole change exists for. A circle-manager
-        // factory that throws used to collapse into
-        // `KeyPackageMaintenanceResult.empty()` — action `alreadyHealthy`,
-        // zero counters — which is exactly the value a genuinely-nothing-to-do
-        // tick produced. The provider then reported it as a non-failure.
-        final relay = _RecordingRelay();
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(
-              _MockIdentityService(identityExists: true),
-            ),
-            maintenanceServiceProvider.overrideWithValue(
-              MaintenanceService(
-                relayService: relay,
-                circleManagerFactory: () async =>
-                    throw StateError('circle manager unavailable'),
-                identitySecretBytes: () async => List.generate(32, (i) => i),
-              ),
-            ),
-          ],
-        );
-        addTearDown(container.dispose);
-
-        final result = await container.read(
-          keyPackagePublisherProvider.future,
-        );
-
-        expect(
-          result,
-          isNot(isA<KeyPackageMaintenanceHealthy>()),
-          reason: 'a tick that never ran cannot report the account healthy',
-        );
-        expect(result, isA<KeyPackageMaintenanceFailed>());
-        expect(
-          (result as KeyPackageMaintenanceFailed).kind,
-          KeyPackageFailureKind.tickErrored,
-        );
-      },
-    );
+      expect(
+        result,
+        isNot(isA<KeyPackageMaintenanceHealthy>()),
+        reason: 'a tick that never ran cannot report the account healthy',
+      );
+      expect(result, isA<KeyPackageMaintenanceFailed>());
+      expect(
+        (result as KeyPackageMaintenanceFailed).kind,
+        KeyPackageFailureKind.tickErrored,
+      );
+    });
 
     test(
       're-runs when keyPackagePublisherInvalidatorProvider invalidates',
@@ -441,48 +426,50 @@ void main() {
       },
     );
 
-    test('the tick line states magnitudes, never an exact relay tally',
-        () async {
-      // This `debugPrint` is the ONLY report the provider makes of a tick,
-      // and it interpolates the outcome whole — so the outcome's own
-      // `toString()` is a log line, and Rule 15 forbids an exact count of
-      // the account's relays reaching it.
-      final logs = LogCapture.install();
-      final relay = _RecordingRelay()
-        ..kpResult = const KeyPackageMaintenancePublished(
-          relaysAcked: 7,
-          isFreshSlotMinted: true,
-          respondersProbed: 7,
-          relayErrors: 7,
-        );
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(
-            _MockIdentityService(identityExists: true),
-          ),
-          maintenanceServiceProvider.overrideWithValue(
-            MaintenanceService(
-              relayService: relay,
-              circleManagerFactory: () async => _FakeCircleManager(),
-              identitySecretBytes: () async => List.generate(32, (i) => i),
+    test(
+      'the tick line states magnitudes, never an exact relay tally',
+      () async {
+        // This `debugPrint` is the ONLY report the provider makes of a tick,
+        // and it interpolates the outcome whole — so the outcome's own
+        // `toString()` is a log line, and Rule 15 forbids an exact count of
+        // the account's relays reaching it.
+        final logs = LogCapture.install();
+        final relay = _RecordingRelay()
+          ..kpResult = const KeyPackageMaintenancePublished(
+            relaysAcked: 7,
+            isFreshSlotMinted: true,
+            respondersProbed: 7,
+            relayErrors: 7,
+          );
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(identityExists: true),
             ),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
+            maintenanceServiceProvider.overrideWithValue(
+              MaintenanceService(
+                relayService: relay,
+                circleManagerFactory: () async => _FakeCircleManager(),
+                identitySecretBytes: () async => List.generate(32, (i) => i),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await container.read(keyPackagePublisherProvider.future);
+        await container.read(keyPackagePublisherProvider.future);
 
-      logs
-        ..assertContains('[KeyPackage] maintain tick: ')
-        ..assertContains('acked: 5+')
-        ..assertContains('responders: 5+')
-        ..assertContains('relayErrors: 5+');
-      expect(
-        logs.joined,
-        isNot(contains('7')),
-        reason: 'seven acking relays must reach the log as a magnitude only',
-      );
-    });
+        logs
+          ..assertContains('[KeyPackage] maintain tick: ')
+          ..assertContains('acked: 5+')
+          ..assertContains('responders: 5+')
+          ..assertContains('relayErrors: 5+');
+        expect(
+          logs.joined,
+          isNot(contains('7')),
+          reason: 'seven acking relays must reach the log as a magnitude only',
+        );
+      },
+    );
   });
 }

@@ -50,7 +50,8 @@ void main() {
       expect(
         {for (final site in sites.values) site.key: site.count},
         _allowedSites,
-        reason: 'a timer was added, moved or multiplied: review whether it '
+        reason:
+            'a timer was added, moved or multiplied: review whether it '
             'may run, and list it here',
       );
       expect(
@@ -71,7 +72,8 @@ void main() {
             if (site.reachesEngine) site.key,
         }.difference(_engineWakes),
         isEmpty,
-        reason: 'engine deadlines are served inside the existing wakes; a '
+        reason:
+            'engine deadlines are served inside the existing wakes; a '
             'timer that reaches engine work is a wake, and a new one must be '
             'a decision',
       );

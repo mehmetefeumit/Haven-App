@@ -622,8 +622,10 @@ class NostrCircleService implements CircleService {
     final ForceReleaseOutcomeFfi outcome;
     try {
       outcome = await forceRelease();
-      debugPrint('[CircleService] orphaned live session released: '
-          '${outcome.name}');
+      debugPrint(
+        '[CircleService] orphaned live session released: '
+        '${outcome.name}',
+      );
     } on Object catch (e) {
       debugPrint('[CircleService] force release failed: ${e.runtimeType}');
       return false;
@@ -1405,10 +1407,9 @@ class NostrCircleService implements CircleService {
   Future<LocationPublishFfi> publishSealedLocation(LocationSealed seal) async {
     final manager = await _ensureInitialized();
     try {
-      return await _driver('Failed to publish location').publishLocation(
-        circle: manager,
-        sealed: seal.sealed,
-      );
+      return await _driver(
+        'Failed to publish location',
+      ).publishLocation(circle: manager, sealed: seal.sealed);
     } on CircleServiceException {
       rethrow;
     } on Object catch (e) {
@@ -1433,10 +1434,8 @@ class NostrCircleService implements CircleService {
     return switch (kind) {
       LocationMessageResultKindFfi.location => LocationEventKind.location,
       LocationMessageResultKindFfi.joined => LocationEventKind.joined,
-      LocationMessageResultKindFfi.groupUpdate =>
-        LocationEventKind.groupUpdate,
-      LocationMessageResultKindFfi.invalidated =>
-        LocationEventKind.invalidated,
+      LocationMessageResultKindFfi.groupUpdate => LocationEventKind.groupUpdate,
+      LocationMessageResultKindFfi.invalidated => LocationEventKind.invalidated,
       LocationMessageResultKindFfi.unrecoverable =>
         LocationEventKind.unrecoverable,
     };

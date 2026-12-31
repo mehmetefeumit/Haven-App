@@ -41,7 +41,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
-import 'package:haven/src/utils/log_alias.dart' show LogAliasClass, logAliasHandle;
+import 'package:haven/src/utils/log_alias.dart'
+    show LogAliasClass, logAliasHandle;
 import 'package:integration_test/integration_test.dart';
 
 import 'e2e/_lib/circle_creation.dart';
@@ -58,8 +59,10 @@ import 'e2e/_lib/throw_time_error_capture.dart';
 // ---------------------------------------------------------------------------
 
 /// The harness's own publishes on either relay: not the product's traffic.
-Set<String> _harnessIds(TestRelay a, TestRelay b) =>
-    <String>{...a.publishedIds, ...b.publishedIds};
+Set<String> _harnessIds(TestRelay a, TestRelay b) => <String>{
+  ...a.publishedIds,
+  ...b.publishedIds,
+};
 
 /// Convenience hex encoder — mirrors the one in test_user.dart.
 String _hex(List<int> bytes) =>
@@ -88,9 +91,9 @@ const Duration _reSendWait = Duration(seconds: 120);
 Future<bool> _relayAnswers(String url) async {
   TestRelay? probe;
   try {
-    probe = await TestRelay.connect(url: url).timeout(
-      const Duration(seconds: 5),
-    );
+    probe = await TestRelay.connect(
+      url: url,
+    ).timeout(const Duration(seconds: 5));
     return true;
   } on Object catch (_) {
     return false;
@@ -229,9 +232,7 @@ void main() {
       final r1Before = await storeIds(r1);
       final r2Before = await storeIds(r2);
 
-      final dataDir = await Directory.systemTemp.createTemp(
-        'haven_relay_kp1_',
-      );
+      final dataDir = await Directory.systemTemp.createTemp('haven_relay_kp1_');
       try {
         final secretBytes = await alice.getSecretBytes();
         final manager = await CircleManagerFfi.newInstance(
@@ -496,825 +497,804 @@ void main() {
   // =========================================================================
   // FFI-INBOX-1 — custom Inbox relay R2 receives kind 10050
   // =========================================================================
-  testWidgets(
-    'FFI-INBOX-1: custom Inbox relay R2 receives kind 10050',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      try {
-        await initKeyringStore();
-      } on Object catch (e) {
-        markTestSkipped(
-          'Keyring unavailable on this runner (${e.runtimeType}); '
-          'skipping FFI-INBOX-1.',
-        );
-        return;
-      }
-      final r1Before = await storeIds(r1);
-      final r2Before = await storeIds(r2);
-
-      final dataDir = await Directory.systemTemp.createTemp(
-        'haven_relay_inbox1_',
+  testWidgets('FFI-INBOX-1: custom Inbox relay R2 receives kind 10050', (
+    tester,
+  ) async {
+    installThrowTimeErrorLogging();
+    try {
+      await initKeyringStore();
+    } on Object catch (e) {
+      markTestSkipped(
+        'Keyring unavailable on this runner (${e.runtimeType}); '
+        'skipping FFI-INBOX-1.',
       );
+      return;
+    }
+    final r1Before = await storeIds(r1);
+    final r2Before = await storeIds(r2);
+
+    final dataDir = await Directory.systemTemp.createTemp(
+      'haven_relay_inbox1_',
+    );
+    try {
+      final secretBytes = await alice.getSecretBytes();
+      final manager = await CircleManagerFfi.newInstance(
+        dataDir: dataDir.path,
+        identitySecretBytes: secretBytes,
+      );
+      await manager.seedRelayDefaultsIfUnseeded();
+
       try {
-        final secretBytes = await alice.getSecretBytes();
-        final manager = await CircleManagerFfi.newInstance(
-          dataDir: dataDir.path,
-          identitySecretBytes: secretBytes,
+        await manager.setPublishRelayList(
+          relayType: RelayTypeFfi.inbox,
+          value: true,
         );
-        await manager.seedRelayDefaultsIfUnseeded();
 
-        try {
-          await manager.setPublishRelayList(
-            relayType: RelayTypeFfi.inbox,
-            value: true,
-          );
+        await manager.addUserRelay(
+          url: secondStrfryUrl,
+          relayType: RelayTypeFfi.inbox,
+        );
 
-          await manager.addUserRelay(
-            url: secondStrfryUrl,
-            relayType: RelayTypeFfi.inbox,
-          );
+        final built = await manager.buildRelayListPublish(
+          identitySecretBytes: secretBytes,
+          relayType: RelayTypeFfi.inbox,
+        );
 
-          final built = await manager.buildRelayListPublish(
-            identitySecretBytes: secretBytes,
-            relayType: RelayTypeFfi.inbox,
-          );
+        // ORACLE: kind must be 10050 for inbox category.
+        // If 10051 is returned, the category→kind mapping is wrong in
+        // Rust; clients querying kind 10050 for inbox relay discovery
+        // would not find this user's event.
+        expect(
+          built.kind,
+          equals(10050),
+          reason:
+              'buildRelayListPublish for RelayTypeFfi.inbox must produce '
+              'kind 10050 (NIP-17 inbox relay list).  Got ${built.kind}.',
+        );
+        expect(
+          built.suppressed,
+          isFalse,
+          reason:
+              'Inbox relay list publish must not be suppressed — toggle '
+              'was explicitly enabled.',
+        );
+        expect(
+          built.targets,
+          contains(secondStrfryUrl),
+          reason: 'built.targets must contain R2 after addUserRelay(inbox).',
+        );
 
-          // ORACLE: kind must be 10050 for inbox category.
-          // If 10051 is returned, the category→kind mapping is wrong in
-          // Rust; clients querying kind 10050 for inbox relay discovery
-          // would not find this user's event.
-          expect(
-            built.kind,
-            equals(10050),
-            reason:
-                'buildRelayListPublish for RelayTypeFfi.inbox must produce '
-                'kind 10050 (NIP-17 inbox relay list).  Got ${built.kind}.',
-          );
-          expect(
-            built.suppressed,
-            isFalse,
-            reason:
-                'Inbox relay list publish must not be suppressed — toggle '
-                'was explicitly enabled.',
-          );
-          expect(
-            built.targets,
-            contains(secondStrfryUrl),
-            reason: 'built.targets must contain R2 after addUserRelay(inbox).',
-          );
+        final r2Inbox10050Future = r2.firstWhere(
+          filter: <String, dynamic>{
+            'kinds': <int>[10050],
+            'authors': <String>[alice.pubkeyHex],
+          },
+          timeout: const Duration(seconds: 40),
+        );
 
-          final r2Inbox10050Future = r2.firstWhere(
-            filter: <String, dynamic>{
-              'kinds': <int>[10050],
-              'authors': <String>[alice.pubkeyHex],
-            },
-            timeout: const Duration(seconds: 40),
-          );
+        final relayMgr = await RelayManagerFfi.newInstance();
+        await relayMgr.publishEvent(
+          eventJson: built.eventJson!,
+          relays: built.targets,
+        );
 
-          final relayMgr = await RelayManagerFfi.newInstance();
-          await relayMgr.publishEvent(
-            eventJson: built.eventJson!,
-            relays: built.targets,
-          );
+        final inbox10050OnR2 = await r2Inbox10050Future;
 
-          final inbox10050OnR2 = await r2Inbox10050Future;
-
-          // ORACLE: singular `relay` tags (not `r`).
-          final listTags = inbox10050OnR2.tags;
-          final relayTagsOnList = listTags
-              .where((t) => t.isNotEmpty && t.first == 'relay')
-              .toList();
-          expect(
-            relayTagsOnList,
-            isNotEmpty,
-            reason:
-                "kind 10050 must carry 'relay' tags per NIP-17.",
-          );
-          final r2InboxTag = relayTagsOnList
-              .where((t) => t.length >= 2 && t[1] == secondStrfryUrl)
-              .firstOrNull;
-          expect(
-            r2InboxTag,
-            isNotNull,
-            reason:
-                "kind 10050 must carry a ['relay', …] tag naming "
-                '${logAliasHandle(LogAliasClass.relay, secondStrfryUrl)}.',
-          );
-          final rTags = listTags
-              .where((t) => t.isNotEmpty && t.first == 'r')
-              .toList();
-          expect(
-            rTags,
-            isEmpty,
-            reason:
-                "kind 10050 must NOT carry 'r' tags (NIP-65 confusion guard).",
-          );
-          debugPrint(
-            '[FFI-INBOX-1] PASS: 10050 on R2 id='
-            '${logAliasHandle(LogAliasClass.event, inbox10050OnR2.id)}',
-          );
-          await assertStoreWithinRoles(
-            r2,
-            check: 'FFI-INBOX-1 R2',
-            roles: const <String>{'inbox'},
-            before: r2Before,
-            harnessIds: _harnessIds(r1, r2),
-          );
-          await assertStoreLacksKinds(
-            r1,
-            check: 'FFI-INBOX-1 R1',
-            kinds: const <int>{0},
-            before: r1Before,
-            harnessIds: _harnessIds(r1, r2),
-          );
-        } finally {
-          for (var i = 0; i < secretBytes.length; i++) {
-            secretBytes[i] = 0;
-          }
-        }
+        // ORACLE: singular `relay` tags (not `r`).
+        final listTags = inbox10050OnR2.tags;
+        final relayTagsOnList = listTags
+            .where((t) => t.isNotEmpty && t.first == 'relay')
+            .toList();
+        expect(
+          relayTagsOnList,
+          isNotEmpty,
+          reason: "kind 10050 must carry 'relay' tags per NIP-17.",
+        );
+        final r2InboxTag = relayTagsOnList
+            .where((t) => t.length >= 2 && t[1] == secondStrfryUrl)
+            .firstOrNull;
+        expect(
+          r2InboxTag,
+          isNotNull,
+          reason:
+              "kind 10050 must carry a ['relay', …] tag naming "
+              '${logAliasHandle(LogAliasClass.relay, secondStrfryUrl)}.',
+        );
+        final rTags = listTags
+            .where((t) => t.isNotEmpty && t.first == 'r')
+            .toList();
+        expect(
+          rTags,
+          isEmpty,
+          reason:
+              "kind 10050 must NOT carry 'r' tags (NIP-65 confusion guard).",
+        );
+        debugPrint(
+          '[FFI-INBOX-1] PASS: 10050 on R2 id='
+          '${logAliasHandle(LogAliasClass.event, inbox10050OnR2.id)}',
+        );
+        await assertStoreWithinRoles(
+          r2,
+          check: 'FFI-INBOX-1 R2',
+          roles: const <String>{'inbox'},
+          before: r2Before,
+          harnessIds: _harnessIds(r1, r2),
+        );
+        await assertStoreLacksKinds(
+          r1,
+          check: 'FFI-INBOX-1 R1',
+          kinds: const <int>{0},
+          before: r1Before,
+          harnessIds: _harnessIds(r1, r2),
+        );
       } finally {
-        try {
-          await dataDir.delete(recursive: true);
-        } on Object catch (_) {}
+        for (var i = 0; i < secretBytes.length; i++) {
+          secretBytes[i] = 0;
+        }
       }
-    },
-    timeout: const Timeout(Duration(minutes: 3)),
-  );
+    } finally {
+      try {
+        await dataDir.delete(recursive: true);
+      } on Object catch (_) {}
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
 
   // =========================================================================
   // FFI-445-POS — per-circle 445 lands on BOTH relays when the circle was
   // created with explicit relays [R1, R2]
   // =========================================================================
-  testWidgets(
-    'FFI-445-POS: kind 445 lands on both R1 and R2 when circle created '
-    'with explicit relays [R1, R2]',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      try {
-        await initKeyringStore();
-      } on Object catch (e) {
-        markTestSkipped(
-          'Keyring unavailable on this runner (${e.runtimeType}); '
-          'skipping FFI-445-POS.',
-        );
-        return;
-      }
-      final r1Before = await storeIds(r1);
-      final r2Before = await storeIds(r2);
-
-      final aliceDir = await Directory.systemTemp.createTemp(
-        'haven_relay_445pos_alice_',
+  testWidgets('FFI-445-POS: kind 445 lands on both R1 and R2 when circle created '
+      'with explicit relays [R1, R2]', (tester) async {
+    installThrowTimeErrorLogging();
+    try {
+      await initKeyringStore();
+    } on Object catch (e) {
+      markTestSkipped(
+        'Keyring unavailable on this runner (${e.runtimeType}); '
+        'skipping FFI-445-POS.',
       );
-      try {
-        final secretBytes = await alice.getSecretBytes();
-        final aliceManager = await CircleManagerFfi.newInstance(
-          dataDir: aliceDir.path,
-          identitySecretBytes: secretBytes,
-        );
+      return;
+    }
+    final r1Before = await storeIds(r1);
+    final r2Before = await storeIds(r2);
 
+    final aliceDir = await Directory.systemTemp.createTemp(
+      'haven_relay_445pos_alice_',
+    );
+    try {
+      final secretBytes = await alice.getSecretBytes();
+      final aliceManager = await CircleManagerFfi.newInstance(
+        dataDir: aliceDir.path,
+        identitySecretBytes: secretBytes,
+      );
+
+      try {
+        // Bob is a SyntheticUser bootstrapped on R1 — this already
+        // publishes his KeyPackage via `maintainKeyPackage` during
+        // bootstrap (Dark Matter's ONE publish path), so Alice can
+        // fetch it from R1 below without needing to sign it herself.
+        final bob = await SyntheticUser.bob(r1);
         try {
-          // Bob is a SyntheticUser bootstrapped on R1 — this already
-          // publishes his KeyPackage via `maintainKeyPackage` during
-          // bootstrap (Dark Matter's ONE publish path), so Alice can
-          // fetch it from R1 below without needing to sign it herself.
-          final bob = await SyntheticUser.bob(r1);
+          final relayMgrForKp = await RelayManagerFfi.newInstance();
+          final bobKpJson = (await relayMgrForKp.fetchMemberKeypackage(
+            pubkey: bob.pubkeyHex,
+            circle: aliceManager,
+          )).member?.keyPackageJson;
+          expect(
+            bobKpJson,
+            isNotNull,
+            reason: 'Bob must have a discoverable KeyPackage on R1',
+          );
+
           try {
-            final relayMgrForKp = await RelayManagerFfi.newInstance();
-            final bobKpJson = (await relayMgrForKp.fetchMemberKeypackage(
-              pubkey: bob.pubkeyHex,
-              circle: aliceManager,
-            )).member?.keyPackageJson;
-            expect(
-              bobKpJson,
-              isNotNull,
-              reason: 'Bob must have a discoverable KeyPackage on R1',
+            // Alice creates the circle with BOTH relays explicitly.
+            // This snapshot is stored in the circle row and later
+            // returned as circle.relays.
+            final circleRelays = <String>[defaultStrfryUrl, secondStrfryUrl];
+            final creation = await createCircleDelivered(
+              manager: aliceManager,
+              relayManager: relayMgrForKp,
+              identitySecretBytes: secretBytes,
+              members: [
+                MemberKeyPackageFfi(
+                  keyPackageJson: bobKpJson!,
+                  authorNpub: bob.npub,
+                  inboxRelays: <String>[defaultStrfryUrl],
+                  nip65Relays: <String>[defaultStrfryUrl],
+                  nip65WriteRelays: <String>[defaultStrfryUrl],
+                ),
+              ],
+              name: 'Dual-Relay Circle',
+              circleType: 'location_sharing',
+              relays: circleRelays,
             );
 
-            try {
-              // Alice creates the circle with BOTH relays explicitly.
-              // This snapshot is stored in the circle row and later
-              // returned as circle.relays.
-              final circleRelays = <String>[
-                defaultStrfryUrl,
-                secondStrfryUrl,
-              ];
-              final creation = await createCircleDelivered(
-                manager: aliceManager,
-                relayManager: relayMgrForKp,
-                identitySecretBytes: secretBytes,
-                members: [
-                  MemberKeyPackageFfi(
-                    keyPackageJson: bobKpJson!,
-                    authorNpub: bob.npub,
-                    inboxRelays: <String>[defaultStrfryUrl],
-                    nip65Relays: <String>[defaultStrfryUrl],
-                    nip65WriteRelays: <String>[defaultStrfryUrl],
-                  ),
-                ],
-                name: 'Dual-Relay Circle',
-                circleType: 'location_sharing',
-                relays: circleRelays,
-              );
+            // ORACLE: the stored circle.relays must exactly match the
+            // explicit list.  If createCircle ignores the caller's relay
+            // argument and falls back to defaults, R2 would be absent and
+            // every 445 would miss R2 — breaking location sharing for any
+            // member who is exclusively on R2.
+            final storedRelays = creation.circle.relays;
+            expect(
+              storedRelays,
+              contains(defaultStrfryUrl),
+              reason: 'circle.relays must contain R1 as requested at creation.',
+            );
+            expect(
+              storedRelays,
+              contains(secondStrfryUrl),
+              reason:
+                  'circle.relays must contain R2 as requested at creation — '
+                  'the relay snapshot was not honored.',
+            );
 
-              // ORACLE: the stored circle.relays must exactly match the
-              // explicit list.  If createCircle ignores the caller's relay
-              // argument and falls back to defaults, R2 would be absent and
-              // every 445 would miss R2 — breaking location sharing for any
-              // member who is exclusively on R2.
-              final storedRelays = creation.circle.relays;
-              expect(
-                storedRelays,
-                contains(defaultStrfryUrl),
-                reason:
-                    'circle.relays must contain R1 as requested at creation.',
-              );
-              expect(
-                storedRelays,
-                contains(secondStrfryUrl),
-                reason:
-                    'circle.relays must contain R2 as requested at creation — '
-                    'the relay snapshot was not honored.',
-              );
+            // Compute the nostrGroupId hex used in h-tags.
+            final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
+            // ORACLE: nostrGroupIdHex must be exactly 64 lowercase hex
+            // chars (32 bytes * 2).  An incorrect length would produce
+            // malformed h-tags, breaking relay routing for all members.
+            expect(
+              _is64LowerHex(nostrGroupIdHex),
+              isTrue,
+              reason:
+                  'nostrGroupId hex must be 64 lowercase hex chars '
+                  '(32 bytes). Got '
+                  '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}, '
+                  'which does not have that shape.',
+            );
 
-              // Compute the nostrGroupId hex used in h-tags.
-              final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
-              // ORACLE: nostrGroupIdHex must be exactly 64 lowercase hex
-              // chars (32 bytes * 2).  An incorrect length would produce
-              // malformed h-tags, breaking relay routing for all members.
-              expect(
-                _is64LowerHex(nostrGroupIdHex),
-                isTrue,
-                reason:
-                    'nostrGroupId hex must be 64 lowercase hex chars '
-                    '(32 bytes). Got '
-                    '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}, '
-                    'which does not have that shape.',
-              );
+            // Confirm the real MLS group ID differs from nostrGroupId.
+            // The mlsGroupId is the internal MDK identifier and must
+            // NEVER appear in Nostr events (MIP-00 Rule 4).
+            final mlsGroupIdHex = _hex(creation.circle.mlsGroupId);
+            expect(
+              mlsGroupIdHex,
+              isNot(equals(nostrGroupIdHex)),
+              reason:
+                  'mlsGroupId and nostrGroupId must differ: nostrGroupId '
+                  'is the public Nostr routing id (h-tag value), while '
+                  'mlsGroupId is the private internal identifier that must '
+                  'never appear on the wire (MIP-00 Rule 4).',
+            );
 
-              // Confirm the real MLS group ID differs from nostrGroupId.
-              // The mlsGroupId is the internal MDK identifier and must
-              // NEVER appear in Nostr events (MIP-00 Rule 4).
-              final mlsGroupIdHex = _hex(creation.circle.mlsGroupId);
-              expect(
-                mlsGroupIdHex,
-                isNot(equals(nostrGroupIdHex)),
-                reason:
-                    'mlsGroupId and nostrGroupId must differ: nostrGroupId '
-                    'is the public Nostr routing id (h-tag value), while '
-                    'mlsGroupId is the private internal identifier that must '
-                    'never appear on the wire (MIP-00 Rule 4).',
-              );
+            // Register observers on BOTH relays BEFORE publishing the 445.
+            final r1445Future = r1.firstWhere(
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+              },
+              timeout: const Duration(seconds: 40),
+            );
+            final r2445Future = r2.firstWhere(
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+              },
+              timeout: const Duration(seconds: 40),
+            );
 
-              // Register observers on BOTH relays BEFORE publishing the 445.
-              final r1445Future = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 40),
-              );
-              final r2445Future = r2.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 40),
-              );
+            // Seal a location and send it through the driver, which picks
+            // the relays the circle's routing names.
+            await publishLocationForTest(
+              relay: await RelayManagerFfi.newInstance(),
+              circle: aliceManager,
+              mlsGroupId: creation.circle.mlsGroupId,
+              latitude: 51.5,
+              longitude: -0.1,
+            );
 
-              // Seal a location and send it through the driver, which picks
-              // the relays the circle's routing names.
-              await publishLocationForTest(
-                relay: await RelayManagerFfi.newInstance(),
-                circle: aliceManager,
-                mlsGroupId: creation.circle.mlsGroupId,
-                latitude: 51.5,
-                longitude: -0.1,
-              );
+            // Await both relay observations.
+            final ev445OnR1 = await r1445Future;
+            final ev445OnR2 = await r2445Future;
 
-              // Await both relay observations.
-              final ev445OnR1 = await r1445Future;
-              final ev445OnR2 = await r2445Future;
+            // ORACLE: ephemeral-key invariant — the kind 445 event's
+            // author pubkey must differ from Alice's identity pubkey.
+            // Per MIP-02, each group message uses a fresh ephemeral keypair
+            // so the sender cannot be identified by pubkey on the relay.
+            expect(
+              ev445OnR1.pubkey.toLowerCase(),
+              isNot(equals(alice.pubkeyHex.toLowerCase())),
+              reason:
+                  'Ephemeral-key invariant violated: kind 445 pubkey must '
+                  "differ from the sender's identity pubkey. If they match "
+                  'the sender is linkable by pubkey on the relay, breaking '
+                  'MIP-02 sender privacy.',
+            );
+            expect(
+              ev445OnR2.pubkey.toLowerCase(),
+              isNot(equals(alice.pubkeyHex.toLowerCase())),
+              reason: 'Same ephemeral-key invariant on R2.',
+            );
 
-              // ORACLE: ephemeral-key invariant — the kind 445 event's
-              // author pubkey must differ from Alice's identity pubkey.
-              // Per MIP-02, each group message uses a fresh ephemeral keypair
-              // so the sender cannot be identified by pubkey on the relay.
-              expect(
-                ev445OnR1.pubkey.toLowerCase(),
-                isNot(equals(alice.pubkeyHex.toLowerCase())),
-                reason:
-                    'Ephemeral-key invariant violated: kind 445 pubkey must '
-                    "differ from the sender's identity pubkey. If they match "
-                    'the sender is linkable by pubkey on the relay, breaking '
-                    'MIP-02 sender privacy.',
-              );
-              expect(
-                ev445OnR2.pubkey.toLowerCase(),
-                isNot(equals(alice.pubkeyHex.toLowerCase())),
-                reason:
-                    'Same ephemeral-key invariant on R2.',
-              );
-
-              // ORACLE: h-tag value must be nostrGroupIdHex, not the real
-              // mlsGroupId.  If the Rust layer accidentally uses the internal
-              // MDK group id as the h-tag value, the real group identifier is
-              // published to the relay, violating MIP-00 Rule 4 (group id
-              // privacy).
-              bool hasCorrectHTag(List<List<String>> tags) {
-                final hTag = tags
-                    .where((t) => t.isNotEmpty && t.first == 'h')
-                    .firstOrNull;
-                return hTag != null &&
-                    hTag.length >= 2 &&
-                    hTag[1] == nostrGroupIdHex;
-              }
-
-              expect(
-                hasCorrectHTag(ev445OnR1.tags),
-                isTrue,
-                reason:
-                    'kind 445 on R1 must carry an h-tag with nostrGroupIdHex '
-                    '(${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}). '
-                    'Missing or wrong h-tag breaks relay routing and (if the '
-                    'MLS group id is used instead) leaks the internal group '
-                    'identifier.',
-              );
-              expect(
-                hasCorrectHTag(ev445OnR2.tags),
-                isTrue,
-                reason: 'kind 445 on R2 must carry the same correct h-tag.',
-              );
-
-              // Guard: h-tag must NOT equal mlsGroupIdHex (MIP-00 Rule 4).
-              bool hTagIsNotMlsId(List<List<String>> tags) {
-                final hTag = tags
-                    .where((t) => t.isNotEmpty && t.first == 'h')
-                    .firstOrNull;
-                return hTag == null ||
-                    hTag.length < 2 ||
-                    hTag[1] != mlsGroupIdHex;
-              }
-
-              expect(
-                hTagIsNotMlsId(ev445OnR1.tags),
-                isTrue,
-                reason:
-                    'MIP-00 Rule 4: the real MLS group id must NEVER appear '
-                    'in h-tags on the relay. Got mlsGroupIdHex='
-                    '${logAliasHandle(LogAliasClass.circle, mlsGroupIdHex)} '
-                    'which must differ from the h-tag value.',
-              );
-              expect(
-                hTagIsNotMlsId(ev445OnR2.tags),
-                isTrue,
-                reason: 'Same MLS group id guard on R2.',
-              );
-
-              debugPrint(
-                '[FFI-445-POS] PASS: '
-                '445 on R1 id=${logAliasHandle(LogAliasClass.event, ev445OnR1.id)}, '
-                '445 on R2 id=${logAliasHandle(LogAliasClass.event, ev445OnR2.id)}, '
-                'nostrGroupIdHex='
-                '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}',
-              );
-              await assertStoreWithinRoles(
-                r2,
-                check: 'FFI-445-POS R2',
-                roles: const <String>{'location'},
-                before: r2Before,
-                harnessIds: _harnessIds(r1, r2),
-              );
-              await assertStoreLacksKinds(
-                r1,
-                check: 'FFI-445-POS R1',
-                kinds: const <int>{0},
-                before: r1Before,
-                harnessIds: _harnessIds(r1, r2),
-              );
-            } finally {
-              // Nothing peer-specific to scrub at this level any more —
-              // Bob's KeyPackage came from `maintainKeyPackage` during
-              // `SyntheticUser` bootstrap, not a secret fetched here.
+            // ORACLE: h-tag value must be nostrGroupIdHex, not the real
+            // mlsGroupId.  If the Rust layer accidentally uses the internal
+            // MDK group id as the h-tag value, the real group identifier is
+            // published to the relay, violating MIP-00 Rule 4 (group id
+            // privacy).
+            bool hasCorrectHTag(List<List<String>> tags) {
+              final hTag = tags
+                  .where((t) => t.isNotEmpty && t.first == 'h')
+                  .firstOrNull;
+              return hTag != null &&
+                  hTag.length >= 2 &&
+                  hTag[1] == nostrGroupIdHex;
             }
+
+            expect(
+              hasCorrectHTag(ev445OnR1.tags),
+              isTrue,
+              reason:
+                  'kind 445 on R1 must carry an h-tag with nostrGroupIdHex '
+                  '(${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}). '
+                  'Missing or wrong h-tag breaks relay routing and (if the '
+                  'MLS group id is used instead) leaks the internal group '
+                  'identifier.',
+            );
+            expect(
+              hasCorrectHTag(ev445OnR2.tags),
+              isTrue,
+              reason: 'kind 445 on R2 must carry the same correct h-tag.',
+            );
+
+            // Guard: h-tag must NOT equal mlsGroupIdHex (MIP-00 Rule 4).
+            bool hTagIsNotMlsId(List<List<String>> tags) {
+              final hTag = tags
+                  .where((t) => t.isNotEmpty && t.first == 'h')
+                  .firstOrNull;
+              return hTag == null ||
+                  hTag.length < 2 ||
+                  hTag[1] != mlsGroupIdHex;
+            }
+
+            expect(
+              hTagIsNotMlsId(ev445OnR1.tags),
+              isTrue,
+              reason:
+                  'MIP-00 Rule 4: the real MLS group id must NEVER appear '
+                  'in h-tags on the relay. Got mlsGroupIdHex='
+                  '${logAliasHandle(LogAliasClass.circle, mlsGroupIdHex)} '
+                  'which must differ from the h-tag value.',
+            );
+            expect(
+              hTagIsNotMlsId(ev445OnR2.tags),
+              isTrue,
+              reason: 'Same MLS group id guard on R2.',
+            );
+
+            debugPrint(
+              '[FFI-445-POS] PASS: '
+              '445 on R1 id=${logAliasHandle(LogAliasClass.event, ev445OnR1.id)}, '
+              '445 on R2 id=${logAliasHandle(LogAliasClass.event, ev445OnR2.id)}, '
+              'nostrGroupIdHex='
+              '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}',
+            );
+            await assertStoreWithinRoles(
+              r2,
+              check: 'FFI-445-POS R2',
+              roles: const <String>{'location'},
+              before: r2Before,
+              harnessIds: _harnessIds(r1, r2),
+            );
+            await assertStoreLacksKinds(
+              r1,
+              check: 'FFI-445-POS R1',
+              kinds: const <int>{0},
+              before: r1Before,
+              harnessIds: _harnessIds(r1, r2),
+            );
           } finally {
-            await bob.dispose();
+            // Nothing peer-specific to scrub at this level any more —
+            // Bob's KeyPackage came from `maintainKeyPackage` during
+            // `SyntheticUser` bootstrap, not a secret fetched here.
           }
         } finally {
-          for (var i = 0; i < secretBytes.length; i++) {
-            secretBytes[i] = 0;
-          }
+          await bob.dispose();
         }
       } finally {
-        try {
-          await aliceDir.delete(recursive: true);
-        } on Object catch (_) {}
+        for (var i = 0; i < secretBytes.length; i++) {
+          secretBytes[i] = 0;
+        }
       }
-    },
-    timeout: const Timeout(Duration(minutes: 4)),
-  );
+    } finally {
+      try {
+        await aliceDir.delete(recursive: true);
+      } on Object catch (_) {}
+    }
+  }, timeout: const Timeout(Duration(minutes: 4)));
 
   // =========================================================================
   // FFI-445-NEG — circle created with relays [R1] only → 445 NEVER reaches R2
   // =========================================================================
-  testWidgets(
-    'FFI-445-NEG: kind 445 published to circle with relays [R1] only '
-    'does NOT reach R2',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      try {
-        await initKeyringStore();
-      } on Object catch (e) {
-        markTestSkipped(
-          'Keyring unavailable on this runner (${e.runtimeType}); '
-          'skipping FFI-445-NEG.',
-        );
-        return;
-      }
-      final r1Before = await storeIds(r1);
-      final r2Before = await storeIds(r2);
-
-      final aliceDir = await Directory.systemTemp.createTemp(
-        'haven_relay_445neg_alice_',
+  testWidgets('FFI-445-NEG: kind 445 published to circle with relays [R1] only '
+      'does NOT reach R2', (tester) async {
+    installThrowTimeErrorLogging();
+    try {
+      await initKeyringStore();
+    } on Object catch (e) {
+      markTestSkipped(
+        'Keyring unavailable on this runner (${e.runtimeType}); '
+        'skipping FFI-445-NEG.',
       );
-      try {
-        final secretBytes = await alice.getSecretBytes();
-        final aliceManager = await CircleManagerFfi.newInstance(
-          dataDir: aliceDir.path,
-          identitySecretBytes: secretBytes,
-        );
+      return;
+    }
+    final r1Before = await storeIds(r1);
+    final r2Before = await storeIds(r2);
 
+    final aliceDir = await Directory.systemTemp.createTemp(
+      'haven_relay_445neg_alice_',
+    );
+    try {
+      final secretBytes = await alice.getSecretBytes();
+      final aliceManager = await CircleManagerFfi.newInstance(
+        dataDir: aliceDir.path,
+        identitySecretBytes: secretBytes,
+      );
+
+      try {
+        // Distinct Bob identity (seedOffset) so this circle's
+        // nostrGroupId differs from the one in FFI-445-POS, making the R2
+        // negative-control filter unambiguous — AND so the maintenance
+        // tick actually publishes: FFI-445-POS already put the base-seed
+        // Bob's 30443 on R1, and reusing that pubkey would make this
+        // bootstrap ADOPT the stale slot (action=seededD, nothing
+        // published) instead of publishing bob_neg's own KeyPackage.
+        // Bootstrapping publishes it via `maintainKeyPackage` (Dark
+        // Matter's ONE publish path), so Alice can fetch it from R1 below.
+        final bob = await SyntheticUser.bootstrap(
+          role: 'bob_neg',
+          seed: bobSeed,
+          relay: r1,
+          seedOffset: 1,
+        );
         try {
-          // Distinct Bob identity (seedOffset) so this circle's
-          // nostrGroupId differs from the one in FFI-445-POS, making the R2
-          // negative-control filter unambiguous — AND so the maintenance
-          // tick actually publishes: FFI-445-POS already put the base-seed
-          // Bob's 30443 on R1, and reusing that pubkey would make this
-          // bootstrap ADOPT the stale slot (action=seededD, nothing
-          // published) instead of publishing bob_neg's own KeyPackage.
-          // Bootstrapping publishes it via `maintainKeyPackage` (Dark
-          // Matter's ONE publish path), so Alice can fetch it from R1 below.
-          final bob = await SyntheticUser.bootstrap(
-            role: 'bob_neg',
-            seed: bobSeed,
-            relay: r1,
-            seedOffset: 1,
+          final relayMgrForKp = await RelayManagerFfi.newInstance();
+          final bobKpJson = (await relayMgrForKp.fetchMemberKeypackage(
+            pubkey: bob.pubkeyHex,
+            circle: aliceManager,
+          )).member?.keyPackageJson;
+          expect(
+            bobKpJson,
+            isNotNull,
+            reason: 'Bob must have a discoverable KeyPackage on R1',
           );
           try {
-            final relayMgrForKp = await RelayManagerFfi.newInstance();
-            final bobKpJson = (await relayMgrForKp.fetchMemberKeypackage(
-              pubkey: bob.pubkeyHex,
-              circle: aliceManager,
-            )).member?.keyPackageJson;
-            expect(
-              bobKpJson,
-              isNotNull,
-              reason: 'Bob must have a discoverable KeyPackage on R1',
+            // Create the circle with R1 ONLY.
+            final creation = await createCircleDelivered(
+              manager: aliceManager,
+              relayManager: relayMgrForKp,
+              identitySecretBytes: secretBytes,
+              members: [
+                MemberKeyPackageFfi(
+                  keyPackageJson: bobKpJson!,
+                  authorNpub: bob.npub,
+                  inboxRelays: <String>[defaultStrfryUrl],
+                  nip65Relays: <String>[defaultStrfryUrl],
+                  nip65WriteRelays: <String>[defaultStrfryUrl],
+                ),
+              ],
+              name: 'Single-Relay Circle (NEG)',
+              circleType: 'location_sharing',
+              relays: <String>[defaultStrfryUrl],
             );
-            try {
-              // Create the circle with R1 ONLY.
-              final creation = await createCircleDelivered(
-                manager: aliceManager,
-                relayManager: relayMgrForKp,
-                identitySecretBytes: secretBytes,
-                members: [
-                  MemberKeyPackageFfi(
-                    keyPackageJson: bobKpJson!,
-                    authorNpub: bob.npub,
-                    inboxRelays: <String>[defaultStrfryUrl],
-                    nip65Relays: <String>[defaultStrfryUrl],
-                    nip65WriteRelays: <String>[defaultStrfryUrl],
-                  ),
-                ],
-                name: 'Single-Relay Circle (NEG)',
-                circleType: 'location_sharing',
-                relays: <String>[defaultStrfryUrl],
-              );
 
-              // ORACLE: circle.relays must be [R1] only.
-              expect(
-                creation.circle.relays,
-                equals(<String>[defaultStrfryUrl]),
-                reason:
-                    'circle.relays must be [R1] — the caller passed only R1 '
-                    'at creation time.',
-              );
+            // ORACLE: circle.relays must be [R1] only.
+            expect(
+              creation.circle.relays,
+              equals(<String>[defaultStrfryUrl]),
+              reason:
+                  'circle.relays must be [R1] — the caller passed only R1 '
+                  'at creation time.',
+            );
 
-              final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
+            final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
 
-              // Capture a `since` timestamp immediately before publishing
-              // so the R2 negative-control query uses a tightly bounded
-              // window.  This prevents stale events from other tests from
-              // contaminating the result.
-              final sinceTs =
-                  DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
+            // Capture a `since` timestamp immediately before publishing
+            // so the R2 negative-control query uses a tightly bounded
+            // window.  This prevents stale events from other tests from
+            // contaminating the result.
+            final sinceTs = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
 
-              final relayMgr = await RelayManagerFfi.newInstance();
+            final relayMgr = await RelayManagerFfi.newInstance();
 
-              // Register R1 observer BEFORE publishing to prove the observer
-              // path is live on this run.  If R1 doesn't receive it either,
-              // the test setup is broken rather than the production code.
-              final r1445Future = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': sinceTs,
-                },
-                timeout: const Duration(seconds: 40),
-              );
+            // Register R1 observer BEFORE publishing to prove the observer
+            // path is live on this run.  If R1 doesn't receive it either,
+            // the test setup is broken rather than the production code.
+            final r1445Future = r1.firstWhere(
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': sinceTs,
+              },
+              timeout: const Duration(seconds: 40),
+            );
 
-              await publishLocationForTest(
-                relay: relayMgr,
-                circle: aliceManager,
-                mlsGroupId: creation.circle.mlsGroupId,
-                latitude: 48.85,
-                longitude: 2.35,
-              );
+            await publishLocationForTest(
+              relay: relayMgr,
+              circle: aliceManager,
+              mlsGroupId: creation.circle.mlsGroupId,
+              latitude: 48.85,
+              longitude: 2.35,
+            );
 
-              // R1 MUST receive the 445 — this is the positive baseline.
-              // If this times out, the relay or publish path is broken,
-              // not the relay-isolation logic.
-              await r1445Future;
+            // R1 MUST receive the 445 — this is the positive baseline.
+            // If this times out, the relay or publish path is broken,
+            // not the relay-isolation logic.
+            await r1445Future;
 
-              // Negative control: R2 must NOT receive the 445 within the
-              // observation window.  collectN returns whatever was seen before
-              // the timeout fires (empty list if nothing matched).
-              // ORACLE: relay-metadata privacy invariant — kind 445 events
-              // go to circle.relays ONLY.  There is no default-relay fallback
-              // for group messages.  If this invariant were violated, R2
-              // would see the nostrGroupIdHex h-tag and gain knowledge that
-              // this group exists — a group-membership disclosure to an
-              // untrusted relay.
-              final r2Events = await r2.collectN(
-                count: 1,
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': sinceTs,
-                },
-                timeout: const Duration(seconds: 15),
-              );
-              expect(
-                r2Events,
-                isEmpty,
-                reason:
-                    'Relay-metadata privacy invariant violated: kind 445 for '
-                    'this circle (h-tag '
-                    '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}) '
-                    'must NEVER reach R2 because R2 is not in circle.relays.  '
-                    'If R2 receives it, the publish path fell back to default '
-                    'relays for group messages — a group-membership '
-                    'disclosure.',
-              );
-              debugPrint(
-                '[FFI-445-NEG] PASS: 445 reached R1 but not R2 '
-                '(nostrGroupIdHex='
-                '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)})',
-              );
-              await assertStoreWithinRoles(
-                r2,
-                check: 'FFI-445-NEG R2',
-                roles: const <String>{},
-                before: r2Before,
-                harnessIds: _harnessIds(r1, r2),
-              );
-              await assertStoreLacksKinds(
-                r1,
-                check: 'FFI-445-NEG R1',
-                kinds: const <int>{0},
-                before: r1Before,
-                harnessIds: _harnessIds(r1, r2),
-              );
-            } finally {
-              // Nothing peer-specific to scrub at this level any more —
-              // Bob's KeyPackage came from `maintainKeyPackage` during
-              // `SyntheticUser` bootstrap, not a secret fetched here.
-            }
+            // Negative control: R2 must NOT receive the 445 within the
+            // observation window.  collectN returns whatever was seen before
+            // the timeout fires (empty list if nothing matched).
+            // ORACLE: relay-metadata privacy invariant — kind 445 events
+            // go to circle.relays ONLY.  There is no default-relay fallback
+            // for group messages.  If this invariant were violated, R2
+            // would see the nostrGroupIdHex h-tag and gain knowledge that
+            // this group exists — a group-membership disclosure to an
+            // untrusted relay.
+            final r2Events = await r2.collectN(
+              count: 1,
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': sinceTs,
+              },
+              timeout: const Duration(seconds: 15),
+            );
+            expect(
+              r2Events,
+              isEmpty,
+              reason:
+                  'Relay-metadata privacy invariant violated: kind 445 for '
+                  'this circle (h-tag '
+                  '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)}) '
+                  'must NEVER reach R2 because R2 is not in circle.relays.  '
+                  'If R2 receives it, the publish path fell back to default '
+                  'relays for group messages — a group-membership '
+                  'disclosure.',
+            );
+            debugPrint(
+              '[FFI-445-NEG] PASS: 445 reached R1 but not R2 '
+              '(nostrGroupIdHex='
+              '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)})',
+            );
+            await assertStoreWithinRoles(
+              r2,
+              check: 'FFI-445-NEG R2',
+              roles: const <String>{},
+              before: r2Before,
+              harnessIds: _harnessIds(r1, r2),
+            );
+            await assertStoreLacksKinds(
+              r1,
+              check: 'FFI-445-NEG R1',
+              kinds: const <int>{0},
+              before: r1Before,
+              harnessIds: _harnessIds(r1, r2),
+            );
           } finally {
-            await bob.dispose();
+            // Nothing peer-specific to scrub at this level any more —
+            // Bob's KeyPackage came from `maintainKeyPackage` during
+            // `SyntheticUser` bootstrap, not a secret fetched here.
           }
         } finally {
-          for (var i = 0; i < secretBytes.length; i++) {
-            secretBytes[i] = 0;
-          }
+          await bob.dispose();
         }
       } finally {
-        try {
-          await aliceDir.delete(recursive: true);
-        } on Object catch (_) {}
+        for (var i = 0; i < secretBytes.length; i++) {
+          secretBytes[i] = 0;
+        }
       }
-    },
-    timeout: const Timeout(Duration(minutes: 3)),
-  );
+    } finally {
+      try {
+        await aliceDir.delete(recursive: true);
+      } on Object catch (_) {}
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
 
   // =========================================================================
   // FFI-445-SNAPSHOT — adding R2 to personal relay lists does NOT reroute
   // an existing circle's kind 445 traffic
   // =========================================================================
-  testWidgets(
-    'FFI-445-SNAPSHOT: adding R2 to personal Inbox/KP lists does not '
-    'reroute kind 445 for an existing circle whose relays are [R1]',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      // NOTE: This test is RE-SCOPED per protocol-oracle audit.  It does NOT
-      // assert "circle.relays is immutable by design".  Instead it asserts a
-      // narrower, observable invariant: adding R2 to the user's personal
-      // Inbox and KeyPackage relay lists does NOT touch the group-relay list
-      // stored in an unrelated circle row.  The two relay sets are
-      // INTENTIONALLY DECOUPLED — personal relay lists govern where the user
-      // publishes their own discoverable events (KP, inbox), while a circle's
-      // relay list governs where group messages are routed.
-      //
-      // The spec-sanctioned way to change a circle's relay list is a MIP-01
-      // admin GroupContextExtensions Commit (not yet implemented in Haven).
-      // This test asserts ONLY that a personal Inbox/KeyPackage add does not
-      // reroute group 445 traffic.
+  testWidgets('FFI-445-SNAPSHOT: adding R2 to personal Inbox/KP lists does not '
+      'reroute kind 445 for an existing circle whose relays are [R1]', (
+    tester,
+  ) async {
+    installThrowTimeErrorLogging();
+    // NOTE: This test is RE-SCOPED per protocol-oracle audit.  It does NOT
+    // assert "circle.relays is immutable by design".  Instead it asserts a
+    // narrower, observable invariant: adding R2 to the user's personal
+    // Inbox and KeyPackage relay lists does NOT touch the group-relay list
+    // stored in an unrelated circle row.  The two relay sets are
+    // INTENTIONALLY DECOUPLED — personal relay lists govern where the user
+    // publishes their own discoverable events (KP, inbox), while a circle's
+    // relay list governs where group messages are routed.
+    //
+    // The spec-sanctioned way to change a circle's relay list is a MIP-01
+    // admin GroupContextExtensions Commit (not yet implemented in Haven).
+    // This test asserts ONLY that a personal Inbox/KeyPackage add does not
+    // reroute group 445 traffic.
 
-      try {
-        await initKeyringStore();
-      } on Object catch (e) {
-        markTestSkipped(
-          'Keyring unavailable on this runner (${e.runtimeType}); '
-          'skipping FFI-445-SNAPSHOT.',
-        );
-        return;
-      }
-      final r1Before = await storeIds(r1);
-      final r2Before = await storeIds(r2);
-
-      final aliceDir = await Directory.systemTemp.createTemp(
-        'haven_relay_445snap_alice_',
+    try {
+      await initKeyringStore();
+    } on Object catch (e) {
+      markTestSkipped(
+        'Keyring unavailable on this runner (${e.runtimeType}); '
+        'skipping FFI-445-SNAPSHOT.',
       );
-      try {
-        final secretBytes = await alice.getSecretBytes();
-        final aliceManager = await CircleManagerFfi.newInstance(
-          dataDir: aliceDir.path,
-          identitySecretBytes: secretBytes,
-        );
-        await aliceManager.seedRelayDefaultsIfUnseeded();
+      return;
+    }
+    final r1Before = await storeIds(r1);
+    final r2Before = await storeIds(r2);
 
+    final aliceDir = await Directory.systemTemp.createTemp(
+      'haven_relay_445snap_alice_',
+    );
+    try {
+      final secretBytes = await alice.getSecretBytes();
+      final aliceManager = await CircleManagerFfi.newInstance(
+        dataDir: aliceDir.path,
+        identitySecretBytes: secretBytes,
+      );
+      await aliceManager.seedRelayDefaultsIfUnseeded();
+
+      try {
+        // Distinct Bob identity (seedOffset 2 — base is FFI-445-POS,
+        // offset 1 is bob_neg) so the maintenance tick publishes this
+        // instance's KeyPackage instead of adopting a stale on-relay slot
+        // for a reused pubkey (action=seededD, nothing published).
+        // Bootstrapping publishes it via `maintainKeyPackage` (Dark
+        // Matter's ONE publish path), so Alice can fetch it from R1 below.
+        final bob = await SyntheticUser.bootstrap(
+          role: 'bob_snap',
+          seed: bobSeed,
+          relay: r1,
+          seedOffset: 2,
+        );
         try {
-          // Distinct Bob identity (seedOffset 2 — base is FFI-445-POS,
-          // offset 1 is bob_neg) so the maintenance tick publishes this
-          // instance's KeyPackage instead of adopting a stale on-relay slot
-          // for a reused pubkey (action=seededD, nothing published).
-          // Bootstrapping publishes it via `maintainKeyPackage` (Dark
-          // Matter's ONE publish path), so Alice can fetch it from R1 below.
-          final bob = await SyntheticUser.bootstrap(
-            role: 'bob_snap',
-            seed: bobSeed,
-            relay: r1,
-            seedOffset: 2,
+          final relayMgrForKp = await RelayManagerFfi.newInstance();
+          final bobKpJson = (await relayMgrForKp.fetchMemberKeypackage(
+            pubkey: bob.pubkeyHex,
+            circle: aliceManager,
+          )).member?.keyPackageJson;
+          expect(
+            bobKpJson,
+            isNotNull,
+            reason: 'Bob must have a discoverable KeyPackage on R1',
           );
           try {
-            final relayMgrForKp = await RelayManagerFfi.newInstance();
-            final bobKpJson = (await relayMgrForKp.fetchMemberKeypackage(
-              pubkey: bob.pubkeyHex,
-              circle: aliceManager,
-            )).member?.keyPackageJson;
-            expect(
-              bobKpJson,
-              isNotNull,
-              reason: 'Bob must have a discoverable KeyPackage on R1',
+            // Step 1: Create a circle with R1 only.
+            final creation = await createCircleDelivered(
+              manager: aliceManager,
+              relayManager: relayMgrForKp,
+              identitySecretBytes: secretBytes,
+              members: [
+                MemberKeyPackageFfi(
+                  keyPackageJson: bobKpJson!,
+                  authorNpub: bob.npub,
+                  inboxRelays: <String>[defaultStrfryUrl],
+                  nip65Relays: <String>[defaultStrfryUrl],
+                  nip65WriteRelays: <String>[defaultStrfryUrl],
+                ),
+              ],
+              name: 'Snapshot Circle',
+              circleType: 'location_sharing',
+              relays: <String>[defaultStrfryUrl],
             );
-            try {
-              // Step 1: Create a circle with R1 only.
-              final creation = await createCircleDelivered(
-                manager: aliceManager,
-                relayManager: relayMgrForKp,
-                identitySecretBytes: secretBytes,
-                members: [
-                  MemberKeyPackageFfi(
-                    keyPackageJson: bobKpJson!,
-                    authorNpub: bob.npub,
-                    inboxRelays: <String>[defaultStrfryUrl],
-                    nip65Relays: <String>[defaultStrfryUrl],
-                    nip65WriteRelays: <String>[defaultStrfryUrl],
-                  ),
-                ],
-                name: 'Snapshot Circle',
-                circleType: 'location_sharing',
-                relays: <String>[defaultStrfryUrl],
-              );
 
-              // Step 2: Add R2 to BOTH personal relay lists.
-              await aliceManager.addUserRelay(
-                url: secondStrfryUrl,
-                relayType: RelayTypeFfi.inbox,
-              );
-              await aliceManager.addUserRelay(
-                url: secondStrfryUrl,
-                relayType: RelayTypeFfi.nip65,
-              );
+            // Step 2: Add R2 to BOTH personal relay lists.
+            await aliceManager.addUserRelay(
+              url: secondStrfryUrl,
+              relayType: RelayTypeFfi.inbox,
+            );
+            await aliceManager.addUserRelay(
+              url: secondStrfryUrl,
+              relayType: RelayTypeFfi.nip65,
+            );
 
-              // Step 3: Re-read the circle and assert its relay list is
-              // still [R1] — the personal-list add must not have touched it.
-              final refreshed = await aliceManager.getCircle(
-                mlsGroupId: creation.circle.mlsGroupId,
-              );
-              expect(
-                refreshed,
-                isNotNull,
-                reason: 'getCircle must return the circle after re-read.',
-              );
-              final circleRelaysAfter = refreshed!.circle.relays;
-              expect(
-                circleRelaysAfter,
-                isNot(contains(secondStrfryUrl)),
-                reason:
-                    'Adding R2 to the personal Inbox/KeyPackage lists must '
-                    'NOT change the relay list of an unrelated circle.  The '
-                    'two relay sets are intentionally decoupled in the data '
-                    'model.  If this fails, a personal relay add is writing '
-                    'to the circles table — a model-layer bug.',
-              );
-              expect(
-                circleRelaysAfter,
-                contains(defaultStrfryUrl),
-                reason:
-                    'The circle’s relay snapshot must still contain R1.',
-              );
+            // Step 3: Re-read the circle and assert its relay list is
+            // still [R1] — the personal-list add must not have touched it.
+            final refreshed = await aliceManager.getCircle(
+              mlsGroupId: creation.circle.mlsGroupId,
+            );
+            expect(
+              refreshed,
+              isNotNull,
+              reason: 'getCircle must return the circle after re-read.',
+            );
+            final circleRelaysAfter = refreshed!.circle.relays;
+            expect(
+              circleRelaysAfter,
+              isNot(contains(secondStrfryUrl)),
+              reason:
+                  'Adding R2 to the personal Inbox/KeyPackage lists must '
+                  'NOT change the relay list of an unrelated circle.  The '
+                  'two relay sets are intentionally decoupled in the data '
+                  'model.  If this fails, a personal relay add is writing '
+                  'to the circles table — a model-layer bug.',
+            );
+            expect(
+              circleRelaysAfter,
+              contains(defaultStrfryUrl),
+              reason: 'The circle’s relay snapshot must still contain R1.',
+            );
 
-              final nostrGroupIdHex = _hex(refreshed.circle.nostrGroupId);
+            final nostrGroupIdHex = _hex(refreshed.circle.nostrGroupId);
 
-              // Step 4: Seal a fresh 445 and send it through the driver.
-              final sinceTs =
-                  DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
+            // Step 4: Seal a fresh 445 and send it through the driver.
+            final sinceTs = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
 
-              await publishLocationForTest(
-                relay: await RelayManagerFfi.newInstance(),
-                circle: aliceManager,
-                mlsGroupId: refreshed.circle.mlsGroupId,
-                latitude: 35.68,
-                longitude: 139.69,
-              );
+            await publishLocationForTest(
+              relay: await RelayManagerFfi.newInstance(),
+              circle: aliceManager,
+              mlsGroupId: refreshed.circle.mlsGroupId,
+              latitude: 35.68,
+              longitude: 139.69,
+            );
 
-              // Step 5: R2 must NOT receive the 445.
-              // This assertion is the relay-metadata privacy invariant for
-              // the snapshot scenario: a personal relay add (inbox/KP) must
-              // not accidentally expand the routing scope of group messages
-              // for circles that did not opt in to R2.
-              final r2Events = await r2.collectN(
-                count: 1,
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': sinceTs,
-                },
-                timeout: const Duration(seconds: 15),
-              );
-              expect(
-                r2Events,
-                isEmpty,
-                reason:
-                    'Relay-metadata privacy invariant (snapshot): kind 445 '
-                    'for this circle must NOT reach R2 after a personal '
-                    'relay add.  The spec-sanctioned way to change a '
-                    'circle’s relays is a MIP-01 admin '
-                    'GroupContextExtensions Commit (not yet implemented in '
-                    'Haven); this test asserts ONLY that a personal '
-                    'Inbox/KeyPackage add does not reroute group 445 traffic.',
-              );
-              debugPrint(
-                '[FFI-445-SNAPSHOT] PASS: 445 not on R2 after personal '
-                'relay add '
-                '(nostrGroupIdHex='
-                '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)})',
-              );
-              await assertStoreWithinRoles(
-                r2,
-                check: 'FFI-445-SNAPSHOT R2',
-                roles: const <String>{'inbox', 'keypackage'},
-                before: r2Before,
-                harnessIds: _harnessIds(r1, r2),
-              );
-              await assertStoreLacksKinds(
-                r1,
-                check: 'FFI-445-SNAPSHOT R1',
-                kinds: const <int>{0},
-                before: r1Before,
-                harnessIds: _harnessIds(r1, r2),
-              );
-            } finally {
-              // Nothing peer-specific to scrub at this level any more —
-              // Bob's KeyPackage came from `maintainKeyPackage` during
-              // `SyntheticUser` bootstrap, not a secret fetched here.
-            }
+            // Step 5: R2 must NOT receive the 445.
+            // This assertion is the relay-metadata privacy invariant for
+            // the snapshot scenario: a personal relay add (inbox/KP) must
+            // not accidentally expand the routing scope of group messages
+            // for circles that did not opt in to R2.
+            final r2Events = await r2.collectN(
+              count: 1,
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': sinceTs,
+              },
+              timeout: const Duration(seconds: 15),
+            );
+            expect(
+              r2Events,
+              isEmpty,
+              reason:
+                  'Relay-metadata privacy invariant (snapshot): kind 445 '
+                  'for this circle must NOT reach R2 after a personal '
+                  'relay add.  The spec-sanctioned way to change a '
+                  'circle’s relays is a MIP-01 admin '
+                  'GroupContextExtensions Commit (not yet implemented in '
+                  'Haven); this test asserts ONLY that a personal '
+                  'Inbox/KeyPackage add does not reroute group 445 traffic.',
+            );
+            debugPrint(
+              '[FFI-445-SNAPSHOT] PASS: 445 not on R2 after personal '
+              'relay add '
+              '(nostrGroupIdHex='
+              '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)})',
+            );
+            await assertStoreWithinRoles(
+              r2,
+              check: 'FFI-445-SNAPSHOT R2',
+              roles: const <String>{'inbox', 'keypackage'},
+              before: r2Before,
+              harnessIds: _harnessIds(r1, r2),
+            );
+            await assertStoreLacksKinds(
+              r1,
+              check: 'FFI-445-SNAPSHOT R1',
+              kinds: const <int>{0},
+              before: r1Before,
+              harnessIds: _harnessIds(r1, r2),
+            );
           } finally {
-            await bob.dispose();
+            // Nothing peer-specific to scrub at this level any more —
+            // Bob's KeyPackage came from `maintainKeyPackage` during
+            // `SyntheticUser` bootstrap, not a secret fetched here.
           }
         } finally {
-          for (var i = 0; i < secretBytes.length; i++) {
-            secretBytes[i] = 0;
-          }
+          await bob.dispose();
         }
       } finally {
-        try {
-          await aliceDir.delete(recursive: true);
-        } on Object catch (_) {}
+        for (var i = 0; i < secretBytes.length; i++) {
+          secretBytes[i] = 0;
+        }
       }
-    },
-    timeout: const Timeout(Duration(minutes: 3)),
-  );
+    } finally {
+      try {
+        await aliceDir.delete(recursive: true);
+      } on Object catch (_) {}
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
 
   // =========================================================================
   // FFI-OD2 — owner decision OD-2 against two real relays: a commit R1

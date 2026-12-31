@@ -313,7 +313,8 @@ void main() {
       expect(
         prefs.getBool(kLocationDisclosureAcceptedKey),
         isTrue,
-        reason: 'HARNESS, not product: the foreground location-disclosure flag '
+        reason:
+            'HARNESS, not product: the foreground location-disclosure flag '
             'is not seeded, so `locationAccessProvider` will stay quiet by '
             'design and the surfacing half of this lane cannot run at all. '
             'Check `TestUser.preSeedIdentityAndSkipOnboarding`.',
@@ -349,7 +350,8 @@ void main() {
       expect(
         container.read(identityProvider).valueOrNull,
         isNotNull,
-        reason: 'identityProvider resolved to null after '
+        reason:
+            'identityProvider resolved to null after '
             'preSeedIdentityAndSkipOnboarding — nothing downstream can '
             'publish.',
       );
@@ -375,10 +377,9 @@ void main() {
       try {
         await settleLiveSession(tester, container);
         await withFreshSecret(
-          () =>
-              container
-                  .read(identityNotifierProvider.notifier)
-                  .getSecretBytes(),
+          () => container
+              .read(identityNotifierProvider.notifier)
+              .getSecretBytes(),
           (aliceSecret) => createCircleDelivered(
             manager: manager,
             relayManager: relayManager,
@@ -429,7 +430,8 @@ void main() {
             baseline = await publishNow();
             return baseline >= 1;
           },
-          description: 'a publish cycle reached >= 1 circle with the OS '
+          description:
+              'a publish cycle reached >= 1 circle with the OS '
               'location provider ENABLED (needs an emulator GPS fix — the '
               'shell seeds one with `adb emu geo fix`)',
           timeout: const Duration(seconds: 150),
@@ -461,7 +463,8 @@ void main() {
       try {
         await waitUntilAsync(
           () async => !await locationService.isLocationServiceEnabled(),
-          description: 'the app observed isLocationServiceEnabled() == false '
+          description:
+              'the app observed isLocationServiceEnabled() == false '
               'after the shell ran `cmd location set-location-enabled false`',
           timeout: _toggleObservationTimeout,
         );
@@ -525,7 +528,8 @@ void main() {
               }
               return consecutiveZeros >= _sustainedZeroChecks;
             },
-            description: 'the publish path returned 0 circles on '
+            description:
+                'the publish path returned 0 circles on '
                 '$_sustainedZeroChecks consecutive attempts with the '
                 'provider disabled',
             timeout: _publishStopTimeout,
@@ -553,9 +557,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       final surfaced = surfacingVisible();
-      debugPrint(
-        surfaced ? kSurfacingPresentMarker : kSurfacingAbsentMarker,
-      );
+      debugPrint(surfaced ? kSurfacingPresentMarker : kSurfacingAbsentMarker);
       if (baselineSurfacing) {
         failures.add(
           'an error surface was ALREADY visible before the provider was '
@@ -586,7 +588,8 @@ void main() {
       try {
         await waitUntilAsync(
           locationService.isLocationServiceEnabled,
-          description: 'the app observed isLocationServiceEnabled() == true '
+          description:
+              'the app observed isLocationServiceEnabled() == true '
               'after the shell ran `cmd location set-location-enabled true`',
           timeout: _toggleObservationTimeout,
         );
@@ -607,7 +610,8 @@ void main() {
               resumed = await publishNow();
               return resumed >= 1;
             },
-            description: 'a publish cycle reached >= 1 circle again after '
+            description:
+                'a publish cycle reached >= 1 circle again after '
                 'the provider was re-enabled',
             timeout: _publishResumeTimeout,
             pollInterval: const Duration(seconds: 6),
@@ -633,7 +637,8 @@ void main() {
         var streamBack = false;
         try {
           await waitUntilAsync(
-            () async => container.read(locationStreamProvider).hasValue &&
+            () async =>
+                container.read(locationStreamProvider).hasValue &&
                 !container.read(locationStreamProvider).hasError,
             description: 'the position stream delivered again',
             timeout: const Duration(seconds: 45),

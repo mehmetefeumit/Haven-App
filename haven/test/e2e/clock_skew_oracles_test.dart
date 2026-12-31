@@ -119,39 +119,43 @@ void main() {
       return detector;
     }
 
-    test('HEALTHY: the sole member of a two-member circle raises the verdict',
-        () {
-      final detector = detectorWithPeersAhead(1);
-      addTearDown(detector.dispose);
-      expect(
-        checkSoleSourceRaisesVerdict(
-          detector.status,
+    test(
+      'HEALTHY: the sole member of a two-member circle raises the verdict',
+      () {
+        final detector = detectorWithPeersAhead(1);
+        addTearDown(detector.dispose);
+        expect(
+          checkSoleSourceRaisesVerdict(
+            detector.status,
+            sourcesFed: 1,
+            thresholdSecs: kClockSkewAlertThreshold.inSeconds,
+          ),
+          isNull,
+        );
+        expect(
+          detector.status.corroboratingSources,
+          1,
+          reason: 'one member is one source; the count must not be inflated',
+        );
+      },
+    );
+
+    test(
+      'REVERTED: a rule that always waits for a second member is caught',
+      () {
+        // The pre-fix behaviour. A two-member circle can never produce a second
+        // corroborating member, so this left the commonest circle size unable
+        // to see a fault that discards 100 % of its updates while every publish
+        // still reports success.
+        final reason = checkSoleSourceRaisesVerdict(
+          ClockSkewStatus.healthy,
           sourcesFed: 1,
           thresholdSecs: kClockSkewAlertThreshold.inSeconds,
-        ),
-        isNull,
-      );
-      expect(
-        detector.status.corroboratingSources,
-        1,
-        reason: 'one member is one source; the count must not be inflated',
-      );
-    });
-
-    test('REVERTED: a rule that always waits for a second member is caught',
-        () {
-      // The pre-fix behaviour. A two-member circle can never produce a second
-      // corroborating member, so this left the commonest circle size unable
-      // to see a fault that discards 100 % of its updates while every publish
-      // still reports success.
-      final reason = checkSoleSourceRaisesVerdict(
-        ClockSkewStatus.healthy,
-        sourcesFed: 1,
-        thresholdSecs: kClockSkewAlertThreshold.inSeconds,
-      );
-      expect(reason, isNotNull);
-      expect(reason, contains('corroborate'));
-    });
+        );
+        expect(reason, isNotNull);
+        expect(reason, contains('corroborate'));
+      },
+    );
 
     test('REVERTED: a sole-source verdict claiming two sources is caught', () {
       // The count is the evidence the verdict rests on. Reporting the nominal
@@ -171,22 +175,24 @@ void main() {
       expect(reason, contains('corroborating source'));
     });
 
-    test('REVERTED: the wrong direction is caught on the sole-source path too',
-        () {
-      expect(
-        checkSoleSourceRaisesVerdict(
-          const ClockSkewStatus(
-            signal: ClockSkewSignal.peersAheadOfDevice,
-            complaint: DeviceClockComplaint.ahead,
-            offsetSecs: 21600,
-            corroboratingSources: 1,
+    test(
+      'REVERTED: the wrong direction is caught on the sole-source path too',
+      () {
+        expect(
+          checkSoleSourceRaisesVerdict(
+            const ClockSkewStatus(
+              signal: ClockSkewSignal.peersAheadOfDevice,
+              complaint: DeviceClockComplaint.ahead,
+              offsetSecs: 21600,
+              corroboratingSources: 1,
+            ),
+            sourcesFed: 1,
+            thresholdSecs: kClockSkewAlertThreshold.inSeconds,
           ),
-          sourcesFed: 1,
-          thresholdSecs: kClockSkewAlertThreshold.inSeconds,
-        ),
-        isNotNull,
-      );
-    });
+          isNotNull,
+        );
+      },
+    );
 
     test('the sole-source probe cannot pass on the wrong sample count', () {
       // Vacuity guard, both ways. Zero samples means the detector was silent
@@ -307,8 +313,7 @@ void main() {
       expect(reason, contains('NOTHING'));
     });
 
-    test("REVERTED: a banner showing the OTHER fault's copy is caught",
-        () {
+    test("REVERTED: a banner showing the OTHER fault's copy is caught", () {
       expect(
         checkFaultSurfaced(
           fault: 'fast-clock',
@@ -415,8 +420,9 @@ void main() {
   });
 
   group('the healthy tree really is green', () {
-    testWidgets("today's copy satisfies the distinctness oracle",
-        (tester) async {
+    testWidgets("today's copy satisfies the distinctness oracle", (
+      tester,
+    ) async {
       // The lane's `surface-distinct` gate reads what the banner painted. Pin
       // the same property against the REAL localisations here, so a copy
       // change that collapses the two faults is caught in `flutter test`

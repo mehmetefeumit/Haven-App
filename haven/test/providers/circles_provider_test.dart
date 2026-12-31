@@ -309,8 +309,7 @@ void main() {
       expect(selected!.displayName, 'Test');
     });
 
-    test("keeps the selection when the circle's routing id rotates",
-        () async {
+    test("keeps the selection when the circle's routing id rotates", () async {
       final circles = [
         TestCircleFactory.createCircle(
           mlsGroupId: [10, 20, 30],
@@ -679,7 +678,6 @@ class _ThrowingCircleService implements CircleService {
     String? displayName,
   }) async {}
 
-
   @override
   Future<EpochRepairResult> repairCircleEpoch(
     Circle circle, {
@@ -891,7 +889,6 @@ class _ThrowingErrorCircleService implements CircleService {
     required String pubkey,
     String? displayName,
   }) async {}
-
 
   @override
   Future<EpochRepairResult> repairCircleEpoch(

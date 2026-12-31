@@ -117,58 +117,63 @@ void main() {
       ]);
     });
 
-    test('a circle whose leave named a wait is not asked again inside it',
-        () async {
-      final circle = circleFixture(seed: 1);
-      final harness = await BackgroundTaskHarness.start(
-        circles: [circle],
-        events: FakeLocationEventService(jitteredSecs: 100),
-      );
-      harness.relay.leaveOutcomes[hexOf(circle.circle.mlsGroupId)] =
-          LeaveOutcomeFfi(
-            status: LeaveStatusFfi.proposed,
-            retryAfterMs: BigInt.from(600000),
-          );
-      final at = DateTime.now();
-      var now = at;
-      harness.handler.clockForTest = () => now;
+    test(
+      'a circle whose leave named a wait is not asked again inside it',
+      () async {
+        final circle = circleFixture(seed: 1);
+        final harness = await BackgroundTaskHarness.start(
+          circles: [circle],
+          events: FakeLocationEventService(jitteredSecs: 100),
+        );
+        harness.relay.leaveOutcomes[hexOf(
+          circle.circle.mlsGroupId,
+        )] = LeaveOutcomeFfi(
+          status: LeaveStatusFfi.proposed,
+          retryAfterMs: BigInt.from(600000),
+        );
+        final at = DateTime.now();
+        var now = at;
+        harness.handler.clockForTest = () => now;
 
-      await harness.tick(at);
-      now = at.add(const Duration(minutes: 9));
-      await harness.tick(now);
-      expect(harness.relay.leaveCarryOns, hasLength(1), reason: 'inside it');
+        await harness.tick(at);
+        now = at.add(const Duration(minutes: 9));
+        await harness.tick(now);
+        expect(harness.relay.leaveCarryOns, hasLength(1), reason: 'inside it');
 
-      now = at.add(const Duration(minutes: 20));
-      await harness.tick(now);
-      expect(harness.relay.leaveCarryOns, hasLength(2));
-    });
+        now = at.add(const Duration(minutes: 20));
+        await harness.tick(now);
+        expect(harness.relay.leaveCarryOns, hasLength(2));
+      },
+    );
 
-    test('a cycle the stop overtook mid-drive carries no leave on after it',
-        () async {
-      // Every step checks the stop: what the teardown's unbounded wait reads
-      // is the drive in flight, not a chain the abandoned cycle keeps adding
-      // to.
-      final circle = circleFixture(seed: 1);
-      final harness = await BackgroundTaskHarness.start(circles: [circle]);
-      final inFlight = Completer<void>();
-      harness.relay
-        ..driveGate = Completer<void>()
-        ..inFlightNonLocationDrives = inFlight.future;
-      harness.handler.teardownDrainBudget = Duration.zero;
+    test(
+      'a cycle the stop overtook mid-drive carries no leave on after it',
+      () async {
+        // Every step checks the stop: what the teardown's unbounded wait reads
+        // is the drive in flight, not a chain the abandoned cycle keeps adding
+        // to.
+        final circle = circleFixture(seed: 1);
+        final harness = await BackgroundTaskHarness.start(circles: [circle]);
+        final inFlight = Completer<void>();
+        harness.relay
+          ..driveGate = Completer<void>()
+          ..inFlightNonLocationDrives = inFlight.future;
+        harness.handler.teardownDrainBudget = Duration.zero;
 
-      final cycle = harness.tick(DateTime.now());
-      await pumpEventQueue();
-      expect(harness.relay.drives, hasLength(1), reason: 'premise: driving');
-      // The teardown waits on the drives in flight, its services still up.
-      final teardown = harness.handler.onDestroy(DateTime.now(), false);
-      await pumpEventQueue();
-      harness.relay.driveGate!.complete();
-      await cycle;
+        final cycle = harness.tick(DateTime.now());
+        await pumpEventQueue();
+        expect(harness.relay.drives, hasLength(1), reason: 'premise: driving');
+        // The teardown waits on the drives in flight, its services still up.
+        final teardown = harness.handler.onDestroy(DateTime.now(), false);
+        await pumpEventQueue();
+        harness.relay.driveGate!.complete();
+        await cycle;
 
-      expect(harness.relay.leaveCarryOns, isEmpty);
-      inFlight.complete();
-      await teardown;
-    });
+        expect(harness.relay.leaveCarryOns, isEmpty);
+        inFlight.complete();
+        await teardown;
+      },
+    );
 
     test('a stop that lands inside the cycle starts no drive and no '
         'carry-on', () async {
@@ -284,7 +289,8 @@ void main() {
     test('no drive log line names a circle, a relay or a group', () async {
       final logs = LogCapture.install();
       final circle = circleFixture(seed: 1);
-      final planted = 'circle ${hexOf(circle.circle.mlsGroupId)} at '
+      final planted =
+          'circle ${hexOf(circle.circle.mlsGroupId)} at '
           'wss://planted.relay.example';
       final errored = await BackgroundTaskHarness.start(circles: [circle]);
       errored.relay.driveOutcome = ResumeOutcomeFfi(
@@ -580,15 +586,12 @@ void main() {
           everyElement(isFalse),
           reason: 'the cycle asked the core as the Android service does',
         );
-        expect(
-          harness.relay.published.map((e) => e.eventJson),
-          [locationEventOf(sibling)],
-          reason: 'a location was sent for a circle whose sends are held',
-        );
-        expect(
-          harness.manager.acks.map((a) => hexOf(a.nostrGroupId)),
-          [hexOf(sibling.circle.nostrGroupId)],
-        );
+        expect(harness.relay.published.map((e) => e.eventJson), [
+          locationEventOf(sibling),
+        ], reason: 'a location was sent for a circle whose sends are held');
+        expect(harness.manager.acks.map((a) => hexOf(a.nostrGroupId)), [
+          hexOf(sibling.circle.nostrGroupId),
+        ]);
         expect(
           dueOf(harness, held),
           base,
@@ -597,23 +600,26 @@ void main() {
         expect(
           harness.location.capturedProfiles,
           hasLength(unheld.location.capturedProfiles.length),
-          reason: 'a hold is no failure: the retry is not pulled forward, so '
+          reason:
+              'a hold is no failure: the retry is not pulled forward, so '
               'a hold that lasts until a foreground costs no extra wake',
         );
       });
     }
 
-    test("an ack is stamped at the task's own clock, which a test drives",
-        () async {
-      final circle = circleFixture(seed: 1);
-      final harness = await BackgroundTaskHarness.start(circles: [circle]);
-      final at = DateTime.utc(2026, 10, 18, 9, 30);
-      harness.handler.clockForTest = () => at;
+    test(
+      "an ack is stamped at the task's own clock, which a test drives",
+      () async {
+        final circle = circleFixture(seed: 1);
+        final harness = await BackgroundTaskHarness.start(circles: [circle]);
+        final at = DateTime.utc(2026, 10, 18, 9, 30);
+        harness.handler.clockForTest = () => at;
 
-      await harness.tick(at);
+        await harness.tick(at);
 
-      expect(harness.manager.acks.single.atMs, at.millisecondsSinceEpoch);
-    });
+        expect(harness.manager.acks.single.atMs, at.millisecondsSinceEpoch);
+      },
+    );
 
     test('the task reads no clock but its own', () {
       // One clock for every decision, so a test that moves it moves them all.
@@ -648,7 +654,8 @@ void main() {
         expect(
           code,
           isNot(contains(symbol)),
-          reason: 'the foreground-service isolate must not reach for `$symbol`'
+          reason:
+              'the foreground-service isolate must not reach for `$symbol`'
               ' — it has no provider container of its own, and the foreground'
               " container belongs to another isolate's memory",
         );
@@ -670,13 +677,10 @@ void main() {
 
         await harness.tick(base);
 
-        final answered = answer == LocationPublishFfi.accepted ||
+        final answered =
+            answer == LocationPublishFfi.accepted ||
             answer == LocationPublishFfi.refused;
-        expect(
-          dueOf(harness, circle) == base,
-          !answered,
-          reason: '$answer',
-        );
+        expect(dueOf(harness, circle) == base, !answered, reason: '$answer');
       }
     });
 
@@ -698,44 +702,46 @@ void main() {
   });
 
   group('Rule 15', () {
-    test('no seal or send log line names a circle, a relay or a group',
-        () async {
-      final circle = circleFixture(
-        seed: 1,
-        relays: const ['wss://circle.needlehost.example'],
-      );
-      final capture = LogCapture.install();
-      for (final (seal, answer) in [
-        (
-          const SealOutcomeFfi(
-            heldBy: SendHeldFfi.departureDue,
-            replayed: [],
-            errored: true,
+    test(
+      'no seal or send log line names a circle, a relay or a group',
+      () async {
+        final circle = circleFixture(
+          seed: 1,
+          relays: const ['wss://circle.needlehost.example'],
+        );
+        final capture = LogCapture.install();
+        for (final (seal, answer) in [
+          (
+            const SealOutcomeFfi(
+              heldBy: SendHeldFfi.departureDue,
+              replayed: [],
+              errored: true,
+            ),
+            null,
           ),
-          null,
-        ),
-        (null, LocationPublishFfi.clockAhead),
-        (null, LocationPublishFfi.superseded),
-      ]) {
-        final harness = await BackgroundTaskHarness.start(circles: [circle]);
-        if (seal != null) harness.manager.sealOutcome = (_) => seal;
-        harness.relay.publishAnswer = answer;
-        await harness.tick(DateTime.now());
-      }
+          (null, LocationPublishFfi.clockAhead),
+          (null, LocationPublishFfi.superseded),
+        ]) {
+          final harness = await BackgroundTaskHarness.start(circles: [circle]);
+          if (seal != null) harness.manager.sealOutcome = (_) => seal;
+          harness.relay.publishAnswer = answer;
+          await harness.tick(DateTime.now());
+        }
 
-      capture
-        ..restore()
-        ..assertContains('[BackgroundTask] seal drive ended on an error')
-        ..assertContains('[BackgroundTask] send held by the core')
-        ..assertContains('[BackgroundTask] publish reached no relay')
-        ..assertContains('[BackgroundTask] sealed location not sent')
-        ..assertNoNeedles([
-          'wss://circle.needlehost.example',
-          'wss://payload.relay.example',
-          hexOf(circle.circle.mlsGroupId),
-          hexOf(circle.circle.nostrGroupId),
-        ]);
-    });
+        capture
+          ..restore()
+          ..assertContains('[BackgroundTask] seal drive ended on an error')
+          ..assertContains('[BackgroundTask] send held by the core')
+          ..assertContains('[BackgroundTask] publish reached no relay')
+          ..assertContains('[BackgroundTask] sealed location not sent')
+          ..assertNoNeedles([
+            'wss://circle.needlehost.example',
+            'wss://payload.relay.example',
+            hexOf(circle.circle.mlsGroupId),
+            hexOf(circle.circle.nostrGroupId),
+          ]);
+      },
+    );
   });
 
   group("a location takes the driver's one send", () {
@@ -846,7 +852,8 @@ void main() {
       expect(
         harness.location.streamListeners,
         0,
-        reason: 'the UI isolate holds its own 1 Hz registration the moment it '
+        reason:
+            'the UI isolate holds its own 1 Hz registration the moment it '
             'resumes, and two live platform requests coalesce at the provider '
             'to the tighter one — so keeping this one until the next watchdog '
             'tick quietly restores continuous GNSS. The top-of-cycle gate '
@@ -856,14 +863,16 @@ void main() {
       expect(
         harness.handler.dueTrackerForTest.nextDueForTest,
         isEmpty,
-        reason: 'and the schedules go with it, so the next handoff seeds '
+        reason:
+            'and the schedules go with it, so the next handoff seeds '
             'every circle due-now rather than waiting out a stale jittered '
             'interval',
       );
       expect(
         await readLastPublishMs(),
         isNotNull,
-        reason: 'the burst is abandoned but the cycle still leaves through its '
+        reason:
+            'the burst is abandoned but the cycle still leaves through its '
             'own tail — where the publish pool is closed — so the stamp for '
             'the publish that DID land is written. It cannot mislead the '
             'foreground into skipping a publish: the resume that caused this '
@@ -916,37 +925,39 @@ void main() {
         reason: 'premise: the first cycle ran in full',
       );
       for (final seed in [1, 2]) {
-        harness.handler.dueTrackerForTest.markBurstPublished(
-          [scheduleKeyOf(circleFixture(seed: seed))],
-          DateTime.now(),
-        );
+        harness.handler.dueTrackerForTest.markBurstPublished([
+          scheduleKeyOf(circleFixture(seed: seed)),
+        ], DateTime.now());
       }
       harness.relay.onPublish = (_) =>
           BackgroundLocationManager.markForegroundActive(active: true);
       return harness;
     }
 
-    test('the mid-loop hand-back releases the registration on its own',
-        () async {
-      final harness = await reclaimedMidBurst();
-      final fetchesBefore = harness.sharing.fetched.length;
-      final logs = LogCapture.install();
+    test(
+      'the mid-loop hand-back releases the registration on its own',
+      () async {
+        final harness = await reclaimedMidBurst();
+        final fetchesBefore = harness.sharing.fetched.length;
+        final logs = LogCapture.install();
 
-      await harness.tick(DateTime.now());
+        await harness.tick(DateTime.now());
 
-      expect(
-        harness.sharing.fetched,
-        hasLength(fetchesBefore),
-        reason: 'a cycle that handed publishing back fetches nothing',
-      );
-      expect(
-        logs.joined,
-        isNot(contains(_fetchStandDownMarker)),
-        reason: 'the fetch step never ran, so there is no fetch-side '
-            'stand-down for the mid-loop one to hide behind',
-      );
-      expect(harness.location.streamListeners, 0);
-    });
+        expect(
+          harness.sharing.fetched,
+          hasLength(fetchesBefore),
+          reason: 'a cycle that handed publishing back fetches nothing',
+        );
+        expect(
+          logs.joined,
+          isNot(contains(_fetchStandDownMarker)),
+          reason:
+              'the fetch step never ran, so there is no fetch-side '
+              'stand-down for the mid-loop one to hide behind',
+        );
+        expect(harness.location.streamListeners, 0);
+      },
+    );
 
     test('a failed publish does not re-arm the registration the mid-loop '
         'hand-back just released', () async {
@@ -1087,19 +1098,21 @@ void main() {
         await finish();
       });
 
-      test("in the hold taken before a circle's seal: nothing is sealed",
-          () async {
-        var acquires = 0;
-        FakeWakeLockChannel().onAcquire = () {
-          if (++acquires == 2) stop();
-        };
+      test(
+        "in the hold taken before a circle's seal: nothing is sealed",
+        () async {
+          var acquires = 0;
+          FakeWakeLockChannel().onAcquire = () {
+            if (++acquires == 2) stop();
+          };
 
-        await harness.tick(DateTime.now());
+          await harness.tick(DateTime.now());
 
-        expect(harness.location.fixRequests, 1, reason: 'premise: fixed');
-        expect(harness.manager.sealCalls, isEmpty);
-        await finish();
-      });
+          expect(harness.location.fixRequests, 1, reason: 'premise: fixed');
+          expect(harness.manager.sealCalls, isEmpty);
+          await finish();
+        },
+      );
 
       test('between the seal and the send: nothing is sent', () async {
         harness.manager.sealOutcome = (mlsGroupId) {
@@ -1171,10 +1184,9 @@ void main() {
         // zero-second fake interval: a burst re-arms on `nextBurstDue`, which
         // never re-arms a circle sooner than `kLocationPublishMinInterval`
         // after its own publish.
-        void dueNow() => harness.handler.dueTrackerForTest.markBurstPublished(
-              [scheduleKeyOf(circle)],
-              DateTime.now(),
-            );
+        void dueNow() => harness.handler.dueTrackerForTest.markBurstPublished([
+          scheduleKeyOf(circle),
+        ], DateTime.now());
 
         final base = DateTime.now();
         await harness.tick(base);
@@ -1199,8 +1211,9 @@ void main() {
     for (final (why, setUp) in <(String, void Function(BackgroundTaskHarness))>[
       (
         'every due circle held by the core',
-        (h) => h.manager.sealOutcome =
-            (_) => const SealOutcomeFfi(replayed: [], errored: false),
+        (h) =>
+            h.manager.sealOutcome = (_) =>
+                const SealOutcomeFfi(replayed: [], errored: false),
       ),
       (
         'no relay reached',
@@ -1234,30 +1247,35 @@ void main() {
       });
     }
 
-    test("a publishing cycle's fetch starts the floor a held cycle reads",
-        () async {
-      // A publish that turns into a hold must not buy an extra fetch: the
-      // floor runs from the last fetch, whichever cycle made it.
-      final circle = circleFixture(seed: 1);
-      final harness = await BackgroundTaskHarness.start(circles: [circle]);
-      final base = DateTime.now();
-      await harness.tick(base);
-      expect(harness.manager.acks, hasLength(1), reason: 'premise: published');
-      expect(harness.sharing.fetched, hasLength(1));
+    test(
+      "a publishing cycle's fetch starts the floor a held cycle reads",
+      () async {
+        // A publish that turns into a hold must not buy an extra fetch: the
+        // floor runs from the last fetch, whichever cycle made it.
+        final circle = circleFixture(seed: 1);
+        final harness = await BackgroundTaskHarness.start(circles: [circle]);
+        final base = DateTime.now();
+        await harness.tick(base);
+        expect(
+          harness.manager.acks,
+          hasLength(1),
+          reason: 'premise: published',
+        );
+        expect(harness.sharing.fetched, hasLength(1));
 
-      harness.manager.sealOutcome =
-          (_) => const SealOutcomeFfi(replayed: [], errored: false);
-      harness.handler.dueTrackerForTest.markBurstPublished(
-        [scheduleKeyOf(circle)],
-        DateTime.now(),
-      );
-      await harness.tick(base.add(kBackgroundRepeatInterval));
-      expect(harness.manager.sealCalls, hasLength(2), reason: 'premise');
-      expect(harness.sharing.fetched, hasLength(1));
+        harness.manager.sealOutcome = (_) =>
+            const SealOutcomeFfi(replayed: [], errored: false);
+        harness.handler.dueTrackerForTest.markBurstPublished([
+          scheduleKeyOf(circle),
+        ], DateTime.now());
+        await harness.tick(base.add(kBackgroundRepeatInterval));
+        expect(harness.manager.sealCalls, hasLength(2), reason: 'premise');
+        expect(harness.sharing.fetched, hasLength(1));
 
-      await harness.tick(base.add(kBackgroundRepeatInterval * 2));
-      expect(harness.sharing.fetched, hasLength(2));
-    });
+        await harness.tick(base.add(kBackgroundRepeatInterval * 2));
+        expect(harness.sharing.fetched, hasLength(2));
+      },
+    );
 
     test('a cycle where one publish failed and another reached a relay '
         'fetches every circle', () async {
@@ -1277,10 +1295,9 @@ void main() {
       for (final ticks in [0, 1]) {
         // The healthy circle is due again; the failed one never stopped
         // being due.
-        harness.handler.dueTrackerForTest.markBurstPublished(
-          [scheduleKeyOf(up)],
-          DateTime.now(),
-        );
+        harness.handler.dueTrackerForTest.markBurstPublished([
+          scheduleKeyOf(up),
+        ], DateTime.now());
         await harness.tick(base.add(kBackgroundRepeatInterval * ticks));
         expect(
           harness.manager.acks.map((a) => hexOf(a.nostrGroupId)).toList(),
@@ -1302,10 +1319,9 @@ void main() {
       await harness.tick(base);
       expect(harness.sharing.fetched, hasLength(1), reason: 'premise');
 
-      harness.handler.dueTrackerForTest.markBurstPublished(
-        [scheduleKeyOf(circle)],
-        base.add(const Duration(hours: 1)),
-      );
+      harness.handler.dueTrackerForTest.markBurstPublished([
+        scheduleKeyOf(circle),
+      ], base.add(const Duration(hours: 1)));
       final later = base.add(kLocationUpdateInterval * 2);
       harness.handler.clockForTest = () => later;
       harness.location.clock = () => later;
@@ -1431,25 +1447,27 @@ void main() {
       expect(harness.manager.pruneProcessedGiftWrapsCalls, 1);
     });
 
-    test('the prune line states a magnitude, never how many rows went',
-        () async {
-      // The depth of the cached peer-location table is a property of who the
-      // user shares with and how often (Rule 15), so only a bucket is logged.
-      final logs = LogCapture.install();
-      final circle = circleFixture(seed: 1);
-      final harness = await BackgroundTaskHarness.start(circles: [circle]);
-      harness.manager.pruneExpiredLastKnownRows = 7;
-      final base = DateTime.now();
+    test(
+      'the prune line states a magnitude, never how many rows went',
+      () async {
+        // The depth of the cached peer-location table is a property of who the
+        // user shares with and how often (Rule 15), so only a bucket is logged.
+        final logs = LogCapture.install();
+        final circle = circleFixture(seed: 1);
+        final harness = await BackgroundTaskHarness.start(circles: [circle]);
+        harness.manager.pruneExpiredLastKnownRows = 7;
+        final base = DateTime.now();
 
-      for (var i = 0; i < 30; i++) {
-        await harness.tick(base.add(Duration(seconds: 130 * i)));
-      }
+        for (var i = 0; i < 30; i++) {
+          await harness.tick(base.add(Duration(seconds: 130 * i)));
+        }
 
-      expect(harness.manager.pruneExpiredLastKnownCalls, 1);
-      logs
-        ..assertContains('[BackgroundTask] Pruned 5+ expired row(s).')
-        ..assertNoNeedles(['Pruned 7']);
-    });
+        expect(harness.manager.pruneExpiredLastKnownCalls, 1);
+        logs
+          ..assertContains('[BackgroundTask] Pruned 5+ expired row(s).')
+          ..assertNoNeedles(['Pruned 7']);
+      },
+    );
   });
 
   group('publishes inside one cycle are decorrelated', () {
@@ -1468,11 +1486,10 @@ void main() {
 
       await harness.tick(DateTime.now());
 
-      expect(
-        harness.relay.published.map((e) => e.eventJson).toSet(),
-        {locationEventOf(one), locationEventOf(two)},
-        reason: 'staggering delays a publish, it never drops one',
-      );
+      expect(harness.relay.published.map((e) => e.eventJson).toSet(), {
+        locationEventOf(one),
+        locationEventOf(two),
+      }, reason: 'staggering delays a publish, it never drops one');
       expect(
         publishedAt[1].difference(publishedAt[0]),
         greaterThanOrEqualTo(const Duration(milliseconds: 200)),
@@ -1485,59 +1502,62 @@ void main() {
       );
     });
 
-    test('which circle leads a burst varies across BURSTS on one harness',
-        () async {
-      // Coalescing makes every circle of a burst due in the same instant, so
-      // the order the cycle publishes them in is decided by the CSPRNG
-      // permutation the cycle asks for — on EVERY burst, not just the first.
-      //
-      // Iterating BURSTS rather than harnesses is the whole point. A fresh
-      // harness per seed only ever exercises the first burst after a seed,
-      // and the defect this covers lives after it: re-arming each circle off
-      // its OWN publish instant leaves no ties for the second burst, so
-      // `dueKeysUpTo` sorts by due, the shuffle becomes dead code, the same
-      // circle leads every burst for the whole session, and the delta between
-      // the two circles' `created_at` prints the same number every time.
-      //
-      // The re-arm to one shared instant below is the shape `nextBurstDue`
-      // records — pinned by the neighbouring test — driven directly so this
-      // test does not have to wait out a 72 s cadence floor per burst.
-      final one = circleFixture(seed: 1);
-      final two = circleFixture(seed: 2);
-      final harness = await BackgroundTaskHarness.start(
-        circles: [one, two],
-        // Zero gaps: the subject here is the ORDER, not the pacing.
-        stagger: PublishStagger(
-          rng: Random(4),
-          minGap: Duration.zero,
-          maxGap: Duration.zero,
-          maxSpread: Duration.zero,
-        ),
-      );
-
-      final leaders = <String>[];
-      for (var burst = 0; burst < 12; burst++) {
-        harness.handler.dueTrackerForTest.markBurstPublished(
-          [one, two].map(scheduleKeyOf).toList(),
-          DateTime.now(),
+    test(
+      'which circle leads a burst varies across BURSTS on one harness',
+      () async {
+        // Coalescing makes every circle of a burst due in the same instant, so
+        // the order the cycle publishes them in is decided by the CSPRNG
+        // permutation the cycle asks for — on EVERY burst, not just the first.
+        //
+        // Iterating BURSTS rather than harnesses is the whole point. A fresh
+        // harness per seed only ever exercises the first burst after a seed,
+        // and the defect this covers lives after it: re-arming each circle off
+        // its OWN publish instant leaves no ties for the second burst, so
+        // `dueKeysUpTo` sorts by due, the shuffle becomes dead code, the same
+        // circle leads every burst for the whole session, and the delta between
+        // the two circles' `created_at` prints the same number every time.
+        //
+        // The re-arm to one shared instant below is the shape `nextBurstDue`
+        // records — pinned by the neighbouring test — driven directly so this
+        // test does not have to wait out a 72 s cadence floor per burst.
+        final one = circleFixture(seed: 1);
+        final two = circleFixture(seed: 2);
+        final harness = await BackgroundTaskHarness.start(
+          circles: [one, two],
+          // Zero gaps: the subject here is the ORDER, not the pacing.
+          stagger: PublishStagger(
+            rng: Random(4),
+            minGap: Duration.zero,
+            maxGap: Duration.zero,
+            maxSpread: Duration.zero,
+          ),
         );
-        final before = harness.manager.sealCalls.length;
-        await harness.tick(DateTime.now());
+
+        final leaders = <String>[];
+        for (var burst = 0; burst < 12; burst++) {
+          harness.handler.dueTrackerForTest.markBurstPublished(
+            [one, two].map(scheduleKeyOf).toList(),
+            DateTime.now(),
+          );
+          final before = harness.manager.sealCalls.length;
+          await harness.tick(DateTime.now());
+          expect(
+            harness.manager.sealCalls.length,
+            before + 2,
+            reason: 'burst $burst must still publish both circles',
+          );
+          leaders.add(hexOf(harness.manager.sealCalls[before].mlsGroupId));
+        }
+
         expect(
-          harness.manager.sealCalls.length,
-          before + 2,
-          reason: 'burst $burst must still publish both circles',
+          leaders.toSet().length,
+          greaterThan(1),
+          reason:
+              'a stable "who goes first" across a session is a second-order '
+              'fingerprint of the same burst; leaders were $leaders',
         );
-        leaders.add(hexOf(harness.manager.sealCalls[before].mlsGroupId));
-      }
-
-      expect(
-        leaders.toSet().length,
-        greaterThan(1),
-        reason: 'a stable "who goes first" across a session is a second-order '
-            'fingerprint of the same burst; leaders were $leaders',
-      );
-    });
+      },
+    );
 
     test('a burst samples ONE jittered interval and re-arms every circle it '
         'published onto ONE due', () async {
@@ -1573,18 +1593,17 @@ void main() {
       await harness.tick(DateTime.now());
 
       expect(harness.manager.sealCalls, hasLength(2));
-      expect(
-        harness.events.sampledNominals,
-        [BigInt.from(kLocationUpdateInterval.inSeconds)],
-        reason: 'one draw for the burst, not one per circle',
-      );
+      expect(harness.events.sampledNominals, [
+        BigInt.from(kLocationUpdateInterval.inSeconds),
+      ], reason: 'one draw for the burst, not one per circle');
 
       final dueOne = dueOf(harness, one)!;
       final dueTwo = dueOf(harness, two)!;
       expect(
         dueTwo,
         dueOne,
-        reason: 'ONE due, exactly. Distinct dues make the next cycle order '
+        reason:
+            'ONE due, exactly. Distinct dues make the next cycle order '
             'by them instead of by the CSPRNG permutation, so the shuffle '
             'becomes dead code from the second burst on and the two circles '
             'carry a constant delta between their created_at stamps forever',
@@ -1599,7 +1618,8 @@ void main() {
         greaterThanOrEqualTo(
           kLocationPublishMinInterval - const Duration(seconds: 1),
         ),
-        reason: 'no circle may be re-armed sooner than the disclosed cadence '
+        reason:
+            'no circle may be re-armed sooner than the disclosed cadence '
             'floor after its OWN publish. Measured from inside the relay '
             'call, which sits after an unbounded encrypt, so the bound is the '
             'floor less one second of measurement slack — a third of what the '
@@ -1611,7 +1631,8 @@ void main() {
       expect(
         dueOne.difference(publishedAt.first),
         lessThanOrEqualTo(sampled + kPublishStaggerMaxSpread),
-        reason: 'the burst must not push its own spread on top of the '
+        reason:
+            'the burst must not push its own spread on top of the '
             'interval it sampled',
       );
     });
@@ -1646,7 +1667,8 @@ void main() {
       expect(
         harness.relay.published,
         hasLength(1),
-        reason: 'only the circle already in flight may go out; the seal MDK '
+        reason:
+            'only the circle already in flight may go out; the seal MDK '
             'refused for the halted one sends nothing',
       );
     });
@@ -1705,9 +1727,7 @@ void main() {
       expect(
         dueOf(
           harness,
-          [one, two].firstWhere(
-            (c) => hexOf(c.circle.mlsGroupId) == deferred,
-          ),
+          [one, two].firstWhere((c) => hexOf(c.circle.mlsGroupId) == deferred),
         ),
         dueBefore[deferred],
         reason: 'deferring is not re-arming: the circle stays overdue',

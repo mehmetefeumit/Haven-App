@@ -119,7 +119,8 @@ SealedForTest _sealedForTest(SealedLocationFfi sealed) {
   expect(
     eventJson,
     isNotNull,
-    reason: 'the sealed-event accessor answers only in a build with debug '
+    reason:
+        'the sealed-event accessor answers only in a build with debug '
         'assertions',
   );
   return SealedForTest(sealed, eventJson!);

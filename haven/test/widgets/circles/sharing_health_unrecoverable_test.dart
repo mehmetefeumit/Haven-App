@@ -141,9 +141,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('a halted circle in Circle details', () {
-    testWidgets('shows the unrecoverable card', (
-      tester,
-    ) async {
+    testWidgets('shows the unrecoverable card', (tester) async {
       await _openDetails(tester, _circle());
       final l10n = _l10n(tester);
       expect(find.text(l10n.sharingHealthTitleUnrecoverable), findsOneWidget);
@@ -193,7 +191,8 @@ void main() {
       await tester.tap(recreate);
       await tester.pumpAndSettle();
       expect(
-        tester.widget<CreateCirclePage>(find.byType(CreateCirclePage))
+        tester
+            .widget<CreateCirclePage>(find.byType(CreateCirclePage))
             .initialName,
         'Family',
       );

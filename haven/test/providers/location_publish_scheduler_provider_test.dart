@@ -133,8 +133,7 @@ void main() {
   Future<LocationPublishSchedulerNotifier> ready(
     ProviderContainer container,
   ) async {
-    final notifier =
-        container.read(locationPublishSchedulerProvider.notifier);
+    final notifier = container.read(locationPublishSchedulerProvider.notifier);
     // circlesProvider is async (reads getVisibleCircles); pump until the
     // listen callback has synced the schedulers.
     await container.read(circlesProvider.future);
@@ -157,15 +156,15 @@ void main() {
       final env = build([a, b]);
       final notifier = await ready(env.container);
 
-      expect(
-        notifier.eligibleKeysForTest,
-        {_hex(const [1]), _hex(const [2])},
-        reason: 'both circles are publish targets of the one burst',
-      );
+      expect(notifier.eligibleKeysForTest, {
+        _hex(const [1]),
+        _hex(const [2]),
+      }, reason: 'both circles are publish targets of the one burst');
       expect(
         notifier.armedWakesForTest,
         1,
-        reason: 'one wake for the device, not one per circle — the wake count '
+        reason:
+            'one wake for the device, not one per circle — the wake count '
             'is what coalescing buys',
       );
 
@@ -173,77 +172,86 @@ void main() {
 
       expect(
         env.mock.encryptedMlsGroupIds,
-        unorderedEquals(<List<int>>[const [1], const [2]]),
-        reason: 'a single wake may only replace two if it reaches both '
+        unorderedEquals(<List<int>>[
+          const [1],
+          const [2],
+        ]),
+        reason:
+            'a single wake may only replace two if it reaches both '
             'circles; the ORDER is CSPRNG-permuted on purpose, so it is not '
             'asserted here',
       );
     });
 
-    test('concurrent bursts are FIFO-serialized (Rule 14 single-writer)',
-        () async {
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final b = TestCircleFactory.createCircle(
-        mlsGroupId: const [2],
-        nostrGroupId: const [20],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      // The gaps stay collapsed here on purpose. This test holds every
-      // encrypt open at its start, and the stagger is measured from the
-      // previous publish's ACTUAL start — so a gated publish legitimately
-      // consumes the gap, and asserting a separation under a gate would be
-      // asserting how fast the machine ran. The burst BOUNDARY gap has its
-      // own test below, ungated.
-      final env = build([a, b]);
-      final notifier = await ready(env.container);
+    test(
+      'concurrent bursts are FIFO-serialized (Rule 14 single-writer)',
+      () async {
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final b = TestCircleFactory.createCircle(
+          mlsGroupId: const [2],
+          nostrGroupId: const [20],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        // The gaps stay collapsed here on purpose. This test holds every
+        // encrypt open at its start, and the stagger is measured from the
+        // previous publish's ACTUAL start — so a gated publish legitimately
+        // consumes the gap, and asserting a separation under a gate would be
+        // asserting how fast the machine ran. The burst BOUNDARY gap has its
+        // own test below, ungated.
+        final env = build([a, b]);
+        final notifier = await ready(env.container);
 
-      // Hold every encryptLocation open at its start.
-      final gate = Completer<void>();
-      env.mock.encryptGate = gate;
+        // Hold every encryptLocation open at its start.
+        final gate = Completer<void>();
+        env.mock.encryptGate = gate;
 
-      // Two ticks — a burst plus the motion-driven one that can land on top of
-      // it — enqueued without awaiting.
-      unawaited(notifier.triggerTickForTest());
-      final second = notifier.triggerTickForTest();
-      await pumpEventQueue();
+        // Two ticks — a burst plus the motion-driven one that can land on top of
+        // it — enqueued without awaiting.
+        unawaited(notifier.triggerTickForTest());
+        final second = notifier.triggerTickForTest();
+        await pumpEventQueue();
 
-      // Only the FIRST publish of the FIRST burst has started; everything else
-      // is queued behind it.
-      expect(
-        env.mock.encryptedMlsGroupIds.length,
-        1,
-        reason: 'the FIFO chain must not start a second encryptLocation while '
-            'the first is in flight (no two concurrent session writers)',
-      );
+        // Only the FIRST publish of the FIRST burst has started; everything else
+        // is queued behind it.
+        expect(
+          env.mock.encryptedMlsGroupIds.length,
+          1,
+          reason:
+              'the FIFO chain must not start a second encryptLocation while '
+              'the first is in flight (no two concurrent session writers)',
+        );
 
-      gate.complete();
-      await second;
+        gate.complete();
+        await second;
 
-      expect(
-        env.mock.encryptedMlsGroupIds,
-        unorderedEquals(<List<int>>[
-          const [1],
-          const [2],
-          const [1],
-          const [2],
-        ]),
-        reason: 'both bursts complete, each reaching BOTH circles, once the '
-            'first publish releases — a count alone would pass a chain that '
-            'published one circle four times and left the other silent, which '
-            'is the failure a serialization bug actually produces; the ORDER '
-            'is CSPRNG-permuted, so only the multiset is asserted',
-      );
-      expect(
-        env.mock.encryptConcurrencyPeak,
-        1,
-        reason: 'serialized: two encrypts must never overlap, within a burst '
-            'or across two of them',
-      );
-    });
+        expect(
+          env.mock.encryptedMlsGroupIds,
+          unorderedEquals(<List<int>>[
+            const [1],
+            const [2],
+            const [1],
+            const [2],
+          ]),
+          reason:
+              'both bursts complete, each reaching BOTH circles, once the '
+              'first publish releases — a count alone would pass a chain that '
+              'published one circle four times and left the other silent, which '
+              'is the failure a serialization bug actually produces; the ORDER '
+              'is CSPRNG-permuted, so only the multiset is asserted',
+        );
+        expect(
+          env.mock.encryptConcurrencyPeak,
+          1,
+          reason:
+              'serialized: two encrypts must never overlap, within a burst '
+              'or across two of them',
+        );
+      },
+    );
 
     test('EVERY publish is spaced, the BURST BOUNDARY included', () async {
       // `sampleGaps` leaves index 0 unwaited because nothing inside ITS burst
@@ -280,10 +288,10 @@ void main() {
       // collapses the boundary to a handful of MILLISECONDS, four hundred
       // times inside the tolerance.
       const slack = Duration(milliseconds: 100);
-      final env = build(
-        [a, b],
-        stagger: PublishStagger(rng: Random(31), minGap: gap, maxGap: gap),
-      );
+      final env = build([
+        a,
+        b,
+      ], stagger: PublishStagger(rng: Random(31), minGap: gap, maxGap: gap));
       final notifier = await ready(env.container);
 
       // Two ticks back to back — a burst plus the motion-driven one that can
@@ -305,83 +313,95 @@ void main() {
           greaterThanOrEqualTo((gap - slack).inMilliseconds),
           reason: i == 1
               ? 'separation ${i + 1} is the BURST BOUNDARY, and it measured '
-                  '${separations[i]} ms — two circles of two different bursts '
-                  'inside one whole-second created_at'
+                    '${separations[i]} ms — two circles of two different bursts '
+                    'inside one whole-second created_at'
               : 'separation ${i + 1} fell inside the sampled gap: '
-                  '$separations',
+                    '$separations',
         );
       }
     });
 
-    test('a HUNG publish window costs its burst and nothing after it',
-        () async {
-      // The FIFO chain's structural failure mode: a link that never
-      // completes raises no error, so `catchError` cannot see it, every
-      // later burst queues behind it, and only `build()` resets the chain.
-      // One hung await therefore ends location sharing for the rest of the
-      // process, silently. The route that made this reachable was a
-      // backgrounded iOS permission prompt that iOS defers and geolocator
-      // never resolves.
-      //
-      // A burst opens ONE window for every circle it publishes, so a wedged
-      // fix costs the whole burst by construction — there is no sibling that
-      // could have published, because there is no second fix. What must
-      // still hold is that the CHAIN recovers: the wedged burst gives up at
-      // its bound, and the next tick publishes normally.
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final b = TestCircleFactory.createCircle(
-        mlsGroupId: const [2],
-        nostrGroupId: const [20],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final wedging = _WedgingLocationService();
-      addTearDown(wedging.release);
-      final spy = _SpyHealthNotifier();
-      final env = build([a, b], locationService: wedging, health: spy);
-      final notifier = await ready(env.container);
-      notifier.publishLinkTimeoutForTest = const Duration(milliseconds: 50);
+    test(
+      'a HUNG publish window costs its burst and nothing after it',
+      () async {
+        // The FIFO chain's structural failure mode: a link that never
+        // completes raises no error, so `catchError` cannot see it, every
+        // later burst queues behind it, and only `build()` resets the chain.
+        // One hung await therefore ends location sharing for the rest of the
+        // process, silently. The route that made this reachable was a
+        // backgrounded iOS permission prompt that iOS defers and geolocator
+        // never resolves.
+        //
+        // A burst opens ONE window for every circle it publishes, so a wedged
+        // fix costs the whole burst by construction — there is no sibling that
+        // could have published, because there is no second fix. What must
+        // still hold is that the CHAIN recovers: the wedged burst gives up at
+        // its bound, and the next tick publishes normally.
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final b = TestCircleFactory.createCircle(
+          mlsGroupId: const [2],
+          nostrGroupId: const [20],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final wedging = _WedgingLocationService();
+        addTearDown(wedging.release);
+        final spy = _SpyHealthNotifier();
+        final env = build([a, b], locationService: wedging, health: spy);
+        final notifier = await ready(env.container);
+        notifier.publishLinkTimeoutForTest = const Duration(milliseconds: 50);
 
-      await notifier.triggerTickForTest().timeout(
-        const Duration(seconds: 5),
-        onTimeout: () => fail(
-          'the burst never gave up on the wedged window — one hung fix kills '
-          'location sharing for the whole process lifetime',
-        ),
-      );
+        await notifier.triggerTickForTest().timeout(
+          const Duration(seconds: 5),
+          onTimeout: () => fail(
+            'the burst never gave up on the wedged window — one hung fix kills '
+            'location sharing for the whole process lifetime',
+          ),
+        );
 
-      expect(
-        env.mock.encryptedMlsGroupIds,
-        isEmpty,
-        reason: 'no fix was ever produced, so nothing may be published',
-      );
-      expect(
-        spy.publishOutcomes.map((o) => o.key).toSet(),
-        {_hex(const [1]), _hex(const [2])},
-        reason: 'a window that never answered is every waiting circle\'s '
-            'failed publish; without the attribution a dead GPS reads as '
-            'healthy until the silence threshold expires',
-      );
-      expect(spy.publishOutcomes.every((o) => !o.acked), isTrue);
+        expect(
+          env.mock.encryptedMlsGroupIds,
+          isEmpty,
+          reason: 'no fix was ever produced, so nothing may be published',
+        );
+        expect(
+          spy.publishOutcomes.map((o) => o.key).toSet(),
+          {
+            _hex(const [1]),
+            _hex(const [2]),
+          },
+          reason:
+              'a window that never answered is every waiting circle\'s '
+              'failed publish; without the attribution a dead GPS reads as '
+              'healthy until the silence threshold expires',
+        );
+        expect(spy.publishOutcomes.every((o) => !o.acked), isTrue);
 
-      // The chain moved on: the next tick's window succeeds and both circles
-      // publish.
-      await notifier.triggerTickForTest().timeout(
-        const Duration(seconds: 5),
-        onTimeout: () => fail('the chain stayed wedged behind the abandoned '
-            'window'),
-      );
-      expect(
-        env.mock.encryptedMlsGroupIds,
-        unorderedEquals(<List<int>>[const [1], const [2]]),
-        reason: 'the wedge must cost one burst, never the plane — and a count '
-            'alone would pass a burst that published one circle twice while '
-            'the other stayed silent',
-      );
-    });
+        // The chain moved on: the next tick's window succeeds and both circles
+        // publish.
+        await notifier.triggerTickForTest().timeout(
+          const Duration(seconds: 5),
+          onTimeout: () => fail(
+            'the chain stayed wedged behind the abandoned '
+            'window',
+          ),
+        );
+        expect(
+          env.mock.encryptedMlsGroupIds,
+          unorderedEquals(<List<int>>[
+            const [1],
+            const [2],
+          ]),
+          reason:
+              'the wedge must cost one burst, never the plane — and a count '
+              'alone would pass a burst that published one circle twice while '
+              'the other stayed silent',
+        );
+      },
+    );
 
     test('a quarantined circle is never in the burst', () async {
       final healthy = TestCircleFactory.createCircle(
@@ -399,14 +419,19 @@ void main() {
       final env = build([healthy, orphan]);
       final notifier = await ready(env.container);
 
-      expect(notifier.eligibleKeysForTest, {_hex(const [1])});
+      expect(notifier.eligibleKeysForTest, {
+        _hex(const [1]),
+      });
 
       await notifier.triggerTickForTest();
 
       expect(
         env.mock.encryptedMlsGroupIds,
-        [const [1]],
-        reason: 'one tick now reaches every circle in the roster, so keeping '
+        [
+          const [1],
+        ],
+        reason:
+            'one tick now reaches every circle in the roster, so keeping '
             'a quarantined circle OUT of the roster is what keeps it '
             'unpublished',
       );
@@ -427,14 +452,19 @@ void main() {
       final env = build([healthy, disbanded]);
       final notifier = await ready(env.container);
 
-      expect(notifier.eligibleKeysForTest, {_hex(const [1])});
+      expect(notifier.eligibleKeysForTest, {
+        _hex(const [1]),
+      });
 
       await notifier.triggerTickForTest();
 
       expect(
         env.mock.encryptedMlsGroupIds,
-        [const [1]],
-        reason: 'nothing is sent for a disbanded circle again, so it must '
+        [
+          const [1],
+        ],
+        reason:
+            'nothing is sent for a disbanded circle again, so it must '
             'never hold a publish slot',
       );
     });
@@ -455,15 +485,17 @@ void main() {
       final env = build([healthy, removed]);
       final notifier = await ready(env.container);
 
-      expect(notifier.eligibleKeysForTest, {_hex(const [1])});
+      expect(notifier.eligibleKeysForTest, {
+        _hex(const [1]),
+      });
       for (var tick = 0; tick < 3; tick++) {
         await notifier.triggerTickForTest();
       }
-      expect(
-        env.mock.encryptedMlsGroupIds,
-        [const [1], const [1], const [1]],
-        reason: 'no tick may seal for a circle this device is out of',
-      );
+      expect(env.mock.encryptedMlsGroupIds, [
+        const [1],
+        const [1],
+        const [1],
+      ], reason: 'no tick may seal for a circle this device is out of');
       expect(
         env.mock.methodCalls.where((m) => m == 'publishSealedLocation'),
         hasLength(3),
@@ -477,12 +509,14 @@ void main() {
       await pumpEventQueue();
       await notifier.triggerTickForTest();
 
-      expect(notifier.eligibleKeysForTest, {_hex(const [1]), _hex(const [5])});
-      expect(
-        env.mock.encryptedMlsGroupIds.skip(3).map(_hex).toSet(),
-        {_hex(const [1]), _hex(const [5])},
-        reason: 'a circle this device is back in is shared with again',
-      );
+      expect(notifier.eligibleKeysForTest, {
+        _hex(const [1]),
+        _hex(const [5]),
+      });
+      expect(env.mock.encryptedMlsGroupIds.skip(3).map(_hex).toSet(), {
+        _hex(const [1]),
+        _hex(const [5]),
+      }, reason: 'a circle this device is back in is shared with again');
     });
 
     test('a blocked (Unrecoverable) circle is never in the burst', () async {
@@ -500,14 +534,19 @@ void main() {
         ..mock.setEngineState(const [3], CircleEngineState.unrecoverable);
       final notifier = await ready(env.container);
 
-      expect(notifier.eligibleKeysForTest, {_hex(const [1])});
+      expect(notifier.eligibleKeysForTest, {
+        _hex(const [1]),
+      });
 
       await notifier.triggerTickForTest();
 
       expect(
         env.mock.encryptedMlsGroupIds,
-        [const [1]],
-        reason: 'a blocked circle must never be sent to, and a burst that '
+        [
+          const [1],
+        ],
+        reason:
+            'a blocked circle must never be sent to, and a burst that '
             'publishes the whole roster is the one path that would',
       );
     });
@@ -530,41 +569,45 @@ void main() {
       );
     });
 
-    test('stopScheduling cancels the armed tick; startScheduling re-arms',
-        () async {
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final env = build([a]);
-      final notifier = await ready(env.container);
-      expect(notifier.eligibleKeysForTest, isNotEmpty);
-      expect(notifier.armedWakesForTest, 1);
+    test(
+      'stopScheduling cancels the armed tick; startScheduling re-arms',
+      () async {
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final env = build([a]);
+        final notifier = await ready(env.container);
+        expect(notifier.eligibleKeysForTest, isNotEmpty);
+        expect(notifier.armedWakesForTest, 1);
 
-      notifier.stopScheduling();
-      expect(notifier.isActiveForTest, isFalse);
-      expect(
-        notifier.eligibleKeysForTest,
-        isEmpty,
-        reason: 'paused (backgrounded): nothing left to publish to',
-      );
-      expect(
-        notifier.armedWakesForTest,
-        0,
-        reason: 'and no live foreground timer',
-      );
+        notifier.stopScheduling();
+        expect(notifier.isActiveForTest, isFalse);
+        expect(
+          notifier.eligibleKeysForTest,
+          isEmpty,
+          reason: 'paused (backgrounded): nothing left to publish to',
+        );
+        expect(
+          notifier.armedWakesForTest,
+          0,
+          reason: 'and no live foreground timer',
+        );
 
-      notifier.startScheduling();
-      await pumpEventQueue();
-      expect(notifier.isActiveForTest, isTrue);
-      expect(
-        notifier.eligibleKeysForTest,
-        {_hex(const [1])},
-        reason: 'resumed: the roster is rebuilt from the current circles',
-      );
-      expect(notifier.armedWakesForTest, 1, reason: 'and the tick is re-armed');
-    });
+        notifier.startScheduling();
+        await pumpEventQueue();
+        expect(notifier.isActiveForTest, isTrue);
+        expect(notifier.eligibleKeysForTest, {
+          _hex(const [1]),
+        }, reason: 'resumed: the roster is rebuilt from the current circles');
+        expect(
+          notifier.armedWakesForTest,
+          1,
+          reason: 'and the tick is re-armed',
+        );
+      },
+    );
 
     test('a circle blocked MID-burst is not published by it', () async {
       // A burst spans tens of seconds now, so the window between "this circle
@@ -605,7 +648,8 @@ void main() {
       expect(
         env.mock.encryptedMlsGroupIds,
         [firstOut],
-        reason: 'the burst must re-read eligibility before each publish, not '
+        reason:
+            'the burst must re-read eligibility before each publish, not '
             'trust the roster it captured when the tick fired',
       );
     });
@@ -641,7 +685,8 @@ void main() {
       expect(
         firsts.length,
         greaterThan(1),
-        reason: 'a fixed "circle 1 always goes first" makes the un-delayed '
+        reason:
+            'a fixed "circle 1 always goes first" makes the un-delayed '
             'circle a stable marker of the burst',
       );
     });
@@ -680,7 +725,8 @@ void main() {
       expect(
         armed.armedWakesForTest,
         0,
-        reason: 'the user left their last circle; a timer that survives that '
+        reason:
+            'the user left their last circle; a timer that survives that '
             'wakes the radio forever for nothing',
       );
     });
@@ -704,7 +750,8 @@ void main() {
       final notifier = await ready(env.container);
 
       expect(
-        notifier.rotationForTest, hasLength(roster),
+        notifier.rotationForTest,
+        hasLength(roster),
         reason: 'every eligible circle is in the queue, capped or not',
       );
 
@@ -719,7 +766,8 @@ void main() {
         expect(
           thisBurst,
           hasLength(kMaxCirclesPerBurst),
-          reason: 'a burst must spend its whole budget and no more: burst '
+          reason:
+              'a burst must spend its whole budget and no more: burst '
               '$burst published ${thisBurst.length}',
         );
         for (final key in thisBurst) {
@@ -728,8 +776,10 @@ void main() {
       }
 
       expect(
-        served.keys, hasLength(roster),
-        reason: 'a circle the rotation never reaches is a circle that stopped '
+        served.keys,
+        hasLength(roster),
+        reason:
+            'a circle the rotation never reaches is a circle that stopped '
             'sharing, silently',
       );
       // Over `roster` bursts of `kMaxCirclesPerBurst` each, a fair rotation
@@ -739,7 +789,8 @@ void main() {
       expect(
         counts.last - counts.first,
         lessThanOrEqualTo(1),
-        reason: 'the rotation must be fair to within one burst; counts were '
+        reason:
+            'the rotation must be fair to within one burst; counts were '
             '$counts',
       );
     });
@@ -774,7 +825,8 @@ void main() {
             rung * kMaxCirclesPerBurst + 1,
           ],
         ]),
-        reason: 'the table must cover both sides of every rung the cap '
+        reason:
+            'the table must cover both sides of every rung the cap '
             'produces, because a rung boundary is the only place a slice-size '
             'change shows: at 22 circles the period is still two bursts and at '
             '23 it is three',
@@ -803,8 +855,10 @@ void main() {
           }
         }
         expect(
-          servedAt, hasLength(n),
-          reason: 'a circle the sweep never reached cannot have a period at '
+          servedAt,
+          hasLength(n),
+          reason:
+              'a circle the sweep never reached cannot have a period at '
               'all, which would make the maximum below vacuous',
         );
 
@@ -817,7 +871,8 @@ void main() {
         expect(
           worst,
           period,
-          reason: 'at $n circles a circle waits $worst bursts between '
+          reason:
+              'at $n circles a circle waits $worst bursts between '
               'publishes, not the $period this ladder is recorded as; the '
               'ladder quoted in seconds on kMaxCirclesPerBurst is that number '
               'times the cadence bounds, so a slice-size change invalidates '
@@ -860,7 +915,8 @@ void main() {
       expect(
         served,
         hasLength(roster),
-        reason: 'three bursts across three foreground sessions must between '
+        reason:
+            'three bursts across three foreground sessions must between '
             'them reach all $roster circles; this run served ${served.length}, '
             'which is a queue that rewound to the same head on every resume',
       );
@@ -921,70 +977,77 @@ void main() {
       );
     });
 
-    test('a transient empty roster emission does not re-phase whose turn it is',
-        () async {
-      // The queue outlives an emptied roster: reconciled against one, the
-      // emission that brings the roster back would rebuild it from
-      // `updated_at DESC` and the deferred tail would be deferred again,
-      // inside one continuous run, with nothing in the logs to show it.
-      const roster = kMaxCirclesPerBurst + 2;
-      final env = build([
-        for (var i = 1; i <= roster; i++)
-          TestCircleFactory.createCircle(
-            mlsGroupId: [i],
-            nostrGroupId: [i],
-            members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+    test(
+      'a transient empty roster emission does not re-phase whose turn it is',
+      () async {
+        // The queue outlives an emptied roster: reconciled against one, the
+        // emission that brings the roster back would rebuild it from
+        // `updated_at DESC` and the deferred tail would be deferred again,
+        // inside one continuous run, with nothing in the logs to show it.
+        const roster = kMaxCirclesPerBurst + 2;
+        final env = build([
+          for (var i = 1; i <= roster; i++)
+            TestCircleFactory.createCircle(
+              mlsGroupId: [i],
+              nostrGroupId: [i],
+              members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+            ),
+        ]);
+        final notifier = await ready(env.container);
+
+        await notifier.triggerTickForTest();
+        final first = env.mock.encryptedMlsGroupIds.map(_hex).toSet();
+        expect(first, hasLength(kMaxCirclesPerBurst));
+
+        env.mock.emptyNextRead = true;
+        env.container.invalidate(circlesProvider);
+        expect(
+          await env.container.read(circlesProvider.future),
+          isEmpty,
+          reason:
+              'anti-vacuity: the read must actually reach the notifier as '
+              'an empty emission',
+        );
+        await pumpEventQueue();
+        expect(
+          notifier.eligibleKeysForTest,
+          isEmpty,
+          reason: 'and the roster must genuinely empty',
+        );
+
+        env.container.invalidate(circlesProvider);
+        await env.container.read(circlesProvider.future);
+        await pumpEventQueue();
+
+        final before = env.mock.encryptedMlsGroupIds.length;
+        await notifier.triggerTickForTest();
+        final second = env.mock.encryptedMlsGroupIds
+            .skip(before)
+            .map(_hex)
+            .toSet();
+
+        expect(
+          second,
+          isNot(first),
+          reason:
+              'the burst after an emptied roster served the same slice '
+              'again — that is the REWIND shape, and only build() may do '
+              'it, so an empty emission must not be enough to reset whose turn '
+              'it is',
+        );
+        expect(
+          second,
+          containsAll(
+            {
+              for (var i = 1; i <= roster; i++) _hex([i]),
+            }.difference(first),
           ),
-      ]);
-      final notifier = await ready(env.container);
-
-      await notifier.triggerTickForTest();
-      final first = env.mock.encryptedMlsGroupIds.map(_hex).toSet();
-      expect(first, hasLength(kMaxCirclesPerBurst));
-
-      env.mock.emptyNextRead = true;
-      env.container.invalidate(circlesProvider);
-      expect(
-        await env.container.read(circlesProvider.future),
-        isEmpty,
-        reason: 'anti-vacuity: the read must actually reach the notifier as '
-            'an empty emission',
-      );
-      await pumpEventQueue();
-      expect(
-        notifier.eligibleKeysForTest,
-        isEmpty,
-        reason: 'and the roster must genuinely empty',
-      );
-
-      env.container.invalidate(circlesProvider);
-      await env.container.read(circlesProvider.future);
-      await pumpEventQueue();
-
-      final before = env.mock.encryptedMlsGroupIds.length;
-      await notifier.triggerTickForTest();
-      final second = env.mock.encryptedMlsGroupIds
-          .skip(before)
-          .map(_hex)
-          .toSet();
-
-      expect(
-        second,
-        isNot(first),
-        reason: 'the burst after an emptied roster served the same slice '
-            'again — that is the REWIND shape, and only build() may do '
-            'it, so an empty emission must not be enough to reset whose turn '
-            'it is',
-      );
-      expect(
-        second,
-        containsAll(
-          {for (var i = 1; i <= roster; i++) _hex([i])}.difference(first),
-        ),
-        reason: 'and precisely: whatever the first burst deferred must LEAD '
-            'the next one, exactly as it would have without the emptying',
-      );
-    });
+          reason:
+              'and precisely: whatever the first burst deferred must LEAD '
+              'the next one, exactly as it would have without the emptying',
+        );
+      },
+    );
 
     test("a roster change keeps survivors' places in the queue", () async {
       // The ladder rests on the reconciliation being a MERGE: survivors hold
@@ -1037,14 +1100,16 @@ void main() {
       expect(
         secondBurst,
         containsAll(deferred),
-        reason: 'the circles the first burst deferred must still lead the '
+        reason:
+            'the circles the first burst deferred must still lead the '
             'second one; a join that reshuffles the queue makes every join a '
             'fresh start for the tail',
       );
       expect(
         secondBurst,
         isNot(contains(_hex(const [joiner]))),
-        reason: 'and the newcomer waits its turn at the back rather than '
+        reason:
+            'and the newcomer waits its turn at the back rather than '
             'overtaking $deferred, which have already waited a burst',
       );
     });
@@ -1073,10 +1138,9 @@ void main() {
       await pumpEventQueue();
 
       expect(notifier.rotationForTest, queued);
-      expect(
-        notifier.eligibleCircle(_hex(const [2]))?.nostrGroupId,
-        const [99],
-      );
+      expect(notifier.eligibleCircle(_hex(const [2]))?.nostrGroupId, const [
+        99,
+      ]);
     });
 
     test('a departed circle loses its place in the queue', () async {
@@ -1106,16 +1170,24 @@ void main() {
 
       expect(
         notifier.rotationForTest,
-        unorderedEquals(<String>[_hex(const [1]), _hex(const [3])]),
-        reason: 'the queue must hold exactly the live roster; a departed key '
+        unorderedEquals(<String>[
+          _hex(const [1]),
+          _hex(const [3]),
+        ]),
+        reason:
+            'the queue must hold exactly the live roster; a departed key '
             'left in it is a slot no burst can ever fill',
       );
 
       await notifier.triggerTickForTest();
       expect(
         env.mock.encryptedMlsGroupIds,
-        unorderedEquals(<List<int>>[const [1], const [3]]),
-        reason: 'and the survivors must still publish. A burst that trips over '
+        unorderedEquals(<List<int>>[
+          const [1],
+          const [3],
+        ]),
+        reason:
+            'and the survivors must still publish. A burst that trips over '
             'the departed key publishes nothing at all, and not just once: '
             '`JitteredScheduler._fire` swallows what the tick throws and '
             're-arms, so the whole session goes silent with no failed publish '
@@ -1127,8 +1199,12 @@ void main() {
       await notifier.triggerTickForTest();
       expect(
         env.mock.encryptedMlsGroupIds.skip(before),
-        unorderedEquals(<List<int>>[const [1], const [3]]),
-        reason: 'the tick after it too — the outage this covers lasts the rest '
+        unorderedEquals(<List<int>>[
+          const [1],
+          const [3],
+        ]),
+        reason:
+            'the tick after it too — the outage this covers lasts the rest '
             'of the foreground session',
       );
     });
@@ -1159,7 +1235,10 @@ void main() {
       await notifier.triggerTickForTest();
       expect(
         env.mock.encryptedMlsGroupIds,
-        unorderedEquals(<List<int>>[const [1], const [2]]),
+        unorderedEquals(<List<int>>[
+          const [1],
+          const [2],
+        ]),
       );
       expect(gps.fixes, 1, reason: 'one window for the burst, not one each');
 
@@ -1175,7 +1254,8 @@ void main() {
       expect(
         notifier.rotationForTest,
         hasLength(2),
-        reason: 'and the queue must really still hold both keys — that '
+        reason:
+            'and the queue must really still hold both keys — that '
             'disagreement IS the state under test',
       );
 
@@ -1183,13 +1263,17 @@ void main() {
 
       expect(
         env.mock.encryptedMlsGroupIds,
-        unorderedEquals(<List<int>>[const [1], const [2]]),
+        unorderedEquals(<List<int>>[
+          const [1],
+          const [2],
+        ]),
         reason: 'nothing new: the roster holds no circle to send to',
       );
       expect(
         gps.fixes,
         1,
-        reason: 'and no window may open for zero circles: the identity read, '
+        reason:
+            'and no window may open for zero circles: the identity read, '
             'the preference read and a 30 s GPS budget spent on nobody',
       );
 
@@ -1200,8 +1284,12 @@ void main() {
       await notifier.triggerTickForTest();
       expect(
         env.mock.encryptedMlsGroupIds.skip(before),
-        unorderedEquals(<List<int>>[const [1], const [2]]),
-        reason: 'and the plane is intact: the healthy emission publishes both '
+        unorderedEquals(<List<int>>[
+          const [1],
+          const [2],
+        ]),
+        reason:
+            'and the plane is intact: the healthy emission publishes both '
             'circles again',
       );
     });
@@ -1243,7 +1331,8 @@ void main() {
       expect(
         identical(notifier.armedSchedulerForTest, armed),
         isTrue,
-        reason: 'a new scheduler per emission abandons the old timer '
+        reason:
+            'a new scheduler per emission abandons the old timer '
             'uncancelled — the wake count then grows with roster churn',
       );
       expect(
@@ -1297,7 +1386,8 @@ void main() {
             .difference(env.mock.encryptCallTimes[0])
             .inMilliseconds,
         greaterThan(1000),
-        reason: 'the kind-445 created_at is a whole-second u64, so two '
+        reason:
+            'the kind-445 created_at is a whole-second u64, so two '
             'encrypts this close carry one identical stamp inside two signed '
             'events',
       );
@@ -1329,19 +1419,21 @@ void main() {
       );
       expect(
         spy.deferredKeys,
-        [_hex(const [1])],
-        reason: 'the deferral must be recorded against the circle it happened '
+        [
+          _hex(const [1]),
+        ],
+        reason:
+            'the deferral must be recorded against the circle it happened '
             'to, keyed the same way every other health input is',
       );
-      expect(
-        spy.deferredByUser,
-        [false],
-        reason: "a tick's hold is no user action: it waits out the window",
-      );
+      expect(spy.deferredByUser, [
+        false,
+      ], reason: "a tick's hold is no user action: it waits out the window");
       expect(
         spy.publishOutcomes,
         isEmpty,
-        reason: 'a deferral is not a publish verdict — recording one would '
+        reason:
+            'a deferral is not a publish verdict — recording one would '
             'mis-attribute the outage to the relay plane',
       );
     });
@@ -1361,7 +1453,10 @@ void main() {
 
       logs
         ..assertContains('[LocationPublishScheduler] send held by the core')
-        ..assertNoNeedles([_hex(const [0xab, 1]), _hex(const [0xcd, 2])]);
+        ..assertNoNeedles([
+          _hex(const [0xab, 1]),
+          _hex(const [0xcd, 2]),
+        ]);
     });
 
     test('a SENT publish still routes to the publish verdict', () async {
@@ -1404,21 +1499,27 @@ void main() {
       );
       final env = build([a, b]);
       final sink = _RecordingSink();
-      final notifier = await ready(env.container)..setTickSink(sink);
+      final notifier = await ready(env.container)
+        ..setTickSink(sink);
 
       await notifier.triggerTickForTest();
 
       expect(
         sink.ticks,
-        unorderedEquals(<String>[_hex(const [1]), _hex(const [2])]),
-        reason: 'every circle is handed over before the first await, so the '
+        unorderedEquals(<String>[
+          _hex(const [1]),
+          _hex(const [2]),
+        ]),
+        reason:
+            'every circle is handed over before the first await, so the '
             'coordinator carries them all in ONE burst instead of opening a '
             'socket per circle — the iOS-background half of the wake claim',
       );
       expect(
         env.mock.encryptedMlsGroupIds,
         isEmpty,
-        reason: 'publishing before the burst opened would encrypt at a stale '
+        reason:
+            'publishing before the burst opened would encrypt at a stale '
             'epoch and skip the backlog the burst exists to ingest',
       );
     });
@@ -1433,11 +1534,14 @@ void main() {
       );
       final env = build([a]);
       final sink = _RecordingSink();
-      final notifier = await ready(env.container)..setTickSink(sink);
+      final notifier = await ready(env.container)
+        ..setTickSink(sink);
 
       await notifier.triggerTickForTest();
 
-      expect(sink.ticks, [_hex(const [1])]);
+      expect(sink.ticks, [
+        _hex(const [1]),
+      ]);
       expect(sink.circles.single.nostrGroupId, const [10, 11]);
     });
 
@@ -1449,14 +1553,17 @@ void main() {
       );
       final env = build([a]);
       final sink = _RecordingSink();
-      final notifier = await ready(env.container)..setTickSink(sink);
+      final notifier = await ready(env.container)
+        ..setTickSink(sink);
 
       await notifier.triggerTickForTest();
       notifier.setTickSink(null);
       await notifier.triggerTickForTest();
 
       expect(sink.ticks, hasLength(1));
-      expect(env.mock.encryptedMlsGroupIds, [const [1]]);
+      expect(env.mock.encryptedMlsGroupIds, [
+        const [1],
+      ]);
     });
 
     group('a roster that empties behind the sink', () {
@@ -1544,7 +1651,8 @@ void main() {
           expect(
             notifier.armedSchedulerForTest,
             same(armed),
-            reason: 'behind the sink the tick is the only wake: disarmed, '
+            reason:
+                'behind the sink the tick is the only wake: disarmed, '
                 'nothing re-arms it until the app comes back',
           );
 
@@ -1553,16 +1661,21 @@ void main() {
           expect(
             reads(env.mock),
             before + 1,
-            reason: 'the tick re-read the roster instead of waiting for a '
+            reason:
+                'the tick re-read the roster instead of waiting for a '
                 'peer event that only a burst could fetch',
           );
           expect(sink.ticks, isEmpty, reason: 'and started no burst');
-          expect(notifier.eligibleKeysForTest, {_hex(const [1])});
+          expect(notifier.eligibleKeysForTest, {
+            _hex(const [1]),
+          });
 
           async.elapse(const Duration(seconds: 120));
           expect(
             sink.ticks,
-            [_hex(const [1])],
+            [
+              _hex(const [1]),
+            ],
             reason: 'the next tick bursts for the circle the re-read restored',
           );
           expect(env.mock.encryptedMlsGroupIds, isEmpty);
@@ -1591,7 +1704,8 @@ void main() {
           expect(
             sink.ticks,
             isEmpty,
-            reason: 'a tick with nothing to publish must not open a burst: a '
+            reason:
+                'a tick with nothing to publish must not open a burst: a '
                 'connect and a REQ set for nobody',
           );
           expect(gps.fixes, 0, reason: 'nor spend a GPS window');
@@ -1626,8 +1740,13 @@ void main() {
           final before = reads(env.mock);
           async.elapse(const Duration(seconds: 121));
           expect(notifier.armedWakesForTest, 0);
-          expect(reads(env.mock), before, reason: 'no re-read in the '
-              'foreground: its resume re-reads the roster itself');
+          expect(
+            reads(env.mock),
+            before,
+            reason:
+                'no re-read in the '
+                'foreground: its resume re-reads the roster itself',
+          );
           async.elapse(const Duration(seconds: 10 * 120));
           expect(sink.ticks, isEmpty);
           expect(env.mock.encryptedMlsGroupIds, isEmpty);
@@ -1635,8 +1754,7 @@ void main() {
       });
     });
 
-    test('the tick watchdog reports a slow burst but never cancels it',
-        () async {
+    test('the tick watchdog reports a slow burst but never cancels it', () async {
       // `Future.timeout` does not cancel the future it wraps. If this chain
       // treated the bound as a cancellation, a burst that ran long would be
       // abandoned with the engine still live and its sockets still open — for
@@ -1669,7 +1787,8 @@ void main() {
       expect(
         sink.completed,
         isEmpty,
-        reason: 'anti-vacuity: the first burst is still running, so the chain '
+        reason:
+            'anti-vacuity: the first burst is still running, so the chain '
             'moved on because of the watchdog and nothing else',
       );
 
@@ -1684,59 +1803,63 @@ void main() {
           _hex(const [1]),
           _hex(const [2]),
         ]),
-        reason: 'two ticks over two circles: every handover still completes '
+        reason:
+            'two ticks over two circles: every handover still completes '
             'on its own after the chain moved on — a count alone would pass a '
             'chain that handed one circle over four times and left the other '
             'silent',
       );
     });
 
-    test('the eligible roster answers a burst asking about one circle',
-        () async {
-      // A burst queues a circle at tick time and publishes up to a minute
-      // later, so it re-reads eligibility at fire time — and this roster is
-      // where the same `filterPublishEligibleCircles` check the foreground
-      // makes already lives.
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final env = build([a]);
-      final notifier = await ready(env.container);
+    test(
+      'the eligible roster answers a burst asking about one circle',
+      () async {
+        // A burst queues a circle at tick time and publishes up to a minute
+        // later, so it re-reads eligibility at fire time — and this roster is
+        // where the same `filterPublishEligibleCircles` check the foreground
+        // makes already lives.
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final env = build([a]);
+        final notifier = await ready(env.container);
 
-      expect(
-        notifier.eligibleCircle(_hex(const [1]))?.nostrGroupId,
-        const [10],
-      );
-      expect(
-        notifier.eligibleCircle(_hex(const [99])),
-        isNull,
-        reason: 'a key this scheduler never tracked is not a publish target',
-      );
-    });
+        expect(notifier.eligibleCircle(_hex(const [1]))?.nostrGroupId, const [
+          10,
+        ]);
+        expect(
+          notifier.eligibleCircle(_hex(const [99])),
+          isNull,
+          reason: 'a key this scheduler never tracked is not a publish target',
+        );
+      },
+    );
 
-    test('a circle blocked after its tick stops being an eligible target',
-        () async {
-      // The engine flags a circle Unrecoverable while it sits in a burst's due
-      // set. Sending to it is the one thing `CircleService` says must never
-      // happen, and nothing else would ever take it out of that set.
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final env = build([a]);
-      final notifier = await ready(env.container);
-      expect(notifier.eligibleCircle(_hex(const [1])), isNotNull);
+    test(
+      'a circle blocked after its tick stops being an eligible target',
+      () async {
+        // The engine flags a circle Unrecoverable while it sits in a burst's due
+        // set. Sending to it is the one thing `CircleService` says must never
+        // happen, and nothing else would ever take it out of that set.
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final env = build([a]);
+        final notifier = await ready(env.container);
+        expect(notifier.eligibleCircle(_hex(const [1])), isNotNull);
 
-      env.mock.setEngineState(const [1], CircleEngineState.unrecoverable);
-      env.container.invalidate(circlesProvider);
-      await env.container.read(circlesProvider.future);
-      await pumpEventQueue();
+        env.mock.setEngineState(const [1], CircleEngineState.unrecoverable);
+        env.container.invalidate(circlesProvider);
+        await env.container.read(circlesProvider.future);
+        await pumpEventQueue();
 
-      expect(notifier.eligibleCircle(_hex(const [1])), isNull);
-    });
+        expect(notifier.eligibleCircle(_hex(const [1])), isNull);
+      },
+    );
 
     test('nothing is eligible once the scheduler has stopped', () async {
       // `stopScheduling` is how the foreground takes publishing back (and how
@@ -1749,33 +1872,39 @@ void main() {
         members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
       );
       final env = build([a]);
-      final notifier = await ready(env.container)..stopScheduling();
+      final notifier = await ready(env.container)
+        ..stopScheduling();
 
       expect(notifier.eligibleCircle(_hex(const [1])), isNull);
     });
 
-    test('a burst publish shares one window across every circle it publishes',
-        () async {
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final b = TestCircleFactory.createCircle(
-        mlsGroupId: const [2],
-        nostrGroupId: const [20],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final env = build([a, b]);
-      final notifier = await ready(env.container);
+    test(
+      'a burst publish shares one window across every circle it publishes',
+      () async {
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final b = TestCircleFactory.createCircle(
+          mlsGroupId: const [2],
+          nostrGroupId: const [20],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final env = build([a, b]);
+        final notifier = await ready(env.container);
 
-      final fix = await notifier.openBurstPublishWindow([a, b]);
-      expect(fix, isNotNull);
-      await notifier.publishInBurst(a, fix!);
-      await notifier.publishInBurst(b, fix);
+        final fix = await notifier.openBurstPublishWindow([a, b]);
+        expect(fix, isNotNull);
+        await notifier.publishInBurst(a, fix!);
+        await notifier.publishInBurst(b, fix);
 
-      expect(env.mock.encryptedMlsGroupIds, [const [1], const [2]]);
-    });
+        expect(env.mock.encryptedMlsGroupIds, [
+          const [1],
+          const [2],
+        ]);
+      },
+    );
 
     test('the disclosure gate refuses a burst window too', () async {
       final a = TestCircleFactory.createCircle(
@@ -1790,33 +1919,35 @@ void main() {
       expect(env.mock.encryptedMlsGroupIds, isEmpty);
     });
 
-    test('a window that fails is recorded against every circle waiting on it',
-        () async {
-      // One fix serves the whole burst, so one dead GPS is every due circle's
-      // failed publish. Without the attribution the health model would only
-      // learn about it from silence, up to two publish intervals later.
-      final a = TestCircleFactory.createCircle(
-        mlsGroupId: const [1],
-        nostrGroupId: const [10],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final b = TestCircleFactory.createCircle(
-        mlsGroupId: const [2],
-        nostrGroupId: const [20],
-        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-      );
-      final spy = _SpyHealthNotifier();
-      final env = build([a, b], health: spy, locationService: _DeadGps());
-      final notifier = await ready(env.container);
+    test(
+      'a window that fails is recorded against every circle waiting on it',
+      () async {
+        // One fix serves the whole burst, so one dead GPS is every due circle's
+        // failed publish. Without the attribution the health model would only
+        // learn about it from silence, up to two publish intervals later.
+        final a = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final b = TestCircleFactory.createCircle(
+          mlsGroupId: const [2],
+          nostrGroupId: const [20],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final spy = _SpyHealthNotifier();
+        final env = build([a, b], health: spy, locationService: _DeadGps());
+        final notifier = await ready(env.container);
 
-      expect(await notifier.openBurstPublishWindow([a, b]), isNull);
+        expect(await notifier.openBurstPublishWindow([a, b]), isNull);
 
-      expect(
-        spy.publishOutcomes.map((o) => o.key),
-        [_hex(const [1]), _hex(const [2])],
-      );
-      expect(spy.publishOutcomes.every((o) => !o.acked), isTrue);
-    });
+        expect(spy.publishOutcomes.map((o) => o.key), [
+          _hex(const [1]),
+          _hex(const [2]),
+        ]);
+        expect(spy.publishOutcomes.every((o) => !o.acked), isTrue);
+      },
+    );
 
     test('a burst pass that skipped its publish is recorded against every '
         'circle it dropped', () async {
@@ -1839,10 +1970,10 @@ void main() {
       final notifier = await ready(env.container)
         ..recordBurstPublishSkipped([a, b]);
 
-      expect(
-        spy.publishOutcomes.map((o) => o.key),
-        [_hex(const [1]), _hex(const [2])],
-      );
+      expect(spy.publishOutcomes.map((o) => o.key), [
+        _hex(const [1]),
+        _hex(const [2]),
+      ]);
       expect(spy.publishOutcomes.every((o) => !o.acked), isTrue);
       expect(env.mock.encryptedMlsGroupIds, isEmpty);
 
@@ -1852,7 +1983,8 @@ void main() {
       expect(
         spy.publishOutcomes,
         hasLength(2),
-        reason: 'a stopped scheduler publishes nothing, so a burst behind it '
+        reason:
+            'a stopped scheduler publishes nothing, so a burst behind it '
             'skipped nothing',
       );
     });
@@ -1873,7 +2005,9 @@ void main() {
       await notifier.publishInBurst(a, fix!);
 
       expect(env.mock.methodCalls, isNot(contains('publishSealedLocation')));
-      expect(spy.deferredKeys, [_hex(const [1])]);
+      expect(spy.deferredKeys, [
+        _hex(const [1]),
+      ]);
       expect(spy.publishOutcomes, isEmpty);
     });
   });
@@ -1887,7 +2021,7 @@ void main() {
 /// follows it is the roster coming back.
 class _FlakyCircleService extends MockCircleService {
   _FlakyCircleService({required List<Circle> circles})
-      : super(circles: circles);
+    : super(circles: circles);
 
   /// Set to make exactly the next [getVisibleCircles] throw. Self-clearing, so
   /// the read after it is healthy.
@@ -2037,18 +2171,16 @@ class _FixedLocationService implements LocationService {
   @override
   Future<Position> getCurrentLocation() async {
     fixes++;
-    return Position(
-      latitude: 37,
-      longitude: -122,
-      timestamp: DateTime.now(),
-    );
+    return Position(latitude: 37, longitude: -122, timestamp: DateTime.now());
   }
+
   @override
   Future<Position> getCurrentLocationFresh() async => getCurrentLocation();
   @override
   Stream<Position> getLocationStream() async* {
     yield await getCurrentLocation();
   }
+
   @override
   Future<bool> isLocationServiceEnabled() async => true;
   @override

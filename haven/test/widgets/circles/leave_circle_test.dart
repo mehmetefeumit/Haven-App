@@ -208,7 +208,8 @@ void main() {
       expect(
         service.methodCalls,
         isNot(contains('leaveCircle')),
-        reason: 'no member receives anything for a disbanded circle, so no '
+        reason:
+            'no member receives anything for a disbanded circle, so no '
             'leave proposal is staged or sent',
       );
       expect(find.text('Left circle successfully'), findsOneWidget);
@@ -238,8 +239,9 @@ void main() {
     });
 
     testWidgets('a leave still being carried on says neither "left" nor an '
-        'error, records the deferred-send cause and arms its follow-up',
-        (tester) async {
+        'error, records the deferred-send cause and arms its follow-up', (
+      tester,
+    ) async {
       setTallViewport(tester);
       final health = _RecordingHealth();
       final scheduler = _RecordingScheduler();
@@ -368,8 +370,9 @@ void main() {
       });
     }
 
-    testWidgets('a leave a carry-on ended closes the open circle sheet',
-        (tester) async {
+    testWidgets('a leave a carry-on ended closes the open circle sheet', (
+      tester,
+    ) async {
       setTallViewport(tester);
       await tester.pumpWidget(
         _buildTestWidget(mockService: mockService, selectedCircle: testCircle),
@@ -395,7 +398,8 @@ void main() {
       expect(
         tester.takeAnnouncements().map((a) => a.message),
         ['Left circle successfully'],
-        reason: 'a screen-reader user is not told the sheet closed because '
+        reason:
+            'a screen-reader user is not told the sheet closed because '
             'the leave ended',
       );
     });
@@ -623,8 +627,9 @@ void main() {
       );
     });
 
-    testWidgets('while this device is leaving, Leave is disabled and says so',
-        (tester) async {
+    testWidgets('while this device is leaving, Leave is disabled and says so', (
+      tester,
+    ) async {
       setTallViewport(tester);
       final circle = circleWith(selfAdmin: false, withOthers: true);
       await tester.pumpWidget(
@@ -654,8 +659,9 @@ void main() {
       expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
     });
 
-    testWidgets("another circle's leave leaves this circle's Leave enabled",
-        (tester) async {
+    testWidgets("another circle's leave leaves this circle's Leave enabled", (
+      tester,
+    ) async {
       setTallViewport(tester);
       final circle = circleWith(selfAdmin: false, withOthers: true);
       await tester.pumpWidget(

@@ -8,17 +8,20 @@ import 'package:haven/src/services/circle_service.dart';
 
 void main() {
   test('every driver status maps to the delivery it means', () {
-    expect({for (final s in PublishStatusFfi.values) s: changeDeliveryOf(s)}, {
-      PublishStatusFfi.confirmed: ChangeDelivery.applied,
-      // Staged and recorded, sent again until a relay takes it.
-      PublishStatusFfi.unresolved: ChangeDelivery.awaitingRelays,
-      // Not made: made later, or retired at the next open with a notice.
-      PublishStatusFfi.queued: ChangeDelivery.awaitingRelays,
-      PublishStatusFfi.rolledBack: ChangeDelivery.rejected,
-      PublishStatusFfi.stale: ChangeDelivery.rejected,
-      PublishStatusFfi.unrecorded: ChangeDelivery.rejected,
-      PublishStatusFfi.refused: ChangeDelivery.rejected,
-    });
+    expect(
+      {for (final s in PublishStatusFfi.values) s: changeDeliveryOf(s)},
+      {
+        PublishStatusFfi.confirmed: ChangeDelivery.applied,
+        // Staged and recorded, sent again until a relay takes it.
+        PublishStatusFfi.unresolved: ChangeDelivery.awaitingRelays,
+        // Not made: made later, or retired at the next open with a notice.
+        PublishStatusFfi.queued: ChangeDelivery.awaitingRelays,
+        PublishStatusFfi.rolledBack: ChangeDelivery.rejected,
+        PublishStatusFfi.stale: ChangeDelivery.rejected,
+        PublishStatusFfi.unrecorded: ChangeDelivery.rejected,
+        PublishStatusFfi.refused: ChangeDelivery.rejected,
+      },
+    );
   });
 
   test('only an acknowledged, applied commit is shown as made', () {

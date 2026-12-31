@@ -244,13 +244,7 @@ class FakeChangeDriver implements CircleChangeDriver {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
-  }) => _answer(
-    'repairRotation',
-    circle,
-    mlsGroupId,
-    foreground,
-    () => repair,
-  );
+  }) => _answer('repairRotation', circle, mlsGroupId, foreground, () => repair);
 
   @override
   Future<ReinviteDrivenFfi> reinvite({
@@ -272,13 +266,8 @@ class FakeChangeDriver implements CircleChangeDriver {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
-  }) => _answer(
-    'circleRecovery',
-    circle,
-    mlsGroupId,
-    foreground,
-    () => recovery,
-  );
+  }) =>
+      _answer('circleRecovery', circle, mlsGroupId, foreground, () => recovery);
 
   @override
   Future<IngestOutcomeFfi> ingest({
@@ -359,13 +348,7 @@ class FakeChangeDriver implements CircleChangeDriver {
     required SealedLocationFfi sealed,
   }) {
     publishedSeals.add(sealed);
-    return _answer(
-      'publishLocation',
-      circle,
-      null,
-      false,
-      () => publishAnswer,
-    );
+    return _answer('publishLocation', circle, null, false, () => publishAnswer);
   }
 }
 

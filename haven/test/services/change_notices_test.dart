@@ -58,7 +58,11 @@ void main() {
   final first = ChangeNoteFfi.values.first;
 
   test('a notice not shown is not acknowledged', () async {
-    final manager = _Manager(notices: [_Notice([first])]);
+    final manager = _Manager(
+      notices: [
+        _Notice([first]),
+      ],
+    );
     final shown = <List<ChangeNoteFfi>>[];
 
     await ChangeNotices(manager: () async => manager).showAndAcknowledge(
@@ -104,22 +108,24 @@ void main() {
     expect(manager.acknowledged, [same(stale), same(fresh)]);
   });
 
-  test('a notice with no note shows nothing and acknowledges nothing',
-      () async {
-    final manager = _Manager(notices: [_Notice(const [])]);
-    var showings = 0;
+  test(
+    'a notice with no note shows nothing and acknowledges nothing',
+    () async {
+      final manager = _Manager(notices: [_Notice(const [])]);
+      var showings = 0;
 
-    await ChangeNotices(manager: () async => manager).showAndAcknowledge(
-      group,
-      (_) async {
-        showings++;
-        return true;
-      },
-    );
+      await ChangeNotices(manager: () async => manager).showAndAcknowledge(
+        group,
+        (_) async {
+          showings++;
+          return true;
+        },
+      );
 
-    expect(showings, 0);
-    expect(manager.acknowledged, isEmpty);
-  });
+      expect(showings, 0);
+      expect(manager.acknowledged, isEmpty);
+    },
+  );
 
   test('only the change card asks for a notice to be shown and '
       'acknowledged', () {
@@ -137,9 +143,12 @@ void main() {
         callers.add('${file.path}: showAndAcknowledge');
       }
     }
-    expect(callers, unorderedEquals([
-      'lib/src/services/change_notices.dart',
-      'lib/src/widgets/circles/change_notice_card.dart: showAndAcknowledge',
-    ]));
+    expect(
+      callers,
+      unorderedEquals([
+        'lib/src/services/change_notices.dart',
+        'lib/src/widgets/circles/change_notice_card.dart: showAndAcknowledge',
+      ]),
+    );
   });
 }

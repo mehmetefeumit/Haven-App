@@ -33,8 +33,7 @@ Circle _circle(String displayName) => Circle(
 );
 
 final _identity = Identity(
-  pubkeyHex:
-      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  pubkeyHex: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   npub: 'npub1test',
   createdAt: DateTime.utc(2026),
 );
@@ -89,8 +88,9 @@ void main() {
       addTearDown(container.dispose);
       await container.read(identityProvider.future);
 
-      final result =
-          await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+      final result = await repairSelectedCircleEpoch(
+        container.read(Provider((r) => r)),
+      );
 
       expect(result, isA<EpochRepairAwaitingRelays>());
       expect(health.deferred, [sharingCircleKey(selected)]);
@@ -114,20 +114,22 @@ void main() {
       expect(health.deferred, isEmpty);
     });
 
-    test('runs against the SELECTED circle, with this device identity',
-        () async {
+    test('runs against the SELECTED circle, with this device identity', () async {
       final service = MockCircleService()
         ..repairCircleEpochResult = const EpochRepairApplied();
-      final container =
-          _container(service: service, selected: _circle('picked'));
+      final container = _container(
+        service: service,
+        selected: _circle('picked'),
+      );
       addTearDown(container.dispose);
       // The identity provider is a FutureProvider; the leg reads its cached
       // value, so it has to have resolved first — exactly as it has by the time
       // a user can press the button.
       await container.read(identityProvider.future);
 
-      final result =
-          await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+      final result = await repairSelectedCircleEpoch(
+        container.read(Provider((r) => r)),
+      );
 
       expect(result, isA<EpochRepairApplied>());
       expect(service.repairCircleEpochCalls, hasLength(1));
@@ -142,8 +144,9 @@ void main() {
       addTearDown(container.dispose);
       await container.read(identityProvider.future);
 
-      final result =
-          await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+      final result = await repairSelectedCircleEpoch(
+        container.read(Provider((r) => r)),
+      );
 
       expect(result, isNull);
       expect(
@@ -163,8 +166,9 @@ void main() {
       addTearDown(container.dispose);
       await container.read(identityProvider.future);
 
-      final result =
-          await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+      final result = await repairSelectedCircleEpoch(
+        container.read(Provider((r) => r)),
+      );
 
       expect(result, isNull);
       expect(service.repairCircleEpochCalls, isEmpty);
@@ -172,14 +176,16 @@ void main() {
 
     test('surfaces a skip reason unchanged', () async {
       final service = MockCircleService()
-        ..repairCircleEpochResult =
-            const EpochRepairSkipped(SkipReasonFfi.epochUnrecoverable);
+        ..repairCircleEpochResult = const EpochRepairSkipped(
+          SkipReasonFfi.epochUnrecoverable,
+        );
       final container = _container(service: service, selected: _circle('c'));
       addTearDown(container.dispose);
       await container.read(identityProvider.future);
 
-      final result =
-          await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+      final result = await repairSelectedCircleEpoch(
+        container.read(Provider((r) => r)),
+      );
 
       // The banner branches on this: collapsing it would cost the user the
       // one piece of information that tells them what to do instead.
@@ -195,8 +201,9 @@ void main() {
 
     test('swallows a failure instead of letting engine text escape', () async {
       final service = MockCircleService()
-        ..repairCircleEpochError =
-            const CircleServiceException('Failed to repair the circle');
+        ..repairCircleEpochError = const CircleServiceException(
+          'Failed to repair the circle',
+        );
       final container = _container(service: service, selected: _circle('c'));
       addTearDown(container.dispose);
       await container.read(identityProvider.future);
@@ -204,8 +211,9 @@ void main() {
       // Rule 8: nothing thrown, nothing rendered. The other repair legs have
       // already run by this point and their work must not be undone by this
       // one failing.
-      final result =
-          await repairSelectedCircleEpoch(container.read(Provider((r) => r)));
+      final result = await repairSelectedCircleEpoch(
+        container.read(Provider((r) => r)),
+      );
 
       expect(result, isNull);
     });

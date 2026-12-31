@@ -188,12 +188,13 @@ void main() {
       expect(find.byKey(WidgetKeys.sharingHealthRepairButton), findsNothing);
     });
 
-    testWidgets('an accepted repair shows the repair answer and not another one', (
-      tester,
-    ) async {
-      await pumpWith(tester, const EpochRepairApplied());
-      expect(find.text(l10n.sharingHealthRepairSent), findsOneWidget);
-    });
+    testWidgets(
+      'an accepted repair shows the repair answer and not another one',
+      (tester) async {
+        await pumpWith(tester, const EpochRepairApplied());
+        expect(find.text(l10n.sharingHealthRepairSent), findsOneWidget);
+      },
+    );
 
     testWidgets('a retryable skip still says something', (tester) async {
       // A tap that produces no visible change reads as a broken button. These

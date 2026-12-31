@@ -19,28 +19,35 @@ void main() {
   const a = [1, 1, 1];
   const b = [2, 2, 2];
 
-  ({LeaverBackstop backstop, FakeChangeDriver driver, _Roster manager})
-  build({DateTime Function()? clock}) => (
+  ({LeaverBackstop backstop, FakeChangeDriver driver, _Roster manager}) build({
+    DateTime Function()? clock,
+  }) => (
     backstop: LeaverBackstop(clock: clock),
     driver: FakeChangeDriver(),
     manager: _Roster([a, b]),
   );
 
-  test('a background plane asks every circle once, claiming no foreground',
-      () async {
-    final t = build();
+  test(
+    'a background plane asks every circle once, claiming no foreground',
+    () async {
+      final t = build();
 
-    final carried = await t.backstop.carryOn(
-      manager: t.manager,
-      driver: t.driver,
-    );
+      final carried = await t.backstop.carryOn(
+        manager: t.manager,
+        driver: t.driver,
+      );
 
-    expect(carried.left, isEmpty, reason: 'no circle has a leave: none ended');
-    expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
-    expect(t.driver.groupIds, [a, b]);
-    expect(t.driver.managers, everyElement(same(t.manager)));
-    expect(t.driver.foregrounds, [false, false]);
-  });
+      expect(
+        carried.left,
+        isEmpty,
+        reason: 'no circle has a leave: none ended',
+      );
+      expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
+      expect(t.driver.groupIds, [a, b]);
+      expect(t.driver.managers, everyElement(same(t.manager)));
+      expect(t.driver.foregrounds, [false, false]);
+    },
+  );
 
   test('a foreground plane claims the foreground, and a pause stops it at '
       'the next circle', () async {
@@ -58,29 +65,35 @@ void main() {
     expect(driver.foregrounds, [true]);
   });
 
-  test('a leave refused until an admin steps down ends unmade: never asked '
-      'for again, never handed back as left, and said with fixed text',
-      () async {
-    final capture = LogCapture.install();
-    final t = build();
-    t.driver.resumeLeaveOutcomes = {
-      a.join(','): const LeaveOutcomeFfi(
-        status: LeaveStatusFfi.adminMustStepDown,
-      ),
-    };
+  test(
+    'a leave refused until an admin steps down ends unmade: never asked '
+    'for again, never handed back as left, and said with fixed text',
+    () async {
+      final capture = LogCapture.install();
+      final t = build();
+      t.driver.resumeLeaveOutcomes = {
+        a.join(','): const LeaveOutcomeFfi(
+          status: LeaveStatusFfi.adminMustStepDown,
+        ),
+      };
 
-    final carried = await t.backstop.carryOn(
-      manager: t.manager,
-      driver: t.driver,
-      inFront: () => true,
-    );
+      final carried = await t.backstop.carryOn(
+        manager: t.manager,
+        driver: t.driver,
+        inFront: () => true,
+      );
 
-    expect(carried.left, isEmpty);
-    expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
-    capture
-      ..assertContains('[Leave] carry-on ended unmade')
-      ..assertNoNeedles([_hex(a), _hex(_nostrIdOf(a)), 'wss://circle.example']);
-  });
+      expect(carried.left, isEmpty);
+      expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
+      capture
+        ..assertContains('[Leave] carry-on ended unmade')
+        ..assertNoNeedles([
+          _hex(a),
+          _hex(_nostrIdOf(a)),
+          'wss://circle.example',
+        ]);
+    },
+  );
 
   test('a leave that ended, or whose circle is gone, is handed back by its '
       'public id', () async {
@@ -129,11 +142,11 @@ void main() {
 
     now = now.add(const Duration(seconds: 29));
     await wake();
-    expect(
-      t.driver.groupIds,
-      [a, b, a],
-      reason: 'b was asked again inside the 30 s its last answer named',
-    );
+    expect(t.driver.groupIds, [
+      a,
+      b,
+      a,
+    ], reason: 'b was asked again inside the 30 s its last answer named');
 
     now = now.add(const Duration(seconds: 1));
     await wake();
@@ -154,11 +167,11 @@ void main() {
     now = now.add(const Duration(seconds: 10));
 
     await t.backstop.carryOn(manager: t.manager, driver: t.driver);
-    expect(
-      t.driver.groupIds,
-      [a, b, b],
-      reason: 'premise: a is inside its wait',
-    );
+    expect(t.driver.groupIds, [
+      a,
+      b,
+      b,
+    ], reason: 'premise: a is inside its wait');
     await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
@@ -233,22 +246,24 @@ void main() {
     ]);
   });
 
-  test('an unreadable roster asks nothing and says so with a type alone',
-      () async {
-    final capture = LogCapture.install();
-    final t = build();
+  test(
+    'an unreadable roster asks nothing and says so with a type alone',
+    () async {
+      final capture = LogCapture.install();
+      final t = build();
 
-    final carried = await t.backstop.carryOn(
-      manager: _Roster.unreadable(),
-      driver: t.driver,
-      inFront: () => true,
-    );
+      final carried = await t.backstop.carryOn(
+        manager: _Roster.unreadable(),
+        driver: t.driver,
+        inFront: () => true,
+      );
 
-    expect(carried.left, isEmpty);
-    expect(t.driver.calls, isEmpty);
-    expect(capture.joined, contains('[Leave] carry-on: circles unreadable'));
-    capture.assertNoNeedles([_Roster.planted]);
-  });
+      expect(carried.left, isEmpty);
+      expect(t.driver.calls, isEmpty);
+      expect(capture.joined, contains('[Leave] carry-on: circles unreadable'));
+      capture.assertNoNeedles([_Roster.planted]);
+    },
+  );
 }
 
 List<int> _nostrIdOf(List<int> groupId) => [for (final x in groupId) x + 100];

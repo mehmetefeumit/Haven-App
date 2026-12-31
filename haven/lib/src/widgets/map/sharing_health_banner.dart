@@ -509,8 +509,9 @@ class _SharingHealthBannerState extends ConsumerState<SharingHealthBanner> {
       EpochRepairSkipped(reason: SkipReasonFfi.recentEpochChange) ||
       EpochRepairSkipped(reason: SkipReasonFfi.recentInboundTraffic) ||
       EpochRepairSkipped(reason: SkipReasonFfi.pendingProposal) ||
-      EpochRepairSkipped(reason: SkipReasonFfi.rotatedRecently) =>
-        l10n.sharingHealthRepairNothingToDo,
+      EpochRepairSkipped(
+        reason: SkipReasonFfi.rotatedRecently,
+      ) => l10n.sharingHealthRepairNothingToDo,
       // Queued, or awaiting its relays: the circle's standing cause says so.
       EpochRepairDeferred() => null,
       EpochRepairAwaitingRelays() => null,

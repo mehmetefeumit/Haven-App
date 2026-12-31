@@ -509,7 +509,8 @@ void main() {
         expect(
           removal.status,
           PublishStatusFfi.confirmed,
-          reason: 'the removal must be acknowledged and applied before its '
+          reason:
+              'the removal must be acknowledged and applied before its '
               'forward secrecy is tested',
         );
 
@@ -782,7 +783,8 @@ void main() {
               )
               .isAdmin,
           isTrue,
-          reason: 'the admin gate the sheet applies reads this exact flag off '
+          reason:
+              'the admin gate the sheet applies reads this exact flag off '
               'the engine — if the creator is not marked admin here, the '
               'remove affordance is never offered to anyone',
         );
@@ -843,7 +845,8 @@ void main() {
         expect(
           removeButton.evaluate().length,
           equals(1),
-          reason: 'an admin looking at a co-member must be offered the '
+          reason:
+              'an admin looking at a co-member must be offered the '
               'removal — this is the wiring that did not exist before',
         );
 
@@ -875,7 +878,8 @@ void main() {
             (m) => m.pubkey.toLowerCase() == bobPubkeyHex.toLowerCase(),
           ),
           isFalse,
-          reason: 'a tap on the row must have staged, published, acked and '
+          reason:
+              'a tap on the row must have staged, published, acked and '
               'applied a real Remove commit',
         );
 

@@ -47,31 +47,28 @@ void main() {
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  test(
-    'onDestroy releases an in-flight decorrelation wait instead of sitting '
-    'out the rest of the spread',
-    () async {
-      final handler = BackgroundLocationTaskHandler();
-      final stopwatch = Stopwatch()..start();
+  test('onDestroy releases an in-flight decorrelation wait instead of sitting '
+      'out the rest of the spread', () async {
+    final handler = BackgroundLocationTaskHandler();
+    final stopwatch = Stopwatch()..start();
 
-      // A full spread's worth of waiting, as a burst of many circles would
-      // schedule.
-      final wait = handler.staggerWaitForTest(kPublishStaggerMaxSpread);
-      await handler.onDestroy(DateTime.now(), false);
-      await wait;
+    // A full spread's worth of waiting, as a burst of many circles would
+    // schedule.
+    final wait = handler.staggerWaitForTest(kPublishStaggerMaxSpread);
+    await handler.onDestroy(DateTime.now(), false);
+    await wait;
 
-      stopwatch.stop();
-      expect(
-        stopwatch.elapsed,
-        lessThan(const Duration(seconds: 2)),
-        reason:
-            'the wait must lose its race with the shutdown signal — otherwise '
-            'stopping the service blocks for the whole '
-            '${kPublishStaggerMaxSpread.inSeconds}s stagger budget, inside '
-            'the window Android gives it to stop',
-      );
-    },
-  );
+    stopwatch.stop();
+    expect(
+      stopwatch.elapsed,
+      lessThan(const Duration(seconds: 2)),
+      reason:
+          'the wait must lose its race with the shutdown signal — otherwise '
+          'stopping the service blocks for the whole '
+          '${kPublishStaggerMaxSpread.inSeconds}s stagger budget, inside '
+          'the window Android gives it to stop',
+    );
+  });
 
   test('a wait started after shutdown returns immediately', () async {
     final handler = BackgroundLocationTaskHandler();
@@ -92,9 +89,10 @@ void main() {
     await handler.staggerWaitForTest(const Duration(milliseconds: 250));
     stopwatch.stop();
 
-    expect(stopwatch.elapsed, greaterThanOrEqualTo(
-      const Duration(milliseconds: 200),
-    ));
+    expect(
+      stopwatch.elapsed,
+      greaterThanOrEqualTo(const Duration(milliseconds: 200)),
+    );
   });
 
   group('onDestroy is bounded, and the handover budget says so honestly', () {
@@ -105,52 +103,59 @@ void main() {
     // spends that on a blank map before giving up on a service that was going
     // to comply.
 
-    test('a publish that outlives the drain budget does not hold teardown',
-        () async {
-      final handler = BackgroundLocationTaskHandler()
-        ..teardownDrainBudget = const Duration(milliseconds: 20);
-      // Never completes: the relay ladder still grinding when the stop lands.
-      final wedged = Completer<void>();
-      handler.inFlightPublishForTest = wedged.future;
+    test(
+      'a publish that outlives the drain budget does not hold teardown',
+      () async {
+        final handler = BackgroundLocationTaskHandler()
+          ..teardownDrainBudget = const Duration(milliseconds: 20);
+        // Never completes: the relay ladder still grinding when the stop lands.
+        final wedged = Completer<void>();
+        handler.inFlightPublishForTest = wedged.future;
 
-      await expectLater(
-        handler.onDestroy(DateTime.now(), false),
-        completes,
-        reason: 'an unbounded drain here is the handover budget being a lie',
-      );
-      expect(
-        wedged.isCompleted,
-        isFalse,
-        reason: 'the publish was abandoned, not awaited — which costs one '
-            'location sample and no MLS state: an application message stages '
-            'no commit, so Rule 13 is not in play',
-      );
-    });
+        await expectLater(
+          handler.onDestroy(DateTime.now(), false),
+          completes,
+          reason: 'an unbounded drain here is the handover budget being a lie',
+        );
+        expect(
+          wedged.isCompleted,
+          isFalse,
+          reason:
+              'the publish was abandoned, not awaited — which costs one '
+              'location sample and no MLS state: an application message stages '
+              'no commit, so Rule 13 is not in play',
+        );
+      },
+    );
 
-    test('a publish that finishes inside the budget is still awaited',
-        () async {
-      // The complement. A bound that cut every cycle short would tear down
-      // services mid-publish on EVERY stop, wasting the epoch advance the
-      // existing drain exists to protect.
-      final handler = BackgroundLocationTaskHandler();
-      final cycle = Completer<void>();
-      handler.inFlightPublishForTest = cycle.future;
+    test(
+      'a publish that finishes inside the budget is still awaited',
+      () async {
+        // The complement. A bound that cut every cycle short would tear down
+        // services mid-publish on EVERY stop, wasting the epoch advance the
+        // existing drain exists to protect.
+        final handler = BackgroundLocationTaskHandler();
+        final cycle = Completer<void>();
+        handler.inFlightPublishForTest = cycle.future;
 
-      var destroyed = false;
-      unawaited(
-        handler.onDestroy(DateTime.now(), false).then((_) => destroyed = true),
-      );
-      await pumpEventQueue();
-      expect(
-        destroyed,
-        isFalse,
-        reason: 'teardown must wait for the publish already under way',
-      );
+        var destroyed = false;
+        unawaited(
+          handler
+              .onDestroy(DateTime.now(), false)
+              .then((_) => destroyed = true),
+        );
+        await pumpEventQueue();
+        expect(
+          destroyed,
+          isFalse,
+          reason: 'teardown must wait for the publish already under way',
+        );
 
-      cycle.complete();
-      await pumpEventQueue();
-      expect(destroyed, isTrue);
-    });
+        cycle.complete();
+        await pumpEventQueue();
+        expect(destroyed, isTrue);
+      },
+    );
 
     // Through the real registry: the service's own relay service over a pool
     // whose drives park. A ZERO budget, so "the bounded phase has given up"
@@ -178,7 +183,8 @@ void main() {
       await expectLater(
         handler.onDestroy(DateTime.now(), false),
         completes,
-        reason: 'a location drive waited out past the bound outlasts the '
+        reason:
+            'a location drive waited out past the bound outlasts the '
             "UI's handover budget",
       );
       expect(pool.shutdowns, 1, reason: 'and the pool is shut under it');
@@ -221,39 +227,46 @@ void main() {
         ..assertNoNeedles(['wss://']);
     });
 
-    test('the drain line names nothing a drive in flight failed with',
-        () async {
-      final logs = LogCapture.install();
-      final failing = Completer<void>();
-      final handler = BackgroundLocationTaskHandler()
-        ..teardownDrainBudget = Duration.zero
-        ..relayServiceForTest = (FakeNostrRelayService()
-          ..inFlightNonLocationDrives = failing.future);
+    test(
+      'the drain line names nothing a drive in flight failed with',
+      () async {
+        final logs = LogCapture.install();
+        final failing = Completer<void>();
+        final handler = BackgroundLocationTaskHandler()
+          ..teardownDrainBudget = Duration.zero
+          ..relayServiceForTest = (FakeNostrRelayService()
+            ..inFlightNonLocationDrives = failing.future);
 
-      final destroy = handler.onDestroy(DateTime.now(), false);
-      await pumpEventQueue();
-      failing.completeError(
-        StateError('group ${'ab' * 32} at wss://planted.example'),
-      );
-      await destroy;
+        final destroy = handler.onDestroy(DateTime.now(), false);
+        await pumpEventQueue();
+        failing.completeError(
+          StateError('group ${'ab' * 32} at wss://planted.example'),
+        );
+        await destroy;
 
-      logs
-        ..assertContains('[BackgroundTask] onDestroy: draining driver entries')
-        ..assertNoNeedles(['ab' * 32, 'wss://planted.example']);
-    });
+        logs
+          ..assertContains(
+            '[BackgroundTask] onDestroy: draining driver entries',
+          )
+          ..assertNoNeedles(['ab' * 32, 'wss://planted.example']);
+      },
+    );
 
-    test('the handover budget covers the drain the service is allowed',
-        () async {
-      // The two numbers are one number seen from both ends. A handover that
-      // expires first gives up on a compliant service and wastes its single
-      // retry; there is no reading under which it should be the smaller.
-      expect(
-        handoverTimeout,
-        greaterThan(kBackgroundTeardownDrainBudget),
-        reason: 'the guard is freed AFTER the drain — by the dispose that '
-            'follows it — so the wait must outlast the drain, not match it',
-      );
-    });
+    test(
+      'the handover budget covers the drain the service is allowed',
+      () async {
+        // The two numbers are one number seen from both ends. A handover that
+        // expires first gives up on a compliant service and wastes its single
+        // retry; there is no reading under which it should be the smaller.
+        expect(
+          handoverTimeout,
+          greaterThan(kBackgroundTeardownDrainBudget),
+          reason:
+              'the guard is freed AFTER the drain — by the dispose that '
+              'follows it — so the wait must outlast the drain, not match it',
+        );
+      },
+    );
   });
 
   group('a step racing teardown is abandoned, not awaited', () {

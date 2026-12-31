@@ -47,22 +47,19 @@ Circle _circle({
   String? bobName = 'Bob',
   CircleEngineState engineState = CircleEngineState.live,
 }) => TestCircleFactory.createCircle(
-      mlsGroupId: const [5, 5, 5],
-      nostrGroupId: const [6, 6, 6],
-      displayName: 'Family',
-      engineState: engineState,
-      members: [
-        TestCircleFactory.createMember(
-          pubkey: _selfPubkey,
-          displayName: 'Me',
-          isAdmin: selfIsAdmin,
-        ),
-        TestCircleFactory.createMember(
-          pubkey: _bobPubkey,
-          displayName: bobName,
-        ),
-      ],
-    );
+  mlsGroupId: const [5, 5, 5],
+  nostrGroupId: const [6, 6, 6],
+  displayName: 'Family',
+  engineState: engineState,
+  members: [
+    TestCircleFactory.createMember(
+      pubkey: _selfPubkey,
+      displayName: 'Me',
+      isAdmin: selfIsAdmin,
+    ),
+    TestCircleFactory.createMember(pubkey: _bobPubkey, displayName: bobName),
+  ],
+);
 
 class _Harness {
   _Harness({
@@ -152,17 +149,20 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('what the card lists', () {
-    testWidgets('each told note in its own sentence; levels are not listed',
-        (tester) async {
+    testWidgets('each told note in its own sentence; levels are not listed', (
+      tester,
+    ) async {
       final told = ChangeNoteFfi.values
-          .where((n) => !const {
-                ChangeNoteFfi.unreadChange,
-                ChangeNoteFfi.unreadLocation,
-                ChangeNoteFfi.awaitsForeground,
-                ChangeNoteFfi.routingCollision,
-                // The removal form is its own group below.
-                ChangeNoteFfi.queuedRemovalDropped,
-              }.contains(n))
+          .where(
+            (n) => !const {
+              ChangeNoteFfi.unreadChange,
+              ChangeNoteFfi.unreadLocation,
+              ChangeNoteFfi.awaitsForeground,
+              ChangeNoteFfi.routingCollision,
+              // The removal form is its own group below.
+              ChangeNoteFfi.queuedRemovalDropped,
+            }.contains(n),
+          )
           .toList();
       final h = _Harness(
         notes: [
@@ -466,18 +466,20 @@ void main() {
       expect(h.notices.acknowledged, isEmpty);
     });
 
-    testWidgets('a member who is no admin is offered Keep, never Remove again',
-        (tester) async {
-      final h = _Harness(
-        notes: const [ChangeNoteFfi.queuedRemovalDropped],
-        selfIsAdmin: false,
-      );
-      h.service.unmadeRemoval = const [_bobPubkey];
-      await h.open(tester);
-      expect(_removeAgain, findsNothing);
-      expect(_keep, findsOneWidget);
-      expect(_dismiss, findsNothing);
-    });
+    testWidgets(
+      'a member who is no admin is offered Keep, never Remove again',
+      (tester) async {
+        final h = _Harness(
+          notes: const [ChangeNoteFfi.queuedRemovalDropped],
+          selfIsAdmin: false,
+        );
+        h.service.unmadeRemoval = const [_bobPubkey];
+        await h.open(tester);
+        expect(_removeAgain, findsNothing);
+        expect(_keep, findsOneWidget);
+        expect(_dismiss, findsNothing);
+      },
+    );
 
     testWidgets('an admin no longer in the circle is offered Keep, never '
         'Remove again', (tester) async {

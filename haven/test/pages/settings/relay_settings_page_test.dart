@@ -470,13 +470,9 @@ void main() {
       await tester.pump();
 
       expect(find.text(l10n.relaySettingsRestoreSuccess), findsOneWidget);
-      expect(
-        relay.publishEventRelayCalls,
-        [
-          ['wss://dead.example.com'],
-        ],
-        reason: 'the dropped relay is still being asked',
-      );
+      expect(relay.publishEventRelayCalls, [
+        ['wss://dead.example.com'],
+      ], reason: 'the dropped relay is still being asked');
       expect(
         relay.methodCalls,
         isNot(contains('disconnectRelay:wss://dead.example.com')),
@@ -1824,11 +1820,10 @@ void main() {
       expect(kinds('inbox'), {RelayKind.inboxRelayList});
       expect(kinds('keyPackage'), {RelayKind.keyPackage, RelayKind.relayList});
       expect(kinds('profile'), isEmpty);
-      expect(
-        kinds('lookup'),
-        {RelayKind.relayList, RelayKind.inboxRelayList},
-        reason: 'a lookup relay is never a KeyPackage destination',
-      );
+      expect(kinds('lookup'), {
+        RelayKind.relayList,
+        RelayKind.inboxRelayList,
+      }, reason: 'a lookup relay is never a KeyPackage destination');
       expect(
         cellsIn('lookup'),
         findsNWidgets(fallbackDiscoveryRelays.length * 2),

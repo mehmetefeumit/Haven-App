@@ -210,21 +210,21 @@ class SyntheticUser {
             KpMaintenanceActionFfi.alreadyHealthy =>
               outcome.relaysTargeted == 0
                   ? ' Hint: action=alreadyHealthy with relaysTargeted=0 means '
-                      'NO relay was configured for this account — the '
-                      'bootstrap did not install the hermetic relay.'
+                        'NO relay was configured for this account — the '
+                        'bootstrap did not install the hermetic relay.'
                   : outcome.respondersProbed == 0
-                      ? ' Hint: action=alreadyHealthy with '
-                          'relaysTargeted='
-                          '${magnitudeBucket(outcome.relaysTargeted)} but '
-                          'respondersProbed=0 means every relay was '
-                          'unreachable on this tick, so the maintenance tick '
-                          'correctly failed closed. Suspect the guest network '
-                          '(a default-network handover strands a freshly '
-                          'opened socket), not the KeyPackage code.'
-                      : ' Hint: action=alreadyHealthy with '
-                          '${magnitudeBucket(outcome.respondersProbed)} '
-                          'responder(s) means the probe saw a tracked slot '
-                          'already served — check for a reused dataDir.',
+                  ? ' Hint: action=alreadyHealthy with '
+                        'relaysTargeted='
+                        '${magnitudeBucket(outcome.relaysTargeted)} but '
+                        'respondersProbed=0 means every relay was '
+                        'unreachable on this tick, so the maintenance tick '
+                        'correctly failed closed. Suspect the guest network '
+                        '(a default-network handover strands a freshly '
+                        'opened socket), not the KeyPackage code.'
+                  : ' Hint: action=alreadyHealthy with '
+                        '${magnitudeBucket(outcome.respondersProbed)} '
+                        'responder(s) means the probe saw a tracked slot '
+                        'already served — check for a reused dataDir.',
             _ => '',
           };
           throw StateError(
@@ -251,7 +251,8 @@ class SyntheticUser {
           foreground: false,
         );
         final inbox = lists.inbox;
-        final inboxServed = inbox.action == RelayListActionFfi.republished ||
+        final inboxServed =
+            inbox.action == RelayListActionFfi.republished ||
             (inbox.action == RelayListActionFfi.alreadyCurrent &&
                 inbox.respondersProbed > 0);
         if (!inboxServed) {
@@ -461,7 +462,8 @@ class SyntheticUser {
     }
     for (final url in inbox) {
       final reads = fetched.where((f) => canon(f.relayUrl) == canon(url));
-      final servedIt = reads.length == 1 &&
+      final servedIt =
+          reads.length == 1 &&
           reads.single.read == InboxReadFfi.served &&
           reads.single.events.any(
             (json) => (jsonDecode(json) as Map<String, dynamic>)['id'] == id,
@@ -619,8 +621,10 @@ class SyntheticUser {
     // performed. Sentinel coords are not personally identifying
     // today, but a future change that wires a real geofix into
     // this helper would silently regress the privacy posture.
-    debugPrint('[SyntheticUser:$role] published location '
-        'evt=${_eventHandle(id)}');
+    debugPrint(
+      '[SyntheticUser:$role] published location '
+      'evt=${_eventHandle(id)}',
+    );
     return id;
   }
 
@@ -697,18 +701,17 @@ class SyntheticUser {
     // [applyArrivalOrdered] with events captured live in publish
     // order. Dart's `List.sort` is stable, so equal-`created_at`
     // events keep their relay-arrival order.
-    final ordered = events
-        .map(
-          (e) =>
-              (createdAt: (e.raw['created_at'] as int?) ?? 0, event: e),
-        )
-        .toList()
-      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    final ordered =
+        events
+            .map(
+              (e) => (createdAt: (e.raw['created_at'] as int?) ?? 0, event: e),
+            )
+            .toList()
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
-    return _applyEventsInOrder(
-      [for (final entry in ordered) entry.event],
-      context: 'drainPendingCommits',
-    );
+    return _applyEventsInOrder([
+      for (final entry in ordered) entry.event,
+    ], context: 'drainPendingCommits');
   }
 
   /// Applies [events] to this peer's MDK **in the given order**,
@@ -877,9 +880,7 @@ class SyntheticUser {
       // button does.
       foreground: true,
     );
-    debugPrint(
-      '[SyntheticUser:$role] removeMembers → ${outcome.status.name}',
-    );
+    debugPrint('[SyntheticUser:$role] removeMembers → ${outcome.status.name}');
     return outcome;
   }
 
@@ -903,9 +904,7 @@ class SyntheticUser {
       final result = await user.circleManager.syncMyProfile(
         identitySecretBytes: secret,
       );
-      debugPrint(
-        '[SyntheticUser:$role] profile sync → ${result.outcome.name}',
-      );
+      debugPrint('[SyntheticUser:$role] profile sync → ${result.outcome.name}');
       return result.outcome;
     } finally {
       secret.fillRange(0, secret.length, 0);
@@ -955,9 +954,7 @@ class SyntheticUser {
   /// assertion helpers; MLS epochs are unsigned 64-bit but realistic test
   /// groups stay well within 2^53 (Dart's safe integer range).
   Future<int> currentEpoch(List<int> mlsGroupId) async {
-    final epoch = await user.circleManager.groupEpoch(
-      mlsGroupId: mlsGroupId,
-    );
+    final epoch = await user.circleManager.groupEpoch(mlsGroupId: mlsGroupId);
     return epoch.toInt();
   }
 

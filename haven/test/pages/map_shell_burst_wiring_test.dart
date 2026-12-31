@@ -56,7 +56,8 @@ String _rustSource(String relative) {
   expect(
     file.existsSync(),
     isTrue,
-    reason: '$relative moved — re-derive kOptOutBurstWait against wherever '
+    reason:
+        '$relative moved — re-derive kOptOutBurstWait against wherever '
         'these ceilings live now, do not delete this pin',
   );
   return file.readAsStringSync();
@@ -504,14 +505,18 @@ void main() {
         'plane', () {
       expect(
         flat('_installBurstCoordinator'),
-        contains('receiveWithoutSession: liveSyncEnabled ? null : '
-            '_receiveBeforeBurstSeal,'),
+        contains(
+          'receiveWithoutSession: liveSyncEnabled ? null : '
+          '_receiveBeforeBurstSeal,',
+        ),
       );
       expect(
         flat('_receiveBeforeBurstSeal'),
-        contains('MapShell.catchupCompleted(await ref'
-            '.read(catchupServiceProvider)'
-            '.runCatchup(isBackgroundWake: true))'),
+        contains(
+          'MapShell.catchupCompleted(await ref'
+          '.read(catchupServiceProvider)'
+          '.runCatchup(isBackgroundWake: true))',
+        ),
       );
     });
 
@@ -550,8 +555,10 @@ void main() {
       expect(start, contains('LiveSyncResubscriber.groupsForCircles(circles)'));
       expect(
         start,
-        contains('engine.startIntoBurst(groups: groups, '
-            'inboxRelays: inboxRelays, budget: budget)'),
+        contains(
+          'engine.startIntoBurst(groups: groups, '
+          'inboxRelays: inboxRelays, budget: budget)',
+        ),
       );
     });
 
@@ -670,64 +677,70 @@ void main() {
       expect(
         wanted,
         greaterThan(loaded),
-        reason: 'a consent still loading reads as off, and a session the '
+        reason:
+            'a consent still loading reads as off, and a session the '
             'user wants would never be started into a burst',
       );
     });
   });
 
   group('the mid-pause opt-out leaves no socket', () {
-    test('with no burst in flight it pauses the engine and shuts the pool',
-        () async {
-      // The C4 branch as it runs on a quiet background window: the toggle goes
-      // off between two publish ticks, so nothing is open but the engine is
-      // still subscribed from the last burst.
-      final engine = _RecordingEngine();
-      var shutdowns = 0;
+    test(
+      'with no burst in flight it pauses the engine and shuts the pool',
+      () async {
+        // The C4 branch as it runs on a quiet background window: the toggle goes
+        // off between two publish ticks, so nothing is open but the engine is
+        // still subscribed from the last burst.
+        final engine = _RecordingEngine();
+        var shutdowns = 0;
 
-      await MapShell.releaseBurstPlaneOnOptOut(
-        engine: engine,
-        shutdownPublishPool: () async => shutdowns++,
-      );
-
-      expect(engine.pauses, 1);
-      expect(
-        shutdowns,
-        1,
-        reason: 'withdrawn consent must not leave the engine subscribed or a '
-            'publish socket open for the rest of the background window',
-      );
-    });
-
-    test('a burst in flight reaches its own settle before the engine pauses',
-        () async {
-      // Pausing underneath a running burst would cut its ingest mid-replay and
-      // truncate the settle that exists to keep a commit between SEND and OK
-      // from losing its ack (Security Rule 13). So the edge WAITS.
-      final engine = _RecordingEngine();
-      final burst = Completer<void>();
-      var shutdowns = 0;
-      var released = false;
-
-      unawaited(
-        MapShell.releaseBurstPlaneOnOptOut(
+        await MapShell.releaseBurstPlaneOnOptOut(
           engine: engine,
           shutdownPublishPool: () async => shutdowns++,
-          runningBurst: burst.future,
-        ).then((_) => released = true),
-      );
-      await pumpEventQueue();
+        );
 
-      expect(engine.pauses, 0, reason: 'the burst had not finished yet');
-      expect(shutdowns, 0);
+        expect(engine.pauses, 1);
+        expect(
+          shutdowns,
+          1,
+          reason:
+              'withdrawn consent must not leave the engine subscribed or a '
+              'publish socket open for the rest of the background window',
+        );
+      },
+    );
 
-      burst.complete();
-      await pumpEventQueue();
+    test(
+      'a burst in flight reaches its own settle before the engine pauses',
+      () async {
+        // Pausing underneath a running burst would cut its ingest mid-replay and
+        // truncate the settle that exists to keep a commit between SEND and OK
+        // from losing its ack (Security Rule 13). So the edge WAITS.
+        final engine = _RecordingEngine();
+        final burst = Completer<void>();
+        var shutdowns = 0;
+        var released = false;
 
-      expect(released, isTrue);
-      expect(engine.pauses, 1);
-      expect(shutdowns, 1);
-    });
+        unawaited(
+          MapShell.releaseBurstPlaneOnOptOut(
+            engine: engine,
+            shutdownPublishPool: () async => shutdowns++,
+            runningBurst: burst.future,
+          ).then((_) => released = true),
+        );
+        await pumpEventQueue();
+
+        expect(engine.pauses, 0, reason: 'the burst had not finished yet');
+        expect(shutdowns, 0);
+
+        burst.complete();
+        await pumpEventQueue();
+
+        expect(released, isTrue);
+        expect(engine.pauses, 1);
+        expect(shutdowns, 1);
+      },
+    );
 
     test('a wedged burst does not hold the opt-out open', () {
       // The failure this bound exists for: `settleBeforePause` ends in an
@@ -753,7 +766,8 @@ void main() {
         expect(
           engine.pauses,
           0,
-          reason: 'a burst that is merely slow must be allowed to finish its '
+          reason:
+              'a burst that is merely slow must be allowed to finish its '
               'own teardown — the wait is what keeps this edge from cutting a '
               'healthy settle short',
         );
@@ -766,7 +780,8 @@ void main() {
         expect(
           engine.pauses,
           1,
-          reason: 'on expiry the pause is issued anyway; it cannot cut a '
+          reason:
+              'on expiry the pause is issued anyway; it cannot cut a '
               'commit between SEND and OK, because the engine drains its own '
               'in-flight publish gauge before it disconnects',
         );
@@ -810,20 +825,22 @@ void main() {
       expect(shutdowns, 1);
     });
 
-    test('a shutdown that throws never escapes the lifecycle callback',
-        () async {
-      // It is launched with `unawaited` from a `listenManual` callback: an
-      // escaping error there is an unhandled async error, not a caught one.
-      final engine = _RecordingEngine();
+    test(
+      'a shutdown that throws never escapes the lifecycle callback',
+      () async {
+        // It is launched with `unawaited` from a `listenManual` callback: an
+        // escaping error there is an unhandled async error, not a caught one.
+        final engine = _RecordingEngine();
 
-      await expectLater(
-        MapShell.releaseBurstPlaneOnOptOut(
-          engine: engine,
-          shutdownPublishPool: () async => throw StateError('pool boom'),
-        ),
-        completes,
-      );
-    });
+        await expectLater(
+          MapShell.releaseBurstPlaneOnOptOut(
+            engine: engine,
+            shutdownPublishPool: () async => throw StateError('pool boom'),
+          ),
+          completes,
+        );
+      },
+    );
 
     test('a WEDGED pause does not starve the pool shutdown', () {
       // THE failure the sequential shape had. The two links used to be
@@ -859,7 +876,8 @@ void main() {
         expect(
           shutdowns,
           1,
-          reason: 'withdrawn consent must leave no publish socket open, and '
+          reason:
+              'withdrawn consent must leave no publish socket open, and '
               'that promise may not be conditional on the ENGINE being '
               'healthy — a wedged drain is exactly when the sockets matter',
         );
@@ -987,13 +1005,15 @@ void main() {
       expect(
         'RELAY_LIFECYCLE_OP_TIMEOUT'.allMatches(body).length,
         5,
-        reason: 'the pause gained or lost a bounded step — re-derive '
+        reason:
+            'the pause gained or lost a bounded step — re-derive '
             'kOptOutBurstWait rather than leaving it priced for the old one',
       );
       expect(
         body.contains('self.processor.wait_publishes_drained().await'),
         isTrue,
-        reason: 'the uncapped Rule-13 drain is what makes this a BOUND and '
+        reason:
+            'the uncapped Rule-13 drain is what makes this a BOUND and '
             'not an await; if it went away, the wait could become one',
       );
     });
@@ -1078,7 +1098,8 @@ void main() {
       expect(
         engine.reanchors,
         1,
-        reason: 'the foreground re-anchors AT ONCE — it must not wait out a '
+        reason:
+            'the foreground re-anchors AT ONCE — it must not wait out a '
             'burst before the map has a subscription',
       );
 
@@ -1090,28 +1111,31 @@ void main() {
       expect(
         engine.reanchors,
         2,
-        reason: 'a foregrounded app left with a paused engine receives '
+        reason:
+            'a foregrounded app left with a paused engine receives '
             'nothing, and nothing else in the app can see it: every periodic '
             'repair reads isRunning, which a pause leaves true',
       );
       expect(engine.isPaused, isFalse);
     });
 
-    test('a burst that leaves the engine live costs no second re-anchor',
-        () async {
-      // The common case now that the coordinator stops its teardown on the
-      // handback. A second re-anchor is not free: it reconnects the pool and
-      // re-issues every REQ, the inbox one replaying 96 hours of gift wraps
-      // keyed on this npub.
-      final engine = _ResumeEngine();
+    test(
+      'a burst that leaves the engine live costs no second re-anchor',
+      () async {
+        // The common case now that the coordinator stops its teardown on the
+        // handback. A second re-anchor is not free: it reconnects the pool and
+        // re-issues every REQ, the inbox one replaying 96 hours of gift wraps
+        // keyed on this npub.
+        final engine = _ResumeEngine();
 
-      await MapShell.reanchorOnResume(
-        engine: engine,
-        burstInFlight: Future<void>.value(),
-      );
+        await MapShell.reanchorOnResume(
+          engine: engine,
+          burstInFlight: Future<void>.value(),
+        );
 
-      expect(engine.reanchors, 1);
-    });
+        expect(engine.reanchors, 1);
+      },
+    );
 
     test('a burst that FAILS still gets its engine checked', () async {
       // The coordinator's chain absorbs its own errors, so this is defence in
@@ -1155,7 +1179,8 @@ void main() {
         expect(
           engine.reanchors,
           1,
-          reason: 'a healthy burst still owes up to its teardown; re-anchoring '
+          reason:
+              'a healthy burst still owes up to its teardown; re-anchoring '
               'inside it would race the pause it is about to make',
         );
 
@@ -1166,17 +1191,16 @@ void main() {
       });
     });
 
-    test('a re-anchor that throws never escapes the lifecycle callback',
-        () async {
-      // Launched with `unawaited` from `_onResumed`, where an escaping error
-      // is an unhandled async error rather than a caught one.
-      final engine = _ResumeEngine()..throwOnReanchor = true;
+    test(
+      'a re-anchor that throws never escapes the lifecycle callback',
+      () async {
+        // Launched with `unawaited` from `_onResumed`, where an escaping error
+        // is an unhandled async error rather than a caught one.
+        final engine = _ResumeEngine()..throwOnReanchor = true;
 
-      await expectLater(
-        MapShell.reanchorOnResume(engine: engine),
-        completes,
-      );
-    });
+        await expectLater(MapShell.reanchorOnResume(engine: engine), completes);
+      },
+    );
   });
 
   group('a foregrounded app is never left with a paused engine', () {
@@ -1197,20 +1221,22 @@ void main() {
 
     final t0 = DateTime.utc(2026, 9, 7, 12);
 
-    test('a paused engine is re-anchored with no further pause/resume cycle',
-        () async {
-      final engine = _ResumeEngine()..paused = true;
+    test(
+      'a paused engine is re-anchored with no further pause/resume cycle',
+      () async {
+        final engine = _ResumeEngine()..paused = true;
 
-      final took = await MapShell.reanchorPausedEngine(
-        engine: engine,
-        foregrounded: true,
-        now: t0,
-      );
+        final took = await MapShell.reanchorPausedEngine(
+          engine: engine,
+          foregrounded: true,
+          now: t0,
+        );
 
-      expect(took, isTrue, reason: 'the caller records it as a re-anchor');
-      expect(engine.reanchors, 1);
-      expect(engine.isPaused, isFalse);
-    });
+        expect(took, isTrue, reason: 'the caller records it as a re-anchor');
+        expect(engine.reanchors, 1);
+        expect(engine.isPaused, isFalse);
+      },
+    );
 
     test('a running engine costs one isPaused read and nothing else', () async {
       final engine = _ResumeEngine();
@@ -1348,7 +1374,8 @@ void main() {
       _BurstPublisher publisher,
       BackgroundBurstCoordinator coordinator,
       List<({String key, Circle circle})> ticks,
-    }) harness({required int circles, required bool refuseWindow}) {
+    })
+    harness({required int circles, required bool refuseWindow}) {
       final roster = <String, Circle>{};
       final ticks = <({String key, Circle circle})>[];
       for (var i = 0; i < circles; i++) {
@@ -1397,7 +1424,8 @@ void main() {
       expect(
         h.publisher.published,
         isEmpty,
-        reason: 'anti-vacuity: the window really did refuse, so the single '
+        reason:
+            'anti-vacuity: the window really did refuse, so the single '
             'open above is not a burst that simply succeeded',
       );
     });
@@ -1415,7 +1443,8 @@ void main() {
         // Unordered: the burst CSPRNG-shuffles its pass so a relay cannot
         // learn a circle ordering from two of them (publish decorrelation).
         unorderedEquals(['circle 0', 'circle 1', 'circle 2', 'circle 3']),
-        reason: 'one burst covers the whole eligible set — the immediate '
+        reason:
+            'one burst covers the whole eligible set — the immediate '
             "pause burst is every circle's publish, which is why the pause "
             'stamps _lastPublishTime for all of them',
       );
@@ -1458,7 +1487,8 @@ void main() {
       expect(
         verdict.pausedReason,
         SharingPausedReason.receiveSubscriptionLost,
-        reason: 'a failed open leaves the burst with no subscription — it '
+        reason:
+            'a failed open leaves the burst with no subscription — it '
             'ingests nothing. Its publishes still ride the separate publish '
             'pool and still get their acks, so naming the send plane would '
             'point the user at a remedy for a fault they do not have',
@@ -1466,7 +1496,8 @@ void main() {
       expect(
         verdict.state,
         isNot(SharingHealthState.publishFailing),
-        reason: 'the send plane is working; saying otherwise is a wrong cause, '
+        reason:
+            'the send plane is working; saying otherwise is a wrong cause, '
             'not a conservative one',
       );
     });
@@ -1527,7 +1558,8 @@ void main() {
       expect(
         verdict.pausedReason,
         SharingPausedReason.receiveSubscriptionLost,
-        reason: 'a burst that never ends holds no receive subscription; its '
+        reason:
+            'a burst that never ends holds no receive subscription; its '
             'remedy, Repair, is the re-anchor',
       );
 

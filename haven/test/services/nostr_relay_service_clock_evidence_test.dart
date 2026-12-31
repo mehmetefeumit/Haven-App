@@ -258,40 +258,44 @@ void main() {
     'selfDemote',
     'repairRotation',
   };
-  test('a change a relay acknowledged says so, and nothing else does',
-      () async {
-    for (final MapEntry(key: name, value: call) in entries.entries) {
-      for (final status in PublishStatusFfi.values) {
-        pool.status = status;
-        accepted = 0;
-        await call(service);
-        expect(
-          accepted,
-          changes.contains(name) && status == PublishStatusFfi.confirmed
-              ? 1
-              : 0,
-          reason: '$name answering ${status.name}',
-        );
+  test(
+    'a change a relay acknowledged says so, and nothing else does',
+    () async {
+      for (final MapEntry(key: name, value: call) in entries.entries) {
+        for (final status in PublishStatusFfi.values) {
+          pool.status = status;
+          accepted = 0;
+          await call(service);
+          expect(
+            accepted,
+            changes.contains(name) && status == PublishStatusFfi.confirmed
+                ? 1
+                : 0,
+            reason: '$name answering ${status.name}',
+          );
+        }
       }
-    }
-  });
+    },
+  );
 
-  test('a change the core found already so is no relay acknowledgement',
-      () async {
-    pool
-      ..status = PublishStatusFfi.confirmed
-      ..alreadySo = true;
-    for (final name in changes) {
-      await entries[name]!(service);
-    }
-    expect(accepted, 0, reason: 'no relay was asked, so none took the clock');
+  test(
+    'a change the core found already so is no relay acknowledgement',
+    () async {
+      pool
+        ..status = PublishStatusFfi.confirmed
+        ..alreadySo = true;
+      for (final name in changes) {
+        await entries[name]!(service);
+      }
+      expect(accepted, 0, reason: 'no relay was asked, so none took the clock');
 
-    pool.alreadySo = false;
-    for (final name in changes) {
-      await entries[name]!(service);
-    }
-    expect(accepted, changes.length);
-  });
+      pool.alreadySo = false;
+      for (final name in changes) {
+        await entries[name]!(service);
+      }
+      expect(accepted, changes.length);
+    },
+  );
 
   test('a seal holds its fix no longer than the seal that reads it', () async {
     await entries['sealLocation']!(service);
@@ -327,12 +331,14 @@ void main() {
     );
     addTearDown(container.dispose);
 
-    await container.read(liveEventRouterProvider).handleEvent(
-      const FfiRelayEvent(
-        kind: FfiRelayEventKind.status,
-        clockRejected: DeviceClockComplaintFfi.ahead,
-      ),
-    );
+    await container
+        .read(liveEventRouterProvider)
+        .handleEvent(
+          const FfiRelayEvent(
+            kind: FfiRelayEventKind.status,
+            clockRejected: DeviceClockComplaintFfi.ahead,
+          ),
+        );
 
     logs
       ..assertContains('[ServiceProvider] clockSkew invalidation error')
@@ -344,12 +350,14 @@ void main() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
 
-    await container.read(liveEventRouterProvider).handleEvent(
-      const FfiRelayEvent(
-        kind: FfiRelayEventKind.status,
-        clockRejected: DeviceClockComplaintFfi.behind,
-      ),
-    );
+    await container
+        .read(liveEventRouterProvider)
+        .handleEvent(
+          const FfiRelayEvent(
+            kind: FfiRelayEventKind.status,
+            clockRejected: DeviceClockComplaintFfi.behind,
+          ),
+        );
 
     expect(
       container.read(clockSkewDetectorProvider).status.complaint,

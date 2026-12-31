@@ -159,7 +159,8 @@ _Capture? _findCapture(MethodInvocation call) {
 
     if (parent is ArgumentList) {
       final invocation = parent.parent;
-      final isOwnershipTransfer = invocation is MethodInvocation &&
+      final isOwnershipTransfer =
+          invocation is MethodInvocation &&
           invocation.target == null &&
           invocation.methodName.name == 'takeSecretOwnership';
       if (isOwnershipTransfer) {
@@ -247,8 +248,9 @@ class _SecretScrubVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
-    if (node.argumentList.arguments case [final Expression arg]
-        when _isBytesCopy(node) && _isSecretBytes(arg)) {
+    if (node.argumentList.arguments case [
+      final Expression arg,
+    ] when _isBytesCopy(node) && _isSecretBytes(arg)) {
       _report(
         node,
         'Uint8List.fromList copies the secret and leaves the source live — '
@@ -327,11 +329,9 @@ class _S {
       expect(v.single.detail, contains('Uint8List.fromList'));
     });
 
-    test(
-      'flags the Uint8List.fromList shape EVEN WHEN the wrapper is scrubbed '
-      '— the copy is not the problem, the un-scrubbable source is',
-      () {
-        const source = '''
+    test('flags the Uint8List.fromList shape EVEN WHEN the wrapper is scrubbed '
+        '— the copy is not the problem, the un-scrubbable source is', () {
+      const source = '''
 class _S {
   Future<void> go() async {
     Uint8List? secretBuffer;
@@ -344,16 +344,16 @@ class _S {
   }
 }
 ''';
-        final v = findUnscrubbedSecretCaptures(source);
-        expect(
-          v,
-          hasLength(1),
-          reason: 'the fetched buffer is an unnamed temporary — scrubbing the '
-              'COPY leaves the original live, and reports success',
-        );
-        expect(v.single.detail, contains('takeSecretOwnership'));
-      },
-    );
+      final v = findUnscrubbedSecretCaptures(source);
+      expect(
+        v,
+        hasLength(1),
+        reason:
+            'the fetched buffer is an unnamed temporary — scrubbing the '
+            'COPY leaves the original live, and reports success',
+      );
+      expect(v.single.detail, contains('takeSecretOwnership'));
+    });
 
     test(
       'flags a Uint8List.fromList copy of a secret-bytes PARAMETER — the '
@@ -388,11 +388,9 @@ class _S {
       expect(findUnscrubbedSecretCaptures(source), isEmpty);
     });
 
-    test(
-      'flags takeSecretOwnership when the result is NOT scrubbed — the '
-      'transfer moves the obligation, it does not discharge it',
-      () {
-        const source = '''
+    test('flags takeSecretOwnership when the result is NOT scrubbed — the '
+        'transfer moves the obligation, it does not discharge it', () {
+      const source = '''
 class _S {
   Future<void> go() async {
     final secret = takeSecretOwnership(await x.getSecretBytes());
@@ -400,17 +398,14 @@ class _S {
   }
 }
 ''';
-        final v = findUnscrubbedSecretCaptures(source);
-        expect(v, hasLength(1));
-        expect(v.single.detail, contains('secret'));
-      },
-    );
+      final v = findUnscrubbedSecretCaptures(source);
+      expect(v, hasLength(1));
+      expect(v.single.detail, contains('secret'));
+    });
 
-    test(
-      'flags a fetch named something other than getSecretBytes — the guard '
-      'keys on "secret" + "bytes", not on one hard-coded method name',
-      () {
-        const source = '''
+    test('flags a fetch named something other than getSecretBytes — the guard '
+        'keys on "secret" + "bytes", not on one hard-coded method name', () {
+      const source = '''
 class _S {
   Future<void> go() async {
     final a = await secretBytes();
@@ -419,21 +414,19 @@ class _S {
   }
 }
 ''';
-        final v = findUnscrubbedSecretCaptures(source);
-        expect(
-          v,
-          hasLength(2),
-          reason: 'both the callback-field fetch and the private-method fetch '
-              'hold raw key material, whatever they are called',
-        );
-      },
-    );
+      final v = findUnscrubbedSecretCaptures(source);
+      expect(
+        v,
+        hasLength(2),
+        reason:
+            'both the callback-field fetch and the private-method fetch '
+            'hold raw key material, whatever they are called',
+      );
+    });
 
-    test(
-      'does NOT flag a secret-named call that returns no bytes — '
-      '`_buildSecretKeyCard` is a widget builder, not key material',
-      () {
-        const source = '''
+    test('does NOT flag a secret-named call that returns no bytes — '
+        '`_buildSecretKeyCard` is a widget builder, not key material', () {
+      const source = '''
 class _S {
   Widget build() {
     final card = _buildSecretKeyCard();
@@ -441,14 +434,14 @@ class _S {
   }
 }
 ''';
-        expect(
-          findUnscrubbedSecretCaptures(source),
-          isEmpty,
-          reason: 'requiring BOTH "secret" and "bytes" is what keeps this '
-              'guard free of false positives',
-        );
-      },
-    );
+      expect(
+        findUnscrubbedSecretCaptures(source),
+        isEmpty,
+        reason:
+            'requiring BOTH "secret" and "bytes" is what keeps this '
+            'guard free of false positives',
+      );
+    });
 
     test(
       'permits a tear-off handed to withFreshSecret (no local ever bound)',
@@ -504,12 +497,10 @@ class _S {
       expect(findUnscrubbedSecretCaptures(source), isEmpty);
     });
 
-    test(
-      'flags an unscrubbed capture even when a SIBLING method scrubs a '
-      'local of the same name — proves the check is per-function, not a '
-      'whole-file substring search',
-      () {
-        const source = '''
+    test('flags an unscrubbed capture even when a SIBLING method scrubs a '
+        'local of the same name — proves the check is per-function, not a '
+        'whole-file substring search', () {
+      const source = '''
 class _S {
   Future<void> safe() async {
     final secretBytes = await x.getSecretBytes();
@@ -526,20 +517,21 @@ class _S {
   }
 }
 ''';
-        final v = findUnscrubbedSecretCaptures(source);
-        expect(
-          v,
-          hasLength(1),
-          reason:
-              'a whole-file search for `secretBytes.fillRange(` would find '
-              'the one in safe() and wrongly clear unsafe() too',
-        );
-        // The flagged capture must be unsafe()'s, not safe()'s.
-        final unsafeLine =
-            source.substring(0, source.indexOf('unsafe()')).split('\n').length;
-        expect(v.single.line, greaterThanOrEqualTo(unsafeLine));
-      },
-    );
+      final v = findUnscrubbedSecretCaptures(source);
+      expect(
+        v,
+        hasLength(1),
+        reason:
+            'a whole-file search for `secretBytes.fillRange(` would find '
+            'the one in safe() and wrongly clear unsafe() too',
+      );
+      // The flagged capture must be unsafe()'s, not safe()'s.
+      final unsafeLine = source
+          .substring(0, source.indexOf('unsafe()'))
+          .split('\n')
+          .length;
+      expect(v.single.line, greaterThanOrEqualTo(unsafeLine));
+    });
   });
 
   group('repository scan', () {
@@ -557,75 +549,73 @@ class _S {
     // deleting its line here fails it too.
     const knownOpenViolations = <String>{};
 
-    test(
-      'every secret-bytes capture is scrubbed and no copy is minted, except '
-      'the individually-named known-open set',
-      () {
-        final libDir = Directory('lib');
-        expect(
-          libDir.existsSync(),
-          isTrue,
-          reason: 'Expected to run from the haven package root '
-              '(cwd=${Directory.current.path}).',
+    test('every secret-bytes capture is scrubbed and no copy is minted, except '
+        'the individually-named known-open set', () {
+      final libDir = Directory('lib');
+      expect(
+        libDir.existsSync(),
+        isTrue,
+        reason:
+            'Expected to run from the haven package root '
+            '(cwd=${Directory.current.path}).',
+      );
+
+      final sep = Platform.pathSeparator;
+      final offenders = <String>[];
+      final seenKnown = <String>{};
+      var scanned = 0;
+
+      for (final entity in libDir.listSync(recursive: true)) {
+        if (entity is! File || !entity.path.endsWith('.dart')) continue;
+        // Generated FFI bindings — never hand-written.
+        if (entity.path.contains('${sep}rust$sep')) continue;
+        scanned++;
+
+        final violations = findUnscrubbedSecretCaptures(
+          entity.readAsStringSync(),
+          path: entity.path,
         );
-
-        final sep = Platform.pathSeparator;
-        final offenders = <String>[];
-        final seenKnown = <String>{};
-        var scanned = 0;
-
-        for (final entity in libDir.listSync(recursive: true)) {
-          if (entity is! File || !entity.path.endsWith('.dart')) continue;
-          // Generated FFI bindings — never hand-written.
-          if (entity.path.contains('${sep}rust$sep')) continue;
-          scanned++;
-
-          final violations = findUnscrubbedSecretCaptures(
-            entity.readAsStringSync(),
-            path: entity.path,
-          );
-          for (final v in violations) {
-            final key = '${v.path}:${v.line}';
-            if (knownOpenViolations.contains(key)) {
-              seenKnown.add(key);
-            } else {
-              offenders.add(v.toString());
-            }
+        for (final v in violations) {
+          final key = '${v.path}:${v.line}';
+          if (knownOpenViolations.contains(key)) {
+            seenKnown.add(key);
+          } else {
+            offenders.add(v.toString());
           }
         }
+      }
 
-        expect(
-          scanned,
-          greaterThan(50),
-          reason: 'Only scanned $scanned files — the lib/ glob looks broken.',
-        );
+      expect(
+        scanned,
+        greaterThan(50),
+        reason: 'Only scanned $scanned files — the lib/ glob looks broken.',
+      );
 
-        expect(
-          offenders,
-          isEmpty,
-          reason:
-              'Security Rule 9: a raw nsec that no name refers to cannot be '
-              'overwritten, so it stays in the heap for the GC to relocate '
-              'rather than erase. Wrap the fetch in `withFreshSecret` '
-              '(tear-off, no local ever bound), or take ownership of the '
-              'fetched buffer with `takeSecretOwnership` and scrub that local '
-              'with fillRange in the same function. Never `Uint8List.fromList` '
-              'a secret: the buffer it copies FROM stays live.\n'
-              'Offenders:\n  ${offenders.join('\n  ')}',
-        );
+      expect(
+        offenders,
+        isEmpty,
+        reason:
+            'Security Rule 9: a raw nsec that no name refers to cannot be '
+            'overwritten, so it stays in the heap for the GC to relocate '
+            'rather than erase. Wrap the fetch in `withFreshSecret` '
+            '(tear-off, no local ever bound), or take ownership of the '
+            'fetched buffer with `takeSecretOwnership` and scrub that local '
+            'with fillRange in the same function. Never `Uint8List.fromList` '
+            'a secret: the buffer it copies FROM stays live.\n'
+            'Offenders:\n  ${offenders.join('\n  ')}',
+      );
 
-        expect(
-          seenKnown,
-          knownOpenViolations,
-          reason:
-              'The known-open allowlist no longer matches what the scan '
-              'found. If a site was fixed, delete its line from '
-              'knownOpenViolations (do not leave a stale entry masking a '
-              'regression); if the scan found something new at one of these '
-              'exact sites, the shape changed — re-verify and update the '
-              'comment.',
-        );
-      },
-    );
+      expect(
+        seenKnown,
+        knownOpenViolations,
+        reason:
+            'The known-open allowlist no longer matches what the scan '
+            'found. If a site was fixed, delete its line from '
+            'knownOpenViolations (do not leave a stale entry masking a '
+            'regression); if the scan found something new at one of these '
+            'exact sites, the shape changed — re-verify and update the '
+            'comment.',
+      );
+    });
   });
 }

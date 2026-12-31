@@ -293,9 +293,8 @@ void main() {
             builder: (context) => TextButton(
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                  builder: (_) => Scaffold(
-                    body: InvitationCard(invitation: _invitation()),
-                  ),
+                  builder: (_) =>
+                      Scaffold(body: InvitationCard(invitation: _invitation())),
                 ),
               ),
               child: const Text('open'),
@@ -392,7 +391,8 @@ void main() {
         expect(
           find.text(l10n.invitationNeedsNewInviteError(_isolated(_rtlName))),
           findsOneWidget,
-          reason: 'not the generic "please try again": no retry can work, '
+          reason:
+              'not the generic "please try again": no retry can work, '
               'and an attacker-chosen name cannot reorder the sentence',
         );
         expect(find.text(l10n.invitationAcceptError), findsNothing);
@@ -405,329 +405,377 @@ void main() {
       },
     );
 
-    group('an invitation that would replace a circle already on this phone',
-        () {
-      const offer = RejoinOffer(
-        mlsGroupId: [9, 9, 9],
-        circleName: 'Family',
-        localStateToken: [1, 1, 1],
-      );
-      const inviterName = 'Alice';
+    group(
+      'an invitation that would replace a circle already on this phone',
+      () {
+        const offer = RejoinOffer(
+          mlsGroupId: [9, 9, 9],
+          circleName: 'Family',
+          localStateToken: [1, 1, 1],
+        );
+        const inviterName = 'Alice';
 
-      // Not `pumpAndSettle`: the card's accept spinner keeps animating under
-      // the dialog until the user answers it.
-      Future<void> tapAccept(WidgetTester tester, AppLocalizations l10n) async {
-        await tester.tap(find.text(l10n.invitationCardAccept));
-        for (var i = 0; i < 5; i++) {
-          await tester.pump(const Duration(milliseconds: 100));
+        // Not `pumpAndSettle`: the card's accept spinner keeps animating under
+        // the dialog until the user answers it.
+        Future<void> tapAccept(
+          WidgetTester tester,
+          AppLocalizations l10n,
+        ) async {
+          await tester.tap(find.text(l10n.invitationCardAccept));
+          for (var i = 0; i < 5; i++) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
         }
-      }
 
-      Future<AppLocalizations> pumpRejoin(
-        WidgetTester tester,
-        _RejoinCircleService service, {
-        Locale locale = kDefaultTestLocale,
-        TextScaler? textScaler,
-      }) => pumpList(
-        tester,
-        service,
-        profile: const Profile(
-          pubkeyHex: _inviterHex,
-          displayName: inviterName,
-        ),
-        locale: locale,
-        textScaler: textScaler,
-      );
-
-      testWidgets('at 2x text on a small phone the whole consequence can be '
-          'read before the choice', (tester) async {
-        // German: the longest body. The consequence is its last sentence, the
-        // one a clipped dialog loses first.
-        tester.view
-          ..physicalSize = const Size(320, 568)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        final service = _RejoinCircleService()..rejoinOffers = const [[offer]];
-        final l10n = await pumpRejoin(
+        Future<AppLocalizations> pumpRejoin(
+          WidgetTester tester,
+          _RejoinCircleService service, {
+          Locale locale = kDefaultTestLocale,
+          TextScaler? textScaler,
+        }) => pumpList(
           tester,
           service,
-          locale: const Locale('de'),
-          textScaler: const TextScaler.linear(2),
-        );
-
-        await tapAccept(tester, l10n);
-
-        final body = find.text(
-          l10n.rejoinDialogBody(
-            _isolated(inviterName),
-            _isolated(offer.circleName),
+          profile: const Profile(
+            pubkeyHex: _inviterHex,
+            displayName: inviterName,
           ),
+          locale: locale,
+          textScaler: textScaler,
         );
-        final paragraph = tester.renderObject<RenderParagraph>(body);
-        expect(
-          paragraph.size.height,
-          greaterThanOrEqualTo(
-            paragraph.getMaxIntrinsicHeight(paragraph.size.width) - 0.5,
-          ),
-          reason: 'the body was cut short: the consequence of joining again '
-              'is the part a clipped dialog hides',
-        );
-        final scroll = tester
-            .state<ScrollableState>(
-              find.ancestor(of: body, matching: find.byType(Scrollable)),
-            )
-            .position;
-        scroll.jumpTo(scroll.maxScrollExtent);
-        await tester.pump();
-        expect(
-          tester.getRect(body).bottom,
-          lessThanOrEqualTo(568),
-          reason: 'the end of the consequence must be reachable on screen',
-        );
-      });
 
-      testWidgets('asks first, naming the circle and the inviter, with Cancel '
-          'the focused default', (tester) async {
-        final service = _RejoinCircleService()..rejoinOffers = const [[offer]];
-        final l10n = await pumpRejoin(tester, service);
+        testWidgets('at 2x text on a small phone the whole consequence can be '
+            'read before the choice', (tester) async {
+          // German: the longest body. The consequence is its last sentence, the
+          // one a clipped dialog loses first.
+          tester.view
+            ..physicalSize = const Size(320, 568)
+            ..devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ];
+          final l10n = await pumpRejoin(
+            tester,
+            service,
+            locale: const Locale('de'),
+            textScaler: const TextScaler.linear(2),
+          );
 
-        await tapAccept(tester, l10n);
+          await tapAccept(tester, l10n);
 
-        expect(find.text(l10n.rejoinDialogTitle), findsOneWidget);
-        expect(
-          find.text(
+          final body = find.text(
             l10n.rejoinDialogBody(
               _isolated(inviterName),
               _isolated(offer.circleName),
             ),
-          ),
-          findsOneWidget,
+          );
+          final paragraph = tester.renderObject<RenderParagraph>(body);
+          expect(
+            paragraph.size.height,
+            greaterThanOrEqualTo(
+              paragraph.getMaxIntrinsicHeight(paragraph.size.width) - 0.5,
+            ),
+            reason:
+                'the body was cut short: the consequence of joining again '
+                'is the part a clipped dialog hides',
+          );
+          final scroll = tester
+              .state<ScrollableState>(
+                find.ancestor(of: body, matching: find.byType(Scrollable)),
+              )
+              .position;
+          scroll.jumpTo(scroll.maxScrollExtent);
+          await tester.pump();
+          expect(
+            tester.getRect(body).bottom,
+            lessThanOrEqualTo(568),
+            reason: 'the end of the consequence must be reachable on screen',
+          );
+        });
+
+        testWidgets(
+          'asks first, naming the circle and the inviter, with Cancel '
+          'the focused default',
+          (tester) async {
+            final service = _RejoinCircleService()
+              ..rejoinOffers = const [
+                [offer],
+              ];
+            final l10n = await pumpRejoin(tester, service);
+
+            await tapAccept(tester, l10n);
+
+            expect(find.text(l10n.rejoinDialogTitle), findsOneWidget);
+            expect(
+              find.text(
+                l10n.rejoinDialogBody(
+                  _isolated(inviterName),
+                  _isolated(offer.circleName),
+                ),
+              ),
+              findsOneWidget,
+            );
+            expect(
+              Focus.of(tester.element(find.text(l10n.commonCancel))).hasFocus,
+              isTrue,
+              reason:
+                  "joining again discards this phone's copy and declining "
+                  'ends the invitation; the focused default must do neither',
+            );
+            expect(service.methodCalls, isNot(contains('confirmGroupRejoin')));
+          },
         );
-        expect(
-          Focus.of(tester.element(find.text(l10n.commonCancel))).hasFocus,
-          isTrue,
-          reason: "joining again discards this phone's copy and declining "
-              'ends the invitation; the focused default must do neither',
+
+        testWidgets('speaks the names without bidi isolate marks', (
+          tester,
+        ) async {
+          final handle = tester.ensureSemantics();
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ];
+          final l10n = await pumpRejoin(tester, service);
+          await tapAccept(tester, l10n);
+
+          final spoken = l10n.rejoinDialogBody(inviterName, offer.circleName);
+          final node = tester.getSemantics(find.bySemanticsLabel(spoken));
+          expect(
+            node.label,
+            isNot(matches(RegExp('[\u2066-\u2069]'))),
+            reason:
+                'the isolates protect a layout a label never undergoes, and '
+                'a screen reader would meet them in the sentence',
+          );
+          handle.dispose();
+        });
+
+        testWidgets(
+          'with no name to show it reads no key aloud, and never as a '
+          'name',
+          (tester) async {
+            final handle = tester.ensureSemantics();
+            final service = _RejoinCircleService()
+              ..rejoinOffers = const [
+                [offer],
+              ];
+            final l10n = await pumpList(tester, service);
+            await tapAccept(tester, l10n);
+
+            expect(
+              find.text(
+                l10n.rejoinDialogBodyUnnamed(_isolated(offer.circleName)),
+              ),
+              findsOneWidget,
+            );
+            final labels = <String>[];
+            void walk(SemanticsNode node) {
+              labels.add(node.label);
+              node.visitChildren((child) {
+                walk(child);
+                return true;
+              });
+            }
+
+            walk(tester.semantics.find(find.byType(AlertDialog)));
+            expect(labels.where((l) => l.contains('npub1')), isEmpty);
+            handle.dispose();
+          },
         );
-        expect(service.methodCalls, isNot(contains('confirmGroupRejoin')));
-      });
 
-      testWidgets('speaks the names without bidi isolate marks', (
-        tester,
-      ) async {
-        final handle = tester.ensureSemantics();
-        final service = _RejoinCircleService()..rejoinOffers = const [[offer]];
-        final l10n = await pumpRejoin(tester, service);
-        await tapAccept(tester, l10n);
-
-        final spoken = l10n.rejoinDialogBody(inviterName, offer.circleName);
-        final node = tester.getSemantics(find.bySemanticsLabel(spoken));
-        expect(
-          node.label,
-          isNot(matches(RegExp('[\u2066-\u2069]'))),
-          reason: 'the isolates protect a layout a label never undergoes, and '
-              'a screen reader would meet them in the sentence',
-        );
-        handle.dispose();
-      });
-
-      testWidgets('with no name to show it reads no key aloud, and never as a '
-          'name', (tester) async {
-        final handle = tester.ensureSemantics();
-        final service = _RejoinCircleService()..rejoinOffers = const [[offer]];
-        final l10n = await pumpList(tester, service);
-        await tapAccept(tester, l10n);
-
-        expect(
-          find.text(l10n.rejoinDialogBodyUnnamed(_isolated(offer.circleName))),
-          findsOneWidget,
-        );
-        final labels = <String>[];
-        void walk(SemanticsNode node) {
-          labels.add(node.label);
-          node.visitChildren((child) {
-            walk(child);
-            return true;
-          });
-        }
-
-        walk(tester.semantics.find(find.byType(AlertDialog)));
-        expect(labels.where((l) => l.contains('npub1')), isEmpty);
-        handle.dispose();
-      });
-
-      testWidgets('Cancel changes nothing: nothing is confirmed or declined, '
-          'and the invitation stays in the list', (tester) async {
-        final service = _RejoinCircleService()..rejoinOffers = const [[offer]];
-        final l10n = await pumpRejoin(tester, service);
-        final reads = service.methodCalls
-            .where((call) => call == 'getPendingInvitations')
-            .length;
-
-        await tapAccept(tester, l10n);
-        await tester.tap(find.byKey(WidgetKeys.rejoinDialogCancel));
-        await tester.pumpAndSettle();
-
-        expect(find.text(l10n.rejoinDialogTitle), findsNothing);
-        expect(service.methodCalls, isNot(contains('confirmGroupRejoin')));
-        expect(service.methodCalls, isNot(contains('declineGroupRejoin')));
-        expect(find.byType(SnackBar), findsNothing);
-        expect(find.byType(InvitationCard), findsOneWidget);
-        expect(
-          service.methodCalls
+        testWidgets('Cancel changes nothing: nothing is confirmed or declined, '
+            'and the invitation stays in the list', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ];
+          final l10n = await pumpRejoin(tester, service);
+          final reads = service.methodCalls
               .where((call) => call == 'getPendingInvitations')
-              .length,
-          reads,
-          reason: 'the invitation is still held, so nothing re-reads the list',
-        );
-      });
+              .length;
 
-      testWidgets('Join again consents to that offer and says, as a live '
-          'region, that the invitation was accepted', (tester) async {
-        final service = _RejoinCircleService()
-          ..rejoinOffers = const [[offer]]
-          ..rejoinConfirms = [
-            TestCircleFactory.createCircle(mlsGroupId: offer.mlsGroupId),
-          ];
-        final l10n = await pumpRejoin(tester, service);
-        final handle = tester.ensureSemantics();
+          await tapAccept(tester, l10n);
+          await tester.tap(find.byKey(WidgetKeys.rejoinDialogCancel));
+          await tester.pumpAndSettle();
 
-        await tapAccept(tester, l10n);
-        await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
-        await tester.pumpAndSettle();
+          expect(find.text(l10n.rejoinDialogTitle), findsNothing);
+          expect(service.methodCalls, isNot(contains('confirmGroupRejoin')));
+          expect(service.methodCalls, isNot(contains('declineGroupRejoin')));
+          expect(find.byType(SnackBar), findsNothing);
+          expect(find.byType(InvitationCard), findsOneWidget);
+          expect(
+            service.methodCalls
+                .where((call) => call == 'getPendingInvitations')
+                .length,
+            reads,
+            reason:
+                'the invitation is still held, so nothing re-reads the list',
+          );
+        });
 
-        expect(service.confirmedOffers, [offer]);
-        expect(service.methodCalls, isNot(contains('declineGroupRejoin')));
-        expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
-        expect(
-          tester
-              .getSemantics(find.text(l10n.invitationAcceptedSnack))
-              .flagsCollection
-              .isLiveRegion,
-          isTrue,
-          reason: 'the outcome must be spoken without moving focus',
-        );
-        handle.dispose();
-      });
+        testWidgets('Join again consents to that offer and says, as a live '
+            'region, that the invitation was accepted', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ]
+            ..rejoinConfirms = [
+              TestCircleFactory.createCircle(mlsGroupId: offer.mlsGroupId),
+            ];
+          final l10n = await pumpRejoin(tester, service);
+          final handle = tester.ensureSemantics();
 
-      testWidgets('Decline declines the offers with the invitation, and says '
-          'so', (tester) async {
-        final service = _RejoinCircleService()..rejoinOffers = const [[offer]];
-        final l10n = await pumpRejoin(tester, service);
+          await tapAccept(tester, l10n);
+          await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
+          await tester.pumpAndSettle();
 
-        await tapAccept(tester, l10n);
-        await tester.tap(find.byKey(WidgetKeys.rejoinDialogDecline));
-        await tester.pumpAndSettle();
+          expect(service.confirmedOffers, [offer]);
+          expect(service.methodCalls, isNot(contains('declineGroupRejoin')));
+          expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+          expect(
+            tester
+                .getSemantics(find.text(l10n.invitationAcceptedSnack))
+                .flagsCollection
+                .isLiveRegion,
+            isTrue,
+            reason: 'the outcome must be spoken without moving focus',
+          );
+          handle.dispose();
+        });
 
-        expect(service.methodCalls, contains('declineGroupRejoin'));
-        expect(service.methodCalls, isNot(contains('declineInvitation')));
-        expect(service.confirmedOffers, isEmpty);
-        expect(find.text(l10n.invitationDeclinedSnack), findsOneWidget);
-        expect(find.byType(InvitationCard), findsNothing);
-      });
+        testWidgets('Decline declines the offers with the invitation, and says '
+            'so', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ];
+          final l10n = await pumpRejoin(tester, service);
 
-      testWidgets('a decline that fails says the decline failed, logs no '
-          'identifier, and the invitation stays', (tester) async {
-        final service = _RejoinCircleService()
-          ..rejoinOffers = const [[offer]]
-          ..declineFails = true;
-        final l10n = await pumpRejoin(tester, service);
-
-        // Restored before the body ends: `testWidgets` checks that debugPrint
-        // is back.
-        final capture = LogCapture();
-        try {
           await tapAccept(tester, l10n);
           await tester.tap(find.byKey(WidgetKeys.rejoinDialogDecline));
           await tester.pumpAndSettle();
-        } finally {
-          capture.restore();
-        }
 
-        expect(find.text(l10n.invitationDeclineError), findsOneWidget);
-        expect(find.text(l10n.invitationDeclinedSnack), findsNothing);
-        expect(find.byType(InvitationCard), findsOneWidget);
-        capture
-          ..assertContains('[Accept] rejoin decline failed')
-          ..assertNoNeedles(['ab' * 32, 'wss://planted.example']);
-      });
+          expect(service.methodCalls, contains('declineGroupRejoin'));
+          expect(service.methodCalls, isNot(contains('declineInvitation')));
+          expect(service.confirmedOffers, isEmpty);
+          expect(find.text(l10n.invitationDeclinedSnack), findsOneWidget);
+          expect(find.byType(InvitationCard), findsNothing);
+        });
 
-      testWidgets('a copy that moved after the offer was read is read once '
+        testWidgets('a decline that fails says the decline failed, logs no '
+            'identifier, and the invitation stays', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ]
+            ..declineFails = true;
+          final l10n = await pumpRejoin(tester, service);
+
+          // Restored before the body ends: `testWidgets` checks that debugPrint
+          // is back.
+          final capture = LogCapture();
+          try {
+            await tapAccept(tester, l10n);
+            await tester.tap(find.byKey(WidgetKeys.rejoinDialogDecline));
+            await tester.pumpAndSettle();
+          } finally {
+            capture.restore();
+          }
+
+          expect(find.text(l10n.invitationDeclineError), findsOneWidget);
+          expect(find.text(l10n.invitationDeclinedSnack), findsNothing);
+          expect(find.byType(InvitationCard), findsOneWidget);
+          capture
+            ..assertContains('[Accept] rejoin decline failed')
+            ..assertNoNeedles(['ab' * 32, 'wss://planted.example']);
+        });
+
+        testWidgets(
+          'a copy that moved after the offer was read is read once '
           "more and the same circle's offer confirmed, without asking again",
           (tester) async {
-        const moved = RejoinOffer(
-          mlsGroupId: [9, 9, 9],
-          circleName: 'Family',
-          localStateToken: [2, 2, 2],
+            const moved = RejoinOffer(
+              mlsGroupId: [9, 9, 9],
+              circleName: 'Family',
+              localStateToken: [2, 2, 2],
+            );
+            final service = _RejoinCircleService()
+              ..rejoinOffers = const [
+                [offer],
+                [moved],
+              ]
+              ..rejoinConfirms = [
+                const InvitationRejoinConfirmationRequiredException(),
+                TestCircleFactory.createCircle(mlsGroupId: offer.mlsGroupId),
+              ];
+            final l10n = await pumpRejoin(tester, service);
+
+            await tapAccept(tester, l10n);
+            await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
+            await tester.pumpAndSettle();
+
+            expect(service.confirmedOffers, [offer, moved]);
+            expect(find.text(l10n.rejoinDialogTitle), findsNothing);
+            expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+          },
         );
-        final service = _RejoinCircleService()
-          ..rejoinOffers = const [[offer], [moved]]
-          ..rejoinConfirms = [
-            const InvitationRejoinConfirmationRequiredException(),
-            TestCircleFactory.createCircle(mlsGroupId: offer.mlsGroupId),
-          ];
-        final l10n = await pumpRejoin(tester, service);
 
-        await tapAccept(tester, l10n);
-        await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
-        await tester.pumpAndSettle();
+        testWidgets('a copy that moves twice fails the accept with the generic '
+            'copy, and the invitation stays', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [
+              [offer],
+            ]
+            ..rejoinConfirms = const [
+              InvitationRejoinConfirmationRequiredException(),
+            ];
+          final l10n = await pumpRejoin(tester, service);
 
-        expect(service.confirmedOffers, [offer, moved]);
-        expect(find.text(l10n.rejoinDialogTitle), findsNothing);
-        expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
-      });
+          await tapAccept(tester, l10n);
+          await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
+          await tester.pumpAndSettle();
 
-      testWidgets('a copy that moves twice fails the accept with the generic '
-          'copy, and the invitation stays', (tester) async {
-        final service = _RejoinCircleService()
-          ..rejoinOffers = const [[offer]]
-          ..rejoinConfirms = const [
-            InvitationRejoinConfirmationRequiredException(),
-          ];
-        final l10n = await pumpRejoin(tester, service);
+          expect(service.confirmedOffers, hasLength(2));
+          expect(find.text(l10n.invitationAcceptError), findsOneWidget);
+          expect(find.byType(InvitationCard), findsOneWidget);
+        });
 
-        await tapAccept(tester, l10n);
-        await tester.tap(find.byKey(WidgetKeys.rejoinDialogConfirm));
-        await tester.pumpAndSettle();
+        testWidgets('an offer the core declined (written by someone other than '
+            'the inviter shown, or for a circle being left) is answered with '
+            'the needs-new-invite copy, and no dialog', (tester) async {
+          final service = _RejoinCircleService()..offersNeedNewInvite = true;
+          final l10n = await pumpRejoin(tester, service);
 
-        expect(service.confirmedOffers, hasLength(2));
-        expect(find.text(l10n.invitationAcceptError), findsOneWidget);
-        expect(find.byType(InvitationCard), findsOneWidget);
-      });
+          await tapAccept(tester, l10n);
 
-      testWidgets('an offer the core declined (written by someone other than '
-          'the inviter shown, or for a circle being left) is answered with '
-          'the needs-new-invite copy, and no dialog', (tester) async {
-        final service = _RejoinCircleService()..offersNeedNewInvite = true;
-        final l10n = await pumpRejoin(tester, service);
+          expect(find.text(l10n.rejoinDialogTitle), findsNothing);
+          expect(
+            find.text(
+              l10n.invitationNeedsNewInviteError(_isolated(inviterName)),
+            ),
+            findsOneWidget,
+          );
+          expect(find.byType(InvitationCard), findsNothing);
+        });
 
-        await tapAccept(tester, l10n);
+        testWidgets('with no offer held any more the invitation is accepted '
+            'again, and joins', (tester) async {
+          final service = _RejoinCircleService()
+            ..rejoinOffers = const [[]]
+            ..acceptsAfterFirst = true;
+          final l10n = await pumpRejoin(tester, service);
 
-        expect(find.text(l10n.rejoinDialogTitle), findsNothing);
-        expect(
-          find.text(l10n.invitationNeedsNewInviteError(_isolated(inviterName))),
-          findsOneWidget,
-        );
-        expect(find.byType(InvitationCard), findsNothing);
-      });
+          await tapAccept(tester, l10n);
 
-      testWidgets('with no offer held any more the invitation is accepted '
-          'again, and joins', (tester) async {
-        final service = _RejoinCircleService()
-          ..rejoinOffers = const [[]]
-          ..acceptsAfterFirst = true;
-        final l10n = await pumpRejoin(tester, service);
-
-        await tapAccept(tester, l10n);
-
-        expect(
-          service.methodCalls.where((call) => call == 'acceptInvitation'),
-          hasLength(2),
-        );
-        expect(find.text(l10n.rejoinDialogTitle), findsNothing);
-        expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
-      });
-    });
+          expect(
+            service.methodCalls.where((call) => call == 'acceptInvitation'),
+            hasLength(2),
+          );
+          expect(find.text(l10n.rejoinDialogTitle), findsNothing);
+          expect(find.text(l10n.invitationAcceptedSnack), findsOneWidget);
+        });
+      },
+    );
 
     testWidgets(
       'at the roster bound the refusal names the limit and the remedy, and '
@@ -773,14 +821,16 @@ void main() {
               caseSensitive: false,
             ),
           ),
-          reason: 'the ceiling must be MARKED: a bare positive ("you can be '
+          reason:
+              'the ceiling must be MARKED: a bare positive ("you can be '
               'in 10 circles") reads as capability, and eleven of the twelve '
               'locales had to add a limiter to the unmarked wording',
         );
         expect(
           refusal,
           matches(RegExp(r'\bleave\b', caseSensitive: false)),
-          reason: 'the remedy is leaving a circle; without it the refusal is a '
+          reason:
+              'the remedy is leaving a circle; without it the refusal is a '
               'dead end',
         );
         expect(

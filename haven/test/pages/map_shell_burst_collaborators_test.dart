@@ -365,8 +365,7 @@ class _S {
 }
 ''';
 
-    test('reads the named arguments of the construction it is asked about',
-        () {
+    test('reads the named arguments of the construction it is asked about', () {
       expect(
         namedArgumentsOf(
           sample,
@@ -511,14 +510,12 @@ class _S {
     });
 
     test('joinedBy answers about the operator that JOINS the two', () {
-      expect(
-        joinedBy('a && b', left: 'a', right: 'b', operator: '&&'),
-        isTrue,
-      );
+      expect(joinedBy('a && b', left: 'a', right: 'b', operator: '&&'), isTrue);
       expect(
         joinedBy('a || b', left: 'a', right: 'b', operator: '&&'),
         isFalse,
-        reason: 'an OR is not an AND, and the difference here is a consent '
+        reason:
+            'an OR is not an AND, and the difference here is a consent '
             'check that no longer gates anything',
       );
       expect(
@@ -570,7 +567,8 @@ class _S {
           operator: '&&',
         ),
         isTrue,
-        reason: 'burstEnabled must be `mounted && <the consent read>` — an OR '
+        reason:
+            'burstEnabled must be `mounted && <the consent read>` — an OR '
             'between them, or either one alone, is a burst that outlives the '
             'consent that authorised it',
       );
@@ -594,7 +592,8 @@ class _S {
       expect(
         argumentsOfCall(report, 'recordBurstOpenOutcome'),
         ['ref.read(sharingHealthProvider.notifier)', parameter],
-        reason: 'the health mapping has ONE definition and this is its only '
+        reason:
+            'the health mapping has ONE definition and this is its only '
             'production caller, and the failure COUNT must reach it — a '
             'literal there reports the same verdict for every open there has '
             'ever been',
@@ -614,7 +613,8 @@ class _S {
       expect(
         args['pendingCommitCritical'],
         '() => _publishPool?.inFlightDrives',
-        reason: 'the registry must be READ per call and never captured, off '
+        reason:
+            'the registry must be READ per call and never captured, off '
             'the pool the shutdown closes: it answers the same future object '
             'while a drive is in flight and null once the last one ends, '
             'which is what makes the coordinator’s drain-until-null loop '
@@ -630,7 +630,8 @@ class _S {
       expect(
         args['foregrounded'],
         '() => _foregroundOwnsEngine',
-        reason: 'without it a burst still in flight at resume settles, pauses '
+        reason:
+            'without it a burst still in flight at resume settles, pauses '
             'and shuts the pool while the app is on screen, and nothing '
             'recovers it: ensureRunning reads isRunning, which a pause leaves '
             'true, and the health model freezes its verdict while paused',
@@ -643,7 +644,8 @@ class _S {
           target: '_foregroundOwnsEngine',
         ),
         ['_foregroundOwnsEngine = false'],
-        reason: 'every install is a re-entry into the background, including '
+        reason:
+            'every install is a re-entry into the background, including '
             'the one that REUSES the coordinator — that is the reuse the '
             'latch would break',
       );
@@ -664,7 +666,8 @@ class _S {
           target: '_foregroundOwnsEngine',
         ),
         isEmpty,
-        reason: 'an unmounted shell is not a foreground owner; flipping it '
+        reason:
+            'an unmounted shell is not a foreground owner; flipping it '
             "there would stop a running burst's teardown and leave the "
             'engine subscribed with the publish pool open',
       );
@@ -694,7 +697,8 @@ class _S {
       expect(
         args['publisher'],
         'scheduler',
-        reason: 'the scheduler already owns the access gate, the publish call '
+        reason:
+            'the scheduler already owns the access gate, the publish call '
             'and the health recording; a second implementation of any of them '
             'is a second thing to keep in sync',
       );
@@ -706,7 +710,8 @@ class _S {
       expect(
         args['shutdownPublishPool'],
         '_shutdownPublishPool',
-        reason: "the pool shutdown must be the shell's, which survives an "
+        reason:
+            "the pool shutdown must be the shell's, which survives an "
             'unmount through its captured handle',
       );
     });
@@ -722,7 +727,8 @@ class _S {
       expect(
         assignments.single,
         startsWith('_burstCoordinator ??='),
-        reason: 'a plain `=` builds a SECOND coordinator while the first still '
+        reason:
+            'a plain `=` builds a SECOND coordinator while the first still '
             'holds a burst: two engine opens and two socket sets at once, '
             'which is the state this phase exists to remove — and the R1 '
             'consent edge reaches this method a second time by design',
@@ -735,7 +741,8 @@ class _S {
           target: '_burstScheduler',
         ),
         ['_burstScheduler = scheduler'],
-        reason: 'dispose() clears the sink through this handle and may not use '
+        reason:
+            'dispose() clears the sink through this handle and may not use '
             '`ref`; without it the sink outlives the shell and every later '
             'tick routes into a coordinator that can no longer do anything',
       );
@@ -765,7 +772,8 @@ class _S {
       expect(
         release['runningBurst'],
         '_burstCoordinator?.runningBurst',
-        reason: 'passing null (or omitting it) pauses the engine UNDERNEATH a '
+        reason:
+            'passing null (or omitting it) pauses the engine UNDERNEATH a '
             'running burst: its ingest is cut mid-replay and the settle that '
             "keeps a commit's OK from being lost is truncated (Rule 13)",
       );
@@ -799,7 +807,8 @@ class _S {
       expect(
         paused,
         contains('!= PausedRelayOwner.burst'),
-        reason: 'the shutdown is skipped for exactly one owner, and it is the '
+        reason:
+            'the shutdown is skipped for exactly one owner, and it is the '
             'one whose coordinator closes the socket itself',
       );
     });
@@ -823,7 +832,8 @@ class _S {
       expect(
         arms,
         hasLength(2),
-        reason: 'the pause branch, and the R1 consent edge that arrives at the '
+        reason:
+            'the pause branch, and the R1 consent edge that arrives at the '
             'same state late',
       );
       for (final arm in arms) {
@@ -848,7 +858,8 @@ class _S {
         expect(
           join!.operator.lexeme,
           '&&',
-          reason: 'an `||` reads as "a circle is due OR the guard has passed" '
+          reason:
+              'an `||` reads as "a circle is due OR the guard has passed" '
               'and bursts on an empty tick list, or inside the guard',
         );
         expect(
@@ -859,7 +870,8 @@ class _S {
         expect(
           join.rightOperand.toSource(),
           startsWith('MapShell.shouldBurstImmediatelyOnPause('),
-          reason: 'the rule is CONSULTED, never inverted — a `!` here bursts '
+          reason:
+              'the rule is CONSULTED, never inverted — a `!` here bursts '
               'inside the 60 s overlap guard and re-sends every circle '
               'seconds after the resume publish',
         );
@@ -872,13 +884,15 @@ class _S {
         expect(
           arm.orElse,
           isNotNull,
-          reason: 'the exit that drives no burst must still close the plane — '
+          reason:
+              'the exit that drives no burst must still close the plane — '
               'nothing else on this branch ever will',
         );
         expect(
           invocationCount(arm.orElse!, 'closeIdle'),
           1,
-          reason: 'and the COORDINATOR must be the one to close it: '
+          reason:
+              'and the COORDINATOR must be the one to close it: '
               'releaseBurstPlaneOnOptOut has no handback gate (a resume 300 ms '
               'later must stop the close, not race it) and no Rule-13 '
               'commit-critical drain, so routing this through it would import '
@@ -913,20 +927,23 @@ class _S {
       expect(
         arms,
         hasLength(2),
-        reason: 'the pause branch and the R1 consent edge — without this a '
+        reason:
+            'the pause branch and the R1 consent edge — without this a '
             'rename leaves the loop below iterating over nothing',
       );
       for (final arm in arms) {
         expect(
           stamps.where(arm.then.contains),
           hasLength(1),
-          reason: 'without it `_guardedPublish` lets a motion publish re-send '
+          reason:
+              'without it `_guardedPublish` lets a motion publish re-send '
               "the immediate burst's locations within seconds of it",
         );
         expect(
           arm.orElse,
           isNot(contains('_lastPublishTime')),
-          reason: 'an idle close publishes nothing, and a stamp there '
+          reason:
+              'an idle close publishes nothing, and a stamp there '
               'suppresses the next motion publish for a send that never went',
         );
       }
@@ -958,26 +975,30 @@ class _S {
       expect(
         invocationCount(rearm.substring(marker.length), '_driveBurstNow'),
         1,
-        reason: 'the edge that becomes the background receiver must close the '
+        reason:
+            'the edge that becomes the background receiver must close the '
             'socket it inherited, on the same rule the pause branch uses',
       );
       expect(
         rearm,
         contains('shouldBurstImmediatelyOnPause('),
-        reason: 'an unconditional burst here re-sends what a publish seconds '
+        reason:
+            'an unconditional burst here re-sends what a publish seconds '
             'earlier already sent',
       );
       expect(
         invocationCount(rearm.substring(marker.length), 'closeIdle'),
         1,
-        reason: 'and the exit that declines the burst must still close the '
+        reason:
+            'and the exit that declines the burst must still close the '
             'plane: this edge has just become the background receiver, and '
             'its own fresh schedules put the first tick a full interval away',
       );
       expect(
         rearm.indexOf('startScheduling()'),
         lessThan(rearm.indexOf('_driveBurstNow(')),
-        reason: "both BurstPublisher methods hard-gate on the scheduler's "
+        reason:
+            "both BurstPublisher methods hard-gate on the scheduler's "
             'active flag, so a burst driven ahead of it opens a socket, waits '
             'out a backlog, publishes nothing and pauses',
       );
@@ -1011,7 +1032,8 @@ class _S {
       expect(
         invocationCount(rearm, '_stopLiveSyncBounded'),
         0,
-        reason: 'the edge joins the stop the pause issued and issues none: '
+        reason:
+            'the edge joins the stop the pause issued and issues none: '
             'on a pause that kept its session a consent flap would stop a '
             'healthy paused session and start it again from the background',
       );
@@ -1019,7 +1041,8 @@ class _S {
         expect(
           chainedBehind(rearm, call: call, future: 'receiving'),
           isTrue,
-          reason: '$call must run in a continuation of the restart, not '
+          reason:
+              '$call must run in a continuation of the restart, not '
               'beside it',
         );
       }
@@ -1048,7 +1071,8 @@ class _S {
       expect(
         shutdown,
         isNot(contains('if (!mounted) return;')),
-        reason: 'the shutdown must be unconditional; only the provider READ '
+        reason:
+            'the shutdown must be unconditional; only the provider READ '
             'needs a live element',
       );
       expect(
@@ -1059,29 +1083,32 @@ class _S {
       expect(
         shutdown,
         contains('if (mounted)'),
-        reason: '`ref` is unusable once the element is gone, so the capture '
+        reason:
+            '`ref` is unusable once the element is gone, so the capture '
             'itself still has to be guarded',
       );
     });
 
-    test('the handle is captured at startup, not only at the first shutdown',
-        () {
-      // The refresh above only ever runs from a MOUNTED shutdown, so a
-      // teardown that is the FIRST to reach the shutdown after the unmount —
-      // a burst or an idle close that outlived the widget — had nothing
-      // captured and closed nothing at all. `relayServiceProvider` is a plain
-      // `Provider` nothing in `lib/` invalidates, so the handle taken here is
-      // the same singleton every later read would return.
-      expect(
-        assignmentsTo(
-          source,
-          className: '_MapShellState',
-          method: '_runStartupTasks',
-          target: '_publishPool',
-        ),
-        ['_publishPool = relay'],
-      );
-    });
+    test(
+      'the handle is captured at startup, not only at the first shutdown',
+      () {
+        // The refresh above only ever runs from a MOUNTED shutdown, so a
+        // teardown that is the FIRST to reach the shutdown after the unmount —
+        // a burst or an idle close that outlived the widget — had nothing
+        // captured and closed nothing at all. `relayServiceProvider` is a plain
+        // `Provider` nothing in `lib/` invalidates, so the handle taken here is
+        // the same singleton every later read would return.
+        expect(
+          assignmentsTo(
+            source,
+            className: '_MapShellState',
+            method: '_runStartupTasks',
+            target: '_publishPool',
+          ),
+          ['_publishPool = relay'],
+        );
+      },
+    );
   });
 
   group('nothing else in the app pauses the engine', () {
@@ -1123,14 +1150,16 @@ class _S {
       // teardown that owns it, with the same two failures.
       expect(
         methodSource(
-          File('lib/src/services/background_burst_coordinator.dart')
-              .readAsStringSync(),
+          File(
+            'lib/src/services/background_burst_coordinator.dart',
+          ).readAsStringSync(),
           // The lane the coordinator runs every burst on.
           className: '_BurstLane',
           method: '_closeBurst',
         ),
         contains('pauseSubscriptions()'),
-        reason: 'the ONE teardown, reached by a burst and by an idle close, '
+        reason:
+            'the ONE teardown, reached by a burst and by an idle close, '
             'with the per-link handback re-reads and the Rule-13 drain around '
             'it',
       );
@@ -1141,7 +1170,8 @@ class _S {
           method: 'releaseBurstPlaneOnOptOut',
         ),
         contains('pauseSubscriptions()'),
-        reason: 'withdrawn consent must leave no socket whatever the burst '
+        reason:
+            'withdrawn consent must leave no socket whatever the burst '
             'plane is doing, which is why this one has no handback gate',
       );
     });

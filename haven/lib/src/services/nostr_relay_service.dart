@@ -1038,23 +1038,24 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   }) {
     final key = mlsGroupId.join(',');
     final carryOn = _leaveCarryOns[key];
-    return _leavePresses[key] ??= _driving(() async {
-      if (carryOn != null) {
-        try {
-          await carryOn;
-        } on Object catch (_) {
-          // That carry-on's failure is its caller's; the press goes on.
-        }
-      }
-      final outcome = await (await _ensureInitialized()).leaveDriven(
-        circle: circle,
-        mlsGroupId: mlsGroupId,
-        foreground: foreground,
-      );
-      return _heard(outcome, outcome.clockRejected);
-    }).whenComplete(() {
-      _leavePresses.remove(key);
-    });
+    return _leavePresses[key] ??=
+        _driving(() async {
+          if (carryOn != null) {
+            try {
+              await carryOn;
+            } on Object catch (_) {
+              // That carry-on's failure is its caller's; the press goes on.
+            }
+          }
+          final outcome = await (await _ensureInitialized()).leaveDriven(
+            circle: circle,
+            mlsGroupId: mlsGroupId,
+            foreground: foreground,
+          );
+          return _heard(outcome, outcome.clockRejected);
+        }).whenComplete(() {
+          _leavePresses.remove(key);
+        });
   }
 
   @override
@@ -1066,16 +1067,17 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     final key = mlsGroupId.join(',');
     final press = _leavePresses[key];
     if (press != null) return press;
-    return _leaveCarryOns[key] ??= _driving(() async {
-      final outcome = await (await _ensureInitialized()).resumeLeaveDriven(
-        circle: circle,
-        mlsGroupId: mlsGroupId,
-        foreground: foreground,
-      );
-      return _heard(outcome, outcome.clockRejected);
-    }).whenComplete(() {
-      _leaveCarryOns.remove(key);
-    });
+    return _leaveCarryOns[key] ??=
+        _driving(() async {
+          final outcome = await (await _ensureInitialized()).resumeLeaveDriven(
+            circle: circle,
+            mlsGroupId: mlsGroupId,
+            foreground: foreground,
+          );
+          return _heard(outcome, outcome.clockRejected);
+        }).whenComplete(() {
+          _leaveCarryOns.remove(key);
+        });
   }
 
   @override

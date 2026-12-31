@@ -114,7 +114,8 @@ void main() {
       expect(
         backgroundCatchupEnabled,
         isTrue,
-        reason: 'm7_worker_setup_test requires backgroundCatchupEnabled=true '
+        reason:
+            'm7_worker_setup_test requires backgroundCatchupEnabled=true '
             '(M7-E). Remove the background-catchup lane if rolling back.',
       );
 
@@ -147,8 +148,8 @@ void main() {
 
       // Alice's CircleManagerFfi at the PRODUCTION data directory — the exact
       // path the worker resolves — so the worker opens the SAME database.
-      final dataDir =
-          await const PathProviderDataDirectory().getDataDirectory();
+      final dataDir = await const PathProviderDataDirectory()
+          .getDataDirectory();
       final aliceManager = await CircleManagerFfi.newInstance(
         dataDir: dataDir,
         identitySecretBytes: aliceSeed,
@@ -194,7 +195,6 @@ void main() {
           aliceSecret[i] = 0;
         }
       }
-
 
       // Bob accepts (Welcome → MDK state) — now at the shared MLS epoch.
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);

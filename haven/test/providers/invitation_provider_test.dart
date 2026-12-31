@@ -166,18 +166,20 @@ void main() {
       expect(
         relay.lastFetchSince,
         _now.subtract(const Duration(days: 7)),
-        reason: 'a narrower window never fetches a wrap backdated past it, and '
+        reason:
+            'a narrower window never fetches a wrap backdated past it, and '
             "a wider one asks for more than the engine's own inbox lookback",
       );
       expect(inboxGiftWrapLookback, fallbackInboxGiftWrapLookback);
     });
 
     test("the lookback's fallback mirrors INBOX_GIFTWRAP_LOOKBACK_SECS", () {
-      final match = RegExp(
-        r'pub const INBOX_GIFTWRAP_LOOKBACK_SECS: i64 = ([\d_]+);',
-      ).firstMatch(
-        File('../haven-core/src/relay/cursor.rs').readAsStringSync(),
-      );
+      final match =
+          RegExp(
+            r'pub const INBOX_GIFTWRAP_LOOKBACK_SECS: i64 = ([\d_]+);',
+          ).firstMatch(
+            File('../haven-core/src/relay/cursor.rs').readAsStringSync(),
+          );
       expect(match, isNotNull, reason: 'the Rust constant moved or changed');
       expect(
         Duration(seconds: int.parse(match!.group(1)!.replaceAll('_', ''))),
@@ -669,7 +671,6 @@ class _MockCircleServiceWithInvitations
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock circle service that throws on getPendingInvitations.
@@ -755,7 +756,6 @@ class _ThrowingCircleServiceInvitations
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock circle service that throws on processGiftWrappedInvitation.
@@ -832,7 +832,6 @@ class _MockCircleServiceThrowsOnProcess
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock identity service for testing.
@@ -1060,7 +1059,6 @@ class _MockCircleServiceReturnsNull
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock service for mixed-batch tests: the first call returns a real
@@ -1145,5 +1143,4 @@ class _MockCircleServiceMixedBatch
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }

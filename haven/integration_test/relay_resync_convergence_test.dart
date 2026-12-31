@@ -186,9 +186,7 @@ void main() {
 
           final aliceSecretBytes = await alice.getSecretBytes();
           try {
-            final bobKpJson = await relayService.fetchKeyPackage(
-              bob.pubkeyHex,
-            );
+            final bobKpJson = await relayService.fetchKeyPackage(bob.pubkeyHex);
             expect(
               bobKpJson,
               isNotNull,
@@ -217,9 +215,7 @@ void main() {
                 scenario: 'resync',
               );
               final mlsGroupId = creation.circle.mlsGroupId;
-              final nostrGroupIdHex = _hex(
-                creation.circle.nostrGroupId,
-              );
+              final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
 
               // ORACLE: Alice's initial circle must have exactly [R1].
               final aliceInitial = await aliceManager.getCircle(
@@ -228,8 +224,7 @@ void main() {
               expect(
                 aliceInitial,
                 isNotNull,
-                reason:
-                    'Alice must have a circle row after creation.',
+                reason: 'Alice must have a circle row after creation.',
               );
               expect(
                 aliceInitial!.circle.relays,
@@ -246,9 +241,7 @@ void main() {
               // CircleManagerFfi.processGiftWrappedInvitation, then calls
               // acceptInvitation. After this Bob has a live local circle row.
               // -----------------------------------------------------------
-              final bobCircle = await bob.acceptInvitationViaRelay(
-                relay: r1,
-              );
+              final bobCircle = await bob.acceptInvitationViaRelay(relay: r1);
               expect(
                 bobCircle.circle.mlsGroupId,
                 equals(mlsGroupId),
@@ -256,10 +249,7 @@ void main() {
               );
               // Drain any pending commits Bob's MDK surfaced when applying
               // the Welcome (e.g. a mandatory SelfUpdate).
-              await bob.drainPendingCommits(
-                relay: r1,
-                circle: bobCircle,
-              );
+              await bob.drainPendingCommits(relay: r1, circle: bobCircle);
 
               // -----------------------------------------------------------
               // Step 3: Alice changes the circle's relays through the fanout
@@ -285,7 +275,8 @@ void main() {
               expect(
                 changeDeliveryOf(change.status),
                 ChangeDelivery.applied,
-                reason: '[CONV-1] the relay change was not acknowledged and '
+                reason:
+                    '[CONV-1] the relay change was not acknowledged and '
                     'applied (${change.status.name})',
               );
 
@@ -340,16 +331,12 @@ void main() {
               expect(
                 aliceAfter,
                 isNotNull,
-                reason:
-                    'Alice must still have a circle row after the update.',
+                reason: 'Alice must still have a circle row after the update.',
               );
               final aliceRelaysAfter = aliceAfter!.circle.relays;
               expect(
                 aliceRelaysAfter,
-                unorderedEquals(<String>[
-                  defaultStrfryUrl,
-                  secondStrfryUrl,
-                ]),
+                unorderedEquals(<String>[defaultStrfryUrl, secondStrfryUrl]),
                 reason:
                     "Alice's circle.relays must be exactly [R1, R2] after "
                     'the acknowledged relay change re-syncs the admin row '
@@ -407,10 +394,7 @@ void main() {
               final bobRelaysAfter = bobCircleAfter!.circle.relays;
               expect(
                 bobRelaysAfter,
-                unorderedEquals(<String>[
-                  defaultStrfryUrl,
-                  secondStrfryUrl,
-                ]),
+                unorderedEquals(<String>[defaultStrfryUrl, secondStrfryUrl]),
                 reason:
                     "Bob's circle.relays must be exactly [R1, R2] after "
                     'processing the relay-update commit. A spurious extra '
@@ -543,235 +527,220 @@ void main() {
   // CONV-2  — admin-auth negative: non-admin calling updateCircleRelays
   // throws; no commit reaches either relay
   // =========================================================================
-  testWidgets(
-    'CONV-2: non-admin member calling updateCircleRelays throws; '
-    'no commit reaches R1 or R2',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      try {
-        await initKeyringStore();
-      } on Object catch (e) {
-        markTestSkipped(
-          'Keyring unavailable on this runner (${e.runtimeType}); '
-          'skipping CONV-2.',
-        );
-        return;
-      }
-      final r1Before = await storeIds(r1);
-      final r2Before = await storeIds(r2);
-
-      final aliceDir = await Directory.systemTemp.createTemp(
-        'haven_conv2_alice_',
+  testWidgets('CONV-2: non-admin member calling updateCircleRelays throws; '
+      'no commit reaches R1 or R2', (tester) async {
+    installThrowTimeErrorLogging();
+    try {
+      await initKeyringStore();
+    } on Object catch (e) {
+      markTestSkipped(
+        'Keyring unavailable on this runner (${e.runtimeType}); '
+        'skipping CONV-2.',
       );
-      try {
-        // Distinct invitee identity per subtest (CONV-1 bob, CONV-2 carol,
-        // CONV-3 dave). The three subtests share ONE R1 that is wiped only
-        // per CI target, so each subtest's gift-wrapped Welcome (kind 1059,
-        // tagged `#p = invitee pubkey`) accumulates on R1. Reusing one
-        // pubkey let acceptInvitationViaRelay's firstWhere(#p) pick a STALE
-        // Welcome whose single-use KeyPackage is absent from this fresh
-        // keystore -> "No matching key package was found" (flaky: NIP-59
-        // randomizes gift-wrap created_at, so relay delivery order !=
-        // publish order). A unique pubkey makes this subtest's #p query
-        // match exactly one Welcome. Variable stays `bob` (the non-admin
-        // invitee role); the admin-gate oracle is identity-agnostic.
-        //
-        // Bootstrapping bob FIRST (before aliceManager) also already
-        // publishes his KeyPackage via `maintainKeyPackage` during
-        // `SyntheticUser` bootstrap — Dark Matter's ONE publish path.
-        final bob = await SyntheticUser.carol(r1);
-        try {
-          final aliceSecretBytesForManager = await alice.getSecretBytes();
-          final aliceManager = await CircleManagerFfi.newInstance(
-            dataDir: aliceDir.path,
-            identitySecretBytes: aliceSecretBytesForManager,
-          );
-          final relayServiceForKp = NostrRelayService(
-            circleManagerFactory: () async => aliceManager,
-          );
+      return;
+    }
+    final r1Before = await storeIds(r1);
+    final r2Before = await storeIds(r2);
 
-          final aliceSecretBytes = await alice.getSecretBytes();
+    final aliceDir = await Directory.systemTemp.createTemp(
+      'haven_conv2_alice_',
+    );
+    try {
+      // Distinct invitee identity per subtest (CONV-1 bob, CONV-2 carol,
+      // CONV-3 dave). The three subtests share ONE R1 that is wiped only
+      // per CI target, so each subtest's gift-wrapped Welcome (kind 1059,
+      // tagged `#p = invitee pubkey`) accumulates on R1. Reusing one
+      // pubkey let acceptInvitationViaRelay's firstWhere(#p) pick a STALE
+      // Welcome whose single-use KeyPackage is absent from this fresh
+      // keystore -> "No matching key package was found" (flaky: NIP-59
+      // randomizes gift-wrap created_at, so relay delivery order !=
+      // publish order). A unique pubkey makes this subtest's #p query
+      // match exactly one Welcome. Variable stays `bob` (the non-admin
+      // invitee role); the admin-gate oracle is identity-agnostic.
+      //
+      // Bootstrapping bob FIRST (before aliceManager) also already
+      // publishes his KeyPackage via `maintainKeyPackage` during
+      // `SyntheticUser` bootstrap — Dark Matter's ONE publish path.
+      final bob = await SyntheticUser.carol(r1);
+      try {
+        final aliceSecretBytesForManager = await alice.getSecretBytes();
+        final aliceManager = await CircleManagerFfi.newInstance(
+          dataDir: aliceDir.path,
+          identitySecretBytes: aliceSecretBytesForManager,
+        );
+        final relayServiceForKp = NostrRelayService(
+          circleManagerFactory: () async => aliceManager,
+        );
+
+        final aliceSecretBytes = await alice.getSecretBytes();
+        try {
+          final bobKpJson = await relayServiceForKp.fetchKeyPackage(
+            bob.pubkeyHex,
+          );
+          expect(
+            bobKpJson,
+            isNotNull,
+            reason: 'Bob must have a discoverable KeyPackage on R1',
+          );
           try {
-            final bobKpJson = await relayServiceForKp.fetchKeyPackage(
-              bob.pubkeyHex,
+            // Alice creates a circle on [R1] with Bob as a member.
+            final creation = await createCircleDelivered(
+              manager: aliceManager,
+              relayManager: await RelayManagerFfi.newInstance(),
+              identitySecretBytes: aliceSecretBytes,
+              members: [
+                MemberKeyPackageFfi(
+                  keyPackageJson: bobKpJson!.eventJson,
+                  authorNpub: bob.npub,
+                  inboxRelays: <String>[defaultStrfryUrl],
+                  nip65Relays: <String>[defaultStrfryUrl],
+                  nip65WriteRelays: <String>[defaultStrfryUrl],
+                ),
+              ],
+              name: 'Auth-Check Circle',
+              circleType: 'location_sharing',
+              relays: <String>[defaultStrfryUrl],
+              scenario: 'resync',
+            );
+            final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
+
+            // Bob accepts the invitation so he is a full MLS member (and
+            // therefore provably non-admin in Haven's single-admin model).
+            final bobCircle = await bob.acceptInvitationViaRelay(relay: r1);
+            await bob.drainPendingCommits(relay: r1, circle: bobCircle);
+
+            // -----------------------------------------------------------
+            // Negative assertion: Bob (non-admin) asking the driver for a
+            // relay change directly must throw. We drive this below the
+            // service because:
+            //
+            // (a) NostrCircleService wraps FFI errors into a generic
+            //     CircleServiceException — we would lose the admin-gate
+            //     signal.
+            // (b) The assertion is "did the caller throw?" not "did the
+            //     service throw?", which the FFI call makes unambiguous.
+            //
+            // The admin gate is enforced by MDK against live MLS state,
+            // so a throw confirms the gate is active for Bob's epoch.
+            // -----------------------------------------------------------
+            Object? updateError;
+            try {
+              await (await RelayManagerFfi.newInstance())
+                  .updateCircleRelaysDriven(
+                    circle: bob.user.circleManager,
+                    mlsGroupId: bobCircle.circle.mlsGroupId,
+                    relays: <String>[defaultStrfryUrl, secondStrfryUrl],
+                    foreground: true,
+                  );
+            } on Object catch (e) {
+              updateError = e;
+            }
+
+            // ORACLE: non-admin must not be able to stage a relay-update
+            // commit. If updateError is null, MDK's admin gate is not
+            // enforcing and a non-admin could silently rotate the
+            // relay list, redirecting all members' traffic.
+            expect(
+              updateError,
+              isNotNull,
+              reason:
+                  'Non-admin (Bob) calling updateCircleRelays must throw. '
+                  'MDK enforces admin authorization against live MLS '
+                  'state; if no error is thrown the gate is not active '
+                  'and an attacker could rotate the group relay list.',
+            );
+            debugPrint(
+              '[CONV-2] non-admin updateCircleRelays threw '
+              '(${updateError.runtimeType}) — admin gate is active',
+            );
+
+            // Capture a timestamp immediately before the negative-control
+            // relay poll so we only look at events that could have been
+            // published by the failed non-admin attempt.
+            final sinceTs = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
+
+            // ORACLE: no 445 commit must have landed on either relay.
+            // This confirms the failed staging attempt did not emit an
+            // event. A relay commit on R1 or R2 here would indicate that
+            // MDK staged the commit before the admin check, causing an
+            // uncommitted pending commit to leak — a consistency
+            // violation.
+            final r1Events = await r1.collectN(
+              count: 1,
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': sinceTs,
+              },
+              timeout: const Duration(seconds: 10),
             );
             expect(
-              bobKpJson,
-              isNotNull,
-              reason: 'Bob must have a discoverable KeyPackage on R1',
+              r1Events,
+              isEmpty,
+              reason:
+                  'No 445 commit must reach R1 after a failed non-admin '
+                  'updateCircleRelays call. If a commit landed on R1 '
+                  'the admin gate failed after staging — an event was '
+                  'published for an uncommitted MLS state change.',
             );
-            try {
-              // Alice creates a circle on [R1] with Bob as a member.
-              final creation = await createCircleDelivered(
-                manager: aliceManager,
-                relayManager: await RelayManagerFfi.newInstance(),
-                identitySecretBytes: aliceSecretBytes,
-                members: [
-                  MemberKeyPackageFfi(
-                    keyPackageJson: bobKpJson!.eventJson,
-                    authorNpub: bob.npub,
-                    inboxRelays: <String>[defaultStrfryUrl],
-                    nip65Relays: <String>[defaultStrfryUrl],
-                    nip65WriteRelays: <String>[defaultStrfryUrl],
-                  ),
-                ],
-                name: 'Auth-Check Circle',
-                circleType: 'location_sharing',
-                relays: <String>[defaultStrfryUrl],
-                scenario: 'resync',
-              );
-              final nostrGroupIdHex = _hex(
-                creation.circle.nostrGroupId,
-              );
 
-              // Bob accepts the invitation so he is a full MLS member (and
-              // therefore provably non-admin in Haven's single-admin model).
-              final bobCircle = await bob.acceptInvitationViaRelay(
-                relay: r1,
-              );
-              await bob.drainPendingCommits(
-                relay: r1,
-                circle: bobCircle,
-              );
+            final r2Events = await r2.collectN(
+              count: 1,
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': sinceTs,
+              },
+              timeout: const Duration(seconds: 10),
+            );
+            expect(
+              r2Events,
+              isEmpty,
+              reason:
+                  'Same no-commit guard on R2 after a failed non-admin '
+                  'updateCircleRelays call.',
+            );
 
-              // -----------------------------------------------------------
-              // Negative assertion: Bob (non-admin) asking the driver for a
-              // relay change directly must throw. We drive this below the
-              // service because:
-              //
-              // (a) NostrCircleService wraps FFI errors into a generic
-              //     CircleServiceException — we would lose the admin-gate
-              //     signal.
-              // (b) The assertion is "did the caller throw?" not "did the
-              //     service throw?", which the FFI call makes unambiguous.
-              //
-              // The admin gate is enforced by MDK against live MLS state,
-              // so a throw confirms the gate is active for Bob's epoch.
-              // -----------------------------------------------------------
-              Object? updateError;
-              try {
-                await (await RelayManagerFfi.newInstance())
-                    .updateCircleRelaysDriven(
-                      circle: bob.user.circleManager,
-                      mlsGroupId: bobCircle.circle.mlsGroupId,
-                      relays: <String>[
-                        defaultStrfryUrl,
-                        secondStrfryUrl,
-                      ],
-                      foreground: true,
-                    );
-              } on Object catch (e) {
-                updateError = e;
-              }
-
-              // ORACLE: non-admin must not be able to stage a relay-update
-              // commit. If updateError is null, MDK's admin gate is not
-              // enforcing and a non-admin could silently rotate the
-              // relay list, redirecting all members' traffic.
-              expect(
-                updateError,
-                isNotNull,
-                reason:
-                    'Non-admin (Bob) calling updateCircleRelays must throw. '
-                    'MDK enforces admin authorization against live MLS '
-                    'state; if no error is thrown the gate is not active '
-                    'and an attacker could rotate the group relay list.',
-              );
-              debugPrint(
-                '[CONV-2] non-admin updateCircleRelays threw '
-                '(${updateError.runtimeType}) — admin gate is active',
-              );
-
-              // Capture a timestamp immediately before the negative-control
-              // relay poll so we only look at events that could have been
-              // published by the failed non-admin attempt.
-              final sinceTs =
-                  DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
-
-              // ORACLE: no 445 commit must have landed on either relay.
-              // This confirms the failed staging attempt did not emit an
-              // event. A relay commit on R1 or R2 here would indicate that
-              // MDK staged the commit before the admin check, causing an
-              // uncommitted pending commit to leak — a consistency
-              // violation.
-              final r1Events = await r1.collectN(
-                count: 1,
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': sinceTs,
-                },
-                timeout: const Duration(seconds: 10),
-              );
-              expect(
-                r1Events,
-                isEmpty,
-                reason:
-                    'No 445 commit must reach R1 after a failed non-admin '
-                    'updateCircleRelays call. If a commit landed on R1 '
-                    'the admin gate failed after staging — an event was '
-                    'published for an uncommitted MLS state change.',
-              );
-
-              final r2Events = await r2.collectN(
-                count: 1,
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': sinceTs,
-                },
-                timeout: const Duration(seconds: 10),
-              );
-              expect(
-                r2Events,
-                isEmpty,
-                reason:
-                    'Same no-commit guard on R2 after a failed non-admin '
-                    'updateCircleRelays call.',
-              );
-
-              debugPrint(
-                '[CONV-2] PASS: non-admin attempt threw; '
-                'no 445 commit on R1 or R2 '
-                '(nostrGroupIdHex='
-                '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)})',
-              );
-              await assertStoreWithinRoles(
-                r2,
-                check: 'CONV-2 R2',
-                roles: const <String>{'location'},
-                before: r2Before,
-                harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
-              );
-              await assertStoreLacksKinds(
-                r1,
-                check: 'CONV-2 R1',
-                kinds: const <int>{0},
-                before: r1Before,
-                harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
-              );
-            } finally {
-              // Nothing peer-specific to scrub at this level any more —
-              // Bob's/Carol's/Dave's KeyPackage came from
-              // `maintainKeyPackage` during `SyntheticUser` bootstrap, not a
-              // secret fetched here.
-            }
+            debugPrint(
+              '[CONV-2] PASS: non-admin attempt threw; '
+              'no 445 commit on R1 or R2 '
+              '(nostrGroupIdHex='
+              '${logAliasHandle(LogAliasClass.circle, nostrGroupIdHex)})',
+            );
+            await assertStoreWithinRoles(
+              r2,
+              check: 'CONV-2 R2',
+              roles: const <String>{'location'},
+              before: r2Before,
+              harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
+            );
+            await assertStoreLacksKinds(
+              r1,
+              check: 'CONV-2 R1',
+              kinds: const <int>{0},
+              before: r1Before,
+              harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
+            );
           } finally {
-            for (var i = 0; i < aliceSecretBytes.length; i++) {
-              aliceSecretBytes[i] = 0;
-            }
+            // Nothing peer-specific to scrub at this level any more —
+            // Bob's/Carol's/Dave's KeyPackage came from
+            // `maintainKeyPackage` during `SyntheticUser` bootstrap, not a
+            // secret fetched here.
           }
         } finally {
-          await bob.dispose();
+          for (var i = 0; i < aliceSecretBytes.length; i++) {
+            aliceSecretBytes[i] = 0;
+          }
         }
       } finally {
-        try {
-          await aliceDir.delete(recursive: true);
-        } on Object catch (_) {}
+        await bob.dispose();
       }
-    },
-    timeout: const Timeout(Duration(minutes: 4)),
-  );
+    } finally {
+      try {
+        await aliceDir.delete(recursive: true);
+      } on Object catch (_) {}
+    }
+  }, timeout: const Timeout(Duration(minutes: 4)));
 
   // =========================================================================
   // CONV-3  — relay-REMOVAL safety: Alice replaces [R1] with [R2] only;
@@ -783,387 +752,372 @@ void main() {
   // being removed so members on it converge, after which 445 routing no
   // longer targets the dropped relay.
   // =========================================================================
-  testWidgets(
-    'CONV-3: relay-REMOVAL — rotation commit reaches dropped R1, the '
-    'old relay; Bob converges to [R2] only; subsequent 445 routes '
-    'to R2 and does NOT newly arrive on R1',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      try {
-        await initKeyringStore();
-      } on Object catch (e) {
-        markTestSkipped(
-          'Keyring unavailable on this runner (${e.runtimeType}); '
-          'skipping CONV-3.',
-        );
-        return;
-      }
-      final r1Before = await storeIds(r1);
-      final r2Before = await storeIds(r2);
-
-      final aliceDir = await Directory.systemTemp.createTemp(
-        'haven_conv3_alice_',
+  testWidgets('CONV-3: relay-REMOVAL — rotation commit reaches dropped R1, the '
+      'old relay; Bob converges to [R2] only; subsequent 445 routes '
+      'to R2 and does NOT newly arrive on R1', (tester) async {
+    installThrowTimeErrorLogging();
+    try {
+      await initKeyringStore();
+    } on Object catch (e) {
+      markTestSkipped(
+        'Keyring unavailable on this runner (${e.runtimeType}); '
+        'skipping CONV-3.',
       );
+      return;
+    }
+    final r1Before = await storeIds(r1);
+    final r2Before = await storeIds(r2);
+
+    final aliceDir = await Directory.systemTemp.createTemp(
+      'haven_conv3_alice_',
+    );
+    try {
+      // dave is this subtest's non-admin invitee — a distinct pubkey from
+      // CONV-1's bob and CONV-2's carol (see CONV-2's note: the shared,
+      // per-target-only-reset R1 accumulates one kind-1059 Welcome per
+      // subtest, and a reused `#p` lets firstWhere pick a stale Welcome
+      // whose KeyPackage isn't in this keystore). Bootstraps on R1 (the
+      // relay that will be REMOVED) — this already publishes his
+      // KeyPackage via `maintainKeyPackage` (Dark Matter's ONE publish
+      // path), so Alice can fetch it below.
+      final bob = await SyntheticUser.dave(r1);
       try {
-        // dave is this subtest's non-admin invitee — a distinct pubkey from
-        // CONV-1's bob and CONV-2's carol (see CONV-2's note: the shared,
-        // per-target-only-reset R1 accumulates one kind-1059 Welcome per
-        // subtest, and a reused `#p` lets firstWhere pick a stale Welcome
-        // whose KeyPackage isn't in this keystore). Bootstraps on R1 (the
-        // relay that will be REMOVED) — this already publishes his
-        // KeyPackage via `maintainKeyPackage` (Dark Matter's ONE publish
-        // path), so Alice can fetch it below.
-        final bob = await SyntheticUser.dave(r1);
+        // Alice's isolated CircleManagerFfi for this scenario.
+        final aliceSecretBytesForManager = await alice.getSecretBytes();
+        final aliceManager = await CircleManagerFfi.newInstance(
+          dataDir: aliceDir.path,
+          identitySecretBytes: aliceSecretBytesForManager,
+        );
+
+        final relayService = NostrRelayService(
+          circleManagerFactory: () async => aliceManager,
+        );
+
+        final aliceSecretBytes = await alice.getSecretBytes();
         try {
-          // Alice's isolated CircleManagerFfi for this scenario.
-          final aliceSecretBytesForManager = await alice.getSecretBytes();
-          final aliceManager = await CircleManagerFfi.newInstance(
-            dataDir: aliceDir.path,
-            identitySecretBytes: aliceSecretBytesForManager,
+          final bobKpJson = await relayService.fetchKeyPackage(bob.pubkeyHex);
+          expect(
+            bobKpJson,
+            isNotNull,
+            reason: 'Bob must have a discoverable KeyPackage on R1',
           );
-
-          final relayService = NostrRelayService(
-            circleManagerFactory: () async => aliceManager,
-          );
-
-          final aliceSecretBytes = await alice.getSecretBytes();
           try {
-            final bobKpJson = await relayService.fetchKeyPackage(
-              bob.pubkeyHex,
+            // -----------------------------------------------------------
+            // Step 1: Alice creates a circle on [R1] only.
+            // -----------------------------------------------------------
+            final creation = await createCircleDelivered(
+              manager: aliceManager,
+              relayManager: await RelayManagerFfi.newInstance(),
+              identitySecretBytes: aliceSecretBytes,
+              members: [
+                MemberKeyPackageFfi(
+                  keyPackageJson: bobKpJson!.eventJson,
+                  authorNpub: bob.npub,
+                  inboxRelays: <String>[defaultStrfryUrl],
+                  nip65Relays: <String>[defaultStrfryUrl],
+                  nip65WriteRelays: <String>[defaultStrfryUrl],
+                ),
+              ],
+              name: 'Relay-Removal Circle',
+              circleType: 'location_sharing',
+              relays: <String>[defaultStrfryUrl],
+              scenario: 'resync',
+            );
+            final mlsGroupId = creation.circle.mlsGroupId;
+            final nostrGroupIdHex = _hex(creation.circle.nostrGroupId);
+
+            // ORACLE: initial circle must have exactly [R1].
+            final aliceInitial = await aliceManager.getCircle(
+              mlsGroupId: mlsGroupId,
             );
             expect(
-              bobKpJson,
+              aliceInitial,
               isNotNull,
-              reason: 'Bob must have a discoverable KeyPackage on R1',
+              reason: 'Alice must have a circle row after creation.',
             );
-            try {
-              // -----------------------------------------------------------
-              // Step 1: Alice creates a circle on [R1] only.
-              // -----------------------------------------------------------
-              final creation = await createCircleDelivered(
-                manager: aliceManager,
-                relayManager: await RelayManagerFfi.newInstance(),
-                identitySecretBytes: aliceSecretBytes,
-                members: [
-                  MemberKeyPackageFfi(
-                    keyPackageJson: bobKpJson!.eventJson,
-                    authorNpub: bob.npub,
-                    inboxRelays: <String>[defaultStrfryUrl],
-                    nip65Relays: <String>[defaultStrfryUrl],
-                    nip65WriteRelays: <String>[defaultStrfryUrl],
-                  ),
-                ],
-                name: 'Relay-Removal Circle',
-                circleType: 'location_sharing',
-                relays: <String>[defaultStrfryUrl],
-                scenario: 'resync',
-              );
-              final mlsGroupId = creation.circle.mlsGroupId;
-              final nostrGroupIdHex = _hex(
-                creation.circle.nostrGroupId,
-              );
+            expect(
+              aliceInitial!.circle.relays,
+              equals(<String>[defaultStrfryUrl]),
+              reason: 'circle.relays must be [R1] immediately after creation.',
+            );
 
-              // ORACLE: initial circle must have exactly [R1].
-              final aliceInitial = await aliceManager.getCircle(
-                mlsGroupId: mlsGroupId,
-              );
-              expect(
-                aliceInitial,
-                isNotNull,
-                reason:
-                    'Alice must have a circle row after creation.',
-              );
-              expect(
-                aliceInitial!.circle.relays,
-                equals(<String>[defaultStrfryUrl]),
-                reason:
-                    'circle.relays must be [R1] immediately after creation.',
-              );
+            // -----------------------------------------------------------
+            // Step 2: Bob joins via the full SyntheticUser path on R1.
+            // -----------------------------------------------------------
+            final bobCircle = await bob.acceptInvitationViaRelay(relay: r1);
+            expect(
+              bobCircle.circle.mlsGroupId,
+              equals(mlsGroupId),
+              reason: 'Bob accepted the correct circle.',
+            );
+            // Drain any Welcome-induced auto-commits (e.g.
+            // mandatory SelfUpdate).
+            await bob.drainPendingCommits(relay: r1, circle: bobCircle);
 
-              // -----------------------------------------------------------
-              // Step 2: Bob joins via the full SyntheticUser path on R1.
-              // -----------------------------------------------------------
-              final bobCircle = await bob.acceptInvitationViaRelay(
-                relay: r1,
-              );
-              expect(
-                bobCircle.circle.mlsGroupId,
-                equals(mlsGroupId),
-                reason: 'Bob accepted the correct circle.',
-              );
-              // Drain any Welcome-induced auto-commits (e.g.
-              // mandatory SelfUpdate).
-              await bob.drainPendingCommits(
-                relay: r1,
-                circle: bobCircle,
-              );
+            // -----------------------------------------------------------
+            // Step 3: Register a TestRelay observer on R1 BEFORE Alice calls
+            // updateCircleRelays. The rotation commit is frozen for the
+            // relays of the epoch it leaves ([R1]), so it MUST land on R1
+            // even though R1 is being dropped.
+            // -----------------------------------------------------------
+            final r1CommitFuture = r1.firstWhere(
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+              },
+              timeout: const Duration(seconds: 60),
+            );
 
-              // -----------------------------------------------------------
-              // Step 3: Register a TestRelay observer on R1 BEFORE Alice calls
-              // updateCircleRelays. The rotation commit is frozen for the
-              // relays of the epoch it leaves ([R1]), so it MUST land on R1
-              // even though R1 is being dropped.
-              // -----------------------------------------------------------
-              final r1CommitFuture = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 60),
-              );
+            // Alice replaces R1 with R2 only (R1 is DROPPED).
+            final change = await relayService.updateCircleRelays(
+              circle: aliceManager,
+              mlsGroupId: mlsGroupId,
+              relays: <String>[secondStrfryUrl],
+              foreground: true,
+            );
+            expect(
+              changeDeliveryOf(change.status),
+              ChangeDelivery.applied,
+              reason:
+                  '[CONV-3] the relay change was not acknowledged and '
+                  'applied (${change.status.name})',
+            );
 
-              // Alice replaces R1 with R2 only (R1 is DROPPED).
-              final change = await relayService.updateCircleRelays(
-                circle: aliceManager,
-                mlsGroupId: mlsGroupId,
-                relays: <String>[secondStrfryUrl],
-                foreground: true,
-              );
-              expect(
-                changeDeliveryOf(change.status),
-                ChangeDelivery.applied,
-                reason: '[CONV-3] the relay change was not acknowledged and '
-                    'applied (${change.status.name})',
-              );
+            // -----------------------------------------------------------
+            // Step 4: ASSERT the rotation commit landed on R1 — the relay
+            // being dropped. Published only to the new relays, members
+            // exclusively on R1 would never receive this commit and could
+            // not converge to the new relay set.
+            // -----------------------------------------------------------
+            final commitOnR1 = await r1CommitFuture;
+            debugPrint(
+              '[CONV-3] rotation commit on R1 (dropped relay): '
+              'id=${logAliasHandle(LogAliasClass.event, commitOnR1.id)}',
+            );
+            expect(
+              commitOnR1,
+              isNotNull,
+              reason:
+                  'The rotation commit must reach R1 even though R1 is '
+                  'being dropped: a routing change is published to the '
+                  'relays of the epoch it leaves. If the commit did not '
+                  'land on R1, members on the dropped relay cannot '
+                  'converge.',
+            );
 
-              // -----------------------------------------------------------
-              // Step 4: ASSERT the rotation commit landed on R1 — the relay
-              // being dropped. Published only to the new relays, members
-              // exclusively on R1 would never receive this commit and could
-              // not converge to the new relay set.
-              // -----------------------------------------------------------
-              final commitOnR1 = await r1CommitFuture;
-              debugPrint(
-                '[CONV-3] rotation commit on R1 (dropped relay): '
-                'id=${logAliasHandle(LogAliasClass.event, commitOnR1.id)}',
-              );
-              expect(
-                commitOnR1,
-                isNotNull,
-                reason:
-                    'The rotation commit must reach R1 even though R1 is '
-                    'being dropped: a routing change is published to the '
-                    'relays of the epoch it leaves. If the commit did not '
-                    'land on R1, members on the dropped relay cannot '
-                    'converge.',
-              );
+            // -----------------------------------------------------------
+            // Step 5: Bob drains the rotation commit from R1.
+            //
+            // Bob is subscribed to R1 (the relay being removed). He receives
+            // the commit there and processes it via decryptLocation, which
+            // applies the GroupContextExtensions change and updates his local
+            // circle.relays row to [R2] only.
+            // -----------------------------------------------------------
+            final bobAfterUpdate = await bob.drainPendingCommits(
+              relay: r1,
+              circle: bobCircle,
+            );
+            debugPrint(
+              '[CONV-3] Bob drain from R1 after removal: '
+              'groupUpdates=${magnitudeBucket(bobAfterUpdate.groupUpdatesProcessed)} '
+              'locations=${magnitudeBucket(bobAfterUpdate.locationsProcessed)}',
+            );
+            expect(
+              bobAfterUpdate.groupUpdatesProcessed,
+              greaterThanOrEqualTo(1),
+              reason:
+                  'Bob must process the relay-removal commit as a group '
+                  'state change (groupUpdated=true). If this is 0, '
+                  "Bob's MDK did not recognise the commit from R1.",
+            );
 
-              // -----------------------------------------------------------
-              // Step 5: Bob drains the rotation commit from R1.
-              //
-              // Bob is subscribed to R1 (the relay being removed). He receives
-              // the commit there and processes it via decryptLocation, which
-              // applies the GroupContextExtensions change and updates his local
-              // circle.relays row to [R2] only.
-              // -----------------------------------------------------------
-              final bobAfterUpdate = await bob.drainPendingCommits(
-                relay: r1,
-                circle: bobCircle,
-              );
-              debugPrint(
-                '[CONV-3] Bob drain from R1 after removal: '
-                'groupUpdates=${magnitudeBucket(bobAfterUpdate.groupUpdatesProcessed)} '
-                'locations=${magnitudeBucket(bobAfterUpdate.locationsProcessed)}',
-              );
-              expect(
-                bobAfterUpdate.groupUpdatesProcessed,
-                greaterThanOrEqualTo(1),
-                reason:
-                    'Bob must process the relay-removal commit as a group '
-                    'state change (groupUpdated=true). If this is 0, '
-                    "Bob's MDK did not recognise the commit from R1.",
-              );
+            // -----------------------------------------------------------
+            // Step 6: ASSERT both Alice and Bob converged to [R2] ONLY
+            // (R1 dropped).
+            // -----------------------------------------------------------
+            final aliceAfter = await aliceManager.getCircle(
+              mlsGroupId: mlsGroupId,
+            );
+            expect(
+              aliceAfter,
+              isNotNull,
+              reason: 'Alice must still have a circle row after the removal.',
+            );
+            final aliceRelaysAfter = aliceAfter!.circle.relays;
+            expect(
+              aliceRelaysAfter,
+              unorderedEquals(<String>[secondStrfryUrl]),
+              reason:
+                  "Alice's circle.relays must be exactly [R2] after the "
+                  'relay-removal update — R1 was dropped, R2 is the sole '
+                  'remaining relay.',
+            );
 
-              // -----------------------------------------------------------
-              // Step 6: ASSERT both Alice and Bob converged to [R2] ONLY
-              // (R1 dropped).
-              // -----------------------------------------------------------
-              final aliceAfter = await aliceManager.getCircle(
-                mlsGroupId: mlsGroupId,
-              );
-              expect(
-                aliceAfter,
-                isNotNull,
-                reason:
-                    'Alice must still have a circle row after the removal.',
-              );
-              final aliceRelaysAfter = aliceAfter!.circle.relays;
-              expect(
-                aliceRelaysAfter,
-                unorderedEquals(<String>[secondStrfryUrl]),
-                reason:
-                    "Alice's circle.relays must be exactly [R2] after the "
-                    'relay-removal update — R1 was dropped, R2 is the sole '
-                    'remaining relay.',
-              );
+            final bobCircleAfter = await bob.getCircle(
+              Uint8List.fromList(mlsGroupId),
+            );
+            expect(
+              bobCircleAfter,
+              isNotNull,
+              reason:
+                  'Bob must still have a circle row after processing the '
+                  'relay-removal commit.',
+            );
+            final bobRelaysAfter = bobCircleAfter!.circle.relays;
+            expect(
+              bobRelaysAfter,
+              unorderedEquals(<String>[secondStrfryUrl]),
+              reason:
+                  "Bob's circle.relays must be exactly [R2] after "
+                  'processing the relay-removal commit. If this still '
+                  'shows R1, the consumer hook in decryptLocation did not '
+                  "update Bob's circle row to the new set.",
+            );
 
-              final bobCircleAfter = await bob.getCircle(
-                Uint8List.fromList(mlsGroupId),
-              );
-              expect(
-                bobCircleAfter,
-                isNotNull,
-                reason:
-                    'Bob must still have a circle row after processing the '
-                    'relay-removal commit.',
-              );
-              final bobRelaysAfter = bobCircleAfter!.circle.relays;
-              expect(
-                bobRelaysAfter,
-                unorderedEquals(<String>[secondStrfryUrl]),
-                reason:
-                    "Bob's circle.relays must be exactly [R2] after "
-                    'processing the relay-removal commit. If this still '
-                    'shows R1, the consumer hook in decryptLocation did not '
-                    "update Bob's circle row to the new set.",
-              );
+            // No split-brain: both parties must agree on the same relay set.
+            expect(
+              _sameRelays(aliceRelaysAfter, bobRelaysAfter),
+              isTrue,
+              reason:
+                  'Alice and Bob must agree on the relay set after the '
+                  'removal. Relay sets are never logged; counts were '
+                  'Alice=${magnitudeBucket(aliceRelaysAfter.length)}, '
+                  'Bob=${magnitudeBucket(bobRelaysAfter.length)}',
+            );
 
-              // No split-brain: both parties must agree on the same relay set.
-              expect(
-                _sameRelays(aliceRelaysAfter, bobRelaysAfter),
-                isTrue,
-                reason:
-                    'Alice and Bob must agree on the relay set after the '
-                    'removal. Relay sets are never logged; counts were '
-                    'Alice=${magnitudeBucket(aliceRelaysAfter.length)}, '
-                    'Bob=${magnitudeBucket(bobRelaysAfter.length)}',
-              );
+            // -----------------------------------------------------------
+            // Step 7: Alice publishes a location 445 to the NEW circle.relays
+            // ([R2] only). We capture a timestamp just before the publish so
+            // the negative assertion on R1 cannot be contaminated by the
+            // rotation commit that already landed there.
+            // -----------------------------------------------------------
+            // Capture "just before publish" to bound the negative R1 poll.
+            final beforeLocationPublishTs =
+                DateTime.now().millisecondsSinceEpoch ~/ 1000 - 1;
 
-              // -----------------------------------------------------------
-              // Step 7: Alice publishes a location 445 to the NEW circle.relays
-              // ([R2] only). We capture a timestamp just before the publish so
-              // the negative assertion on R1 cannot be contaminated by the
-              // rotation commit that already landed there.
-              // -----------------------------------------------------------
-              // Capture "just before publish" to bound the negative R1 poll.
-              final beforeLocationPublishTs =
-                  DateTime.now().millisecondsSinceEpoch ~/ 1000 - 1;
+            // The driver sends to the relays the new routing names: [R2].
+            await publishLocationForTest(
+              relay: await RelayManagerFfi.newInstance(),
+              circle: aliceManager,
+              mlsGroupId: mlsGroupId,
+              latitude: 48.8566,
+              longitude: 2.3522,
+            );
 
-              // The driver sends to the relays the new routing names: [R2].
-              await publishLocationForTest(
-                relay: await RelayManagerFfi.newInstance(),
-                circle: aliceManager,
-                mlsGroupId: mlsGroupId,
-                latitude: 48.8566,
-                longitude: 2.3522,
-              );
+            // -----------------------------------------------------------
+            // Step 8: ASSERT the location 445 reached R2 (routing now uses
+            // the updated relay set).
+            // -----------------------------------------------------------
+            final r2LocationFuture = r2.firstWhere(
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': beforeLocationPublishTs,
+              },
+              timeout: const Duration(seconds: 60),
+            );
+            final locationOnR2 = await r2LocationFuture;
+            debugPrint(
+              '[CONV-3] post-removal 445 on R2: '
+              'id=${logAliasHandle(LogAliasClass.event, locationOnR2.id)}',
+            );
+            expect(
+              locationOnR2,
+              isNotNull,
+              reason:
+                  'A kind 445 published to the updated circle.relays '
+                  '([R2]) must reach R2.',
+            );
 
-              // -----------------------------------------------------------
-              // Step 8: ASSERT the location 445 reached R2 (routing now uses
-              // the updated relay set).
-              // -----------------------------------------------------------
-              final r2LocationFuture = r2.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': beforeLocationPublishTs,
-                },
-                timeout: const Duration(seconds: 60),
-              );
-              final locationOnR2 = await r2LocationFuture;
-              debugPrint(
-                '[CONV-3] post-removal 445 on R2: '
-                'id=${logAliasHandle(LogAliasClass.event, locationOnR2.id)}',
-              );
-              expect(
-                locationOnR2,
-                isNotNull,
-                reason:
-                    'A kind 445 published to the updated circle.relays '
-                    '([R2]) must reach R2.',
-              );
+            // -----------------------------------------------------------
+            // Step 9: ASSERT the location 445 did NOT newly arrive on R1
+            // within a bounded window. The `since` timestamp is set just
+            // before the publish so only truly new events count — prior
+            // relay-update commit events on R1 do not contaminate this.
+            //
+            // This proves routing dropped the removed relay: after the
+            // rotation commit Alice's send path uses circle.relays=[R2] and
+            // no longer targets R1.
+            // -----------------------------------------------------------
+            final r1NewEvents = await r1.collectN(
+              count: 1,
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+                'since': beforeLocationPublishTs,
+              },
+              timeout: const Duration(seconds: 12),
+            );
+            expect(
+              r1NewEvents,
+              isEmpty,
+              reason:
+                  'No new kind 445 event must arrive on R1 after the '
+                  'relay-removal update. If one does, routing is still '
+                  'targeting the dropped relay — the relay set was not '
+                  'updated on the send path.',
+            );
+            debugPrint(
+              '[CONV-3] R1 negative-control passed: no new 445 on '
+              'R1 after removal',
+            );
 
-              // -----------------------------------------------------------
-              // Step 9: ASSERT the location 445 did NOT newly arrive on R1
-              // within a bounded window. The `since` timestamp is set just
-              // before the publish so only truly new events count — prior
-              // relay-update commit events on R1 do not contaminate this.
-              //
-              // This proves routing dropped the removed relay: after the
-              // rotation commit Alice's send path uses circle.relays=[R2] and
-              // no longer targets R1.
-              // -----------------------------------------------------------
-              final r1NewEvents = await r1.collectN(
-                count: 1,
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': beforeLocationPublishTs,
-                },
-                timeout: const Duration(seconds: 12),
-              );
-              expect(
-                r1NewEvents,
-                isEmpty,
-                reason:
-                    'No new kind 445 event must arrive on R1 after the '
-                    'relay-removal update. If one does, routing is still '
-                    'targeting the dropped relay — the relay set was not '
-                    'updated on the send path.',
-              );
-              debugPrint(
-                '[CONV-3] R1 negative-control passed: no new 445 on '
-                'R1 after removal',
-              );
+            // -----------------------------------------------------------
+            // Step 10: Bob decrypts Alice's location FROM R2, proving the
+            // MLS epoch is intact on the new relay set after the removal.
+            // -----------------------------------------------------------
+            final bobDecryptResult = await bob.drainPendingCommits(
+              relay: r2,
+              circle: bobCircle,
+            );
+            expect(
+              bobDecryptResult.decryptedLocationSenders,
+              contains(alice.pubkeyHex.toLowerCase()),
+              reason:
+                  "Bob must decrypt Alice's location published after the "
+                  'relay-removal from R2. If this fails, the MLS epoch is '
+                  'mismatched after the relay-removal commit, or the '
+                  'location was not published to R2.',
+            );
 
-              // -----------------------------------------------------------
-              // Step 10: Bob decrypts Alice's location FROM R2, proving the
-              // MLS epoch is intact on the new relay set after the removal.
-              // -----------------------------------------------------------
-              final bobDecryptResult = await bob.drainPendingCommits(
-                relay: r2,
-                circle: bobCircle,
-              );
-              expect(
-                bobDecryptResult.decryptedLocationSenders,
-                contains(alice.pubkeyHex.toLowerCase()),
-                reason:
-                    "Bob must decrypt Alice's location published after the "
-                    'relay-removal from R2. If this fails, the MLS epoch is '
-                    'mismatched after the relay-removal commit, or the '
-                    'location was not published to R2.',
-              );
-
-              debugPrint(
-                '[CONV-3] PASS: rotation commit on R1 (dropped relay); '
-                'Alice and Bob converged to the same relay set (never '
-                'logged); post-removal 445 reached R2 only; Bob decrypted '
-                'it from R2.',
-              );
-              await assertStoreWithinRoles(
-                r2,
-                check: 'CONV-3 R2',
-                roles: const <String>{'location'},
-                before: r2Before,
-                harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
-              );
-              await assertStoreLacksKinds(
-                r1,
-                check: 'CONV-3 R1',
-                kinds: const <int>{0},
-                before: r1Before,
-                harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
-              );
-            } finally {
-              // Nothing peer-specific to scrub at this level any more —
-              // Bob's/Carol's/Dave's KeyPackage came from
-              // `maintainKeyPackage` during `SyntheticUser` bootstrap, not a
-              // secret fetched here.
-            }
+            debugPrint(
+              '[CONV-3] PASS: rotation commit on R1 (dropped relay); '
+              'Alice and Bob converged to the same relay set (never '
+              'logged); post-removal 445 reached R2 only; Bob decrypted '
+              'it from R2.',
+            );
+            await assertStoreWithinRoles(
+              r2,
+              check: 'CONV-3 R2',
+              roles: const <String>{'location'},
+              before: r2Before,
+              harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
+            );
+            await assertStoreLacksKinds(
+              r1,
+              check: 'CONV-3 R1',
+              kinds: const <int>{0},
+              before: r1Before,
+              harnessIds: <String>{...r1.publishedIds, ...r2.publishedIds},
+            );
           } finally {
-            for (var i = 0; i < aliceSecretBytes.length; i++) {
-              aliceSecretBytes[i] = 0;
-            }
+            // Nothing peer-specific to scrub at this level any more —
+            // Bob's/Carol's/Dave's KeyPackage came from
+            // `maintainKeyPackage` during `SyntheticUser` bootstrap, not a
+            // secret fetched here.
           }
         } finally {
-          await bob.dispose();
+          for (var i = 0; i < aliceSecretBytes.length; i++) {
+            aliceSecretBytes[i] = 0;
+          }
         }
       } finally {
-        try {
-          await aliceDir.delete(recursive: true);
-        } on Object catch (_) {}
+        await bob.dispose();
       }
-    },
-    timeout: const Timeout(Duration(minutes: 5)),
-  );
+    } finally {
+      try {
+        await aliceDir.delete(recursive: true);
+      } on Object catch (_) {}
+    }
+  }, timeout: const Timeout(Duration(minutes: 5)));
 }

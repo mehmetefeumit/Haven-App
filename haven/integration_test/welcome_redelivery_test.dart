@@ -105,10 +105,9 @@ void main() {
           0,
           reason: 'premise: the inbox was down, so no relay took the Welcome',
         );
-        expect(
-          created.unsentRecipients.map((hex) => hex.toLowerCase()),
-          [bob.pubkeyHex.toLowerCase()],
-        );
+        expect(created.unsentRecipients.map((hex) => hex.toLowerCase()), [
+          bob.pubkeyHex.toLowerCase(),
+        ]);
         expect(gate.sentWrapIds, isEmpty, reason: 'premise: nothing got in');
 
         gate.up(swallowFirstOk: true);

@@ -561,30 +561,28 @@ void main() {
     test('flags a bounded settle link', () {
       // The likelier of the two to be bounded: it is the one that can WAIT,
       // so it is the one that looks like it is holding the burst up.
-      final v = run(
-        'await subscriptions.settleBeforePause().timeout(budget);',
-      );
+      final v = run('await subscriptions.settleBeforePause().timeout(budget);');
       expect(v, hasLength(1));
       expect(v.single.what, 'settleBeforePause()');
     });
 
     test('flags a bounded commit resolution', () {
       expect(
-        run('await manager.confirmPublished(pending: p).timeout(budget);')
-            .single
-            .what,
+        run(
+          'await manager.confirmPublished(pending: p).timeout(budget);',
+        ).single.what,
         'confirmPublished()',
       );
       expect(
-        run('await manager.publishFailed(pending: p).timeout(budget);')
-            .single
-            .what,
+        run(
+          'await manager.publishFailed(pending: p).timeout(budget);',
+        ).single.what,
         'publishFailed()',
       );
       expect(
-        run('await manager.finalizeRelayUpdate(pending: p).timeout(budget);')
-            .single
-            .what,
+        run(
+          'await manager.finalizeRelayUpdate(pending: p).timeout(budget);',
+        ).single.what,
         'finalizeRelayUpdate()',
       );
     });
@@ -885,7 +883,8 @@ class _C {
       expect(
         criticalWrappersIn(
           parseString(
-            content: 'class _C { Future<void> _a() => _b(); '
+            content:
+                'class _C { Future<void> _a() => _b(); '
                 'Future<void> _b() async {} }',
             throwIfDiagnostics: false,
           ).unit,
@@ -1124,10 +1123,7 @@ class _S {
     // show that the checker CAN fire, never that it fires here.
     test('releaseBurstPlaneOnOptOut is derived critical', () {
       final wrappers = criticalWrappersIn(
-        parseString(
-          content: _read(_mapShell),
-          throwIfDiagnostics: false,
-        ).unit,
+        parseString(content: _read(_mapShell), throwIfDiagnostics: false).unit,
       );
       expect(
         wrappers['releaseBurstPlaneOnOptOut'],
@@ -1186,25 +1182,27 @@ class _S {
       }
     });
 
-    test('no send or poll of the location service reaches a Dart-held commit',
-        () {
-      // Before: `publishLocation` reached a staged commit through the
-      // service's registration, and so did the two polls before them. All
-      // three go through the fanout driver now, which owns the commit in
-      // Rust, so they derive nothing here.
-      final derived = wrappers(_locationSharing);
-      for (final name in [
-        'publishLocation',
-        'fetchMemberLocations',
-        'pollEvolutionEvents',
-      ]) {
-        expect(
-          derived[name],
-          isNull,
-          reason: '`$name` reaches a Dart-held commit again',
-        );
-      }
-    });
+    test(
+      'no send or poll of the location service reaches a Dart-held commit',
+      () {
+        // Before: `publishLocation` reached a staged commit through the
+        // service's registration, and so did the two polls before them. All
+        // three go through the fanout driver now, which owns the commit in
+        // Rust, so they derive nothing here.
+        final derived = wrappers(_locationSharing);
+        for (final name in [
+          'publishLocation',
+          'fetchMemberLocations',
+          'pollEvolutionEvents',
+        ]) {
+          expect(
+            derived[name],
+            isNull,
+            reason: '`$name` reaches a Dart-held commit again',
+          );
+        }
+      },
+    );
 
     test('a bound on a call to a real driver method is flagged', () {
       final mutated = _injectIntoMethod(

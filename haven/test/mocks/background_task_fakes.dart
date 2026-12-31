@@ -667,9 +667,7 @@ int _fixSeq = 0;
 class FakeWakeLockChannel {
   /// Installs the handler for the current test and removes it afterwards.
   FakeWakeLockChannel() {
-    TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(PublishWakeLock.channel, (call) async {
           switch (call.method) {
             case 'acquire':
@@ -713,9 +711,7 @@ class FakeWakeLockChannel {
   /// Detaches the handler. Call from `tearDown`; the binding keeps mock
   /// handlers across tests otherwise.
   void detach() {
-    TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(PublishWakeLock.channel, null);
   }
 }
@@ -851,9 +847,7 @@ class BackgroundTaskHarness {
     final theSharing = sharing ?? FakeLocationSharingService();
     final theLocation = location ?? FakeLocationService();
     final theEvents = events ?? FakeLocationEventService();
-    final handler = BackgroundLocationTaskHandler(
-      stagger: stagger ?? PublishStagger.none(),
-    )
+    final handler = BackgroundLocationTaskHandler(stagger: stagger ?? PublishStagger.none())
       ..overrideRelayService = theRelay
       ..overrideLocationSharingService = theSharing
       ..overrideLocationService = theLocation

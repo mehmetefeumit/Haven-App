@@ -94,19 +94,22 @@ void main() {
       expect(
         status.alwaysConfirmed,
         isFalse,
-        reason: 'an unconfirmed Always keeps the When-In-Use posture — the '
+        reason:
+            'an unconfirmed Always keeps the When-In-Use posture — the '
             'direction that cannot silently lose background publishing',
       );
       expect(
         status.armed,
         isFalse,
-        reason: 'a handler that reported no arming has measured no tier, and '
+        reason:
+            'a handler that reported no arming has measured no tier, and '
             'the settings copy names no indicator without one',
       );
       expect(
         status.indicatorRequested,
         isTrue,
-        reason: 'the stream handler asks for the indicator when it has no '
+        reason:
+            'the stream handler asks for the indicator when it has no '
             'predicate to read, so an absent reading means asked for',
       );
     });
@@ -295,7 +298,8 @@ void main() {
       expect(
         status.armed,
         isFalse,
-        reason: 'no CoreLocation session exists off iOS, so nothing about an '
+        reason:
+            'no CoreLocation session exists off iOS, so nothing about an '
             'iOS indicator is ever knowable here',
       );
     });

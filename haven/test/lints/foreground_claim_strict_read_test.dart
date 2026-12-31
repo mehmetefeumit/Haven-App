@@ -479,12 +479,9 @@ void main() {
     });
 
     test('a claim fed by the looser predicate is found', () {
-      expect(
-        _claimsIn(
-          'f() => api.tick(foreground: appIsForegrounded());',
-        ),
-        ['tick(foreground: appIsForegrounded())'],
-      );
+      expect(_claimsIn('f() => api.tick(foreground: appIsForegrounded());'), [
+        'tick(foreground: appIsForegrounded())',
+      ]);
     });
 
     test('a claim or a lifecycle read built into a record is found', () {
@@ -492,10 +489,9 @@ void main() {
         _claimsIn('f() { final r = (foreground: appIsForegrounded()); }'),
         ['?(foreground: appIsForegrounded())'],
       );
-      expect(
-        _inFrontIn('f() => (inFront: appIsForegrounded);'),
-        ['?(inFront: appIsForegrounded)'],
-      );
+      expect(_inFrontIn('f() => (inFront: appIsForegrounded);'), [
+        '?(inFront: appIsForegrounded)',
+      ]);
     });
 
     test('a named value is found in a call and in a record', () {
@@ -583,10 +579,9 @@ void main() {
         ),
         ['bool get foreground => true;'],
       );
-      expect(
-        _assignmentsIn('bool get foreground => true;'),
-        ['bool get foreground => true;'],
-      );
+      expect(_assignmentsIn('bool get foreground => true;'), [
+        'bool get foreground => true;',
+      ]);
       expect(
         _assignmentsIn(
           'class S extends B { f() { this.foreground = true; '
@@ -605,10 +600,9 @@ void main() {
     });
 
     test('a default on an initializing or super parameter is found', () {
-      expect(
-        _assignmentsIn('class S { S({this.foreground = true}); }'),
-        ['this.foreground = true'],
-      );
+      expect(_assignmentsIn('class S { S({this.foreground = true}); }'), [
+        'this.foreground = true',
+      ]);
       expect(
         _inFrontRewritesIn(
           'class S extends B { S([this.inFront = _yes]); '
@@ -642,7 +636,8 @@ void main() {
     expect(
       found,
       _claimSites,
-      reason: 'a `foreground:` argument appeared, went, or changed what it is '
+      reason:
+          'a `foreground:` argument appeared, went, or changed what it is '
           'given. Each one is the app telling the engine its lifecycle reads '
           '`resumed`: it is handed `appIsResumed()` — directly, or as a '
           '`foreground` parameter passed on untouched — and nothing looser',
@@ -669,33 +664,37 @@ void main() {
     );
   });
 
-  test('every lifecycle read handed to a carry-on in lib/ is the strict one',
-      () {
-    final found = <String, List<String>>{};
-    for (final file in _libFiles()) {
-      final given = _inFrontIn(file.readAsStringSync());
-      if (given.isNotEmpty) found[file.path.replaceAll(r'\', '/')] = given;
-    }
-    expect(
-      found,
-      _inFrontSites,
-      reason: 'an `inFront:` argument appeared, went, or changed what it is '
-          'given. The backstop claims the foreground from it at each call: '
-          'it is `appIsResumed` or an `inFront` handed on, never a looser '
-          'read such as `appIsForegrounded`',
-    );
-    for (final entry in _inFrontSites.entries) {
-      if (!entry.value.any((site) => site.contains('(inFront: '))) {
-        continue;
+  test(
+    'every lifecycle read handed to a carry-on in lib/ is the strict one',
+    () {
+      final found = <String, List<String>>{};
+      for (final file in _libFiles()) {
+        final given = _inFrontIn(file.readAsStringSync());
+        if (given.isNotEmpty) found[file.path.replaceAll(r'\', '/')] = given;
       }
       expect(
-        _inFrontRewritesIn(File(entry.key).readAsStringSync()),
-        isEmpty,
-        reason: '${entry.key} hands an `inFront` on: nothing may be put in '
-            'its place on the way',
+        found,
+        _inFrontSites,
+        reason:
+            'an `inFront:` argument appeared, went, or changed what it is '
+            'given. The backstop claims the foreground from it at each call: '
+            'it is `appIsResumed` or an `inFront` handed on, never a looser '
+            'read such as `appIsForegrounded`',
       );
-    }
-  });
+      for (final entry in _inFrontSites.entries) {
+        if (!entry.value.any((site) => site.contains('(inFront: '))) {
+          continue;
+        }
+        expect(
+          _inFrontRewritesIn(File(entry.key).readAsStringSync()),
+          isEmpty,
+          reason:
+              '${entry.key} hands an `inFront` on: nothing may be put in '
+              'its place on the way',
+        );
+      }
+    },
+  );
 
   test('a layer that hands the claim on never assigns it', () {
     for (final entry in _claimSites.entries) {
@@ -706,7 +705,8 @@ void main() {
       expect(
         _assignmentsIn(File(entry.key).readAsStringSync()),
         isEmpty,
-        reason: '${entry.key} hands a `foreground` parameter on: the table '
+        reason:
+            '${entry.key} hands a `foreground` parameter on: the table '
             'above reads the same whatever was assigned to it, or declared '
             'over it, on the way',
       );
@@ -725,7 +725,8 @@ void main() {
       'bool appIsResumed() { try { return '
       'WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed; '
       '} on Object { return false; }',
-      reason: 'the foreground claim is `lifecycleState == resumed` and a '
+      reason:
+          'the foreground claim is `lifecycleState == resumed` and a '
           '`false` when there is no binding: a null check, a second state or '
           'a `true` in the catch makes it the fail-open read it exists to '
           'replace',
@@ -754,7 +755,8 @@ void main() {
     expect(
       given,
       ['appIsResumed', 'appInFront ?? _neverInFront'],
-      reason: 'the main constructor hands the driver the strict read and the '
+      reason:
+          'the main constructor hands the driver the strict read and the '
           "background isolate's constructor a constant no: anything else is a "
           'claim this file has not seen the source of',
     );
@@ -769,7 +771,8 @@ void main() {
     expect(
       givenInLib,
       isEmpty,
-      reason: "the background isolate's `appInFront` is a test seam: given "
+      reason:
+          "the background isolate's `appInFront` is a test seam: given "
           'anything in lib/, that isolate would claim the foreground',
     );
     final returns = <String>[];
@@ -777,7 +780,8 @@ void main() {
     expect(
       returns,
       ['false', '_appInFront()'],
-      reason: 'a change is driven in the foreground only on the strict read, '
+      reason:
+          'a change is driven in the foreground only on the strict read, '
           'taken again after the settle it waits on',
     );
   });
@@ -806,7 +810,8 @@ void main() {
           'claimForeground()',
         ],
       },
-      reason: 'the foreground claim for a session that is only started is '
+      reason:
+          'the foreground claim for a session that is only started is '
           'made by the service itself once its start holds the engine, by '
           'the settle a change the user asked for waits on, and by '
           '`LiveSyncResubscriber.ensureRunning` — the heal every app resume '
@@ -823,7 +828,8 @@ void main() {
         'if (outcome == LiveSyncHealOutcome.running) { '
         'unawaited(_claimForeground()); }',
       ),
-      reason: 'the claim is made after the caller has its answer, only for '
+      reason:
+          'the claim is made after the caller has its answer, only for '
           'an engine that is running, and without holding the chain on the '
           "engine's lifecycle lock",
     );

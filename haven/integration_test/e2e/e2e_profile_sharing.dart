@@ -168,8 +168,7 @@ import 'package:haven/src/services/profile_service.dart'
 import 'package:haven/src/test_keys.dart' show WidgetKeys;
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
-import 'package:haven/src/widgets/circles/member_avatar.dart'
-    show MemberAvatar;
+import 'package:haven/src/widgets/circles/member_avatar.dart' show MemberAvatar;
 import 'package:integration_test/integration_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 

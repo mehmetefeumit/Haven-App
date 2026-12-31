@@ -170,19 +170,21 @@ List<Circle> filterPublishEligibleCircles(List<Circle> circles) {
 /// deterministic sequence.
 final locationPublishJitterSamplerProvider =
     Provider<int Function(int nominalSecs)>((ref) {
-  final service = LocationEventService();
-  return (nominalSecs) {
-    try {
-      return service
-          .jitteredPublishIntervalSecs(nominalSecs: BigInt.from(nominalSecs))
-          .toInt();
-    } on Object catch (_) {
-      // Fall back to the nominal interval on any FFI error — location sharing
-      // must stay live rather than silently halting.
-      return nominalSecs;
-    }
-  };
-});
+      final service = LocationEventService();
+      return (nominalSecs) {
+        try {
+          return service
+              .jitteredPublishIntervalSecs(
+                nominalSecs: BigInt.from(nominalSecs),
+              )
+              .toInt();
+        } on Object catch (_) {
+          // Fall back to the nominal interval on any FFI error — location sharing
+          // must stay live rather than silently halting.
+          return nominalSecs;
+        }
+      };
+    });
 
 /// Ceiling on a single chained tick before the chain moves on without it.
 ///
@@ -463,14 +465,16 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
       for (final target in burst)
         sink.onTick(circleKey: target.key, circle: target.circle),
     ];
-    return Future.wait(handovers).then<void>((_) {}).timeout(
-      _publishLinkTimeout,
-      onTimeout: () => debugPrint(
-        '[LocationPublishScheduler] background burst exceeded '
-        '${_publishLinkTimeout.inSeconds}s — reported, not cancelled: the '
-        'burst still owns its own settle, pause and socket close',
-      ),
-    );
+    return Future.wait(handovers)
+        .then<void>((_) {})
+        .timeout(
+          _publishLinkTimeout,
+          onTimeout: () => debugPrint(
+            '[LocationPublishScheduler] background burst exceeded '
+            '${_publishLinkTimeout.inSeconds}s — reported, not cancelled: the '
+            'burst still owns its own settle, pause and socket close',
+          ),
+        );
   }
 
   /// Publishes [burst] in a CSPRNG permutation, holding each circle a sampled
@@ -502,10 +506,9 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
       // itself and not a hint of it.
       gaps[0] = stagger.sampleGap(totalPublishes: order.length);
     }
-    final fix = await _openWindowAttributed(
-      [for (final target in order) target.circle],
-      generation,
-    );
+    final fix = await _openWindowAttributed([
+      for (final target in order) target.circle,
+    ], generation);
     if (fix == null) return;
     for (var i = 0; i < order.length; i++) {
       if (!_isCurrent(generation) || !_active) return;
@@ -625,8 +628,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
           break;
       }
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] per-circle publish failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] per-circle publish failed: '
+        '${e.runtimeType}',
+      );
       _recordPublishOutcome(circle, acked: false);
     }
   }
@@ -641,8 +646,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
           .read(sharingHealthProvider.notifier)
           .recordPublishOutcome(sharingCircleKey(circle), acked: acked);
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] health record failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] health record failed: '
+        '${e.runtimeType}',
+      );
     }
   }
 
@@ -657,8 +664,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
           .read(sharingHealthProvider.notifier)
           .recordDeferredSend(sharingCircleKey(circle));
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] deferred record failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] deferred record failed: '
+        '${e.runtimeType}',
+      );
     }
   }
 
@@ -668,9 +677,9 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
   void startScheduling() {
     if (_disposed) return;
     _active = true;
-    ref.read(circlesProvider).whenData(
-          (circles) => _syncCircles(circles, _generation),
-        );
+    ref
+        .read(circlesProvider)
+        .whenData((circles) => _syncCircles(circles, _generation));
   }
 
   /// Pauses recurring publishing (app backgrounded) so the background isolate
@@ -731,8 +740,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     try {
       return await _openPublishWindow(generation).timeout(_publishLinkTimeout);
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] burst publish window failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] burst publish window failed: '
+        '${e.runtimeType}',
+      );
       for (final circle in circles) {
         _recordPublishOutcome(circle, acked: false);
       }

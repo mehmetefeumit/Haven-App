@@ -140,18 +140,16 @@ class MaintenanceService {
         circle: circle,
         identitySecretBytes: secret,
       ),
-      onFailure: (phase) => KeyPackageMaintenanceFailed(
-        switch (phase) {
-          // No secret to sign a KeyPackage with — logged out, or secure
-          // storage is unreadable. Not a relay problem, and not retryable
-          // until the user is back.
-          _MaintenancePhase.identitySecret =>
-            KeyPackageFailureKind.identityUnavailable,
-          // The MLS handle or the tick itself failed.
-          _MaintenancePhase.circleHandle ||
-          _MaintenancePhase.task => KeyPackageFailureKind.tickErrored,
-        },
-      ),
+      onFailure: (phase) => KeyPackageMaintenanceFailed(switch (phase) {
+        // No secret to sign a KeyPackage with — logged out, or secure
+        // storage is unreadable. Not a relay problem, and not retryable
+        // until the user is back.
+        _MaintenancePhase.identitySecret =>
+          KeyPackageFailureKind.identityUnavailable,
+        // The MLS handle or the tick itself failed.
+        _MaintenancePhase.circleHandle ||
+        _MaintenancePhase.task => KeyPackageFailureKind.tickErrored,
+      }),
       opKind: 'KeyPackage',
     );
   }

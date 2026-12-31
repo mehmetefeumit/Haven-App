@@ -176,14 +176,16 @@ class _RecordingEngine implements SubscriptionService {
   bool get isRunning => true;
 
   @override
-  Future<void> resumeAfterBackground() async =>
-      throw UnimplementedError('a burst must never re-anchor as a foreground '
-          'resume: that entry point always carries the inbox REQ');
+  Future<void> resumeAfterBackground() async => throw UnimplementedError(
+    'a burst must never re-anchor as a foreground '
+    'resume: that entry point always carries the inbox REQ',
+  );
 
   @override
-  Future<bool> reconnectAfterNetworkChange() async =>
-      throw UnimplementedError('a burst must never re-dial as a foreground '
-          'network change: that entry point always carries the inbox REQ');
+  Future<bool> reconnectAfterNetworkChange() async => throw UnimplementedError(
+    'a burst must never re-dial as a foreground '
+    'network change: that entry point always carries the inbox REQ',
+  );
 
   @override
   Future<void> settleForegroundClaim() async => throw UnimplementedError();
@@ -259,11 +261,7 @@ class _RecordingPublisher implements BurstPublisher {
     log.add('window');
     if (windowGate != null) await windowGate!.future;
     if (refuseWindow) return null;
-    return BurstFix(
-      senderPubkeyHex: 'ab' * 32,
-      latitude: 1.5,
-      longitude: 2.5,
-    );
+    return BurstFix(senderPubkeyHex: 'ab' * 32, latitude: 1.5, longitude: 2.5);
   }
 
   @override
@@ -348,13 +346,11 @@ class _PublishPoolWork {
   Completer<void> start() {
     final work = Completer<void>();
     _current = work.future;
-    work.future
-        .whenComplete(() {
-          // Only if it is still the current one: a later ladder that started
-          // while this one was in flight owns the field now.
-          if (identical(_current, work.future)) _current = null;
-        })
-        .ignore();
+    work.future.whenComplete(() {
+      // Only if it is still the current one: a later ladder that started
+      // while this one was in flight owns the field now.
+      if (identical(_current, work.future)) _current = null;
+    }).ignore();
     return work;
   }
 
@@ -488,40 +484,41 @@ void main() {
       ]);
     });
 
-    test('a burst that finds no session opens nothing and publishes nothing',
-        () async {
-      // With no session there is no open and no backlog wait, so a removal
-      // made meanwhile would not be applied before the locations are sealed.
-      final logs = LogCapture.install();
-      addTearDown(logs.restore);
-      for (final absent in [
-        LiveLifecycleFfi.noSession,
-        LiveLifecycleFfi.stopped,
-      ]) {
-        final env = build()..engine.lifecycleAnswer = absent;
+    test(
+      'a burst that finds no session opens nothing and publishes nothing',
+      () async {
+        // With no session there is no open and no backlog wait, so a removal
+        // made meanwhile would not be applied before the locations are sealed.
+        final logs = LogCapture.install();
+        addTearDown(logs.restore);
+        for (final absent in [
+          LiveLifecycleFfi.noSession,
+          LiveLifecycleFfi.stopped,
+        ]) {
+          final env = build()..engine.lifecycleAnswer = absent;
 
-        await tick(env, _circle('Quiet Wanderer', 0xab));
+          await tick(env, _circle('Quiet Wanderer', 0xab));
 
-        expect(env.engine.opens, 0, reason: '$absent');
-        expect(
-          env.publisher.published,
-          isEmpty,
-          reason: '$absent: a location was sealed with no session to receive '
-              'a removal first',
-        );
-        // Before (W9n): nothing told the health model, and background
-        // sharing stopped silently until the next resume.
-        expect(
-          env.openOutcomes,
-          [1],
-          reason: '$absent: the user was shown nothing',
-        );
-      }
-      // Rule 15: the line names no circle, group id or count.
-      logs
-        ..assertContains('no session: nothing published')
-        ..assertNoNeedles(['Quiet Wanderer', 'abab', '171']);
-    });
+          expect(env.engine.opens, 0, reason: '$absent');
+          expect(
+            env.publisher.published,
+            isEmpty,
+            reason:
+                '$absent: a location was sealed with no session to receive '
+                'a removal first',
+          );
+          // Before (W9n): nothing told the health model, and background
+          // sharing stopped silently until the next resume.
+          expect(env.openOutcomes, [
+            1,
+          ], reason: '$absent: the user was shown nothing');
+        }
+        // Rule 15: the line names no circle, group id or count.
+        logs
+          ..assertContains('no session: nothing published')
+          ..assertNoNeedles(['Quiet Wanderer', 'abab', '171']);
+      },
+    );
 
     test('a burst that finds no session starts one into the burst, with the '
         "burst's budget, and publishes behind its backlog", () async {
@@ -549,7 +546,8 @@ void main() {
         expect(
           env.log.take(4),
           ['start into burst', 'backlog', 'window', 'publish:a'],
-          reason: '$absent: a session started into the burst is opened '
+          reason:
+              '$absent: a session started into the burst is opened '
               'already; the backlog wait comes before any seal',
         );
         expect(env.engine.opens, 0);
@@ -561,24 +559,27 @@ void main() {
     test('a session that ended after the lifecycle read answers the open with '
         'no session, and a start into the burst takes its place', () async {
       late _Env env;
-      env = build(
-        prepareStartIntoBurst: (budget) async => () => env.engine
-            .startIntoBurst(
-              groups: const [],
-              inboxRelays: const ['wss://inbox.example'],
-              budget: budget,
-            ),
-      )
-        ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
-        ..engine.openAnswer = BurstOpenFfi.noSession;
+      env =
+          build(
+              prepareStartIntoBurst: (budget) async =>
+                  () => env.engine.startIntoBurst(
+                    groups: const [],
+                    inboxRelays: const ['wss://inbox.example'],
+                    budget: budget,
+                  ),
+            )
+            ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
+            ..engine.openAnswer = BurstOpenFfi.noSession;
 
       await tick(env, _circle('a', 1));
 
-      expect(
-        env.log.take(5),
-        ['open', 'start into burst', 'backlog', 'window', 'publish:a'],
-        reason: 'a location was sealed before the started session received',
-      );
+      expect(env.log.take(5), [
+        'open',
+        'start into burst',
+        'backlog',
+        'window',
+        'publish:a',
+      ], reason: 'a location was sealed before the started session received');
       expect(env.openOutcomes, [0]);
     });
 
@@ -587,20 +588,21 @@ void main() {
       var now = DateTime(2026, 10, 17, 12);
       final budgets = <Duration>[];
       late _Env env;
-      env = build(
-        now: () => now,
-        prepareStartIntoBurst: (budget) async {
-          budgets.add(budget);
-          return () => env.engine.startIntoBurst(
-            groups: const [],
-            inboxRelays: const ['wss://inbox.example'],
-            budget: budget,
-          );
-        },
-      )
-        ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
-        ..engine.openAnswer = BurstOpenFfi.noSession
-        ..engine.openGate = Completer<void>();
+      env =
+          build(
+              now: () => now,
+              prepareStartIntoBurst: (budget) async {
+                budgets.add(budget);
+                return () => env.engine.startIntoBurst(
+                  groups: const [],
+                  inboxRelays: const ['wss://inbox.example'],
+                  budget: budget,
+                );
+              },
+            )
+            ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
+            ..engine.openAnswer = BurstOpenFfi.noSession
+            ..engine.openGate = Completer<void>();
 
       final ticking = tick(env, _circle('a', 1));
       await pumpEventQueue();
@@ -615,17 +617,18 @@ void main() {
     test('a start that takes the place of a no-session open and fails '
         'publishes nothing, and tells the health model', () async {
       late _Env env;
-      env = build(
-        prepareStartIntoBurst: (budget) async => () => env.engine
-            .startIntoBurst(
-              groups: const [],
-              inboxRelays: const ['wss://inbox.example'],
-              budget: budget,
-            ),
-      )
-        ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
-        ..engine.openAnswer = BurstOpenFfi.noSession
-        ..engine.throwOnStart = true;
+      env =
+          build(
+              prepareStartIntoBurst: (budget) async =>
+                  () => env.engine.startIntoBurst(
+                    groups: const [],
+                    inboxRelays: const ['wss://inbox.example'],
+                    budget: budget,
+                  ),
+            )
+            ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
+            ..engine.openAnswer = BurstOpenFfi.noSession
+            ..engine.throwOnStart = true;
 
       await tick(env, _circle('a', 1));
 
@@ -637,16 +640,17 @@ void main() {
         'health model, and its log line names nothing', () async {
       final logs = LogCapture.install();
       late _Env env;
-      env = build(
-        prepareStartIntoBurst: (budget) async => () => env.engine
-            .startIntoBurst(
-              groups: const [],
-              inboxRelays: const ['wss://inbox.example'],
-              budget: budget,
-            ),
-      )
-        ..engine.lifecycleAnswer = LiveLifecycleFfi.noSession
-        ..engine.throwOnStart = true;
+      env =
+          build(
+              prepareStartIntoBurst: (budget) async =>
+                  () => env.engine.startIntoBurst(
+                    groups: const [],
+                    inboxRelays: const ['wss://inbox.example'],
+                    budget: budget,
+                  ),
+            )
+            ..engine.lifecycleAnswer = LiveLifecycleFfi.noSession
+            ..engine.throwOnStart = true;
 
       await tick(env, _circle('Quiet Wanderer', 0xab));
 
@@ -765,8 +769,7 @@ void main() {
       expect(env.coordinator.runningBurst, isNull);
     });
 
-    test('a burst handed back while its start ran publishes nothing',
-        () async {
+    test('a burst handed back while its start ran publishes nothing', () async {
       var foregrounded = false;
       late _Env env;
       env = build(
@@ -788,14 +791,16 @@ void main() {
       expect(env.openOutcomes, isEmpty);
     });
 
-    test("a burst opens with its own links' bound as the drives' budget",
-        () async {
-      final env = build();
+    test(
+      "a burst opens with its own links' bound as the drives' budget",
+      () async {
+        final env = build();
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.engine.openBudgets, [burstBound(1, PublishStagger.none())]);
-    });
+        expect(env.engine.openBudgets, [burstBound(1, PublishStagger.none())]);
+      },
+    );
 
     test('the burst opens with openBackgroundBurst, never the foreground '
         're-anchor', () async {
@@ -831,19 +836,21 @@ void main() {
       );
     });
 
-    test('a refused publish window still settles, pauses and closes the pool',
-        () async {
-      final env = build()..publisher.refuseWindow = true;
+    test(
+      'a refused publish window still settles, pauses and closes the pool',
+      () async {
+        final env = build()..publisher.refuseWindow = true;
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.publisher.published, isEmpty);
-      expect(env.log.sublist(env.log.length - 3), [
-        'settle',
-        'pause',
-        'shutdown',
-      ]);
-    });
+        expect(env.publisher.published, isEmpty);
+        expect(env.log.sublist(env.log.length - 3), [
+          'settle',
+          'pause',
+          'shutdown',
+        ]);
+      },
+    );
   });
 
   group('serialization and joining', () {
@@ -865,7 +872,8 @@ void main() {
       expect(
         env.engine.opens,
         1,
-        reason: 'joining is the whole point: a second open would be a second '
+        reason:
+            'joining is the whole point: a second open would be a second '
             'radio wake seconds after the first',
       );
       expect(env.engine.pauses, 1);
@@ -895,29 +903,31 @@ void main() {
       );
     });
 
-    test('a tick that lands after the publish pass closed gets its own burst',
-        () async {
-      // The failure this rules out is silent and expensive: a tick arriving
-      // during the fold or the settle cannot be published by a pass that is
-      // already over, so treating it as "joined" would drop it until the
-      // circle's OWN next cadence — up to two publish intervals, which is
-      // wider than the kind-445 retention window, so peers would watch the
-      // marker go stale.
-      final env = build();
-      final a = _circle('a', 1);
-      final b = _circle('b', 2);
+    test(
+      'a tick that lands after the publish pass closed gets its own burst',
+      () async {
+        // The failure this rules out is silent and expensive: a tick arriving
+        // during the fold or the settle cannot be published by a pass that is
+        // already over, so treating it as "joined" would drop it until the
+        // circle's OWN next cadence — up to two publish intervals, which is
+        // wider than the kind-445 retention window, so peers would watch the
+        // marker go stale.
+        final env = build();
+        final a = _circle('a', 1);
+        final b = _circle('b', 2);
 
-      Future<void>? late;
-      env.maintenance.duringFold = () async {
-        late = tick(env, b);
-      };
-      await tick(env, a);
-      await late;
+        Future<void>? late;
+        env.maintenance.duringFold = () async {
+          late = tick(env, b);
+        };
+        await tick(env, a);
+        await late;
 
-      expect(env.publisher.published, ['a', 'b']);
-      expect(env.engine.opens, 2);
-      expect(env.engine.pauses, 2);
-    });
+        expect(env.publisher.published, ['a', 'b']);
+        expect(env.engine.opens, 2);
+        expect(env.engine.pauses, 2);
+      },
+    );
 
     test('two ticks that arrive while idle share one burst', () async {
       final env = build();
@@ -955,42 +965,40 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test('a tick during the WINDOW joins that burst and shares its fix',
-        () async {
-      // The window is the burst's longest link before it publishes anything —
-      // an identity read, a disclosure read and a one-shot GPS fix — so a
-      // circle's tick lands inside it routinely. It must be carried by the
-      // burst that is already holding a fix, not dropped and not charged a
-      // second one: a second window would take a second GPS fix for a burst
-      // that already has one, and dropping it costs that circle a whole
-      // cadence for a window that SUCCEEDED.
-      final env = build();
-      final gate = Completer<void>();
-      env.publisher.windowGate = gate;
+    test(
+      'a tick during the WINDOW joins that burst and shares its fix',
+      () async {
+        // The window is the burst's longest link before it publishes anything —
+        // an identity read, a disclosure read and a one-shot GPS fix — so a
+        // circle's tick lands inside it routinely. It must be carried by the
+        // burst that is already holding a fix, not dropped and not charged a
+        // second one: a second window would take a second GPS fix for a burst
+        // that already has one, and dropping it costs that circle a whole
+        // cadence for a window that SUCCEEDED.
+        final env = build();
+        final gate = Completer<void>();
+        env.publisher.windowGate = gate;
 
-      final first = tick(env, _circle('a', 1));
-      await pumpEventQueue();
-      expect(
-        env.publisher.windows,
-        [
+        final first = tick(env, _circle('a', 1));
+        await pumpEventQueue();
+        expect(env.publisher.windows, [
           ['a'],
-        ],
-        reason: 'anti-vacuity: the window is open, and B is not in it',
-      );
+        ], reason: 'anti-vacuity: the window is open, and B is not in it');
 
-      final inside = tick(env, _circle('b', 2));
-      gate.complete();
-      await Future.wait([first, inside]);
+        final inside = tick(env, _circle('b', 2));
+        gate.complete();
+        await Future.wait([first, inside]);
 
-      expect(env.publisher.published, unorderedEquals(['a', 'b']));
-      expect(
-        env.publisher.windows,
-        hasLength(1),
-        reason: 'the joiner shares the fix this burst already paid for',
-      );
-      expect(env.engine.opens, 1);
-      expect(env.engine.pauses, 1);
-    });
+        expect(env.publisher.published, unorderedEquals(['a', 'b']));
+        expect(
+          env.publisher.windows,
+          hasLength(1),
+          reason: 'the joiner shares the fix this burst already paid for',
+        );
+        expect(env.engine.opens, 1);
+        expect(env.engine.pauses, 1);
+      },
+    );
 
     test('a tick during the BACKLOG wait joins that burst', () async {
       final env = build();
@@ -1055,66 +1063,75 @@ void main() {
       expect(env.engine.pauses, 1);
     });
 
-    test('a joining tick completes only when the burst carrying it does',
-        () async {
-      // The scheduler chains its links, so the future handed back is what
-      // makes the chain measure real work. Completing it early lets the next
-      // tick run while this burst still holds both sockets — and the whole
-      // point of a chain is that it does not.
-      final env = build();
-      final gate = Completer<void>();
-      env.engine.settleGate = gate;
+    test(
+      'a joining tick completes only when the burst carrying it does',
+      () async {
+        // The scheduler chains its links, so the future handed back is what
+        // makes the chain measure real work. Completing it early lets the next
+        // tick run while this burst still holds both sockets — and the whole
+        // point of a chain is that it does not.
+        final env = build();
+        final gate = Completer<void>();
+        env.engine.settleGate = gate;
 
-      var joinedDone = false;
-      Future<void>? joined;
-      env.publisher.duringPublish = () async {
-        final b = tick(env, _circle('b', 2));
-        unawaited(b.whenComplete(() => joinedDone = true));
-        joined = b;
-      };
-      final first = tick(env, _circle('a', 1));
-      await pumpEventQueue();
+        var joinedDone = false;
+        Future<void>? joined;
+        env.publisher.duringPublish = () async {
+          final b = tick(env, _circle('b', 2));
+          unawaited(b.whenComplete(() => joinedDone = true));
+          joined = b;
+        };
+        final first = tick(env, _circle('a', 1));
+        await pumpEventQueue();
 
-      expect(env.log, contains('settle'), reason: 'the burst is tearing down');
-      expect(
-        joinedDone,
-        isFalse,
-        reason: 'the carrying burst has not settled, paused or closed its '
-            'pool yet',
-      );
+        expect(
+          env.log,
+          contains('settle'),
+          reason: 'the burst is tearing down',
+        );
+        expect(
+          joinedDone,
+          isFalse,
+          reason:
+              'the carrying burst has not settled, paused or closed its '
+              'pool yet',
+        );
 
-      gate.complete();
-      await Future.wait([first, joined!]);
-      expect(joinedDone, isTrue);
-      expect(env.publisher.published, ['a', 'b']);
-    });
+        gate.complete();
+        await Future.wait([first, joined!]);
+        expect(joinedDone, isTrue);
+        expect(env.publisher.published, ['a', 'b']);
+      },
+    );
 
-    test('a tick during the TEARDOWN queues behind the burst, never beside it',
-        () async {
-      // The scheduler's watchdog can let its own chain move on while a burst
-      // is still tearing down. Two bursts running at once would hold two sets
-      // of sockets and race two engine re-anchors, so the serialization that
-      // prevents it has to be the coordinator's, not the chain's.
-      final env = build();
-      final gate = Completer<void>();
-      env.engine.settleGate = gate;
+    test(
+      'a tick during the TEARDOWN queues behind the burst, never beside it',
+      () async {
+        // The scheduler's watchdog can let its own chain move on while a burst
+        // is still tearing down. Two bursts running at once would hold two sets
+        // of sockets and race two engine re-anchors, so the serialization that
+        // prevents it has to be the coordinator's, not the chain's.
+        final env = build();
+        final gate = Completer<void>();
+        env.engine.settleGate = gate;
 
-      final first = tick(env, _circle('a', 1));
-      await pumpEventQueue();
-      final second = tick(env, _circle('b', 2));
-      await pumpEventQueue();
+        final first = tick(env, _circle('a', 1));
+        await pumpEventQueue();
+        final second = tick(env, _circle('b', 2));
+        await pumpEventQueue();
 
-      expect(
-        env.engine.opens,
-        1,
-        reason: 'the second burst may not open while the first is settling',
-      );
+        expect(
+          env.engine.opens,
+          1,
+          reason: 'the second burst may not open while the first is settling',
+        );
 
-      gate.complete();
-      await Future.wait([first, second]);
-      expect(env.engine.opens, 2);
-      expect(env.engine.pauses, 2);
-    });
+        gate.complete();
+        await Future.wait([first, second]);
+        expect(env.engine.opens, 2);
+        expect(env.engine.pauses, 2);
+      },
+    );
 
     test('runningBurst is the burst in flight and null when idle', () async {
       final env = build();
@@ -1187,25 +1204,27 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test('a throw from the pause link does not skip the pool shutdown',
-        () async {
-      // The third link of the same teardown, and the one a merged guard would
-      // swallow silently: the pause and the shutdown close DIFFERENT sockets.
-      // A pause that throws (a logout racing the burst) with the shutdown
-      // skipped leaves the PUBLISH pool's socket up for the whole gap to the
-      // next tick — the presence signal this phase exists to remove, on the
-      // pool nothing else closes.
-      final env = build()..engine.pauseError = StateError('pause boom');
+    test(
+      'a throw from the pause link does not skip the pool shutdown',
+      () async {
+        // The third link of the same teardown, and the one a merged guard would
+        // swallow silently: the pause and the shutdown close DIFFERENT sockets.
+        // A pause that throws (a logout racing the burst) with the shutdown
+        // skipped leaves the PUBLISH pool's socket up for the whole gap to the
+        // next tick — the presence signal this phase exists to remove, on the
+        // pool nothing else closes.
+        final env = build()..engine.pauseError = StateError('pause boom');
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.engine.settles, 1);
-      expect(
-        env.shutdownCount,
-        1,
-        reason: 'a failed pause must not cost the publish pool its shutdown',
-      );
-    });
+        expect(env.engine.settles, 1);
+        expect(
+          env.shutdownCount,
+          1,
+          reason: 'a failed pause must not cost the publish pool its shutdown',
+        );
+      },
+    );
 
     test('a burst that threw before its publish pass leaves the NEXT tick '
         'able to open one', () async {
@@ -1262,14 +1281,14 @@ void main() {
       expect(
         env.log,
         ['open', 'backlog', 'window', 'publish:a', 'kp', 'relayList'],
-        reason: 'anti-vacuity: the throw landed in the teardown, before the '
+        reason:
+            'anti-vacuity: the throw landed in the teardown, before the '
             'settle',
       );
       expect(env.coordinator.runningBurst, isNull);
     });
 
-    test('a maintenance fold that throws still lets the burst close',
-        () async {
+    test('a maintenance fold that throws still lets the burst close', () async {
       final env = build()..maintenance.throwOnKeyPackage = true;
 
       await tick(env, _circle('a', 1));
@@ -1278,20 +1297,22 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test('a KeyPackage fold that throws does not cost the relay list its fold',
-        () async {
-      // Two independent publishes of the user's own reachability. Guarded
-      // together, one bad KeyPackage relay silently skips the relay-list fold
-      // — and the next chance at it is 30 minutes away, so a device whose
-      // relay list is stale stays unreachable that much longer for no reason
-      // anyone can see.
-      final env = build()..maintenance.throwOnKeyPackage = true;
+    test(
+      'a KeyPackage fold that throws does not cost the relay list its fold',
+      () async {
+        // Two independent publishes of the user's own reachability. Guarded
+        // together, one bad KeyPackage relay silently skips the relay-list fold
+        // — and the next chance at it is 30 minutes away, so a device whose
+        // relay list is stale stays unreachable that much longer for no reason
+        // anyone can see.
+        final env = build()..maintenance.throwOnKeyPackage = true;
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.maintenance.relayListAt, hasLength(1));
-      expect(env.engine.pauses, 1);
-    });
+        expect(env.maintenance.relayListAt, hasLength(1));
+        expect(env.engine.pauses, 1);
+      },
+    );
 
     test('a failed open skips the backlog wait, still publishes, and still '
         'pauses', () async {
@@ -1338,35 +1359,42 @@ void main() {
   });
 
   group('cooperative cancellation (background sharing toggled off)', () {
-    test('a burst cancelled between links still settles, pauses and closes',
-        () async {
-      var enabled = true;
-      final env = build(burstEnabled: () => enabled);
-      final gate = Completer<void>();
-      env.engine.backlogGate = gate;
+    test(
+      'a burst cancelled between links still settles, pauses and closes',
+      () async {
+        var enabled = true;
+        final env = build(burstEnabled: () => enabled);
+        final gate = Completer<void>();
+        env.engine.backlogGate = gate;
 
-      final burst = tick(env, _circle('a', 1));
-      await pumpEventQueue();
-      // Consent withdrawn while the burst waits on its backlog.
-      enabled = false;
-      gate.complete();
-      await burst;
+        final burst = tick(env, _circle('a', 1));
+        await pumpEventQueue();
+        // Consent withdrawn while the burst waits on its backlog.
+        enabled = false;
+        gate.complete();
+        await burst;
 
-      expect(env.publisher.published, isEmpty, reason: 'consent is withdrawn');
-      expect(
-        env.publisher.windows,
-        isEmpty,
-        reason: 'no GPS fix may be taken after the user withdrew consent — '
-            'the publish that would have justified it is not going to happen',
-      );
-      expect(env.engine.settles, 1);
-      expect(env.engine.pauses, 1);
-      expect(
-        env.shutdownCount,
-        1,
-        reason: 'opting out must leave NO socket, on either pool',
-      );
-    });
+        expect(
+          env.publisher.published,
+          isEmpty,
+          reason: 'consent is withdrawn',
+        );
+        expect(
+          env.publisher.windows,
+          isEmpty,
+          reason:
+              'no GPS fix may be taken after the user withdrew consent — '
+              'the publish that would have justified it is not going to happen',
+        );
+        expect(env.engine.settles, 1);
+        expect(env.engine.pauses, 1);
+        expect(
+          env.shutdownCount,
+          1,
+          reason: 'opting out must leave NO socket, on either pool',
+        );
+      },
+    );
 
     test('cancellation during one publish stops the next one in the same '
         'pass', () async {
@@ -1432,7 +1460,8 @@ void main() {
         expect(
           env.publisher.published,
           hasLength(1),
-          reason: 'anti-vacuity: the first publish takes no gap, so the burst '
+          reason:
+              'anti-vacuity: the first publish takes no gap, so the burst '
               'is now inside the gap before the second',
         );
 
@@ -1471,20 +1500,23 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test('a tick that arrives after consent was withdrawn opens nothing',
-        () async {
-      final env = build(burstEnabled: () => false);
+    test(
+      'a tick that arrives after consent was withdrawn opens nothing',
+      () async {
+        final env = build(burstEnabled: () => false);
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.engine.opens, 0);
-      expect(
-        env.engine.pauses,
-        0,
-        reason: 'nothing was opened, so there is nothing to pause — the '
-            'lifecycle edge pauses directly in that case',
-      );
-    });
+        expect(env.engine.opens, 0);
+        expect(
+          env.engine.pauses,
+          0,
+          reason:
+              'nothing was opened, so there is nothing to pause — the '
+              'lifecycle edge pauses directly in that case',
+        );
+      },
+    );
 
     test('maintenance is not folded once consent is withdrawn', () async {
       var enabled = true;
@@ -1502,23 +1534,28 @@ void main() {
   });
 
   group('maintenance fold', () {
-    test('runs by direct call, after the publish, at the burst clock',
-        () async {
-      final at = DateTime(2026, 9, 7, 12, 34, 56);
-      final env = build(now: () => at);
+    test(
+      'runs by direct call, after the publish, at the burst clock',
+      () async {
+        final at = DateTime(2026, 9, 7, 12, 34, 56);
+        final env = build(now: () => at);
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.maintenance.keyPackageAt, [at]);
-      expect(env.maintenance.relayListAt, [at]);
-      expect(
-        env.log.indexOf('kp'),
-        greaterThan(env.log.indexOf('publish:a')),
-        reason: 'the fold rides the pool the publish just warmed',
-      );
-      expect(env.log.indexOf('relayList'), greaterThan(env.log.indexOf('kp')));
-      expect(env.log.indexOf('kp'), lessThan(env.log.indexOf('settle')));
-    });
+        expect(env.maintenance.keyPackageAt, [at]);
+        expect(env.maintenance.relayListAt, [at]);
+        expect(
+          env.log.indexOf('kp'),
+          greaterThan(env.log.indexOf('publish:a')),
+          reason: 'the fold rides the pool the publish just warmed',
+        );
+        expect(
+          env.log.indexOf('relayList'),
+          greaterThan(env.log.indexOf('kp')),
+        );
+        expect(env.log.indexOf('kp'), lessThan(env.log.indexOf('settle')));
+      },
+    );
 
     test('a burst calls the fold exactly once per task', () async {
       // Twice would double the reachability publishes a burst pays for, and
@@ -1559,7 +1596,11 @@ void main() {
       expect(env.engine.pauses, 1);
       logs
         ..assertContains('[BackgroundBurst] leave carry-on failed')
-        ..assertNoNeedles(['cd' * 16, 'wss://planted.example', 'Quiet Wanderer']);
+        ..assertNoNeedles([
+          'cd' * 16,
+          'wss://planted.example',
+          'Quiet Wanderer',
+        ]);
     });
 
     test('is not run once consent is withdrawn', () async {
@@ -1635,7 +1676,8 @@ void main() {
       expect(
         orders,
         hasLength(greaterThan(1)),
-        reason: 'eight bursts of the same three circles must not all publish '
+        reason:
+            'eight bursts of the same three circles must not all publish '
             'in one order',
       );
     });
@@ -1669,49 +1711,51 @@ void main() {
       );
     });
 
-    test('leaves the due set instead of waiting in it for every later burst',
-        () async {
-      // The due set only ever lost a circle to a successful encrypt or a
-      // withdrawal, so an ineligible one stayed queued for the life of the
-      // process, and every later burst would carry it the moment it became
-      // publishable again — off its own cadence, on someone else's tick.
-      //
-      // Proved through the ELIGIBILITY drop, never through a refused window:
-      // a refusal drains the whole due set on its own, so a test that went
-      // that way passes with this drop deleted (it did, and so did the same
-      // test before the refusal drain existed).
-      final env = build();
-      final gate = Completer<void>();
-      env.engine.backlogGate = gate;
-      final a = _circle('a', 1);
+    test(
+      'leaves the due set instead of waiting in it for every later burst',
+      () async {
+        // The due set only ever lost a circle to a successful encrypt or a
+        // withdrawal, so an ineligible one stayed queued for the life of the
+        // process, and every later burst would carry it the moment it became
+        // publishable again — off its own cadence, on someone else's tick.
+        //
+        // Proved through the ELIGIBILITY drop, never through a refused window:
+        // a refusal drains the whole due set on its own, so a test that went
+        // that way passes with this drop deleted (it did, and so did the same
+        // test before the refusal drain existed).
+        final env = build();
+        final gate = Completer<void>();
+        env.engine.backlogGate = gate;
+        final a = _circle('a', 1);
 
-      final first = tick(env, a);
-      await pumpEventQueue();
-      // Left, blocked or flagged Unrecoverable while the burst was waiting.
-      env.publisher.roster.remove('a');
-      gate.complete();
-      await first;
+        final first = tick(env, a);
+        await pumpEventQueue();
+        // Left, blocked or flagged Unrecoverable while the burst was waiting.
+        env.publisher.roster.remove('a');
+        gate.complete();
+        await first;
 
-      expect(env.engine.opens, 1, reason: 'anti-vacuity: the burst DID run');
-      expect(
-        env.publisher.published,
-        isEmpty,
-        reason: 'A was due and stopped being eligible before the pass',
-      );
-      expect(
-        env.publisher.windows,
-        isEmpty,
-        reason: 'nor may a circle that cannot be sent to buy a GPS fix',
-      );
+        expect(env.engine.opens, 1, reason: 'anti-vacuity: the burst DID run');
+        expect(
+          env.publisher.published,
+          isEmpty,
+          reason: 'A was due and stopped being eligible before the pass',
+        );
+        expect(
+          env.publisher.windows,
+          isEmpty,
+          reason: 'nor may a circle that cannot be sent to buy a GPS fix',
+        );
 
-      // Publishable again — but nothing has ticked for it since, so no burst
-      // may carry it.
-      env.publisher.roster['a'] = a;
-      await tick(env, _circle('b', 2));
+        // Publishable again — but nothing has ticked for it since, so no burst
+        // may carry it.
+        env.publisher.roster['a'] = a;
+        await tick(env, _circle('b', 2));
 
-      expect(env.publisher.published, ['b']);
-      expect(env.publisher.windows.last, ['b']);
-    });
+        expect(env.publisher.published, ['b']);
+        expect(env.publisher.windows.last, ['b']);
+      },
+    );
 
     test('a circle flagged Unrecoverable MID-pass is not published by that '
         'pass', () async {
@@ -1742,13 +1786,15 @@ void main() {
       expect(
         env.publisher.published,
         hasLength(1),
-        reason: 'the circle flagged mid-pass must not be encrypted; only the '
+        reason:
+            'the circle flagged mid-pass must not be encrypted; only the '
             'one already in flight goes out',
       );
       expect(
         env.publisher.windows,
         hasLength(1),
-        reason: 'anti-vacuity: one burst, one shared window — the pass did '
+        reason:
+            'anti-vacuity: one burst, one shared window — the pass did '
             'reach both circles',
       );
     });
@@ -1763,39 +1809,38 @@ void main() {
     // cycle PER DUE CIRCLE, publishing nothing, on the branch this phase
     // exists to keep quiet.
 
-    test('four circles queued at once open one burst, refused or not',
-        () async {
-      final env = build()..publisher.refuseWindow = true;
-      final circles = [
-        _circle('a', 1),
-        _circle('b', 2),
-        _circle('c', 3),
-        _circle('d', 4),
-      ];
+    test(
+      'four circles queued at once open one burst, refused or not',
+      () async {
+        final env = build()..publisher.refuseWindow = true;
+        final circles = [
+          _circle('a', 1),
+          _circle('b', 2),
+          _circle('c', 3),
+          _circle('d', 4),
+        ];
 
-      await Future.wait([for (final circle in circles) tick(env, circle)]);
+        await Future.wait([for (final circle in circles) tick(env, circle)]);
 
-      expect(env.engine.opens, 1);
-      expect(env.publisher.windows, hasLength(1));
-      expect(env.engine.pauses, 1);
-      expect(env.shutdownCount, 1);
-      expect(env.publisher.published, isEmpty, reason: 'the window refused');
+        expect(env.engine.opens, 1);
+        expect(env.publisher.windows, hasLength(1));
+        expect(env.engine.pauses, 1);
+        expect(env.shutdownCount, 1);
+        expect(env.publisher.published, isEmpty, reason: 'the window refused');
 
-      // The same four ticks with the window OPEN: one burst, exactly as
-      // before. That equality is the property — the cost of a burst may not
-      // depend on whether the device could take a fix.
-      env.publisher.refuseWindow = false;
-      await Future.wait([for (final circle in circles) tick(env, circle)]);
+        // The same four ticks with the window OPEN: one burst, exactly as
+        // before. That equality is the property — the cost of a burst may not
+        // depend on whether the device could take a fix.
+        env.publisher.refuseWindow = false;
+        await Future.wait([for (final circle in circles) tick(env, circle)]);
 
-      expect(env.engine.opens, 2);
-      expect(env.publisher.windows, hasLength(2));
-      expect(env.engine.pauses, 2);
-      expect(env.shutdownCount, 2);
-      expect(
-        env.publisher.published,
-        unorderedEquals(['a', 'b', 'c', 'd']),
-      );
-    });
+        expect(env.engine.opens, 2);
+        expect(env.publisher.windows, hasLength(2));
+        expect(env.engine.pauses, 2);
+        expect(env.shutdownCount, 2);
+        expect(env.publisher.published, unorderedEquals(['a', 'b', 'c', 'd']));
+      },
+    );
 
     test('ticks that land during the TEARDOWN of a refusing burst share one '
         'burst too', () async {
@@ -1819,7 +1864,8 @@ void main() {
       expect(
         env.engine.opens,
         2,
-        reason: 'the burst that was tearing down, and ONE for the three ticks '
+        reason:
+            'the burst that was tearing down, and ONE for the three ticks '
             'that queued behind it',
       );
       expect(env.publisher.windows, hasLength(2));
@@ -1843,13 +1889,9 @@ void main() {
 
       final first = tick(env, _circle('a', 1));
       await pumpEventQueue();
-      expect(
-        env.publisher.windows,
-        [
-          ['a'],
-        ],
-        reason: 'anti-vacuity: the window is open and holds only A',
-      );
+      expect(env.publisher.windows, [
+        ['a'],
+      ], reason: 'anti-vacuity: the window is open and holds only A');
       final inside = tick(env, _circle('b', 2));
       gate.complete();
       await Future.wait([first, inside]);
@@ -1862,14 +1904,14 @@ void main() {
       expect(
         env.publisher.windows.last,
         ['c'],
-        reason: "B's tick was spent on the burst that refused; only its own "
+        reason:
+            "B's tick was spent on the burst that refused; only its own "
             'next tick may bring it back',
       );
       expect(env.publisher.published, ['c']);
     });
 
-    test('a circle dropped by a refusal is published on its next tick',
-        () async {
+    test('a circle dropped by a refusal is published on its next tick', () async {
       // Dropping is not forgetting: the refusal belongs to the device, and the
       // circle's own cadence re-queues it. A transient refusal (a one-shot fix
       // that timed out) therefore costs one cadence, not a publish.
@@ -1887,8 +1929,7 @@ void main() {
   });
 
   group('a failed open is evidence, not just a log line', () {
-    test('a run of failed opens is reported, and a success clears it',
-        () async {
+    test('a run of failed opens is reported, and a success clears it', () async {
       // A failed open leaves the burst with no subscription: it publishes and
       // ingests nothing. Persist it and the device publishes every 72-168 s
       // while peers' commits pile up — past the engine's retained past epochs
@@ -1904,19 +1945,20 @@ void main() {
 
       env.engine.throwOnOpen = false;
       await tick(env, _circle('a', 1));
-      expect(
-        env.openOutcomes,
-        [1, 2, 0],
-        reason: 'an open that worked is the recovery the model clears on',
-      );
+      expect(env.openOutcomes, [
+        1,
+        2,
+        0,
+      ], reason: 'an open that worked is the recovery the model clears on');
 
       env.engine.throwOnOpen = true;
       await tick(env, _circle('a', 1));
-      expect(
-        env.openOutcomes,
-        [1, 2, 0, 1],
-        reason: 'the run counts CONSECUTIVE failures, so it restarts at one',
-      );
+      expect(env.openOutcomes, [
+        1,
+        2,
+        0,
+        1,
+      ], reason: 'the run counts CONSECUTIVE failures, so it restarts at one');
     });
 
     test('a burst that never opened reports nothing', () async {
@@ -1970,7 +2012,8 @@ void main() {
       expect(
         burstStaggerSpread(11, stagger),
         greaterThan(kPublishStaggerMaxSpread),
-        reason: 'the spread CAP is what the sampling can exceed as a burst '
+        reason:
+            'the spread CAP is what the sampling can exceed as a burst '
             'grows — that is the term the naive figure hides',
       );
     });
@@ -2003,31 +2046,33 @@ void main() {
       );
     });
 
-    test('a burst is NOT reported for time its maintenance fold spent',
-        () async {
-      // The fold publishes through the commit ladder (≈49 s per task) and a
-      // generation's first KeyPackage tick waits up to a minute for the login
-      // publish first, so a burst that folds a due task is legitimately much
-      // longer than any bound on its own links. Measuring the report through
-      // it — or through the teardown after it — makes the report fire on a
-      // burst that did nothing wrong, and a report that cries wolf is one
-      // nobody reads when the real thing happens.
-      final logs = LogCapture.install();
+    test(
+      'a burst is NOT reported for time its maintenance fold spent',
+      () async {
+        // The fold publishes through the commit ladder (≈49 s per task) and a
+        // generation's first KeyPackage tick waits up to a minute for the login
+        // publish first, so a burst that folds a due task is legitimately much
+        // longer than any bound on its own links. Measuring the report through
+        // it — or through the teardown after it — makes the report fire on a
+        // burst that did nothing wrong, and a report that cries wolf is one
+        // nobody reads when the real thing happens.
+        final logs = LogCapture.install();
 
-      var clock = DateTime(2026, 9, 7, 12);
-      final env = build(now: () => clock)
-        ..maintenance.duringFold = () async {
-          clock = clock.add(const Duration(minutes: 5));
-        };
+        var clock = DateTime(2026, 9, 7, 12);
+        final env = build(now: () => clock)
+          ..maintenance.duringFold = () async {
+            clock = clock.add(const Duration(minutes: 5));
+          };
 
-      await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
 
-      expect(env.maintenance.keyPackageAt, hasLength(1), reason: 'it folded');
-      expect(
-        logs.lines.where((l) => l != null && l.contains('over budget')),
-        isEmpty,
-      );
-    });
+        expect(env.maintenance.keyPackageAt, hasLength(1), reason: 'it folded');
+        expect(
+          logs.lines.where((l) => l != null && l.contains('over budget')),
+          isEmpty,
+        );
+      },
+    );
   });
 
   // -------------------------------------------------------------------------
@@ -2107,18 +2152,17 @@ void main() {
         expect(
           kBurstConnectBudget + kBurstBacklogBudget + kBurstWindowBudget,
           const Duration(seconds: 40),
-          reason: 'the head is the term the SCHEDULED no-gap bound omits; if '
+          reason:
+              'the head is the term the SCHEDULED no-gap bound omits; if '
               'it moves, every figure below moves with it',
         );
 
         // Anti-vacuity on the table itself: it must cover exactly the rosters
         // kMaxCirclesPerAccount admits, so raising the bound forces an edit
         // here instead of leaving the new rosters unpinned.
-        expect(
-          expectedMs.keys.toSet(),
-          {for (var n = 1; n <= kMaxCirclesPerAccount; n++) n},
-          reason: 'the disclosure is about every admissible roster',
-        );
+        expect(expectedMs.keys.toSet(), {
+          for (var n = 1; n <= kMaxCirclesPerAccount; n++) n,
+        }, reason: 'the disclosure is about every admissible roster');
 
         for (final n in expectedMs.keys) {
           expect(
@@ -2137,7 +2181,8 @@ void main() {
           expect(
             headGap(n, stagger),
             lessThanOrEqualTo(retention),
-            reason: 'iOS background sharing is disclosed as inside the '
+            reason:
+                'iOS background sharing is disclosed as inside the '
                 'retention up to three circles; at $n it must be',
           );
         }
@@ -2145,7 +2190,8 @@ void main() {
           expect(
             headGap(n, stagger),
             greaterThan(retention),
-            reason: 'the disclosure says a peer marker CAN expire before its '
+            reason:
+                'the disclosure says a peer marker CAN expire before its '
                 'replacement lands from four circles up; if $n no longer '
                 'crosses, the record overstates the exposure and the entry '
                 'must be corrected rather than left standing',
@@ -2164,7 +2210,8 @@ void main() {
           expect(
             headGap(n, stagger),
             greaterThan(const Duration(seconds: 237)),
-            reason: 'nor fall below it by more than the millisecond '
+            reason:
+                'nor fall below it by more than the millisecond '
                 'quantization of the per-gap ceiling',
           );
         }
@@ -2195,13 +2242,15 @@ void main() {
       expect(
         env.engine.pauses,
         1,
-        reason: 'the drain sits AFTER the engine pause — the engine has its '
+        reason:
+            'the drain sits AFTER the engine pause — the engine has its '
             'own drain and this one is about the publish pool',
       );
       expect(
         env.shutdownCount,
         0,
-        reason: 'the ladder is between SEND and OK; cutting the socket now '
+        reason:
+            'the ladder is between SEND and OK; cutting the socket now '
             'makes it roll back a commit a relay may already hold',
       );
 
@@ -2313,14 +2362,14 @@ void main() {
         expect(
           reads,
           lessThanOrEqualTo(4),
-          reason: 'the ladder found in flight, plus at most three adopted '
+          reason:
+              'the ladder found in flight, plus at most three adopted '
               'after it',
         );
       });
     });
 
-    test('an unwired coordinator tears down exactly as it did before',
-        () async {
+    test('an unwired coordinator tears down exactly as it did before', () async {
       // Both new reads default to "nothing to drain, still backgrounded", so
       // a caller that has not wired them gets the behaviour it had. A default
       // that failed the other way would turn a missing line in `MapShell` into
@@ -2360,7 +2409,8 @@ void main() {
           (l) => l != null && l.contains('draining driver entries'),
         ),
         isEmpty,
-        reason: 'with nothing wired there is nothing in flight to wait for, '
+        reason:
+            'with nothing wired there is nothing in flight to wait for, '
             'and a default that waited anyway would put every unwired burst '
             'through a drain nobody can end',
       );
@@ -2377,35 +2427,39 @@ void main() {
     // early-returns while paused, so the banner holds at its last verdict
     // while the device receives nothing.
 
-    test('a burst in flight at resume neither pauses nor shuts the pool',
-        () async {
-      var foregrounded = false;
-      final env = build(foregrounded: () => foregrounded);
-      final gate = Completer<void>();
-      env.engine.backlogGate = gate;
+    test(
+      'a burst in flight at resume neither pauses nor shuts the pool',
+      () async {
+        var foregrounded = false;
+        final env = build(foregrounded: () => foregrounded);
+        final gate = Completer<void>();
+        env.engine.backlogGate = gate;
 
-      final burst = tick(env, _circle('a', 1));
-      await pumpEventQueue();
-      foregrounded = true; // the user returned; `MapShell` cleared the sink
-      gate.complete();
-      await burst;
+        final burst = tick(env, _circle('a', 1));
+        await pumpEventQueue();
+        foregrounded = true; // the user returned; `MapShell` cleared the sink
+        gate.complete();
+        await burst;
 
-      expect(
-        env.publisher.published,
-        ['a'],
-        reason: 'the publish PASS is not cancelled — those locations are due, '
-            'and dropping them would cost a circle its update for a whole '
-            'cadence',
-      );
-      expect(env.engine.settles, 0);
-      expect(env.engine.pauses, 0);
-      expect(
-        env.shutdownCount,
-        0,
-        reason: 'the foreground owns the publish pool now; shutting it would '
-            'also cut whatever it has in flight',
-      );
-    });
+        expect(
+          env.publisher.published,
+          ['a'],
+          reason:
+              'the publish PASS is not cancelled — those locations are due, '
+              'and dropping them would cost a circle its update for a whole '
+              'cadence',
+        );
+        expect(env.engine.settles, 0);
+        expect(env.engine.pauses, 0);
+        expect(
+          env.shutdownCount,
+          0,
+          reason:
+              'the foreground owns the publish pool now; shutting it would '
+              'also cut whatever it has in flight',
+        );
+      },
+    );
 
     test('a resume inside the SETTLE stops before the pause', () async {
       // The settle ends in the engine's uncapped publish drain, so it is the
@@ -2464,7 +2518,9 @@ void main() {
       final gate = Completer<void>();
       env.engine
         ..pauseGate = gate
-        ..pauseError = StateError('group ${'ab' * 32} at wss://planted.example');
+        ..pauseError = StateError(
+          'group ${'ab' * 32} at wss://planted.example',
+        );
 
       final burst = tick(env, _circle('a', 1));
       await pumpEventQueue();
@@ -2479,52 +2535,57 @@ void main() {
         ..assertNoNeedles(['ab' * 32, 'wss://planted.example']);
     });
 
-    test('a resume inside the DRIVE DRAIN stops before the pool shutdown',
-        () async {
-      // The drain waits on drives the burst does not own and can last as long
-      // as the core's drive budget; the foreground can take the engine back
-      // inside it, and the pool is then the one it publishes over.
-      var foregrounded = false;
-      final drives = Completer<void>();
-      final env = build(
-        foregrounded: () => foregrounded,
-        pendingCommitCritical: () => drives.isCompleted ? null : drives.future,
-      );
+    test(
+      'a resume inside the DRIVE DRAIN stops before the pool shutdown',
+      () async {
+        // The drain waits on drives the burst does not own and can last as long
+        // as the core's drive budget; the foreground can take the engine back
+        // inside it, and the pool is then the one it publishes over.
+        var foregrounded = false;
+        final drives = Completer<void>();
+        final env = build(
+          foregrounded: () => foregrounded,
+          pendingCommitCritical: () =>
+              drives.isCompleted ? null : drives.future,
+        );
 
-      final burst = tick(env, _circle('a', 1));
-      await pumpEventQueue();
-      expect(env.engine.pauses, 1, reason: 'premise: draining');
-      foregrounded = true;
-      drives.complete();
-      await burst;
+        final burst = tick(env, _circle('a', 1));
+        await pumpEventQueue();
+        expect(env.engine.pauses, 1, reason: 'premise: draining');
+        foregrounded = true;
+        drives.complete();
+        await burst;
 
-      expect(env.shutdownCount, 0);
-    });
+        expect(env.shutdownCount, 0);
+      },
+    );
 
-    test('a burst queued behind one opens nothing after the handback',
-        () async {
-      // A tick that arrived while paused can still be sitting on the chain at
-      // resume. Opening then would replace the foreground anchor with a burst
-      // one, which carries no inbox REQ — gift-wrapped invitations would stop
-      // arriving until the next re-anchor, with nothing to show for it.
-      var foregrounded = false;
-      final env = build(foregrounded: () => foregrounded);
-      final gate = Completer<void>();
-      env.engine.settleGate = gate;
+    test(
+      'a burst queued behind one opens nothing after the handback',
+      () async {
+        // A tick that arrived while paused can still be sitting on the chain at
+        // resume. Opening then would replace the foreground anchor with a burst
+        // one, which carries no inbox REQ — gift-wrapped invitations would stop
+        // arriving until the next re-anchor, with nothing to show for it.
+        var foregrounded = false;
+        final env = build(foregrounded: () => foregrounded);
+        final gate = Completer<void>();
+        env.engine.settleGate = gate;
 
-      final first = tick(env, _circle('a', 1));
-      await pumpEventQueue();
-      final second = tick(env, _circle('b', 2));
-      await pumpEventQueue();
-      foregrounded = true;
-      gate.complete();
-      await Future.wait([first, second]);
+        final first = tick(env, _circle('a', 1));
+        await pumpEventQueue();
+        final second = tick(env, _circle('b', 2));
+        await pumpEventQueue();
+        foregrounded = true;
+        gate.complete();
+        await Future.wait([first, second]);
 
-      expect(env.engine.opens, 1);
-      expect(env.publisher.published, ['a']);
-      expect(env.engine.pauses, 0);
-      expect(env.shutdownCount, 0);
-    });
+        expect(env.engine.opens, 1);
+        expect(env.publisher.published, ['a']);
+        expect(env.engine.pauses, 0);
+        expect(env.shutdownCount, 0);
+      },
+    );
 
     test('the read is a pull, so the next pause tears down again', () async {
       // The same coordinator instance is re-installed on every pause
@@ -2561,32 +2622,36 @@ void main() {
     // coming. `closeIdle` is what makes every pause on that branch end in the
     // same three links, whether or not it had anything to send.
 
-    test('it settles, pauses and shuts the pool without opening or publishing',
-        () async {
-      final env = build();
+    test(
+      'it settles, pauses and shuts the pool without opening or publishing',
+      () async {
+        final env = build();
 
-      await env.coordinator.closeIdle();
+        await env.coordinator.closeIdle();
 
-      expect(env.log, ['settle', 'pause', 'shutdown']);
-      expect(
-        env.engine.opens,
-        0,
-        reason: 'a close must not REVEAL presence to close a socket: an open '
-            'unsubscribes, reconnects and re-issues every REQ, and at the '
-            'shipped INBOX_BURSTS_PER_REQ the 96 h `#p` gift-wrap query with '
-            'it — presence at an instant that is not a publish, on exactly '
-            'the plane this phase keeps quiet',
-      );
-      expect(
-        env.publisher.published,
-        isEmpty,
-        reason: 'nothing was due; publishing anyway would re-send inside the '
-            'overlap guard the pause branch just declined to spend',
-      );
-      expect(env.engine.settles, 1);
-      expect(env.engine.pauses, 1);
-      expect(env.shutdownCount, 1);
-    });
+        expect(env.log, ['settle', 'pause', 'shutdown']);
+        expect(
+          env.engine.opens,
+          0,
+          reason:
+              'a close must not REVEAL presence to close a socket: an open '
+              'unsubscribes, reconnects and re-issues every REQ, and at the '
+              'shipped INBOX_BURSTS_PER_REQ the 96 h `#p` gift-wrap query with '
+              'it — presence at an instant that is not a publish, on exactly '
+              'the plane this phase keeps quiet',
+        );
+        expect(
+          env.publisher.published,
+          isEmpty,
+          reason:
+              'nothing was due; publishing anyway would re-send inside the '
+              'overlap guard the pause branch just declined to spend',
+        );
+        expect(env.engine.settles, 1);
+        expect(env.engine.pauses, 1);
+        expect(env.shutdownCount, 1);
+      },
+    );
 
     test('it stops where the foreground takes the engine back', () async {
       // What distinguishes it from `MapShell.releaseBurstPlaneOnOptOut`, which
@@ -2604,8 +2669,7 @@ void main() {
       expect(env.shutdownCount, 0);
     });
 
-    test('the pool shutdown waits, unbounded, for a ladder in flight',
-        () async {
+    test('the pool shutdown waits, unbounded, for a ladder in flight', () async {
       // Security Rule 13, on the path a pause now takes MOST often: the motion
       // trigger keeps running while backgrounded and publishes over the SAME
       // pool, unawaited by and invisible to this coordinator. Cutting the
@@ -2621,7 +2685,8 @@ void main() {
       expect(
         env.engine.pauses,
         1,
-        reason: 'the drain sits AFTER the engine pause — the engine has its '
+        reason:
+            'the drain sits AFTER the engine pause — the engine has its '
             'own drain and this one is about the publish pool',
       );
       expect(env.shutdownCount, 0, reason: 'the ladder is between SEND and OK');
@@ -2648,7 +2713,8 @@ void main() {
       expect(
         env.log,
         ['open', 'backlog', 'window'],
-        reason: 'anti-vacuity: the burst is held inside its publish window, so '
+        reason:
+            'anti-vacuity: the burst is held inside its publish window, so '
             'an idle close that ran now would run beside it',
       );
 
@@ -2710,7 +2776,8 @@ void main() {
       expect(
         env.log,
         ['settle'],
-        reason: 'anti-vacuity: the close is held inside its settle, so a burst '
+        reason:
+            'anti-vacuity: the close is held inside its settle, so a burst '
             'opening now would run beside it',
       );
 
@@ -2733,24 +2800,26 @@ void main() {
       ]);
     });
 
-    test('a throw from the teardown neither escapes nor latches the flag',
-        () async {
-      // The teardown's handback read is caller-supplied and deliberately
-      // unguarded (there is no safe answer to an unreadable one), so it is the
-      // one thing that can still throw out of `_closeBurst`. Two consequences
-      // if this close does not absorb it: an unhandled async error on a
-      // lifecycle path (`unawaited(coordinator.closeIdle())`), and a
-      // `_bursting` left latched — after which `runningBurst` answers non-null
-      // forever and every resume takes the burst-in-flight bypass, spending a
-      // pool reconnect and a 96 h `#p` gift-wrap replay per glance.
-      final env = build(
-        foregrounded: () => throw StateError('handback read boom'),
-      );
+    test(
+      'a throw from the teardown neither escapes nor latches the flag',
+      () async {
+        // The teardown's handback read is caller-supplied and deliberately
+        // unguarded (there is no safe answer to an unreadable one), so it is the
+        // one thing that can still throw out of `_closeBurst`. Two consequences
+        // if this close does not absorb it: an unhandled async error on a
+        // lifecycle path (`unawaited(coordinator.closeIdle())`), and a
+        // `_bursting` left latched — after which `runningBurst` answers non-null
+        // forever and every resume takes the burst-in-flight bypass, spending a
+        // pool reconnect and a 96 h `#p` gift-wrap replay per glance.
+        final env = build(
+          foregrounded: () => throw StateError('handback read boom'),
+        );
 
-      await expectLater(env.coordinator.closeIdle(), completes);
+        await expectLater(env.coordinator.closeIdle(), completes);
 
-      expect(env.coordinator.runningBurst, isNull);
-    });
+        expect(env.coordinator.runningBurst, isNull);
+      },
+    );
 
     test('an idle close that threw still lets the next tick burst', () async {
       // The chain is shared. A rejected one is inherited by every later tick
@@ -2797,28 +2866,30 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test('the drive drain says what failed with fixed text, naming nothing',
-        () async {
-      final logs = LogCapture.install();
-      final planted = 'group ${'ef' * 32} at wss://planted.example';
-      await build(
-        pendingCommitCritical: () => throw StateError(planted),
-      ).coordinator.closeIdle();
-      var asked = false;
-      await build(
-        pendingCommitCritical: () {
-          if (asked) return null;
-          asked = true;
-          return Future<void>.error(StateError(planted));
-        },
-      ).coordinator.closeIdle();
+    test(
+      'the drive drain says what failed with fixed text, naming nothing',
+      () async {
+        final logs = LogCapture.install();
+        final planted = 'group ${'ef' * 32} at wss://planted.example';
+        await build(
+          pendingCommitCritical: () => throw StateError(planted),
+        ).coordinator.closeIdle();
+        var asked = false;
+        await build(
+          pendingCommitCritical: () {
+            if (asked) return null;
+            asked = true;
+            return Future<void>.error(StateError(planted));
+          },
+        ).coordinator.closeIdle();
 
-      logs
-        ..assertContains('[BackgroundBurst] drive read failed')
-        ..assertContains('[BackgroundBurst] draining driver entries')
-        ..assertContains('[BackgroundBurst] drive drain failed')
-        ..assertNoNeedles(['ef' * 32, 'wss://planted.example']);
-    });
+        logs
+          ..assertContains('[BackgroundBurst] drive read failed')
+          ..assertContains('[BackgroundBurst] draining driver entries')
+          ..assertContains('[BackgroundBurst] drive drain failed')
+          ..assertNoNeedles(['ef' * 32, 'wss://planted.example']);
+      },
+    );
 
     test('a handback followed by another pause closes the pool', () async {
       // The teardown that stops at a handback leaves the publish pool open —
@@ -2891,33 +2962,36 @@ void main() {
       );
     });
 
-    test('it waits for the start, then pauses the session it produced',
-        () async {
-      final starting = service.start(groups: const [], inboxRelays: const []);
-      await pumpEventQueue();
-      final closing = coordinator.closeIdle();
-      await pumpEventQueue();
-      expect(engine.pauseCalls, 0, reason: 'premise: no engine to pause yet');
-      expect(coordinator.runningBurst, isNotNull);
+    test(
+      'it waits for the start, then pauses the session it produced',
+      () async {
+        final starting = service.start(groups: const [], inboxRelays: const []);
+        await pumpEventQueue();
+        final closing = coordinator.closeIdle();
+        await pumpEventQueue();
+        expect(engine.pauseCalls, 0, reason: 'premise: no engine to pause yet');
+        expect(coordinator.runningBurst, isNotNull);
 
-      engine.startGate!.complete();
-      await starting;
-      await closing;
+        engine.startGate!.complete();
+        await starting;
+        await closing;
 
-      expect(
-        engine.pauseCalls,
-        1,
-        reason: 'the session came up, un-paused, behind a teardown that '
-            'believed it had closed the plane',
-      );
-      expect(
-        engine.calls.indexOf('started'),
-        lessThan(engine.calls.indexOf('pause')),
-      );
-      expect(shutdowns, 1);
-      expect(coordinator.runningBurst, isNull);
-      await service.stop();
-    });
+        expect(
+          engine.pauseCalls,
+          1,
+          reason:
+              'the session came up, un-paused, behind a teardown that '
+              'believed it had closed the plane',
+        );
+        expect(
+          engine.calls.indexOf('started'),
+          lessThan(engine.calls.indexOf('pause')),
+        );
+        expect(shutdowns, 1);
+        expect(coordinator.runningBurst, isNull);
+        await service.stop();
+      },
+    );
 
     test('a resume that lands while it waits leaves no paused engine in '
         'front of the user', () async {
@@ -2945,7 +3019,8 @@ void main() {
       expect(
         service.isPaused,
         isFalse,
-        reason: 'no heal sees a paused engine, and the banner holds at its '
+        reason:
+            'no heal sees a paused engine, and the banner holds at its '
             'last verdict while the map receives nothing',
       );
       expect(engine.resumeCalls, 1);
@@ -2972,7 +3047,8 @@ void main() {
       expect(
         coordinator.runningBurst,
         isNull,
-        reason: 'a teardown left parked on a start holds every later resume '
+        reason:
+            'a teardown left parked on a start holds every later resume '
             'and opt-out behind it',
       );
     });
@@ -3003,8 +3079,9 @@ void main() {
             onStatus: (_) {},
           ),
           engineFactory: () async {
-            final engine =
-                queued.isEmpty ? FakeLiveSyncEngine() : queued.removeAt(0);
+            final engine = queued.isEmpty
+                ? FakeLiveSyncEngine()
+                : queued.removeAt(0);
             engines.add(engine);
             return engine;
           },
@@ -3051,7 +3128,8 @@ void main() {
         expect(
           closed,
           isFalse,
-          reason: "the heal's own budget ran out with its leg still queued, "
+          reason:
+              "the heal's own budget ran out with its leg still queued, "
               'and the close ran first: it paused nothing, and the leg then '
               'started a session in the background that nothing pauses',
         );
@@ -3115,7 +3193,8 @@ void main() {
       expect(
         env.shutdownCount,
         1,
-        reason: 'only the live lane shuts the publish pool; the stuck one, '
+        reason:
+            'only the live lane shuts the publish pool; the stuck one, '
             'woken, stops before its drive drain',
       );
     });
@@ -3181,7 +3260,8 @@ void main() {
       expect(
         env.publisher.published,
         [stranded],
-        reason: 'a seal beside the stranded one could share its whole-second '
+        reason:
+            'a seal beside the stranded one could share its whole-second '
             'created_at when it returns',
       );
       expect(
@@ -3192,7 +3272,8 @@ void main() {
       expect(
         env.engine.isPaused,
         isTrue,
-        reason: 'and the burst still paused: no REQ stands between bursts '
+        reason:
+            'and the burst still paused: no REQ stands between bursts '
             'while the seal is stuck',
       );
       expect(env.engine.pauses, 1);
@@ -3200,11 +3281,9 @@ void main() {
 
       seal.complete();
       await pumpEventQueue();
-      expect(
-        env.publisher.published,
-        [stranded],
-        reason: 'the superseded lane seals nothing after the one it was in',
-      );
+      expect(env.publisher.published, [
+        stranded,
+      ], reason: 'the superseded lane seals nothing after the one it was in');
       expect(env.engine.pauses, 1, reason: 'nor pauses');
       expect(env.shutdownCount, 1, reason: 'nor shuts the pool');
 
@@ -3217,10 +3296,9 @@ void main() {
       );
       expect(
         gaps.first.where((l) => l.startsWith('publish:')),
-        [
-          'publish:$stranded',
-        ],
-        reason: 'a stagger gap comes before the first seal after the '
+        ['publish:$stranded'],
+        reason:
+            'a stagger gap comes before the first seal after the '
             'stranded one returned, not only between this burst own seals',
       );
       expect(gaps, hasLength(2));
@@ -3255,7 +3333,8 @@ void main() {
       expect(
         env.publisher.skipped.single,
         unorderedEquals(['a', 'b']),
-        reason: 'every circle the pass dropped, and no circle that had '
+        reason:
+            'every circle the pass dropped, and no circle that had '
             'stopped being eligible',
       );
 
@@ -3263,7 +3342,8 @@ void main() {
       expect(
         env.publisher.skipped,
         hasLength(2),
-        reason: 'every pass skipped behind the stuck seal is recorded, not '
+        reason:
+            'every pass skipped behind the stuck seal is recorded, not '
             'only the first',
       );
     });
@@ -3293,7 +3373,8 @@ void main() {
       expect(
         env.maintenance.relayListAt,
         hasLength(1),
-        reason: 'a relay-list fold from a lane that no longer owns the burst '
+        reason:
+            'a relay-list fold from a lane that no longer owns the burst '
             'reopens publish sockets no teardown will close',
       );
       expect(env.maintenance.leavesAfter, hasLength(1), reason: 'nor a leave');
@@ -3302,25 +3383,27 @@ void main() {
       expect(env.shutdownCount, 1);
     });
 
-    test('an idle close behind a stalled burst runs a fresh teardown',
-        () async {
-      var clock = DateTime(2026, 9, 7, 12);
-      final env = build(now: () => clock);
-      final pause = env.engine.pauseGate = Completer<void>();
+    test(
+      'an idle close behind a stalled burst runs a fresh teardown',
+      () async {
+        var clock = DateTime(2026, 9, 7, 12);
+        final env = build(now: () => clock);
+        final pause = env.engine.pauseGate = Completer<void>();
 
-      unawaited(tick(env, _circle('a', 1)));
-      await pumpEventQueue();
-      clock = clock.add(ceiling(1) + const Duration(seconds: 1));
-      unawaited(env.coordinator.closeIdle());
-      await pumpEventQueue();
+        unawaited(tick(env, _circle('a', 1)));
+        await pumpEventQueue();
+        clock = clock.add(ceiling(1) + const Duration(seconds: 1));
+        unawaited(env.coordinator.closeIdle());
+        await pumpEventQueue();
 
-      expect(env.engine.settles, 2, reason: 'the close did not wait it out');
-      expect(env.engine.pauses, 2);
+        expect(env.engine.settles, 2, reason: 'the close did not wait it out');
+        expect(env.engine.pauses, 2);
 
-      pause.complete();
-      await pumpEventQueue();
-      expect(env.shutdownCount, 1, reason: "the live lane's close only");
-    });
+        pause.complete();
+        await pumpEventQueue();
+        expect(env.shutdownCount, 1, reason: "the live lane's close only");
+      },
+    );
 
     test('a burst stuck across a resume and a pause is superseded, and never '
         'pauses the engine when it wakes', () async {
@@ -3348,41 +3431,44 @@ void main() {
       expect(
         env.engine.pauses,
         1,
-        reason: 'a pause from the superseded lane would land on the session '
+        reason:
+            'a pause from the superseded lane would land on the session '
             'a later burst owns',
       );
       expect(env.shutdownCount, 1);
     });
 
-    test('a burst stuck in its open is reported once, and not superseded',
-        () async {
-      // A replacement's open would queue behind the same engine lifecycle
-      // lock, adding one more call to run when it frees.
-      var clock = DateTime(2026, 9, 7, 12);
-      var stalls = 0;
-      final env = build(now: () => clock, onStalled: () => stalls++);
-      final open = env.engine.openGate = Completer<void>();
-      final a = _circle('a', 1);
+    test(
+      'a burst stuck in its open is reported once, and not superseded',
+      () async {
+        // A replacement's open would queue behind the same engine lifecycle
+        // lock, adding one more call to run when it frees.
+        var clock = DateTime(2026, 9, 7, 12);
+        var stalls = 0;
+        final env = build(now: () => clock, onStalled: () => stalls++);
+        final open = env.engine.openGate = Completer<void>();
+        final a = _circle('a', 1);
 
-      unawaited(tick(env, a));
-      await pumpEventQueue();
-      clock = clock.add(ceiling(1) + const Duration(seconds: 1));
-      unawaited(tick(env, a));
-      await pumpEventQueue();
-      expect(stalls, 1, reason: 'the stall is still evidence');
-      expect(env.engine.opens, 1, reason: 'no second open queued');
+        unawaited(tick(env, a));
+        await pumpEventQueue();
+        clock = clock.add(ceiling(1) + const Duration(seconds: 1));
+        unawaited(tick(env, a));
+        await pumpEventQueue();
+        expect(stalls, 1, reason: 'the stall is still evidence');
+        expect(env.engine.opens, 1, reason: 'no second open queued');
 
-      clock = clock.add(ceiling(1));
-      unawaited(env.coordinator.closeIdle());
-      await pumpEventQueue();
-      expect(stalls, 1, reason: 'once per lane, not once per tick');
-      expect(env.engine.opens, 1);
-      expect(env.engine.settles, 0);
+        clock = clock.add(ceiling(1));
+        unawaited(env.coordinator.closeIdle());
+        await pumpEventQueue();
+        expect(stalls, 1, reason: 'once per lane, not once per tick');
+        expect(env.engine.opens, 1);
+        expect(env.engine.settles, 0);
 
-      open.complete();
-      await pumpEventQueue();
-      expect(env.publisher.published, isNotEmpty, reason: 'it ran on');
-    });
+        open.complete();
+        await pumpEventQueue();
+        expect(env.publisher.published, isNotEmpty, reason: 'it ran on');
+      },
+    );
 
     test('the stall lines name no circle, key, relay or number', () async {
       final logs = LogCapture.install();
@@ -3423,7 +3509,8 @@ void main() {
         expect(
           line,
           isNot(matches(RegExp(r'\d'))),
-          reason: 'no count, duration or instant: a roster size or an '
+          reason:
+              'no count, duration or instant: a roster size or an '
               'absolute time is an identifier here (Rule 15)',
         );
       }

@@ -90,16 +90,18 @@ void main() {
       }
     });
 
-    test('a refusal for anything else is distinguished from a clock one',
-        () async {
-      // Same shape of failure, different cause: the user must not be told
-      // their clock is wrong when the relays blamed something else.
-      circleService.publishAnswers = [LocationPublishFfi.refused];
+    test(
+      'a refusal for anything else is distinguished from a clock one',
+      () async {
+        // Same shape of failure, different cause: the user must not be told
+        // their clock is wrong when the relays blamed something else.
+        circleService.publishAnswers = [LocationPublishFfi.refused];
 
-      await publish();
+        await publish();
 
-      expect(detector.status.signal, ClockSkewSignal.none);
-    });
+        expect(detector.status.signal, ClockSkewSignal.none);
+      },
+    );
 
     test('a send no relay was reached for, or not made, leaves the verdict '
         'alone', () async {

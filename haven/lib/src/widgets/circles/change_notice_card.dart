@@ -39,8 +39,7 @@ String? changeNoteSentence(ChangeNoteFfi note, AppLocalizations l10n) =>
       ChangeNoteFfi.changeUnrecorded => l10n.changeNoteChangeUnrecorded,
       ChangeNoteFfi.queuedChangeDropped => l10n.changeNoteQueuedChangeDropped,
       ChangeNoteFfi.queuedChangesHeld => l10n.changeNoteQueuedChangesHeld,
-      ChangeNoteFfi.queuedRemovalDropped =>
-        l10n.changeNoteQueuedRemovalDropped,
+      ChangeNoteFfi.queuedRemovalDropped => l10n.changeNoteQueuedRemovalDropped,
       ChangeNoteFfi.changeWithdrawn => l10n.changeNoteChangeWithdrawn,
       ChangeNoteFfi.welcomeOwed => l10n.changeNoteWelcomeOwed,
       ChangeNoteFfi.circleFull => l10n.changeNoteCircleFull,

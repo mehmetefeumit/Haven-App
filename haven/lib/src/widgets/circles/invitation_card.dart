@@ -53,7 +53,6 @@ class InvitationCard extends ConsumerStatefulWidget {
 /// Which action the user triggered, for showing the correct loading spinner.
 enum _LoadingAction { none, accepting, declining }
 
-
 class _InvitationCardState extends ConsumerState<InvitationCard> {
   _LoadingAction _loadingAction = _LoadingAction.none;
 

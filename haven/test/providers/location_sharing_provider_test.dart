@@ -596,7 +596,8 @@ void main() {
         expect(
           mock.methodCalls,
           contains('sealLocation'),
-          reason: 'anti-vacuity: the burst must have reached the publish loop, '
+          reason:
+              'anti-vacuity: the burst must have reached the publish loop, '
               'or the 0 below would prove nothing',
         );
         expect(
@@ -788,9 +789,7 @@ void main() {
             identityServiceProvider.overrideWithValue(
               _MockIdentityService(identity: gateIdentity),
             ),
-            locationServiceProvider.overrideWithValue(
-              _FixedLocationService(),
-            ),
+            locationServiceProvider.overrideWithValue(_FixedLocationService()),
             circleServiceProvider.overrideWithValue(mockCircle),
             locationSharingServiceProvider.overrideWithValue(locationService),
           ],
@@ -807,7 +806,8 @@ void main() {
         expect(
           mockCircle.methodCalls.where((m) => m == 'sealLocation').length,
           1,
-          reason: 'a quarantined circle has no group state to encrypt with, '
+          reason:
+              'a quarantined circle has no group state to encrypt with, '
               'so it must never reach the seal',
         );
       },
@@ -880,9 +880,7 @@ void main() {
             identityServiceProvider.overrideWithValue(
               _MockIdentityService(identity: gateIdentity),
             ),
-            locationServiceProvider.overrideWithValue(
-              _FixedLocationService(),
-            ),
+            locationServiceProvider.overrideWithValue(_FixedLocationService()),
             circleServiceProvider.overrideWithValue(mockCircle),
             locationSharingServiceProvider.overrideWithValue(locationService),
           ],
@@ -906,81 +904,77 @@ void main() {
   // ---------------------------------------------------------------------------
 
   group('memberLocationsProvider — commit-gap replay', () {
-    test(
-      "surfaces a location that arrived ONLY in a drive's replay, under "
-      'either live-sync setting',
-      () async {
-        // The one event the poll fetches folds NO result of its own: the
-        // peer's fix exists only in the buffer the engine replays when the
-        // driver's own drive confirms a staged commit, and it comes back in
-        // the ingest's outcome. Written to hold under BOTH compile-time
-        // branches of `liveSyncEnabled` — the flag-on read takes
-        // `cachedLocations`, the flag-off read re-polls and returns the same
-        // cache — because the flag is a `bool.fromEnvironment` const and the
-        // coverage gate runs the suite in both configurations.
-        final peerFix = DecryptedLocation(
-          senderPubkey: _otherPubkey,
-          latitude: 51.5,
-          longitude: -0.12,
-          geohash: 'gcpv',
-          timestamp: DateTime.now(),
-          expiresAt: DateTime.now().add(const Duration(hours: 1)),
-        );
-        final selectedCircle = TestCircleFactory.createCircle();
-        final mockRelay = MockRelayService(
-          groupMessages: const [
-            '{"id":"evtStaging","kind":445,"content":"enc"}',
+    test("surfaces a location that arrived ONLY in a drive's replay, under "
+        'either live-sync setting', () async {
+      // The one event the poll fetches folds NO result of its own: the
+      // peer's fix exists only in the buffer the engine replays when the
+      // driver's own drive confirms a staged commit, and it comes back in
+      // the ingest's outcome. Written to hold under BOTH compile-time
+      // branches of `liveSyncEnabled` — the flag-on read takes
+      // `cachedLocations`, the flag-off read re-polls and returns the same
+      // cache — because the flag is a `bool.fromEnvironment` const and the
+      // coverage gate runs the suite in both configurations.
+      final peerFix = DecryptedLocation(
+        senderPubkey: _otherPubkey,
+        latitude: 51.5,
+        longitude: -0.12,
+        geohash: 'gcpv',
+        timestamp: DateTime.now(),
+        expiresAt: DateTime.now().add(const Duration(hours: 1)),
+      );
+      final selectedCircle = TestCircleFactory.createCircle();
+      final mockRelay = MockRelayService(
+        groupMessages: const ['{"id":"evtStaging","kind":445,"content":"enc"}'],
+      );
+      final mockCircle = MockCircleService()
+        ..decryptLocationResults = [
+          [
+            LocationEventResult(
+              kind: LocationEventKind.location,
+              location: peerFix,
+              mlsGroupId: selectedCircle.mlsGroupId,
+              epoch: 0,
+            ),
           ],
-        );
-        final mockCircle = MockCircleService()
-          ..decryptLocationResults = [
-            [
-              LocationEventResult(
-                kind: LocationEventKind.location,
-                location: peerFix,
-                mlsGroupId: selectedCircle.mlsGroupId,
-                epoch: 0,
-              ),
-            ],
-          ];
+        ];
 
-        final locationService = LocationSharingService(
-          circleService: mockCircle,
-          relayService: mockRelay,
-        );
-        // The receive pass whose ingest hands the replay back. It runs on the
-        // service, not in the provider.
-        await locationService.fetchMemberLocations(circle: selectedCircle);
+      final locationService = LocationSharingService(
+        circleService: mockCircle,
+        relayService: mockRelay,
+      );
+      // The receive pass whose ingest hands the replay back. It runs on the
+      // service, not in the provider.
+      await locationService.fetchMemberLocations(circle: selectedCircle);
 
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(
-              _MockIdentityService(
-                identity: Identity(
-                  pubkeyHex: _selfPubkey,
-                  npub: 'npub1self',
-                  createdAt: DateTime(2025),
-                ),
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            _MockIdentityService(
+              identity: Identity(
+                pubkeyHex: _selfPubkey,
+                npub: 'npub1self',
+                createdAt: DateTime(2025),
               ),
             ),
-            locationSharingServiceProvider.overrideWithValue(locationService),
-            selectedCircleProvider.overrideWithValue(selectedCircle),
-            profileServiceProvider.overrideWithValue(MockProfileService()),
-          ],
-        );
-        addTearDown(container.dispose);
+          ),
+          locationSharingServiceProvider.overrideWithValue(locationService),
+          selectedCircleProvider.overrideWithValue(selectedCircle),
+          profileServiceProvider.overrideWithValue(MockProfileService()),
+        ],
+      );
+      addTearDown(container.dispose);
 
-        final result = await container.read(memberLocationsProvider.future);
+      final result = await container.read(memberLocationsProvider.future);
 
-        expect(
-          result.map((loc) => loc.pubkey),
-          [_otherPubkey],
-          reason: 'the engine delivers a buffered message once; a replay the '
-              'provider never sees is a pin that never appears',
-        );
-        expect(result.single.latitude, 51.5);
-      },
-    );
+      expect(
+        result.map((loc) => loc.pubkey),
+        [_otherPubkey],
+        reason:
+            'the engine delivers a buffered message once; a replay the '
+            'provider never sees is a pin that never appears',
+      );
+      expect(result.single.latitude, 51.5);
+    });
   });
 }
 
@@ -1091,11 +1085,8 @@ class _RecordingLocationService implements LocationService {
 /// after recording).
 class _FixedLocationService implements LocationService {
   @override
-  Future<Position> getCurrentLocation() async => Position(
-    latitude: 37,
-    longitude: -122,
-    timestamp: DateTime.now(),
-  );
+  Future<Position> getCurrentLocation() async =>
+      Position(latitude: 37, longitude: -122, timestamp: DateTime.now());
 
   @override
   Future<Position> getCurrentLocationFresh() async => getCurrentLocation();

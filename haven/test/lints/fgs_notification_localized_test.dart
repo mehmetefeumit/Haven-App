@@ -122,7 +122,8 @@ void main() {
         expect(
           arb[entry.key],
           entry.value,
-          reason: 'if the copy changed, move it here too — otherwise the scan '
+          reason:
+              'if the copy changed, move it here too — otherwise the scan '
               'below hunts for a sentence nobody would write any more, and '
               'reports green over a reintroduced English literal',
         );
@@ -143,7 +144,8 @@ void main() {
       expect(
         offenders,
         isEmpty,
-        reason: 'a hardcoded English notification is shown to every user in '
+        reason:
+            'a hardcoded English notification is shown to every user in '
             'every language; it must come from AppLocalizations',
       );
     });
@@ -161,7 +163,8 @@ void main() {
       expect(
         owners,
         unorderedEquals(_notificationTextSites),
-        reason: 'a new notification call site must be localized like the '
+        reason:
+            'a new notification call site must be localized like the '
             'three that exist — add it here once it is',
       );
     });
@@ -179,7 +182,8 @@ void main() {
       expect(
         owners,
         unorderedEquals(_channelMetadataSites),
-        reason: 'a second place naming the channel is a second place to forget '
+        reason:
+            'a second place naming the channel is a second place to forget '
             'to localize it — which is exactly how the English literals got in',
       );
     });
@@ -194,7 +198,8 @@ void main() {
       expect(
         code,
         contains('required String notificationText'),
-        reason: 'the service isolate has no widget tree and so no '
+        reason:
+            'the service isolate has no widget tree and so no '
             'localizations; the text must arrive from the caller',
       );
       expect(
@@ -205,7 +210,8 @@ void main() {
       expect(
         code,
         contains('_lastNotificationText = notificationText'),
-        reason: 'the redraw dedup must remember the RESOLVED text; seeding it '
+        reason:
+            'the redraw dedup must remember the RESOLVED text; seeding it '
             'with anything else would suppress the first update after a '
             'language change as a duplicate',
       );
@@ -223,7 +229,8 @@ void main() {
         expect(
           code,
           contains(param),
-          reason: 'the channel name and description are read in the system '
+          reason:
+              'the channel name and description are read in the system '
               'settings app, and this class has no widget tree to localize '
               'them with — both must arrive from the caller',
         );
@@ -246,7 +253,8 @@ void main() {
       expect(
         code,
         contains('appLocalizationsProvider'),
-        reason: '`init()` runs before `runApp` with no BuildContext, so the '
+        reason:
+            '`init()` runs before `runApp` with no BuildContext, so the '
             'container is the only thing at that point that knows which '
             'language the app is about to render in',
       );
@@ -254,7 +262,8 @@ void main() {
         expect(
           RegExp('channel[A-Za-z]*: [A-Za-z0-9_.()]*$key').hasMatch(code),
           isTrue,
-          reason: 'the channel setup must pass the localized $key, or the '
+          reason:
+              'the channel setup must pass the localized $key, or the '
               'system settings row reads English for every user',
         );
       }
@@ -273,7 +282,8 @@ void main() {
       expect(
         RegExp('notificationText: [A-Za-z0-9_.()]*$_sharingKey').hasMatch(code),
         isTrue,
-        reason: 'the service starts while the app is visible, so its first '
+        reason:
+            'the service starts while the app is visible, so its first '
             'notification is the sharing one',
       );
     });
@@ -284,7 +294,8 @@ void main() {
       expect(
         RegExp('notificationText: [A-Za-z0-9_.()]*$_sharingKey').hasMatch(code),
         isTrue,
-        reason: 'restarting the service after a session handover rebuilds the '
+        reason:
+            'restarting the service after a session handover rebuilds the '
             'same notification, and must rebuild it in the same language',
       );
     });
@@ -301,7 +312,8 @@ void main() {
         expect(
           code,
           contains('.$key'),
-          reason: 'the pause branch shows two of these and the resume branch '
+          reason:
+              'the pause branch shows two of these and the resume branch '
               'the third; a missing one means a text went back to English or '
               'silently stopped being shown',
         );

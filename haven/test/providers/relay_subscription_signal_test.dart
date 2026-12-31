@@ -136,18 +136,22 @@ void main() {
     expect(
       (await h.settle()).state,
       SharingHealthState.healthy,
-      reason: 'a cause must stand for the confirmation window before it '
+      reason:
+          'a cause must stand for the confirmation window before it '
           'reaches the user — a socket that drops and comes back inside one '
           'publish cadence is ordinary mobile behaviour',
     );
 
     h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
-    expect(await h.settle(), SharingHealth.paused(
-      SharingPausedReason.receiveSubscriptionLost,
-      _t0,
-      // No delivery is stored, so no age is provable from the onset.
-      ageProvable: false,
-    ));
+    expect(
+      await h.settle(),
+      SharingHealth.paused(
+        SharingPausedReason.receiveSubscriptionLost,
+        _t0,
+        // No delivery is stored, so no age is provable from the onset.
+        ageProvable: false,
+      ),
+    );
   });
 
   test('the engine reporting it reconnected clears the verdict', () async {
@@ -193,14 +197,14 @@ void main() {
     expect(
       (await h.settle()).since,
       secondLoss,
-      reason: 'the banner reports "last worked <age> ago"; carrying the first '
+      reason:
+          'the banner reports "last worked <age> ago"; carrying the first '
           "outage's instant forward would overstate an outage that has just "
           'started',
     );
   });
 
-  test('reasons that say nothing about the subscription feed nothing',
-      () async {
+  test('reasons that say nothing about the subscription feed nothing', () async {
     // A per-relay socket transition is aggregated by `syncStatusProvider` into
     // the phase the model already listens to (a momentary drop on mobile is
     // not an outage), and a per-event failure says nothing about whether the
@@ -238,7 +242,8 @@ void main() {
       expect(
         (await clears.settle()).pausedReason,
         SharingPausedReason.receiveSubscriptionLost,
-        reason: '$reason must not clear a subscription the engine has not '
+        reason:
+            '$reason must not clear a subscription the engine has not '
             'said it re-issued',
       );
     }
@@ -253,11 +258,7 @@ void main() {
       'lib/src/providers/service_providers.dart',
     ).readAsStringSync();
     final start = source.indexOf('onStatus: (reason) {');
-    expect(
-      start,
-      isNonNegative,
-      reason: "the router's status hook must exist",
-    );
+    expect(start, isNonNegative, reason: "the router's status hook must exist");
     final body = source.substring(start, source.indexOf('\n    },', start));
     expect(
       body.contains('syncStatusProvider.notifier).onStatus(reason)'),
@@ -267,7 +268,8 @@ void main() {
     expect(
       body.contains('recordRelaySubscriptionSignal('),
       isTrue,
-      reason: 'without this the mapping tested above is dead code and the '
+      reason:
+          'without this the mapping tested above is dead code and the '
           "engine's RelayError reaches nothing that can tell the user",
     );
     expect(
@@ -283,13 +285,15 @@ void main() {
       provider.contains('.runRefusedRefetch()') &&
           !provider.contains('.runCatchup('),
       isTrue,
-      reason: 'a refusal runs the owing circle\'s refetch, never a full '
+      reason:
+          'a refusal runs the owing circle\'s refetch, never a full '
           'catch-up of every circle',
     );
     expect(
       '_safeInvalidate('.allMatches(body).length,
       3,
-      reason: 'three independent consumers, guarded independently — one '
+      reason:
+          'three independent consumers, guarded independently — one '
           'shared guard would let a failure to reach one cost the others',
     );
   });
@@ -322,63 +326,68 @@ void main() {
         ..assertNoNeedles(['secret.example']);
     });
 
-    test('a burst of refusals runs one refetch and one more after it, never '
-        'two at once, and never two closer than the minimum interval', () async {
-      var clock = DateTime.utc(2026, 10, 2, 12);
-      final waits = <Duration>[];
-      final sweeps = <Completer<void>>[];
-      var inFlight = 0;
-      var mostInFlight = 0;
-      final catchup = RefetchCatchupCoalescer(
-        () async {
-          inFlight++;
-          mostInFlight = inFlight > mostInFlight ? inFlight : mostInFlight;
-          final sweep = Completer<void>();
-          sweeps.add(sweep);
-          await sweep.future;
-          inFlight--;
-          return null;
-        },
-        now: () => clock,
-        wait: (delay) async {
-          waits.add(delay);
-          clock = clock.add(delay);
-        },
-        minInterval: const Duration(minutes: 1),
-      );
+    test(
+      'a burst of refusals runs one refetch and one more after it, never '
+      'two at once, and never two closer than the minimum interval',
+      () async {
+        var clock = DateTime.utc(2026, 10, 2, 12);
+        final waits = <Duration>[];
+        final sweeps = <Completer<void>>[];
+        var inFlight = 0;
+        var mostInFlight = 0;
+        final catchup = RefetchCatchupCoalescer(
+          () async {
+            inFlight++;
+            mostInFlight = inFlight > mostInFlight ? inFlight : mostInFlight;
+            final sweep = Completer<void>();
+            sweeps.add(sweep);
+            await sweep.future;
+            inFlight--;
+            return null;
+          },
+          now: () => clock,
+          wait: (delay) async {
+            waits.add(delay);
+            clock = clock.add(delay);
+          },
+          minInterval: const Duration(minutes: 1),
+        );
 
-      for (var i = 0; i < 5; i++) {
+        for (var i = 0; i < 5; i++) {
+          requestCatchupOnRefetchOwed(FfiSyncStatusReason.refetchOwed, catchup);
+        }
+        await pumpEventQueue();
+        expect(sweeps, hasLength(1), reason: 'one refetch runs');
+        expect(waits, isEmpty, reason: 'the first runs at once');
+
+        clock = clock.add(const Duration(seconds: 5));
+        sweeps.single.complete();
+        await pumpEventQueue();
+        expect(
+          sweeps,
+          hasLength(2),
+          reason: 'the requests that came during it fold into one more refetch',
+        );
+        expect(waits, [
+          const Duration(seconds: 55),
+        ], reason: 'which starts no sooner than a minute after the first');
+        sweeps.last.complete();
+        await pumpEventQueue();
+        expect(sweeps, hasLength(2), reason: 'and nothing is owed after it');
+        expect(mostInFlight, 1, reason: 'never two refetches at once');
+
+        clock = clock.add(const Duration(minutes: 5));
         requestCatchupOnRefetchOwed(FfiSyncStatusReason.refetchOwed, catchup);
-      }
-      await pumpEventQueue();
-      expect(sweeps, hasLength(1), reason: 'one refetch runs');
-      expect(waits, isEmpty, reason: 'the first runs at once');
-
-      clock = clock.add(const Duration(seconds: 5));
-      sweeps.single.complete();
-      await pumpEventQueue();
-      expect(
-        sweeps,
-        hasLength(2),
-        reason: 'the requests that came during it fold into one more refetch',
-      );
-      expect(
-        waits,
-        [const Duration(seconds: 55)],
-        reason: 'which starts no sooner than a minute after the first',
-      );
-      sweeps.last.complete();
-      await pumpEventQueue();
-      expect(sweeps, hasLength(2), reason: 'and nothing is owed after it');
-      expect(mostInFlight, 1, reason: 'never two refetches at once');
-
-      clock = clock.add(const Duration(minutes: 5));
-      requestCatchupOnRefetchOwed(FfiSyncStatusReason.refetchOwed, catchup);
-      await pumpEventQueue();
-      expect(sweeps, hasLength(3), reason: 'a later refusal runs again');
-      expect(waits, hasLength(1), reason: 'at once, the interval having passed');
-      sweeps.last.complete();
-    });
+        await pumpEventQueue();
+        expect(sweeps, hasLength(3), reason: 'a later refusal runs again');
+        expect(
+          waits,
+          hasLength(1),
+          reason: 'at once, the interval having passed',
+        );
+        sweeps.last.complete();
+      },
+    );
   });
 
   group('the health tick clears the lost-subscription latch', () {

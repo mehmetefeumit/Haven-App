@@ -115,8 +115,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/main.dart';
 import 'package:haven/src/pages/map_shell.dart';
-import 'package:haven/src/providers/circles_provider.dart'
-    show circlesProvider;
+import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
     show identityNotifierProvider, identityProvider;
 import 'package:haven/src/providers/location_sharing_provider.dart'
@@ -237,7 +236,8 @@ void main() {
       expect(
         _injectedLatRaw,
         isNotEmpty,
-        reason: '[b3] --dart-define=HAVEN_B3_GEO_LAT was not baked into this '
+        reason:
+            '[b3] --dart-define=HAVEN_B3_GEO_LAT was not baked into this '
             'APK. Without it this lane cannot know what the shell injected, '
             'so it must not run. Build with '
             'the env of the real-gps row of tooling/e2e/lanes.json.',
@@ -245,7 +245,8 @@ void main() {
       expect(
         _injectedLonRaw,
         isNotEmpty,
-        reason: '[b3] --dart-define=HAVEN_B3_GEO_LON was not baked into this '
+        reason:
+            '[b3] --dart-define=HAVEN_B3_GEO_LON was not baked into this '
             'APK (see HAVEN_B3_GEO_LAT above).',
       );
       final expectedLat = double.parse(_injectedLatRaw);
@@ -254,7 +255,8 @@ void main() {
       expect(
         tolerance,
         greaterThan(0),
-        reason: '[b3] a non-positive tolerance would make the coordinate '
+        reason:
+            '[b3] a non-positive tolerance would make the coordinate '
             'comparison unsatisfiable (or vacuous).',
       );
 
@@ -307,7 +309,8 @@ void main() {
       expect(
         identity,
         isNotNull,
-        reason: '[b3] identityProvider resolved to null after '
+        reason:
+            '[b3] identityProvider resolved to null after '
             'preSeedIdentityAndSkipOnboarding.',
       );
       final alicePubkeyHex = identity!.pubkeyHex.toLowerCase();
@@ -319,7 +322,8 @@ void main() {
       expect(
         locationService,
         isA<GeolocatorLocationService>(),
-        reason: '[b3] locationServiceProvider did not resolve to the real '
+        reason:
+            '[b3] locationServiceProvider did not resolve to the real '
             'GeolocatorLocationService — something installed an override, '
             'which removes the geolocator plugin, the runtime-permission '
             'branch and the OS location stack from the path this lane '
@@ -339,7 +343,8 @@ void main() {
           LocationPermissionStatus.whileInUse,
           LocationPermissionStatus.always,
         ),
-        reason: '[b3] the app does not hold a usable location permission '
+        reason:
+            '[b3] the app does not hold a usable location permission '
             '(got $permission). The shell pre-grants ACCESS_FINE_LOCATION / '
             'ACCESS_COARSE_LOCATION with `pm grant`; a rejected grant still '
             'exits 0, so this is the authoritative read.',
@@ -347,7 +352,8 @@ void main() {
       expect(
         await locationService.isLocationServiceEnabled(),
         isTrue,
-        reason: '[b3] the platform location provider is disabled on this '
+        reason:
+            '[b3] the platform location provider is disabled on this '
             'emulator, so no `adb emu geo fix` can ever be delivered.',
       );
 
@@ -375,7 +381,8 @@ void main() {
             return false;
           }
         },
-        description: 'the production GeolocatorLocationService returned a '
+        description:
+            'the production GeolocatorLocationService returned a '
             'fix matching the coordinates the shell injected with '
             '`adb emu geo fix`',
         timeout: _fixWaitTimeout,
@@ -438,12 +445,12 @@ void main() {
         await relayManager.shutdown();
       }
 
-
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);
       expect(
         bobCircle.members.length,
         greaterThanOrEqualTo(2),
-        reason: '[b3] Bob must have joined at the shared epoch, or he cannot '
+        reason:
+            '[b3] Bob must have joined at the shared epoch, or he cannot '
             'decrypt anything Alice sends.',
       );
 
@@ -454,9 +461,7 @@ void main() {
 
       // A cursor, so the drain below can never be satisfied by an event that
       // predates the publish under test.
-      final publishFloor = DateTime.now().subtract(
-        const Duration(seconds: 5),
-      );
+      final publishFloor = DateTime.now().subtract(const Duration(seconds: 5));
 
       // --- THE SEND HALF: the PRODUCTION publisher, which reads GPS itself.
       //
@@ -475,7 +480,8 @@ void main() {
       expect(
         publishedTo,
         greaterThanOrEqualTo(1),
-        reason: '[b3] the production locationPublisherProvider published to '
+        reason:
+            '[b3] the production locationPublisherProvider published to '
             'no circle. Either the GPS read it performs itself failed (A4 '
             'proves the OS can answer, so suspect the publish-path read), or '
             'the circle was not eligible.',
@@ -511,14 +517,16 @@ void main() {
       expect(
         decrypted.latitude,
         closeTo(expectedLat, tolerance),
-        reason: '[b3] the peer decrypted a latitude that is not the one '
+        reason:
+            '[b3] the peer decrypted a latitude that is not the one '
             'injected into the emulator GPS. The publish path did not carry '
             'the real OS fix end to end.',
       );
       expect(
         decrypted.longitude,
         closeTo(expectedLon, tolerance),
-        reason: '[b3] the peer decrypted a longitude that is not the one '
+        reason:
+            '[b3] the peer decrypted a longitude that is not the one '
             'injected into the emulator GPS (see the latitude reason).',
       );
 
@@ -528,14 +536,16 @@ void main() {
       expect(
         decrypted.latitude.abs() + decrypted.longitude.abs(),
         greaterThan(1e-3),
-        reason: '[b3] the peer decrypted (0, 0) — the classic "no fix" '
+        reason:
+            '[b3] the peer decrypted (0, 0) — the classic "no fix" '
             'value, not a real GPS position.',
       );
       expect(
         (decrypted.latitude - aliceFakeLatitude).abs() +
             (decrypted.longitude - aliceFakeLongitude).abs(),
         greaterThan(1e-3),
-        reason: '[b3] the peer decrypted the FakeLocationService sentinel. '
+        reason:
+            '[b3] the peer decrypted the FakeLocationService sentinel. '
             'Some override put the fake back on the publish path, which is '
             'exactly what this lane exists to prevent.',
       );
@@ -581,7 +591,8 @@ void main() {
               (fix.latitude - expectedLat).abs() <= tolerance &&
               (fix.longitude - expectedLon).abs() <= tolerance;
         },
-        description: 'the map stream delivered the injected point again '
+        description:
+            'the map stream delivered the injected point again '
             'after the loss',
       );
       watch.close();

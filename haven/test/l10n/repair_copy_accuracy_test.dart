@@ -239,7 +239,10 @@ const _terminalCopy = ['sharingHealthBodyUnrecoverable'];
 /// The forbidden terms [value] contains, given the [terms] that apply to it.
 List<String> violations(String value, List<String> terms) {
   final haystack = value.toLowerCase();
-  return [for (final t in terms) if (haystack.contains(t.toLowerCase())) t];
+  return [
+    for (final t in terms)
+      if (haystack.contains(t.toLowerCase())) t,
+  ];
 }
 
 void main() {

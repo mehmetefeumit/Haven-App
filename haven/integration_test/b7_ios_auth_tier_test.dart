@@ -120,8 +120,7 @@ import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/pages/settings/location_settings_page.dart';
 import 'package:haven/src/providers/background_location_provider.dart'
     show backgroundSharingProvider;
-import 'package:haven/src/providers/circles_provider.dart'
-    show circlesProvider;
+import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
     show identityNotifierProvider, identityProvider;
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
@@ -142,10 +141,7 @@ import 'package:haven/src/providers/service_providers.dart'
         iosLocationPermissionProvider,
         locationServiceProvider;
 import 'package:haven/src/rust/api.dart'
-    show
-        CircleManagerFfi,
-        MemberKeyPackageFfi,
-        RelayManagerFfi;
+    show CircleManagerFfi, MemberKeyPackageFfi, RelayManagerFfi;
 import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/ios_background_session_service.dart'
     show IosBackgroundSessionService, IosBackgroundSessionStatus;
@@ -765,7 +761,6 @@ void main() {
       } finally {
         await relayManager.shutdown();
       }
-
 
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);
       expect(

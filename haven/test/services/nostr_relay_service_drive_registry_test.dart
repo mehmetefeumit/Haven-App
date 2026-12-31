@@ -286,7 +286,8 @@ void main() {
     expect(
       identical(service.inFlightDrives, tracked),
       isTrue,
-      reason: 'a reader drains until the read comes back null, so a future '
+      reason:
+          'a reader drains until the read comes back null, so a future '
           'manufactured per read would never let it finish',
     );
 
@@ -311,47 +312,51 @@ void main() {
     await second;
   });
 
-  test('covers two drives at once, and completes only when the last does',
-      () async {
-    final a = entries['resume']!(service);
-    final b = entries['sealLocation']!(service);
-    await pumpEventQueue();
-    final tracked = service.inFlightDrives!;
-    final done = watch(tracked);
+  test(
+    'covers two drives at once, and completes only when the last does',
+    () async {
+      final a = entries['resume']!(service);
+      final b = entries['sealLocation']!(service);
+      await pumpEventQueue();
+      final tracked = service.inFlightDrives!;
+      final done = watch(tracked);
 
-    pool.gates.first.complete();
-    await a;
-    await pumpEventQueue();
-    expect(done(), isFalse);
-    expect(identical(service.inFlightDrives, tracked), isTrue);
+      pool.gates.first.complete();
+      await a;
+      await pumpEventQueue();
+      expect(done(), isFalse);
+      expect(identical(service.inFlightDrives, tracked), isTrue);
 
-    pool.gates.last.complete();
-    await b;
-    await pumpEventQueue();
-    expect(done(), isTrue);
-    expect(service.inFlightDrives, isNull);
-  });
+      pool.gates.last.complete();
+      await b;
+      await pumpEventQueue();
+      expect(done(), isTrue);
+      expect(service.inFlightDrives, isNull);
+    },
+  );
 
-  test('a read waits out the drives it saw, never one that joined after it',
-      () async {
-    // Overlapping drives once shared one completer, so a stream of them kept
-    // a reader waiting with no bound: each drive's own budget capped nothing.
-    final first = entries['resume']!(service);
-    await pumpEventQueue();
-    final done = watch(service.inFlightDrives!);
-    final joined = entries['ingest']!(service);
-    await pumpEventQueue();
+  test(
+    'a read waits out the drives it saw, never one that joined after it',
+    () async {
+      // Overlapping drives once shared one completer, so a stream of them kept
+      // a reader waiting with no bound: each drive's own budget capped nothing.
+      final first = entries['resume']!(service);
+      await pumpEventQueue();
+      final done = watch(service.inFlightDrives!);
+      final joined = entries['ingest']!(service);
+      await pumpEventQueue();
 
-    pool.gates.first.complete();
-    await first;
-    await pumpEventQueue();
-    expect(done(), isTrue, reason: 'the read waited on a drive it never saw');
-    expect(service.inFlightDrives, isNotNull, reason: 'one is still running');
+      pool.gates.first.complete();
+      await first;
+      await pumpEventQueue();
+      expect(done(), isTrue, reason: 'the read waited on a drive it never saw');
+      expect(service.inFlightDrives, isNotNull, reason: 'one is still running');
 
-    pool.gates.last.complete();
-    await joined;
-    expect(service.inFlightDrives, isNull);
-  });
+      pool.gates.last.complete();
+      await joined;
+      expect(service.inFlightDrives, isNull);
+    },
+  );
 
   test('a drive that throws still leaves it, and does not release a reader '
       'waiting on another', () async {

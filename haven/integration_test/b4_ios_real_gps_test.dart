@@ -115,8 +115,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/main.dart';
 import 'package:haven/src/pages/map_shell.dart';
-import 'package:haven/src/providers/circles_provider.dart'
-    show circlesProvider;
+import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
     show identityNotifierProvider, identityProvider;
 import 'package:haven/src/providers/location_sharing_provider.dart'
@@ -626,9 +625,7 @@ Future<DecryptedCoords> _awaitAliceCoordinates({
     accumulated.addAll(summary.decryptedLocations);
     final found = accumulated[wanted];
     if (found != null) {
-      debugPrint(
-        "[b4] Bob decrypted Alice's location after $rounds round(s).",
-      );
+      debugPrint("[b4] Bob decrypted Alice's location after $rounds round(s).");
       return found;
     }
     await Future<void>.delayed(const Duration(seconds: 3));

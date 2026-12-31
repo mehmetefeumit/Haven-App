@@ -431,31 +431,32 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     }
     final generation = _generation;
     late final Future<void> flight;
-    return flight = _carryingOn = () async {
-      var next = ask;
-      while (true) {
-        _passAsk = next;
-        await _carryOnOnce(
-          inFront: next.inFront,
-          pastWaits: next.pastWaits,
-          migrate: next.migrate,
-        );
-        if (!_isCurrent(generation)) return;
-        final owed = _owedBack ?? _owedFront;
-        if (owed == null) return;
-        if (identical(owed, _owedBack)) {
-          _owedBack = null;
-        } else {
-          _owedFront = null;
-        }
-        next = owed;
-      }
-    }().whenComplete(() {
-      // A newer lifecycle's carry-on is its own.
-      if (!identical(_carryingOn, flight)) return;
-      _carryingOn = null;
-      _passAsk = null;
-    });
+    return flight = _carryingOn =
+        () async {
+          var next = ask;
+          while (true) {
+            _passAsk = next;
+            await _carryOnOnce(
+              inFront: next.inFront,
+              pastWaits: next.pastWaits,
+              migrate: next.migrate,
+            );
+            if (!_isCurrent(generation)) return;
+            final owed = _owedBack ?? _owedFront;
+            if (owed == null) return;
+            if (identical(owed, _owedBack)) {
+              _owedBack = null;
+            } else {
+              _owedFront = null;
+            }
+            next = owed;
+          }
+        }().whenComplete(() {
+          // A newer lifecycle's carry-on is its own.
+          if (!identical(_carryingOn, flight)) return;
+          _carryingOn = null;
+          _passAsk = null;
+        });
   }
 
   /// Records what [ask] wants beyond the pass in flight.
@@ -490,12 +491,13 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     final forgetLeft = ref.read(forgetLeftCirclesProvider);
     try {
       if (migrate && inFront != null) {
-        final left = await PendingLeaveService(
-          prefs: await SharedPreferences.getInstance(),
-        ).migrateToCore(
-          circleService: ref.read(circleServiceProvider),
-          inFront: inFront,
-        );
+        final left =
+            await PendingLeaveService(
+              prefs: await SharedPreferences.getInstance(),
+            ).migrateToCore(
+              circleService: ref.read(circleServiceProvider),
+              inFront: inFront,
+            );
         if (!_isCurrent(generation)) return;
         await forgetLeft(left);
         if (!_isCurrent(generation)) return;
@@ -520,10 +522,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   void followUpLeave() {
     if (_disposed) return;
     _unnamedFollowUp = LeaveCarryOn.unnamedWait;
-    _armLeaveFollowUp(
-      const LeaveCarryOn(unnamedStanding: true),
-      _generation,
-    );
+    _armLeaveFollowUp(const LeaveCarryOn(unnamedStanding: true), _generation);
   }
 
   /// Arms the one follow-up — at the soonest wait the core named, or sooner
@@ -658,8 +657,10 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
           .read(keyPackagePublisherProvider.future)
           .timeout(_loginPublishSettleTimeout);
     } on Object catch (e) {
-      debugPrint('[Maintenance] login-publish settle wait ended: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[Maintenance] login-publish settle wait ended: '
+        '${e.runtimeType}',
+      );
     }
   }
 
@@ -1007,8 +1008,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
 
   /// [visibleForTesting] — runs a relay-list tick immediately.
   @visibleForTesting
-  Future<void> triggerRelayListTickForTest() =>
-      _runRelayListTick(_generation);
+  Future<void> triggerRelayListTickForTest() => _runRelayListTick(_generation);
 
   /// [visibleForTesting] — runs a subscription-health tick immediately.
   @visibleForTesting

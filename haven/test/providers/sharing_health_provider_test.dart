@@ -26,7 +26,8 @@ import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
-import 'package:haven/src/rust/api.dart' show ChangeNoteFfi, FfiSyncStatusReason;
+import 'package:haven/src/rust/api.dart'
+    show ChangeNoteFfi, FfiSyncStatusReason;
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
@@ -54,17 +55,16 @@ final _identity = Identity(
 /// it, so a reader can see the age being asserted without arithmetic.
 final _t0 = DateTime.utc(2026, 8, 28, 12);
 
-Circle _circle({List<CircleMember>? members}) =>
-    TestCircleFactory.createCircle(
-      mlsGroupId: const [1, 2, 3],
-      nostrGroupId: const [9, 9],
-      members:
-          members ??
-          [
-            TestCircleFactory.createMember(pubkey: _selfPubkey),
-            TestCircleFactory.createMember(pubkey: _peerPubkey),
-          ],
-    );
+Circle _circle({List<CircleMember>? members}) => TestCircleFactory.createCircle(
+  mlsGroupId: const [1, 2, 3],
+  nostrGroupId: const [9, 9],
+  members:
+      members ??
+      [
+        TestCircleFactory.createMember(pubkey: _selfPubkey),
+        TestCircleFactory.createMember(pubkey: _peerPubkey),
+      ],
+);
 
 /// In-memory [CircleHealthService]: the persisted half of the evidence.
 class _FakeHealthService implements CircleHealthService {
@@ -107,9 +107,7 @@ class _FakeHealthService implements CircleHealthService {
   void releaseGate() => _held?.complete();
 
   @override
-  Future<CircleHealthTimestamps> read({
-    required List<int> nostrGroupId,
-  }) async {
+  Future<CircleHealthTimestamps> read({required List<int> nostrGroupId}) async {
     // Snapshot BEFORE awaiting, exactly as a real storage read does: it sees
     // the database as it was when the query ran, not as it is when the future
     // finally completes. Reading `stored` after the await made every held call
@@ -225,16 +223,18 @@ class _Harness {
 
 void main() {
   group('healthy — the model refuses to report what it cannot distinguish', () {
-    test('a circle that has never published or received says nothing',
-        () async {
-      // Anti-vacuity for every "is reported" assertion below, and the honest
-      // core of the model: no evidence is not evidence of failure.
-      final h = _Harness();
-      expect(await h.settle(), SharingHealth.healthy);
+    test(
+      'a circle that has never published or received says nothing',
+      () async {
+        // Anti-vacuity for every "is reported" assertion below, and the honest
+        // core of the model: no evidence is not evidence of failure.
+        final h = _Harness();
+        expect(await h.settle(), SharingHealth.healthy);
 
-      h.advance(kReceiveSilenceThreshold * 10);
-      expect(await h.settle(), SharingHealth.healthy);
-    });
+        h.advance(kReceiveSilenceThreshold * 10);
+        expect(await h.settle(), SharingHealth.healthy);
+      },
+    );
 
     test('a solo circle never reports receive silence', () async {
       // Nothing to receive: the quiet is the roster, not the pipeline.
@@ -257,18 +257,14 @@ void main() {
       h.health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
 
       h.advance(kReceiveSilenceThreshold * 2);
-      expect(
-        (await h.settle()).state,
-        isNot(SharingHealthState.receiveSilent),
-      );
+      expect((await h.settle()).state, isNot(SharingHealthState.receiveSilent));
     });
   });
 
   group('publishFailing', () {
     test('fires once no relay has kept a publish for two cadences', () async {
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
 
       h.advance(kPublishSilenceThreshold);
       expect(
@@ -285,23 +281,22 @@ void main() {
         'staleness alone would', () async {
       // The fast route: this isolate WATCHED a publish come back with an empty
       // `acceptedBy`. Before this model that verdict ended in a debugPrint.
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
       h.notifier.recordPublishOutcome('010203', acked: false);
 
       h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
       expect(
         h.now.difference(_t0),
         lessThan(kPublishSilenceThreshold),
-        reason: 'the slow route cannot have fired yet — otherwise this test '
+        reason:
+            'the slow route cannot have fired yet — otherwise this test '
             'would pass without the recorded outcome',
       );
       expect(await h.settle(), SharingHealth.publishFailing(_t0));
     });
 
-    test('a publish failing with no stored ack has no provable age',
-        () async {
+    test('a publish failing with no stored ack has no provable age', () async {
       // Relays that never ack, or a collided circle whose health the core
       // answers with no instants: the onset is this process's own.
       final h = _Harness();
@@ -314,22 +309,22 @@ void main() {
       );
     });
 
-    test('one unacked publish inside the confirmation window stays quiet',
-        () async {
-      // A single failed publish is a transient; only a run of them is a fault.
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
-      h.notifier.recordPublishOutcome('010203', acked: false);
+    test(
+      'one unacked publish inside the confirmation window stays quiet',
+      () async {
+        // A single failed publish is a transient; only a run of them is a fault.
+        final h = _Harness()
+          ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
+        h.notifier.recordPublishOutcome('010203', acked: false);
 
-      h.advance(kSharingFaultConfirmationWindow);
-      expect(await h.settle(), SharingHealth.healthy);
-    });
+        h.advance(kSharingFaultConfirmationWindow);
+        expect(await h.settle(), SharingHealth.healthy);
+      },
+    );
 
     test('an ack clears the failure run', () async {
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
       h.notifier.recordPublishOutcome('010203', acked: false);
       h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
 
@@ -346,9 +341,8 @@ void main() {
       // as the persisted ack. Without this reconciliation, a foreground
       // failure recorded before the pause would outlive it and show a banner
       // over a pipeline that had been working the entire time.
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
       h.notifier.recordPublishOutcome('010203', acked: false);
 
       h.advance(const Duration(minutes: 30));
@@ -360,9 +354,8 @@ void main() {
     });
 
     test("another circle's failure does not condemn this one", () async {
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
       h.notifier.recordPublishOutcome('deadbeef', acked: false);
 
       h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
@@ -372,9 +365,8 @@ void main() {
 
   group('receiveSilent', () {
     test('fires once a circle that WAS receiving goes quiet', () async {
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPeerEventAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPeerEventAt: _t0);
 
       h.advance(kReceiveSilenceThreshold);
       expect(
@@ -414,133 +406,141 @@ void main() {
       expect(await h.settle(), SharingHealth.receiveSilent(_t0));
     });
 
-    test('the persisted receipt stamp is the only evidence consulted',
-        () async {
-      // The other direction of the same rule: a stamp written by EITHER
-      // isolate keeps the banner away, with no cached row involved at all.
-      final h = _Harness()
-        ..health.stored = CircleHealthTimestamps(
-          lastPeerEventAt: _t0.add(kReceiveSilenceThreshold),
-        );
+    test(
+      'the persisted receipt stamp is the only evidence consulted',
+      () async {
+        // The other direction of the same rule: a stamp written by EITHER
+        // isolate keeps the banner away, with no cached row involved at all.
+        final h = _Harness()
+          ..health.stored = CircleHealthTimestamps(
+            lastPeerEventAt: _t0.add(kReceiveSilenceThreshold),
+          );
 
-      h.advance(kReceiveSilenceThreshold + const Duration(seconds: 1));
-      expect(await h.settle(), SharingHealth.healthy);
-    });
+        h.advance(kReceiveSilenceThreshold + const Duration(seconds: 1));
+        expect(await h.settle(), SharingHealth.healthy);
+      },
+    );
   });
 
   group('paused — a named cause outranks an inferred one', () {
     // Where no delivery instant is stored, the onset proves no age: those
     // verdicts say so (`ageProvable: false`), and the banner shows none.
-    test('a relay disconnect that persists past the confirmation window',
-        () async {
-      final h = _Harness();
-      await h.settle();
+    test(
+      'a relay disconnect that persists past the confirmation window',
+      () async {
+        final h = _Harness();
+        await h.settle();
 
-      h.container.read(syncStatusProvider.notifier).onStatus(
-        FfiSyncStatusReason.disconnected,
-      );
-      expect(
-        await h.settle(),
-        SharingHealth.healthy,
-        reason: 'a momentary drop is ordinary mobile behaviour',
-      );
+        h.container
+            .read(syncStatusProvider.notifier)
+            .onStatus(FfiSyncStatusReason.disconnected);
+        expect(
+          await h.settle(),
+          SharingHealth.healthy,
+          reason: 'a momentary drop is ordinary mobile behaviour',
+        );
 
-      h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
-      expect(
-        await h.settle(),
-        SharingHealth.paused(
+        h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
+        expect(
+          await h.settle(),
+          SharingHealth.paused(
+            SharingPausedReason.relayDisconnected,
+            _t0,
+            ageProvable: false,
+          ),
+        );
+      },
+    );
+
+    test(
+      'a background pause never becomes a relayDisconnected verdict',
+      () async {
+        // A burst closes its sockets on purpose and the gap to the next burst
+        // can exceed the confirmation window many times over. Background sharing
+        // working exactly as designed must never tell the user it had stopped —
+        // a deliberate, user-visible suppression, so it needs a test that fails
+        // when it goes.
+        final h = _Harness();
+        await h.settle();
+        // A burst pauses only while the app is away.
+        h.foreground.value = false;
+        final status = h.container.read(syncStatusProvider.notifier)
+          ..onStatus(FfiSyncStatusReason.disconnected)
+          // Paused before the window could confirm anything.
+          ..onStatus(FfiSyncStatusReason.paused);
+
+        h.advance(kSharingFaultConfirmationWindow * 10);
+        expect(await h.settle(), SharingHealth.healthy);
+
+        // Anti-vacuity, and the other half of the promise: the next burst opens
+        // and the relay is still gone. The disconnect stamp SURVIVED the pause,
+        // so the outage is dated from when the relay actually went — not from
+        // the un-pause, which would report a long outage as brand new. Time
+        // away confirms nothing, so it is shown once the app has watched it for
+        // one window.
+        status.onStatus(FfiSyncStatusReason.disconnected);
+        expect(
+          await h.settle(),
+          SharingHealth.healthy,
+          reason: 'time away confirms nothing',
+        );
+        h.foreground.value = true;
+        h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
+        expect(
+          await h.settle(),
+          SharingHealth.paused(
+            SharingPausedReason.relayDisconnected,
+            _t0,
+            ageProvable: false,
+          ),
+        );
+      },
+    );
+
+    test(
+      'a pause never clears a fault the user is already being shown',
+      () async {
+        // The banner speaks every stopped → healthy edge as "sharing resumed"
+        // (`sharing_health_banner.dart`), so a verdict that clears itself on a
+        // pause tells a screen-reader user the outage is over. Nothing
+        // recovered: the app stopped looking. One relay of the pool can be down
+        // for hours while the others keep acking publishes, which is exactly the
+        // state that reaches here with the banner already up.
+        final h = _Harness();
+        await h.settle();
+        final status = h.container.read(syncStatusProvider.notifier)
+          ..onStatus(FfiSyncStatusReason.disconnected);
+        h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
+        expect(
+          (await h.settle()).pausedReason,
           SharingPausedReason.relayDisconnected,
-          _t0,
-          ageProvable: false,
-        ),
-      );
-    });
+          reason: 'anti-vacuity: the verdict must be reachable first',
+        );
 
-    test('a background pause never becomes a relayDisconnected verdict',
-        () async {
-      // A burst closes its sockets on purpose and the gap to the next burst
-      // can exceed the confirmation window many times over. Background sharing
-      // working exactly as designed must never tell the user it had stopped —
-      // a deliberate, user-visible suppression, so it needs a test that fails
-      // when it goes.
-      final h = _Harness();
-      await h.settle();
-      // A burst pauses only while the app is away.
-      h.foreground.value = false;
-      final status = h.container.read(syncStatusProvider.notifier)
-        ..onStatus(FfiSyncStatusReason.disconnected)
-        // Paused before the window could confirm anything.
-        ..onStatus(FfiSyncStatusReason.paused);
+        // A burst pauses only while the app is away.
+        h.foreground.value = false;
+        status.onStatus(FfiSyncStatusReason.paused);
+        expect(
+          await h.settle(),
+          SharingHealth.paused(
+            SharingPausedReason.relayDisconnected,
+            _t0,
+            ageProvable: false,
+          ),
+        );
 
-      h.advance(kSharingFaultConfirmationWindow * 10);
-      expect(await h.settle(), SharingHealth.healthy);
-
-      // Anti-vacuity, and the other half of the promise: the next burst opens
-      // and the relay is still gone. The disconnect stamp SURVIVED the pause,
-      // so the outage is dated from when the relay actually went — not from
-      // the un-pause, which would report a long outage as brand new. Time
-      // away confirms nothing, so it is shown once the app has watched it for
-      // one window.
-      status.onStatus(FfiSyncStatusReason.disconnected);
-      expect(
-        await h.settle(),
-        SharingHealth.healthy,
-        reason: 'time away confirms nothing',
-      );
-      h.foreground.value = true;
-      h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
-      expect(
-        await h.settle(),
-        SharingHealth.paused(
-          SharingPausedReason.relayDisconnected,
-          _t0,
-          ageProvable: false,
-        ),
-      );
-    });
-
-    test('a pause never clears a fault the user is already being shown',
-        () async {
-      // The banner speaks every stopped → healthy edge as "sharing resumed"
-      // (`sharing_health_banner.dart`), so a verdict that clears itself on a
-      // pause tells a screen-reader user the outage is over. Nothing
-      // recovered: the app stopped looking. One relay of the pool can be down
-      // for hours while the others keep acking publishes, which is exactly the
-      // state that reaches here with the banner already up.
-      final h = _Harness();
-      await h.settle();
-      final status = h.container.read(syncStatusProvider.notifier)
-        ..onStatus(FfiSyncStatusReason.disconnected);
-      h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
-      expect(
-        (await h.settle()).pausedReason,
-        SharingPausedReason.relayDisconnected,
-        reason: 'anti-vacuity: the verdict must be reachable first',
-      );
-
-      // A burst pauses only while the app is away.
-      h.foreground.value = false;
-      status.onStatus(FfiSyncStatusReason.paused);
-      expect(
-        await h.settle(),
-        SharingHealth.paused(
-          SharingPausedReason.relayDisconnected,
-          _t0,
-          ageProvable: false,
-        ),
-      );
-
-      h.advance(kSharingFaultConfirmationWindow * 10);
-      expect(
-        await h.settle(),
-        SharingHealth.paused(
-          SharingPausedReason.relayDisconnected,
-          _t0,
-          ageProvable: false,
-        ),
-        reason: 'no length of pause is evidence that anything recovered',
-      );
-    });
+        h.advance(kSharingFaultConfirmationWindow * 10);
+        expect(
+          await h.settle(),
+          SharingHealth.paused(
+            SharingPausedReason.relayDisconnected,
+            _t0,
+            ageProvable: false,
+          ),
+          reason: 'no length of pause is evidence that anything recovered',
+        );
+      },
+    );
 
     test('a pause defers evidence rather than discarding it', () async {
       // The freeze must not become a hole: a publish that came back unacked
@@ -608,9 +608,9 @@ void main() {
       // Paused well inside the confirmation window of the instant derived, so
       // the paused-on-screen onset is not what answers.
       h.advance(kPublishSilenceThreshold - const Duration(seconds: 36));
-      h.container.read(syncStatusProvider.notifier).onStatus(
-        FfiSyncStatusReason.paused,
-      );
+      h.container
+          .read(syncStatusProvider.notifier)
+          .onStatus(FfiSyncStatusReason.paused);
       h.advance(const Duration(seconds: 37));
       expect(
         await h.settle(),
@@ -627,9 +627,9 @@ void main() {
       h.foreground.value = false;
       h.advance(const Duration(seconds: 300));
       final reads = h.health.reads;
-      h.container.read(syncStatusProvider.notifier).onStatus(
-        FfiSyncStatusReason.paused,
-      );
+      h.container
+          .read(syncStatusProvider.notifier)
+          .onStatus(FfiSyncStatusReason.paused);
       h.notifier.recordPublishOutcome('010203', acked: false);
       h.advance(kPublishSilenceThreshold * 10);
       expect(
@@ -674,9 +674,9 @@ void main() {
         'screen', () async {
       final h = _Harness();
       await h.settle();
-      h.container.read(syncStatusProvider.notifier).onStatus(
-        FfiSyncStatusReason.paused,
-      );
+      h.container
+          .read(syncStatusProvider.notifier)
+          .onStatus(FfiSyncStatusReason.paused);
       h.advance(kSharingFaultConfirmationWindow ~/ 2);
 
       // Away: the bursts pause the engine by design, and the onset goes.
@@ -713,29 +713,31 @@ void main() {
       expect(await h.settle(), SharingHealth.healthy);
     });
 
-    test('a quarantined circle is reported at once, before any other cause',
-        () async {
-      // Known the moment the circle list is read and never transient, so no
-      // confirmation window applies; and it outranks a named cause, because
-      // repairing that cause cannot help a circle whose state never loaded.
-      final h = _Harness(
-        circle: TestCircleFactory.createCircle(
-          mlsGroupId: const [1, 2, 3],
-          nostrGroupId: const [9, 9],
-          engineState: CircleEngineState.quarantined,
-        ),
-      );
-      h.notifier.recordDeferredSend('010203');
+    test(
+      'a quarantined circle is reported at once, before any other cause',
+      () async {
+        // Known the moment the circle list is read and never transient, so no
+        // confirmation window applies; and it outranks a named cause, because
+        // repairing that cause cannot help a circle whose state never loaded.
+        final h = _Harness(
+          circle: TestCircleFactory.createCircle(
+            mlsGroupId: const [1, 2, 3],
+            nostrGroupId: const [9, 9],
+            engineState: CircleEngineState.quarantined,
+          ),
+        );
+        h.notifier.recordDeferredSend('010203');
 
-      expect(
-        await h.settle(),
-        SharingHealth.paused(
-          SharingPausedReason.circleQuarantined,
-          _t0,
-          ageProvable: false,
-        ),
-      );
-    });
+        expect(
+          await h.settle(),
+          SharingHealth.paused(
+            SharingPausedReason.circleQuarantined,
+            _t0,
+            ageProvable: false,
+          ),
+        );
+      },
+    );
 
     test('a disbanded circle is reported at once, with no age, before any '
         'other cause', () async {
@@ -803,8 +805,8 @@ void main() {
         await container.read(circlesProvider.future);
         await pumpEventQueue();
         // Which circle the verdict is about is held by its own test; the
-    // assertions here are about the verdict itself.
-    return container.read(sharingHealthProvider).about(null);
+        // assertions here are about the verdict itself.
+        return container.read(sharingHealthProvider).about(null);
       }
 
       test('from a disbanded circle to a live one: no "ended" banner over '
@@ -822,7 +824,8 @@ void main() {
         expect(
           await settled(t.container),
           SharingHealth.healthy,
-          reason: 'a live circle shown as ended, with "leave it" as the '
+          reason:
+              'a live circle shown as ended, with "leave it" as the '
               'remedy, until the next tick',
         );
       });
@@ -849,19 +852,21 @@ void main() {
         );
       });
 
-      test('a disbanded circle left (nothing selected) leaves no banner',
-          () async {
-        final t = build(disbanded);
-        expect(
-          (await settled(t.container)).pausedReason,
-          SharingPausedReason.circleDisbanded,
-          reason: 'premise',
-        );
+      test(
+        'a disbanded circle left (nothing selected) leaves no banner',
+        () async {
+          final t = build(disbanded);
+          expect(
+            (await settled(t.container)).pausedReason,
+            SharingPausedReason.circleDisbanded,
+            reason: 'premise',
+          );
 
-        t.container.read(selectedCircleIdProvider.notifier).state = null;
+          t.container.read(selectedCircleIdProvider.notifier).state = null;
 
-        expect(await settled(t.container), SharingHealth.healthy);
-      });
+          expect(await settled(t.container), SharingHealth.healthy);
+        },
+      );
     });
 
     test('the quarantine retry reloads the selected circle and re-reads the '
@@ -983,23 +988,25 @@ void main() {
       );
     });
 
-    test('a lost relay subscription (Unit C) is reported and can be cleared',
-        () async {
-      final h = _Harness();
-      h.notifier.recordRelaySubscriptionLost();
-      h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
-      expect(
-        await h.settle(),
-        SharingHealth.paused(
-          SharingPausedReason.receiveSubscriptionLost,
-          _t0,
-          ageProvable: false,
-        ),
-      );
+    test(
+      'a lost relay subscription (Unit C) is reported and can be cleared',
+      () async {
+        final h = _Harness();
+        h.notifier.recordRelaySubscriptionLost();
+        h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
+        expect(
+          await h.settle(),
+          SharingHealth.paused(
+            SharingPausedReason.receiveSubscriptionLost,
+            _t0,
+            ageProvable: false,
+          ),
+        );
 
-      h.notifier.recordRelaySubscriptionRestored();
-      expect(await h.settle(), SharingHealth.healthy);
-    });
+        h.notifier.recordRelaySubscriptionRestored();
+        expect(await h.settle(), SharingHealth.healthy);
+      },
+    );
 
     test('the reported age is anchored to the last DELIVERY, not the fault '
         'onset', () async {
@@ -1017,11 +1024,9 @@ void main() {
 
       expect(
         await h.settle(),
-        SharingHealth.paused(
-          SharingPausedReason.receiveSubscriptionLost,
-          _t0,
-        ),
-        reason: 'the last proven delivery predates the drop by 30 minutes, so '
+        SharingHealth.paused(SharingPausedReason.receiveSubscriptionLost, _t0),
+        reason:
+            'the last proven delivery predates the drop by 30 minutes, so '
             'it — not the drop — is what the age must be measured from',
       );
     });
@@ -1112,9 +1117,9 @@ void main() {
             lastPeerEventAt: older,
           );
         await h.settle();
-        h.container.read(syncStatusProvider.notifier).onStatus(
-          FfiSyncStatusReason.disconnected,
-        );
+        h.container
+            .read(syncStatusProvider.notifier)
+            .onStatus(FfiSyncStatusReason.disconnected);
         h.advance(kSharingFaultConfirmationWindow + const Duration(seconds: 1));
         expect(
           await h.settle(),
@@ -1145,9 +1150,8 @@ void main() {
     test('a named cause wins over an inferred publish failure', () async {
       // Both are true; the banner must name what it actually knows, because
       // that is what Units A/B/C repair.
-      final h = _Harness()..health.stored = CircleHealthTimestamps(
-        lastPublishAckedAt: _t0,
-      );
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
       h.service.recoveryCause = CircleRecoveryCause.storedInput;
       h.notifier.recordDeferredSend('010203');
 
@@ -1155,7 +1159,8 @@ void main() {
       expect(
         (await h.settle()).state,
         SharingHealthState.paused,
-        reason: 'the inferred publishFailing verdict must not mask the '
+        reason:
+            'the inferred publishFailing verdict must not mask the '
             'engine-reported cause',
       );
     });
@@ -1173,7 +1178,8 @@ void main() {
       expect(
         (await h.settle()).pausedReason,
         SharingPausedReason.removalUnmade,
-        reason: 'publish silence and a lost subscription both stand, and the '
+        reason:
+            'publish silence and a lost subscription both stand, and the '
             "core's cause still wins",
       );
 
@@ -1185,20 +1191,22 @@ void main() {
       );
     });
 
-    test('a failed read of a circle the list reads as halted says halted',
-        () async {
-      final h = _Harness(
-        circle: TestCircleFactory.createCircle(
-          mlsGroupId: const [1, 2, 3],
-          nostrGroupId: const [9, 9],
-          engineState: CircleEngineState.unrecoverable,
-        ),
-      )..service.recoveryError = StateError('store down');
-      expect(
-        (await h.settle()).pausedReason,
-        SharingPausedReason.circleUnrecoverable,
-      );
-    });
+    test(
+      'a failed read of a circle the list reads as halted says halted',
+      () async {
+        final h = _Harness(
+          circle: TestCircleFactory.createCircle(
+            mlsGroupId: const [1, 2, 3],
+            nostrGroupId: const [9, 9],
+            engineState: CircleEngineState.unrecoverable,
+          ),
+        )..service.recoveryError = StateError('store down');
+        expect(
+          (await h.settle()).pausedReason,
+          SharingPausedReason.circleUnrecoverable,
+        );
+      },
+    );
 
     test('durable causes show at once, transient ones after the window, and '
         "a transient one the user's own action made at once", () async {
@@ -1300,7 +1308,8 @@ void main() {
       expect(
         await h.settle(),
         SharingHealth.paused(SharingPausedReason.routingCollision, older),
-        reason: 'a collision stops receiving too: the newer ack must not '
+        reason:
+            'a collision stops receiving too: the newer ack must not '
             'shorten the outage',
       );
     });
@@ -1323,34 +1332,35 @@ void main() {
       }
     });
 
-    test('a removal is read every time, never latched: it outranks an '
-        'inferred fault, and the read after an invitation back clears it',
-        () async {
-      final h = _Harness()
-        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0)
-        ..service.recoveryCause = CircleRecoveryCause.removed;
-      h.notifier.recordPublishOutcome('010203', acked: false);
-      h.advance(kPublishSilenceThreshold + const Duration(seconds: 1));
-      expect(
-        (await h.settle()).pausedReason,
-        SharingPausedReason.circleRemoved,
-        reason: 'a removed circle is said as removed, not as a failing send',
-      );
+    test(
+      'a removal is read every time, never latched: it outranks an '
+      'inferred fault, and the read after an invitation back clears it',
+      () async {
+        final h = _Harness()
+          ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0)
+          ..service.recoveryCause = CircleRecoveryCause.removed;
+        h.notifier.recordPublishOutcome('010203', acked: false);
+        h.advance(kPublishSilenceThreshold + const Duration(seconds: 1));
+        expect(
+          (await h.settle()).pausedReason,
+          SharingPausedReason.circleRemoved,
+          reason: 'a removed circle is said as removed, not as a failing send',
+        );
 
-      h
-        ..service.recoveryCause = null
-        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: h.now);
-      h.notifier.recordPublishOutcome('010203', acked: true);
-      expect(
-        await h.settle(),
-        SharingHealth.healthy,
-        reason: 'invited back, the core reads nothing: no removal may stand',
-      );
-    });
+        h
+          ..service.recoveryCause = null
+          ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: h.now);
+        h.notifier.recordPublishOutcome('010203', acked: true);
+        expect(
+          await h.settle(),
+          SharingHealth.healthy,
+          reason: 'invited back, the core reads nothing: no removal may stand',
+        );
+      },
+    );
 
     test('every verdict names the circle it was derived for', () async {
-      final h = _Harness()
-        ..service.recoveryCause = CircleRecoveryCause.stalled;
+      final h = _Harness()..service.recoveryCause = CircleRecoveryCause.stalled;
       await h.settle();
       expect(
         h.container.read(sharingHealthProvider).circleKey,
@@ -1358,24 +1368,26 @@ void main() {
       );
     });
 
-    test('a burst of refreshes during a read costs at most one more read',
-        () async {
-      final h = _Harness();
-      await h.settle();
-      final before = h.service.recoveryReads.length;
-      h.health.gate = Completer<void>();
-      final first = h.notifier.refresh();
-      await pumpEventQueue();
-      final joined = [for (var i = 0; i < 5; i++) h.notifier.refresh()];
-      h.health.gate = null;
-      h.health.releaseGate();
-      await Future.wait([first, ...joined]);
-      expect(
-        h.service.recoveryReads.length - before,
-        2,
-        reason: 'one read in flight and one after it, not one per publish',
-      );
-    });
+    test(
+      'a burst of refreshes during a read costs at most one more read',
+      () async {
+        final h = _Harness();
+        await h.settle();
+        final before = h.service.recoveryReads.length;
+        h.health.gate = Completer<void>();
+        final first = h.notifier.refresh();
+        await pumpEventQueue();
+        final joined = [for (var i = 0; i < 5; i++) h.notifier.refresh()];
+        h.health.gate = null;
+        h.health.releaseGate();
+        await Future.wait([first, ...joined]);
+        expect(
+          h.service.recoveryReads.length - before,
+          2,
+          reason: 'one read in flight and one after it, not one per publish',
+        );
+      },
+    );
   });
 
   group('a selected circle disbanded in place', () {
@@ -1405,8 +1417,7 @@ void main() {
         ],
       );
       addTearDown(container.dispose);
-      container.read(selectedCircleIdProvider.notifier).state =
-          live.mlsGroupId;
+      container.read(selectedCircleIdProvider.notifier).state = live.mlsGroupId;
       container.listen(sharingHealthProvider, (_, _) {});
       await container.read(circlesProvider.future);
       await pumpEventQueue();
@@ -1472,9 +1483,10 @@ void main() {
         expect(blocked.isStopped, isFalse);
         expect(blocked.isRecovered, isFalse, reason: 'never a recovery');
         expect(
-          shown(health: inferred, clock: skewed)
-              .read(sharingHealthShownProvider)
-              .suppressed,
+          shown(
+            health: inferred,
+            clock: skewed,
+          ).read(sharingHealthShownProvider).suppressed,
           isTrue,
           reason: '$inferred, clock',
         );
@@ -1513,8 +1525,7 @@ void main() {
   });
 
   group('clearing semantics', () {
-    test('an acknowledged publish clears a held send for that circle',
-        () async {
+    test('an acknowledged publish clears a held send for that circle', () async {
       // An ACK is proof nothing held the circle's sends, so a held send clears
       // itself instead of relying on a caller remembering to: the cause the
       // core still reads is dated afresh, and waits out the window again.
@@ -1768,25 +1779,29 @@ void main() {
       expect(await h.settle(), SharingHealth.receiveSilent(_t0));
     });
 
-    test('a fault on screen when the app leaves is not withdrawn behind it',
-        () async {
-      // The visits kept are the newest that make a window; one that is
-      // exactly a window long must not push out the watching that confirmed
-      // the fault, or leaving would read as a recovery.
-      final h = _Harness()
-        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
-      await h.settle();
-      leaveAndReturn(h, const Duration(hours: 1));
-      h.advance(const Duration(seconds: 100));
-      leaveAndReturn(h, const Duration(hours: 1));
-      h.advance(const Duration(seconds: 69));
-      expect(await h.settle(), SharingHealth.publishFailing(_t0));
+    test(
+      'a fault on screen when the app leaves is not withdrawn behind it',
+      () async {
+        // The visits kept are the newest that make a window; one that is
+        // exactly a window long must not push out the watching that confirmed
+        // the fault, or leaving would read as a recovery.
+        final h = _Harness()
+          ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0);
+        await h.settle();
+        leaveAndReturn(h, const Duration(hours: 1));
+        h.advance(const Duration(seconds: 100));
+        leaveAndReturn(h, const Duration(hours: 1));
+        h.advance(const Duration(seconds: 69));
+        expect(await h.settle(), SharingHealth.publishFailing(_t0));
 
-      h.advance(kSharingFaultConfirmationWindow - const Duration(seconds: 69));
-      h.foreground.value = false;
-      h.advance(const Duration(hours: 1));
-      expect(await h.settle(), SharingHealth.publishFailing(_t0));
-    });
+        h.advance(
+          kSharingFaultConfirmationWindow - const Duration(seconds: 69),
+        );
+        h.foreground.value = false;
+        h.advance(const Duration(hours: 1));
+        expect(await h.settle(), SharingHealth.publishFailing(_t0));
+      },
+    );
 
     test('short visits add up: a fault no single visit outlasts is still '
         'shown, and from then on at every return', () async {
@@ -2150,23 +2165,29 @@ void main() {
     // it ever calls `onStateChange`. That is an ordinary Android resume, the
     // E2E lanes run debug builds, and this app already has one recorded
     // incident of a mid-sequence assert taking down startup.
-    testWidgets('survives paused → resumed, the transition that used to assert',
-        (tester) async {
-      final notifier = AppForegroundNotifier();
-      addTearDown(notifier.dispose);
-      expect(notifier.value, isTrue, reason: 'foreground until told otherwise');
+    testWidgets(
+      'survives paused → resumed, the transition that used to assert',
+      (tester) async {
+        final notifier = AppForegroundNotifier();
+        addTearDown(notifier.dispose);
+        expect(
+          notifier.value,
+          isTrue,
+          reason: 'foreground until told otherwise',
+        );
 
-      final binding = WidgetsBinding.instance
-        ..handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      expect(notifier.value, isFalse);
+        final binding = WidgetsBinding.instance
+          ..handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        expect(notifier.value, isFalse);
 
-      // The load-bearing line: under `AppLifecycleListener` this throws
-      // "Invalid state transition from AppLifecycleState.paused to
-      // AppLifecycleState.resumed" and the test fails right here.
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      expect(notifier.value, isTrue);
-      expect(tester.takeException(), isNull);
-    });
+        // The load-bearing line: under `AppLifecycleListener` this throws
+        // "Invalid state transition from AppLifecycleState.paused to
+        // AppLifecycleState.resumed" and the test fails right here.
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(notifier.value, isTrue);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('tracks every other state as not-foreground', (tester) async {
       final notifier = AppForegroundNotifier();
@@ -2229,8 +2250,10 @@ void main() {
     // so a cadence change is a deliberate, visible edit rather than a silent
     // shift in when the user is warned.
     test('each threshold is the stated multiple of the cadence', () {
-      expect(kLocationMessageRetention.inSeconds,
-          kLocationPublishMaxInterval.inSeconds + 2 * kTtlNetworkBufferSeconds);
+      expect(
+        kLocationMessageRetention.inSeconds,
+        kLocationPublishMaxInterval.inSeconds + 2 * kTtlNetworkBufferSeconds,
+      );
       expect(kSharingFaultConfirmationWindow, kLocationPublishMaxInterval);
       expect(kPublishSilenceThreshold, kLocationPublishMaxInterval * 2);
       expect(

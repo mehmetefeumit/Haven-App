@@ -167,11 +167,7 @@ void main() {
       changeDriver: driver,
     ).addMember(mlsGroupId: const [9, 9, 9], memberKeyPackages: _packages());
 
-    expect(
-      driver.members?.map((m) => m.authorNpub),
-      _authors,
-      reason: _reason,
-    );
+    expect(driver.members?.map((m) => m.authorNpub), _authors, reason: _reason);
   });
 
   test("the relay service's create hands the driven create its members and "

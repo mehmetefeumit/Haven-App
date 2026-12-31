@@ -76,8 +76,7 @@ class _FfiShapedRelay extends MockRelayService {
 }
 
 final _testIdentity = Identity(
-  pubkeyHex:
-      'aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234',
+  pubkeyHex: 'aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234',
   npub: 'npub1test',
   createdAt: DateTime(2024),
 );
@@ -192,7 +191,8 @@ void main() {
         expect(
           _timeToNextTick(async, relay),
           lessThan(nominalFloor),
-          reason: 'the account is uninvitable until a publish lands; the loop '
+          reason:
+              'the account is uninvitable until a publish lands; the loop '
               'must not wait out a full nominal interval as if it were fine',
         );
 
@@ -309,7 +309,8 @@ void main() {
         expect(
           _timeToNextTick(async, relay),
           greaterThanOrEqualTo(nominalFloor),
-          reason: 'no relay is configured, so there is nothing to retry — the '
+          reason:
+              'no relay is configured, so there is nothing to retry — the '
               'loop must keep the ordinary cadence and wait for the user',
         );
 
@@ -353,7 +354,8 @@ void main() {
       expect(
         unreachable,
         lessThan(unconfigured),
-        reason: 'if these two ever schedule alike, one of them is being '
+        reason:
+            'if these two ever schedule alike, one of them is being '
             'treated as the other — the collapse this field exists to undo',
       );
     });

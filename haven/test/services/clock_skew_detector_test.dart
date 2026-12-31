@@ -85,22 +85,30 @@ void main() {
   // phrase tables and parse an error-string token.
 
   group('publish signal', () {
-    test("a drive's clock evidence raises the relay signal in its direction",
-        () {
-      for (final (evidence, complaint) in [
-        (DeviceClockComplaintFfi.ahead, DeviceClockComplaint.ahead),
-        (DeviceClockComplaintFfi.behind, DeviceClockComplaint.behind),
-        (DeviceClockComplaintFfi.unspecified, DeviceClockComplaint.unspecified),
-      ]) {
-        final detector = ClockSkewDetector();
-        addTearDown(detector.dispose);
+    test(
+      "a drive's clock evidence raises the relay signal in its direction",
+      () {
+        for (final (evidence, complaint) in [
+          (DeviceClockComplaintFfi.ahead, DeviceClockComplaint.ahead),
+          (DeviceClockComplaintFfi.behind, DeviceClockComplaint.behind),
+          (
+            DeviceClockComplaintFfi.unspecified,
+            DeviceClockComplaint.unspecified,
+          ),
+        ]) {
+          final detector = ClockSkewDetector();
+          addTearDown(detector.dispose);
 
-        detector.recordDriveClockRejection(evidence);
+          detector.recordDriveClockRejection(evidence);
 
-        expect(detector.status.signal, ClockSkewSignal.relayRejectedTimestamp);
-        expect(detector.status.complaint, complaint);
-      }
-    });
+          expect(
+            detector.status.signal,
+            ClockSkewSignal.relayRejectedTimestamp,
+          );
+          expect(detector.status.complaint, complaint);
+        }
+      },
+    );
 
     // Which relays blamed what, and how their answers merge, is classified in
     // Rust now (`relay/clock_skew.rs`
@@ -272,8 +280,7 @@ void main() {
       expect(detector.status.signal, ClockSkewSignal.none);
     });
 
-    test('never counts repeated samples from the SAME peer as two sources',
-        () {
+    test('never counts repeated samples from the SAME peer as two sources', () {
       // Samples are keyed by member id, so one member can never supply two of
       // them. Without this, a single skewed (or malicious) member could
       // corroborate itself just by publishing twice, and would then survive a
@@ -363,8 +370,7 @@ void main() {
     test('does not fire just below the threshold, and does at it', () {
       final clock = _FakeClock();
       final detector = build(clock);
-      final justUnder =
-          kClockSkewAlertThreshold - const Duration(seconds: 1);
+      final justUnder = kClockSkewAlertThreshold - const Duration(seconds: 1);
 
       detector
         ..recordPeerTimestamp(
@@ -416,10 +422,7 @@ void main() {
       final detector = build(clock);
 
       detector
-        ..recordPeerTimestamp(
-          senderPubkey: 'aa' * 32,
-          peerTimestamp: clock.now,
-        )
+        ..recordPeerTimestamp(senderPubkey: 'aa' * 32, peerTimestamp: clock.now)
         ..recordPeerTimestamp(
           senderPubkey: 'bb' * 32,
           peerTimestamp: clock.now.add(const Duration(minutes: 10)),
@@ -471,8 +474,10 @@ void main() {
           peerTimestamp: clock.now,
         );
       }
-      expect(detector.trackedSourceCountForTest,
-          lessThanOrEqualTo(ClockSkewDetector.maxTrackedSources));
+      expect(
+        detector.trackedSourceCountForTest,
+        lessThanOrEqualTo(ClockSkewDetector.maxTrackedSources),
+      );
     });
 
     test('reset forgets every accumulated signal', () {

@@ -275,8 +275,9 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
         callback: backgroundCallback,
         // Resolved in this isolate: the service's own isolate has no
         // localizations (see `appLocalizationsProvider`).
-        notificationText:
-            ref.read(appLocalizationsProvider).fgsNotificationSharing,
+        notificationText: ref
+            .read(appLocalizationsProvider)
+            .fgsNotificationSharing,
       ),
       backgroundSharingEnabled: ref.read(backgroundSharingProvider),
     ),

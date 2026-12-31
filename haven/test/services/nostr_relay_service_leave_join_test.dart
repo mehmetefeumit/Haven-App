@@ -112,39 +112,43 @@ void main() {
     expect(pool.calls, ['resumeLeave']);
   });
 
-  test('a press landing beside a carry-on runs once that carry-on has ended',
-      () async {
-    final carried = carryOn(_a);
-    final pressed = press(_a);
-    await pumpEventQueue();
-    expect(pool.calls, ['resumeLeave'], reason: 'the press ran beside it');
+  test(
+    'a press landing beside a carry-on runs once that carry-on has ended',
+    () async {
+      final carried = carryOn(_a);
+      final pressed = press(_a);
+      await pumpEventQueue();
+      expect(pool.calls, ['resumeLeave'], reason: 'the press ran beside it');
 
-    pool.gates.single.complete(
-      const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving),
-    );
-    await carried;
-    await pumpEventQueue();
-    expect(pool.calls, ['resumeLeave', 'leave']);
+      pool.gates.single.complete(
+        const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving),
+      );
+      await carried;
+      await pumpEventQueue();
+      expect(pool.calls, ['resumeLeave', 'leave']);
 
-    pool.gates.last.complete(_proposed);
-    expect(await pressed, _proposed);
-  });
+      pool.gates.last.complete(_proposed);
+      expect(await pressed, _proposed);
+    },
+  );
 
-  test('another circle is not joined, and a finished leave is asked again',
-      () async {
-    final a = press(_a);
-    final b = press(_b);
-    await pumpEventQueue();
-    expect(pool.calls, ['leave', 'leave']);
-    for (final gate in pool.gates) {
-      gate.complete(_proposed);
-    }
-    await Future.wait([a, b]);
+  test(
+    'another circle is not joined, and a finished leave is asked again',
+    () async {
+      final a = press(_a);
+      final b = press(_b);
+      await pumpEventQueue();
+      expect(pool.calls, ['leave', 'leave']);
+      for (final gate in pool.gates) {
+        gate.complete(_proposed);
+      }
+      await Future.wait([a, b]);
 
-    final again = press(_a);
-    await pumpEventQueue();
-    expect(pool.calls, ['leave', 'leave', 'leave']);
-    pool.gates.last.complete(_proposed);
-    await again;
-  });
+      final again = press(_a);
+      await pumpEventQueue();
+      expect(pool.calls, ['leave', 'leave', 'leave']);
+      pool.gates.last.complete(_proposed);
+      await again;
+    },
+  );
 }

@@ -510,8 +510,10 @@ class BackgroundBurstCoordinator implements BurstSink {
         }).ignore();
       }
       _lane = _newLane(afterStrandedSeal: _strandedSeal != null);
-      debugPrint('[BackgroundBurst] stalled burst superseded: the next burst '
-          'runs on a fresh lane');
+      debugPrint(
+        '[BackgroundBurst] stalled burst superseded: the next burst '
+        'runs on a fresh lane',
+      );
     }
     if (firstReport) {
       // Constant text: no circle, key, relay or count (Rule 15).
@@ -798,8 +800,10 @@ class _BurstLane {
       // stop arriving until the next re-anchor. The ticks are not lost: the
       // foreground publishes them directly, and the resume publishes at once.
       _due.clear();
-      debugPrint('[BackgroundBurst] queued burst dropped: the foreground owns '
-          'the engine');
+      debugPrint(
+        '[BackgroundBurst] queued burst dropped: the foreground owns '
+        'the engine',
+      );
       return;
     }
     if (!_burstEnabled()) {
@@ -836,8 +840,10 @@ class _BurstLane {
         if (receiveWithoutSession != null) {
           if (!await _receivedWithoutSession(receiveWithoutSession)) {
             _due.clear();
-            debugPrint('[BackgroundBurst] receive not completed: nothing '
-                'published');
+            debugPrint(
+              '[BackgroundBurst] receive not completed: nothing '
+              'published',
+            );
             return;
           }
         } else {
@@ -886,8 +892,10 @@ class _BurstLane {
           } on Object catch (e) {
             _openFailures++;
             // Rule 8: the type and a count. The FFI message is remote text.
-            debugPrint('[BackgroundBurst] open failed ($_openFailures in a '
-                'row): ${e.runtimeType}');
+            debugPrint(
+              '[BackgroundBurst] open failed ($_openFailures in a '
+              'row): ${e.runtimeType}',
+            );
           }
           _onOpenOutcome(_openFailures);
         }
@@ -899,8 +907,10 @@ class _BurstLane {
             // burst makes no promise about its epoch. Publish anyway — exactly
             // what the foreground does with a slow REQ, and the alternative is
             // a location gap for a relay problem.
-            debugPrint('[BackgroundBurst] backlog wait timed out — publishing '
-                'at the epoch we have');
+            debugPrint(
+              '[BackgroundBurst] backlog wait timed out — publishing '
+              'at the epoch we have',
+            );
           }
         }
         await _publishPass();
@@ -993,9 +1003,7 @@ class _BurstLane {
       // roster size — as is the bound, which is monotone in it. Either number
       // would put "how many circles this user is in" in the device log every
       // time a burst runs long.
-      debugPrint(
-        '[BackgroundBurst] burst over budget: ${elapsed.inSeconds}s',
-      );
+      debugPrint('[BackgroundBurst] burst over budget: ${elapsed.inSeconds}s');
     }
   }
 
@@ -1018,8 +1026,10 @@ class _BurstLane {
       final dropped = [for (final entry in _pendingCircles()) entry.circle];
       _due.clear();
       _publisher.recordBurstPublishSkipped(dropped);
-      debugPrint('[BackgroundBurst] a superseded burst is still sealing: '
-          'nothing published');
+      debugPrint(
+        '[BackgroundBurst] a superseded burst is still sealing: '
+        'nothing published',
+      );
       return;
     }
     BurstFix? fix;
@@ -1057,9 +1067,7 @@ class _BurstLane {
           // No gap before the burst's FIRST publish — freshness is not spent
           // on a separation nobody can observe — unless a superseded lane's
           // seal may have returned just before it.
-          await Future<void>.delayed(
-            _stagger.sampleGap(totalPublishes: total),
-          );
+          await Future<void>.delayed(_stagger.sampleGap(totalPublishes: total));
         }
         // Consent is re-read immediately before the encrypt, not once per
         // pass: the previous publish and the stagger gap are each seconds
@@ -1208,13 +1216,17 @@ class _BurstLane {
   /// teardown stops before [link].
   bool _handedBack(String link) {
     if (_superseded) {
-      debugPrint('[BackgroundBurst] teardown stopped before the $link: the '
-          'engine belongs to a later burst');
+      debugPrint(
+        '[BackgroundBurst] teardown stopped before the $link: the '
+        'engine belongs to a later burst',
+      );
       return true;
     }
     if (!_foregrounded()) return false;
-    debugPrint('[BackgroundBurst] teardown stopped before the $link: the '
-        'foreground owns the engine now');
+    debugPrint(
+      '[BackgroundBurst] teardown stopped before the $link: the '
+      'foreground owns the engine now',
+    );
     return true;
   }
 
@@ -1255,8 +1267,10 @@ class _BurstLane {
         return;
       }
       if (commitCritical == null) return;
-      debugPrint('[BackgroundBurst] draining driver entries before the pool '
-          'shutdown');
+      debugPrint(
+        '[BackgroundBurst] draining driver entries before the pool '
+        'shutdown',
+      );
       try {
         await commitCritical;
       } on Object catch (e) {

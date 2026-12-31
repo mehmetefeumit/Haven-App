@@ -436,9 +436,7 @@ class LiveEventRouter {
       try {
         onGroupUpdated(moved);
       } on Object catch (e) {
-        debugPrint(
-          '[Subscription] circle refresh failed: ${e.runtimeType}',
-        );
+        debugPrint('[Subscription] circle refresh failed: ${e.runtimeType}');
       }
     }
     return moved;

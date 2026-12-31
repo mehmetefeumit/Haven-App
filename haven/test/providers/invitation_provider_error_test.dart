@@ -364,7 +364,6 @@ class _MockCircleServiceThrowsErrorOnProcess
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock circle service that throws Error on first call, succeeds on second.
@@ -455,7 +454,6 @@ class _MockCircleServiceThrowsOnFirst
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock circle service that throws mixed errors: Exception, Error, then succeeds.
@@ -549,5 +547,4 @@ class _MockCircleServiceMixedErrors
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }

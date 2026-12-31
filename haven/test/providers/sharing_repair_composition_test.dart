@@ -85,8 +85,7 @@ Circle _circle() => Circle(
 );
 
 final _identity = Identity(
-  pubkeyHex:
-      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  pubkeyHex: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   npub: 'npub1test',
   createdAt: DateTime.utc(2026),
 );
@@ -155,8 +154,9 @@ void main() {
     // exactly the situation where the epoch repair might be the thing that
     // helps, so one failure must not cancel the rest of the chain.
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult =
-          const EpochRepairSkipped(SkipReasonFfi.epochUnrecoverable);
+      ..repairCircleEpochResult = const EpochRepairSkipped(
+        SkipReasonFfi.epochUnrecoverable,
+      );
     final container = _container(service: service, throwOnResume: true);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);
@@ -195,8 +195,9 @@ void main() {
     // user loses the outcome they are waiting for AND the raw error lands on
     // the zone handler, which is exactly what Rule 8 forbids.
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult =
-          const EpochRepairSkipped(SkipReasonFfi.epochUnrecoverable);
+      ..repairCircleEpochResult = const EpochRepairSkipped(
+        SkipReasonFfi.epochUnrecoverable,
+      );
     final container = _container(service: service, throwOnRefresh: true);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);

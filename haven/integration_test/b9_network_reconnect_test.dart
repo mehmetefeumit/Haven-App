@@ -225,10 +225,7 @@ import 'package:haven/src/providers/service_providers.dart'
         relayServiceProvider,
         subscriptionServiceProvider;
 import 'package:haven/src/rust/api.dart'
-    show
-        LocationPublishFfi,
-        MemberKeyPackageFfi,
-        RelayManagerFfi;
+    show LocationPublishFfi, MemberKeyPackageFfi, RelayManagerFfi;
 import 'package:haven/src/services/circle_change_driver.dart'
     show CircleChangeDriver;
 import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
@@ -712,7 +709,8 @@ void main() {
       expect(
         aliceIdentity,
         isNotNull,
-        reason: 'identityProvider resolved to null after '
+        reason:
+            'identityProvider resolved to null after '
             'preSeedIdentityAndSkipOnboarding — MapShell gates its whole '
             'startup (including _startLiveSync) on it, so there would be no '
             'receive plane to disconnect.',
@@ -796,8 +794,10 @@ void main() {
       // scoped to the selection and would otherwise never observe Bob at all.
       container.invalidate(circlesProvider);
       await container.read(circlesProvider.future);
-      container.read(selectedCircleIdProvider.notifier).state =
-          creation.circle.mlsGroupId.toList();
+      container.read(selectedCircleIdProvider.notifier).state = creation
+          .circle
+          .mlsGroupId
+          .toList();
 
       // Give the debounced LiveSyncResubscriber time to re-anchor the engine
       // onto the new circle's `#h` before the baseline publish.
@@ -849,27 +849,25 @@ void main() {
 
       var bobBaselineOk = false;
       var carolBaselineOk = false;
-      await _pumpUntilAsync(
-        tester,
-        () async {
-          bobBaselineOk = bobBaselineOk ||
-              _hasCoords(
-                container,
-                senderPubkeyHex: bob.pubkeyHex,
-                latitude: bobFakeLatitude,
-                longitude: bobFakeLongitude,
-              );
-          carolBaselineOk = carolBaselineOk ||
-              _hasCoords(
-                container,
-                senderPubkeyHex: carol.pubkeyHex,
-                latitude: carolFakeLatitude,
-                longitude: carolFakeLongitude,
-              );
-          return bobBaselineOk && carolBaselineOk;
-        },
-        timeout: _baselineReceiveTimeout,
-      );
+      await _pumpUntilAsync(tester, () async {
+        bobBaselineOk =
+            bobBaselineOk ||
+            _hasCoords(
+              container,
+              senderPubkeyHex: bob.pubkeyHex,
+              latitude: bobFakeLatitude,
+              longitude: bobFakeLongitude,
+            );
+        carolBaselineOk =
+            carolBaselineOk ||
+            _hasCoords(
+              container,
+              senderPubkeyHex: carol.pubkeyHex,
+              latitude: carolFakeLatitude,
+              longitude: carolFakeLongitude,
+            );
+        return bobBaselineOk && carolBaselineOk;
+      }, timeout: _baselineReceiveTimeout);
       if (bobBaselineOk && carolBaselineOk) {
         debugPrint(
           '$kBaselineReceivedMarker '
@@ -1254,8 +1252,8 @@ void main() {
         // and prove nothing about waking a pool that went idle).
         try {
           // The production driver: seal, then its one send.
-          final driver = container.read(relayServiceProvider)
-              as CircleChangeDriver;
+          final driver =
+              container.read(relayServiceProvider) as CircleChangeDriver;
           final seal = await driver.sealLocation(
             circle: manager,
             mlsGroupId: creation.circle.mlsGroupId,

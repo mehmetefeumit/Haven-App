@@ -383,10 +383,7 @@ void _recordPublishOutcome(Ref ref, Circle circle, {required bool acked}) {
   try {
     ref
         .read(sharingHealthProvider.notifier)
-        .recordPublishOutcome(
-          sharingCircleKey(circle),
-          acked: acked,
-        );
+        .recordPublishOutcome(sharingCircleKey(circle), acked: acked);
   } on Object catch (e) {
     debugPrint('[LocationPublish] health record failed: ${e.runtimeType}');
   }

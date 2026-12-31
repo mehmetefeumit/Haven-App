@@ -410,8 +410,7 @@ class ClockSkewDetector {
     // `corroboratingSources == 1` and renders a hedged title and body that
     // name neither a culprit nor a loss. Anything that raises this signal on
     // one source without that branch is a user-visible false claim.
-    final soleSource =
-        liveSources == 1 && corroborating.length == 1;
+    final soleSource = liveSources == 1 && corroborating.length == 1;
     if (!soleSource && corroborating.length < minCorroboratingSources) {
       return ClockSkewStatus.healthy;
     }
