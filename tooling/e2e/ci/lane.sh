@@ -104,7 +104,7 @@ readonly EMULATOR_OPTIONS_BASE="-no-snapshot-save -no-window -gpu swiftshader_in
 readonly STEP_CAP_OVER_DEADLINE=10
 # The sum of every capped step of the lane workflow but the drive; the
 # self-test re-adds them from the workflow text, so the two cannot drift.
-readonly TEMPLATE_FIXED_CAPS=69
+readonly TEMPLATE_FIXED_CAPS=73
 readonly BUILD_INFO_SCHEMA=1
 # What android-build.yml's Build step is capped at (the self-test ties the two)
 # and what a shard can take of it: one cold build (the longest of 15 in runs

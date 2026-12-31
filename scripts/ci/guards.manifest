@@ -95,3 +95,5 @@ retired scripts/ci/check_migrating_lanes_frozen.sh no old lane workflow is left 
 retired scripts/ci/check_migrating_lanes_frozen.sh:self-test retired with its check, 2026-12-29
 retired scripts/ci/check_ios_build_matches_old_jobs.sh the build-check.yml and cross-check.yml jobs it held ios-build.yml to are deleted, 2026-12-29
 retired scripts/ci/check_ios_build_matches_old_jobs.sh:self-test retired with its check, 2026-12-29
+retired scripts/ci/check_dalek_avx512_unreachable.sh it held the ground of the RUSTSEC-2026-0620 ignore, which went when curve25519-dalek 4.1.4 fixed it, 2026-12-30
+retired scripts/ci/check_dalek_avx512_unreachable.sh:self-test retired with its check, 2026-12-30

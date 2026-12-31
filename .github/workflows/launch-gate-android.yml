@@ -88,11 +88,11 @@ jobs:
     # step below passes no HAVEN_LIVE_SYNC define on purpose.
     #
     # No emulator here. The cap clears the sum of the step caps: upgrade
-    # sources 5 + Fetch 7 and Install 2 this run's Gradle dependencies + Setup
-    # Flutter 15 + build 40 + verify 5 + prepare 5 + upload 5 = 84, plus the
+    # sources 5 + Fetch 11 and Install 2 this run's Gradle dependencies + Setup
+    # Flutter 15 + build 40 + verify 5 + prepare 5 + upload 5 = 88, plus the
     # uncapped setup (free disk, Java, Rust, cargo cache, pub get, the
-    # candidate download), rounded to 90.
-    timeout-minutes: 90
+    # candidate download), rounded to 94.
+    timeout-minutes: 94
     outputs:
       has_baseline: ${{ steps.sources.outputs.has_baseline }}
     env:
@@ -168,7 +168,7 @@ jobs:
       # here (scripts/ci/check_gradle_build_hardened.sh).
       - name: Fetch this run's Gradle dependencies
         if: env.MODE == 'build'
-        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        timeout-minutes: 11  # sized in android-gradle-deps.yml
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gradle-deps
@@ -296,17 +296,17 @@ jobs:
     runs-on: ubuntu-latest
     # The job cap is the sum of every step cap this job can run, plus its
     # uncapped work (check_e2e_step_timeout_ordering.sh C6):
-    #   scanner 10 + candidate download 5 + SDK 11 + emulator 114 +
+    #   scanner 10 + candidate download 5 + SDK 11 + emulator 116 +
     #   egress report 5 + guard teardown 5 + dex check 5 + no Google
-    #   services 5 + manifest initializers 5 + scan 5 + upload 5          = 175
-    #   + uncapped 2.5                                                = 177.5 -> 178
+    #   services 5 + manifest initializers 5 + scan 5 + upload 5          = 177
+    #   + uncapped 2.5                                                = 179.5 -> 180
     # The uncapped figure is the one measured on the single job this one was
     # split from (its build half is the candidate job now, so it overstates):
     # release-build's Android job, 2.3 min outside its capped build step (run
     # 43585389047), and the incident repro's emulator job, 0.2 min outside its
     # emulator step (run 43589953220). Re-measure from this job's runs.
     # job-uncapped-minutes: 2.5 (2 runs of the jobs this one joins, worst 43585389047)
-    timeout-minutes: 178
+    timeout-minutes: 180
     env:
       # The runner gates its summaries through the identifier scanner, sealing
       # the display name the app generated (logscan-gate.sh, host profile).
@@ -373,8 +373,8 @@ jobs:
 
       # The legs, under the egress guard (installed inside the script, after the
       # action's own SDK work and boot) and an attributable inner deadline:
-      # 104m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
-      # constants and photo-picker-lib.sh's (`--explain` prints it: 6239 s with
+      # 106m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
+      # constants and photo-picker-lib.sh's (`--explain` prints it: 6329 s with
       # the 180 s allowance; the two photo trips at their bounds are 880 s of
       # it, background sharing and the Identity page 470 s, the second cold
       # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
@@ -382,7 +382,7 @@ jobs:
       # teardown), as `lane.sh plan` derives a lane's.
       - name: Run the launch gate on the emulator
         id: gate
-        timeout-minutes: 114
+        timeout-minutes: 116
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
@@ -396,7 +396,7 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-34-aosp" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
+          script: bash tooling/e2e/ci/run-with-deadline.sh 106m "launch-gate-android api-34-aosp" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
 
       - name: Report egress observations
         if: always()
@@ -481,16 +481,16 @@ jobs:
     runs-on: ubuntu-latest
     # The job cap is the sum of every step cap this job can run, plus its
     # uncapped work (check_e2e_step_timeout_ordering.sh C6):
-    #   scanner 10 + candidate download 5 + SDK 11 + emulator 114 +
-    #   egress report 5 + guard teardown 5 + scan 5 + upload 5          = 160
-    #   + uncapped 2.5                                                = 162.5 -> 163
+    #   scanner 10 + candidate download 5 + SDK 11 + emulator 116 +
+    #   egress report 5 + guard teardown 5 + scan 5 + upload 5          = 162
+    #   + uncapped 2.5                                                = 164.5 -> 165
     # The uncapped figure is the one measured on the single job this one was
     # split from (its build half is the candidate job now, so it overstates):
     # release-build's Android job, 2.3 min outside its capped build step (run
     # 43585389047), and the incident repro's emulator job, 0.2 min outside its
     # emulator step (run 43589953220). Re-measure from this job's runs.
     # job-uncapped-minutes: 2.5 (2 runs of the jobs this one joins, worst 43585389047)
-    timeout-minutes: 163
+    timeout-minutes: 165
     env:
       # The runner gates its summaries through the identifier scanner, sealing
       # the display name the app generated (logscan-gate.sh, host profile).
@@ -554,8 +554,8 @@ jobs:
 
       # The legs, under the egress guard (installed inside the script, after the
       # action's own SDK work and boot) and an attributable inner deadline:
-      # 104m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
-      # constants and photo-picker-lib.sh's (`--explain` prints it: 6239 s with
+      # 106m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
+      # constants and photo-picker-lib.sh's (`--explain` prints it: 6329 s with
       # the 180 s allowance; the two photo trips at their bounds are 880 s of
       # it, background sharing and the Identity page 470 s, the second cold
       # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
@@ -563,7 +563,7 @@ jobs:
       # teardown), as `lane.sh plan` derives a lane's.
       - name: Run the launch gate on the emulator
         id: gate
-        timeout-minutes: 114
+        timeout-minutes: 116
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35
@@ -577,7 +577,7 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-35" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
+          script: bash tooling/e2e/ci/run-with-deadline.sh 106m "launch-gate-android api-35" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
 
       - name: Report egress observations
         if: always()

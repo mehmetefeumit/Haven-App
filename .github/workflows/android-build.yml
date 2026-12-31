@@ -30,10 +30,10 @@ jobs:
   build:
     name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    # Fetch 7 and Install 2 the Gradle set + Build 30 + Upload 10 = 49, + 3.1
+    # Fetch 11 and Install 2 the Gradle set + Build 30 + Upload 10 = 53, + 3.1
     # for what no step cap bounds (the clock-skew lane's measured value, 1.6 of
-    # it Free disk space) -> 53.
-    timeout-minutes: 53
+    # it Free disk space) -> 57.
+    timeout-minutes: 57
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +73,7 @@ jobs:
       # was resolved with. Not `continue-on-error`: a build without its set
       # cannot run, and says so here (scripts/ci/check_gradle_build_hardened.sh).
       - name: Fetch this run's Gradle dependencies
-        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        timeout-minutes: 11  # sized in android-gradle-deps.yml
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gradle-deps

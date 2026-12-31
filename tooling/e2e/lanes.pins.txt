@@ -9,49 +9,49 @@
 # row's blocks of one kind add up; `none` is written where a row does nothing.
 
 [clock-skew caps]
-drive step 41 min, job 114 min
+drive step 42 min, job 119 min
 
 [fgs-publish,kp-rotation caps]
-drive step 42 min, job 114 min
+drive step 43 min, job 119 min
 
 [real-gps caps]
-drive step 36 min, job 108 min
+drive step 37 min, job 113 min
 
 [permission-revocation caps]
-drive step 57 min, job 131 min
+drive step 58 min, job 136 min
 
 [network-reconnect caps]
-drive step 38 min, job 110 min
+drive step 38 min, job 114 min
 
 [location-provider-toggle caps]
-drive step 40 min, job 114 min
+drive step 40 min, job 118 min
 
 [background-catchup caps]
-drive step 40 min, job 113 min
+drive step 40 min, job 117 min
 
 [resume caps]
-drive step 146 min, job 219 min
+drive step 147 min, job 224 min
 
 [resume-stop caps]
-drive step 161 min, job 234 min
+drive step 162 min, job 239 min
 
 [integration caps]
-drive step 35 min, job 108 min
+drive step 35 min, job 112 min
 
 [relay-management caps]
-drive step 44 min, job 118 min
+drive step 44 min, job 122 min
 
 [core-poll caps]
-drive step 48 min, job 130 min
+drive step 49 min, job 135 min
 
 [core-live caps]
-drive step 64 min, job 146 min
+drive step 65 min, job 151 min
 
 [profile-android caps]
-drive step 45 min, job 127 min
+drive step 46 min, job 132 min
 
 [profile-android-ui caps]
-drive step 60 min, job 143 min
+drive step 60 min, job 147 min
 
 [clock-skew uncapped]
 3.1 (33 runs, worst 31507917222)
@@ -193,19 +193,19 @@ target: google_apis
 
 [clock-skew emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
-script: bash tooling/e2e/ci/run-with-deadline.sh 31m "clock-skew drive" -- bash tooling/e2e/ci/run-b8-clock-skew.sh /tmp/integration-apks/b8_clock_skew_test.apk integration_test/b8_clock_skew_test.dart
+script: bash tooling/e2e/ci/run-with-deadline.sh 32m "clock-skew drive" -- bash tooling/e2e/ci/run-b8-clock-skew.sh /tmp/integration-apks/b8_clock_skew_test.apk integration_test/b8_clock_skew_test.dart
 
 [fgs-publish emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
-script: bash tooling/e2e/ci/run-with-deadline.sh 32m "fgs-publish drive" -- bash tooling/e2e/ci/run-b1-fgs-publish.sh /tmp/integration-apks/b1_fgs_live_foreground_test.apk integration_test/b1_fgs_live_foreground_test.dart
+script: bash tooling/e2e/ci/run-with-deadline.sh 33m "fgs-publish drive" -- bash tooling/e2e/ci/run-b1-fgs-publish.sh /tmp/integration-apks/b1_fgs_live_foreground_test.apk integration_test/b1_fgs_live_foreground_test.dart
 
 [real-gps emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
-script: bash tooling/e2e/ci/run-with-deadline.sh 26m "real-gps drive" -- bash tooling/e2e/ci/run-b3-real-gps.sh /tmp/integration-apks/b3_real_gps_test.apk integration_test/b3_real_gps_test.dart
+script: bash tooling/e2e/ci/run-with-deadline.sh 27m "real-gps drive" -- bash tooling/e2e/ci/run-b3-real-gps.sh /tmp/integration-apks/b3_real_gps_test.apk integration_test/b3_real_gps_test.dart
 
 [permission-revocation emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
-script: bash tooling/e2e/ci/run-with-deadline.sh 47m "permission-revocation drive" -- bash tooling/e2e/ci/run-b5-permission-revocation.sh /tmp/integration-apks/b5_permission_revocation_test.apk integration_test/b5_permission_revocation_test.dart
+script: bash tooling/e2e/ci/run-with-deadline.sh 48m "permission-revocation drive" -- bash tooling/e2e/ci/run-b5-permission-revocation.sh /tmp/integration-apks/b5_permission_revocation_test.apk integration_test/b5_permission_revocation_test.dart
 
 [network-reconnect emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
@@ -213,7 +213,7 @@ script: bash tooling/e2e/ci/run-with-deadline.sh 28m "network-reconnect drive" -
 
 [kp-rotation emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
-script: bash tooling/e2e/ci/run-with-deadline.sh 32m "kp-rotation drive" -- bash tooling/e2e/ci/run-kp-rotation.sh /tmp/integration-apks/kp_rotation_wire_test.apk integration_test/kp_rotation_wire_test.dart
+script: bash tooling/e2e/ci/run-with-deadline.sh 33m "kp-rotation drive" -- bash tooling/e2e/ci/run-kp-rotation.sh /tmp/integration-apks/kp_rotation_wire_test.apk integration_test/kp_rotation_wire_test.dart
 
 [location-provider-toggle emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144
@@ -225,11 +225,11 @@ script: bash tooling/e2e/ci/run-with-deadline.sh 30m "background-catchup drive" 
 
 [resume emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-script: bash tooling/e2e/ci/run-with-deadline.sh 136m "resume drive" -- bash tooling/e2e/ci/run-android-resume.sh /tmp/integration-apks/android_resume_setup_test.apk
+script: bash tooling/e2e/ci/run-with-deadline.sh 137m "resume drive" -- bash tooling/e2e/ci/run-android-resume.sh /tmp/integration-apks/android_resume_setup_test.apk
 
 [resume-stop emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-script: bash tooling/e2e/ci/run-with-deadline.sh 151m "resume-stop drive" -- bash tooling/e2e/ci/run-android-resume-stop.sh /tmp/integration-apks/android_resume_setup_test.apk
+script: bash tooling/e2e/ci/run-with-deadline.sh 152m "resume-stop drive" -- bash tooling/e2e/ci/run-android-resume-stop.sh /tmp/integration-apks/android_resume_setup_test.apk
 
 [integration emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
@@ -241,15 +241,15 @@ script: bash tooling/e2e/ci/run-with-deadline.sh 34m "relay-management drive" --
 
 [core-poll emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-script: bash tooling/e2e/ci/run-with-deadline.sh 38m "core-poll drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart=/tmp/integration-apks/e2e_combined.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
+script: bash tooling/e2e/ci/run-with-deadline.sh 39m "core-poll drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart=/tmp/integration-apks/e2e_combined.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
 
 [core-live emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-script: bash tooling/e2e/ci/run-with-deadline.sh 54m "core-live drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart=/tmp/integration-apks/e2e_combined.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
+script: bash tooling/e2e/ci/run-with-deadline.sh 55m "core-live drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart=/tmp/integration-apks/e2e_combined.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
 
 [profile-android emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-script: bash tooling/e2e/ci/run-with-deadline.sh 35m "profile-android drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_profile_sharing.dart=/tmp/integration-apks/e2e_profile_sharing.apk'
+script: bash tooling/e2e/ci/run-with-deadline.sh 36m "profile-android drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_profile_sharing.dart=/tmp/integration-apks/e2e_profile_sharing.apk'
 
 [profile-android-ui emulator]
 emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
