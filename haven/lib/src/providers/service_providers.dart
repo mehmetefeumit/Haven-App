@@ -27,6 +27,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/services/background_location_task.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/background_sends_permission.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/change_notices.dart';
@@ -312,11 +313,19 @@ final Provider<RelayService> relayServiceProvider = Provider<RelayService>((
       }
       return circleService.getCircleManagerFfi();
     },
-    onClockRejected: (complaint) => ref
+    onClockRejected: (send, complaint) => ref
         .read(clockSkewDetectorProvider)
-        .recordDriveClockRejection(complaint),
-    onRelayAccepted: () =>
-        ref.read(clockSkewDetectorProvider).recordDriveAccepted(),
+        .recordRelayRejection(send, complaint),
+    onRelayAccepted: (send) =>
+        ref.read(clockSkewDetectorProvider).recordRelayAccepted(send),
+  );
+});
+
+/// What a background call of this isolate may send, read for each call.
+final backgroundSendsGateProvider = Provider<BackgroundSendsGate>((ref) {
+  return BackgroundSendsGate(
+    latch: ref.watch(relayServiceProvider),
+    permission: ref.watch(backgroundSendsPermissionProvider),
   );
 });
 
@@ -703,7 +712,7 @@ final liveEventRouterProvider = Provider<LiveEventRouter>((ref) {
     onClockRejected: (complaint) => _safeInvalidate(
       () => ref
           .read(clockSkewDetectorProvider)
-          .recordDriveClockRejection(complaint),
+          .recordRelayRejection(ClockedSend.change, complaint),
       'clockSkew',
     ),
   );
@@ -754,6 +763,7 @@ final subscriptionServiceProvider = Provider<SubscriptionService>((ref) {
 final catchupServiceProvider = Provider<CatchupService>((ref) {
   return CatchupService(
     relayService: ref.read(relayServiceProvider),
+    gate: ref.read(backgroundSendsGateProvider),
     circleManagerFactory: () async {
       final circleService = ref.read(circleServiceProvider);
       if (circleService is! NostrCircleService) {
@@ -789,8 +799,8 @@ final maintenanceServiceProvider = Provider<MaintenanceService>((ref) {
     },
     // Resolved per tick (not at construction): if `identityNotifierProvider`
     // is disposed by a concurrent logout when a tick fires, this `ref.read`
-    // may throw — that is caught by `MaintenanceService._withSecret`, which
-    // fails closed (returns an empty outcome, no publish).
+    // may throw — that is caught by `MaintenanceService.maintainRelayList`,
+    // which fails closed (no publish).
     identitySecretBytes: () =>
         ref.read(identityNotifierProvider.notifier).getSecretBytes(),
     onReplayed: (replayed) {

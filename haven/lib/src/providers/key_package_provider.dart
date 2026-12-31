@@ -78,9 +78,15 @@ final keyPackagePublisherProvider =
       );
       if (!superseded) reachability.recordRelayLists(relayListResult);
 
-      final kpOutcome = await maintenanceService.maintainKeyPackage();
+      final kpOutcome = await maintenanceService.maintainKeyPackage(
+        foreground: appIsResumed(),
+      );
       debugPrint('[KeyPackage] maintain tick: $kpOutcome');
-      if (!superseded) reachability.recordKeyPackage(kpOutcome);
+      // One the user left behind found nothing; the scheduler's tick is due.
+      if (!superseded &&
+          kpOutcome is! KeyPackageMaintenanceAwaitingForeground) {
+        reachability.recordKeyPackage(kpOutcome);
+      }
 
       return kpOutcome;
     });

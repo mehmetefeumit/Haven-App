@@ -173,6 +173,10 @@ enum SharingPausedReason {
   /// This device cannot read its peers' updates.
   stalled,
 
+  /// Every relay of the circle takes messages only from a device that signs
+  /// in to it, which Haven does not do.
+  relaysRequireAuth,
+
   /// A removal the user asked for was dropped unmade; its notice says so.
   removalUnmade,
 
@@ -211,6 +215,8 @@ SharingPausedReason pausedReasonOf(
   CircleRecoveryCause.routingCollision => SharingPausedReason.routingCollision,
   CircleRecoveryCause.leaving => SharingPausedReason.leaving,
   CircleRecoveryCause.stalled => SharingPausedReason.stalled,
+  CircleRecoveryCause.relaysRequireAuth =>
+    SharingPausedReason.relaysRequireAuth,
   CircleRecoveryCause.removalUnmade => SharingPausedReason.removalUnmade,
   CircleRecoveryCause.departureDue => SharingPausedReason.departureDue,
   CircleRecoveryCause.awaitsForeground => SharingPausedReason.awaitsForeground,
@@ -233,6 +239,7 @@ bool isDurablePausedReason(SharingPausedReason reason) => switch (reason) {
   SharingPausedReason.routingUnchecked ||
   SharingPausedReason.leaving ||
   SharingPausedReason.stalled ||
+  SharingPausedReason.relaysRequireAuth ||
   SharingPausedReason.removalUnmade ||
   SharingPausedReason.removalUnmadeUntold => true,
   SharingPausedReason.departureDue ||
@@ -1133,6 +1140,7 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
         ? null
         : (acked.isBefore(peer) ? acked : peer);
     return switch (reason) {
+      SharingPausedReason.relaysRequireAuth ||
       SharingPausedReason.removalUnmade ||
       SharingPausedReason.removalUnmadeUntold ||
       SharingPausedReason.departureDue ||
@@ -1339,17 +1347,9 @@ Future<EpochRepairResult?> repairSelectedCircleEpoch(Ref ref) async {
   final selfPubkey = ref.read(identityProvider).valueOrNull?.pubkeyHex;
   if (circle == null || selfPubkey == null) return null;
   try {
-    final result = await ref
+    return await ref
         .read(circleServiceProvider)
         .repairCircleEpoch(circle, selfPubkeyHex: selfPubkey);
-    // Awaiting its relays shows as every change awaiting them does, at once:
-    // the user's own action made the hold.
-    if (result is EpochRepairAwaitingRelays) {
-      ref
-          .read(sharingHealthProvider.notifier)
-          .recordDeferredSend(sharingCircleKey(circle), byUser: true);
-    }
-    return result;
   } on Object catch (e) {
     // Rule 8 again: a failed epoch repair must not put engine text on screen,
     // and must not mask the other legs' work.

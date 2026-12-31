@@ -179,8 +179,8 @@ final locationPublishJitterSamplerProvider =
               )
               .toInt();
         } on Object catch (_) {
-          // Fall back to the nominal interval on any FFI error — location sharing
-          // must stay live rather than silently halting.
+          // Fall back to the nominal interval on any FFI error — location
+          // sharing must stay live rather than silently halting.
           return nominalSecs;
         }
       };
@@ -602,15 +602,22 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     Circle circle,
     int generation, {
     required BurstFix fix,
+    BigInt? sendsEpoch,
   }) async {
-    if (!_isCurrent(generation) || !_active) return;
     try {
+      // The latch's token before the check, so an end of the background's
+      // sends landing after it stops this one. Named whatever the lifecycle
+      // reads: a tick can fire while the app is on screen and not resumed.
+      final epoch =
+          sendsEpoch ?? await ref.read(backgroundSendsGateProvider).readEpoch();
+      if (!_isCurrent(generation) || !_active) return;
       final service = ref.read(locationSharingServiceProvider);
       final outcome = await service.publishLocation(
         mlsGroupId: circle.mlsGroupId,
         nostrGroupId: circle.nostrGroupId,
         latitude: fix.latitude,
         longitude: fix.longitude,
+        sendsEpoch: epoch,
       );
       switch (outcome) {
         // A send no relay took delivered nothing: recorded, so the
@@ -623,8 +630,8 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
         case LocationPublishDeferred():
           debugPrint('[LocationPublishScheduler] send held by the core');
           _recordDeferredSend(circle);
-        // Another send of the same location is under way: nothing to say.
-        case LocationPublishInFlight():
+        // Ended with the background's sends: no fault, and nothing to retry.
+        case LocationPublishStopped():
           break;
       }
     } on Object catch (e) {
@@ -760,8 +767,11 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
   }
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) =>
-      _publishCircle(circle, _generation, fix: fix);
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) => _publishCircle(circle, _generation, fix: fix, sendsEpoch: sendsEpoch);
 
   // --- Test seams (mirror MaintenanceSchedulerNotifier) --------------------
 

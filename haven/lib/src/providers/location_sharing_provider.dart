@@ -268,6 +268,7 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
   final service = ref.read(locationSharingServiceProvider);
   final circleService = ref.read(circleServiceProvider);
   final locationService = ref.read(locationServiceProvider);
+  final gate = ref.read(backgroundSendsGateProvider);
 
   try {
     final position = await locationService.getCurrentLocation();
@@ -307,6 +308,9 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
       if (gaps[i] > Duration.zero) {
         await Future<void>.delayed(gaps[i]);
       }
+      // The latch's token before the check, so an end of the background's
+      // sends landing after it stops this one.
+      final sendsEpoch = await gate.readEpoch();
       if (superseded) {
         debugPrint(
           '[LocationPublish] Burst superseded — stopping after '
@@ -326,6 +330,7 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
           nostrGroupId: circle.nostrGroupId,
           latitude: position.latitude,
           longitude: position.longitude,
+          sendsEpoch: sendsEpoch,
         );
         // Switched, not cast: a variant added later must be a COMPILE error
         // here, not a runtime one on the publish path.
@@ -339,7 +344,8 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
             // NOT counted as published: `published` is what this burst
             // reports as delivered, and a held send delivered nothing.
             continue;
-          case LocationPublishInFlight():
+          case LocationPublishStopped():
+            // Ended with the background's sends: no fault, nothing to retry.
             continue;
           case LocationPublishSent(acked: final a):
             acked = a;

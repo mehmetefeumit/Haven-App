@@ -29,7 +29,8 @@ enum OwnReachability {
 
   /// Proven: a relay was reached and what an inviter needs is not served —
   /// no relay accepted the publish, the package is gone, or the only package
-  /// out there is one this device cannot open (an adopted slot).
+  /// out there is one this device cannot open (an adopted slot). Or a relay
+  /// refuses this account's lists or package over the device's clock.
   notReady,
 
   /// A category has no relay to publish to.
@@ -60,11 +61,18 @@ class OwnReachabilityState {
   /// The latest relay-list tick (kind 10002 and kind 10050), if one has
   /// reported.
   final RelayListMaintenanceResult? relayLists;
+
+  /// Whether a relay refused this account's lists or package over the
+  /// device's clock, and none took them.
+  bool get clockRefused =>
+      keyPackage?.clockRejected != null || relayLists?.clockRejected != null;
 }
 
 /// What [keyPackage] and [relayLists] prove about inviting this account.
 ///
 /// The states that wait on the user come first: a Retry cannot change them.
+/// Then a relay's complaint about this device's clock, whatever is still
+/// served: until the clock is right nothing newer is taken.
 @visibleForTesting
 OwnReachability reachabilityOf(
   KeyPackageMaintenanceOutcome? keyPackage,
@@ -87,6 +95,9 @@ OwnReachability reachabilityOf(
         (c) => c.action == RelayListMaintenanceAction.nothingConfigured,
       )) {
     return OwnReachability.noRelaysConfigured;
+  }
+  if (keyPackage.clockRejected != null || relayLists.clockRejected != null) {
+    return OwnReachability.notReady;
   }
   final packageServed =
       keyPackage is! KeyPackageMaintenanceFailed && keyPackage.publishedCurrent;
@@ -114,6 +125,7 @@ bool _packageProvenMissing(KeyPackageMaintenanceOutcome o) => switch (o) {
   KeyPackageMaintenanceFailed(:final kind) => switch (kind) {
     // A publish goes only to relays that answered the probe.
     KeyPackageFailureKind.publishNotAcked ||
+    KeyPackageFailureKind.missingOnRelays ||
     KeyPackageFailureKind.initKeyPurgedUnreplaced => true,
     KeyPackageFailureKind.noRelayResponded ||
     KeyPackageFailureKind.tickErrored ||
@@ -121,6 +133,7 @@ bool _packageProvenMissing(KeyPackageMaintenanceOutcome o) => switch (o) {
     KeyPackageFailureKind.noRelaysConfigured ||
     KeyPackageFailureKind.awaitingResetAcknowledgement => false,
   },
+  KeyPackageMaintenanceAwaitingForeground() => false,
 };
 
 /// A relay answered — so this phone is online — and no own relay serves a
