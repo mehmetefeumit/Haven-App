@@ -1634,7 +1634,7 @@ mod mls_dependent_tests {
     /// remaining member's driving plane makes the eviction the engine owes
     /// for it, sends it and applies it on a relay's ack. A plane that makes no
     /// commit takes the proposal in and leaves the eviction due: nothing
-    /// staged, nothing recorded, the leaver still in the roster.
+    /// left staged or recorded, the leaver still in the roster.
     ///
     /// Both side by side, on two independent receivers of the SAME proposal,
     /// each past the wait MDK puts before an eviction, so neither can be
@@ -1705,7 +1705,21 @@ mod mls_dependent_tests {
                 && !view.staged
                 && view.pending_commit.is_none()
                 && c.relay.published().len() == before,
-            "a plane that makes no commit staged, recorded, sent or applied the eviction",
+            "a plane that makes no commit left the eviction staged, recorded, sent or applied",
+        );
+        let mut hold = c
+            .charlie_manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let owed = hold.local(Some(&c.group_id), |rt| {
+            rt.scheduled_self_remove_auto_commit_delay_ms(&c.group_id)
+        });
+        drop(hold);
+        assert!(
+            matches!(owed, Ok(Some(_))),
+            "a plane that makes no commit forgot the eviction"
         );
 
         c.cleanup();
