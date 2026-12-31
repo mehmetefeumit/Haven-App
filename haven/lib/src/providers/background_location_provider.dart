@@ -145,15 +145,22 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   /// Ends what a background call already under way may still send.
   final void Function() _endBackgroundSends;
 
-  /// Stores the consent; false when the store did not take it.
+  /// Stores the consent; false when the store did not take it. The plugin
+  /// caches a value before it writes it, so a refused write is read back:
+  /// a wake that reads the cache must find what the store holds.
   Future<bool> _persist({required bool enabled}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      return await prefs.setBool(kBackgroundSharingKey, enabled);
+      try {
+        if (await prefs.setBool(kBackgroundSharingKey, enabled)) return true;
+      } on Object catch (e) {
+        debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
+      }
+      await prefs.reload();
     } on Object catch (e) {
-      debugPrint('[BackgroundSharing] write failed: ${e.runtimeType}');
-      return false;
+      debugPrint('[BackgroundSharing] store unreadable: ${e.runtimeType}');
     }
+    return false;
   }
 
   Future<void> _load() async {

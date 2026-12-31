@@ -142,6 +142,11 @@ void main() {
         isTrue,
         reason: 'every later wake reads the store, which still says on',
       );
+      expect(
+        await BackgroundLocationManager.isBackgroundSharingEnabled(),
+        isTrue,
+        reason: "the catch-up's own read finds what the store holds",
+      );
     });
 
     test('a store that $how to on leaves the switch off', () async {
@@ -150,6 +155,11 @@ void main() {
       write = refuse;
       await notifier.setEnabled(enabled: true);
       expect(notifier.state, isFalse);
+      expect(
+        await BackgroundLocationManager.isBackgroundSharingEnabled(),
+        isFalse,
+        reason: 'a choice the store never took lets no wake run',
+      );
     });
   }
 }
