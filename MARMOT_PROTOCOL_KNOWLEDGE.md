@@ -435,9 +435,11 @@ in the template's order, with the values a Haven package carries today:
   publication.
 - **Deletion bounds** (Security Rule 5): a replaced package's private material goes 24 h after a
   relay acknowledged its replacement, or at its `not_after` (30 days from its making), whichever is
-  first. A package not yet replaced, consumed or not, is kept until then. The sweep runs at the start
-  of every hold. Haven holds nothing back for an unanswered invitation, so one opens until about 24 h
-  after its package was replaced; after that it is answered as one that needs a new invitation.
+  first. It also goes at the first hold whose clock reads earlier than the start of that grace
+  (tracker `T-KP-CLOCK-BACK`). A package not yet replaced, consumed or not, is kept until then. The
+  sweep runs at the start of every hold. Haven holds nothing back for an unanswered invitation, so
+  one opens until about 24 h after its package was replaced; after that it is answered as one that
+  needs a new invitation.
 - **Where the package lives**: in MDK's durable `KeyPackageLifecycleState`, inside the encrypted MLS
   database — Haven keeps no table of its own. The record holds the package, its slot and the
   **signed event exactly as it was first made**. A replacement is recorded, signed once and offered
