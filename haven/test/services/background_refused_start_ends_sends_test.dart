@@ -19,7 +19,11 @@ class _Bridge extends Fake implements RustLibApi {
   final manager = _Manager();
 
   @override
-  Future<RelayManagerFfi> crateApiRelayManagerFfiNewInstance() async => manager;
+  Future<RelayManagerFfi> crateApiRelayManagerFfiNewInstance() async {
+    // The bridge answers on a later turn of the event loop, never this one.
+    await Future<void>.delayed(Duration.zero);
+    return manager;
+  }
 }
 
 class _Manager extends Fake implements RelayManagerFfi {
