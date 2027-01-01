@@ -902,10 +902,29 @@ fn assert_every_live_relay_call_is_counted_before_it_can_begin(calls: &LiveCalls
              letbegins=usage.attempts==0&&!usage.closing&&wanted(usage);\
              usage.closing|=begins;begins}).then(||Closing(Arc::clone(self)))}",
             1,
-            1,
+            2,
             1,
         ),
         "the send pool can be closed with a call out, or closed from a second place",
+    );
+    // Both drops are `drop_relay`'s, under its one `begin_close`; the second
+    // is the relay's mapped address, which only a test build has.
+    let drop_relay = squash(fn_body(&calls.pool, "async fn drop_relay(").expect("drop_relay"));
+    assert!(
+        drop_relay.matches("drop_publish_target(").count() == 2
+            && drop_relay.starts_with(
+                "{letSome(_closing)=self.begin_close(|_|true)else{\
+                 returnself.close_when_idle(CloseUntil::Closed).await;};"
+            )
+            && drop_relay.contains(
+                "#[cfg(any(test,feature=\"test-utils\"))]\
+                 ifletOk(Some(relay))=self.client.relay(&self.dialled(url)).await{\
+                 drop_publish_target(&self.client,&relay).await;}\
+                 ifletOk(Some(relay))=self.client.relay(url).await{\
+                 drop_publish_target(&self.client,&relay).await;}"
+            ),
+        "a relay is dropped from the send pool outside `drop_relay`'s one close, or a \
+         shipped build drops one at a mapped address",
     );
     assert!(
         squash(fn_body(&calls.pool, "pub async fn attempt(").expect("the count")).contains(
@@ -2179,7 +2198,7 @@ fn assert_every_hold_of_the_session_is_named() {
             [
                 sites(circle, &["hand_over_kept_input", "recover_if_owed"]),
                 sites("relay/catchup.rs", &["hold"]),
-                sites("relay/fanout.rs", &["ingest_for_poll"]),
+                sites("relay/fanout.rs", &["poll_one"]),
             ]
             .concat(),
         ),
@@ -2924,6 +2943,17 @@ fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
             "an entry that drives is reached beside the one caller that gives it its mode",
         );
     }
+    // The poll's one ingest beside its answer: the poll's own entry, which
+    // hands on the mode it was given, and the test build's settling ingest,
+    // which can only finish.
+    assert_callers(
+        ".poll_one(",
+        &[
+            "relay/fanout.rs: ingest_for_poll",
+            "test_seams/mod.rs: ingest_and_settle_for_test",
+        ],
+        "the poll's ingest is reached beside the entry that gives it its mode",
+    );
     // The sweep that begins a change is the foreground's, and no product code
     // calls it.
     assert_callers(
@@ -3291,6 +3321,7 @@ fn the_drivers_public_surface_is_pinned() {
             "fn route_welcomes",
             "fn reinvite",
             "fn ingest_for_poll",
+            "fn(crate) poll_one",
             "fn seal_location",
             "fn(crate) admin_policy_payload_for_test",
             "fn(crate) queue_admin_policy_intent_for_test",
@@ -3330,7 +3361,7 @@ fn every_driver_is_given_its_mode_by_name() {
             "relay/fanout.rs: ask_to_leave",
             "relay/fanout.rs: resume",
             "relay/fanout.rs: advance_due",
-            "relay/fanout.rs: ingest_for_poll",
+            "relay/fanout.rs: poll_one",
             "relay/live_sync/drive.rs: receives",
             "relay/live_sync/drive.rs: drives",
             "relay/live_sync/drive.rs: mode",
@@ -3401,14 +3432,31 @@ fn every_driver_is_given_its_mode_by_name() {
     );
     // What drives over a hold is built in one place, over the manager's own
     // session and receive state; the recovery read builds one to ask, never to
-    // drive.
+    // drive, and the test build's settling ingest builds one over the same
+    // manager for its one poll, which can only finish.
     assert_callers(
         "Publishing {",
         &[
             "circle/manager.rs: circle_recovery",
             "circle/manager.rs: publishing",
+            "test_seams/mod.rs: ingest_and_settle_for_test",
         ],
         "a driver is built somewhere new",
+    );
+    assert!(
+        squash(
+            fn_body(
+                &production("haven-core/src/test_seams/mod.rs"),
+                "pub async fn ingest_and_settle_for_test(",
+            )
+            .expect("the settling ingest"),
+        )
+        .contains(
+            "Publishing{host:self.host(),state:self.receive_state(),circles:self,}\
+             .poll_one(DriveMode::FinishOnly,&event,step).await?;"
+        ),
+        "the settling ingest drives over another manager's state, or in a mode that can \
+         begin a change",
     );
     let recovery = squash(
         fn_body(
@@ -3466,7 +3514,7 @@ fn every_caller_of_a_staging_entry_is_a_path_that_drives() {
                 "relay/fanout.rs: advance_leave",
                 "relay/fanout.rs: resume",
                 "relay/fanout.rs: reissue",
-                "relay/fanout.rs: ingest_for_poll",
+                "relay/fanout.rs: poll_one",
                 "relay/fanout.rs: seal_location",
                 "relay/live_sync/processor.rs: drain_convergence",
                 "relay/live_sync/processor.rs: drive_circles",
