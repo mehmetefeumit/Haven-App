@@ -170,7 +170,8 @@ async fn a_welcome_refused_for_authentication_is_offered_again_only_as_the_same_
     }
     drive_after(&founder, HOUR / 2).await;
     assert_eq!(offers(), [8, 8], "offered before the relay's wait was over");
-    drive_after(&founder, HOUR / 2).await;
+    // Past the hour by a margin, so the clocks' real-time part decides nothing.
+    drive_after(&founder, HOUR / 2 + Duration::from_secs(60)).await;
     assert_eq!(offers(), [9, 9], "no longer owed");
 
     let sent = sent().concat();
