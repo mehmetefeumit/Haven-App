@@ -473,10 +473,11 @@ pub trait CommitNotes: Send + Sync {
     }
 
     /// Marks that the user's repair of the circle is being staged (`true`),
-    /// or that the hold staging it has ended (`false`). Returns whether the
-    /// write landed. A mark a process left standing tells the next open
-    /// that a self-update it clears was the user's repair, which they are
-    /// told was undone.
+    /// or that none is (`false`). Returns whether the write landed. An
+    /// earlier version marked each repair it staged: a mark its process left
+    /// standing tells the upgrade's pass that a self-update it clears was the
+    /// user's repair, which they are told was undone, and the pass then ends
+    /// every mark.
     fn mark_repair(&self, group_id: &GroupId, staging: bool) -> bool;
 
     /// Whether a repair's mark stands; `None` when that cannot be read.

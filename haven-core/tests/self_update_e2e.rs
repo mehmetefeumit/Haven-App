@@ -19,7 +19,7 @@ use cgka_traits::maintenance::{
 use cgka_traits::OutboundFanoutStorage as _;
 use haven_core::circle::{CircleManager, RelayType, CIRCLES_DB_FILENAME};
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::nostr::mls::ChangeNote;
+use haven_core::nostr::mls::{ChangeNote, CommitNotes as _};
 use haven_core::relay::catchup::{run_catchup_in_background, run_catchup_in_foreground};
 use haven_core::relay::fanout::ResumeOutcome;
 use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, SendsLatch};
@@ -611,6 +611,38 @@ async fn a_self_update_a_kill_left_without_its_record_is_cleared_at_the_open_and
     assert!(!b.told(&group).contains(&ChangeNote::ChangeUndone));
     takes_in(&admin.at, &group, &[commit]).await;
     read_each_other(&admin, &b, &group).await;
+}
+
+/// The same kill inside a repair the user asked an earlier version for, whose
+/// mark still stands: the user is told it was undone, and the mark ends with
+/// the open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_a_kill_left_without_its_record_is_told_undone_at_the_open() {
+    let relay = ScriptedRelay::start();
+    let (_admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    stages_one_unanswered(&b, &relay, &group).await;
+    let closed = killed_before_the_record(b, &group).await;
+    of_an_earlier_version(&closed.closed);
+    let notes = closed.closed.balky_notes();
+    assert!(notes.kept.mark_repair(&group, true), "premise: marked");
+    drop(notes);
+
+    let b = closed.opened();
+    b.resume(0).await;
+
+    assert!(staged(&b.at, &group).await.is_none());
+    assert_eq!(b.unfinished_evolutions(&group).await, 0);
+    assert!(
+        b.told(&group).contains(&ChangeNote::ChangeUndone),
+        "the user asked for the repair, so they are told it was undone"
+    );
+    let closed = b.at.closed();
+    assert_eq!(
+        closed.balky_notes().kept.repair_marked(&group),
+        Some(false),
+        "the mark outlived the open"
+    );
 }
 
 /// The same kill in this version: the engine kept the commit it staged, so it

@@ -166,7 +166,6 @@ impl Passes {
         Self {
             every_open: vec![
                 Box::new(|cx| changes::sweep_location_rows(cx.store)),
-                Box::new(end_repairs),
                 Box::new(note_recordless_changes),
                 Box::new(hand_back_every_parked_input),
             ],
@@ -176,6 +175,8 @@ impl Passes {
                 Box::new(|cx| changes::drop_queued_changes(cx.store, cx.notes)),
                 Box::new(sweep_stale_fanouts),
                 Box::new(clear_unrecorded_self_updates),
+                // After it: the marks say which circle it tells.
+                Box::new(end_repairs),
                 // Again: the sweep can leave a commit with no record.
                 Box::new(note_recordless_changes),
                 Box::new(|cx| key_packages::upgrade_lifecycle_record(cx.store)),
@@ -362,7 +363,8 @@ impl OpenPass {
 
 const UNNOTED: &str = "a change's outcome could not be recorded";
 
-/// Whatever an earlier session left, no repair is mid-staging any more.
+/// Ends every mark of a repair being staged, once
+/// [`clear_unrecorded_self_updates`] has read them.
 fn end_repairs(cx: &PassCx<'_>) -> StorageResult<()> {
     for group in cx.store.list_groups()? {
         if cx.notes.repair_marked(&group) != Some(false) {
@@ -2503,10 +2505,10 @@ mod tests {
         );
     }
 
-    /// Whatever an earlier session was doing, no repair is mid-staging at an
-    /// open.
+    /// Whatever an earlier session was doing, no circle's repair reads as
+    /// being staged once the step has run.
     #[tokio::test]
-    async fn every_open_ends_a_repair_an_earlier_session_was_staging() {
+    async fn ending_the_repairs_leaves_no_circle_marked() {
         let alice = Party::open();
         let relay = crate::relay::scripted_relay::ScriptedRelay::start();
         let circle = crate::nostr::mls::host::tests::found(&alice, &[&relay], vec![]).await;
@@ -2583,6 +2585,34 @@ mod tests {
                 .unwrap_or_else(|| panic!("{next} is missing or out of order"));
             at += found + next.len();
         }
+    }
+
+    /// The steps a shipped open makes that no other test misses, and the
+    /// marks ended only after the clear that reads them: ended first, or by
+    /// an open that does not clear, the circle whose user asked for the
+    /// repair would not be told.
+    #[test]
+    fn a_shipped_open_ends_the_repair_marks_after_the_clear_that_reads_them() {
+        let open = shipped(include_str!("open.rs"));
+        let passes = body_of(open, "    fn production() -> Self {\n", "\n    }\n");
+        let (every, rest) = passes.split_once("once: vec![").expect("the once-only");
+        let (once, opened) = rest.split_once("once_opened: vec![").expect("the last");
+        for (steps, step) in [
+            (
+                every,
+                "Box::new(|cx| changes::sweep_location_rows(cx.store)),",
+            ),
+            (once, "Box::new(clear_unrecorded_self_updates),"),
+            (once, "Box::new(end_repairs),"),
+            (
+                opened,
+                "Box::new(|cx, _| changes::mark_legacy_pending(cx.store, cx.notes)),",
+            ),
+        ] {
+            assert!(steps.contains(step), "an open no longer makes {step}");
+            assert_eq!(passes.matches(step).count(), 1);
+        }
+        assert_in_order(once, &["clear_unrecorded_self_updates", "end_repairs"]);
     }
 
     /// The order of the open, held where no test can read it back: the
