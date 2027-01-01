@@ -5761,7 +5761,7 @@ pub mod tests {
     /// or not.
     async fn settled(party: &Party, clocks: &Moved, group: &GroupId) -> AccountDeviceEffects {
         let mut all = AccountDeviceEffects::default();
-        loop {
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
             clocks.pass();
             all.absorb_account_effects(advances(party, group, DriveMode::FinishOnly).await);
             let mut rx = party
@@ -5775,6 +5775,7 @@ pub mod tests {
                 return all;
             }
         }
+        panic!("premise: the runtime owes the circle no advance");
     }
 
     /// Whether the circle has anything to tell its user.

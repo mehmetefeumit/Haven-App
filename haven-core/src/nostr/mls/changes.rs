@@ -3002,10 +3002,14 @@ pub mod tests {
     /// its refusal kept: MDK ends an advance at a slice of its own system
     /// clock, drained or not.
     async fn drained_and_refused(party: &Party, clocks: &Moved, group: &GroupId, folded: bool) {
-        while !party.host.gate().holds_refused_drain(group) {
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
             clocks.pass();
             advance_and_drain(party, group, folded).await;
+            if party.host.gate().holds_refused_drain(group) {
+                return;
+            }
         }
+        panic!("premise: the refusal is kept");
     }
 
     fn route(party: &Party, group: &GroupId, relays: &[&ScriptedRelay]) {
