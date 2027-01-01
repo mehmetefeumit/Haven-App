@@ -1850,9 +1850,18 @@ async fn a_live_drive_says_when_a_relay_takes_the_change_it_owed() {
         assert!(device.changes() != before, "premise: it was offered");
         assert_eq!(heard(), said);
     }
-    device.time.pass(Duration::from_hours(2));
-    device.processor.drive_due().await;
-    assert!(heard().is_empty(), "told again with nothing owed");
+    // A relay whose answer was late is offered the change again, for a day at
+    // most, and its acknowledgement is one more to tell.
+    loop {
+        device.time.pass(Duration::from_hours(2));
+        let before = device.changes();
+        device.processor.drive_due().await;
+        let told = heard();
+        if device.changes() == before {
+            assert!(told.is_empty(), "told again with nothing owed");
+            break;
+        }
+    }
 }
 
 /// An acknowledgement ends the wait whatever length it had: the next refusal
