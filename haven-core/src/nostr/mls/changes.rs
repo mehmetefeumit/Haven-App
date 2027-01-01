@@ -1221,11 +1221,13 @@ pub mod tests {
         Party, UnreadTargets, WallAhead, CIRCLE,
     };
     use super::*;
+    use crate::nostr::mls::still_owes_advance;
     use crate::nostr::mls::storage::{
         set_engine_write_fault_for_test, set_fanout_read_fault_for_test,
         set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
     use crate::relay::fanout::DriveMode;
+    use crate::relay::retick::MAX_CONVERGENCE_RETICKS;
     use crate::relay::runtime_transport::{BackgroundSends, CircleRoute};
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
     use cgka_traits::transport::{TransportEnvelope, TransportMessage};
@@ -2434,17 +2436,27 @@ pub mod tests {
     }
 
     /// A hold that may send advances the circle and drains, folding each
-    /// batch, or none.
+    /// batch, or none: again while the circle still waits and no change of
+    /// its own was sent, as after an advance MDK's own time budget ended.
     async fn advance_and_drain(party: &Party, group: &GroupId, folded: bool) {
         let mut d = party.host.drive().await.expect("a hold");
         let mut batches = party.host.take_asked_again();
-        batches.push(
-            d.advance(group, std::future::pending())
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            let advanced = d
+                .advance(group, std::future::pending())
                 .await
                 .unwrap_or_else(|_| panic!("advanced"))
-                .unwrap_or_else(|_| panic!("the advance is made")),
-        );
-        batches.push(d.drain().await.unwrap_or_else(|_| panic!("drained")));
+                .unwrap_or_else(|_| panic!("the advance is made"));
+            let sent = !advanced.pending.is_empty() || !matches!(d.pending_commit(group), Ok(None));
+            batches.push(advanced);
+            batches.push(d.drain().await.unwrap_or_else(|_| panic!("drained")));
+            let waits = still_owes_advance(&mut d, group)
+                || d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or(true);
+            if sent || !waits {
+                break;
+            }
+        }
         if folded {
             for effects in &batches {
                 fold_effects(&d, &party.host, effects);
@@ -2872,9 +2884,12 @@ pub mod tests {
             takes_in(&carol, &group, &relay.published()[before..]).await,
             0
         );
-        for _ in 0..2 {
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
             carols_clocks.pass();
             advance_and_drain(&carol, &group, true).await;
+            if relay.published().len() > before + 1 {
+                break;
+            }
         }
         let since = relay.published()[before..].to_vec();
         assert!(since.len() > 1, "premise: Carol made Bob's leave");
@@ -2887,7 +2902,12 @@ pub mod tests {
         set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, true)
             .expect("the fault is set");
         let mut d = alice.host.drive().await.expect("a hold");
-        let _ = d.advance(&group, std::future::pending()).await;
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            let _ = d.advance(&group, std::future::pending()).await;
+            if !listed(&d, &group, &bob.id()) {
+                break;
+            }
+        }
         assert!(!listed(&d, &group, &bob.id()), "premise: Bob is gone");
         drop(d);
         set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, false)

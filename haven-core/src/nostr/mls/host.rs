@@ -3503,6 +3503,14 @@ pub mod tests {
             })
             .await;
         assert!(matches!(sent, Ok(Ok(_))), "the peer's commit");
+        // One MDK queued, its own time budget being spent, the next advances
+        // make.
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+            if relay.published().len() > before {
+                break;
+            }
+            let _ = drive.advance(group, std::future::pending()).await;
+        }
         drop(drive);
         let published = relay.published();
         assert_eq!(published.len(), before + 1);
