@@ -3732,7 +3732,7 @@ fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
 /// A change of a group the user asked for that cannot be made now is queued,
 /// and never unsaid (Security Rule 13, invariant 3). The engine keeps the
 /// queue, a later full hold makes it, and no plane drops it without telling
-/// its circle.
+/// its circle, but for the end of a leave, which takes the circle with it.
 ///
 /// Pinned: a change is asked for only over a hold that may begin one, by the
 /// one road that keeps what it was asked before it asks; what the engine
@@ -3964,6 +3964,9 @@ fn no_product_path_leaves_a_group_change_queued() {
             "nostr/mls/changes.rs: settle_refused_drains",
             // The self-update an abandoned removal is undone with.
             "nostr/mls/host.rs: abandon_staged_removal",
+            // A circle the user left, its row deleted in the same call: the
+            // leave is the later choice, and nobody is left to tell.
+            "relay/fanout.rs: end_here",
         ],
         "a queued change is deleted somewhere new",
     );
