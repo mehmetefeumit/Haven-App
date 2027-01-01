@@ -288,6 +288,10 @@ async fn an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_i
     );
     let leaving = previewed(invitee_dir.path());
     assert_eq!(leaving, full_list(invitee.get_visible_circles().unwrap()));
+    assert!(
+        leaving.contains(&"Family".to_string()),
+        "premise: a circle whose leave still waits is listed, so both lists are compared with it in"
+    );
     // Nobody commits it, so it ends at its bound.
     let ended = invitee
         .resume_leave_driven(

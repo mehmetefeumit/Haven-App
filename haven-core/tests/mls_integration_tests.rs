@@ -446,8 +446,9 @@ mod selfremove_eviction_tests {
     use helpers::drive::{epoch, group_messages, make_a_departure_due, roster};
 
     /// A member's `SelfRemove` proposal removes nobody by itself. The
-    /// remaining admin commits the eviction once its wait is over, sends the
-    /// commit to the circle's relay, and applies it on the acknowledgement.
+    /// remaining admin commits the eviction once its wait is over and sends
+    /// the commit to the circle's relay; the roster and the epoch are read
+    /// once the relay has acknowledged it.
     #[tokio::test]
     async fn peer_selfremove_evicts_the_leaver_and_advances_epoch() {
         let relay = ScriptedRelay::start();
