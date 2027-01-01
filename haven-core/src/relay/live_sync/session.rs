@@ -4802,6 +4802,11 @@ impl RepairPlane {
             if let Some(active) = self.active.write().await.as_mut() {
                 active.group_subs.retain(|s| s.sub_id != sub_id);
             }
+            // No relay's answer takes in what this REQ held any more, and it
+            // holds its circle's sends. Behind the forgetting above, which the
+            // worker reads again under this flush's lock: nothing more is held
+            // for the REQ after it.
+            flush_stored(&self.processor, Some(&sub_id)).await;
         } else {
             // Still-multiplexed bucket: re-issue `#h = remaining` for the same
             // subscription, each relay's REQ under an id never sent there
@@ -13707,6 +13712,81 @@ mod tests {
             [Duration::ZERO],
             "a relay no circle wants was dialled again"
         );
+        let _ = core.stop().await;
+    }
+
+    /// An event of a REQ being closed that reaches the worker during the close
+    /// is not left held: what the REQ held is taken in only once nothing more
+    /// can be held for it.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_the_worker_reads_during_a_close_is_not_left_held() {
+        use crate::relay::live_sync::supervisor::RawEvent;
+        use nostr::prelude::{EventBuilder, Kind};
+
+        /// Lets every task run until each waits: the paused clock moves only
+        /// then.
+        const IDLE: Duration = Duration::from_millis(1);
+        let dial = ScriptedDial::default().up_after("slow.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        core.start(&[circle_on(0xaa, &["slow.test"])], &[])
+            .await
+            .expect("session starts");
+        let slow = endpoint_of(&core, 0xaa, "slow.test").await;
+        let hex = hex::encode([0xaa; 32]);
+        let circle = core
+            .processor
+            .circle_routed_by(&[0xaa; 32])
+            .expect("the circle is routed");
+        let held = || {
+            core.processor
+                .receive_state()
+                .holds_unread_input(core.processor.host(), &circle)
+        };
+        let intake = core
+            .intake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("a started session holds the intake sender");
+        let send_one = || async {
+            let event = EventBuilder::new(Kind::Custom(445), "__panic_for_test__")
+                .tags(vec![nostr::prelude::Tag::custom("h", [hex.clone()])])
+                .finalize(&Keys::generate())
+                .expect("signed");
+            intake
+                .send(RawSignal::Event(Box::new(RawEvent {
+                    relay_url: slow.relay_url.clone(),
+                    subscription_id: slow.sub_id.clone(),
+                    event,
+                    pool: PlaneKind::Group,
+                })))
+                .await
+                .expect("the event is queued");
+            tokio::time::sleep(IDLE).await;
+        };
+        send_one().await;
+        assert!(held(), "premise: the relay is mid-replay");
+
+        // The close stops where it retires the REQ's route, or at a flush
+        // made before that; the event reaches the worker behind it.
+        let routing = core.router.read().await;
+        let batches = core.processor.stored.lock().await;
+        let mut close = Box::pin(core.unsubscribe_circle(&hex));
+        assert!(tokio::time::timeout(IDLE, &mut close).await.is_err());
+        send_one().await;
+        drop(batches);
+        assert!(tokio::time::timeout(IDLE, &mut close).await.is_err());
+        drop(routing);
+        close.await.expect("the circle is unsubscribed");
+        tokio::time::sleep(IDLE).await;
+
+        assert!(
+            !held(),
+            "an event of a closed REQ is held with nothing left to take it in"
+        );
+        // A sender held here would keep the worker from ending at the stop.
+        drop(intake);
         let _ = core.stop().await;
     }
 
