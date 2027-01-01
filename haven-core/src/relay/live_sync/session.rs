@@ -4697,10 +4697,7 @@ impl RepairPlane {
 
         let (ctx, hexes) = (self.ctx(), std::slice::from_ref(&hex));
         let since = ctx.bucket_since(hexes, SubscribePhase::Initial, now);
-        let asked: Vec<RelayUrl> = relays
-            .iter()
-            .filter_map(|relay| RelayUrl::parse(relay).ok())
-            .collect();
+        let asked = ctx.open_delivery_windows(&relays, &sub_id, now);
         self.processor.expect_eose_from(&sub_id, &asked, &asked);
         let issued = if self.subscribe_faulted(&hex) {
             Err(LiveSyncError::relay("a test made this subscribe fail"))
@@ -4714,8 +4711,11 @@ impl RepairPlane {
             self.router.write().await.rollback_subscription(&sub_id);
             // No REQ is live for this circle, so nothing can vouch for the
             // generation we just opened; drop it rather than leave an anchor a
-            // stray EOSE could redeem.
+            // stray EOSE could redeem. What it held by now is handed in behind
+            // that, as a close hands it in.
             self.processor.forget_subscription(&hex);
+            self.processor.forget_delivery_for_sub(&sub_id);
+            flush_stored(&self.processor, Some(&sub_id)).await;
             return Err(e);
         }
 
@@ -13716,8 +13716,9 @@ mod tests {
     }
 
     /// An event of a REQ being closed that reaches the worker during the close
-    /// is not left held: what the REQ held is taken in only once nothing more
-    /// can be held for it.
+    /// is not left held: the close takes in what the REQ held no earlier than
+    /// it retires the REQ's route. It redeems nothing: the cursor and what the
+    /// relay owes the circle stand.
     #[tokio::test(start_paused = true)]
     async fn an_event_the_worker_reads_during_a_close_is_not_left_held() {
         use crate::relay::live_sync::supervisor::RawEvent;
@@ -13767,6 +13768,14 @@ mod tests {
         };
         send_one().await;
         assert!(held(), "premise: the relay is mid-replay");
+        let owed = crate::util::unix_now_secs() - 3_600;
+        assert!(core.circle.owe_relay_floor(&hex, "wss://slow.test", owed));
+        let cursor = || {
+            core.circle
+                .read_sync_cursor(&group_cursor_stream(&hex))
+                .expect("the cursor is read")
+        };
+        let stood = cursor();
 
         // The close stops where it retires the REQ's route, or at a flush
         // made before that; the event reaches the worker behind it.
@@ -13785,7 +13794,104 @@ mod tests {
             !held(),
             "an event of a closed REQ is held with nothing left to take it in"
         );
+        assert_eq!(cursor(), stood, "closing a REQ moved the circle's cursor");
+        assert_eq!(
+            core.circle.relay_floor(&hex, "wss://slow.test"),
+            Some(owed),
+            "closing a REQ released what its relay owes the circle"
+        );
         // A sender held here would keep the worker from ending at the stop.
+        drop(intake);
+        let _ = core.stop().await;
+    }
+
+    /// A circle whose live subscribe fails is left held by nothing: what its
+    /// REQ held by then is taken in, and the REQ keeps no window and expects
+    /// no `EOSE`.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_subscribe_that_fails_leaves_nothing_held() {
+        use crate::relay::live_sync::supervisor::RawEvent;
+        use nostr::prelude::{EventBuilder, Kind, Tag};
+
+        /// As in `an_event_the_worker_reads_during_a_close_is_not_left_held`.
+        const IDLE: Duration = Duration::from_millis(1);
+        let dial = ScriptedDial::default()
+            .up_after("up.test", Duration::ZERO)
+            .ending_stored_events("up.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        core.start(&[circle_on(0xaa, &["up.test"])], &[])
+            .await
+            .expect("session starts");
+        tokio::time::sleep(IDLE).await;
+        assert!(
+            core.processor.eose_wait_ends().is_none(),
+            "premise: nothing owes an EOSE"
+        );
+        keep_rows(&core, &[0xbb]);
+        let added = circle_on(0xbb, &["up.test"]);
+        let hex = added.group_id_hex.clone();
+        let circle = core
+            .processor
+            .circle_routed_by(&[0xbb; 32])
+            .expect("the circle is routed");
+        let key = endpoint(
+            "wss://up.test",
+            &derive_dynamic_group_sub_id(&core.salt, &core.own_pubkey.to_bytes(), &hex),
+        );
+        let intake = core
+            .intake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("a started session holds the intake sender");
+        let event = EventBuilder::new(Kind::Custom(445), "__panic_for_test__")
+            .tags(vec![Tag::custom("h", [hex.clone()])])
+            .finalize(&Keys::generate())
+            .expect("signed");
+        let id = event.id;
+        core.fail_next_subscribe_of_for_test(&hex);
+
+        // The router's lock is fair, so reads queued between the subscribe's
+        // writes place the event behind the REQ's registration and ahead of
+        // its rollback.
+        let first = core.router.read().await;
+        let mut subscribe = Box::pin(core.subscribe_circle(&added));
+        assert!(tokio::time::timeout(IDLE, &mut subscribe).await.is_err());
+        let mut second = Box::pin(core.router.read());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        assert!(tokio::time::timeout(IDLE, &mut subscribe).await.is_err());
+        let second = second.await;
+        intake
+            .send(RawSignal::Event(Box::new(RawEvent {
+                relay_url: key.relay_url.clone(),
+                subscription_id: key.sub_id.clone(),
+                event,
+                pool: PlaneKind::Group,
+            })))
+            .await
+            .expect("the event is queued");
+        tokio::time::sleep(IDLE).await;
+        drop(second);
+        assert!(subscribe.await.is_err(), "premise: the subscribe fails");
+
+        assert!(
+            core.group_events_taken_in_for_test().contains(&id),
+            "premise: the event was read while the REQ was being issued"
+        );
+        assert!(
+            !core
+                .processor
+                .receive_state()
+                .holds_unread_input(core.processor.host(), &circle),
+            "the circle's sends wait on a REQ that was never issued"
+        );
+        assert!(
+            core.processor.last_delivery_secs(&key).is_none()
+                && core.processor.eose_wait_ends().is_none(),
+            "a REQ that was never issued is still waited on"
+        );
         drop(intake);
         let _ = core.stop().await;
     }
