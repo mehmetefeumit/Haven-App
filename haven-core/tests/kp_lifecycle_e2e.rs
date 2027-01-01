@@ -365,6 +365,49 @@ async fn retained_and_current(device: &Device) -> (Event, Event, u64) {
     (retained, current, at)
 }
 
+/// Has `relay` hang up on every event before it answers, and keeps what it
+/// was sent: a relay may hold each of them.
+fn hangs_up_noting(relay: &ScriptedRelay) -> Arc<Mutex<Vec<Event>>> {
+    let sent: Arc<Mutex<Vec<Event>>> = Arc::default();
+    relay.on_publish({
+        let sent = Arc::clone(&sent);
+        move |event| {
+            sent.lock().expect("the events").push(event.clone());
+            Verdict::HangUp
+        }
+    });
+    sent
+}
+
+fn last_sent(sent: &Mutex<Vec<Event>>) -> Event {
+    let last = sent.lock().expect("the events").last().cloned();
+    last.expect("premise: sent and never acknowledged")
+}
+
+/// A replacement no relay acknowledged, used by a Welcome of `inviter` if
+/// there is one, and set aside for another as one of an older generation is.
+/// Returns its event and when the other was staged, which no relay has
+/// acknowledged either.
+async fn set_aside(device: &Device, inviter: Option<&CircleMember>) -> (Event, u64) {
+    device.publish().await;
+    let due = device.refresh_due().await;
+    let sent = hangs_up_noting(&device.relay);
+    device.tick_at(due).await;
+    let replacement = last_sent(&sent);
+    if let Some(inviter) = inviter {
+        device.join_on(inviter, &replacement).await.expect("joins");
+    }
+    device.plant(|state| {
+        let pending = state.pending_replacement.as_mut();
+        pending.expect("premise: pending").generation_revision = 0;
+    });
+    let at = due + HOUR;
+    device.tick_at(at).await;
+    assert!(last_sent(&sent).id != replacement.id, "premise: another");
+    assert_eq!(device.bundles(), 3, "premise: every one is kept");
+    (replacement, at)
+}
+
 // ── Signed once, and no work lost ────────────────────────────────────────────
 
 /// A package's kind-30443 event is signed once. What a relay refused, what it
@@ -531,6 +574,55 @@ async fn a_package_whose_replacement_no_relay_took_is_kept_past_the_grace() {
     );
 }
 
+/// A replacement set aside before any relay acknowledged one has no grace
+/// yet, whatever the clock reads: its 24 hours run from the acknowledgement
+/// that follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_set_aside_before_an_acknowledgement_is_kept_for_the_grace_after_it() {
+    let device = Device::new();
+    let (unused, at) = set_aside(&device, None).await;
+    let acknowledged = at + GRACE + HOUR;
+    for before in [at - 1, acknowledged - 1] {
+        device.hold_at(before).await;
+        assert_eq!(device.bundles(), 3, "no grace has begun");
+    }
+
+    device.relay.on_publish(|_| Verdict::Keep);
+    device.replaced_at(acknowledged).await;
+
+    device.hold_at(acknowledged + GRACE - 1).await;
+    assert_eq!(device.bundles(), 3, "inside the grace it is kept");
+    device.hold_at(acknowledged + GRACE).await;
+    assert_eq!(device.bundles(), 1, "at its end it is deleted");
+    let alice = CircleMember::new();
+    assert!(
+        needs_a_new_invitation(&device.join_on(&alice, &unused).await),
+        "the key left is the one set aside"
+    );
+}
+
+/// One a Welcome had used by then is kept 24 hours from when it was set
+/// aside, and the acknowledgement that follows does not move that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_package_set_aside_before_an_acknowledgement_is_kept_for_the_grace_after_that() {
+    let (alice, carol, device) = (CircleMember::new(), CircleMember::new(), Device::new());
+    let (used, at) = set_aside(&device, Some(&alice)).await;
+    device.relay.on_publish(|_| Verdict::Keep);
+    let acknowledged = at + HOUR;
+    device.replaced_at(acknowledged).await;
+
+    device.hold_at(at + GRACE - 1).await;
+    assert_eq!(device.bundles(), 3, "inside the grace it is kept");
+    device.hold_at(at + GRACE).await;
+    assert_eq!(device.bundles(), 2, "at its end it is deleted");
+    assert!(
+        needs_a_new_invitation(&device.join_on(&carol, &used).await),
+        "the key deleted is not the used one's"
+    );
+    device.hold_at(acknowledged + GRACE).await;
+    assert_eq!(device.bundles(), 1, "and the first one's at its own");
+}
+
 /// The grace never outlives the package: one whose `not_after` comes first
 /// goes at its `not_after`.
 #[tokio::test(flavor = "multi_thread")]
@@ -660,21 +752,10 @@ async fn a_welcome_that_consumed_our_package_owes_a_replacement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_consumed_before_its_acknowledgement_still_owes_a_replacement() {
     let (alice, device) = (CircleMember::new(), Device::new());
-    let sent: Arc<Mutex<Option<Event>>> = Arc::default();
-    device.relay.on_publish({
-        let sent = Arc::clone(&sent);
-        move |event| {
-            *sent.lock().expect("the event") = Some(event.clone());
-            Verdict::HangUp
-        }
-    });
+    let sent = hangs_up_noting(&device.relay);
     let at = device.now();
     device.tick_at(at).await;
-    let early = sent
-        .lock()
-        .expect("the event")
-        .take()
-        .expect("premise: sent and never acknowledged");
+    let early = last_sent(&sent);
     device.join_on(&alice, &early).await.expect("joins");
 
     device.relay.on_publish(|_| Verdict::Keep);
