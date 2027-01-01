@@ -276,6 +276,10 @@ pub struct PublishGate {
     /// commit had taken out, whom only the notes name. Kept across holds
     /// until written; memory only.
     owed_holds: Mutex<HashSet<(GroupId, Option<MemberId>)>>,
+    /// The removals the user asked for, by what they are kept as, with their
+    /// circle, that were not made and whose record of whom they named could
+    /// not be read then. Kept across holds until it is read; memory only.
+    unread_holds: Mutex<HashSet<(GroupId, MessageId)>>,
     /// The circles whose engine-made commit a relay refused since the last
     /// acknowledgement of one of theirs. Kept across holds; memory only, as
     /// the auth wall is: the first after a restart learns it again.
@@ -319,6 +323,7 @@ impl PublishGate {
             cleared: Mutex::new(HashMap::new()),
             refused_drains: Mutex::new(HashMap::new()),
             owed_holds: Mutex::new(HashSet::new()),
+            unread_holds: Mutex::new(HashSet::new()),
             refused_commits: Mutex::new(HashMap::new()),
             leave_commits: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
@@ -591,6 +596,25 @@ impl PublishGate {
     /// is nobody to hold for.
     pub fn end_owed_hold(&self, group: &GroupId, member: Option<&MemberId>) {
         locked(&self.owed_holds).remove(&(group.clone(), member.cloned()));
+    }
+
+    /// Owes `group` the hold for whom `removal`, which was not made, named:
+    /// its record could not be read.
+    pub fn owe_unread_hold(&self, group: &GroupId, removal: &MessageId) {
+        locked(&self.unread_holds).insert((group.clone(), removal.clone()));
+    }
+
+    /// The removals not made whose record is still to be read, each with its
+    /// circle.
+    #[must_use]
+    pub fn unread_holds(&self) -> Vec<(GroupId, MessageId)> {
+        locked(&self.unread_holds).iter().cloned().collect()
+    }
+
+    /// Ends what `group` is owed for `removal`: its record was read, or the
+    /// removal was made after all.
+    pub fn end_unread_hold(&self, group: &GroupId, removal: &MessageId) {
+        locked(&self.unread_holds).remove(&(group.clone(), removal.clone()));
     }
 
     /// The uptime at which the wait ends that a refusal of an engine-made

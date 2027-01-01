@@ -4828,14 +4828,16 @@ pub mod tests {
 
     /// Notes kept in memory, whose removals set aside and left circles
     /// cannot be read while `unread` is set, and which keep no
-    /// acknowledgement while `unwritten` is, and neither keep nor bring back
-    /// a removal set aside while `unkept` is.
+    /// acknowledgement while `unwritten` is, neither keep nor bring back a
+    /// removal set aside while `unkept` is, and cannot say what was asked
+    /// for while `unasked` is.
     #[derive(Default)]
     pub struct UnreadTargets {
         notes: InMemoryCommitNotes,
         unread: AtomicBool,
         unwritten: AtomicBool,
         pub unkept: AtomicBool,
+        pub unasked: AtomicBool,
         left: std::sync::Mutex<Vec<GroupId>>,
     }
 
@@ -5000,6 +5002,9 @@ pub mod tests {
         }
 
         fn asked_changes(&self, group: &GroupId) -> Option<Vec<AskedChange>> {
+            if self.unasked.load(Ordering::Acquire) {
+                return None;
+            }
             self.notes.asked_changes(group)
         }
 

@@ -711,9 +711,8 @@ pub fn fold_effects(
                 ..
             } => {
                 named.insert(group_id.clone());
-                let kept = asked(notes, group_id, intent_id);
                 if intent_kind == REMOVE_MEMBERS {
-                    refused_removal(rx, host, group_id, intent_id, kept);
+                    refused_removal(rx, host, group_id, intent_id);
                     continue;
                 }
                 notes.forget_asked_change(group_id, intent_id);
@@ -771,31 +770,41 @@ pub fn fold_effects(
 /// A queued removal MDK refused: held for whom it named who is still listed
 /// and told. Whom it named is gone, or not known — kept by no earlier
 /// version of this device's notes — it is told all the same.
-fn refused_removal(
-    rx: &Receive<'_>,
-    host: &SessionHost,
-    group: &GroupId,
-    intent: &MessageId,
-    kept: Option<AskedChange>,
-) {
+fn refused_removal(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, intent: &MessageId) {
     let notes = host.notes();
-    let removes = kept.map(|kept| kept.removes);
-    match hold(rx, host, group, removes.as_deref().unwrap_or_default()) {
+    let named = named_by(host, group, intent);
+    let removes = named.as_deref().unwrap_or_default();
+    match hold(rx, host, group, removes) {
         Hold::Held => {}
         // Kept: a later fold holds it from MDK's not-delivered record
         // (`settle_ended`), for as long as MDK keeps one.
         Hold::Unwritten => return,
         Hold::NobodyListed => {
             if has_record(host.store(), group, intent) != Some(true) {
-                let note = match removes {
-                    Some(removes) if !removes.is_empty() => ChangeNote::QueuedChangeDropped,
-                    _ => ChangeNote::QueuedRemovalDropped,
+                let note = if removes.is_empty() {
+                    ChangeNote::QueuedRemovalDropped
+                } else {
+                    ChangeNote::QueuedChangeDropped
                 };
                 notes.note(group, note);
             }
         }
     }
-    notes.forget_asked_change(group, intent);
+    if named.is_some() {
+        notes.forget_asked_change(group, intent);
+    }
+}
+
+/// Whom the removal kept as `id`, which was not made, named: nobody when
+/// none is kept. `None` while the notes cannot say: its circle is then owed
+/// the hold, and the removal stays kept for it ([`settle_owed_holds`]).
+fn named_by(host: &SessionHost, group: &GroupId, id: &MessageId) -> Option<Vec<MemberId>> {
+    let Some(kept) = host.notes().asked_changes(group) else {
+        host.gate().owe_unread_hold(group, id);
+        return None;
+    };
+    let named = kept.into_iter().find(|kept| kept.asked == *id);
+    Some(named.map(|kept| kept.removes).unwrap_or_default())
 }
 
 /// What branch selection did with one of this device's commits: a removal
@@ -815,12 +824,17 @@ fn fold_superseded(rx: &Receive<'_>, host: &SessionHost, report: &SupersededInte
             SupersededIntentKind::RemoveMembers,
             SupersededIntentOutcome::Conflict | SupersededIntentOutcome::Abandoned,
         ) => {
-            let removes = asked(notes, &report.group_id, &report.commit_id)
-                .map(|kept| kept.removes)
-                .unwrap_or_default();
-            hold(rx, host, &report.group_id, &removes);
+            let named = named_by(host, &report.group_id, &report.commit_id);
+            hold(
+                rx,
+                host,
+                &report.group_id,
+                named.as_deref().unwrap_or_default(),
+            );
             notes.keep_dropped_removal(&report.group_id, &report.commit_id);
-            notes.forget_asked_change(&report.group_id, &report.commit_id);
+            if named.is_some() {
+                notes.forget_asked_change(&report.group_id, &report.commit_id);
+            }
             notes.note(&report.group_id, ChangeNote::ChangeWithdrawn);
         }
         (_, SupersededIntentOutcome::Conflict | SupersededIntentOutcome::Abandoned) => {
@@ -866,7 +880,12 @@ fn settle_asked(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) {
     let Some(kept) = notes.asked_changes(group) else {
         return;
     };
+    let unread = host.gate().unread_holds();
     for change in kept {
+        // Not made, which nothing below would say: `settle_owed_holds`'s.
+        if unread.contains(&(group.clone(), change.asked.clone())) {
+            continue;
+        }
         if change.asked == unstaged() {
             // A process that died in the call: whatever carries it now.
             settle_unstaged(rx, host, group, &change);
@@ -1122,8 +1141,22 @@ pub(super) fn bring_back(host: &SessionHost, group: &GroupId, by: &MessageId) {
 /// written one does ([`removal_unmade`]). One for a member a settled commit
 /// took out is written as taken out, as a written one is by that commit:
 /// branch selection can still withdraw it ([`bring_back`]).
+///
+/// A removal not made, whose record could not be read then, holds its circle
+/// until this reads whom it named, and then as [`hold`] says.
 pub(super) fn settle_owed_holds(rx: &Receive<'_>, host: &SessionHost) {
     let gate = host.gate();
+    for (group, removal) in gate.unread_holds() {
+        if host.notes().circle_stands(&group) != Some(false) {
+            let Some(removes) = named_by(host, &group, &removal) else {
+                continue;
+            };
+            if hold(rx, host, &group, &removes) != Hold::Unwritten {
+                host.notes().forget_asked_change(&group, &removal);
+            }
+        }
+        gate.end_unread_hold(&group, &removal);
+    }
     for (group, member) in gate.owed_holds() {
         if host.notes().circle_stands(&group) == Some(false) {
             gate.end_owed_hold(&group, member.as_ref());
@@ -1157,10 +1190,10 @@ pub(super) fn settle_owed_holds(rx: &Receive<'_>, host: &SessionHost) {
 /// Whether a removal the user asked for holds every location of the circle.
 ///
 /// It does while somebody is listed whom a removal set aside unmade named
-/// (decision 238), the hold for them written or still owed, while a
-/// removal is kept that nothing carries yet and no hold was written for, and
-/// while a queued change of the circle its relays refused for authentication
-/// is not settled. A read that fails holds (decision 250).
+/// (decision 238), the hold for them written or still owed, while whom one
+/// named is still to be read, while a removal is kept that nothing carries
+/// yet and no hold was written for, and while a queued change of the circle
+/// its relays refused for authentication is not settled. A read that fails holds (decision 250).
 pub fn removal_unmade(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
     let gate = host.gate();
     let owed: Vec<Option<MemberId>> = gate
@@ -1168,7 +1201,8 @@ pub fn removal_unmade(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> 
         .into_iter()
         .filter_map(|(owed, member)| (owed == *group).then_some(member))
         .collect();
-    if gate.holds_refused_drain(group) || owed.contains(&None) {
+    let unread = gate.unread_holds().iter().any(|(of, _)| of == group);
+    if unread || gate.holds_refused_drain(group) || owed.contains(&None) {
         return true;
     }
     let notes = host.notes();
@@ -1392,11 +1426,11 @@ pub mod tests {
         Party, UnreadTargets, WallAhead, CIRCLE,
     };
     use super::*;
-    use crate::nostr::mls::still_owes_advance;
     use crate::nostr::mls::storage::{
         set_engine_write_fault_for_test, set_fanout_read_fault_for_test,
         set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
+    use crate::nostr::mls::{still_owes_advance, ReceiveState};
     use crate::relay::fanout::DriveMode;
     use crate::relay::retick::MAX_CONVERGENCE_RETICKS;
     use crate::relay::runtime_transport::{BackgroundSends, CircleRoute};
@@ -2794,6 +2828,106 @@ pub mod tests {
         assert!(matches!(sent, Ok(Ok(_))), "held with Bob gone");
         assert!(targets.peek(&group).is_empty(), "told");
         drop(d);
+    }
+
+    // ── A removal not made, whose record could not be read ──────────────────
+
+    /// Alice, keeping `targets`, her circle with Bob on its relay, his
+    /// removal `ended` and folded while whom it named cannot be read: no
+    /// location is sealed for the circle, by any fold, while it cannot.
+    async fn owing_an_unread_hold(
+        ended: Ended,
+        targets: &Arc<UnreadTargets>,
+    ) -> (Party, Party, ScriptedRelay, GroupId) {
+        let beside = Beside {
+            notes: targets.clone(),
+            ..Beside::default()
+        };
+        let (alice, bob) = (Party::open_beside(Clocks::default(), beside), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let effects = ended.arrange(&alice, &group, &bob);
+        targets.unasked.store(true, Ordering::Release);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        fold_effects(&rx, &alice.host, &effects);
+        assert!(!targets.peek(&group).is_empty(), "not told");
+        for _ in 0..2 {
+            let offered = relay.offers();
+            let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+            assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+            assert_eq!(relay.offers(), offered, "a location was sent");
+            fold_effects(&rx, &alice.host, &names(&group));
+        }
+        targets.unasked.store(false, Ordering::Release);
+        // A fold that could not read it at its start may at its end.
+        settle_asked(&rx, &alice.host, &group);
+        assert!(removal_unmade(&rx, &alice.host, &group), "ended unread");
+        drop(rx);
+        (alice, bob, relay, group)
+    }
+
+    /// A removal that was not made, whose record of whom it named cannot be
+    /// read then, holds its circle until it can: the first send that reads
+    /// it holds the circle for Bob and tells it, until the user answers.
+    #[tokio::test]
+    async fn a_removal_not_made_holds_while_whom_it_named_cannot_be_read() {
+        for ended in [Ended::Refused, Ended::Dropped] {
+            let targets = Arc::new(UnreadTargets::default());
+            let (alice, bob, relay, group) = owing_an_unread_hold(ended, &targets).await;
+            let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+            let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+            assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+            drop(rx);
+            held_for(&alice, &relay, &group, &bob).await;
+            let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+            ends_with_the_users_answer(&alice, &mut rx, &group).await;
+            drop(rx);
+        }
+    }
+
+    /// The hold a removal owes while whom it named cannot be read ends with
+    /// the first send that reads it, when nobody it named is listed.
+    #[tokio::test]
+    async fn an_unread_hold_ends_at_the_first_read_that_names_nobody_listed() {
+        for ended in [Ended::Refused, Ended::Dropped] {
+            let targets = Arc::new(UnreadTargets::default());
+            let (alice, _bob, _relay, group) = owing_an_unread_hold(ended, &targets).await;
+            let id = MessageId::new(vec![7; 32]);
+            let gone = MemberId::new(vec![0x5e; 32]);
+            assert!(targets.keep_asked_change(&group, &id, &[gone]));
+            let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+            let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+            assert!(matches!(sent, Ok(Ok(_))), "still held once read");
+            drop(rx);
+            assert!(kept_by(&alice.host, &group).is_empty(), "still kept");
+        }
+    }
+
+    fn receiving() -> ReceiveState {
+        ReceiveState::new(
+            Arc::new(SystemWallClock),
+            Arc::new(marmot_session::SystemMonotonicClock::default()),
+        )
+    }
+
+    /// A removal branch selection dropped and then made after all holds the
+    /// circle for nobody: whoever is listed again was invited again.
+    #[tokio::test]
+    async fn an_unread_hold_ends_with_its_removal_made_after_all() {
+        let targets = Arc::new(UnreadTargets::default());
+        let (alice, _bob, _relay, group) = owing_an_unread_hold(Ended::Dropped, &targets).await;
+        targets.unasked.store(true, Ordering::Release);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let made = refusing(vec![GroupEvent::GroupStateRevalidated {
+            group_id: group.clone(),
+            epoch: cgka_traits::types::EpochId(1),
+            revalidated_commit_id: MessageId::new(vec![7; 32]),
+        }]);
+        receiving().fold(&mut rx, &alice.host, &made);
+        targets.unasked.store(false, Ordering::Release);
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "held for a member invited again");
+        drop(rx);
     }
 
     /// A notice read while a hold is owed is not the user's answer to it:

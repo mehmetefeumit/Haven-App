@@ -2028,6 +2028,8 @@ fn note_changes(rx: &Receive<'_>, host: &SessionHost, events: &[GroupEvent]) {
             ..
         } = event
         {
+            // The removal was made after all: nobody is to be held for it.
+            host.gate().end_unread_hold(group_id, revalidated_commit_id);
             note_revalidated_removal(rx, notes, group_id, revalidated_commit_id);
         }
     }
