@@ -11,6 +11,7 @@ class _RecordingRelay extends MockRelayService {
   int calls = 0;
   String? seenPubkey;
   int? seenMaxSecs;
+  BackgroundSendsFfi? seenSends;
 
   @override
   Future<CatchupResult> runCatchup({
@@ -22,6 +23,7 @@ class _RecordingRelay extends MockRelayService {
     calls++;
     seenPubkey = ownPubkeyHex;
     seenMaxSecs = maxDurationSecs;
+    seenSends = sends;
     return const CatchupResult(eventsApplied: 3, cursorsAdvanced: 1);
   }
 }
@@ -55,6 +57,25 @@ void main() {
         expect(result.cursorsAdvanced, 1);
       },
     );
+
+    test('with a word that cannot be read the sweep still receives, and may '
+        'send nothing', () async {
+      final relay = _RecordingRelay();
+      final service = CatchupService(
+        gate: fakeSendsGate(
+          latch: FakeLatch()..latchThrows = StateError('latch'),
+        ),
+        relayService: relay,
+        circleManagerFactory: () async => _FakeCircleManager(),
+        ownPubkeyHex: () async => 'pk',
+      );
+
+      final result = await service.runCatchup(maxDurationSecs: 15);
+
+      expect(result.eventsApplied, 3);
+      expect(relay.seenSends!.permitted, isFalse);
+      expect(relay.seenSends!.windowMs, BigInt.from(15000));
+    });
 
     test('no-ops (no relay call) when there is no identity', () async {
       final relay = _RecordingRelay();

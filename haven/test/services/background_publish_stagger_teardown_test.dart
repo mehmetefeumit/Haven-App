@@ -34,6 +34,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_task.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
@@ -171,7 +172,7 @@ void main() {
         mlsGroupId: const [1],
         latitude: 1,
         longitude: 2,
-        foreground: false,
+        inFront: neverInFront,
         sendsEpoch: BigInt.zero,
       );
       await pumpEventQueue();
@@ -199,8 +200,9 @@ void main() {
       final leave = relay.resumeLeave(
         circle: _Opaque(),
         mlsGroupId: const [1],
-        foreground: false,
-        background: BackgroundSendsFfi(permitted: true, epoch: BigInt.zero),
+        inFront: neverInFront,
+        background: () async =>
+            BackgroundSendsFfi(permitted: true, epoch: BigInt.zero),
       );
       await pumpEventQueue();
       expect(pool.parked, ['resumeLeave']);

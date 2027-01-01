@@ -42,6 +42,7 @@ import 'package:haven/src/rust/api.dart'
         FfiRelayEventKind,
         LiveLifecycleFfi,
         RelayManagerFfi;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/identity_service.dart';
@@ -3241,6 +3242,15 @@ class _LoggingEngine extends FakeLiveSyncEngine {
 /// no-ops (never exercised by `deleteIdentity`); `isRunning` reports whatever
 /// `stop()` last left it as.
 class _RecordingSubscriptionService implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
   _RecordingSubscriptionService({required this.sharedLog});
 
   @override
@@ -3320,14 +3330,17 @@ class _RecordingSubscriptionService implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) => throw UnimplementedError();
 
   @override
   Future<BacklogOutcomeFfi> waitBacklogSettled() => throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 
   @override
-  Future<void> pauseSubscriptions() => throw UnimplementedError();
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 }

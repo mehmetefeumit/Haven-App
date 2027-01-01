@@ -1472,6 +1472,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     _circleService = NostrCircleService.withInjectedManager(
       relayService: _relayService!,
       injectedManager: _circleManager!,
+      backgroundSends: _sendsGate(_relayService!).read,
     );
     final overrideSharing = overrideLocationSharingService;
     if (overrideSharing != null) {
@@ -1772,8 +1773,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     try {
       final drive = await relay.resume(
         circle: manager,
-        foreground: false,
-        background: await _sendsGate(relay).read(),
+        inFront: neverInFront,
+        background: _sendsGate(relay).read,
       );
       final wait = drive.retryAfterMs;
       // One cut short left work behind, whatever wait it names.
@@ -2326,7 +2327,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
             mlsGroupId: circle.mlsGroupId,
             latitude: position.latitude,
             longitude: position.longitude,
-            foreground: false,
+            inFront: neverInFront,
             sendsEpoch: sendsEpoch,
           );
           if (seal.errored) {

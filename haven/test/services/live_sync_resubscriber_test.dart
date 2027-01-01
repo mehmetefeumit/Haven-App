@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/subscription_service.dart';
@@ -28,6 +29,15 @@ class _StartCall {
 /// abstract members are implemented — the engine internals are never exercised
 /// here.
 class _RecordingEngine implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
   _RecordingEngine({
     this.stopGate,
     this.startGate,
@@ -220,16 +230,19 @@ class _RecordingEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) => throw UnimplementedError();
 
   @override
   Future<BacklogOutcomeFfi> waitBacklogSettled() => throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 
   @override
-  Future<void> pauseSubscriptions() => throw UnimplementedError();
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 }
 
 CircleMember _member(String pubkey) => CircleMember(

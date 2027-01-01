@@ -8,6 +8,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
 /// A pool whose leave entries park until their gate is completed.
@@ -81,8 +82,8 @@ void main() {
   Future<LeaveOutcomeFfi> carryOn(List<int> group) => service.resumeLeave(
     circle: manager,
     mlsGroupId: group,
-    foreground: true,
-    background: null,
+    inFront: () => true,
+    background: unreadBackgroundSends,
   );
 
   test('a leave asked for twice at once is one leave', () async {

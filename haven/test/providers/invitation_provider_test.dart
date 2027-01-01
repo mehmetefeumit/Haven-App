@@ -18,6 +18,7 @@ import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/invitation_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
@@ -907,6 +908,8 @@ class _MockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -923,8 +926,8 @@ class _MockRelayService with FakeSendsLatch implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => const RelayListMaintenanceResult.failed();
 
   @override

@@ -1,7 +1,7 @@
 // The live-sync engine cannot see the screen. Whether its session is the
 // foreground's — where it records commits as durable fanouts, drives the stored
 // ones, redeems a parked eviction and re-anchors the whole session — is a
-// CLAIM this side makes, as a `foreground:` argument on three FFI entries. The
+// CLAIM this side makes, as a `foreground:` argument on its FFI entries. The
 // engine acts on that word and on nothing it could infer.
 //
 // So the word must have exactly one meaning, `appIsResumed()`: the lifecycle
@@ -17,15 +17,16 @@
 // `app_is_resumed_no_binding_test`, `maintenance_scheduler_provider_test`).
 // This file holds the shape those tests cannot: that there is no OTHER place
 // in `lib/` where a `foreground:` argument is spelled, and none that is fed
-// by anything but the strict read — nor an `inFront:` read handed to a
-// leave's carry-on, which claims from it at each call.
+// by anything but the strict read — nor an `inFront:` read, which the layer
+// that makes the bridge call claims from in the step that makes it.
 //
 // Known limits — what this file does NOT catch:
 //  * an `await` inserted between the read and the call it feeds, in a layer
-//    that hands the claim on: the claim is then stale, and nothing here says
-//    so;
+//    that hands a `foreground` on: the claim is then stale, and nothing here
+//    says so (an `inFront` read has no such gap: it is called at the bridge
+//    call, `bridge_word_test`);
 //  * a call made through `Function.apply`, or through a tear-off of one of
-//    the three entries, which spells no `foreground:` argument at all;
+//    the entries, which spells no `foreground:` argument at all;
 //  * a hand-written file under `lib/src/rust/`, which is skipped as generated
 //    bridge code;
 //  * a `foreground` a handing-on layer INHERITS — a field or a getter declared
@@ -47,11 +48,11 @@ import 'package:flutter_test/flutter_test.dart';
 ///
 /// Four spellings are allowed and each means the strict read or a "no": the
 /// read itself; a parameter named `foreground` being handed on untouched by a
-/// layer that does not decide anything (and never assigns it: see below); the
-/// circle service's `_appInFront()`, which is the read or, in a background
-/// isolate's service, a constant `false` (pinned below); and a literal
-/// `false`, in the Android service's isolate, which is never in front. A
-/// session start carries none: the service claims once it holds the engine.
+/// layer that does not decide anything (and never assigns it: see below); an
+/// `inFront()` handed in, called at the bridge call (each one given is in
+/// [_inFrontSites]); and the circle service's `_appInFront()`, which is the
+/// read or, in a background isolate's service, a constant `false` (pinned
+/// below).
 ///
 /// A new site is added here in the change that adds it — which is the point:
 /// someone has to say where its claim comes from.
@@ -59,32 +60,14 @@ const _claimSites = <String, List<String>>{
   // The publisher's relay-list pass asks the own-inbox gift-wrap read only in
   // front of the user (P4), and its `KeyPackage` pass does nothing elsewhere.
   'lib/src/providers/key_package_provider.dart': [
-    'maintainRelayList(foreground: appIsResumed())',
     'maintainKeyPackage(foreground: appIsResumed())',
   ],
   'lib/src/providers/maintenance_scheduler_provider.dart': [
-    'driveOwed(foreground: appIsResumed())',
     'maintainKeyPackage(foreground: appIsResumed())',
-    // A burst's fold of the relay-list task claims nothing; the timer's tick
-    // claims the strict read.
-    'maintainRelayList(foreground: false)',
-    'maintainRelayList(foreground: appIsResumed())',
     'maintainSubscriptionHealth(foreground: appIsResumed())',
   ],
-  // The Android service's cycle drives its stored records claiming nothing.
-  'lib/src/services/background_location_task.dart': [
-    'resume(foreground: false)',
-    'sealLocation(foreground: false)',
-  ],
-  // The leaver backstop claims what its caller's lifecycle read says at each
-  // call: `appIsResumed` from a foreground plane, none from a background one.
-  'lib/src/services/leaver_backstop.dart': [
-    'resumeLeave(foreground: inFront?.call() ?? false)',
-  ],
   'lib/src/services/maintenance_service.dart': [
-    'resume(foreground: foreground)',
     'maintainKeyPackage(foreground: foreground)',
-    'maintainRelayList(foreground: foreground)',
     'maintainSubscriptionHealth(foreground: foreground)',
   ],
   // The circle changes the user makes, handed to the fanout driver once the
@@ -95,15 +78,12 @@ const _claimSites = <String, List<String>>{
     'addMembers(foreground: await _foreground())',
     'updateCircleRelays(foreground: await _foreground())',
     'repairRotation(foreground: await _foreground())',
-    // A location's seal.
-    'sealLocation(foreground: _appInFront())',
-    // A polled event's ingest.
-    'ingest(foreground: _appInFront())',
     'circleRecovery(foreground: _appInFront())',
   ],
   'lib/src/services/nostr_relay_service.dart': [
+    'runRefusedRefetch(foreground: inFront())',
     'maintainKeyPackage(foreground: foreground)',
-    'maintainRelayList(foreground: foreground)',
+    'maintainRelayList(foreground: inFront())',
     'maintainSubscriptionHealth(foreground: foreground)',
     'createCircleDriven(foreground: foreground)',
     'addMembersDriven(foreground: foreground)',
@@ -113,28 +93,42 @@ const _claimSites = <String, List<String>>{
     'selfDemoteDriven(foreground: foreground)',
     'repairRotationDriven(foreground: foreground)',
     'circleRecovery(foreground: foreground)',
-    'ingestDriven(foreground: foreground)',
-    'resumeDriven(foreground: foreground)',
-    'sealLocationDriven(foreground: foreground)',
-    'resumeLeaveDriven(foreground: foreground)',
+    'ingestDriven(foreground: inFront())',
+    'resumeDriven(foreground: inFront())',
+    'sealLocationDriven(foreground: inFront())',
+    'resumeLeaveDriven(foreground: inFront())',
   ],
   'lib/src/services/nostr_subscription_service.dart': [
+    'startSession(foreground: appIsResumed())',
     'resumeAfterBackground(foreground: appIsResumed())',
     // The network-change re-dial (`NetworkChangeReconnector`).
     'reconnectAfterNetworkChange(foreground: appIsResumed())',
     'claimForeground(foreground: appIsResumed())',
+    'settleBeforePause(foreground: appIsResumed())',
+    'pauseSubscriptions(foreground: appIsResumed())',
   ],
 };
 
-/// Every `inFront:` argument in `lib/`, by file: what a caller hands a leave's
-/// carry-on as its lifecycle read, which the backstop then claims from at
-/// each call (`leaver_backstop.dart`), and what a sweep in front of the user
-/// may send by (`sweepSendsInFront`). Three spellings are allowed: a tear-off
-/// of the strict read, a parameter named `inFront` handed on untouched, and
-/// a service's own field, which is the strict read or a constant `false`
-/// (pinned below).
+/// Every `inFront:` argument in `lib/`, by file: the lifecycle read a caller
+/// hands the layer that makes the bridge call, which claims from it there, and
+/// what a sweep in front of the user may send by (`sweepSendsInFront`). Four
+/// spellings are allowed: a tear-off of the strict read; `neverInFront`, a
+/// constant `false` (pinned below), from a burst's fold and the Android
+/// service's isolate; a parameter named `inFront` handed on untouched, or
+/// `neverInFront` where a background plane passed none; and a service's own
+/// field, which is the strict read or a constant `false` (pinned below).
 const _inFrontSites = <String, List<String>>{
+  'lib/src/providers/key_package_provider.dart': [
+    'maintainRelayList(inFront: appIsResumed)',
+  ],
   'lib/src/pages/map_shell.dart': ['carryOnLeavesNow(inFront: appIsResumed)'],
+  'lib/src/services/background_location_task.dart': [
+    'resume(inFront: neverInFront)',
+    'sealLocation(inFront: neverInFront)',
+  ],
+  'lib/src/services/leaver_backstop.dart': [
+    'resumeLeave(inFront: inFront ?? neverInFront)',
+  ],
   // The single-flight carry-on records each caller's read in an ask (a record
   // built from the parameter, or merged from another ask) and hands it on.
   'lib/src/providers/maintenance_scheduler_provider.dart': [
@@ -145,17 +139,29 @@ const _inFrontSites = <String, List<String>>{
     'migrateToCore(inFront: inFront)',
     'carryOnLeaves(inFront: inFront)',
     'carryOnLeavesNow(inFront: appIsResumed)',
+    'driveOwed(inFront: appIsResumed)',
     'carryOnLeavesNow(inFront: appIsResumed)',
+    // A burst's fold of the relay-list task claims nothing; the timer's tick
+    // claims the strict read.
+    'maintainRelayList(inFront: neverInFront)',
+    'maintainRelayList(inFront: appIsResumed)',
   ],
   'lib/src/providers/service_providers.dart': [
     'carryOnLeavesNow(inFront: appIsResumed)',
   ],
-  'lib/src/services/maintenance_service.dart': ['carryOn(inFront: inFront)'],
+  'lib/src/services/maintenance_service.dart': [
+    'carryOn(inFront: inFront)',
+    'resume(inFront: inFront)',
+    'maintainRelayList(inFront: inFront)',
+  ],
   'lib/src/services/catchup_service.dart': [
     'sweepSendsInFront(inFront: _inFront)',
+    'runRefusedRefetch(inFront: _inFront)',
   ],
   'lib/src/services/nostr_circle_service.dart': [
     'sweepSendsInFront(inFront: _appInFront)',
+    'sealLocation(inFront: _appInFront)',
+    'ingest(inFront: _appInFront)',
   ],
 };
 
@@ -724,6 +730,15 @@ void main() {
             'over it, on the way',
       );
     }
+  });
+
+  test('the read of a caller that is never in front is a constant no', () {
+    expect(
+      _code(
+        File('lib/src/services/background_sends_gate.dart').readAsStringSync(),
+      ),
+      contains('bool neverInFront() => false;'),
+    );
   });
 
   test('the strict read is strict', () {

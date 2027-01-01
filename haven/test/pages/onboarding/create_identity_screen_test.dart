@@ -2335,7 +2335,7 @@ class _FakeMaintenance extends MaintenanceService {
 
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
-    required bool foreground,
+    required bool Function() inFront,
     BackgroundSendsRead? background,
   }) async {
     calls.add('relayList');

@@ -27,6 +27,7 @@ import 'package:haven/src/rust/api.dart';
 // function can be called from the identically-named method below without
 // shadowing/recursion.
 import 'package:haven/src/rust/api.dart' as rust_ffi;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_change_driver.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
@@ -661,13 +662,18 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async {
     try {
       final manager = await _ensureInitialized();
+      final sends = inFront() ? null : await background();
       final r = await manager.runRefusedRefetch(
         circle: circle,
         maxDurationSecs: BigInt.from(maxDurationSecs),
+        foreground: inFront(),
+        background: sends,
       );
       return CatchupResult(
         circlesSwept: r.circlesSwept,
@@ -717,17 +723,18 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
     // Best-effort: never throws. Secret bytes consumed + zeroized Rust-side.
     try {
       final manager = await _ensureInitialized();
+      final sends = inFront() ? null : await background();
       final r = await manager.maintainRelayList(
         circle: circle,
         identitySecretBytes: identitySecretBytes,
-        foreground: foreground,
-        background: background,
+        foreground: inFront(),
+        background: sends,
       );
       for (final (send, list) in [
         (ClockedSend.inboxRelayList, r.inbox),
@@ -1022,12 +1029,16 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<IngestOutcomeFfi> ingest({
     required CircleManagerFfi circle,
     required String eventJson,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) => _driving(() async {
-    final outcome = await (await _ensureInitialized()).ingestDriven(
+    final manager = await _ensureInitialized();
+    final sends = inFront() ? null : await background();
+    final outcome = await manager.ingestDriven(
       circle: circle,
       eventJson: eventJson,
-      foreground: foreground,
+      foreground: inFront(),
+      background: sends,
     );
     return _heard(
       outcome,
@@ -1039,13 +1050,15 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   @override
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) => _driving(() async {
-    final outcome = await (await _ensureInitialized()).resumeDriven(
+    final manager = await _ensureInitialized();
+    final sends = inFront() ? null : await background();
+    final outcome = await manager.resumeDriven(
       circle: circle,
-      foreground: foreground,
-      background: background,
+      foreground: inFront(),
+      background: sends,
     );
     return _heard(
       outcome,
@@ -1060,15 +1073,16 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
-    required bool foreground,
+    required bool Function() inFront,
     required BigInt? sendsEpoch,
   }) => _driving(location: true, () async {
     final manager = await _ensureInitialized();
     final fix = await (_fixOf ?? _coreFix)(latitude, longitude);
     try {
       // After every await above: a foreground caller's own choice ends only
-      // what was under way before it.
-      final epoch = foreground ? manager.backgroundSendsEpoch() : sendsEpoch;
+      // what was under way before it, and one the user has left behind by now
+      // has only the token it named.
+      final epoch = inFront() ? manager.backgroundSendsEpoch() : sendsEpoch;
       if (epoch == null) {
         throw const RelayServiceException('No sends token for a location');
       }
@@ -1076,7 +1090,7 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
         circle: circle,
         mlsGroupId: mlsGroupId,
         location: fix,
-        foreground: foreground,
+        foreground: inFront(),
         sendsEpoch: epoch,
       );
       // A sealed fix was sent too, so the complaint may be the location's,
@@ -1152,19 +1166,21 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) {
     final key = mlsGroupId.join(',');
     final press = _leavePresses[key];
     if (press != null) return press;
     return _leaveCarryOns[key] ??=
         _driving(() async {
-          final outcome = await (await _ensureInitialized()).resumeLeaveDriven(
+          final manager = await _ensureInitialized();
+          final sends = inFront() ? null : await background();
+          final outcome = await manager.resumeLeaveDriven(
             circle: circle,
             mlsGroupId: mlsGroupId,
-            foreground: foreground,
-            background: background,
+            foreground: inFront(),
+            background: sends,
           );
           return _heard(
             outcome,

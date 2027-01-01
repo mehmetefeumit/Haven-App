@@ -4,6 +4,7 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
@@ -32,6 +33,8 @@ class _ThrowingRelayManager implements RelayManagerFfi {
   Future<CatchupResultFfi> runRefusedRefetch({
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) async => throw _planted;
 
   @override
@@ -71,7 +74,11 @@ void main() {
       _ThrowingRelayManager(),
     );
 
-    final result = await relay.runRefusedRefetch(circle: _FakeCircleManager());
+    final result = await relay.runRefusedRefetch(
+      circle: _FakeCircleManager(),
+      inFront: neverInFront,
+      background: unreadBackgroundSends,
+    );
 
     expect(result.eventsApplied, 0);
     logs

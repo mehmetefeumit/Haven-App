@@ -740,7 +740,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       // The strict read, at the call.
       final driven = await ref
           .read(maintenanceServiceProvider)
-          .driveOwed(foreground: appIsResumed());
+          .driveOwed(inFront: appIsResumed);
       // A logout during the drive: what follows would be the next identity's.
       if (!_isCurrent(generation)) return;
       if (driven != null) {
@@ -953,10 +953,10 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       begunInFront = burst == null && appIsResumed();
       result = burst != null
           ? await maintenance.maintainRelayList(
-              foreground: false,
+              inFront: neverInFront,
               background: burst,
             )
-          : await maintenance.maintainRelayList(foreground: appIsResumed());
+          : await maintenance.maintainRelayList(inFront: appIsResumed);
       debugPrint(
         '[Maintenance] relay-list tick: inbox=${result.inbox.action.name}, '
         'keyPackage=${result.keyPackage.action.name}',

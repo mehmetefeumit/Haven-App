@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/models/own_relay_board.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart' show ReinviteDelivery;
 import 'package:haven/src/services/maintenance_service.dart';
 import 'package:haven/src/services/relay_service.dart';
@@ -60,13 +61,13 @@ class _RecordingRelay extends MockRelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
     relayListCalls++;
     capturedRelayListSecret = identitySecretBytes;
-    relayListClaims.add(foreground);
-    relayListSends.add(background);
+    relayListClaims.add(inFront());
+    relayListSends.add(await background());
     return const RelayListMaintenanceResult(
       inbox: RelayListCategoryResult(
         action: RelayListMaintenanceAction.republished,
@@ -379,7 +380,7 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3],
       );
 
-      final result = await service.maintainRelayList(foreground: true);
+      final result = await service.maintainRelayList(inFront: () => true);
 
       expect(relay.relayListCalls, 1);
       expect(result.inbox.action, RelayListMaintenanceAction.republished);
@@ -393,8 +394,8 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3],
       );
 
-      await service.maintainRelayList(foreground: true);
-      await service.maintainRelayList(foreground: false);
+      await service.maintainRelayList(inFront: () => true);
+      await service.maintainRelayList(inFront: () => false);
 
       expect(relay.relayListClaims, [true, false]);
     });
@@ -423,14 +424,14 @@ void main() {
         );
         for (final answer in [sends, null]) {
           await service.maintainRelayList(
-            foreground: false,
+            inFront: () => false,
             background: () async {
               order.add('read');
               return answer;
             },
           );
         }
-        await service.maintainRelayList(foreground: true);
+        await service.maintainRelayList(inFront: () => true);
 
         expect(relay.relayListSends, [sends, null, null]);
         expect(order.take(3), ['session', 'secret', 'read']);
@@ -446,7 +447,7 @@ void main() {
         identitySecretBytes: () async => [4, 5, 6],
       );
 
-      await service.maintainRelayList(foreground: false);
+      await service.maintainRelayList(inFront: () => false);
 
       final captured = relay.capturedRelayListSecret;
       expect(captured, isNotNull);
@@ -466,7 +467,7 @@ void main() {
           identitySecretBytes: () async => [1],
         );
 
-        final result = await service.maintainRelayList(foreground: false);
+        final result = await service.maintainRelayList(inFront: () => false);
 
         expect(relay.relayListCalls, 0);
         for (final category in [result.inbox, result.keyPackage]) {
@@ -676,13 +677,44 @@ void main() {
         ..resumeOutcome = driveOutcome(retryAfterMs: BigInt.from(3600000));
       final maintenance = service(driver, clock: () => now);
 
-      await maintenance.driveOwed(foreground: true);
+      await maintenance.driveOwed(inFront: () => true);
       now = now.add(const Duration(minutes: 15));
-      await maintenance.driveOwed(foreground: true);
+      await maintenance.driveOwed(inFront: () => true);
 
       expect(driver.calls, ['resume', 'resume']);
       expect(driver.foregrounds, [true, true]);
       expect(driver.backgrounds, [null, null]);
+    });
+
+    test('a user who leaves before the drive is made: it carries the word '
+        'read then, as a tick of the lists does', () async {
+      final driver = FakeChangeDriver();
+      final relay = _RecordingRelay();
+      final sends = BackgroundSendsFfi(
+        permitted: true,
+        epoch: BigInt.from(7),
+        windowMs: BigInt.from(900),
+      );
+      var inFront = true;
+      final maintenance = MaintenanceService(
+        relayService: relay,
+        circleManagerFactory: () async {
+          inFront = false;
+          return _FakeCircleManager();
+        },
+        identitySecretBytes: () async => [1, 2, 3],
+        changeDriver: driver,
+        background: () async => sends,
+      );
+
+      await maintenance.driveOwed(inFront: () => inFront);
+      inFront = true;
+      await maintenance.maintainRelayList(inFront: () => inFront);
+
+      expect(driver.foregrounds, [false]);
+      expect(driver.backgrounds, [sends]);
+      expect(relay.relayListClaims, [false]);
+      expect(relay.relayListSends, [sends]);
     });
 
     test("the drive's replay is handed on for conversion, and an errored "
@@ -700,7 +732,10 @@ void main() {
       final driver = FakeChangeDriver()
         ..resumeOutcome = driveOutcome(errored: true, replayed: replay);
 
-      await service(driver, onReplayed: seen.add).driveOwed(foreground: true);
+      await service(
+        driver,
+        onReplayed: seen.add,
+      ).driveOwed(inFront: () => true);
 
       expect(seen, [replay]);
       logs
@@ -711,7 +746,7 @@ void main() {
     test('away from the foreground, the driver is not asked at all', () async {
       final driver = FakeChangeDriver();
 
-      expect(await service(driver).driveOwed(foreground: false), isNull);
+      expect(await service(driver).driveOwed(inFront: () => false), isNull);
       expect(driver.calls, isEmpty, reason: 'a relay asked for nothing due');
     });
 
@@ -732,7 +767,7 @@ void main() {
           maintenanceAfterMs: BigInt.from(300000),
         );
 
-      final owed = (await service(driver).driveOwed(foreground: true))!;
+      final owed = (await service(driver).driveOwed(inFront: () => true))!;
       expect(owed.left.map((l) => l.mlsGroupId), [
         [1],
         [2],
@@ -744,11 +779,11 @@ void main() {
       expect(owed.maintenanceAfter, const Duration(minutes: 5));
 
       driver.resumeOutcome = driveOutcome(maintenanceAfterMs: BigInt.zero);
-      final due = (await service(driver).driveOwed(foreground: true))!;
+      final due = (await service(driver).driveOwed(inFront: () => true))!;
       expect(due.maintenanceAfter, Duration.zero);
 
       driver.resumeOutcome = driveOutcome();
-      final nothing = (await service(driver).driveOwed(foreground: true))!;
+      final nothing = (await service(driver).driveOwed(inFront: () => true))!;
       expect(nothing.maintenanceAfter, isNull);
     });
 
@@ -770,7 +805,7 @@ void main() {
           ],
         );
 
-      await service(driver).driveOwed(foreground: true);
+      await service(driver).driveOwed(inFront: () => true);
 
       expect(
         logs.lines.where((l) => l!.contains('re-invite')),
@@ -792,7 +827,7 @@ void main() {
       final driver = FakeChangeDriver()
         ..throws = StateError('circle 0xdeadbeefcafe relay wss://private.x');
 
-      expect(await service(driver).driveOwed(foreground: true), isNull);
+      expect(await service(driver).driveOwed(inFront: () => true), isNull);
       logs
         ..assertContains('[Maintenance] drive failed')
         ..assertNoNeedles(['deadbeefcafe', 'wss://private.x']);

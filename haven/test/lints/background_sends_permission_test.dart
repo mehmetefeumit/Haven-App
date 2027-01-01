@@ -23,9 +23,23 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../helpers/direct_statements.dart';
 
-/// Every `background:` argument in `lib/`, by file and call. `null` belongs to
-/// the one drive made only in front of the user.
+/// Every `background:` and `backgroundSends:` argument in `lib/`, by file and
+/// call: a read handed on to the layer that makes the bridge call, or the value
+/// that layer read for it (`sends`; `null` in front of the user, where it goes
+/// unread).
 const _backgroundSites = <String, List<String>>{
+  'lib/src/providers/service_providers.dart': [
+    'NostrCircleService(backgroundSends: () => '
+        'ref.read(backgroundSendsGateProvider).read())',
+    'NostrSubscriptionService(background: () => '
+        'ref.read(backgroundSendsGateProvider).read())',
+    'MaintenanceService(background: () => '
+        'ref.read(backgroundSendsGateProvider).read())',
+  ],
+  'lib/src/services/catchup_service.dart': [
+    'runRefusedRefetch(background: () => '
+        '_gate.read(window: _unboundedByOs ? null : window))',
+  ],
   'lib/src/providers/maintenance_scheduler_provider.dart': [
     '_carryOn(background: sends)',
     '?(background: background)',
@@ -38,19 +52,32 @@ const _backgroundSites = <String, List<String>>{
     'carryOn(background: gate.read)',
   ],
   'lib/src/services/background_location_task.dart': [
-    'resume(background: await _sendsGate(relay).read())',
+    'withInjectedManager(backgroundSends: _sendsGate(_relayService!).read)',
+    'resume(background: _sendsGate(relay).read)',
     'carryOn(background: _sendsGate(relay).read)',
   ],
-  'lib/src/services/leaver_backstop.dart': ['resumeLeave(background: sends)'],
+  'lib/src/services/leaver_backstop.dart': [
+    'resumeLeave(background: background)',
+  ],
   'lib/src/services/maintenance_service.dart': [
-    'carryOn(background: background)',
-    'resume(background: null)',
-    'maintainRelayList(background: await background?.call())',
+    'carryOn(background: background ?? _background)',
+    'resume(background: _background)',
+    'maintainRelayList(background: background ?? _background)',
+  ],
+  'lib/src/services/nostr_circle_service.dart': [
+    'ingest(background: _backgroundSends)',
   ],
   'lib/src/services/nostr_relay_service.dart': [
-    'maintainRelayList(background: background)',
-    'resumeDriven(background: background)',
-    'resumeLeaveDriven(background: background)',
+    'runRefusedRefetch(background: sends)',
+    'maintainRelayList(background: sends)',
+    'ingestDriven(background: sends)',
+    'resumeDriven(background: sends)',
+    'resumeLeaveDriven(background: sends)',
+  ],
+  'lib/src/services/nostr_subscription_service.dart': [
+    'startSession(background: sends)',
+    'settleBeforePause(background: sends)',
+    'pauseSubscriptions(background: sends)',
   ],
 };
 
@@ -218,7 +245,8 @@ void main() {
     for (final entry in lib.entries) {
       final sites = [
         for (final a in _argumentsIn(entry.value).found)
-          if (a.name == 'background') '${a.call}(background: ${a.value})',
+          if ({'background', 'backgroundSends'}.contains(a.name))
+            '${a.call}(${a.name}: ${a.value})',
       ];
       if (sites.isNotEmpty) found[entry.key] = sites;
     }

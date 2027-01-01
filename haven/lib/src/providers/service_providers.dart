@@ -248,6 +248,7 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
     // reads this provider, so an eager read would form a cycle.
     settleForeground: () =>
         ref.read(subscriptionServiceProvider).settleForegroundClaim(),
+    backgroundSends: () => ref.read(backgroundSendsGateProvider).read(),
     // Dark Matter (DM-4): `CircleManagerFfi.newInstance` hard-requires the
     // device identity's secret bytes at construction time (it binds the
     // account identity, the NIP-59 welcome signer, and the
@@ -741,6 +742,7 @@ final liveEventRouterProvider = Provider<LiveEventRouter>((ref) {
 final subscriptionServiceProvider = Provider<SubscriptionService>((ref) {
   return NostrSubscriptionService(
     router: ref.read(liveEventRouterProvider),
+    background: () => ref.read(backgroundSendsGateProvider).read(),
     // Read at the call, not here: the health model watches providers that
     // read this one, so an eager read would form a cycle.
     onStopOutcome: (outcome) => _safeInvalidate(
@@ -798,6 +800,7 @@ final catchupServiceProvider = Provider<CatchupService>((ref) {
 final maintenanceServiceProvider = Provider<MaintenanceService>((ref) {
   return MaintenanceService(
     relayService: ref.read(relayServiceProvider),
+    background: () => ref.read(backgroundSendsGateProvider).read(),
     circleManagerFactory: () async {
       final circleService = ref.read(circleServiceProvider);
       if (circleService is! NostrCircleService) {

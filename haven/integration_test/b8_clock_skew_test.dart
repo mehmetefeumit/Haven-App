@@ -1249,7 +1249,7 @@ _publishViaProductionPath({
       mlsGroupId: circle.mlsGroupId,
       latitude: coords.lat,
       longitude: coords.lon,
-      foreground: true,
+      inFront: () => true,
       sendsEpoch: await relayService.backgroundSendsEpoch(),
     );
     final sealed = seal.sealed;

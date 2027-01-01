@@ -14,6 +14,21 @@ import 'package:haven/src/services/background_sends_permission.dart';
 /// Reads what one background call may send: made anew for each call.
 typedef BackgroundSendsRead = Future<BackgroundSendsFfi?> Function();
 
+/// The lifecycle read of a caller that is never the app in front of its user:
+/// a burst's fold and the background isolates.
+bool neverInFront() => false;
+
+/// The read of a caller nothing gave one: nothing may be sent.
+Future<BackgroundSendsFfi?> unreadBackgroundSends() async => null;
+
+/// What a sweep of [window] may send when nothing says it may send anything:
+/// it receives, and sends nothing.
+BackgroundSendsFfi receiveOnlySends(Duration window) => BackgroundSendsFfi(
+  epoch: BigInt.zero,
+  permitted: false,
+  windowMs: BigInt.from(window.inMilliseconds),
+);
+
 /// The process's latch on background sends, shared by every isolate in it.
 abstract interface class BackgroundSendsLatch {
   /// The latch's token: a call given one read before an [endBackgroundSends]

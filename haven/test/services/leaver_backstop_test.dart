@@ -10,6 +10,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 
 import '../helpers/fake_change_driver.dart';
@@ -35,6 +36,7 @@ void main() {
       final carried = await t.backstop.carryOn(
         manager: t.manager,
         driver: t.driver,
+        background: unreadBackgroundSends,
       );
 
       expect(
@@ -58,6 +60,7 @@ void main() {
     await t.backstop.carryOn(
       manager: t.manager,
       driver: driver,
+      background: unreadBackgroundSends,
       inFront: () => resumed,
     );
 
@@ -84,6 +87,7 @@ void main() {
       Future<LeaveCarryOn> wake() => t.backstop.carryOn(
         manager: t.manager,
         driver: t.driver,
+        background: unreadBackgroundSends,
         inFront: () => true,
       );
       final carried = await wake();
@@ -111,6 +115,7 @@ void main() {
     final carried = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
       inFront: () => true,
     );
 
@@ -139,6 +144,7 @@ void main() {
     Future<void> wake() => t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
       inFront: () => true,
     );
 
@@ -169,10 +175,18 @@ void main() {
         changeNewlyAccepted: false,
       ),
     };
-    await t.backstop.carryOn(manager: t.manager, driver: t.driver);
+    await t.backstop.carryOn(
+      manager: t.manager,
+      driver: t.driver,
+      background: unreadBackgroundSends,
+    );
     now = now.add(const Duration(seconds: 10));
 
-    await t.backstop.carryOn(manager: t.manager, driver: t.driver);
+    await t.backstop.carryOn(
+      manager: t.manager,
+      background: unreadBackgroundSends,
+      driver: t.driver,
+    );
     expect(t.driver.groupIds, [
       a,
       b,
@@ -181,6 +195,7 @@ void main() {
     await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
       pastWaits: true,
     );
 
@@ -206,6 +221,7 @@ void main() {
     final first = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
     );
     expect(first.namedWait, const Duration(seconds: 60));
     expect(first.unnamedStanding, isTrue);
@@ -215,6 +231,7 @@ void main() {
     final later = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
     );
     expect(
       later.namedWait,
@@ -227,6 +244,7 @@ void main() {
     final forgotten = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
     );
     expect(forgotten.standing, isFalse, reason: 'a forgotten wait still held');
   });
@@ -247,6 +265,7 @@ void main() {
     final carried = await t.backstop.carryOn(
       manager: t.manager,
       driver: driver,
+      background: unreadBackgroundSends,
     );
 
     expect(carried.left.map((c) => c.mlsGroupId), [b]);
@@ -268,6 +287,7 @@ void main() {
       final carried = await t.backstop.carryOn(
         manager: _Roster.unreadable(),
         driver: t.driver,
+        background: unreadBackgroundSends,
         inFront: () => true,
       );
 
@@ -297,8 +317,8 @@ class _FailingFor extends FakeChangeDriver {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) {
     if (mlsGroupId.join(',') == failing.join(',')) {
       return Future.error(StateError(planted));
@@ -306,13 +326,14 @@ class _FailingFor extends FakeChangeDriver {
     return super.resumeLeave(
       circle: circle,
       mlsGroupId: mlsGroupId,
-      foreground: foreground,
+      inFront: inFront,
       background: background,
     );
   }
 }
 
-/// A driver that runs [onCall] inside each `resumeLeave`, before answering.
+/// A driver that runs [onCall] inside each `resumeLeave`, once the core has
+/// been told and before it answers.
 class _OnCall extends FakeChangeDriver {
   _OnCall(this.onCall);
 
@@ -322,16 +343,17 @@ class _OnCall extends FakeChangeDriver {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) {
-    onCall();
-    return super.resumeLeave(
+    final answer = super.resumeLeave(
       circle: circle,
       mlsGroupId: mlsGroupId,
-      foreground: foreground,
+      inFront: inFront,
       background: background,
     );
+    onCall();
+    return answer;
   }
 }
 

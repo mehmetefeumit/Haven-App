@@ -73,6 +73,7 @@ class NostrCircleService implements CircleService {
     bool Function()? isForegrounded,
     CircleChangeDriver? changeDriver,
     Future<void> Function()? settleForeground,
+    BackgroundSendsRead backgroundSends = unreadBackgroundSends,
     Future<CircleNamesPreviewFfi> Function({required String dataDir})?
     circleNamesReader,
   }) : _relayService = relayService,
@@ -82,6 +83,7 @@ class NostrCircleService implements CircleService {
                ? relayService as CircleChangeDriver
                : null),
        _appInFront = appIsResumed,
+       _backgroundSends = backgroundSends,
        _readCircleNames = circleNamesReader ?? frb_api.circleNamesPreview,
        _settleForeground = settleForeground,
        _sessionHandover = sessionHandover,
@@ -111,6 +113,7 @@ class NostrCircleService implements CircleService {
     required RelayService relayService,
     required CircleManagerFfi injectedManager,
     CircleChangeDriver? changeDriver,
+    BackgroundSendsRead backgroundSends = unreadBackgroundSends,
     @visibleForTesting bool Function()? appInFront,
     @visibleForTesting Future<void> Function()? settleForeground,
   }) : _relayService = relayService,
@@ -123,6 +126,7 @@ class NostrCircleService implements CircleService {
        // change it could ask for is refused by the engine, whatever the
        // binding of the isolate reads.
        _appInFront = appInFront ?? _neverInFront,
+       _backgroundSends = backgroundSends,
        _settleForeground = settleForeground,
        _dataDirectoryProvider = const PathProviderDataDirectory(),
        _keyringInitializer = initKeyringStore,
@@ -156,6 +160,9 @@ class NostrCircleService implements CircleService {
   final bool Function() _appInFront;
 
   static bool _neverInFront() => false;
+
+  /// What an event's ingest may send away from the foreground.
+  final BackgroundSendsRead _backgroundSends;
 
   /// Lets the app's own live session settle its foreground claim.
   final Future<void> Function()? _settleForeground;
@@ -1364,7 +1371,7 @@ class NostrCircleService implements CircleService {
         mlsGroupId: mlsGroupId,
         latitude: latitude,
         longitude: longitude,
-        foreground: _appInFront(),
+        inFront: _appInFront,
         sendsEpoch: sendsEpoch,
       );
       if (outcome.errored) {
@@ -1429,7 +1436,8 @@ class NostrCircleService implements CircleService {
       final outcome = await _driver('Failed to decrypt location').ingest(
         circle: manager,
         eventJson: eventJson,
-        foreground: _appInFront(),
+        inFront: _appInFront,
+        background: _backgroundSends,
       );
       if (outcome.errored) {
         debugPrint('[Circle] ingest drive ended on an error');

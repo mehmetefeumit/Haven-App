@@ -69,7 +69,7 @@ final keyPackagePublisherProvider =
       // goes, and the 10050 is up before anyone can send a Welcome.
       // The gift-wrap read is asked only in front of the user (P4).
       final relayListResult = await maintenanceService.maintainRelayList(
-        foreground: appIsResumed(),
+        inFront: appIsResumed,
       );
       debugPrint(
         '[KeyPackage] relay-list tick: '

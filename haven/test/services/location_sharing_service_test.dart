@@ -3,6 +3,7 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
@@ -3446,6 +3447,8 @@ class _MutableMockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -3462,8 +3465,8 @@ class _MutableMockRelayService with FakeSendsLatch implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => relayListsCurrent;
 
   @override
@@ -3555,6 +3558,8 @@ class _PauseRacingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -3571,8 +3576,8 @@ class _PauseRacingRelayService with FakeSendsLatch implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => relayListsCurrent;
 
   @override
@@ -3655,6 +3660,8 @@ class _SinceCapturingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
@@ -3671,8 +3678,8 @@ class _SinceCapturingRelayService with FakeSendsLatch implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => relayListsCurrent;
 
   @override

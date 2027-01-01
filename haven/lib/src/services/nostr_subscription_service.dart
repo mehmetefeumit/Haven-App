@@ -3,10 +3,14 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart'
     show kLiveSyncRestartBudget;
 import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/subscription_service.dart';
+
+/// What a start directly into a burst is given.
+typedef _IntoBurst = ({Duration budget, BackgroundSendsFfi? sends});
 
 /// The Rust-backed [SubscriptionService]: builds a [LiveSyncFfi] engine, starts
 /// the session, and feeds `liveEvents()` to a [LiveEventRouter] for the session
@@ -25,12 +29,17 @@ class NostrSubscriptionService implements SubscriptionService {
   NostrSubscriptionService({
     required LiveEventRouter router,
     required Future<LiveSyncFfi> Function() engineFactory,
+    BackgroundSendsRead background = unreadBackgroundSends,
     this.onStopOutcome,
   }) : _router = router,
-       _engineFactory = engineFactory;
+       _engineFactory = engineFactory,
+       _background = background;
 
   final LiveEventRouter _router;
   final Future<LiveSyncFfi> Function() _engineFactory;
+
+  /// What a call made away from the foreground may send, read for that call.
+  final BackgroundSendsRead _background;
 
   /// Notified with the result of every [stop] — twice for one given up on:
   /// `stillHolding` at the give-up, then the engine's own answer when its stop
@@ -157,7 +166,13 @@ class NostrSubscriptionService implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
-  }) => _start(groups, inboxRelays, _stopsAsked, burstBudget: budget);
+    required BackgroundSendsFfi? sends,
+  }) => _start(
+    groups,
+    inboxRelays,
+    _stopsAsked,
+    burst: (budget: budget, sends: sends),
+  );
 
   /// [start], or — where a stop has ended the start in flight — a wait for
   /// that one to end, then a start. A stop that stops an adopted engine
@@ -168,25 +183,20 @@ class NostrSubscriptionService implements SubscriptionService {
     List<FfiGroupSpec> groups,
     List<String> inboxRelays,
     int stopsAsked, {
-    Duration? burstBudget,
+    _IntoBurst? burst,
   }) {
     final ended = _starting;
     if (ended != null && _startEnded) {
       return ended.then<void>((_) {}, onError: (Object _) {}).then((_) {
         if (_stopsAsked != stopsAsked) throw const SubscriptionStartEnded();
-        return _start(
-          groups,
-          inboxRelays,
-          stopsAsked,
-          burstBudget: burstBudget,
-        );
+        return _start(groups, inboxRelays, stopsAsked, burst: burst);
       });
     }
     return _starting ??=
         _startEngine(
           groups: groups,
           inboxRelays: inboxRelays,
-          burstBudget: burstBudget,
+          burst: burst,
         ).whenComplete(() {
           _starting = null;
           _startAdopted = false;
@@ -209,7 +219,7 @@ class NostrSubscriptionService implements SubscriptionService {
   Future<void> _startEngine({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
-    Duration? burstBudget,
+    _IntoBurst? burst,
   }) async {
     if (_engine != null) return; // idempotent
     final callerStopsAtStart = _stopsAskedByCallers;
@@ -228,18 +238,31 @@ class NostrSubscriptionService implements SubscriptionService {
       final engine = await _engineFactory();
       built = engine;
       _built = engine;
+      final sends = burst != null || appIsResumed()
+          ? null
+          : await _background();
       // A stop asked for while the factory ran found no engine to stop.
       if (_stopping != null) {
         endedByCaller = _stoppingByCaller;
         throw const _EndedByStop();
       }
-      if (burstBudget == null) {
-        await engine.startSession(groups: groups, inboxRelays: inboxRelays);
+      if (burst == null) {
+        final toldInFront = appIsResumed();
+        await engine.startSession(
+          groups: groups,
+          inboxRelays: inboxRelays,
+          foreground: appIsResumed(),
+          background: sends,
+        );
+        // The departure found no session to tell.
+        if (toldInFront && !appIsResumed()) _leaveFront(engine);
       } else {
         await engine.startSessionIntoBurst(
           groups: groups,
           inboxRelays: inboxRelays,
-          budgetMs: BigInt.from(burstBudget.inMilliseconds),
+          budgetMs: BigInt.from(burst.budget.inMilliseconds),
+          sendsPermitted: burst.sends?.permitted ?? false,
+          sendsEpoch: burst.sends?.epoch ?? BigInt.zero,
         );
       }
       // A session that started is proof the previous core drained (Rust refuses
@@ -278,7 +301,7 @@ class NostrSubscriptionService implements SubscriptionService {
       // handle is held — so a pause or a stop from here on reaches the engine
       // — and from a fresh read. A start into a burst claims nothing at all:
       // the burst that asked for it pauses it.
-      if (burstBudget == null) await claimForeground();
+      if (burst == null) await claimForeground();
       // A stop that landed during the claim took the engine: this start has
       // ended, and its caller must not read it as a session that came up.
       if (!identical(_engine, engine)) throw const _EndedByStop();
@@ -416,6 +439,46 @@ class NostrSubscriptionService implements SubscriptionService {
   }
 
   @override
+  void leaveFront() => _leaveFront(_engine ?? _built);
+
+  static void _leaveFront(LiveSyncFfi? engine) {
+    try {
+      engine?.leaveFront();
+    } on Object catch (e) {
+      debugPrint('[Subscription] departure failed: ${e.runtimeType}');
+    }
+  }
+
+  @override
+  bool get needsForegroundOpen {
+    if (_ends.isNotEmpty) return true;
+    if (_engine == null) return false;
+    return switch (lifecycle()) {
+      LiveLifecycleFfi.launched || LiveLifecycleFfi.foreground => false,
+      // No session under a held engine is a read that failed.
+      LiveLifecycleFfi.burst ||
+      LiveLifecycleFfi.paused ||
+      LiveLifecycleFfi.stopped ||
+      LiveLifecycleFfi.noSession => true,
+    };
+  }
+
+  final Set<Future<void>> _ends = {};
+
+  @override
+  Future<void>? get endsInFlight =>
+      _ends.isEmpty ? null : Future.wait(_ends.toList());
+
+  /// Runs a settle or a pause counted in [_ends] from the call itself. [end]
+  /// never throws.
+  Future<void> _ending(Future<void> Function() end) {
+    late final Future<void> out;
+    out = end().whenComplete(() => _ends.remove(out));
+    _ends.add(out);
+    return out;
+  }
+
+  @override
   Future<void> settleForegroundClaim() async {
     if (!appIsResumed()) return;
     await _startThenClaim().timeout(kLiveSyncRestartBudget, onTimeout: () {});
@@ -532,15 +595,19 @@ class NostrSubscriptionService implements SubscriptionService {
   }
 
   @override
-  Future<void> settleBeforePause() async {
-    final engine = _engine;
-    if (engine == null) return;
-    try {
-      await engine.settleBeforePause();
-    } on Object catch (e) {
-      debugPrint('[Subscription] settle failed: ${e.runtimeType}');
-    }
-  }
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) =>
+      _ending(() async {
+        if (_engine == null) return;
+        try {
+          final sends = appIsResumed() ? null : await (burst ?? _background)();
+          await _engine?.settleBeforePause(
+            foreground: appIsResumed(),
+            background: sends,
+          );
+        } on Object catch (e) {
+          debugPrint('[Subscription] settle failed: ${e.runtimeType}');
+        }
+      });
 
   /// Best-effort, and deliberately non-throwing: this is the caller's `finally`
   /// link, so a throw here would REPLACE whatever failure aborted the burst
@@ -554,16 +621,20 @@ class NostrSubscriptionService implements SubscriptionService {
   /// recovery is the next burst, which re-anchors from the stored live set
   /// whatever state this left behind.
   @override
-  Future<void> pauseSubscriptions() async {
-    await _startInFlight();
-    final engine = _engine;
-    if (engine == null) return;
-    try {
-      await engine.pauseSubscriptions();
-    } on Object catch (e) {
-      debugPrint('[Subscription] pause failed: ${e.runtimeType}');
-    }
-  }
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) =>
+      _ending(() async {
+        await _startInFlight();
+        if (_engine == null) return;
+        try {
+          final sends = appIsResumed() ? null : await (burst ?? _background)();
+          await _engine?.pauseSubscriptions(
+            foreground: appIsResumed(),
+            background: sends,
+          );
+        } on Object catch (e) {
+          debugPrint('[Subscription] pause failed: ${e.runtimeType}');
+        }
+      });
 
   @override
   Future<void> subscribeCircle(FfiGroupSpec spec) async {

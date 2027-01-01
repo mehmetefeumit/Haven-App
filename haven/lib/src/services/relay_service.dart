@@ -835,9 +835,12 @@ abstract class RelayService implements BackgroundSendsLatch {
   /// Runs only the redelivery of objects the engine refused for a local
   /// resource bound, for only the circles that owe one — what the live plane's
   /// `refetchOwed` status asks for. Sweeps no window. Best-effort — returns a
-  /// [CatchupResult.empty] on failure rather than throwing.
+  /// [CatchupResult.empty] on failure rather than throwing. [inFront] and
+  /// [background] are as `CircleChangeDriver.resume`'s.
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   });
 
@@ -900,16 +903,15 @@ abstract class RelayService implements BackgroundSendsLatch {
   /// 10050. `circle` is the circle-manager FFI handle; the secret bytes are
   /// consumed by the FFI and zeroized Rust-side.
   ///
-  /// [foreground] is the caller's claim that the app's lifecycle reads
-  /// `resumed`: pass `appIsResumed()` and nothing looser, and `false` from a
-  /// background burst. Only with it does the pass also ask each own inbox
+  /// [inFront] is the app's lifecycle read, made as the call to the core is:
+  /// pass `appIsResumed` and nothing looser, and `neverInFront` from a
+  /// background burst. Only in front does the pass also ask each own inbox
   /// relay for this account's gift wraps, on identity connections of its
   /// own, for the Relays page's refusal warning; without it the board keeps
   /// the last answers.
   ///
-  /// [background] is what a pass away from the user may send, as
-  /// `CircleChangeDriver.resume` takes it: `null` from the foreground, and
-  /// from the background when it could not be read — a list is then not
+  /// [background] reads what a pass away from the user may send, as
+  /// `CircleChangeDriver.resume` takes it; where it answers `null`, no list is
   /// published.
   ///
   /// Best-effort — returns [RelayListMaintenanceResult.failed] on failure
@@ -917,8 +919,8 @@ abstract class RelayService implements BackgroundSendsLatch {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   });
 
   /// Runs an M8 subscription-health maintenance tick (engine-coupled).

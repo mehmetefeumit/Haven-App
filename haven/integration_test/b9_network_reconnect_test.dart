@@ -1252,7 +1252,7 @@ void main() {
             mlsGroupId: creation.circle.mlsGroupId,
             latitude: _postLatitude,
             longitude: _postLongitude,
-            foreground: true,
+            inFront: () => true,
             sendsEpoch: await relayService.backgroundSendsEpoch(),
           );
           final sealed = seal.sealed;

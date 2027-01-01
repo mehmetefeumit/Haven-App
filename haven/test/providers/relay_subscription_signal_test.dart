@@ -518,7 +518,7 @@ class _StubMaintenanceService extends MaintenanceService {
 
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
-    required bool foreground,
+    required bool Function() inFront,
     BackgroundSendsRead? background,
   }) async => relayListsCurrent;
 

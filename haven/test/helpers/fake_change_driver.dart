@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_change_driver.dart';
 
 import 'fake_background_sends.dart';
@@ -245,6 +246,16 @@ class FakeChangeDriver implements CircleChangeDriver {
     required bool foreground,
   }) => _answer('repairRotation', circle, mlsGroupId, foreground, () => repair);
 
+  /// Reads what the call was told as the real driver does: a word on the
+  /// background only for a call made away from the front.
+  Future<bool> _word(
+    bool Function() inFront,
+    BackgroundSendsRead background,
+  ) async {
+    backgrounds.add(inFront() ? null : await background());
+    return inFront();
+  }
+
   /// What [circleRecovery] answers.
   RecoveryCauseFfi? recovery;
 
@@ -260,8 +271,10 @@ class FakeChangeDriver implements CircleChangeDriver {
   Future<IngestOutcomeFfi> ingest({
     required CircleManagerFfi circle,
     required String eventJson,
-    required bool foreground,
-  }) {
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
+  }) async {
+    final foreground = await _word(inFront, background);
     ingestedEvents.add(eventJson);
     final i = _ingested < ingests.length ? _ingested : ingests.length - 1;
     _ingested++;
@@ -271,10 +284,10 @@ class FakeChangeDriver implements CircleChangeDriver {
   @override
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
-  }) {
-    backgrounds.add(background);
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
+  }) async {
+    final foreground = await _word(inFront, background);
     return _answer('resume', circle, null, foreground, () => resumeOutcome);
   }
 
@@ -288,10 +301,10 @@ class FakeChangeDriver implements CircleChangeDriver {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
-  }) {
-    backgrounds.add(background);
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
+  }) async {
+    final foreground = await _word(inFront, background);
     return _answer(
       'resumeLeave',
       circle,
@@ -328,7 +341,7 @@ class FakeChangeDriver implements CircleChangeDriver {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
-    required bool foreground,
+    required bool Function() inFront,
     required BigInt? sendsEpoch,
   }) {
     sendsEpochs.add(sendsEpoch);
@@ -337,7 +350,7 @@ class FakeChangeDriver implements CircleChangeDriver {
       'sealLocation',
       circle,
       mlsGroupId,
-      foreground,
+      inFront(),
       () => sealOutcome,
     );
   }

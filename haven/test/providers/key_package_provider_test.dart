@@ -34,6 +34,7 @@ import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/maintenance_service.dart';
 import 'package:haven/src/services/relay_service.dart';
@@ -85,13 +86,13 @@ class _RecordingRelay extends MockRelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
     relayListCalls++;
     calls.add('relayList');
-    relayListClaims.add(foreground);
-    relayListSends.add(background);
+    relayListClaims.add(inFront());
+    relayListSends.add(inFront() ? null : await background());
     await relayListGate?.future;
     return relayListsCurrent;
   }

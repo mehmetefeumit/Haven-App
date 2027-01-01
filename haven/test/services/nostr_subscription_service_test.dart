@@ -1197,6 +1197,21 @@ void main() {
       expect(engine.burstOpenBudgets, [BigInt.from(42000)]);
     });
 
+    test('a burst whose word could not be read opens to receive, permitted '
+        'nothing, and makes no maintenance', () async {
+      final (service, engine) = await started();
+
+      final opened = await service.openBackgroundBurstWithin(
+        const Duration(seconds: 42),
+        sends: null,
+      );
+      await service.runBurstMaintenance(sends: null);
+
+      expect(opened, BurstOpenFfi.opened);
+      expect(engine.burstSends, [(permitted: false, epoch: BigInt.zero)]);
+      expect(engine.burstMaintenanceCalls, 0);
+    });
+
     test(
       'a start into a burst starts the session into the burst with its '
       'budget, and claims no foreground even with the app in front',
@@ -1216,10 +1231,12 @@ void main() {
           groups: const [],
           inboxRelays: const ['wss://inbox.example'],
           budget: const Duration(seconds: 7),
+          sends: BackgroundSendsFfi(permitted: true, epoch: BigInt.two),
         );
 
         expect(engine.calls, contains('startIntoBurst'));
         expect(engine.burstStartBudgets, [BigInt.from(7000)]);
+        expect(engine.burstSends, [(permitted: true, epoch: BigInt.two)]);
         expect(engine.startInboxRelays, [
           ['wss://inbox.example'],
         ]);
@@ -1942,7 +1959,12 @@ void main() {
             'session is up, un-paused, behind a pause that believes it ended '
             'it',
       );
-      expect(engine.calls, ['start', 'started', 'pause']);
+      expect(engine.calls, [
+        'start',
+        'started',
+        'leaveFront',
+        'pause',
+      ], reason: 'told in front, it hears the departure once it can');
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await service.stop();
     });

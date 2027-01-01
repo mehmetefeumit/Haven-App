@@ -15,6 +15,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
 import '../helpers/fake_background_sends.dart';
@@ -102,6 +103,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => _park(
     const IngestOutcomeFfi(
       verdict: ReceiveVerdictFfi.applied,
@@ -178,6 +180,8 @@ class _Opaque implements CircleManagerFfi, SealedLocationFfi, LocationMessage {
       throw UnimplementedError('unexpected call: ${invocation.memberName}');
 }
 
+bool _front() => true;
+
 void main() {
   late _Pool pool;
   late NostrRelayService service;
@@ -233,14 +237,20 @@ void main() {
     // out like every entry.
     'circleRecovery': (s) =>
         s.circleRecovery(circle: o, mlsGroupId: g, foreground: true),
-    'ingest': (s) => s.ingest(circle: o, eventJson: '{}', foreground: true),
-    'resume': (s) => s.resume(circle: o, foreground: true, background: null),
+    'ingest': (s) => s.ingest(
+      circle: o,
+      eventJson: '{}',
+      inFront: _front,
+      background: unreadBackgroundSends,
+    ),
+    'resume': (s) =>
+        s.resume(circle: o, inFront: _front, background: unreadBackgroundSends),
     'sealLocation': (s) => s.sealLocation(
       circle: o,
       mlsGroupId: g,
       latitude: 1,
       longitude: 2,
-      foreground: true,
+      inFront: _front,
       sendsEpoch: BigInt.zero,
     ),
     'publishLocation': (s) => s.publishLocation(sealed: o),
@@ -248,8 +258,8 @@ void main() {
     'resumeLeave': (s) => s.resumeLeave(
       circle: o,
       mlsGroupId: g,
-      foreground: true,
-      background: null,
+      inFront: _front,
+      background: unreadBackgroundSends,
     ),
   };
 

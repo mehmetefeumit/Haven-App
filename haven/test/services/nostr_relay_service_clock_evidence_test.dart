@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
@@ -95,6 +96,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) async => IngestOutcomeFfi(
     verdict: ReceiveVerdictFfi.applied,
     replayed: const [],
@@ -240,6 +242,8 @@ class _Fix implements LocationMessage {
       throw UnimplementedError('unexpected call: ${invocation.memberName}');
 }
 
+bool _front() => true;
+
 void main() {
   late _Pool pool;
   late List<(ClockedSend, DeviceClockComplaintFfi)> heard;
@@ -289,22 +293,28 @@ void main() {
     ),
     'selfDemote': (s) =>
         s.selfDemote(circle: m, mlsGroupId: g, foreground: true),
-    'ingest': (s) => s.ingest(circle: m, eventJson: '{}', foreground: true),
-    'resume': (s) => s.resume(circle: m, foreground: true, background: null),
+    'ingest': (s) => s.ingest(
+      circle: m,
+      eventJson: '{}',
+      inFront: _front,
+      background: unreadBackgroundSends,
+    ),
+    'resume': (s) =>
+        s.resume(circle: m, inFront: _front, background: unreadBackgroundSends),
     'sealLocation': (s) => s.sealLocation(
       circle: m,
       mlsGroupId: g,
       latitude: 1,
       longitude: 2,
-      foreground: true,
+      inFront: _front,
       sendsEpoch: BigInt.zero,
     ),
     'leave': (s) => s.leave(circle: m, mlsGroupId: g),
     'resumeLeave': (s) => s.resumeLeave(
       circle: m,
       mlsGroupId: g,
-      foreground: true,
-      background: null,
+      inFront: _front,
+      background: unreadBackgroundSends,
     ),
   };
 
@@ -435,8 +445,8 @@ abstract class Later { Future<ListedFfi> wrappedDriven(); }
     Future<void> relayLists() => service.maintainRelayList(
       circle: m,
       identitySecretBytes: Uint8List(32),
-      foreground: true,
-      background: null,
+      inFront: _front,
+      background: unreadBackgroundSends,
     );
 
     test('a relay-list pass hands on what the background may send', () async {
@@ -445,8 +455,8 @@ abstract class Later { Future<ListedFfi> wrappedDriven(); }
         await service.maintainRelayList(
           circle: m,
           identitySecretBytes: Uint8List(32),
-          foreground: false,
-          background: background,
+          inFront: neverInFront,
+          background: () async => background,
         );
       }
       expect(pool.listSends, [sends, null]);

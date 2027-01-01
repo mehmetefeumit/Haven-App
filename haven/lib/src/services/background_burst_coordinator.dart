@@ -382,8 +382,9 @@ abstract class BurstMaintenance {
 /// work in flight — the runaway this cap stops, not a real backlog.
 const int _maxAdoptedRounds = 3;
 
-/// Starts a session directly into the burst asking for it.
-typedef BurstStart = Future<void> Function();
+/// Starts a session directly into the burst asking for it, told what that
+/// burst may send.
+typedef BurstStart = Future<void> Function(BackgroundSendsRead sends);
 
 /// The default `prepareStartIntoBurst`: no session may be started, so a burst
 /// that finds none publishes nothing.
@@ -616,6 +617,11 @@ class _BurstLane {
   /// across a pause) and `_fullRestart` declines while paused, so the device
   /// receives nothing until the heal backstop's re-anchor gets to it.
   final bool Function() _foregrounded;
+
+  /// What the running burst's session was opened or started with, told again
+  /// at the burst's own settle and pause: another token than that one makes
+  /// them send nothing. `null` outside a burst, whose links read their own.
+  BackgroundSendsRead? _openedWith;
 
   /// Reports the receive plane after EVERY burst open: how many opens in a row
   /// have now failed, `0` when this one succeeded. Never throws.
@@ -869,7 +875,7 @@ class _BurstLane {
         } else {
           switch (_engine.lifecycle()) {
             case LiveLifecycleFfi.noSession || LiveLifecycleFfi.stopped:
-              if (!await _startedIntoBurst(budget)) return;
+              if (!await _startedIntoBurst(budget, startedAt)) return;
               startedIntoBurst = true;
             case LiveLifecycleFfi.launched ||
                 LiveLifecycleFfi.foreground ||
@@ -902,6 +908,7 @@ class _BurstLane {
                 _due.clear();
                 return;
               }
+              _openedWith = () async => sends;
               switch (await _engine.openBackgroundBurstWithin(
                 budget,
                 sends: sends,
@@ -912,6 +919,7 @@ class _BurstLane {
                   final left = budget - _now().difference(startedAt);
                   if (!await _startedIntoBurst(
                     left.isNegative ? Duration.zero : left,
+                    _now(),
                   )) {
                     return;
                   }
@@ -987,8 +995,8 @@ class _BurstLane {
   /// open told to the health model unless the foreground or the consent took
   /// the burst back meanwhile, or the foreground took the engine back while
   /// it ran (its re-anchor, ordered behind this burst, takes the session).
-  Future<bool> _startedIntoBurst(Duration budget) async {
-    if (!await _startIntoBurst(budget)) {
+  Future<bool> _startedIntoBurst(Duration budget, DateTime startedAt) async {
+    if (!await _startIntoBurst(budget, startedAt)) {
       _due.clear();
       if (_handedOver() || !_burstEnabled()) return false;
       _openFailures++;
@@ -1005,11 +1013,13 @@ class _BurstLane {
 
   /// Starts a session into this burst, if one may be started and the burst
   /// still owns the wake. Never throws.
-  Future<bool> _startIntoBurst(Duration budget) async {
+  Future<bool> _startIntoBurst(Duration budget, DateTime startedAt) async {
     try {
       final start = await _prepareStartIntoBurst(budget);
       if (start == null || _handedOver() || !_burstEnabled()) return false;
-      await start();
+      final sends = await _sendsRead(budget, startedAt)();
+      if (_handedOver() || !_burstEnabled()) return false;
+      await start(_openedWith = () async => sends);
       return true;
     } on Object catch (e) {
       // Rule 8: the type alone. The FFI message is remote text.
@@ -1229,13 +1239,13 @@ class _BurstLane {
     try {
       if (_handedBack('settle')) return;
       try {
-        await _engine.settleBeforePause();
+        await _engine.settleBeforePause(burst: _openedWith);
       } on Object catch (e) {
         debugPrint('[BackgroundBurst] settle failed: ${e.runtimeType}');
       }
       if (_handedBack('pause')) return;
       try {
-        await _engine.pauseSubscriptions();
+        await _engine.pauseSubscriptions(burst: _openedWith);
       } on Object catch (e) {
         debugPrint('[BackgroundBurst] pause failed: ${e.runtimeType}');
       }
@@ -1250,6 +1260,7 @@ class _BurstLane {
       }
     } finally {
       _encrypted.clear();
+      _openedWith = null;
     }
   }
 

@@ -2,6 +2,7 @@
 library;
 
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 
 /// Makes a circle change through the fanout driver: each stages its commit
 /// under a durable record and sends it until a relay acknowledges it.
@@ -85,10 +86,12 @@ abstract interface class CircleChangeDriver {
 
   /// Ingests one received kind-445: its circle's records are driven first,
   /// and whatever the engine stages on the way is recorded and driven.
+  /// [inFront] and [background] are as [resume]'s.
   Future<IngestOutcomeFfi> ingest({
     required CircleManagerFfi circle,
     required String eventJson,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   });
 
   /// Drives every stored record that has something due, in every circle; in
@@ -96,8 +99,8 @@ abstract interface class CircleChangeDriver {
   /// MDK owes.
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   });
 
   /// Leaves the circle: the intent is written first, and from then nothing
@@ -110,12 +113,13 @@ abstract interface class CircleChangeDriver {
   });
 
   /// Carries on the leave asked for in the circle, if any: the leave ends on
-  /// this device once a peer committed it or its bound passed.
+  /// this device once a peer committed it or its bound passed. [inFront] and
+  /// [background] are as [resume]'s.
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   });
 
   /// Seals a fix at [latitude], [longitude] for the circle, after its records
@@ -125,14 +129,14 @@ abstract interface class CircleChangeDriver {
   /// [sendsEpoch] is the latch's token as read before the caller asked
   /// whether it may share: an end since then stops the send
   /// (`SendHeldFfi.stopped`). Away from the foreground, naming none throws
-  /// and nothing is sent. A [foreground] call's is read here, at the last
-  /// moment before the call, whatever it names.
+  /// and nothing is sent. With the app [inFront] at the call, the token is
+  /// read here, at the last moment before it, whatever the caller names.
   Future<SealOutcomeFfi> sealLocation({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
-    required bool foreground,
+    required bool Function() inFront,
     required BigInt? sendsEpoch,
   });
 

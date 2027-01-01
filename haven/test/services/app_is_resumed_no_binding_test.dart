@@ -31,7 +31,11 @@ class _ClaimRecordingEngine implements LiveSyncFfi {
   Future<void> startSession({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
-  }) async {}
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) async {
+    claims.add(foreground);
+  }
 
   @override
   Future<void> resumeAfterBackground({required bool foreground}) async {

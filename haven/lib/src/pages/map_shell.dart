@@ -45,6 +45,7 @@ import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/background_idle_waiter.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/foreground_liveness_probe.dart';
 import 'package:haven/src/services/geolocator_location_service.dart';
@@ -2175,10 +2176,11 @@ class _MapShellState extends ConsumerState<MapShell>
     final inboxRelays = await ref.read(inboxRelaysProvider.future);
     if (!mounted) return null;
     final groups = LiveSyncResubscriber.groupsForCircles(circles);
-    return () => engine.startIntoBurst(
+    return (BackgroundSendsRead sends) async => engine.startIntoBurst(
       groups: groups,
       inboxRelays: inboxRelays,
       budget: budget,
+      sends: await sends(),
     );
   }
 

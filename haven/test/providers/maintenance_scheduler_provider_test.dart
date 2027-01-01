@@ -136,11 +136,11 @@ class _FakeMaintenanceService extends MaintenanceService {
 
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
-    required bool foreground,
+    required bool Function() inFront,
     BackgroundSendsRead? background,
   }) async {
     relayListCalls++;
-    relayListClaims.add(foreground);
+    relayListClaims.add(inFront());
     relayListSends.add(await background?.call());
     if (relayListGate != null) await _gated(relayListGate!);
     return relayListOutcome;
@@ -173,7 +173,8 @@ class _FakeMaintenanceService extends MaintenanceService {
   OwedDrive drive = const OwedDrive();
 
   @override
-  Future<OwedDrive?> driveOwed({required bool foreground}) async {
+  Future<OwedDrive?> driveOwed({required bool Function() inFront}) async {
+    final foreground = inFront();
     driveClaims.add(foreground);
     await driveGate?.future;
     return foreground ? drive : null;

@@ -56,6 +56,15 @@ import '../mocks/mock_circle_service.dart';
 /// A [SubscriptionService] that records the burst lifecycle calls and can be
 /// made to fail or stall any of them.
 class _RecordingEngine implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
   _RecordingEngine(this.log);
 
   /// What [lifecycle] answers: a session between bursts unless set.
@@ -130,6 +139,13 @@ class _RecordingEngine implements SubscriptionService {
     if (throwOnMaintenance) throw StateError('maintenance boom');
   }
 
+  /// What each start into a burst was told of the background's sends.
+  final List<BackgroundSendsFfi?> startSends = [];
+
+  /// What the read each settle and each pause was handed answered: a link
+  /// handed none reads its own, recorded as `read anew`.
+  final List<Object?> endWords = [];
+
   /// Fails [startIntoBurst], with identifiers in the error.
   bool throwOnStart = false;
 
@@ -142,8 +158,10 @@ class _RecordingEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async {
     burstStarts.add((groups: groups, inbox: inboxRelays, budget: budget));
+    startSends.add(sends);
     log.add('start into burst');
     if (throwOnStart) {
       throw StateError('no session for group 0xdeadbeefcafe at wss://x.test');
@@ -193,21 +211,23 @@ class _RecordingEngine implements SubscriptionService {
   }
 
   @override
-  Future<void> settleBeforePause() async {
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async {
     settles++;
     log.add('settle');
+    endWords.add(burst == null ? 'read anew' : await burst());
     if (settleGate != null) await settleGate!.future;
     if (throwOnSettle) throw StateError('settle boom');
   }
 
   @override
-  Future<void> pauseSubscriptions() async {
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async {
     // The engine raises the flag as its FIRST statement — before it drops the
     // REQs, the router drain, the publish-drain wait and the disconnect — so
     // it reads true while all of those are still running or timing out.
     _paused = true;
     pauses++;
     log.add('pause');
+    endWords.add(burst == null ? 'read anew' : await burst());
     if (pauseGate != null) await pauseGate!.future;
     final error = pauseError;
     if (error != null) throw error;
@@ -590,11 +610,13 @@ void main() {
         env = build(
           prepareStartIntoBurst: (budget) async {
             readied.add(budget);
-            return () => env.engine.startIntoBurst(
-              groups: const [],
-              inboxRelays: const ['wss://inbox.example'],
-              budget: budget,
-            );
+            return (BackgroundSendsRead sends) async =>
+                env.engine.startIntoBurst(
+                  groups: const [],
+                  inboxRelays: const ['wss://inbox.example'],
+                  budget: budget,
+                  sends: await sends(),
+                );
           },
         )..engine.lifecycleAnswer = absent;
 
@@ -621,11 +643,13 @@ void main() {
       env =
           build(
               prepareStartIntoBurst: (budget) async =>
-                  () => env.engine.startIntoBurst(
-                    groups: const [],
-                    inboxRelays: const ['wss://inbox.example'],
-                    budget: budget,
-                  ),
+                  (BackgroundSendsRead sends) async =>
+                      env.engine.startIntoBurst(
+                        groups: const [],
+                        inboxRelays: const ['wss://inbox.example'],
+                        budget: budget,
+                        sends: await sends(),
+                      ),
             )
             ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
             ..engine.openAnswer = BurstOpenFfi.noSession;
@@ -652,11 +676,13 @@ void main() {
               now: () => now,
               prepareStartIntoBurst: (budget) async {
                 budgets.add(budget);
-                return () => env.engine.startIntoBurst(
-                  groups: const [],
-                  inboxRelays: const ['wss://inbox.example'],
-                  budget: budget,
-                );
+                return (BackgroundSendsRead sends) async =>
+                    env.engine.startIntoBurst(
+                      groups: const [],
+                      inboxRelays: const ['wss://inbox.example'],
+                      budget: budget,
+                      sends: await sends(),
+                    );
               },
             )
             ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
@@ -679,11 +705,13 @@ void main() {
       env =
           build(
               prepareStartIntoBurst: (budget) async =>
-                  () => env.engine.startIntoBurst(
-                    groups: const [],
-                    inboxRelays: const ['wss://inbox.example'],
-                    budget: budget,
-                  ),
+                  (BackgroundSendsRead sends) async =>
+                      env.engine.startIntoBurst(
+                        groups: const [],
+                        inboxRelays: const ['wss://inbox.example'],
+                        budget: budget,
+                        sends: await sends(),
+                      ),
             )
             ..engine.lifecycleAnswer = LiveLifecycleFfi.paused
             ..engine.openAnswer = BurstOpenFfi.noSession
@@ -702,11 +730,13 @@ void main() {
       env =
           build(
               prepareStartIntoBurst: (budget) async =>
-                  () => env.engine.startIntoBurst(
-                    groups: const [],
-                    inboxRelays: const ['wss://inbox.example'],
-                    budget: budget,
-                  ),
+                  (BackgroundSendsRead sends) async =>
+                      env.engine.startIntoBurst(
+                        groups: const [],
+                        inboxRelays: const ['wss://inbox.example'],
+                        budget: budget,
+                        sends: await sends(),
+                      ),
             )
             ..engine.lifecycleAnswer = LiveLifecycleFfi.noSession
             ..engine.throwOnStart = true;
@@ -750,7 +780,7 @@ void main() {
         foregrounded: () => foregrounded,
         prepareStartIntoBurst: (_) async {
           foregrounded = true;
-          return () async => started = true;
+          return (_) async => started = true;
         },
       )..engine.lifecycleAnswer = LiveLifecycleFfi.noSession;
 
@@ -833,14 +863,16 @@ void main() {
       late _Env env;
       env = build(
         foregrounded: () => foregrounded,
-        prepareStartIntoBurst: (budget) async => () async {
-          await env.engine.startIntoBurst(
-            groups: const [],
-            inboxRelays: const [],
-            budget: budget,
-          );
-          foregrounded = true;
-        },
+        prepareStartIntoBurst: (budget) async =>
+            (BackgroundSendsRead sends) async {
+              await env.engine.startIntoBurst(
+                groups: const [],
+                inboxRelays: const [],
+                budget: budget,
+                sends: await sends(),
+              );
+              foregrounded = true;
+            },
       )..engine.lifecycleAnswer = LiveLifecycleFfi.noSession;
 
       await tick(env, _circle('a', 1));
@@ -1261,6 +1293,96 @@ void main() {
 
       expect(env.engine.pauses, 1);
       expect(env.shutdownCount, 1);
+    });
+
+    test('a settle that throws after the user came back is followed by no '
+        'pause: the session is theirs', () async {
+      var back = false;
+      final env = build(foregrounded: () => back);
+      env.engine
+        ..throwOnSettle = true
+        ..settleGate = Completer<void>();
+
+      final burst = tick(env, _circle('a', 1));
+      await pumpEventQueue();
+      expect(env.engine.settles, 1, reason: 'premise: inside its settle');
+      back = true;
+      env.engine.settleGate!.complete();
+      await burst;
+
+      expect(env.engine.pauses, 0);
+      expect(env.shutdownCount, 0);
+    });
+
+    group('what a burst may send is one word from its open to its end', () {
+      test('its settle and its pause name the word it opened with, though '
+          'the user has ended the sends since', () async {
+        final latch = FakeLatch();
+        final env = build(gate: fakeSendsGate(latch: latch));
+        env.publisher.duringPublish = () async => latch.endBackgroundSends();
+
+        await tick(env, _circle('a', 1));
+
+        final opened = env.engine.openSends.single;
+        expect(opened, isNotNull);
+        expect(latch.mayBegin(opened!), isFalse, reason: 'premise');
+        expect(env.engine.endWords, [same(opened), same(opened)]);
+      });
+
+      test('an unread word is named as unread, not read again', () async {
+        final latch = FakeLatch()..latchThrows = StateError('latch');
+        final env = build(gate: fakeSendsGate(latch: latch));
+        env.publisher.duringPublish = () async => latch.latchThrows = null;
+
+        await tick(env, _circle('a', 1));
+
+        expect(env.engine.openSends, [null]);
+        expect(env.engine.endWords, [null, null]);
+      });
+
+      test('a session started into the burst: the word is read after the '
+          'start is readied, and is the one its end names', () async {
+        final latch = FakeLatch();
+        late final _Env env;
+        env = build(
+          gate: fakeSendsGate(latch: latch),
+          prepareStartIntoBurst: (budget) async {
+            latch.endBackgroundSends();
+            return (BackgroundSendsRead sends) async =>
+                env.engine.startIntoBurst(
+                  groups: const [],
+                  inboxRelays: const [],
+                  budget: budget,
+                  sends: await sends(),
+                );
+          },
+        )..engine.lifecycleAnswer = LiveLifecycleFfi.noSession;
+
+        await tick(env, _circle('a', 1));
+
+        final started = env.engine.startSends.single!;
+        expect(latch.mayBegin(started), isTrue);
+        expect(env.engine.endWords, [same(started), same(started)]);
+      });
+
+      test('the next burst reads its own, and a close outside a burst names '
+          'none', () async {
+        final env = build();
+        await tick(env, _circle('a', 1));
+        await tick(env, _circle('a', 1));
+        final opened = env.engine.openSends;
+        expect(opened, hasLength(2));
+        expect(env.engine.endWords, [
+          same(opened[0]),
+          same(opened[0]),
+          same(opened[1]),
+          same(opened[1]),
+        ]);
+
+        env.engine.endWords.clear();
+        await env.coordinator.closeIdle();
+        expect(env.engine.endWords, ['read anew', 'read anew']);
+      });
     });
 
     test(
@@ -2862,8 +2984,9 @@ void main() {
 
     test('it stops where the foreground takes the engine back', () async {
       // What distinguishes it from `MapShell.releaseBurstPlaneOnOptOut`, which
-      // has no handback gate — correct there, because withdrawn consent must
-      // leave no socket whatever the app is doing, and wrong here, where a
+      // reads only whether the app is in front, and not between its links —
+      // correct there, because withdrawn consent must leave no socket of a
+      // process nobody is looking at, and wrong here, where a
       // resume 300 ms after the pause must cancel the close rather than have
       // it pause an engine the foreground now owns. Routing this through the
       // opt-out static would also skip the Rule-13 drain below.

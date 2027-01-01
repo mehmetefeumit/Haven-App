@@ -129,11 +129,10 @@ class CatchupService {
               inFront: _inFront,
               window: window,
             );
-      if (sends == null) return const CatchupResult.empty();
       return await _relayService.runCatchup(
         circle: circle,
         ownPubkeyHex: pubkey,
-        sends: sends,
+        sends: sends ?? receiveOnlySends(window),
         maxDurationSecs: maxDurationSecs,
       );
     } on Object catch (e) {
@@ -150,8 +149,11 @@ class CatchupService {
   }) async {
     try {
       final circle = await _circleManagerFactory();
+      final window = Duration(seconds: maxDurationSecs);
       return await _relayService.runRefusedRefetch(
         circle: circle,
+        inFront: _inFront,
+        background: () => _gate.read(window: _unboundedByOs ? null : window),
         maxDurationSecs: maxDurationSecs,
       );
     } on Object catch (e) {

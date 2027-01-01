@@ -56,6 +56,7 @@ class MaintenanceService {
     void Function(List<LocationMessageResultFfi> replayed)? onReplayed,
     DateTime Function() clock = DateTime.now,
     LeaverBackstop? leaverBackstop,
+    BackgroundSendsRead background = unreadBackgroundSends,
   }) : _circleManagerFactory = circleManagerFactory,
        _currentCircleManager = currentCircleManager,
        _identitySecretBytes = identitySecretBytes,
@@ -66,6 +67,7 @@ class MaintenanceService {
                ? relayService as CircleChangeDriver
                : null),
        _onReplayed = onReplayed,
+       _background = background,
        _leaverBackstop = leaverBackstop ?? LeaverBackstop(clock: clock);
 
   final Future<CircleManagerFfi> Function() _circleManagerFactory;
@@ -76,6 +78,10 @@ class MaintenanceService {
   final void Function(List<LocationMessageResultFfi> replayed)? _onReplayed;
 
   final LeaverBackstop _leaverBackstop;
+
+  /// What a foreground caller's call may send once the user has left it
+  /// behind; a burst names its own read.
+  final BackgroundSendsRead _background;
 
   /// Carries on every leave this device asked for ([LeaverBackstop.carryOn]);
   /// [inFront] is a foreground caller's lifecycle read, `null` for a burst,
@@ -99,7 +105,7 @@ class MaintenanceService {
       manager: circle,
       driver: driver,
       inFront: inFront,
-      background: background,
+      background: background ?? _background,
       pastWaits: pastWaits,
     );
   }
@@ -111,19 +117,21 @@ class MaintenanceService {
   }
 
   /// Drives everything stored that has something due: sends, the leaves asked
-  /// for, the re-invites MDK owes — only in front of the user, and nothing at
-  /// all otherwise. `null` when nothing was driven. Never throws.
+  /// for, the re-invites MDK owes — begun only in front of the user. [inFront]
+  /// is read again as the call is made: one the user has left behind by then
+  /// is told so, and what it may send. `null` when nothing was driven. Never
+  /// throws.
   ///
   /// What the drive handed back is handed to the `onReplayed` callback; its
   /// locations are already stored.
-  Future<OwedDrive?> driveOwed({required bool foreground}) async {
+  Future<OwedDrive?> driveOwed({required bool Function() inFront}) async {
     final driver = _changeDriver;
-    if (driver == null || !foreground) return null;
+    if (driver == null || !inFront()) return null;
     try {
       final driven = await driver.resume(
         circle: await _circleManagerFactory(),
-        foreground: foreground,
-        background: null,
+        inFront: inFront,
+        background: _background,
       );
       _onReplayed?.call(driven.replayed);
       if (driven.errored) {
@@ -188,11 +196,11 @@ class MaintenanceService {
   /// Returns [RelayListMaintenanceResult.failed] on any failure — never
   /// throws, and never a value that reads as a current list.
   ///
-  /// [foreground] is the caller's claim, handed on untouched: see
+  /// [inFront] is the caller's lifecycle read, handed on untouched: see
   /// [RelayService.maintainRelayList]. [background] is a burst's read of what
-  /// it may send, asked at the call.
+  /// it may send.
   Future<RelayListMaintenanceResult> maintainRelayList({
-    required bool foreground,
+    required bool Function() inFront,
     BackgroundSendsRead? background,
   }) async {
     // Own the fetched buffer so the `finally` can scrub it: Dart has no
@@ -205,8 +213,8 @@ class MaintenanceService {
       return await _relayService.maintainRelayList(
         circle: circle,
         identitySecretBytes: secretBuffer,
-        foreground: foreground,
-        background: await background?.call(),
+        inFront: inFront,
+        background: background ?? _background,
       );
     } on Object catch (e) {
       debugPrint('[Maintenance] relay-list tick failed: ${e.runtimeType}');

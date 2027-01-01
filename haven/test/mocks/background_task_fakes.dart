@@ -17,6 +17,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_task.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart'
     show Circle, DecryptedLocation;
 import 'package:haven/src/services/geolocator_location_service.dart';
@@ -367,11 +368,11 @@ class FakeNostrRelayService extends Fake
   @override
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
-    backgrounds.add(background);
-    drives.add(foreground);
+    backgrounds.add(await background());
+    drives.add(inFront());
     await driveGate?.future;
     final error = driveThrows;
     if (error != null) throw error;
@@ -388,7 +389,7 @@ class FakeNostrRelayService extends Fake
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
-    required bool foreground,
+    required bool Function() inFront,
     required BigInt? sendsEpoch,
   }) async {
     sendsEpochs.add(sendsEpoch);
@@ -396,7 +397,7 @@ class FakeNostrRelayService extends Fake
       mlsGroupId: mlsGroupId,
       latitude: latitude,
       longitude: longitude,
-      foreground: foreground,
+      foreground: inFront(),
     );
   }
 
@@ -426,14 +427,14 @@ class FakeNostrRelayService extends Fake
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
-    required BackgroundSendsFfi? background,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
-    backgrounds.add(background);
+    backgrounds.add(await background());
     final groupId = mlsGroupId
         .map((b) => b.toRadixString(16).padLeft(2, '0'))
         .join();
-    leaveCarryOns.add((groupId: groupId, foreground: foreground));
+    leaveCarryOns.add((groupId: groupId, foreground: inFront()));
     await onResumeLeave?.call();
     return leaveOutcomes[groupId] ??
         const LeaveOutcomeFfi(
