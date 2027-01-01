@@ -3027,7 +3027,12 @@ pub mod tests {
         let (alice, _bob, relay, group) = a_queued_change(&moved, beside, removal).await;
         relay.on_publish(auth_required);
         targets.unkept.store(true, Ordering::Release);
-        drained_and_refused(&alice, &moved, &group, true).await;
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(
+            alice.host.gate().holds_refused_drain(&group),
+            "premise: kept"
+        );
         let before = change_notice(&alice.host, &group);
         targets.unkept.store(false, Ordering::Release);
 
@@ -3111,20 +3116,6 @@ pub mod tests {
             }
         }
         drop(d);
-    }
-
-    /// [`advance_and_drain`] until the circle's queued change is refused and
-    /// its refusal kept: MDK ends an advance at a slice of its own system
-    /// clock, drained or not.
-    async fn drained_and_refused(party: &Party, clocks: &Moved, group: &GroupId, folded: bool) {
-        for _ in 0..MAX_CONVERGENCE_RETICKS {
-            clocks.pass();
-            advance_and_drain(party, group, folded).await;
-            if party.host.gate().holds_refused_drain(group) {
-                return;
-            }
-        }
-        panic!("premise: the refusal is kept");
     }
 
     fn route(party: &Party, group: &GroupId, relays: &[&ScriptedRelay]) {
@@ -3529,7 +3520,12 @@ pub mod tests {
         assert_eq!(made.0, Made::Queued, "premise: queued behind Bob's commit");
         drop(d);
         relay.on_publish(auth_required);
-        drained_and_refused(&alice, &moved, &group, false).await;
+        moved.pass();
+        advance_and_drain(&alice, &group, false).await;
+        assert!(
+            alice.host.gate().holds_refused_drain(&group),
+            "premise: kept"
+        );
 
         relay.on_publish(|_| Verdict::Keep);
         let before = relay.published().len();
