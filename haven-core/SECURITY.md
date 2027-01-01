@@ -3174,8 +3174,11 @@ abandons a removal set aside unmade, which sends nothing
 the one maintenance pass Haven runs. A self-update an earlier version left
 staged with no record has its durable evolution deleted once, at the upgrade,
 before the runtime opens (`clear_unrecorded_self_updates`); a repair cleared
-that way is told as undone. One a kill leaves later is cleared by the engine at
-the open, and its circle is told.
+that way is told as undone. One a kill leaves later, before its record is
+written, is restored by the engine at the open from its durable evolution and
+sent again byte for byte, under a record of its own, and nobody is told,
+because nothing was undone; only one whose stored evolution is incomplete is
+cleared at the open, and its circle is told.
 Guarded by `scripts/ci/check_self_update_sites.sh`; proved by
 `self_update_e2e::no_wake_or_elapsed_time_ever_authors_a_self_update`.
 

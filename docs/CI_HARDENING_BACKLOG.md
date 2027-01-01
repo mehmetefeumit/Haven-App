@@ -353,11 +353,11 @@ anything: it republishes the signed event the account froze when it minted the
 package (the `SignedPublicationArtifact` on MDK's durable
 `KeyPackageLifecycleState`), byte for byte, so a healed relay holds the same
 event id and the same `created_at` as every other. The clock still comes off
-the package and not the event, because one path does still sign a second event
-over an existing package — a slot repoint (`build_kp_slot_repoint_event`). The
-test named above became two in `haven-core/tests/kp_rotation_e2e.rs`:
+the package and not the event, because a relay added later is sent the same
+event again, which must not restart it. The test named above became two in
+`haven-core/tests/kp_rotation_e2e.rs`:
 `a_heal_republishes_the_tracked_event_and_the_rotation_clock_does_not_move` and
-`a_repoint_does_not_reset_the_rotation_clock`. The wire lane follows: its heal
+`publishing_to_an_added_relay_does_not_reset_the_rotation_clock`. The wire lane follows: its heal
 phase requires the SAME event on the second relay, and a further phase requires
 the package a Welcome consumed to be replaced in its slot.
 
@@ -416,7 +416,7 @@ sleeping a full interval while the account is uninvitable.
 *`relays_targeted` separates two failures that looked identical:* nothing
 configured (await user action) from nothing reachable (retry promptly).
 
-*Testing.* 21 lifetime-reader unit tests; `tests/kp_rotation_e2e.rs` (11)
+*Testing.* 21 lifetime-reader unit tests; `tests/kp_rotation_e2e.rs` (12)
 including a security oracle proving a deleted init key actually makes Welcomes
 to that package undecryptable; 4 real-FFI tests; 21 Rust mutations and 4 Dart
 mutations, 0 survivors. Plus the wire lane below.
