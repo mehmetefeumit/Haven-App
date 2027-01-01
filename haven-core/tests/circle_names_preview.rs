@@ -11,14 +11,16 @@ mod helpers;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use haven_core::circle::{
     circle_names_preview, Circle, CircleConfig, CircleManager, CircleMembership,
-    CircleNamesPreview, CircleStorage, CircleType, MemberKeyPackage, MembershipStatus,
+    CircleNamesPreview, CircleStorage, CircleType, DriveHold, MemberKeyPackage, MembershipStatus,
     CIRCLES_DB_FILENAME,
 };
 use haven_core::nostr::mls::types::{GroupId, GroupIdExt};
+use haven_core::relay::fanout::{LeaveStatus, LEAVE_BOUND_MS};
+use haven_core::relay::scripted_relay::ScriptedRelay;
 use haven_core::storage_reset::reset_pre_v2_storage;
 use nostr::prelude::Keys;
 use rusqlite::Connection;
@@ -214,9 +216,12 @@ async fn an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_i
     let invitee_dir = reset_dir();
     let founder_keys = Keys::generate();
     let invitee_keys = Keys::generate();
-    let founder = CircleManager::new(founder_dir.path(), &founder_keys, Some(KEY)).unwrap();
-    let invitee = CircleManager::new(invitee_dir.path(), &invitee_keys, Some(KEY)).unwrap();
-    let relays = vec!["wss://group.example.com".to_string()];
+    let founder =
+        CircleManager::new(founder_dir.path(), &founder_keys, Some(KEY), Arc::default()).unwrap();
+    let invitee =
+        CircleManager::new(invitee_dir.path(), &invitee_keys, Some(KEY), Arc::default()).unwrap();
+    let relay = ScriptedRelay::start();
+    let relays = vec![relay.url().to_string()];
 
     let own = invitee
         .create_circle(
@@ -230,12 +235,8 @@ async fn an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_i
         .create_circle(
             &founder_keys,
             vec![MemberKeyPackage {
-                key_package_event: create_key_package_event(
-                    invitee.session(),
-                    &invitee_keys,
-                    &relays,
-                )
-                .await,
+                key_package_event: create_key_package_event(invitee.host(), &invitee_keys, &relays)
+                    .await,
                 inbox_relays: relays.clone(),
                 nip65_relays: Vec::new(),
                 nip65_write_relays: Vec::new(),
@@ -263,10 +264,7 @@ async fn an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_i
     };
 
     let held = previewed(invitee_dir.path());
-    assert_eq!(
-        held,
-        full_list(invitee.get_visible_circles().await.unwrap())
-    );
+    assert_eq!(held, full_list(invitee.get_visible_circles().unwrap()));
     assert_eq!(held.len(), 1, "only the invitee's own circle");
     assert!(!held.contains(&"Family".to_string()));
 
@@ -275,22 +273,36 @@ async fn an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_i
         .await
         .expect("the invitation is accepted");
     let accepted = previewed(invitee_dir.path());
-    assert_eq!(
-        accepted,
-        full_list(invitee.get_visible_circles().await.unwrap())
-    );
+    assert_eq!(accepted, full_list(invitee.get_visible_circles().unwrap()));
     assert!(accepted.contains(&"Family".to_string()));
     assert_eq!(accepted.len(), 2);
 
-    invitee
-        .complete_leave(&joined.circle.mls_group_id, 0)
+    let asked_ms = u64::try_from(haven_core::util::unix_now_millis()).expect("after 1970");
+    let asked = invitee
+        .leave_circle_driven(&joined.circle.mls_group_id, asked_ms)
         .await
-        .expect("the leave ends");
-    let left = previewed(invitee_dir.path());
-    assert_eq!(
-        left,
-        full_list(invitee.get_visible_circles().await.unwrap())
+        .expect("the leave is asked for");
+    assert!(
+        asked.status == LeaveStatus::Proposed,
+        "premise: the leave waits for a member to commit it"
     );
+    let leaving = previewed(invitee_dir.path());
+    assert_eq!(leaving, full_list(invitee.get_visible_circles().unwrap()));
+    // Nobody commits it, so it ends at its bound.
+    let ended = invitee
+        .resume_leave_driven(
+            &joined.circle.mls_group_id,
+            asked_ms + LEAVE_BOUND_MS,
+            DriveHold::Foreground,
+        )
+        .await
+        .expect("the leave is carried on");
+    assert!(
+        ended.status == LeaveStatus::Completed,
+        "premise: the leave ends"
+    );
+    let left = previewed(invitee_dir.path());
+    assert_eq!(left, full_list(invitee.get_visible_circles().unwrap()));
     assert_eq!(left, vec![own.circle.display_name]);
 }
 
