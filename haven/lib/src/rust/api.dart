@@ -2327,11 +2327,18 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// again a change a relay was already sent. A hold that is running may
   /// finish the one attempt under way, and still writes a commit it had
   /// already let go: the engine counts on that commit's answer (Security
-  /// Rule 13). A call that only receives and takes no token may send again a
-  /// change a relay was already sent, and nothing else. For the user's
-  /// choice (background sharing turned off, "Not now", coming back to the
-  /// app) and for the end of an operating system's window. It waits for
-  /// nothing, and counts though no session is open.
+  /// Rule 13). For the user's choice (background sharing turned off, "Not
+  /// now", coming back to the app) and for the end of an operating system's
+  /// window. It waits for nothing, and counts though no session is open.
+  ///
+  /// It does not reach a call that takes no token. Away from the foreground
+  /// each of these may send again a change a relay was already sent, and
+  /// nothing else: a session started, into a burst or not, until an open
+  /// gives it a token; a burst opened with none; a pause after either, or
+  /// after a foreground open; the refetch of refused events; the ingest of
+  /// a polled one. A press of Leave may also send for a first time, wherever
+  /// the app is by then. A change of a circle and a `KeyPackage` tick are
+  /// refused there before they take a hold.
   void endBackgroundSends();
 
   /// Fetches the gift wraps (kind 1059) addressed to `circle`'s own
@@ -5848,8 +5855,13 @@ class ResumeOutcomeFfi {
   /// a leave's proposal, or a Welcome when a Welcome was what the clock was
   /// blamed for — since the last outcome that said so, in this call or in
   /// one before it: what ends an earlier `clock_rejected` of a change.
-  /// Never set beside one: the refusal is then the later word, and what a
-  /// relay took is said by the next outcome that has none. Held in memory: a
+  /// Never set beside one. Answers count in the order they arrive: an
+  /// acknowledgement after a refusal, though another relay's of the same
+  /// change, is said by the next outcome without a `clock_rejected`; a
+  /// change refused over the clock after an acknowledgement not yet said
+  /// cancels it, and the complaint stands. Said only to the isolate whose
+  /// session got the answer (Android's sharing service leaves the UI a bare
+  /// mark), and whatever the accepted change's age. Held in memory: a
   /// restart loses it and never makes it up, and a complaint still standing
   /// then stays until the next acknowledgement.
   final bool changeNewlyAccepted;

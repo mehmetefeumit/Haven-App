@@ -8299,8 +8299,13 @@ pub struct ResumeOutcomeFfi {
     /// a leave's proposal, or a Welcome when a Welcome was what the clock was
     /// blamed for — since the last outcome that said so, in this call or in
     /// one before it: what ends an earlier `clock_rejected` of a change.
-    /// Never set beside one: the refusal is then the later word, and what a
-    /// relay took is said by the next outcome that has none. Held in memory: a
+    /// Never set beside one. Answers count in the order they arrive: an
+    /// acknowledgement after a refusal, though another relay's of the same
+    /// change, is said by the next outcome without a `clock_rejected`; a
+    /// change refused over the clock after an acknowledgement not yet said
+    /// cancels it, and the complaint stands. Said only to the isolate whose
+    /// session got the answer (Android's sharing service leaves the UI a bare
+    /// mark), and whatever the accepted change's age. Held in memory: a
     /// restart loses it and never makes it up, and a complaint still standing
     /// then stays until the next acknowledgement.
     pub change_newly_accepted: bool,
@@ -8697,11 +8702,18 @@ impl RelayManagerFfi {
     /// again a change a relay was already sent. A hold that is running may
     /// finish the one attempt under way, and still writes a commit it had
     /// already let go: the engine counts on that commit's answer (Security
-    /// Rule 13). A call that only receives and takes no token may send again a
-    /// change a relay was already sent, and nothing else. For the user's
-    /// choice (background sharing turned off, "Not now", coming back to the
-    /// app) and for the end of an operating system's window. It waits for
-    /// nothing, and counts though no session is open.
+    /// Rule 13). For the user's choice (background sharing turned off, "Not
+    /// now", coming back to the app) and for the end of an operating system's
+    /// window. It waits for nothing, and counts though no session is open.
+    ///
+    /// It does not reach a call that takes no token. Away from the foreground
+    /// each of these may send again a change a relay was already sent, and
+    /// nothing else: a session started, into a burst or not, until an open
+    /// gives it a token; a burst opened with none; a pause after either, or
+    /// after a foreground open; the refetch of refused events; the ingest of
+    /// a polled one. A press of Leave may also send for a first time, wherever
+    /// the app is by then. A change of a circle and a `KeyPackage` tick are
+    /// refused there before they take a hold.
     #[frb(sync)]
     pub fn end_background_sends(&self) {
         sends_latch().end();
@@ -26225,6 +26237,44 @@ mod driven_entries_tests {
         }
     }
 
+    /// A session started with no token, after an end, sends again the change a
+    /// relay was already sent and begins nothing: the `KeyPackage` also owed
+    /// waits for the foreground.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_started_after_an_end_sends_again_only_what_a_relay_was_sent() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        let relay = ScriptedRelay::start();
+        let alice = owing(&relay).await;
+        let offered = relay.offers();
+        let circle = alice.manager.inner.get_visible_circles().expect("read");
+        relays.end_background_sends();
+
+        let core = super::LiveSyncCore::new_local(Arc::clone(&alice.manager.inner));
+        core.start(
+            &[super::CoreCircleSpec {
+                group_id_hex: hex::encode(circle[0].circle.nostr_group_id),
+                relays: circle[0].circle.relays.clone(),
+            }],
+            &[],
+        )
+        .await
+        .expect("a running session");
+        let drove = core.processor().for_test().drives_ended(1, BOUND).await;
+        core.pause_subscriptions().await.expect("the pause");
+        let sent = relay.offers() - offered;
+        let kinds: Vec<Kind> = relay.published().iter().map(|event| event.kind).collect();
+        let _ = core.stop().await;
+
+        assert!(drove, "premise: it drives");
+        assert_eq!(sent, 1);
+        assert_eq!(kinds, [Kind::Custom(445)]);
+        let _ = relays.resume_driven(&alice.manager, true, None).await;
+        assert!(relay.offers() > offered + sent, "control: more was owed");
+    }
+
     /// A drive says a change was newly accepted exactly when a relay
     /// acknowledged the one it owed: not when it was refused, was only
     /// possibly taken or was not reached, not beside the clock's refusal, and
@@ -26359,6 +26409,71 @@ mod driven_entries_tests {
         assert_eq!(relay.published().len(), 1, "premise: the change was taken");
         assert!(!sealed.change_newly_accepted);
         let next = relays.resume_driven(&alice.manager, false, None).await;
+        assert!(next.change_newly_accepted);
+    }
+
+    /// A change one relay refuses over the clock and another then takes: the
+    /// outcome that carries the refusal does not say it was taken, the next
+    /// one does. The second relay's `OK` is let go only once the refusal is
+    /// in the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_another_relay_takes_after_a_refusal_over_the_clock_is_told_next() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        let (refuser, taker) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let alice = Device::new("refused_then_taken");
+        let config =
+            CircleConfig::new("Driven").with_relays([&refuser, &taker].map(|r| r.url().to_owned()));
+        alice
+            .manager
+            .inner
+            .create_circle(&alice.keys, Vec::new(), &config)
+            .await
+            .expect("a circle");
+        let (refuse, refused) = tokio::sync::watch::channel(false);
+        let (take, taken) = tokio::sync::watch::channel(false);
+        refuser.on_publish(move |_| {
+            let clock = "invalid: event creation date is in the future".to_owned();
+            Verdict::HoldThen(refused.clone(), Box::new(Verdict::Refuse(clock)))
+        });
+        taker.on_publish(move |_| Verdict::HoldThen(taken.clone(), Box::new(Verdict::Keep)));
+        let before = (refuser.offers(), taker.offers());
+        let store = StorageConfig::new(Path::new(&alice.dir.as_str()));
+        let key = store.sqlcipher_key().expect("the session's key");
+        let writes = || {
+            haven_core::nostr::mls::storage::fanout_writes_for_test(&store.database_path(), &key)
+                .expect("the writes are counted")
+        };
+
+        let in_order = async {
+            while refuser.offers() == before.0 || taker.offers() == before.1 {
+                tokio::task::yield_now().await;
+            }
+            // From here the record is written only for an answer.
+            writes();
+            refuse.send_replace(true);
+            while writes() == 0 {
+                tokio::task::yield_now().await;
+            }
+            take.send_replace(true);
+        };
+        let (moved, ()) = tokio::join!(
+            relays.update_circle_relays_driven(
+                &alice.manager,
+                alice.group(),
+                relays_of(taker.url()),
+                true,
+            ),
+            in_order,
+        );
+
+        let moved = moved.expect("typed");
+        assert_eq!(moved.status, PublishStatusFfi::Confirmed, "premise");
+        assert!(moved.clock_rejected.is_some(), "premise: one refused it");
+        assert!(!moved.change_newly_accepted);
+        let next = relays.resume_driven(&alice.manager, false, None).await;
+        assert!(next.clock_rejected.is_none(), "premise");
         assert!(next.change_newly_accepted);
     }
 

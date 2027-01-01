@@ -489,16 +489,18 @@ impl PublishGate {
 
     /// Whether a relay has acknowledged a commit or a proposal of this
     /// device's since this was last asked, or a Welcome when a Welcome was
-    /// what the clock was blamed for, with nothing refused over the clock
-    /// after it: what ends a complaint about the clock.
+    /// what the clock was blamed for, with no change refused over the clock
+    /// after it, in the order the answers arrived: what ends a complaint about
+    /// the clock.
     #[must_use]
     pub fn take_change_accepted(&self) -> bool {
         std::mem::take(&mut locked(&self.change_word).accepted)
     }
 
-    /// Keeps what one send of a change's says for
-    /// [`Self::take_change_accepted`]. A refusal over the clock beside an
-    /// acknowledgement stands.
+    /// Keeps what one request of a change's says for
+    /// [`Self::take_change_accepted`]. A request may name several relays, as
+    /// MDK's does for a Welcome's route it does not split, and its answers
+    /// come back together: a refusal over the clock among them stands.
     fn note_change_word(&self, class: Class, taken: bool, clock_refused: bool) {
         let mut word = locked(&self.change_word);
         match class {
@@ -3225,9 +3227,9 @@ mod tests {
 
     /// Every sequence of answers about one device's sends, and what is told of
     /// its changes after each: only a relay's `OK` to a commit or a proposal
-    /// says one was acknowledged, once; a refusal over the clock after it, or
-    /// beside it, stands; and a Welcome's `OK` ends what a Welcome was refused
-    /// for and nothing else, a location's nothing at all.
+    /// says one was acknowledged, once; a refusal over the clock after it
+    /// stands; and a Welcome's `OK` ends what a Welcome was refused for and
+    /// nothing else, a location's nothing at all.
     #[tokio::test(flavor = "multi_thread")]
     async fn only_an_acknowledged_change_says_the_clock_is_believed_again() {
         #[derive(Clone, Copy, Debug)]
@@ -3314,10 +3316,34 @@ mod tests {
         }
     }
 
-    /// One commit two relays answer at once, one taking it and one blaming the
-    /// clock: the refusal stands until a relay takes a change again.
+    /// One commit offered to two relays in a request each, as MDK sends one:
+    /// the answer that arrives last decides, whichever relay gave it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_refusal_over_the_clock_beside_an_acknowledgement_stands() {
+    async fn of_two_relays_answers_to_one_change_the_later_decides() {
+        let (refuser, taker) = (ScriptedRelay::start(), ScriptedRelay::start());
+        refuser.on_publish(|_| {
+            Verdict::Refuse("invalid: event creation date is in the future".to_owned())
+        });
+        for (order, told) in [([&refuser, &taker], true), ([&taker, &refuser], false)] {
+            let rig = rig();
+            rig.gate.set(DriveMode::Full);
+            let change = change_event(&rig);
+            let mut taken = Vec::new();
+            for relay in order {
+                let request = to_circle(&change, &[relay.url()]);
+                taken.push(rig.adapter.publish_commit(request).await.is_ok());
+            }
+            assert_eq!(taken, [!told, told], "premise");
+            assert!(rig.gate.take_tally().clock.is_some(), "premise: {told}");
+            assert_eq!(rig.gate.take_change_accepted(), told);
+            assert!(!rig.gate.take_change_accepted(), "told once");
+        }
+    }
+
+    /// One request naming two relays, one taking the commit and one blaming
+    /// the clock: the refusal stands until a relay takes a change again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_over_the_clock_beside_an_acknowledgement_in_one_request_stands() {
         let rig = rig();
         let relays = [ScriptedRelay::start(), ScriptedRelay::start()];
         relays[1].on_publish(|_| {

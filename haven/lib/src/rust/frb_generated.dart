@@ -17720,11 +17720,18 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   /// again a change a relay was already sent. A hold that is running may
   /// finish the one attempt under way, and still writes a commit it had
   /// already let go: the engine counts on that commit's answer (Security
-  /// Rule 13). A call that only receives and takes no token may send again a
-  /// change a relay was already sent, and nothing else. For the user's
-  /// choice (background sharing turned off, "Not now", coming back to the
-  /// app) and for the end of an operating system's window. It waits for
-  /// nothing, and counts though no session is open.
+  /// Rule 13). For the user's choice (background sharing turned off, "Not
+  /// now", coming back to the app) and for the end of an operating system's
+  /// window. It waits for nothing, and counts though no session is open.
+  ///
+  /// It does not reach a call that takes no token. Away from the foreground
+  /// each of these may send again a change a relay was already sent, and
+  /// nothing else: a session started, into a burst or not, until an open
+  /// gives it a token; a burst opened with none; a pause after either, or
+  /// after a foreground open; the refetch of refused events; the ingest of
+  /// a polled one. A press of Leave may also send for a first time, wherever
+  /// the app is by then. A change of a circle and a `KeyPackage` tick are
+  /// refused there before they take a hold.
   void endBackgroundSends() => RustLib.instance.api
       .crateApiRelayManagerFfiEndBackgroundSends(that: this);
 
