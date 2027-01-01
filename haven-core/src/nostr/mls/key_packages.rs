@@ -124,6 +124,8 @@ impl HavenKeyPackagePublisher {
     ) -> Result<NostrKeyPackagePublication, KeyPackagePublishError> {
         let meta = marmot_session::key_package_metadata(&publication.key_package)
             .map_err(|_| KeyPackagePublishError::unexposed(UNREADABLE))?;
+        // MDK's builder refuses empty id-lists, never a package of another
+        // profile (tracker T-KP-PROFILE-AT-PUBLISH).
         if meta.protocol_profile != ProtocolProfile::Current {
             return Err(KeyPackagePublishError::unexposed(UNREADABLE));
         }
@@ -476,11 +478,21 @@ pub fn ready_to_publish(
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
+    use cgka_engine::account_identity_proof::account_identity_proof_extension;
+    use cgka_traits::app_components::{encode_components_list, APP_COMPONENTS_COMPONENT_ID};
     use cgka_traits::engine::KeyPackage;
-
     use cgka_traits::types::MemberId;
+    use openmls::prelude::tls_codec::Serialize as _;
+    use openmls::prelude::{
+        AppDataDictionary, AppDataDictionaryExtension, BasicCredential, Capabilities, Ciphersuite,
+        CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions,
+        KeyPackage as MlsKeyPackage, MlsMessageOut, ProposalType,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
 
     use super::super::host::tests::{client, Party};
+    use super::super::signer::HavenIdentityProofSigner;
     use super::super::storage::StorageConfig;
     use super::*;
     use crate::relay::fanout::DriveMode;
@@ -797,6 +809,82 @@ mod tests {
         assert_eq!(named_ours.message, NOT_OURS);
         let rendered = format!("{theirs} {named_ours:?}");
         assert!(!rendered.contains(&alice.hex()) && !rendered.contains(&bob.hex()));
+    }
+
+    /// A valid package of `keys`'s account under the Legacy profile, listing a
+    /// proposal and an app component, so no other check refuses it.
+    fn legacy_package(keys: &Keys) -> KeyPackage {
+        let suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+        let signer = SignatureKeyPair::new(suite.signature_algorithm()).expect("an MLS signer");
+        let account = keys.public_key().to_bytes();
+        let proof = account_identity_proof_extension(
+            &account,
+            signer.public(),
+            suite,
+            suite.signature_algorithm(),
+            &HavenIdentityProofSigner::new(keys),
+        )
+        .expect("a proof");
+        let mut components = AppDataDictionary::new();
+        components.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&[0x8001].into()),
+        );
+        let mut extensions = Extensions::single(proof).expect("one extension");
+        extensions
+            .add(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(components),
+            ))
+            .expect("a second");
+        let bundle = MlsKeyPackage::builder()
+            .leaf_node_capabilities(Capabilities::new(
+                None,
+                Some(&[suite]),
+                Some(&[
+                    ExtensionType::Unknown(0xF2F1),
+                    ExtensionType::AppDataDictionary,
+                ]),
+                Some(&[ProposalType::SelfRemove]),
+                Some(&[CredentialType::Basic]),
+            ))
+            .leaf_node_extensions(extensions)
+            .build(
+                suite,
+                &OpenMlsRustCrypto::default(),
+                &signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(account.to_vec()).into(),
+                    signature_key: signer.public().into(),
+                },
+            )
+            .expect("a package");
+        KeyPackage::new(
+            MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .expect("the package's bytes"),
+        )
+        .with_protocol_profile(ProtocolProfile::Legacy)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_of_another_profile_is_not_signed() {
+        let party = Party::open();
+        let key_package = legacy_package(&party.keys);
+        let meta = marmot_session::key_package_metadata(&key_package).expect("it decodes");
+        assert_eq!(meta.protocol_profile, ProtocolProfile::Legacy);
+        let (publisher, _gate) = publisher(&party.keys);
+
+        let refused = publisher
+            .prepare_key_package(KeyPackagePublication {
+                account_id: party.id(),
+                key_package,
+                slot_id: mint_slot_id(),
+                created_at: Timestamp(1),
+                endpoints: vec![TransportEndpoint("wss://relay.example".to_owned())],
+            })
+            .await
+            .expect_err("not a Current package");
+        assert_eq!(refused.message, UNREADABLE);
     }
 
     #[tokio::test(flavor = "multi_thread")]
