@@ -1989,9 +1989,10 @@ impl Publishing<'_> {
             let mut pass = Pass::default();
             self.begin(d, &mut pass);
             // MDK makes what is queued only once the circle has settled: with
-            // no commit of it staged, no relay was asked.
+            // no commit of it staged or undone, no relay was asked. One every
+            // relay refused is undone and stays queued.
             *tried = self.advance_leave(d, group, last, &mut pass).await
-                && matches!(d.pending_commit(group), Ok(Some(_)));
+                && (pass.undone || matches!(d.pending_commit(group), Ok(Some(_))));
             if pass.roster_changed {
                 self.withdraw_unwanted_welcomes(d);
             }
@@ -2290,8 +2291,20 @@ impl Publishing<'_> {
     ///
     /// # Errors
     ///
-    /// The rows' failure: the leave stands, and the next call ends it.
+    /// The failure of the rows or of the queue: the leave stands, and the
+    /// next call ends it.
     pub(crate) fn end_here(&self, group: &GroupId) -> Result<LeaveOutcome, CircleError> {
+        // A group whose forget waits stays live: a change MDK keeps queued
+        // for it, as one every relay refused, would be made and sent yet.
+        let store = self.host.store();
+        store
+            .list_queued_outbound_intents(group)
+            .and_then(|queue| {
+                queue
+                    .iter()
+                    .try_for_each(|queued| store.delete_queued_outbound_intent(&queued.id))
+            })
+            .map_err(|_| CircleError::Mls("queue".to_owned()))?;
         self.circles
             .end_leave(group)
             .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?;

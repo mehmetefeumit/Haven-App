@@ -14942,13 +14942,18 @@ mod receive_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_admins_leave_past_its_bound_waits_for_a_step_down_not_made() {
         use crate::relay::fanout::LEAVE_BOUND_MS;
-        let (alice, _bob, relay, group) = two_admins().await;
+        let (mut alice, _bob, relay, group) = two_admins().await;
         super::send_tests::mark(&alice.manager, &group, NOW_MS);
         let (offered, sent) = (relay.offers(), messages(&relay).len());
 
         makes_commits(&alice, false);
-        // The first asks MDK to leave; the second finds the request standing.
-        for hold in 0..2 {
+        // The first asks MDK to leave; the second finds the request standing,
+        // and so does the third, in a new process.
+        for hold in 0..3 {
+            if hold == 2 {
+                alice = restarted(alice);
+                assert!(!shares(&alice, &group).await);
+            }
             driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
             assert_eq!(relay.offers(), offered, "premise: {hold}: nothing is made");
             assert!(
@@ -15037,6 +15042,71 @@ mod receive_tests {
             assert!(relay.offers() > offered, "taken {taken}: no relay asked");
             let steps = if taken { 3 } else { 0 };
             assert_eq!(messages(&relay).len() - sent, steps, "taken {taken}");
+        }
+    }
+
+    /// A sole admin's hand-over MDK queued, the circle still settling, is
+    /// asked of the relays past the leave's bound, and the hold that asked
+    /// ends the leave whether they refuse it or never answer, and its state is
+    /// forgotten. One they refused is never sent afterwards, by a group whose
+    /// forget waits for a held invitation either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_hand_over_no_relay_takes_ends_the_leave_past_its_bound() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for (answers, forget_waits) in [(true, false), (true, true), (false, false)] {
+            let arm = format!("answers {answers}, forget waits {forget_waits}");
+            let (alice, bob, relay, group) = pair().await;
+            if forget_waits {
+                handed(&alice, &another_invitation(&bob, &alice).await).await;
+            }
+            settles_a_commit_of(&alice, &bob, &relay, &group).await;
+            let asked = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+            assert_eq!(asked.expect("asked").status, LeaveStatus::Pending);
+            let mut d = alice.manager.host().drive().await.expect("a hold");
+            let queued = d.local(None, |rt| rt.has_queued_outbound_intents(&group));
+            assert!(queued.expect("read"), "premise: {arm}: queued");
+            drop(d);
+            assert!(!shares(&alice, &group).await, "{arm}");
+            relay.on_publish(move |_| {
+                if answers {
+                    Verdict::Refuse("blocked: not now".to_owned())
+                } else {
+                    Verdict::Frames(Vec::new())
+                }
+            });
+            let (offered, sent) = (relay.offers(), messages(&relay).len());
+
+            // A hold that asks no relay, as one the circle still settles in or
+            // whose advance its own time budget ends, ends nothing.
+            for hold in 0..=MAX_CONVERGENCE_RETICKS {
+                let _ = alice
+                    .manager
+                    .resume_leave_driven(&group, NOW_MS + LEAVE_BOUND_MS, DriveHold::Foreground)
+                    .await;
+                assert!(hold > 0 || relay.offers() == offered, "premise: {arm}");
+                if relay.offers() > offered {
+                    break;
+                }
+                assert!(!gone(&alice.manager, &group), "{arm}: no relay asked");
+                alice.window.advance_ms(60_000);
+            }
+
+            assert!(relay.offers() > offered, "premise: {arm}: asked");
+            assert!(gone(&alice.manager, &group), "{arm}: kept");
+            assert!(!shares(&alice, &group).await, "{arm}");
+            assert_eq!(messages(&relay).len(), sent, "premise: {arm}: none taken");
+            let held = live(&alice.manager).await.contains(&group);
+            assert_eq!(held, forget_waits, "{arm}: its state");
+
+            relay.on_publish(|_| Verdict::Keep);
+            let offered = relay.offers();
+            let alice = restarted(alice);
+            for hours in [2, 30] {
+                alice.to(SystemWallClock.now().0 + hours * 3_600);
+                alice.window.advance_ms(60_000);
+                driven(&alice, NOW_MS + 2 * LEAVE_BOUND_MS).await;
+            }
+            assert_eq!(relay.offers(), offered, "{arm}: sent after it ended");
         }
     }
 
