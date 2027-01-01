@@ -12020,9 +12020,17 @@ mod send_tests {
         relay.on_publish(|_| Verdict::Keep);
         let before = of_kind(&relay, Kind::MlsGroupMessage);
 
-        let drive = driven_at(&alice.manager, NOW_MS + 25 * HOUR_MS).await;
+        // An advance MDK's own time budget ends, as on a slow machine, leaves
+        // the step it did not make to the next drive.
+        let mut left = Vec::new();
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+            left.extend(driven_at(&alice.manager, NOW_MS + 25 * HOUR_MS).await.left);
+            if !left.is_empty() {
+                break;
+            }
+        }
 
-        assert_eq!(drive.left.len(), 1);
+        assert_eq!(left.len(), 1);
         assert_eq!(of_kind(&relay, Kind::MlsGroupMessage) - before, 3);
     }
 
@@ -12897,7 +12905,7 @@ mod send_tests {
 
     /// The leave marked at `at_ms` with nothing asked of MDK, as a process
     /// that ends there leaves it.
-    fn mark(manager: &CircleManager, group: &GroupId, at_ms: u64) {
+    pub(super) fn mark(manager: &CircleManager, group: &GroupId, at_ms: u64) {
         let at_secs = i64::try_from(at_ms / 1_000).expect("a time");
         manager
             .storage
@@ -14866,9 +14874,225 @@ mod receive_tests {
         assert!(!shares(&bob, &group).await);
 
         bob.window.advance_ms(60_000);
-        driven(&bob, NOW_MS + LEAVE_BOUND_MS).await;
+        driven_past_the_bound(&bob, &group).await;
         assert!(relay.offers() > offered);
         assert!(gone(&bob.manager, &group));
+    }
+
+    /// Drives `device` past its leave's bound: again while the leave stands
+    /// with MDK not asked for it, or owing a step, as an advance its own time
+    /// budget ends leaves it on a slow machine.
+    async fn driven_past_the_bound(device: &Device, group: &GroupId) {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            driven(device, NOW_MS + LEAVE_BOUND_MS).await;
+            if gone(&device.manager, group) {
+                return;
+            }
+            let mut d = device.manager.host().drive().await.expect("a hold");
+            let owed = !d.leave_in_progress(group).expect("read")
+                || still_owes_advance(&mut d, group)
+                || d.local(Some(group), |rt| {
+                    Ok::<_, marmot_session::AccountError>(
+                        rt.leave_redrive_owed(group)? || rt.has_queued_outbound_intents(group)?,
+                    )
+                })
+                .expect("read");
+            drop(d);
+            if !owed {
+                return;
+            }
+        }
+    }
+
+    /// Alice in a circle of Bob's and hers with both its admins, each
+    /// device's copy of it settled.
+    async fn two_admins() -> (Device, Device, ScriptedRelay, GroupId) {
+        let (alice, bob, relay, group) = pair().await;
+        let made = alice
+            .manager
+            .admin_handoff_driven(&group, &bob.keys.public_key())
+            .await
+            .expect("handed");
+        assert!(matches!(made.status, EvolutionStatus::Confirmed), "premise");
+        let commit = messages(&relay).pop().expect("the commit");
+        let _handed = takes_in(&bob, &group, &commit).await;
+        alice.window.advance_ms(60_000);
+        bob.window.advance_ms(60_000);
+        (alice, bob, relay, group)
+    }
+
+    /// Whether MDK's next commit of `device`'s own can be made.
+    fn makes_commits(device: &Device, on: bool) {
+        use crate::nostr::mls::storage::{set_engine_write_fault_for_test, EngineWrite};
+        use crate::nostr::mls::StorageConfig;
+        set_engine_write_fault_for_test(
+            &StorageConfig::new(device.dir.path()).database_path(),
+            &StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+            EngineWrite::OwnCommitIntentPut,
+            !on,
+        )
+        .expect("the fault is set");
+    }
+
+    /// An admin's leave past its bound does not end in a hold in which MDK
+    /// makes no step-down, its circle settled: no relay was asked. The first
+    /// hold in which MDK makes it asks the relay for it and for the request,
+    /// and the leave ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_admins_leave_past_its_bound_waits_for_a_step_down_not_made() {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        let (alice, _bob, relay, group) = two_admins().await;
+        super::send_tests::mark(&alice.manager, &group, NOW_MS);
+        let (offered, sent) = (relay.offers(), messages(&relay).len());
+
+        makes_commits(&alice, false);
+        // The first asks MDK to leave; the second finds the request standing.
+        for hold in 0..2 {
+            driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
+            assert_eq!(relay.offers(), offered, "premise: {hold}: nothing is made");
+            assert!(
+                !gone(&alice.manager, &group),
+                "{hold}: ended with no relay asked"
+            );
+        }
+        assert!(!shares(&alice, &group).await);
+
+        makes_commits(&alice, true);
+        driven_past_the_bound(&alice, &group).await;
+        assert_eq!(messages(&relay).len() - sent, 2);
+        assert!(gone(&alice.manager, &group));
+    }
+
+    /// Past its bound an admin's leave ends though no relay acknowledges the
+    /// step-down: whether each refuses it, leaves it unanswered or cannot be
+    /// reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_admins_leave_past_its_bound_waits_for_no_acknowledgement() {
+        for answer in [
+            Some("blocked: not now"),
+            Some("auth-required: members only"),
+            Some(""),
+            None,
+        ] {
+            let (alice, _bob, relay, group) = two_admins().await;
+            super::send_tests::mark(&alice.manager, &group, NOW_MS);
+            let (_shut, never) = tokio::sync::watch::channel(false);
+            let alice = if answer.is_some() {
+                alice
+            } else {
+                // A new process holds no connection, and makes none.
+                relay.hold_dials(never);
+                restarted(alice)
+            };
+            relay.on_publish(move |_| match answer {
+                Some(refusal) if !refusal.is_empty() => Verdict::Refuse(refusal.to_owned()),
+                _ => Verdict::HangUp,
+            });
+            let (offered, sent) = (relay.offers(), messages(&relay).len());
+
+            driven_past_the_bound(&alice, &group).await;
+
+            assert!(gone(&alice.manager, &group), "{answer:?}: kept");
+            assert_eq!(messages(&relay).len(), sent, "premise: {answer:?}");
+            assert_eq!(relay.offers() > offered, answer.is_some(), "{answer:?}");
+        }
+    }
+
+    /// A change queued before the leave goes first. Past the bound one the
+    /// relays refuse keeps nobody in the circle; one they take is followed by
+    /// each step of the leave, and then the leave ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_past_its_bound_behind_a_queued_change_asks_and_ends() {
+        for taken in [false, true] {
+            let (alice, bob, relay, group) = two_admins().await;
+            settles_a_commit_of(&alice, &bob, &relay, &group).await;
+            let mut d = alice.manager.host().drive().await.expect("a hold");
+            let asked = d
+                .send_host_change(SendIntent::SelfUpdate {
+                    group_id: group.clone(),
+                })
+                .await;
+            assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+            let queued = d.local(None, |rt| rt.has_queued_outbound_intents(&group));
+            assert!(queued.expect("read"), "premise: queued");
+            drop(d);
+            super::send_tests::mark(&alice.manager, &group, NOW_MS);
+            let (offered, sent) = (relay.offers(), messages(&relay).len());
+            if !taken {
+                relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+            }
+
+            alice.window.advance_ms(60_000);
+            for _ in 0..3 {
+                driven_past_the_bound(&alice, &group).await;
+                // What MDK just committed settles before its next step.
+                alice.window.advance_ms(60_000);
+                if gone(&alice.manager, &group) {
+                    break;
+                }
+            }
+
+            assert!(gone(&alice.manager, &group), "taken {taken}: kept");
+            assert!(relay.offers() > offered, "taken {taken}: no relay asked");
+            let steps = if taken { 3 } else { 0 };
+            assert_eq!(messages(&relay).len() - sent, steps, "taken {taken}");
+        }
+    }
+
+    /// A leave whose co-admin stepped down first has no step left that MDK
+    /// makes: it ends at its bound.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_admins_blocked_leave_ends_at_its_bound() {
+        use cgka_traits::LeaveRequestStorage as _;
+        let (alice, bob, relay, group) = two_admins().await;
+        makes_commits(&alice, false);
+        assert_eq!(
+            alice
+                .manager
+                .leave_circle_driven(&group, NOW_MS)
+                .await
+                .expect("asked")
+                .status,
+            LeaveStatus::Pending
+        );
+        makes_commits(&alice, true);
+        let demoted = bob.manager.self_demote_driven(&group).await.expect("made");
+        assert!(
+            matches!(demoted.status, EvolutionStatus::Confirmed),
+            "premise"
+        );
+        let commit = messages(&relay).pop().expect("the commit");
+        let mut rx = alice
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let _unsettled = drained(&alice, &mut rx, &commit).await;
+        drop(rx);
+        let sent = messages(&relay).len();
+        alice.window.advance_ms(60_000);
+        let now = || NOW_MS + 60_000;
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            let _ = alice
+                .manager
+                .resume_leave_driven(&group, now(), DriveHold::Foreground)
+                .await;
+            let request = alice.manager.host().store().leave_request(&group);
+            if request
+                .expect("read")
+                .is_some_and(|request| request.blocked.is_some())
+            {
+                break;
+            }
+        }
+        assert!(!gone(&alice.manager, &group), "premise: within its bound");
+
+        driven_past_the_bound(&alice, &group).await;
+
+        assert!(gone(&alice.manager, &group), "kept as the last admin");
+        assert_eq!(messages(&relay).len(), sent, "premise: blocked");
     }
 
     /// Bob's own commit of the circle, handed to Alice, whose copy of the
@@ -14952,7 +15176,7 @@ mod receive_tests {
             assert!(!shares(&alice, &group).await, "{arm}");
 
             alice.window.advance_ms(60_000);
-            driven(&alice, NOW_MS + LEAVE_BOUND_MS).await;
+            driven_past_the_bound(&alice, &group).await;
             assert_eq!(messages(&relay).len() - sent, steps, "{arm}");
             assert!(gone(&alice.manager, &group), "{arm}");
         }

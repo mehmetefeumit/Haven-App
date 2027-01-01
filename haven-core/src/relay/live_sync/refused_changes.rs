@@ -29,7 +29,7 @@ use crate::relay::fanout::{
     EvolutionStatus, FanoutClock, LeaveStatus, LocationPublish, LocationSeal, Publishing, SendHeld,
 };
 use crate::relay::maintenance::build_kp_maintenance_events;
-use crate::relay::retick::next_receive_retick;
+use crate::relay::retick::{next_receive_retick, MAX_CONVERGENCE_RETICKS};
 use crate::relay::runtime_transport::{CircleRoute, DriveMode};
 use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 use crate::relay::verified::VerifiedEvent;
@@ -601,6 +601,27 @@ impl Device {
             .status
     }
 
+    /// The leave carried on: again while MDK owes it a step no refusal holds
+    /// back, as an advance its own time budget ends leaves one on a slow
+    /// machine.
+    async fn carries_its_leave_on_to_a_step(&self) -> LeaveStatus {
+        let mut status = self.carries_its_leave_on().await;
+        for _ in 1..MAX_CONVERGENCE_RETICKS {
+            if status != LeaveStatus::Pending {
+                break;
+            }
+            let mut drive = self.me.host.drive().await.expect("a hold");
+            let owed = drive.local(None, |rt| rt.leave_redrive_owed(&self.group));
+            drop(drive);
+            let waits = self.me.host.gate().commit_wait(&self.group).is_some();
+            if !owed.expect("read") || waits {
+                break;
+            }
+            status = self.carries_its_leave_on().await;
+        }
+        status
+    }
+
     /// Whether the third member still lists this device, once it has taken in
     /// what the circle's relays keep and made the removal it then owes.
     async fn the_peer_still_lists_me(&self) -> bool {
@@ -617,7 +638,7 @@ impl Device {
         for event in self.relays[0].relay.published() {
             let _ = processor.process_group_event(&event, &CIRCLE).await;
         }
-        for _ in 0..3 {
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
             self.time.pass(Duration::from_secs(5));
             processor.drive_due().await;
         }
@@ -1099,7 +1120,7 @@ async fn an_admins_refused_leave_is_paced_and_asks_every_relay_at_its_bound() {
                 };
                 for _ in 0..tries {
                     device.time.pass(Duration::from_mins(apart));
-                    let status = device.carries_its_leave_on().await;
+                    let status = device.carries_its_leave_on_to_a_step().await;
                     assert_eq!(status, LeaveStatus::Pending);
                 }
                 for (now, before) in device.changes().iter().zip(&before) {
@@ -1111,7 +1132,8 @@ async fn an_admins_refused_leave_is_paced_and_asks_every_relay_at_its_bound() {
 
             device.relays_answer(at_the_bound);
             device.time.pass(Duration::from_mins(15));
-            assert_eq!(device.carries_its_leave_on().await, LeaveStatus::Completed);
+            let ended = device.carries_its_leave_on_to_a_step().await;
+            assert_eq!(ended, LeaveStatus::Completed);
             if matches!(at_the_bound, Answer::Takes) {
                 assert!(!device.the_peer_still_lists_me().await);
             } else {

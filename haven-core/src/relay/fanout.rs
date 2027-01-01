@@ -40,7 +40,8 @@ use cgka_traits::storage::{
 use cgka_traits::transport::TransportEnvelope;
 use cgka_traits::{TransportDeliveryPlane, TransportEndpoint};
 use marmot_session::{
-    AccountError, SessionError, TransportRoutingPolicy, WelcomeDeliveryOutcome, WelcomeRouteLookup,
+    AccountError, PendingResolution, SessionError, TransportRoutingPolicy, WelcomeDeliveryOutcome,
+    WelcomeRouteLookup,
 };
 use nostr::prelude::RelayUrl;
 
@@ -1139,6 +1140,10 @@ pub(crate) fn route_at_open(
 
 /// What one pass folded, across its holds' batches.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the batches report, not states of one machine"
+)]
 struct Pass {
     replayed: Vec<LocationMessageResult>,
     withdrawn: Vec<SupersededIntentKind>,
@@ -1150,6 +1155,8 @@ struct Pass {
     /// A batch it folded added someone to a roster, took someone off one,
     /// or ended a circle.
     roster_changed: bool,
+    /// An advance of this pass undid a commit: no relay can hold it.
+    undone: bool,
 }
 
 impl Pass {
@@ -1370,6 +1377,10 @@ impl Publishing<'_> {
         let budget = std::time::Duration::from_millis(ROW_BUDGET_MS);
         match self.state.advance(rx, self.host, group, budget).await {
             Ok(Ok(effects)) => {
+                pass.undone |= effects
+                    .pending
+                    .iter()
+                    .any(|made| matches!(made, PendingResolution::RolledBack { .. }));
                 self.fold_sent(rx, &effects, pass);
                 return true;
             }
@@ -2313,21 +2324,40 @@ impl Publishing<'_> {
     }
 
     /// Whether the leave of `group` MDK was asked for has had its step sent:
-    /// the request proposed, or a commit it waits behind made. MDK makes
-    /// neither before the circle has settled, a few seconds after its last
-    /// commit, so a try may find it unmade; the next hold makes it.
-    fn leave_step_sent(&self, rx: &Receive<'_>, group: &GroupId) -> bool {
-        let proposed = matches!(
-            self.host.store().leave_request(group),
-            Ok(Some(request)) if request.last_proposed_epoch.is_some()
-        );
-        let me = self.host.identity_pubkey().to_bytes();
-        proposed
+    /// the request proposed, a commit it waits behind made, or, for an admin,
+    /// that commit `undone` in this call because no relay will take it. MDK
+    /// makes neither before the circle has settled, a few seconds after its
+    /// last commit, and an advance may end before it does, so a try may find
+    /// it unmade; the next hold makes it. MDK makes none for the last admin:
+    /// nothing is left to send.
+    fn leave_step_sent(&self, rx: &mut Receive<'_>, group: &GroupId, undone: bool) -> bool {
+        let request = self.host.store().leave_request(group).ok().flatten();
+        if request
+            .as_ref()
+            .is_some_and(|request| request.last_proposed_epoch.is_some())
             || !matches!(rx.pending_commit(group), Ok(None))
-            || (rx
-                .admin_pubkeys(group)
-                .is_ok_and(|admins| admins.contains(&me))
-                && !rx.has_pending_convergence_inputs(group).unwrap_or(true))
+        {
+            return true;
+        }
+        self.is_admin(rx, group)
+            && !rx.has_pending_convergence_inputs(group).unwrap_or(true)
+            && (undone
+                || (request.is_some_and(|request| request.blocked.is_some())
+                    && !Self::redrive_owed(rx, group)))
+    }
+
+    /// Whether this device's account is an admin of `group`.
+    fn is_admin(&self, rx: &Receive<'_>, group: &GroupId) -> bool {
+        let me = self.host.identity_pubkey().to_bytes();
+        rx.admin_pubkeys(group)
+            .is_ok_and(|admins| admins.contains(&me))
+    }
+
+    /// Whether MDK owes the leave of `group` another drive; not where it
+    /// cannot say.
+    fn redrive_owed(rx: &mut Receive<'_>, group: &GroupId) -> bool {
+        rx.local(Some(group), |rt| rt.leave_redrive_owed(group))
+            .unwrap_or(false)
     }
 
     /// Advances `group` by its leave's own route ([`Self::leave_route`]),
@@ -2410,12 +2440,10 @@ impl Publishing<'_> {
                     });
                 }
             }
-            let me = self.host.identity_pubkey().to_bytes();
-            let admin = d
-                .admin_pubkeys(group)
-                .is_ok_and(|admins| admins.contains(&me));
+            // What was undone until here was not the leave's.
+            pass.undone = false;
             let group_id = group.clone();
-            let intent = if admin {
+            let intent = if self.is_admin(d, group) {
                 SendIntent::StepDownAndLeave { group_id }
             } else {
                 SendIntent::Leave { group_id }
@@ -2441,15 +2469,19 @@ impl Publishing<'_> {
             }
         }
         if last && *tried {
-            // The two steps an admin's leave takes, each its own advance.
+            // The two steps an admin's leave takes, each its own advance; one
+            // MDK queued behind another change waits for that change first.
             for _ in 0..2 {
-                let owed = d.local(Some(group), |rt| rt.leave_redrive_owed(group));
-                if !owed.unwrap_or(false) {
+                let queued = !d.leave_in_progress(group).unwrap_or(true)
+                    && self.is_admin(d, group)
+                    && d.local(None, |rt| rt.has_queued_outbound_intents(group))
+                        .unwrap_or(false);
+                if !queued && !Self::redrive_owed(d, group) {
                     break;
                 }
                 self.advance_leave(d, group, last, pass).await;
             }
-            *tried = self.leave_step_sent(d, group)
+            *tried = self.leave_step_sent(d, group, pass.undone)
                 && (!Self::sends_cut(d, group) || self.advance_leave(d, group, last, pass).await);
         }
         if pass.roster_changed {

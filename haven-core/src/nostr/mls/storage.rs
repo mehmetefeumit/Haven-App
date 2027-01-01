@@ -1078,6 +1078,9 @@ pub enum EngineWrite {
     /// deletes that intent first, so the whole rollback fails with nothing
     /// rewound.
     OwnCommitIntentDelete,
+    /// The staging of such a commit, its insert of that intent: nothing is
+    /// made, and a leave's step-down is left for MDK's next advance.
+    OwnCommitIntentPut,
     /// The retirement of a queued change
     /// (`confirm_regenerated_queued_intent`): its delete from
     /// `cgka_queued_outbound`.
@@ -1093,6 +1096,7 @@ impl EngineWrite {
             Self::FanoutPut => ("INSERT", "cgka_outbound_fanout"),
             Self::FanoutDelete => ("DELETE", "cgka_outbound_fanout"),
             Self::OwnCommitIntentDelete => ("DELETE", "cgka_own_commit_intents"),
+            Self::OwnCommitIntentPut => ("INSERT", "cgka_own_commit_intents"),
             Self::QueuedIntentDelete => ("DELETE", "cgka_queued_outbound"),
         }
     }
