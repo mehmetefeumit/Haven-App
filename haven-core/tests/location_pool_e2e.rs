@@ -4,7 +4,8 @@
 //!
 //! The production pool is live here: this binary never installs the override
 //! (`tests/location_pool_override.rs` does, in a process of its own), and a
-//! create publishes nothing, so no pool relay is dialled.
+//! create sends only its Welcomes, which the test seam takes to a loopback relay,
+//! so no pool relay is dialled.
 
 mod helpers;
 
@@ -33,7 +34,7 @@ async fn invitee(inbox: &[&str], read: &[&str], write: &[&str]) -> MemberKeyPack
     let member = CircleMember::new();
     MemberKeyPackage {
         key_package_event: create_key_package_event(
-            member.session(),
+            member.host(),
             &member.keys,
             &owned(&[INVITEE_INBOX]),
         )
@@ -102,10 +103,10 @@ async fn create_with_no_relays_named_picks_three_distinct_relays_from_the_locati
         }
         assert_eq!(
             device
-                .session()
-                .group_relays(&circle.mls_group_id)
-                .await
-                .expect("the routing component is read"),
+                .host()
+                .read_groups(|groups| groups.group_routing(&circle.mls_group_id))
+                .expect("the routing component is read")
+                .1,
             circle.relays,
             "the routing component names other relays than the circle's row",
         );
@@ -113,7 +114,6 @@ async fn create_with_no_relays_named_picks_three_distinct_relays_from_the_locati
             device
                 .circle
                 .get_circle(&circle.mls_group_id)
-                .await
                 .expect("the circle is read")
                 .expect("the circle is stored")
                 .circle
@@ -170,17 +170,10 @@ async fn create_never_picks_a_relay_the_account_uses_for_its_identity() {
     assert_eq!(circle.relays, vec![pool[7].clone()]);
 
     add(&device, &pool[7], RelayType::Profile);
-    let circles = device
-        .circle
-        .get_circles()
-        .await
-        .expect("the circles")
-        .len();
+    let circles = device.circle.get_circles().expect("the circles").len();
     let groups = device
-        .session()
-        .live_group_ids()
-        .await
-        .expect("the groups")
+        .host()
+        .read_groups(|groups| groups.live_group_ids())
         .len();
     let ledger = device
         .circle
@@ -191,21 +184,14 @@ async fn create_never_picks_a_relay_the_account_uses_for_its_identity() {
         Err(CircleError::NoLocationRelay)
     ));
     assert_eq!(
-        device
-            .circle
-            .get_circles()
-            .await
-            .expect("the circles")
-            .len(),
+        device.circle.get_circles().expect("the circles").len(),
         circles,
         "a refused create stored a circle",
     );
     assert_eq!(
         device
-            .session()
-            .live_group_ids()
-            .await
-            .expect("the groups")
+            .host()
+            .read_groups(|groups| groups.live_group_ids())
             .len(),
         groups,
         "a refused create made an MLS group",
@@ -306,17 +292,10 @@ async fn create_is_refused_when_the_accounts_own_lists_cover_the_whole_pool() {
         .await
         .expect_err("no pool relay is left");
     assert!(matches!(refused, CircleError::NoLocationRelay));
+    assert!(device.circle.get_circles().expect("the circles").is_empty());
     assert!(device
-        .circle
-        .get_circles()
-        .await
-        .expect("the circles")
-        .is_empty());
-    assert!(device
-        .session()
-        .live_group_ids()
-        .await
-        .expect("the groups")
+        .host()
+        .read_groups(|groups| groups.live_group_ids())
         .is_empty());
     assert_eq!(
         device
