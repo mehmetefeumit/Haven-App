@@ -8720,9 +8720,10 @@ impl RelayManagerFfi {
     /// now", coming back to the app) and for the end of an operating system's
     /// window. It waits for nothing, and counts though no session is open.
     ///
-    /// Away from the foreground no change, `KeyPackage` or location is sent
-    /// without a token that stands, except for a press of Leave, which sends
-    /// wherever the app is by then.
+    /// No call made away from the foreground sends a change, a `KeyPackage` or
+    /// a location without a token that stands, except a press of Leave. A call
+    /// made in front ends as it began, and a live session in front is held to
+    /// no end until it is told the app has left ([`LiveSyncFfi::leave_front`]).
     #[frb(sync)]
     pub fn end_background_sends(&self) {
         sends_latch().end();
@@ -12379,8 +12380,8 @@ fn live_session_core() -> Result<Option<Arc<LiveSyncCore>>, String> {
         .map(Arc::clone))
 }
 
-/// The active engine for a pause, told first that the app is not in front
-/// unless its caller says it is.
+/// The active engine for a pause, told that the app is not in front, unless
+/// its caller says it is, before the caller waits for anything.
 fn session_to_pause(
     foreground: bool,
     background: Option<BackgroundSendsFfi>,
@@ -12953,6 +12954,37 @@ impl LiveSyncFfi {
         Ok(())
     }
 
+    /// Tells the session that the app has left its user, at once: for the first
+    /// synchronous run of every pause, whatever the pause does next. From here
+    /// no hold of the session begins as the foreground's, and none that begins
+    /// sends anything, not even again what a relay was already sent, until a
+    /// call gives a word of its own: a settle or a pause, outside a burst, whose
+    /// `background` permits it, a burst's open or its maintenance, or a
+    /// foreground entry asked since. A foreground entry the session heard before this call
+    /// enters nothing. A hold already under way ends as it began: a full one
+    /// may still make a first send in its current runtime call, and begins no
+    /// other circle.
+    ///
+    /// An asynchronous entry is heard when its task first runs, not when Dart
+    /// calls it: one asked just before this call may be heard after it, and is
+    /// then taken as the app's return.
+    ///
+    /// It cannot hold up the thread that calls it: it takes the lock of the
+    /// session slot and the one of this state, each held anywhere only to read
+    /// or write fields, never across a wait, the store or a relay. It sends
+    /// nothing. With no session it does nothing: a start under way is held to
+    /// the word it was given.
+    #[frb(sync)]
+    pub fn leave_front(&self) {
+        // A panic elsewhere that poisoned the slot leaves the departure to tell.
+        let session = SESSION
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(core) = session.as_ref() {
+            core.leave_front(NO_SENDS);
+        }
+    }
+
     /// Opens ONE background burst: the same re-anchor as
     /// [`Self::resume_after_background`], plus the inbox fold — the inbox REQ
     /// rides only every `INBOX_BURSTS_PER_REQ`-th burst, and this call advances
@@ -13082,11 +13114,16 @@ impl LiveSyncFfi {
     /// infallible; the `Result` is the session gate.
     ///
     /// `foreground` and `background` are
-    /// [`RelayManagerFfi::resume_driven`]'s, `background` read for this call.
-    /// Away from the foreground the session stops working as the
-    /// foreground's at the call, before it waits for anything, and from there
-    /// sends again only what a relay was already sent, only while
-    /// `background` permits it and its token stands.
+    /// [`RelayManagerFfi::resume_driven`]'s. Away from the foreground the
+    /// session stops working as the foreground's at the call, before it waits
+    /// for anything: a hold that begins after it sends only what a relay was
+    /// already sent, and only while `background` permits it and its token
+    /// stands. A full hold already under way may still make a first send in
+    /// its current runtime call.
+    ///
+    /// A burst keeps the token it was opened with through its settle and its
+    /// pause: told of another, read since, it sends nothing more, so an ended
+    /// burst is never revived by its own end.
     ///
     /// # Errors
     ///
@@ -26364,6 +26401,35 @@ mod driven_entries_tests {
         }
     }
 
+    /// Whether `done` comes to hold; a bound on a call that never ends, not a
+    /// wait for one that does.
+    async fn comes_true(done: impl Fn() -> bool) -> bool {
+        let holds = async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(120), holds)
+            .await
+            .is_ok()
+    }
+
+    /// A session of `alice`'s with no task of its own, in the foreground and
+    /// installed as the running one.
+    fn installed_in_front(alice: &Device) -> Arc<super::LiveSyncCore> {
+        let core = Arc::new(super::LiveSyncCore::new_local(Arc::clone(
+            &alice.manager.inner,
+        )));
+        core.processor().for_test().set_background_burst(false);
+        *super::SESSION.write().expect("session lock") = Some(Arc::clone(&core));
+        core
+    }
+
+    async fn uninstalled(core: &super::LiveSyncCore) {
+        *super::SESSION.write().expect("session lock") = None;
+        let _ = core.stop().await;
+    }
+
     fn sent_kinds(relay: &ScriptedRelay) -> Vec<Kind> {
         relay.published().iter().map(|event| event.kind).collect()
     }
@@ -26445,12 +26511,8 @@ mod driven_entries_tests {
                 let relay = ScriptedRelay::start();
                 let alice = owing(&relay).await;
                 let (live, _) = live_of(&alice);
-                let core = Arc::new(super::LiveSyncCore::new_local(Arc::clone(
-                    &alice.manager.inner,
-                )));
+                let core = installed_in_front(&alice);
                 let session = core.processor().for_test();
-                session.set_background_burst(false);
-                *super::SESSION.write().expect("session lock") = Some(Arc::clone(&core));
                 let (foreground, background) = word.read(&relays);
 
                 let paused = if settles {
@@ -26474,8 +26536,7 @@ mod driven_entries_tests {
                     session.owe_come_back();
                     session.come_back_if_owed().await;
                 }
-                *super::SESSION.write().expect("session lock") = None;
-                let _ = core.stop().await;
+                uninstalled(&core).await;
 
                 assert_eq!(paused, Ok(()), "premise");
                 assert_eq!(
@@ -26484,6 +26545,201 @@ mod driven_entries_tests {
                     "{word:?}, settles: {settles}"
                 );
             }
+        }
+    }
+
+    /// The pause that goes straight to a burst: told at once that the app has
+    /// left, a session in front begins no send, a first one included, while
+    /// the burst's open waits for the lifecycle; and with background sends
+    /// ended in that wait, neither does the burst. The return that was queued
+    /// ahead of it enters nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pause_into_a_burst_sends_nothing_once_told_and_ended() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        let relay = ScriptedRelay::start();
+        let alice = owing(&relay).await;
+        let (live, _) = live_of(&alice);
+        let core = installed_in_front(&alice);
+        let drives = || core.processor().for_test().drive_due();
+        let held = core.hold_lifecycle_for_test().await;
+        let mut back: Pending<'_, _> = Box::pin(live.resume_after_background(true));
+        assert!(polled(&mut back).is_pending(), "premise: waits");
+
+        live.leave_front();
+        drives().await;
+        let epoch = relays.background_sends_epoch();
+        let mut burst: Pending<'_, _> =
+            Box::pin(live.open_background_burst_within(60_000, true, epoch));
+        assert!(polled(&mut burst).is_pending(), "premise: waits");
+        relays.end_background_sends();
+        drives().await;
+        drop(held);
+        let back = back.await;
+        let opened = burst.await;
+        drives().await;
+        uninstalled(&core).await;
+
+        assert!(back.is_err(), "the app had left");
+        assert_eq!(opened, Ok(super::BurstOpenFfi::Opened), "premise");
+        assert_eq!(sent_kinds(&relay), []);
+        let _ = relays.resume_driven(&alice.manager, true, None).await;
+        assert!(
+            sent_kinds(&relay).len() > 1,
+            "control: a first send was owed"
+        );
+    }
+
+    /// A glance at the app during a burst: the claim it makes, and its leaving
+    /// again, give the burst no word, so what is left of it sends nothing, not
+    /// even again. The next burst's open gives one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_the_app_was_glanced_at_in_sends_nothing_until_the_next_word() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        let relay = ScriptedRelay::start();
+        let alice = owing(&relay).await;
+        let (live, _) = live_of(&alice);
+        let core = installed_in_front(&alice);
+        let drives = || core.processor().for_test().drive_due();
+        let epoch = relays.background_sends_epoch();
+        let opens = || live.open_background_burst_within(60_000, false, epoch);
+
+        let opened = opens().await;
+        live.claim_foreground(true).await.expect("a claim");
+        live.leave_front();
+        drives().await;
+        let glanced = sent_kinds(&relay);
+        live.pause_subscriptions(false, None).await.expect("paused");
+        let reopened = opens().await;
+        drives().await;
+        uninstalled(&core).await;
+
+        assert_eq!(opened, Ok(super::BurstOpenFfi::Opened), "premise");
+        assert_eq!(glanced, []);
+        assert_eq!(reopened, Ok(super::BurstOpenFfi::Opened), "premise");
+        assert_eq!(sent_kinds(&relay), [Kind::Custom(445)]);
+    }
+
+    /// A burst whose sends were ended, by the end of its window, is not
+    /// revived by its own settle: a token read since is not the one it was
+    /// opened with. Its own, standing, goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bursts_settle_never_revives_its_ended_sends() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for ended in [false, true] {
+            let relay = ScriptedRelay::start();
+            let alice = owing(&relay).await;
+            let (live, _) = live_of(&alice);
+            let core = installed_in_front(&alice);
+            let epoch = relays.background_sends_epoch();
+            let opened = live
+                .open_background_burst_within(60_000, false, epoch)
+                .await;
+            if ended {
+                relays.end_background_sends();
+            }
+
+            let (foreground, background) = Word::Permitted.read(&relays);
+            let settled = live.settle_before_pause(foreground, background).await;
+            core.processor().for_test().drive_due().await;
+            uninstalled(&core).await;
+
+            assert_eq!(opened, Ok(super::BurstOpenFfi::Opened), "premise");
+            assert_eq!(settled, Ok(()), "premise");
+            let word = if ended { Word::Ended } else { Word::Permitted };
+            assert_eq!(sent_kinds(&relay), word.sends(), "ended: {ended}");
+        }
+    }
+
+    /// A session started in front, and claimed by nobody yet, is held to the
+    /// latch as it stood at the start: once background sends end it sends
+    /// nothing, nor after the app has left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_started_in_front_sends_nothing_after_an_end() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for ended in [false, true] {
+            let relay = ScriptedRelay::start();
+            let alice = owing(&relay).await;
+            let (live, groups) = live_of(&alice);
+            // The start's own drive can record no attempt, so it makes none.
+            records_answers(&alice)(false);
+            let started = live.start_session(groups, vec![], true, None).await;
+            let core = super::live_session_core().expect("read").expect("running");
+            let drives = || core.processor().for_test().drive_due();
+            let drove = core.processor().for_test().drives_ended(1, BOUND).await;
+            let before = sent_kinds(&relay);
+            if ended {
+                relays.end_background_sends();
+            }
+            records_answers(&alice)(true);
+
+            drives().await;
+            let in_front = sent_kinds(&relay);
+            live.leave_front();
+            drives().await;
+            live.stop_session().await.expect("stopped");
+
+            assert_eq!(started, Ok(()), "premise");
+            assert!(drove, "premise: it drives");
+            assert_eq!(before, [], "premise: still owed");
+            let word = if ended { Word::Ended } else { Word::InFront };
+            assert_eq!(in_front, word.sends(), "ended: {ended}");
+            assert_eq!(sent_kinds(&relay), word.sends(), "left, ended: {ended}");
+        }
+    }
+
+    /// A settle and a pause end the foreground at the call, whatever they then
+    /// wait for: a send under way, or the lifecycle. A claim asked before them
+    /// and still waiting then enters nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settle_and_a_pause_end_the_foreground_before_they_wait() {
+        use haven_core::relay::live_sync::Lifecycle;
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        for settles in [true, false] {
+            let relay = ScriptedRelay::start();
+            let alice = owing(&relay).await;
+            let (live, _) = live_of(&alice);
+            let core = installed_in_front(&alice);
+            let (answer, answered) = tokio::sync::watch::channel(false);
+            relay.on_publish(move |_| Verdict::HoldThen(answered.clone(), Box::new(Verdict::Keep)));
+            let offers = relay.offers();
+            let sending = tokio::spawn({
+                let core = Arc::clone(&core);
+                async move { core.processor().for_test().drive_due().await }
+            });
+            let offered = comes_true(|| relay.offers() > offers).await;
+            assert!(offered, "premise: a send is under way");
+            let held = core.hold_lifecycle_for_test().await;
+            let mut claim: Pending<'_, _> = Box::pin(live.claim_foreground(true));
+            assert!(polled(&mut claim).is_pending(), "premise: waits");
+
+            let mut ending: Pending<'_, _> = if settles {
+                Box::pin(live.settle_before_pause(false, None))
+            } else {
+                Box::pin(live.pause_subscriptions(false, None))
+            };
+            assert!(polled(&mut ending).is_pending(), "premise: waits");
+            let at_the_call = core.processor().lifecycle();
+            drop(held);
+            let claimed = claim.await;
+            let after_the_claim = core.processor().lifecycle();
+            answer.send_replace(true);
+            let ended = ending.await;
+            sending.await.expect("the drive");
+            uninstalled(&core).await;
+
+            assert_eq!((claimed, ended), (Ok(()), Ok(())), "premise");
+            assert_eq!(at_the_call, Lifecycle::Launched, "settles: {settles}");
+            assert_eq!(after_the_claim, Lifecycle::Launched, "settles: {settles}");
         }
     }
 
@@ -26740,15 +26996,12 @@ mod driven_entries_tests {
         };
 
         let in_order = async {
-            while refuser.offers() == before.0 || taker.offers() == before.1 {
-                tokio::task::yield_now().await;
-            }
+            let offered = || refuser.offers() > before.0 && taker.offers() > before.1;
+            assert!(comes_true(offered).await, "premise: each is offered it");
             // From here the record is written only for an answer.
             writes();
             refuse.send_replace(true);
-            while writes() == 0 {
-                tokio::task::yield_now().await;
-            }
+            assert!(comes_true(|| writes() > 0).await, "premise: the refusal");
             take.send_replace(true);
         };
         let (moved, ()) = tokio::join!(

@@ -56,7 +56,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nostr::prelude::{Event, RelayUrl, SubscriptionId};
@@ -680,6 +680,19 @@ impl StoredReplay {
     }
 }
 
+/// What the session is held to outside the foreground, and how often the app
+/// has left it.
+#[derive(Default)]
+struct Front {
+    /// The token every hold outside the foreground is held to, as the last
+    /// burst's opener ([`EngineProcessor::set_burst_token`]) or the caller
+    /// that said the app is not in front ([`EngineProcessor::leave_front`])
+    /// read it; `None` in the foreground, and for a burst opened with none.
+    token: Option<u64>,
+    /// How many times a caller has said the app is not in front.
+    departures: u64,
+}
+
 /// The receive engine's group/inbox event processor.
 ///
 /// Holds the single MLS-state owner ([`CircleManager`], whose one process-global
@@ -797,13 +810,10 @@ pub struct EngineProcessor {
     /// ([`Self::set_burst_end`]); `None` outside a burst and for one whose
     /// opener gave no budget.
     burst_end: Mutex<Option<BurstEnd>>,
-    /// The token every hold outside the foreground is held to, as the last
-    /// burst's opener ([`Self::set_burst_token`]) or the caller that said the
-    /// app is not in front ([`Self::leave_front`]) read it; `None` while the
-    /// app is in front, and for a burst opened with none. Held across each
+    /// What the session is held to outside the foreground. Held across each
     /// write of the foreground lifecycle, so an entry asked before the app
     /// left never lands after it.
-    burst_token: Mutex<Option<u64>>,
+    front: Mutex<Front>,
     /// How long after the last drive there is next something to do for a
     /// stored record, as that drive reported it. Relative, and never logged.
     drive_retry_after_ms: Mutex<Option<u64>>,
@@ -886,7 +896,7 @@ impl EngineProcessor {
             #[cfg(any(test, feature = "test-utils"))]
             drives_ended: (std::sync::atomic::AtomicU64::new(0), Notify::new()),
             burst_end: Mutex::new(None),
-            burst_token: Mutex::new(None),
+            front: Mutex::new(Front::default()),
             drive_retry_after_ms: Mutex::new(None),
             drive_due_at_ms: Mutex::new(None),
             network_woken_at_ms: Mutex::new(None),
@@ -1768,9 +1778,7 @@ impl EngineProcessor {
     /// The gate of a hold that makes no commit: cut by the latch once it has
     /// moved past the token the session is held to, when it is held to one.
     fn finishing(&self) -> HoldGate {
-        self.burst_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.burst_token()
             .map_or(HoldGate::Mode(DriveMode::FinishOnly), |epoch| {
                 BackgroundSends::receive_only(epoch).into()
             })
@@ -2473,50 +2481,63 @@ impl EngineProcessor {
             .unwrap_or_else(PoisonError::into_inner) = ends;
     }
 
+    fn front(&self) -> MutexGuard<'_, Front> {
+        self.front.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Sets the token the caller of the open under way was given, or that it
     /// was given none. It outlives the burst: a pause does not make an ended
     /// token send again.
     pub(super) fn set_burst_token(&self, token: Option<u64>) {
-        *self
-            .burst_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = token;
+        self.front().token = token;
     }
 
     /// The token the session is held to.
     pub(super) fn burst_token(&self) -> Option<u64> {
-        *self
-            .burst_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.front().token
+    }
+
+    /// How many times the app has left: what an entry of the foreground reads
+    /// as it is asked, and hands back as it enters.
+    pub(super) fn departures(&self) -> u64 {
+        self.front().departures
     }
 
     /// Holds the session to `epoch`, for a caller that says the app is not
     /// in front: from here no hold begins as the foreground's, and none sends
     /// once the latch has moved past `epoch`. Waits for nothing, so a hold
     /// already under way ends as it began.
+    ///
+    /// A burst, and the pause after it, keep the token the burst was opened
+    /// with: another one, read since, would make an ended burst send again, so
+    /// it leaves them the token of no end.
     // The lifecycle moves under the token's lock.
     #[allow(clippy::significant_drop_tightening)]
     pub(super) fn leave_front(&self, epoch: u64) {
-        let mut token = self
-            .burst_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *token = Some(epoch);
+        let mut front = self.front();
+        front.departures += 1;
+        let of_a_burst = matches!(
+            self.lifecycle.get(),
+            Lifecycle::Burst | Lifecycle::Background
+        );
+        front.token = Some(if of_a_burst && front.token != Some(epoch) {
+            u64::MAX
+        } else {
+            epoch
+        });
         self.lifecycle.end_foreground();
     }
 
-    /// Puts the session in the foreground for an open, and answers whether it
-    /// did: not when the app has left since the open was asked.
+    /// Puts the session in the foreground for an open that was asked when the
+    /// app had left `heard` times, and answers whether it did: not when it
+    /// has left since. A burst opened meanwhile is no departure.
     // The lifecycle moves under the token's lock.
     #[allow(clippy::significant_drop_tightening)]
-    pub(super) fn enter_foreground(&self) -> bool {
-        let token = self
-            .burst_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let in_front = token.is_none();
+    pub(super) fn enter_foreground(&self, heard: u64) -> bool {
+        let mut front = self.front();
+        let in_front = front.departures == heard;
         if in_front {
+            front.token = None;
             self.set_background_burst(false);
         }
         in_front
@@ -2538,15 +2559,17 @@ impl EngineProcessor {
 
     /// Puts a session that had only been started in the foreground, and
     /// answers whether it did. For a caller that holds a foreground claim
-    /// ([`super::Claim::Foreground`]) and for no other, and not when the app
-    /// has left since the claim was made. A background lifecycle is ended by
-    /// its own next open and by nothing else.
-    pub(super) fn prove_foreground(&self) -> bool {
-        let token = self
-            .burst_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        token.is_none() && self.lifecycle.prove_foreground()
+    /// ([`super::Claim::Foreground`]), made when the app had left `heard`
+    /// times, and for no other; not when it has left since. A background
+    /// lifecycle is ended by its own next open and by nothing else, and keeps
+    /// its token.
+    pub(super) fn prove_foreground(&self, heard: u64) -> bool {
+        let mut front = self.front();
+        let proven = front.departures == heard && self.lifecycle.prove_foreground();
+        if proven {
+            front.token = None;
+        }
+        proven
     }
 
     /// Records that the session is paused or being stopped: the foreground
@@ -3072,7 +3095,7 @@ impl SessionsPart<'_> {
     /// As a claim taken for a session that is only started.
     #[must_use]
     pub fn prove_foreground(&self) -> bool {
-        self.0.prove_foreground()
+        self.0.prove_foreground(self.0.departures())
     }
 
     /// As a pause or a stop.
@@ -3677,6 +3700,27 @@ mod tests {
         assert!(cut().await, "in the burst");
         processor.leave_foreground();
         assert!(cut().await, "in the pause after it");
+
+        // Its end is told a token read since, or none: neither replaces it.
+        for paused in [false, true] {
+            let opened = latch.epoch();
+            processor.set_burst_token(Some(opened));
+            processor.set_background_burst(true);
+            if paused {
+                processor.leave_foreground();
+            }
+            processor.leave_front(opened);
+            assert!(!cut().await, "told the burst's own, {paused} paused");
+            latch.end();
+            processor.leave_front(latch.epoch());
+            assert!(cut().await, "told another, {paused} paused");
+
+            processor.set_burst_token(Some(latch.epoch()));
+            processor.leave_front(u64::MAX);
+            assert!(cut().await, "told none, {paused} paused");
+            processor.leave_front(latch.epoch());
+            assert!(cut().await, "told another after none, {paused} paused");
+        }
 
         processor.set_burst_token(None);
         for burst in [true, false] {

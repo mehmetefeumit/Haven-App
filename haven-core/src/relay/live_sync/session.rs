@@ -1230,21 +1230,12 @@ async fn held_reqs(
 /// (its own `unsubscribe_all` closed it) and un-issued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BurstKind {
-    /// The app-resume re-anchor and the health tick's whole-session repair.
-    Foreground,
+    /// The app-resume re-anchor and the health tick's whole-session repair,
+    /// for a claim made when the app had left `heard` times
+    /// ([`LiveSyncCore::hear`]).
+    Foreground { heard: u64 },
     /// One iOS background publish tick's burst.
     Background,
-}
-
-impl BurstKind {
-    /// The foreground kind, for a caller that claims the foreground and for
-    /// no other: the one way an open of that kind is named.
-    const fn claimed(claim: Claim) -> Option<Self> {
-        match claim {
-            Claim::Foreground => Some(Self::Foreground),
-            Claim::Nothing => None,
-        }
-    }
 }
 
 /// Whether an open has installed an endpoint set for
@@ -1868,17 +1859,21 @@ impl LiveSyncCore {
     /// and ends the foreground BEFORE it waits for the lifecycle lock, so a
     /// claim it overtook is taken behind both; taken there it would put back
     /// what the stop has just ended.
-    fn take_claim(&self, claim: Claim) -> bool {
-        claim == Claim::Foreground
-            && !self.shutdown.load(Ordering::Acquire)
-            && self.processor.prove_foreground()
+    fn take_claim(&self, claimed: Option<BurstKind>) -> bool {
+        matches!(
+            claimed,
+            Some(BurstKind::Foreground { heard })
+                if !self.shutdown.load(Ordering::Acquire)
+                    && self.processor.prove_foreground(heard)
+        )
     }
 
     /// Says the app is not in front of its user: until a caller claims the
     /// foreground again, or a burst opens with a token of its own, every hold
-    /// of the session is held to `epoch`, the token the caller read before it
-    /// read whether Haven may send (`u64::MAX`, the token of no end, when it
-    /// may not).
+    /// of the session that begins is held to `epoch`, the token the caller
+    /// read before it read whether Haven may send (`u64::MAX`, the token of no
+    /// end, when it may not). A burst under way keeps its own: told of another,
+    /// it sends nothing more.
     ///
     /// For a start, before it is made, and for the pause that ends a
     /// foreground. It waits for nothing, the lifecycle lock included: a pause
@@ -1888,13 +1883,15 @@ impl LiveSyncCore {
         self.processor.leave_front(epoch);
     }
 
-    /// A claim of the foreground ends what [`Self::leave_front`] began, as it
-    /// is made: read behind the lifecycle lock, one the app has since left
-    /// behind would undo it.
-    fn hear(&self, claim: Claim) {
-        if claim == Claim::Foreground {
-            self.processor.set_burst_token(None);
-        }
+    /// The foreground kind, for a caller that claims the foreground and for no
+    /// other: the one way it is named. It carries how many times the app had
+    /// left when the claim was made, read as the entry is asked: behind the
+    /// lifecycle lock, a claim the app has since left behind would read as one
+    /// made after it.
+    fn hear(&self, claim: Claim) -> Option<BurstKind> {
+        (claim == Claim::Foreground).then(|| BurstKind::Foreground {
+            heard: self.processor.departures(),
+        })
     }
 
     /// What a session owes the moment it is the foreground's, once for each
@@ -1921,9 +1918,9 @@ impl LiveSyncCore {
     /// is waited for: the drive it asks for is made on the drive's task, so
     /// the call returns as soon as it has the lifecycle lock.
     pub async fn claim_foreground(&self, claim: Claim) {
-        self.hear(claim);
+        let claimed = self.hear(claim);
         let _lifecycle = self.lifecycle.lock().await;
-        if self.take_claim(claim) {
+        if self.take_claim(claimed) {
             self.serve_the_foreground();
         }
     }
@@ -2632,10 +2629,9 @@ impl LiveSyncCore {
     /// or the app left ([`Self::leave_front`]) before the open took hold, or
     /// another [`LiveSyncError`] if a re-subscription fails.
     pub async fn resume_after_background(&self, claim: Claim) -> LiveSyncResult<()> {
-        let Some(kind) = BurstKind::claimed(claim) else {
+        let Some(kind) = self.hear(claim) else {
             return Err(LiveSyncError::NotForeground);
         };
-        self.hear(claim);
         let lifecycle = self.lifecycle.lock().await;
         self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None)
             .await
@@ -2663,10 +2659,9 @@ impl LiveSyncCore {
     /// or the app left ([`Self::leave_front`]) before the open took hold, or
     /// another [`LiveSyncError`] if the pause or a re-subscription fails.
     pub async fn reconnect_after_network_change(&self, claim: Claim) -> LiveSyncResult<()> {
-        let Some(kind) = BurstKind::claimed(claim) else {
+        let Some(kind) = self.hear(claim) else {
             return Err(LiveSyncError::NotForeground);
         };
-        self.hear(claim);
         let lifecycle = self.lifecycle.lock().await;
         log::info!("[live_sync] the network changed: re-dialling every live socket");
         if !self.paused.load(Ordering::Acquire) {
@@ -3007,7 +3002,7 @@ impl LiveSyncCore {
         // lifecycle gives: the full one in the foreground; in a burst the one
         // that only finishes what a relay has already decided. On the drive
         // task, never here: this holds the lifecycle lock.
-        if matches!(kind, BurstKind::Foreground) {
+        if matches!(kind, BurstKind::Foreground { .. }) {
             self.serve_the_foreground();
         } else {
             self.processor.request_drive();
@@ -3019,7 +3014,7 @@ impl LiveSyncCore {
     /// a background one on its turn of the fold, which this counts.
     fn issues_inbox(&self, kind: BurstKind, inbox_every: u32) -> bool {
         match kind {
-            BurstKind::Foreground => true,
+            BurstKind::Foreground { .. } => true,
             BurstKind::Background => burst_issues_inbox(
                 self.background_bursts.fetch_add(1, Ordering::AcqRel),
                 inbox_every,
@@ -3038,7 +3033,8 @@ impl LiveSyncCore {
     /// written over, and the session read as the foreground's until the
     /// check after the connect wait. A foreground open the app has left since
     /// it was asked enters nothing either. The pause is put back here, before
-    /// a socket is touched, so with nothing to unwind.
+    /// this open touches a socket; what a live session already had up is closed
+    /// by the stop, or by the pause that follows a departure.
     fn enter_burst(
         &self,
         kind: BurstKind,
@@ -3046,12 +3042,13 @@ impl LiveSyncCore {
         token: Option<u64>,
     ) -> LiveSyncResult<()> {
         self.processor.set_burst_end(ends);
-        let entered = if matches!(kind, BurstKind::Background) {
-            self.processor.set_burst_token(token);
-            self.processor.set_background_burst(true);
-            true
-        } else {
-            self.processor.enter_foreground()
+        let entered = match kind {
+            BurstKind::Background => {
+                self.processor.set_burst_token(token);
+                self.processor.set_background_burst(true);
+                true
+            }
+            BurstKind::Foreground { heard } => self.processor.enter_foreground(heard),
         };
         if self.shutdown.load(Ordering::Acquire) {
             self.repause();
@@ -4037,7 +4034,7 @@ impl LiveSyncCore {
         if !self.is_running() {
             return Ok(SubscriptionHealthOutcome::engine_off());
         }
-        self.hear(claim);
+        let claimed = self.hear(claim);
         // PAUSED: short-circuit BEFORE the probe, and this is the single most
         // important gate in the burst design. A paused pool is `Idle`
         // across the board, which `health_needs_resubscribe` reads as "dropped"
@@ -4070,7 +4067,7 @@ impl LiveSyncCore {
         // follow that held the lock while it waited on the session's model
         // would hold a pause behind it. What it lists unissued, this tick's
         // repair or the next one's issues.
-        if BurstKind::claimed(claim).is_some() {
+        if claimed.is_some() {
             self.repair_plane().follow_routing_locked().await;
         }
         let action = if health_needs_resubscribe(snapshot) {
@@ -4080,7 +4077,7 @@ impl LiveSyncCore {
             // always carries the inbox REQ and consumes no fold position — see
             // [`Self::resume_after_background`] — and which only a caller
             // that claims the foreground may open.
-            match BurstKind::claimed(claim) {
+            match claimed {
                 Some(kind) => {
                     self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None)
                         .await?;
@@ -4107,9 +4104,9 @@ impl LiveSyncCore {
         // lifecycle as it found it and asks for no drive of its own; a release
         // above that completes a circle's coverage asks for the one an EOSE
         // would.
-        if self.take_claim(claim) {
+        if self.take_claim(claimed) {
             self.serve_the_foreground();
-        } else if claim == Claim::Foreground {
+        } else if claimed.is_some() {
             self.processor.request_drive();
         }
         drop(lifecycle);
@@ -8293,6 +8290,36 @@ mod tests {
         }
     }
 
+    /// The pause that goes straight to a burst: the user's end, landing while
+    /// the open waits for the lifecycle, holds back the opening drive's first
+    /// send, and the session it opens from sends nothing meanwhile.
+    #[tokio::test]
+    async fn a_burst_ended_while_its_open_waits_makes_no_first_send() {
+        for ended in [false, true] {
+            let (core, alice, relay) = core_owing_an_eviction().await;
+            core.processor.set_background_burst(false);
+            let before = relay.published().len();
+            let held = core.lifecycle.lock().await;
+            core.leave_front(u64::MAX);
+            let epoch = alice.latch.epoch();
+            let mut open = Box::pin(core.open_background_burst_within(60_000, true, epoch));
+            assert!(futures::poll!(&mut open).is_pending(), "premise: waits");
+            if ended {
+                alice.latch.end();
+            }
+            core.processor.drive_due().await;
+            assert_eq!(group_frames(&relay, before), 0, "while the open waits");
+            drop(held);
+            open.await.expect("the burst opens");
+            assert_eq!(
+                group_frames(&relay, before),
+                usize::from(!ended),
+                "{ended} ended"
+            );
+            let _ = core.stop().await;
+        }
+    }
+
     /// K1.4: a burst whose host stays busy past the burst's window opens
     /// without its drive once that window has passed: it waits for the lock
     /// no longer than the burst could use it.
@@ -10184,20 +10211,61 @@ mod tests {
         assert_eq!(core.processor.lifecycle(), Lifecycle::Foreground);
     }
 
+    /// The user's return while a burst's open is queued, or under way, is the
+    /// foreground's: the burst opening between its asking and its entry is no
+    /// departure. The app leaving again in that time is one.
+    #[tokio::test]
+    async fn a_return_that_overlaps_a_bursts_open_enters_the_foreground_unless_the_app_left_again()
+    {
+        use super::super::Lifecycle;
+        use futures::FutureExt as _;
+        for left_again in [false, true] {
+            let (core, _dir) = build_core();
+            core.leave_front(u64::MAX);
+            let held = core.lifecycle.lock().await;
+            let mut burst = std::pin::pin!(core.open_background_burst_within(60_000, false, 0));
+            assert!(burst.as_mut().now_or_never().is_none(), "premise: waits");
+            let mut back = std::pin::pin!(core.resume_after_background(Claim::Foreground));
+            assert!(back.as_mut().now_or_never().is_none(), "premise: behind it");
+            if left_again {
+                core.leave_front(u64::MAX);
+            }
+            drop(held);
+
+            burst.await.expect("the burst opens");
+            assert_eq!(core.processor.lifecycle(), Lifecycle::Burst, "premise");
+            let back = back.await;
+            let paused = core.paused.load(Ordering::Acquire);
+            let served = core.processor.lifecycle();
+            if left_again {
+                assert!(matches!(back, Err(LiveSyncError::NotForeground)));
+                assert_eq!((served, paused), (Lifecycle::Background, true));
+            } else {
+                assert!(back.is_ok(), "nobody left");
+                assert_eq!((served, paused), (Lifecycle::Foreground, false));
+                assert_eq!(
+                    core.processor.burst_token(),
+                    None,
+                    "a foreground holds no token"
+                );
+            }
+        }
+    }
+
     /// An open whose lifecycle write a stop has overtaken puts the pause
     /// back at that write: the foreground a stop ended is not written over
     /// until some later check notices.
     #[tokio::test]
     async fn an_open_overtaken_by_a_stop_leaves_no_foreground_behind_its_write() {
         use super::super::Lifecycle;
-        for kind in [BurstKind::Foreground, BurstKind::Background] {
+        for kind in [BurstKind::Foreground { heard: 0 }, BurstKind::Background] {
             let (core, _dir) = build_core();
             core.paused.store(false, Ordering::Release);
             core.enter_burst(kind, None, None)
                 .expect("control: no stop, the open goes on");
             assert_eq!(
                 core.processor.lifecycle() == Lifecycle::Foreground,
-                kind == BurstKind::Foreground,
+                kind != BurstKind::Background,
                 "control: the open serves the lifecycle of its kind",
             );
 
@@ -11713,7 +11781,7 @@ mod tests {
         // re-anchor. Each re-anchor is a foreground one, so every one of them
         // must carry the inbox REQ.
         for round in 0..4 {
-            core.resume_burst_for_test(BurstKind::Foreground, 2)
+            core.resume_burst_for_test(BurstKind::Foreground { heard: 0 }, 2)
                 .await
                 .expect("the foreground re-anchor succeeds");
             assert_eq!(core.wait_backlog_settled().await, BacklogOutcome::Settled);
@@ -11778,7 +11846,7 @@ mod tests {
             "background burst 0 always folds the inbox in"
         );
 
-        core.resume_burst_for_test(BurstKind::Foreground, 2)
+        core.resume_burst_for_test(BurstKind::Foreground { heard: 0 }, 2)
             .await
             .expect("the foreground re-anchor succeeds");
         assert_eq!(core.wait_backlog_settled().await, BacklogOutcome::Settled);
@@ -13336,7 +13404,7 @@ mod tests {
         run_until(began, secs(9)).await;
         core.resume_burst(
             &lifecycle,
-            BurstKind::Foreground,
+            BurstKind::Foreground { heard: 0 },
             INBOX_BURSTS_PER_REQ,
             None,
             None,
@@ -13479,7 +13547,7 @@ mod tests {
         core.pause_locked(&lifecycle).await.expect("pause");
         core.resume_burst(
             &lifecycle,
-            BurstKind::Foreground,
+            BurstKind::Foreground { heard: 0 },
             INBOX_BURSTS_PER_REQ,
             None,
             None,
