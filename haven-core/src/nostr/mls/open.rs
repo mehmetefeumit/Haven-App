@@ -2594,7 +2594,12 @@ mod tests {
     #[test]
     fn a_shipped_open_ends_the_repair_marks_after_the_clear_that_reads_them() {
         let open = shipped(include_str!("open.rs"));
-        let passes = body_of(open, "    fn production() -> Self {\n", "\n    }\n");
+        // Comments out: a step that is commented out is not made.
+        let passes = body_of(open, "    fn production() -> Self {\n", "\n    }\n")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let (every, rest) = passes.split_once("once: vec![").expect("the once-only");
         let (once, opened) = rest.split_once("once_opened: vec![").expect("the last");
         for (steps, step) in [
