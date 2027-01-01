@@ -168,7 +168,7 @@ state it grades.
 
 Every joiner of a circle the rig builds (`rig/circle.rs` `build_circle`) makes
 the one post-join self-update MDK records at its join, through the product's
-own foreground drive, and every other device takes the commit in before the
+own maintenance pass (`Drive::run_maintenance`, what the live plane runs), and every other device takes the commit in before the
 circle's origin epoch is read. The commit goes to the circle's relays as any
 other does, so an arm that counts the commits on a relay counts from what was
 there when it began. MDK's windows (a grace after the end of stored events, a
@@ -811,7 +811,7 @@ one and did not meet it is rc 3, and
 `scenarios::tests::a_device_only_fault_meets_that_devices_sends` holds the
 helper over a location and a commit. Beside it every arm's measurement and
 every scheduled send ask whether any device's send reached a plane at an
-address only the harness dials, which is rc 2.
+address only the harness dials, which is rc 3.
 
 A read fault needs reading, and the slot gave it none until 2026-12-06: a slot
 ticks from a fault to its heal in microseconds with nothing subscribing, so a
