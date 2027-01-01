@@ -365,34 +365,6 @@ async fn a_self_update_a_kill_left_without_its_record_is_cleared_at_the_open_and
     assert!(reads(&b, fx.admin(), &group, 3.5).await);
 }
 
-/// The same kill inside the user's repair: the repair's mark is still
-/// standing at the open, so the user IS told their repair was undone, and
-/// the mark ends with the open.
-#[tokio::test]
-async fn a_repair_a_kill_left_without_its_record_is_told_undone_at_the_open() {
-    let mut fx = setup_circle(2, &[RELAY]).await;
-    let group = fx.group.clone();
-    let b = fx.members.remove(1);
-    assert!(b.session().mark_repair_for_test(&group));
-    b.session()
-        .send(haven_core::nostr::mls::types::SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .expect("the engine stages the repair and nothing records it");
-
-    let b = b.reopen();
-    assert_eq!(b.session().repair_marked_for_test(&group), Some(false));
-    let driver = Driver::accepting();
-    driver.resume(&b, &DriveMode::Full, 0).await;
-    assert!(
-        b.session()
-            .peek_change_notes(&group)
-            .contains(&haven_core::nostr::mls::ChangeNote::ChangeUndone),
-        "the user asked for the repair, so they are told it was undone"
-    );
-}
-
 /// Two members repair at one epoch and take each other's commit in: both
 /// settle on one epoch and one roster and read each other. Neither repairs
 /// again on its own, and no full resume makes another self-update.

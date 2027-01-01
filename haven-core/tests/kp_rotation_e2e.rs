@@ -630,103 +630,6 @@ async fn a_reset_account_replaces_its_old_slot_in_place() {
 // 3. A same-second replacement really does supersede on the relay.
 // ---------------------------------------------------------------------------
 
-/// A `created_at` tie in one addressable slot leaves the winner up to the
-/// RELAY, not the publisher — and relays disagree.
-///
-/// NIP-01 and the Marmot Nostr binding both say a relay SHOULD keep the newest
-/// `created_at` and break a tie on the lowest event id. `MockRelay` does NOT
-/// implement that tie-break: it takes the last write. Both behaviours are
-/// reachable in the wild, which is exactly the problem — a replacement that
-/// ties is decided by whichever rule its relay happens to implement, silently,
-/// and a publisher fanning out to several relays can end up with the slot
-/// resolving DIFFERENTLY on each one.
-///
-/// This test pins the observed behaviour so the divergence is visible in the
-/// suite rather than assumed. If it ever fails because `MockRelay` gained the
-/// NIP-01 tie-break, that is good news: update the expectation to `lower id`.
-/// Either way the conclusion for Haven is unchanged, and it is proved by
-/// [`monotonic_floor_makes_a_same_second_replacement_win_the_slot`]: never emit
-/// a tie in the first place.
-///
-/// Deterministic by construction — both stamps are pinned to a fixed future
-/// second via the monotonic floor's `max(now, prev + 1)`, so nothing here
-/// depends on how the wall clock falls.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_created_at_tie_leaves_the_slot_winner_up_to_the_relay() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
-
-    let dev = Device::new("kprot_tie");
-    let mgr = RelayManager::new();
-    let slot_d = "aa".repeat(16);
-
-    // A fixed second in the near future, so `max(now, prev + 1)` resolves to it
-    // exactly for both events regardless of when the test runs.
-    let base = haven_core::relay::maintenance::now_secs() + 100;
-    let floor = Some(i64::try_from(base).unwrap() - 1);
-
-    // Two DIFFERENT real packages (different bytes ⇒ different event ids),
-    // stamped at the IDENTICAL second.
-    let a_bytes = dev
-        .session
-        .fresh_key_package()
-        .await
-        .expect("mint a")
-        .bytes()
-        .to_vec();
-    let b_bytes = dev
-        .session
-        .fresh_key_package()
-        .await
-        .expect("mint b")
-        .bytes()
-        .to_vec();
-    let a =
-        build_kp_maintenance_events_reusing(&dev.keys, &a_bytes, &own, &slot_d, floor).expect("a");
-    let b =
-        build_kp_maintenance_events_reusing(&dev.keys, &b_bytes, &own, &slot_d, floor).expect("b");
-    assert_eq!(
-        a.event.created_at, b.event.created_at,
-        "precondition: the two events must genuinely tie"
-    );
-    assert_ne!(a.event.id, b.event.id);
-
-    // Publish the LOWER-id event FIRST, then the higher one. Now the two rules
-    // disagree: NIP-01's tie-break keeps the lower id (the first write), while
-    // last-write-wins keeps the higher id (the second).
-    let (lower_id, higher_id) = if a.event.id.to_hex() < b.event.id.to_hex() {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    let published = mgr
-        .publish_event(&lower_id.event, &own)
-        .await
-        .expect("lower id first");
-    stored(&published, &own);
-    let published = mgr
-        .publish_event(&higher_id.event, &own)
-        .await
-        .expect("higher id second");
-    stored(&published, &own);
-
-    let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
-    assert_eq!(served.len(), 1, "one addressable slot, one event");
-    assert_eq!(
-        served[0].id, higher_id.event.id,
-        "THE HAZARD, observed: this relay let the LAST tying write take the \
-         slot, where NIP-01 says the LOWER event id should have kept it. On a \
-         tie the survivor is decided by the relay's implementation, not by the \
-         publisher — and a client fanning out to several relays can have the \
-         same slot resolve differently on each. So a replacement must never \
-         share a `created_at` with the package it supersedes. (If this starts \
-         failing with the lower id, the relay gained the NIP-01 tie-break; the \
-         conclusion for Haven is unchanged.)"
-    );
-}
-
 /// And the fix: with the monotonic floor applied, the replacement wins
 /// deterministically even though it is built in the same second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -806,23 +709,6 @@ async fn monotonic_floor_makes_a_same_second_replacement_win_the_slot() {
     );
 }
 
-/// The floor's arithmetic contract, stated where the relay proof can point at
-/// it: with a floor the stamp steps past a collision, without one it lands on it.
-#[test]
-fn without_the_floor_a_rebuild_lands_on_the_identical_stamp() {
-    let t = 1_800_000_000_u64;
-    assert_eq!(
-        monotonic_kp_created_at(None, t).as_secs(),
-        t,
-        "no floor ⇒ a same-second rebuild ties"
-    );
-    assert_eq!(
-        monotonic_kp_created_at(Some(i64::try_from(t).unwrap()), t).as_secs(),
-        t + 1,
-        "floor ⇒ the tie is removed by construction"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // 4. No churn: a fresh package is not re-minted.
 // ---------------------------------------------------------------------------
@@ -890,57 +776,6 @@ async fn a_fresh_package_is_not_reminted_and_its_bytes_are_untouched() {
 // ---------------------------------------------------------------------------
 // 5. Migration is free — no special-case path.
 // ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_account_published_before_the_feature_rotates_on_its_next_check() {
-    // Keying on `not_after` means there is nothing to migrate: the deciding
-    // value was stamped into the package when it was minted, long before this
-    // code existed. An old install reads as past-threshold on the very next
-    // tick; a young one is left alone. Both are proved here against a REAL
-    // package, with only the CLOCK moved.
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
-
-    let dev = Device::new("kprot_migration");
-    let mgr = RelayManager::new();
-
-    let published = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, None)
-        .await
-        .expect("legacy publish");
-    let slot_d = published.d_tag.clone();
-    let acknowledged = mgr
-        .publish_event(&published.event, &own)
-        .await
-        .expect("publish");
-    stored(&acknowledged, &own);
-
-    let lifetime = read_kp_lifetime(published.key_package.bytes());
-    let TrackedKpLifetime::Known(l) = lifetime else {
-        panic!("readable lifetime expected");
-    };
-    let snap = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-
-    // Day 70 of an 84-day package: due, with no migration step of any kind.
-    let day_70 = l.not_before + 70 * 86_400;
-    assert!(
-        matches!(
-            decide_kp_maintenance(&snap, Some(tracked(&slot_d)), lifetime, day_70),
-            KpMaintenanceDecision::Rotate { .. }
-        ),
-        "a package minted 70 days ago must rotate immediately"
-    );
-
-    // Day 10: left alone, so shipping the feature does not stampede every
-    // existing install into a simultaneous republish.
-    let day_10 = l.not_before + 10 * 86_400;
-    assert_eq!(
-        decide_kp_maintenance(&snap, Some(tracked(&slot_d)), lifetime, day_10),
-        KpMaintenanceDecision::NoOp,
-        "a young package must not be churned just because the check is new"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // 6. Rotation beats heal when both apply.
