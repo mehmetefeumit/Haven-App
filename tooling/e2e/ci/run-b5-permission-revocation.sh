@@ -2180,8 +2180,8 @@ readonly TARGET="${2:-integration_test/b5_permission_revocation_test.dart}"
 
 readonly STRFRY_CONTAINER="${STRFRY_CONTAINER:-strfry}"
 
-# Per-drive bounds. Both sit below the step deadline that wraps this script
-# (see .github/workflows/e2e-permission-revocation.yml), so a hung drive
+# Per-drive bounds. Both sit below the deadline that wraps this script (the
+# permission-revocation row of tooling/e2e/lanes.json), so a hung drive
 # fails with an attributable message rather than an anonymous 124.
 readonly DRIVE1_TIMEOUT="${B5_DRIVE1_TIMEOUT:-14m}"
 readonly DRIVE2_TIMEOUT="${B5_DRIVE2_TIMEOUT:-14m}"

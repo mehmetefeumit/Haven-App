@@ -178,7 +178,7 @@ void main() {
       // and simply re-open. The service's next 72-second tick then finds the
       // guard held by a provably-alive owner, its reclaim correctly declines,
       // and background publishing stays dead through the very handoff meant to
-      // enable it (`e2e-fgs-publish`, run 30792258968).
+      // enable it (`fgs-publish`, run 30792258968).
       //
       // Real FFI and real registry: `LIVE_SESSIONS` is a Rust static that host
       // tests cannot reach, and "the guard is genuinely free AND this isolate

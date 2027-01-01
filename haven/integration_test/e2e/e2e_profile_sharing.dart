@@ -2,7 +2,7 @@
 /// real Flutter app + production profile providers, Bob as an in-process
 /// synthetic peer.
 ///
-/// This is the driver for the `e2e-profile.yml` lane
+/// This is the driver for the `profile-android` and `ios-profile-sharing` lanes
 /// (docs/PUBLIC_PROFILE_MIGRATION_PLAN.md §7.3). It exercises Haven's
 /// owner-directed public-profile feature end to end against BOTH a hermetic
 /// Nostr relay (strfry) AND a hermetic Blossom media server:
@@ -212,7 +212,7 @@ String get _blossomUrl => _blossomUrls[0];
 String get _fallbackBlossomUrl => _blossomUrls[1];
 
 /// The hermetic profile-plane relay pool, comma-separated. Baked into the APK /
-/// test binary via `--dart-define` by `e2e-profile.yml`; CI passes
+/// test binary via `--dart-define` by both lanes; CI passes
 /// `ws://10.0.2.2:{7778,7779,7780}` (Android emulator) or
 /// `ws://localhost:{7778,7779,7780}` (iOS simulator / host). The default keeps a
 /// local run pointed at the three host-native `local-relay` processes
@@ -228,7 +228,7 @@ const String _profileRelaysRaw = String.fromEnvironment(
 ///
 /// Nothing in this scenario needs a single profile relay — the plane is only
 /// ever addressed as a whole — so this exists purely as a drift check against
-/// [_profileRelaysRaw]: `e2e-profile.yml` sets `HAVEN_E2E_PROFILE_RELAY` and
+/// [_profileRelaysRaw]: each lane sets `HAVEN_E2E_PROFILE_RELAY` and
 /// `HAVEN_E2E_PROFILE_RELAYS` as two independent `env:` entries, and a
 /// hand-edit that renumbers one port but not the other would go unnoticed until
 /// some future single-URL hook silently dialled a relay nobody started.
@@ -924,7 +924,7 @@ List<String> _parseProfileRelayPool(String raw) {
       '(${logAliasHandle(LogAliasClass.relay, _profileRelayFirst)}) is not '
       'the first member of HAVEN_E2E_PROFILE_RELAYS '
       '(${logAliasHandle(LogAliasClass.relay, urls.first)}). The two '
-      'dart-defines are set independently in e2e-profile.yml; they have '
+      'dart-defines are set independently in the lane; they have '
       'drifted apart.',
     );
   }

@@ -68,7 +68,7 @@ use haven_core::circle::CircleError;
 use haven_core::nostr::mls::storage::{set_stored_message_write_fault_for_test, StorageConfig};
 use haven_core::nostr::mls::types::{EpochState, GroupId};
 use haven_core::relay::catchup::run_catchup_all_circles;
-use haven_core::relay::fanout::{FanoutClock as _, WallClock};
+use haven_core::relay::fanout::{FanoutClock as _, LocationSeal, SendHeld, WallClock};
 use haven_core::relay::live_sync::{
     GroupProcessOutcome, Lifecycle, LiveSyncEvent, StopOutcome, SyncStatusReason,
 };
@@ -79,7 +79,7 @@ use tokio::time::Instant;
 
 use crate::nemesis::types::{DropClass, Fault};
 use crate::oracle::undecryptable::{classify_send, Verdict as Classification};
-use crate::oracle::vacuity::{ExpectationFloor, Observed};
+use crate::oracle::vacuity::{Canaries, ExpectationFloor, Observed};
 use crate::oracle::{bounds, Invariant, ProbeToken, Reach, Recovery};
 use crate::rig::{
     kill_and_reopen, DeviceTag, KillKind, LogDrain, PacingClock, PublishVerdict, RelayPlane,
@@ -286,7 +286,7 @@ async fn close<T: TimelineSink, L: LogDrain>(
     lead: DeviceTag,
     tick: Duration,
     classified: &[Classification],
-    canaries: usize,
+    canaries: Canaries,
 ) -> Result<ArmOutcome, RigError> {
     let pairs = closing_pairs(world, lead);
     let closing = round(
@@ -400,26 +400,23 @@ async fn kill_send_plane<T: TimelineSink, L: LogDrain>(
         swallow_every_plane(world, Fault::Heal).await?;
     }
 
-    let mut canaries = 0_usize;
+    let mut canaries = Canaries::new();
     let mut classified: Vec<Classification> = Vec::new();
     // 1. The kill landed inside the window — the relay holds the commit and no
     //    acknowledgement ever reached the device — and the process really
     //    died: the session was held, released and retaken (asserted inside
     //    `kill_and_reopen`), and the engine came back with it.
-    if window && report.engine_restarted {
-        canaries += 1;
-    }
+    canaries.check(window && report.engine_restarted);
     // 2. Nothing the reopen found is reported unrecoverable: an unconfirmed
     //    commit that removes nobody is the engine's to clear, not a wedge.
-    if world
-        .device(victim)?
-        .manager()?
-        .unrecoverable_circles()
-        .await
-        .is_empty()
-    {
-        canaries += 1;
-    }
+    canaries.check(
+        world
+            .device(victim)?
+            .manager()?
+            .unrecoverable_circles()
+            .await
+            .is_empty(),
+    );
     // 3. …nothing it left behind gates the circle, and the record outlived
     //    the process: a later drive sends the SAME event again and it is
     //    confirmed — the commit was never rolled back, and never re-staged.
@@ -436,22 +433,18 @@ async fn kill_send_plane<T: TimelineSink, L: LogDrain>(
             .relays()
             .iter()
             .any(|plane| plane.witnessed_ok(&commit.id));
-    if ungated && (!swallow || landed) {
-        canaries += 1;
-    }
+    canaries.check(ungated && (!swallow || landed));
     // 4. Sends either resume or the refusal is one the classifier accounts for,
     //    and whichever it is is recorded: the catalogue's own disjunction.
     let outcome = match try_seal(world, victim, &circle, 4).await? {
         Ok(_) => {
-            canaries += 1;
+            canaries.check(true);
             AFTER_KILL_SENDS_RESUMED
         }
         Err(error) => {
             let verdict = classify_send(&error);
             classified.push(verdict);
-            if !matches!(verdict, Classification::Defect(_)) {
-                canaries += 1;
-            }
+            canaries.check(!matches!(verdict, Classification::Defect(_)));
             AFTER_KILL_SEND_CLASSIFIED
         }
     };
@@ -517,7 +510,7 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
     let eviction = surface_eviction(world, committer, leaver, (admin, 105), &circle).await?;
     let group = circle.mls_group_id().clone();
     let mut bus = world.device(committer)?.engine()?.bus().subscribe();
-    let mut canaries = 0_usize;
+    let mut canaries = Canaries::new();
 
     // 1. Awaiting its own ack: the eviction is staged under its record, no
     //    relay holds it or acknowledged it, and the sweep names nothing.
@@ -529,9 +522,7 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
         .await
         .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
         .is_empty();
-    if awaiting && recorded && sweep(world, committer, &mut bus).await?.silent {
-        canaries += 1;
-    }
+    canaries.check(awaiting && recorded && sweep(world, committer, &mut bus).await?.silent);
 
     // 2. A relay outage: the committer's endpoint is dark, its engine sees no
     //    relay at all, and the sweep still names nothing.
@@ -545,18 +536,14 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
             == 0)
     })
     .await?;
-    if dark && sweep(world, committer, &mut bus).await?.silent {
-        canaries += 1;
-    }
+    canaries.check(dark && sweep(world, committer, &mut bus).await?.silent);
 
     // 3. A paused engine: it holds no REQ and no socket, and the sweep names
     //    nothing. The endpoint comes back while it is paused, so the resume
     //    below is a fresh connect rather than the session's re-dial.
     world.device_mut(committer)?.go_offline().await?;
     let paused = world.device(committer)?.engine()?.is_paused();
-    if paused && sweep(world, committer, &mut bus).await?.silent {
-        canaries += 1;
-    }
+    canaries.check(paused && sweep(world, committer, &mut bus).await?.silent);
     for tag in world.engine_plane_tags() {
         world
             .plane_mut(tag)?
@@ -587,12 +574,11 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
     let still_owed = pending_record(world.device(committer)?, &group)
         .await?
         .is_some_and(|record| record.id == eviction.id);
-    if outcome != GroupProcessOutcome::Applied
-        && still_owed
-        && sweep(world, committer, &mut bus).await?.silent
-    {
-        canaries += 1;
-    }
+    canaries.check(
+        outcome != GroupProcessOutcome::Applied
+            && still_owed
+            && sweep(world, committer, &mut bus).await?.silent,
+    );
 
     // 5. An unprocessable event: reported as the per-event status it is, never
     //    as a circle verdict. At MDK v0.10.4 an envelope nobody can open is the
@@ -615,10 +601,11 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
     set_stored_message_write_fault_for_test(&db, &key, false)
         .map_err(|_| RigError::Core(Step::OpenStore))?;
     let after_junk = sweep(world, committer, &mut bus).await?;
-    if failed == GroupProcessOutcome::Unprocessable && after_junk.unprocessable && after_junk.silent
-    {
-        canaries += 1;
-    }
+    canaries.check(
+        failed == GroupProcessOutcome::Unprocessable
+            && after_junk.unprocessable
+            && after_junk.silent,
+    );
 
     // Back in the foreground first: a driver sends a commit only in the full
     // mode a claimed foreground gives it, as the bridge's does.
@@ -679,7 +666,7 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
 /// The record outlived the process. The reopened device holds the commit
 /// staged under it and is not wedged —
 /// its own sweep names nothing — and a location asked for meanwhile is
-/// deferred, typed. When the record's relay is next due the SAME event is sent
+/// deferred as awaiting relays. When the record's relay is next due the SAME event is sent
 /// again — from a background burst, whose drive only finishes — acknowledged
 /// this time, and confirmed there; the circle then sends. (At
 /// MDK `e391adc` this arm was `EXPECTED_RED` with C9's wedge.)
@@ -716,7 +703,7 @@ async fn kill_receive<T: TimelineSink, L: LogDrain>(
         return Err(RigError::PublishNeverAcked);
     }
 
-    let mut canaries = 0_usize;
+    let mut canaries = Canaries::new();
     // 1. The burst makes nothing of the departure: the eviction is due on the
     //    committer, and nothing is staged, recorded, or on the wire for it.
     let left_due = await_condition(bound, || async {
@@ -726,9 +713,7 @@ async fn kill_receive<T: TimelineSink, L: LogDrain>(
             && commits_besides(world, &circle, &proposal).await?.is_empty())
     })
     .await?;
-    if left_due {
-        canaries += 1;
-    }
+    canaries.check(left_due);
 
     if swallow {
         for plane in world.relays_mut() {
@@ -759,32 +744,37 @@ async fn kill_receive<T: TimelineSink, L: LogDrain>(
             plane.apply_for(committer, Fault::Heal).await?;
         }
     }
-    // 3. The kill landed between the send and its `OK`, with the removal
+    // 2. The kill landed between the send and its `OK`, with the removal
     //    staged under its record — never rolled back — and the process really
     //    died: held, released, retaken.
-    if unacked && still_staged && report.engine_restarted {
-        canaries += 1;
-    }
+    canaries.check(unacked && still_staged && report.engine_restarted);
 
     // 4, first half: a location asked for while the record still awaits its
-    //    relay is deferred, and the deferral is typed.
+    //    relay is deferred, and for that reason: the reopened REQs' stored
+    //    replay defers one too, and would answer for the record.
+    unheld(world, committer, &circle).await?;
     let held_typed = matches!(
-        try_seal(world, committer, &circle, 21).await?,
-        Err(ref error) if !matches!(classify_send(error), Classification::Defect(_))
+        world
+            .seal_fix(
+                committer,
+                circle.mls_group_id(),
+                &ProbeToken::mint(5, 21).as_location(),
+                &WallClock,
+            )
+            .await?
+            .seal,
+        LocationSeal::Deferred(SendHeld::AwaitingRelays)
     );
 
-    // 2. The record survived the process and the device is not wedged; a
+    // 3. The record survived the process and the device is not wedged; a
     //    burst sends the same event again when its relay is due, and confirms
     //    it.
     let (published, taken) = after_reopen(world, committer, &circle, commit).await?;
-    if taken {
-        canaries += 1;
-    }
+    canaries.check(taken);
 
     // 4, second half: once the eviction is confirmed the circle sends.
-    if held_typed && published && try_seal(world, committer, &circle, 22).await?.is_ok() {
-        canaries += 1;
-    }
+    canaries
+        .check(held_typed && published && try_seal(world, committer, &circle, 22).await?.is_ok());
 
     // The acked twin: a commit the reopened device takes like any other.
     let shared = world.circles().first().ok_or(RigError::ShapeMismatch)?.tag;
@@ -836,16 +826,15 @@ async fn kill_sweep<T: TimelineSink, L: LogDrain>(
 ) -> Result<ArmOutcome, RigError> {
     let swept = sweep_over_a_departure(world, leaver, committer, swallow).await?;
     let (circle, proposal, others) = (swept.circle, swept.proposal, swept.others);
-    let mut canaries = 0_usize;
+    let mut canaries = Canaries::new();
     // 1. The sweep made nothing of the departure: the eviction is due on the
     //    committer, and nothing is staged, recorded, or on the wire for it.
-    if eviction_due(world, committer, &circle).await?
-        && !staged(world, committer, &circle).await?
-        && unrecorded(world, committer, &circle).await?
-        && commits_besides(world, &circle, &proposal).await?.is_empty()
-    {
-        canaries += 1;
-    }
+    canaries.check(
+        eviction_due(world, committer, &circle).await?
+            && !staged(world, committer, &circle).await?
+            && unrecorded(world, committer, &circle).await?
+            && commits_besides(world, &circle, &proposal).await?.is_empty(),
+    );
 
     let report = kill_and_reopen(world.device_mut(committer)?, KILL).await?;
     record_restart(world, committer, KILL, report);
@@ -854,9 +843,7 @@ async fn kill_sweep<T: TimelineSink, L: LogDrain>(
     }
     // 2. The wake's process died — held, released and retaken — with no
     //    engine to bring back.
-    if !report.engine_restarted {
-        canaries += 1;
-    }
+    canaries.check(!report.engine_restarted);
 
     // 3. The foreground came back: the engine starts, and the driver's resume
     //    makes the eviction under a record, sends it once, and applies it on
@@ -894,15 +881,14 @@ async fn kill_sweep<T: TimelineSink, L: LogDrain>(
         .await?;
     }
     let commits = commits_besides(world, &circle, &proposal).await?;
-    if !resumed.errored
-        && matches!(commits.as_slice(), [commit] if world
-            .relays()
-            .iter()
-            .any(|plane| plane.witnessed_ok(commit)))
-        && !staged(world, committer, &circle).await?
-    {
-        canaries += 1;
-    }
+    canaries.check(
+        !resumed.errored
+            && matches!(commits.as_slice(), [commit] if world
+                .relays()
+                .iter()
+                .any(|plane| plane.witnessed_ok(commit)))
+            && !staged(world, committer, &circle).await?,
+    );
     for &other in &others {
         world.device_mut(other)?.come_online().await?;
     }
@@ -983,7 +969,7 @@ async fn sweep_over_a_departure<T: TimelineSink, L: LogDrain>(
     })
 }
 
-/// Canary 2's reading: the record survived the process — the reopened device
+/// Canary 3's reading: the record survived the process — the reopened device
 /// holds the commit staged under it, and its own verdict sweep names nothing —
 /// and the next background burst sends the
 /// same event again when its relay is due and confirms it on the
@@ -1268,12 +1254,12 @@ async fn confirm_err<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     admin: DeviceTag,
     peer: DeviceTag,
-) -> Result<usize, RigError> {
+) -> Result<Canaries, RigError> {
     let victim = world.build_extra_circle().await?;
     let sibling = world.build_extra_circle().await?;
     let db = world.device(admin)?.session_db_path();
     let key = StorageConfig::test_sqlcipher_key().map_err(|_| RigError::Core(Step::OpenStore))?;
-    let mut canaries = 0_usize;
+    let mut canaries = Canaries::new();
 
     let mut relays = world.relay_urls();
     relays.push("wss://s05-confirm-err.example.com".to_string());
@@ -1297,9 +1283,7 @@ async fn confirm_err<T: TimelineSink, L: LogDrain>(
 
     // 1. The window is real: with the commit staged under its record and not
     //    yet sent, the circle's own outbound path is held shut.
-    if seal(world, admin, &victim, 1).await.is_err() {
-        canaries += 1;
-    }
+    canaries.check(seal(world, admin, &victim, 1).await.is_err());
 
     set_stored_message_write_fault_for_test(&db, &key, true)
         .map_err(|_| RigError::Core(Step::OpenStore))?;
@@ -1316,9 +1300,7 @@ async fn confirm_err<T: TimelineSink, L: LogDrain>(
         .await
         .is_err();
     // 2. The strand's premise: the fault really did abort that ingest.
-    if refused {
-        canaries += 1;
-    }
+    canaries.check(refused);
 
     // The driver sends the commit, a relay acknowledges it, and the confirm
     // fails on the fault.
@@ -1332,9 +1314,7 @@ async fn confirm_err<T: TimelineSink, L: LogDrain>(
         .map_err(|_| RigError::Core(Step::OpenStore))?;
 
     // 3. The confirm really failed, on an acknowledged commit.
-    if failed.errored && acked {
-        canaries += 1;
-    }
+    canaries.check(failed.errored && acked);
     // 4. RECORDED EXPECTATION, not a graded promise. At MDK `e391adc` the
     //    faulted ingest had already pushed the fix into the effect buffer, and
     //    the failing confirm's drain folded it. At v0.10.4 the engine writes
@@ -1343,9 +1323,7 @@ async fn confirm_err<T: TimelineSink, L: LogDrain>(
     //    T-FAULTED-INGEST-SEEN). The fix is therefore absent; the day it is
     //    present again, this canary is unmet and the arm goes rc 3, the signal
     //    that the expectation is stale.
-    if !folded(world, admin, peer, &sibling)? {
-        canaries += 1;
-    }
+    canaries.check(!folded(world, admin, peer, &sibling)?);
     // 5. W9f: the stored record decided, and the commit was neither rolled
     //    back nor stranded — the next drive confirms it, the epoch moves, the
     //    circle sends again, and no circle is reported unrecoverable over it.
@@ -1359,9 +1337,7 @@ async fn confirm_err<T: TimelineSink, L: LogDrain>(
         .unrecoverable_circles()
         .await
         .is_empty();
-    if settled && applied && quiet && seal(world, admin, &victim, 3).await.is_ok() {
-        canaries += 1;
-    }
+    canaries.check(settled && applied && quiet && seal(world, admin, &victim, 3).await.is_ok());
     Ok(canaries)
 }
 
@@ -1396,15 +1372,41 @@ async fn seal<T: TimelineSink, L: LogDrain>(
         .map_err(|_| RigError::Core(Step::Publish))
 }
 
+/// Waits, bounded as a probe's own seal is, until `device` has taken in what
+/// it fetched for `circle`.
+///
+/// A device back in the foreground re-opens its REQs, and until their stored
+/// replay — and the NIP-77 pass the entry is owed — is taken in, every seal
+/// for the circle is deferred (Security Rule 10, `SendHeld::StoredInput`). A
+/// seal inside that window grades the hold, not the device. A hold that
+/// outlives the bound still defers the seal that follows, which each arm
+/// reads by its own rule.
+async fn unheld<T: TimelineSink, L: LogDrain>(
+    world: &ScenarioWorld<T, L>,
+    device: DeviceTag,
+    circle: &SimCircle,
+) -> Result<(), RigError> {
+    let sender = world.device(device)?;
+    let bound = bounds::round_trip(Recovery::Undisturbed);
+    let _ = sender.entry_pass_ended(bound).await?;
+    let _ = sender
+        .unread_input_taken_in(circle.mls_group_id(), bound)
+        .await?;
+    Ok(())
+}
+
 /// [`seal`], handing the product's refusal back typed so it can be classified.
+///
+/// Once nothing `device` fetched holds the circle ([`unheld`]).
 async fn try_seal<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     device: DeviceTag,
     circle: &SimCircle,
     index: u32,
 ) -> Result<Result<Event, CircleError>, RigError> {
-    let sender = world.device(device)?;
-    Ok(sender
+    unheld(world, device, circle).await?;
+    Ok(world
+        .device(device)?
         .manager()?
         .seal_location_for_test(
             circle.mls_group_id(),

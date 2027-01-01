@@ -17,12 +17,13 @@
 ///    name (`HavenApp`, `AppRouter`, `MapShell`, `runApp(`, `<lib>.main()`
 ///    are known), declared in `lib/` or in another target;
 ///  * an exempt target's lane that passes the flag some other way than a
-///    `HAVEN_LIVE_SYNC:` line in its workflow;
+///    `HAVEN_LIVE_SYNC` value in its row;
 ///  * whether the device is in front: the assertion proves the helper ran.
 @TestOn('vm')
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:analyzer/dart/analysis/utilities.dart';
@@ -51,28 +52,28 @@ const _targets = <String, int>{
 
 /// The targets that mount the app and do NOT take the helper: each runs only
 /// in a lane that compiles the engine out, so there is no session to claim
-/// for. The workflow and the runner it calls are named so the claim is
-/// checked — flip the lane to a live-sync build and its target fails here
-/// until it takes the helper.
-const _engineCompiledOut = <String, ({String workflow, String runner})>{
+/// for. The lane (a row of `tooling/e2e/lanes.json` by its id) and the runner it
+/// calls are named so the claim is checked — flip the lane to a live-sync build
+/// and its target fails here until it takes the helper.
+const _engineCompiledOut = <String, ({String lane, String runner})>{
   'integration_test/b3_real_gps_test.dart': (
-    workflow: 'e2e-real-gps.yml',
+    lane: 'real-gps',
     runner: 'run-b3-real-gps.sh',
   ),
   'integration_test/b4_ios_real_gps_test.dart': (
-    workflow: 'e2e-ios-real-gps.yml',
+    lane: 'ios-real-gps',
     runner: 'run-b4-ios-real-gps.sh',
   ),
   'integration_test/b5_permission_revocation_test.dart': (
-    workflow: 'e2e-permission-revocation.yml',
+    lane: 'permission-revocation',
     runner: 'run-b5-permission-revocation.sh',
   ),
   'integration_test/b6_location_provider_toggle_test.dart': (
-    workflow: 'e2e-location-provider-toggle.yml',
+    lane: 'location-provider-toggle',
     runner: 'run-b6-location-provider-toggle.sh',
   ),
   'integration_test/b7_ios_auth_tier_test.dart': (
-    workflow: 'e2e-ios-auth-tier.yml',
+    lane: 'ios-auth-tier',
     runner: 'run-b7-ios-auth-tier.sh',
   ),
 };
@@ -141,13 +142,19 @@ class _Mounts extends RecursiveAstVisitor<void> {
   void visitComment(Comment node) {}
 }
 
-/// The `HAVEN_LIVE_SYNC:` values [workflow] assigns, comments excluded.
-List<String> _liveSyncValues(String workflow) => [
-  for (final line in workflow.split('\n'))
-    if (RegExp(r'^\s*HAVEN_LIVE_SYNC:\s*(.+?)\s*$').firstMatch(line)
-        case final match?)
-      match.group(1)!,
-];
+/// The rows of `tooling/e2e/lanes.json`, by id: the Android lanes, and the iOS
+/// ones of its batches.
+Map<String, Map<String, dynamic>> _rows() {
+  final manifest =
+      jsonDecode(File('../tooling/e2e/lanes.json').readAsStringSync())
+          as Map<String, dynamic>;
+  return {
+    for (final batch in [manifest, ...manifest['ios_batches'] as List])
+      for (final row in ((batch as Map<String, dynamic>)['lanes'] as List)
+          .cast<Map<String, dynamic>>())
+        row['id'] as String: row,
+  };
+}
 
 class _Calls extends RecursiveAstVisitor<void> {
   final List<MethodInvocation> pumps = [];
@@ -470,19 +477,6 @@ void main() {
       expect(calls.pumps, hasLength(1));
     });
 
-    test("a workflow's live-sync values are read, comments aside", () {
-      expect(
-        _liveSyncValues(
-          '    env:\n'
-          '      # HAVEN_LIVE_SYNC: "true" was the old value\n'
-          '      HAVEN_LIVE_SYNC: "false"\n'
-          r'      HAVEN_LIVE_SYNC: ${{ inputs.live_sync }}'
-          '\n',
-        ),
-        ['"false"', r'${{ inputs.live_sync }}'],
-      );
-    });
-
     test('the helper must be called by main itself', () {
       expect(
         _resumesBeforeEachTest('void main() { resumeAppBeforeEachTest(); }'),
@@ -579,6 +573,7 @@ void main() {
   for (final MapEntry(key: path, value: lane) in _engineCompiledOut.entries) {
     test('$path is exempt only while its one lane compiles the engine out',
         () {
+      final rows = _rows();
       final workflows = Directory('../.github/workflows')
           .listSync()
           .whereType<File>()
@@ -587,17 +582,18 @@ void main() {
         for (final workflow in workflows)
           if (workflow.readAsStringSync().contains(lane.runner))
             workflow.uri.pathSegments.last,
+        for (final MapEntry(key: id, value: row) in rows.entries)
+          if (jsonEncode([row['drive'], row['runner']]).contains(lane.runner))
+            id,
       ]..remove(_selfTestWorkflow);
       expect(
         naming,
-        [lane.workflow],
+        [lane.lane],
         reason: 'a second lane runs this target: say here what it compiles',
       );
       expect(
-        _liveSyncValues(
-          File('../.github/workflows/${lane.workflow}').readAsStringSync(),
-        ),
-        ['"false"'],
+        (rows[lane.lane]!['env'] as Map)['HAVEN_LIVE_SYNC'],
+        'false',
         reason: 'the lane now builds a live-sync session nothing claims for: '
             'move the target to `_targets` and give it the helper',
       );
@@ -685,7 +681,14 @@ void main() {
         }),
       );
       await tester.pump(kPlatformResumedWithin);
-      expect(failure, isA<TestFailure>());
+      expect(
+        failure,
+        isA<TestFailure>().having(
+          (e) => e.message,
+          'message',
+          contains('last lifecycle state: AppLifecycleState.detached'),
+        ),
+      );
     });
 
     testWidgets('returns at once off iOS', (tester) async {

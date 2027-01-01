@@ -46,7 +46,7 @@
 # ===========================================================================
 # ADDING AN ENTRY IS A DECISION, NOT A FORMALITY.
 #
-# Every skip below is gated on an ENVIRONMENT fact — a D-Bus Secret Service, a
+# Every skip below is gated on an ENVIRONMENT fact — a platform keyring, a
 # Blossom server, a generated ARB, `Platform.isAndroid` — not on anything in a
 # diff. That is what makes them safe to declare and dangerous to leave
 # undeclared: the set can change from underneath a PR that never touched a
@@ -82,9 +82,9 @@ haven-core|tests/profile_blossom_integration_test.rs::download_of_absent_hash_er
 haven-core|tests/profile_blossom_integration_test.rs::duplicate_upload_succeeds|requires a live Blossom server (HAVEN_E2E_BLOSSOM)
 haven-core|tests/profile_blossom_integration_test.rs::upload_then_download_byte_identical_after_revalidation|requires a live Blossom server (HAVEN_E2E_BLOSSOM)
 
-# SQLCipher-at-rest openers driven through the PRODUCTION keyring path. Hosted
-# ubuntu runners have no D-Bus Secret Service provider (CLAUDE.md, "Platform
-# Keyring Crates"), so `open_encrypted_storage` cannot mint a key.
+# SQLCipher-at-rest openers driven through the PRODUCTION keyring path. Linux
+# has no keyring store (CLAUDE.md, "Platform Keyring Crates"), so
+# `open_encrypted_storage` cannot mint a key on the hosted ubuntu runners.
 # NOT a lost proof: `storage_encrypted_opens_or_reports_keyring_unavailable`
 # in the same module is NOT ignored and asserts the keyring-absent branch fails
 # descriptively rather than silently degrading to plaintext. The Android/iOS
@@ -183,12 +183,13 @@ haven-core-doc|doc::src/relay/manager.rs - relay::manager::RelayManager|
 # asserts the same end-to-end behaviour, differing only in which keyring backend
 # is installed. What CI therefore does not prove here is the platform keyring
 # BINDING itself — covered at runtime by the Android/iOS E2E lanes, which run
-# on devices that have one.
-rust_builder|src/lib.rs::api::tests::init_keyring_store_is_idempotent|requires a running keyring backend (D-Bus Secret Service on Linux)
-rust_builder|src/lib.rs::api::tests::init_keyring_store_succeeds|requires a running keyring backend (D-Bus Secret Service on Linux)
-rust_builder|src/lib.rs::api::tests::keyring_init_guard_caches_success|requires a running keyring backend (D-Bus Secret Service on Linux)
-rust_builder|src/lib.rs::api::tests::m10_wipe_deletes_real_manager_state_os_keyring|requires a running keyring backend (D-Bus Secret Service on Linux)
-rust_builder|src/lib.rs::api::tests::remove_db_keys_are_idempotent|requires a running keyring backend (D-Bus Secret Service on Linux)
+# on devices that have one. CI runs this crate's tests on Linux, which has no
+# keyring store; these run with `--ignored` on macOS or Windows.
+rust_builder|src/lib.rs::api::tests::init_keyring_store_is_idempotent|requires a platform keyring (macOS Keychain or Windows Credential Manager)
+rust_builder|src/lib.rs::api::tests::init_keyring_store_succeeds|requires a platform keyring (macOS Keychain or Windows Credential Manager)
+rust_builder|src/lib.rs::api::tests::keyring_init_guard_caches_success|requires a platform keyring (macOS Keychain or Windows Credential Manager)
+rust_builder|src/lib.rs::api::tests::m10_wipe_deletes_real_manager_state_os_keyring|requires a platform keyring (macOS Keychain or Windows Credential Manager)
+rust_builder|src/lib.rs::api::tests::remove_db_keys_are_idempotent|requires a platform keyring (macOS Keychain or Windows Credential Manager)
 
 
 # ---------------------------------------------------------------------------

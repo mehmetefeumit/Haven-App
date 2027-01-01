@@ -65,6 +65,9 @@ root main#1/do_arm#1/become_root#1/sleep:1#1 charge ROOT_WAIT_SECS + ADB_SECS + 
 guest main#1/*/gbatch#*/timeout:GUEST_SECS#1 charge GUEST_SECS
 
 lib tooling/e2e/ci/app-install-lib.sh
+# install_fresh's wait, between its force-stop and its uninstall, until the
+# activity manager holds no task of the package.
+task */timeout:INSTALL_TASK_SECS#1 charge INSTALL_TASK_SECS
 barrier */timeout:INSTALL_BARRIER_SECS#1 charge INSTALL_BARRIER_SECS
 
 lib tooling/e2e/ci/photo-picker-lib.sh
@@ -448,12 +451,13 @@ logscan-exit cleanup#1/lib:logscan_gate_dir#1 charge @
 # lane runs several drives, and one drive's bound is below the deadline.
 # ---------------------------------------------------------------------------
 
-reaper e2e-integration.yml::e2e_integration nine targets, each a full run-single-avd-scenario.sh; the deadline reaps a degraded run, the per-target drive timeout names a hung target
-reaper e2e-relay-management.yml::e2e_relay_management five targets over two runner invocations, each target up to two run-single-avd-scenario.sh runs; the deadline reaps a degraded run, the per-target drive timeout names a hung target
-reaper e2e-background-catchup.yml::e2e_background_catchup three phase drives, a guest reboot and marker waits; sized from measurement, the per-phase drive timeout names a hung phase
-reaper e2e-android-lanes.yml::lane-background-catchup the same runner and deadline as a tooling/e2e/lanes.json row
-reaper e2e-android-lanes.yml::lane-integration the same runner and deadline as a tooling/e2e/lanes.json row
-reaper e2e-android-lanes.yml::lane-relay-management the same two invocations and deadline as a tooling/e2e/lanes.json row
+# The deadlines are sized from the old workflows' green drives, the same runners
+# on the same emulator: integration p50 4.3 / p95 4.8 / worst 4.9 min over 31
+# runs against 25, relay management 5.8 / 6.5 / 25.8 over 34 against 34,
+# background catch-up 5.5 / 6.8 / 7.2 over 33 against 30.
+reaper e2e-android.yml::lane-background-catchup three phase drives, a guest reboot and marker waits; sized from measurement, the per-phase drive timeout names a hung phase
+reaper e2e-android.yml::lane-integration nine targets, each a full run-single-avd-scenario.sh; the deadline reaps a degraded run, the per-target drive timeout names a hung target
+reaper e2e-android.yml::lane-relay-management five targets over two runner invocations, each target up to two run-single-avd-scenario.sh runs; the deadline reaps a degraded run, the per-target drive timeout names a hung target
 
 unit tooling/e2e/ci/run-integration-tests.sh
 strfry run_one#1/bash:start-strfry.sh#1 charge @ times ARGC
@@ -532,11 +536,12 @@ resume */lib:*#* charge @
 # worst case to compare. The check verifies both facts on every run.
 # ---------------------------------------------------------------------------
 
-unbudgeted e2e-ios.yml::e2e_ios the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-auth-tier.yml::e2e_ios_auth_tier the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-background-publish.yml::e2e_ios_bg_publish the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-ios-real-gps.yml::e2e_ios_real_gps the attempt timeout is the only bound on flutter test's build and run
-unbudgeted e2e-profile.yml::e2e_profile_ios the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-bgp-when-in-use-live-sync the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-bgp-always-live-sync the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-bgp-when-in-use-poll the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-core the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-location the attempt timeout is the only bound on flutter test's build and run
+unbudgeted e2e-ios.yml::batch-ios-profile the attempt timeout is the only bound on flutter test's build and run
 
 # ---------------------------------------------------------------------------
 # The iOS launch gate. macOS has no coreutils `timeout`, so the runner bounds
@@ -635,6 +640,13 @@ install */lib:install_fresh#1 charge @
 upgrade-install */lib:install_app#1 charge @
 launch */launch_app#*/timeout:LAUNCH_SECS#1 charge LAUNCH_SECS
 launch-pid */launch_app#*/pid_now#1/timeout:ADB_SECS#1 charge PROCESS_SECS + ADB_SECS
+# The reads after a launch `am start -W` did not report ok (the process, its
+# events, one dump, the input focus): they end in a verdict, and every launch
+# is otherwise followed by a longer window that is charged here and then never
+# runs (onb-photo, journey or reopen).
+launch-failed */launch_failed#1/timeout:ADB_SECS#* excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
+launch-failed-dump */launch_failed#1/observe#1/timeout:DUMP_SECS#1 excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
+launch-failed-focus */launch_failed#1/lib:pp_focused#1 excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
 journey */journey#1/observe#1/timeout:DUMP_SECS#1 charge JOURNEY_SECS + DUMP_SECS + ADB_SECS
 journey-alive */journey#1/alive#1/pid_now#1/timeout:ADB_SECS#1 within journey each pass's pid read is in the journey's charge
 reopen */expect_reopened#1/observe#1/timeout:DUMP_SECS#1 charge REOPEN_SECS + DUMP_SECS + ADB_SECS

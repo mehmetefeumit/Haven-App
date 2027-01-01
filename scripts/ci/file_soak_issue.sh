@@ -633,7 +633,7 @@ STUB
     ( export PATH="${bin}:${PATH}" HAVEN_LOGSCAN_BIN="${bin}/haven-logscan" \
              STUB_GH_CALLS="${calls}" STUB_GH_BODIES="${bodies}" STUB_GH_OPEN="${open}" \
              STUB_SCAN_CALLS="${scan_calls}" STUB_SCAN_SEEN="${scan_seen}" \
-             GITHUB_SERVER_URL='https://github.com' GITHUB_REPOSITORY='mehmetefeumit/Haven-App' \
+             GITHUB_SERVER_URL='https://github.com' GITHUB_REPOSITORY='efefe34/Haven-App' \
              GITHUB_RUN_ID="${run_id}" GITHUB_RUN_ATTEMPT=1
       for kv in "${envs[@]+"${envs[@]}"}"; do export "${kv?}"; done
       main --profile nightly --tree "${tree}" --out "${out}" --slots "$@" \
@@ -679,7 +679,7 @@ STUB
 ```
 profile: nightly
 slot: s1
-run_url: https://github.com/mehmetefeumit/Haven-App/actions/runs/4242
+run_url: https://github.com/efefe34/Haven-App/actions/runs/4242
 run_attempt: 1
 commit: 269b46c1a2b3
 toolchain: 1.98.0

@@ -2086,7 +2086,7 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
         ),
         (
             "tooling/soak/src/scenarios/s05_publish_confirm.rs",
-            &["FanoutClock as _", "WallClock"],
+            &["FanoutClock as _", "LocationSeal", "SendHeld", "WallClock"],
         ),
         (
             "tooling/soak/src/scenarios/s14_restart_race.rs",

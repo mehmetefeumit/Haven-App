@@ -22,7 +22,7 @@
 # processes (tooling/e2e/local-relay/src/fault.rs) on host loopback, beside
 # two storing ones (a green relay that counts what it is offered, and the
 # lookup relay). HAVEN_E2E_FAULT_RELAYS names them, `<role>=<mode>@<port>`,
-# comma-separated; the workflow bakes the SAME value into the status APK, so
+# comma-separated; the lane bakes the SAME value into the status APK, so
 # the app and this runner agree on one list. Every target gets them freshly
 # started (empty stores, zero offers), like the strfry relays.
 #
@@ -73,10 +73,9 @@
 # `flutter build apk` peaks at several GB (Rust-NDK + Gradle). Building
 # WHILE the emulator + two strfry containers are resident is the
 # historical cause of the silently-lost runner (see
-# docs/E2E_TROUBLESHOOTING.md). So — exactly like the e2e_android and
-# e2e_integration lanes — the workflow builds every target's APK in a
-# dedicated step BEFORE the emulator boots and passes the staged path
-# in here. This script then only stages each APK at the path
+# docs/E2E_TROUBLESHOOTING.md). So — like every Android lane — the
+# workflow builds each target's APK in a job of its own
+# (android-build.yml, no emulator) and passes the staged path in here. This script then only stages each APK at the path
 # run-single-avd-scenario.sh expects (/tmp/scenario.apk) and drives it;
 # no Gradle runs while the emulator is up.
 #
@@ -163,14 +162,14 @@ export HAVEN_DRIVE_TIMEOUT="${HAVEN_DRIVE_TIMEOUT:-10m}"
 # that stall, drop and blackhole by design, each wait sized from the production
 # bounds, up to its own test Timeout (`_kTestTimeout` in the Dart target). That
 # bound is the Timeout plus the install and attach a drive also spends, so the
-# test's own named deadline fires first; the self-test holds the workflow's
+# test's own named deadline fires first; the self-test holds the row's
 # value to the Dart Timeout plus this overhead.
 readonly STATUS_TARGET='integration_test/relay_management_status_test.dart'
 readonly STATUS_DRIVE_OVERHEAD_MINUTES=3
 
 # The fault relays, `<role>=<mode>@<port>` (see the header). The default is the
-# workflow's value, so a local run starts the same set; the self-test holds the
-# workflow, this default and the Dart target's default to one string.
+# lane's value, so a local run starts the same set; the self-test holds the
+# row, this default and the Dart target's default to one string.
 readonly FAULT_RELAYS="${HAVEN_E2E_FAULT_RELAYS:-green=store@7779,refuse=refuse@7780,drop=drop@7781,stall=stall@7782,hole=blackhole@7783,closed=closed@7784,lookup=store@7785}"
 # How long the fault relays get to print their `listening` line, per restart.
 readonly FAULT_READY_TIMEOUT=30
@@ -435,10 +434,10 @@ run_self_test() {
     echo "SELF-TEST FAIL (wiring): both relay logs must be dumped from the live containers exactly once each, after the target's relay reset (line ${reset_line:-none}) and before the aggregate gate (line ${gate_line:-none}), under names logscan_gate_dir types as relay sinks and behind the slug check that refuses a target whose name the walker would match first (first dump line ${dump_line:-none})" >&2
     fail=1
   fi
-  # The fault relays: one list, parsed strictly, shared with the workflow and
+  # The fault relays: one list, parsed strictly, shared with the row and
   # the status target; started fresh by every reset and stopped by PID; each
   # one's log dumped beside the strfry dumps, typed a relay sink.
-  local repo specs fault_line wf_value dart_value want_specs
+  local repo row specs fault_line row_value dart_value want_specs
   repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
   want_specs=$'green store 7779\nrefuse refuse 7780\ndrop drop 7781\nstall stall 7782\nhole blackhole 7783\nclosed closed 7784\nlookup store 7785'
   specs="$(fault_relay_specs "${FAULT_RELAYS}" 2>/dev/null || true)"
@@ -452,10 +451,11 @@ run_self_test() {
       fail=1
     fi
   done
-  wf_value="$(sed -n -E 's/^      HAVEN_E2E_FAULT_RELAYS: (.*)$/\1/p' "${repo}/.github/workflows/e2e-relay-management.yml")"
+  row="$(jq -c '.lanes[] | select(any(.drive[]; .argv[0] | endswith("/run-relay-management.sh")))' "${repo}/tooling/e2e/lanes.json")"
+  row_value="$(jq -r '.env.HAVEN_E2E_FAULT_RELAYS' <<<"${row}")"
   dart_value="$(tr '\n' ' ' < "${repo}/haven/${STATUS_TARGET}" | sed -e "s/' *'//g" | grep -oE "'HAVEN_E2E_FAULT_RELAYS', *defaultValue: *'[^']*'" | sed -E "s/.*defaultValue: *'([^']*)'/\1/" || true)"
-  if [[ -n "${HAVEN_E2E_FAULT_RELAYS:-}" || "${wf_value}" != "${FAULT_RELAYS}" || "${dart_value}" != "${FAULT_RELAYS}" ]]; then
-    echo "SELF-TEST FAIL (fault relays): the workflow's HAVEN_E2E_FAULT_RELAYS ('${wf_value}'), this runner's default and the status target's default ('${dart_value}') must be one string (and the self-test runs with the variable unset)" >&2
+  if [[ -n "${HAVEN_E2E_FAULT_RELAYS:-}" || "${row_value}" != "${FAULT_RELAYS}" || "${dart_value}" != "${FAULT_RELAYS}" ]]; then
+    echo "SELF-TEST FAIL (fault relays): the row's HAVEN_E2E_FAULT_RELAYS ('${row_value}'), this runner's default and the status target's default ('${dart_value}') must be one string (and the self-test runs with the variable unset)" >&2
     fail=1
   fi
   if ! grep -qxF '  stop_fault_relays' <<<"${real_run}" \
@@ -475,29 +475,30 @@ run_self_test() {
     echo "SELF-TEST FAIL (wiring): each fault relay's log must be dumped after the strfry dumps and before the aggregate gate, under a name logscan_gate_dir types as a relay sink (dump line ${fault_dump:-none})" >&2
     fail=1
   fi
-  # The workflow drives the status target alone, in a second invocation that
+  # The row drives the status target alone, in a second invocation that
   # runs whatever the first ended on, whose bound covers the target's own test
   # Timeout plus the install and attach (so the test's named deadline fires
-  # first) and whose evidence lands in a directory of its own; the step fails
-  # if either invocation failed. The first invocation keeps the lane's 10m and
-  # never names the status target.
-  local test_minutes drive_cmd status_minutes first_inv
+  # first) and whose evidence lands in a directory of its own; that both run and
+  # either fails the drive is lane.sh's (its --self-test 4a-2). The first
+  # invocation keeps this runner's own bound and never names the status target.
+  local test_minutes status_minutes built driven
   test_minutes="$(tr '\n' ' ' < "${repo}/haven/${STATUS_TARGET}" | grep -oE '_kTestTimeout = Duration\(minutes: *[0-9]+\)' | grep -oE '[0-9]+' || true)"
-  drive_cmd="$(grep -E '^          script: bash tooling/e2e/ci/run-with-deadline\.sh ' "${repo}/.github/workflows/e2e-relay-management.yml" || true)"
-  status_minutes="$(sed -n -E "s@.*; customization=\\\$\?; HAVEN_DRIVE_TIMEOUT=([0-9]+)m HAVEN_RELAY_MGMT_LOG_DIR=[^ ]+ bash tooling/e2e/ci/run-relay-management\.sh ${STATUS_TARGET}=[^ ;']+; status=\\\$\?; test \"\\\$\{customization\}\" = 0 && test \"\\\$\{status\}\" = 0'\$@\1@p" <<<"${drive_cmd}")"
-  first_inv="${drive_cmd%%; customization=*}"
-  local built driven
-  built="$(sed -n -E 's@^            (integration_test/[a-z_]+\.dart)( \\)?$@\1@p' "${repo}/.github/workflows/e2e-relay-management.yml" | LC_ALL=C sort)"
-  driven="$(grep -oE 'integration_test/[a-z_]+\.dart=' <<<"${drive_cmd}" | tr -d '=' | LC_ALL=C sort)"
+  status_minutes="$(jq -r --arg t "${STATUS_TARGET}" '
+    if [.drive[] | [.argv[1:][] | sub("=.*"; "")] == [$t]] == [false, true]
+       and .drive[0].drive_env == null
+       and (.drive[1].drive_env.HAVEN_RELAY_MGMT_LOG_DIR // "" | test("/tmp/relay-mgmt-logs/."))
+       and ([.drive[0].argv[] | select(startswith($t))] == [])
+    then .drive[1].drive_env.HAVEN_DRIVE_TIMEOUT // "" | capture("^(?<m>[0-9]+)m$").m
+    else empty end' <<<"${row}")"
+  built="$(jq -r '.apks[].target' <<<"${row}" | LC_ALL=C sort)"
+  driven="$(jq -r '.drive[].argv[1:][] | sub("=.*"; "")' <<<"${row}" | LC_ALL=C sort)"
   if [[ -z "${built}" || "${built}" != "${driven}" ]]; then
-    echo "SELF-TEST FAIL (wiring): the workflow must build exactly the targets it drives (built: $(paste -sd' ' <<<"${built}"); driven: $(paste -sd' ' <<<"${driven}"))" >&2
+    echo "SELF-TEST FAIL (wiring): the row must build exactly the targets it drives (built: $(paste -sd' ' <<<"${built}"); driven: $(paste -sd' ' <<<"${driven}"))" >&2
     fail=1
   fi
   if [[ -z "${test_minutes}" || -z "${status_minutes}" ]] \
-     || (( test_minutes + STATUS_DRIVE_OVERHEAD_MINUTES > status_minutes )) \
-     || [[ "${first_inv}" == *"${STATUS_TARGET}"* || "${first_inv}" == *HAVEN_DRIVE_TIMEOUT* ]] \
-     || [[ "${first_inv}" == *'&&'* || "${first_inv}" == *'||'* ]]; then
-    echo "SELF-TEST FAIL (drive bound): the workflow must drive the status target alone after the others, whatever they ended on, failing if either failed (\`a; customization=\$?; b; status=\$?; test \"\${customization}\" = 0 && test \"\${status}\" = 0\`), with HAVEN_DRIVE_TIMEOUT (${status_minutes:-unread} min) covering its _kTestTimeout (${test_minutes:-unread} min) plus ${STATUS_DRIVE_OVERHEAD_MINUTES} min of install and attach and a log directory of its own, and only that invocation may raise the bound" >&2
+     || (( test_minutes + STATUS_DRIVE_OVERHEAD_MINUTES > status_minutes )); then
+    echo "SELF-TEST FAIL (drive bound): the row must drive the status target alone in a second invocation after the others, with HAVEN_DRIVE_TIMEOUT (${status_minutes:-unread} min) covering its _kTestTimeout (${test_minutes:-unread} min) plus ${STATUS_DRIVE_OVERHEAD_MINUTES} min of install and attach and a log directory of its own, and only that invocation may set either" >&2
     fail=1
   fi
   if grep -qE '(^|[;&|][[:space:]]*)[[:space:]]*(cat|head|tail|less|more)[[:space:]]+[^|]*\.log' <<<"${real_run}"; then
@@ -572,7 +573,7 @@ run_self_test() {
     echo "run-relay-management.sh: SELF-TEST FAILED" >&2
     return 1
   fi
-  echo "run-relay-management.sh: self-test passed (the OD-2 cue watcher stops R2 on the stop cue only, starts it on the start cue only after a stop and records a failed start; a passing drive of the OD-2 target without a whole cycle, or any drive whose start failed, is red; the Dart target prints the same cues; every drive, the retry included, runs beside the watcher and waits for it by PID; the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; the gate library is sourced, the one gate call covers LOG_DIR with its report outside the upload and claims one drive transcript per target spec from a count taken before the loop — a literal in its place is refused, and the one per-target copy keeps a retried target at one file — no soft scanner gate, no captured-log echo of its own, the manifest is sealed once with the lane's drive, logcat and relay floors before the first target; each target's TWO relay logs are dumped from the live containers, typed as relay sinks, before the aggregate gate; the fault-relay list parses strictly and is one string in the workflow, this runner and the status target; every reset restarts the fault relays, a target whose relays did not all start fails, the stop waits by PID and the EXIT trap stops them; each fault relay's log is dumped as a relay sink before the gate; the workflow builds exactly the targets it drives, and drives the status target alone, last, with a drive bound covering its own test Timeout and a log directory of its own)."
+  echo "run-relay-management.sh: self-test passed (the OD-2 cue watcher stops R2 on the stop cue only, starts it on the start cue only after a stop and records a failed start; a passing drive of the OD-2 target without a whole cycle, or any drive whose start failed, is red; the Dart target prints the same cues; every drive, the retry included, runs beside the watcher and waits for it by PID; the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; the gate library is sourced, the one gate call covers LOG_DIR with its report outside the upload and claims one drive transcript per target spec from a count taken before the loop — a literal in its place is refused, and the one per-target copy keeps a retried target at one file — no soft scanner gate, no captured-log echo of its own, the manifest is sealed once with the lane's drive, logcat and relay floors before the first target; each target's TWO relay logs are dumped from the live containers, typed as relay sinks, before the aggregate gate; the fault-relay list parses strictly and is one string in the lane's row, this runner and the status target; every reset restarts the fault relays, a target whose relays did not all start fails, the stop waits by PID and the EXIT trap stops them; each fault relay's log is dumped as a relay sink before the gate; the row builds exactly the targets it drives, and drives the status target alone, last, with a drive bound covering its own test Timeout and a log directory of its own)."
   return 0
 }
 

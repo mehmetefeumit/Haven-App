@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 #
-# Builds the debug APKs for the non-E2E integration-test lane (backlog
-# CI-4), ONE per target, BEFORE the emulator boots — so the multi-GB
-# Rust-NDK + Gradle build peak never coincides with a resident emulator
-# (the historical lost-runner cause; see docs/E2E_TROUBLESHOOTING.md).
+# Builds the Android lanes' debug APKs, ONE per target, for `lane.sh build`,
+# on a runner that boots no emulator — so the multi-GB Rust-NDK + Gradle
+# build peak never coincides with a resident one (the historical lost-runner
+# cause; see docs/E2E_TROUBLESHOOTING.md).
 #
 # Each target becomes its own debug APK (the test code is baked in via
 # --target), staged at /tmp/integration-apks/<basename>.apk where
 # <basename> is the target file name without the .dart extension
 # (e.g. integration_test/app_test.dart -> /tmp/integration-apks/app_test.apk).
-# run-integration-tests.sh copies each staged APK into /tmp/scenario.apk
-# before driving it, so no Gradle runs while the emulator is up.
 #
 # The Rust .so is compiled once and reused (the Gradle/cargo cache makes
 # subsequent target builds mostly Dart + Gradle packaging), so building
@@ -20,15 +18,13 @@
 #
 # Same rationale as the sibling tooling/e2e/ci scripts: a multi-target
 # build loop with a baked-in relay --dart-define is fragile as inline
-# YAML, and keeping the staging paths here keeps them in sync with
-# run-integration-tests.sh and e2e-integration.yml.
+# YAML, and keeps the staging paths in one place.
 #
 # Usage (run from the haven/ Flutter project dir, as the workflow does):
-#   bash ../tooling/e2e/ci/build-integration-apks.sh [--dart-define=<K>=<V> ...] [<target.dart> ...]
+#   bash ../tooling/e2e/ci/build-integration-apks.sh [--dart-define=<K>=<V> ...] <target.dart> [<target.dart> ...]
 #
-# With no target arguments it builds DEFAULT_TARGETS (below). A leading
-# --dart-define goes into every APK of the call: `lane.sh build` hands a
-# manifest row's env over this way.
+# A leading --dart-define goes into every APK of the call: `lane.sh build` hands
+# a manifest row's env over this way.
 #
 # Required env (set by the workflow before invoking this script):
 #   HAVEN_E2E_RELAY  WebSocket URL compiled into each APK via
@@ -60,11 +56,10 @@ readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://10.0.2.2:7777}"
 # state which receive path its APKs compile.
 #
 # A default here would defeat the point. This script is the single funnel for
-# three lanes (e2e-integration, e2e-background-catchup, e2e-fgs-publish), so any
-# default it carried would become those lanes' de-facto answer without any of
+# every Android lane, so any default it carried would become those lanes' de-facto answer without any of
 # them saying anything — the exact shape of the defect, moved one file down.
 # Failing closed costs a caller one env line and makes the mode greppable from
-# the workflow.
+# the lane manifest.
 #
 # The value is VALIDATED because the expansion at the build site is deliberately
 # unquoted (it must expand to exactly one word); an unvalidated value containing
@@ -130,33 +125,6 @@ build_target_apk() {
     ${extra[@]+"${extra[@]}"}
 }
 
-# The smoke-test pre-flight plus the lane's integration targets
-# (backlog CI-4). Kept in sync with the target list e2e-integration.yml
-# passes to run-integration-tests.sh.
-#
-# smoke_test runs FIRST as a fast pre-flight: it exercises the Rust
-# bridge, the in-memory keyring, deterministic identity derivation, and
-# relay connectivity in ~30s, so a broken bootstrap fails fast (with a
-# small log) before the heavier targets run.
-declare -a DEFAULT_TARGETS=(
-  "integration_test/e2e/smoke_test.dart"
-  "integration_test/app_test.dart"
-  "integration_test/keyring_test.dart"
-  "integration_test/encryption_pipeline_test.dart"
-  "integration_test/circle_service_remove_member_test.dart"
-  "integration_test/circle_admin_leave_ghost_test.dart"
-  # Forced Rule-14 contention. Once the reclaim and handover keep both
-  # isolates unstuck, nothing else drives a contended acquire, so the
-  # fail-closed property they all rest on could rot unnoticed.
-  "integration_test/session_guard_contention_test.dart"
-  # A Welcome whose invitee's inbox relay was down is sent again, the same
-  # event, by the next foreground drive (founding and invite).
-  "integration_test/welcome_redelivery_test.dart"
-  # First-run onboarding driven through the UI, online, read back from one
-  # relay per plane.
-  "integration_test/onboarding_online_test.dart"
-)
-
 declare -a CALL_DEFINES=()
 while [[ "${1:-}" == --dart-define=* ]]; do
   CALL_DEFINES+=("$1")
@@ -164,11 +132,10 @@ while [[ "${1:-}" == --dart-define=* ]]; do
 done
 readonly CALL_DEFINES
 
-declare -a TARGETS
-if [[ $# -gt 0 ]]; then
-  TARGETS=("$@")
-else
-  TARGETS=("${DEFAULT_TARGETS[@]}")
+readonly -a TARGETS=("$@")
+if (( ${#TARGETS[@]} == 0 )); then
+  echo "ERROR: name at least one integration target." >&2
+  exit 2
 fi
 
 if [[ ! -f "pubspec.yaml" ]]; then

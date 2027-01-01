@@ -1,158 +1,83 @@
-# Reusable workflow: Android E2E functional gate.
+# Reusable workflow: the manifest-driven Android lanes
+# (docs/CI_RESTRUCTURE_PLAN.md Appendix A.2).
 #
-# Single-AVD job driving the consolidated three-user Haven flow at
-# `haven/integration_test/e2e/e2e_combined.dart`.
+# One lane = one matrix leg = one job = one fresh emulator, as before: a
+# device fault mid-run stays inside its lane. What a lane is lives in its row
+# of tooling/e2e/lanes.json and in tooling/e2e/ci/lane.sh; this file holds no
+# lane logic, only the steps every lane takes and the step caps `lane.sh plan`
+# derives from the row (lane.sh --self-test re-adds the fixed caps below and
+# holds them to its TEMPLATE_FIXED_CAPS).
 #
-# Architecture: Alice drives the production Flutter UI on the AVD;
-# Bob and Carol participate as in-process `SyntheticUser` instances
-# via the Rust FFI. All three coordinate through a single hermetic
-# strfry container. There is no multi-AVD orchestration.
-#
-# # Why one AVD
-#
-# The prior multi-AVD architecture (3 emulators on one runner)
-# over-committed `ubuntu-latest`'s ~7 GB of usable RAM and produced
-# `kswapd0`/`lmkd` thrash plus 1.8-2.7 s EGL frame times. Element-web
-# (the closest precedent for multi-user E2E messaging tests on
-# GitHub Actions) solves the same memory pressure by running ONE
-# UI client per runner and simulating other actors in-process —
-# Haven's `SyntheticUser` pattern is the direct analog. One AVD,
-# one process, real MLS protocol path for all three actors.
-#
-# All test-only Rust hooks (relay override, in-memory keyring,
-# `ws://` allow-list for loopback) are gated by `#[cfg(debug_assertions)]`
-# and `flutter drive` builds in debug mode, so the release pipeline
-# is unaffected.
+# A lane goes red at any of three steps: the drive step fails on the
+# runner's own exit code, `finish` fails on a scan that did not pass, and
+# `judge` is a backstop that fails unless both passed. None of them is
+# `continue-on-error`.
 
-name: E2E Android
+name: E2E Android lanes
 
 on:
   workflow_call:
     inputs:
-      live_sync:
+      lanes:
+        description: The lane matrix `lane.sh plan` printed.
+        type: string
+        required: true
+      scanner_sha256:
         description: >-
-          Build e2e_combined with --dart-define=HAVEN_LIVE_SYNC. true exercises
-          the live-sync engine path (the PR gate opts in via ci.yml); false
-          (default) keeps the retained poller path — the live-sync scenarios self-skip.
-        type: boolean
-        default: false
-        required: false
+          The digest of the scanner the logscan-tooling job built, tested and
+          uploaded, published as that job's output so it travels outside the
+          artifact it protects.
+        type: string
+        required: true
+      e2e_tools_sha256:
+        description: >-
+          The same, of the host binaries the e2e-tooling job built, tested and
+          uploaded, as `<name>=<sha256>` words; a row needs those its infra runs.
+        type: string
+        required: true
 
 jobs:
-  # ============================================================================
-  # e2e_android — single AVD; one Flutter UI process + in-process
-  # synthetic peers.
-  # ============================================================================
-  e2e_android:
-    name: e2e_android
+  lane:
+    name: lane (${{ matrix.id }})
     runs-on: ubuntu-latest
-    # The main scenario self-bounds at 12 minutes (`e2e_combined.dart`
-    # `_outerTestTimeout`). On the flag-on path a cold AVD (boot + Gradle +
-    # onboarding settle + 5 phases) that runs long surfaces as a clean
-    # assertion failure at that ceiling. On the poll path the drive's own
-    # 12m bound starts earlier (reinstall, launch, connect and setUpAll come
-    # first) and fires first, as the harness's named "exceeded 12m" rather
-    # than the test's assertion. Either way that bounds the test, not the
-    # lane: the lane's worst case — connect retries, pre-drive waits, a
-    # drive that hangs after its suite — is derived at the drive step
-    # below.
-    #
-    # This job cap sits above every step cap, and it must clear their SUM: a
-    # job cap below it can SIGKILL a run whose every step is still inside its
-    # own cap, and a job-cap death skips every `if: failure()` step, so the
-    # lane dies anonymous. It is therefore every step cap this job can run,
-    # plus the most the work no step cap bounds has taken:
-    #                                                          poll / flag-on
-    #   Build the runtime log scanner                            10
-    #   Fetch + Install this run's Gradle dependencies           7 + 2
-    #   Build E2E test APK                                       25
-    #   Provision the Android SDK (derived in that script)       11
-    #   Start recording wire proxy                               20
-    #   Run e2e_combined on the emulator (derived there; the
-    #     flag-on drive adds the 10 live-sync scenarios)         48 / 64
-    #   everything no step cap bounds (setup, relay start, the
-    #     post-drive tail): at most 12.9 min over 149 runs of
-    #     both paths of this job (ci.yml and e2e-nightly.yml,
-    #     2026-07-29..09-11), 11.1 of it one Setup Flutter
-    #     stall (run 30792258968)                                12.9
-    #                                               = 135.9 / 151.9 -> 136 / 152
-    # Measured time alone is not the rule. Sized that way (14.5 min before
-    # the drive + 45 + 0.3 = 59.8, so 65) a 24-minute build and a 44-minute
-    # drive, each inside its own cap, would have died here.
-    # Plus this run's relay image, Fetch 3 and Load 2: 152 + 5 = 157, 136 + 5 = 141.
-    # job-uncapped-minutes: 12.9 (149 runs, worst 30792258968)
-    timeout-minutes: ${{ inputs.live_sync && 157 || 141 }}
+    # Derived by `lane.sh plan`: the fixed step caps below + the drive step's
+    # cap + the row's measured uncapped minutes.
+    timeout-minutes: ${{ matrix.job_cap }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.lanes) }}
     env:
-      # 7788, NOT the relay's own port: this lane runs the recording wire proxy
-      # (tooling/e2e/ci/start-wire-proxy.sh) in front of strfry. strfry keeps
-      # its port; the proxy listens on 7788 and forwards there, so every frame
-      # the app and the in-process synthetic peers send is journalled on the
-      # host and read post-drive by the wire oracles below. Pointing this
-      # back at the relay port is the quietest possible break — traffic still
-      # flows, the journal is empty-but-valid, and every oracle then
-      # certifies nothing. scripts/ci/check_wire_oracle_lane_reachable.sh pins it.
-      HAVEN_E2E_RELAY: ws://10.0.2.2:7788
-      # The location relay pool's one entry, where the UI-created circle is
-      # placed: the proxy's SECOND route (7789), forwarding to the SAME relay.
-      # It must be another authority than HAVEN_E2E_RELAY, which is the
-      # account's inbox relay and so never picked, yet hold the same events,
-      # because the harness reads that circle's kind-445s through 7788 and C5.1
-      # flags groups whose kind-445s reach disjoint upstreams. Through the
-      # proxy, so the oracles see that circle's traffic too. Every circle the
-      # scenario creates (the UI one, FE-2's and the M11 ones over the FFI) is
-      # routed here, never to HAVEN_E2E_RELAY, and C8 holds each circle's
-      # kind-445s, `#h` REQs and NEG-OPENs to this listen alone.
-      HAVEN_E2E_LOCATION_RELAY: ws://10.0.2.2:7789
-      # The GATED inbox relay: the proxy's `gate-read=1059` route (7790), in
-      # front of a strfry store of its own (7778). It answers as relay.damus.io
-      # does — takes a gift wrap, refuses every unauthenticated read of kind
-      # 1059 with `auth-required:`, and serves an inbox read that answers its
-      # NIP-42 challenge (A5) the gift wraps naming it — and the harness puts
-      # it FIRST in every account's inbox list, so an invite proves both that
-      # the Welcome reached every inbox relay and that the app's own inbox read
-      # authenticates there. Its own store, never 7777's: a gate in front of
-      # the store the plain route reads would let the plain route serve a
-      # Welcome only the gate took.
-      # C8 judges it as an inbox and key-package listen like 7788.
-      HAVEN_E2E_GATED_INBOX_RELAY: ws://10.0.2.2:7790
-      # The same store through an ungated route (7791), for the harness's own
-      # probe only: it proves the gated store holds the Welcome the invitee
-      # joined through (SyntheticUser.acceptInvitationViaRelay), so the gate
-      # was exercised. The app never learns it.
-      HAVEN_E2E_GATED_STORE_PROBE: ws://10.0.2.2:7791
-      # The discovery override's one entry: the proxy's 7792, forwarding to the
-      # same store as 7788 so lookups find what peers published there. With
-      # discovery on a listen of its own, C8 tells a discovery send from an
-      # account-list send: a KeyPackage or gift wrap that reaches 7792 is red.
-      HAVEN_E2E_DISCOVERY_RELAY: ws://10.0.2.2:7792
+      HAVEN_LANE: ${{ matrix.id }}
+      HAVEN_SCANNER_SHA256: ${{ inputs.scanner_sha256 }}
+      HAVEN_E2E_TOOLS_SHA256: ${{ inputs.e2e_tools_sha256 }}
       FLUTTER_SUPPRESS_ANALYTICS: "true"
-      # The runtime log scanner is wired into THIS lane (the one that runs the
-      # recording proxy, whose control channel carries the run's declared
-      # identifiers). run-single-avd-scenario.sh reads it: after the drive it
-      # seals the needle manifest and runs every captured log through
-      # tooling/e2e/ci/scan-logs.sh before echoing or keeping any of it.
-      HAVEN_LOGSCAN: "true"
-      # `proxy`: the recorder's declaration sidecars are what the seal reads.
-      # The runner would infer the same from WIRE_UPSTREAM; stated here because
-      # check_logscan_wired_everywhere.sh (h) asks every proxy-starting job to
-      # say so, rather than leave it to an inference a reader cannot see.
-      HAVEN_LOGSCAN_PROFILE: proxy
 
     steps:
       - name: Checkout
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Reclaim runner disk BEFORE the Gradle/Rust build — the multi-GB
-      # debug build + NDK strip has run a default runner out of space.
-      # Runs after checkout because the script lives in the repo.
-      - name: Free disk space
-        run: bash tooling/e2e/ci/free-disk-space.sh
+      - name: Fetch this lane's APKs
+        timeout-minutes: 11  # up to ~2.5 GB, about the Gradle set (android-gradle-deps.yml)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apks-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/in
 
-      # One pull per run, not one per lane (relay-image.yml). After the disk
-      # cleanup, which prunes every Docker image, and before the build, so a
-      # copy that cannot be had costs the lane seconds, not its build. Each
-      # relay start below still runs only its own pinned digest reference.
+      # The scanner, and the relay, recorder and media server binaries, each
+      # uploaded by the job that tested it. A pattern that matches nothing is
+      # not an error to the action; a tool the row needs that did not arrive is
+      # one to `lane.sh prepare`.
+      - name: Fetch the host tools
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-host-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/in/e2e-host-tools
+
+      # One pull per run, not one per lane (relay-image.yml).
       - name: Fetch this run's relay image
         timeout-minutes: 3
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -164,59 +89,18 @@ jobs:
         timeout-minutes: 2
         run: bash tooling/e2e/ci/relay-image.sh load "${RUNNER_TEMP}/relay-image"
 
+      # sdkmanager and avdmanager need a JDK; the pinned 21 stays the one they
+      # run on.
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: x86_64-linux-android
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # local-relay is listed because start-wire-proxy.sh release-builds it.
-          # Without it this lane cold-compiled that workspace on EVERY run, into
-          # an uncached target dir, on a runner that already needs a disk-free
-          # step. e2e-ios.yml has always listed both.
-          workspaces: |
-            haven-core
-            tooling/e2e/local-relay
-            tooling/logscan
-          key: e2e-android-x64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # The runtime log scanner, release-built ONCE, before Flutter and the
-      # emulator are resident (same reasoning as the APK build below). The
-      # runner seals and scans with it after the drive; the scan step at the
-      # bottom runs it over the upload-only logs. Capped so a cargo stall fails
-      # fast; the cap is a term of the job cap's sum above.
-      - name: Build the runtime log scanner
-        timeout-minutes: 10
-        run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
-
-      # This run's Gradle dependency set, resolved once and proved complete
-      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
-      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
-      # network: a Plugin Portal blip failed lanes at the build when each
-      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
-      # Flutter, which pins the Flutter version the set was resolved with. Not
-      # `continue-on-error`: a lane without its set cannot build, and says so
-      # here (scripts/ci/check_gradle_build_hardened.sh).
-      - name: Fetch this run's Gradle dependencies
-        timeout-minutes: 7  # sized in android-gradle-deps.yml
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: gradle-deps
-          path: ${{ runner.temp }}/gradle-deps
-
-      - name: Install this run's Gradle dependencies
-        timeout-minutes: 2
-        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+      # The Flutter that drives is the Flutter that built the APKs.
+      - name: Read the build's Flutter version
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/lane.sh flutter-version "${RUNNER_TEMP}/in" "${HAVEN_LANE}" >> "${GITHUB_ENV}"
 
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
@@ -228,79 +112,13 @@ jobs:
       - name: Verify the pinned Flutter
         run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
-      - name: Get Flutter dependencies
-        working-directory: haven
-        run: flutter pub get
-
-      # ONE sentinel string, minted ONCE, read by both halves.
-      #
-      # The drive emits it as a wire frame (TestRelay.emitWireJournalSentinel)
-      # and the host oracles anchor their snapshot at it, so a background wake
-      # appending to the journal mid-read cannot land inside the sample. Both
-      # halves must name the SAME string: minting it twice would produce two
-      # different random tokens, and the resulting "no anchor" META-FLOOR would
-      # read as a flake rather than as the wiring bug it is.
-      #
-      # It is minted here, above the APK build, because `flutter drive
-      # --use-application-binary` cannot re-pass a --dart-define: the value is
-      # COMPILED IN, exactly like HAVEN_E2E_RELAY above it. $GITHUB_ENV carries
-      # the one string forward to the oracle steps at the bottom of the job.
-      - name: Mint the wire-journal sentinel
-        run: |
-          set -euo pipefail
-          echo "WIRE_SENTINEL=HAVEN_WIRE_SENTINEL:$(openssl rand -hex 16)" \
-            >> "${GITHUB_ENV}"
-
-      # Build the test APK BEFORE the emulator boots. The Rust-NDK +
-      # Gradle compile peaks at several GB; running it concurrently
-      # with a booted emulator + strfry container previously lost the
-      # GitHub-hosted runner mid-step (the runner died with no logs
-      # and no artifacts — see docs/E2E_TROUBLESHOOTING.md). Building
-      # here, with nothing else resident, keeps the build peak and
-      # the emulator peak from ever coinciding. The resulting APK is
-      # staged at /tmp/scenario.apk; run-single-avd-scenario.sh
-      # detects it and skips its own build.
-      - name: Build E2E test APK
-        working-directory: haven
-        # Bounds a hung build (e.g. a cargo network stall) so it
-        # fails fast instead of burning toward the job cap —
-        # symmetric with the drive step's timeout below.
-        timeout-minutes: 25
-        # HAVEN_E2E_RELAY comes from the job-level `env:` block and is
-        # already exported into every `run:` step. The --dart-define
-        # baked here MUST match the relay URL the drive step uses,
-        # since the value is compiled into the APK (drive does not
-        # re-pass it).
-        #
-        # `--target-platform android-x64`: the AVD is x86_64, so that is
-        # the only ABI the APK will ever run on. Without this flag cargokit
-        # compiles the large (debug) haven-core Rust lib for every default
-        # ABI — and for a debug build it ADDS android-x86/x64 on top of
-        # arm/arm64 (rust_builder/cargokit/gradle/plugin.gradle), i.e. four
-        # ABIs. That multi-ABI Rust build plus the NDK `stripDebugSymbols`
-        # pass exhausted the runner disk ("No space left on device").
-        # x86_64-only roughly halves the native build/strip footprint and
-        # the wall-clock. cargokit auto-installs any missing rustup target.
+      # Starts the row's infra; its relays run the image loaded above.
+      - name: Prepare the lane
+        timeout-minutes: 15
         env:
-          HAVEN_GRADLE_OFFLINE: "1"
-        run: |
-          ../scripts/ci/build_apk_with_retry.sh android-x64 \
-            --target=integration_test/e2e/e2e_combined.dart \
-            --dart-define=HAVEN_E2E_RELAY="${HAVEN_E2E_RELAY}" \
-            --dart-define=HAVEN_E2E_LOCATION_RELAY="${HAVEN_E2E_LOCATION_RELAY}" \
-            --dart-define=HAVEN_E2E_GATED_INBOX_RELAY="${HAVEN_E2E_GATED_INBOX_RELAY}" \
-            --dart-define=HAVEN_E2E_GATED_STORE_PROBE="${HAVEN_E2E_GATED_STORE_PROBE}" \
-            --dart-define=HAVEN_E2E_DISCOVERY_RELAY="${HAVEN_E2E_DISCOVERY_RELAY}" \
-            --dart-define=HAVEN_LIVE_SYNC=${{ inputs.live_sync }} \
-            --dart-define=HAVEN_E2E_NO_BACKGROUND=true \
-            --dart-define=HAVEN_WIRE_SENTINEL="${WIRE_SENTINEL}"
-          cp build/app/outputs/flutter-apk/app-debug.apk /tmp/scenario.apk
-          ls -lh /tmp/scenario.apk
-          # One APK's build tree and cargokit's Rust target left 3.3 GB for the
-          # system image on a 72 GB runner (CI run 41322563075). The drive
-          # installs /tmp/scenario.apk and reads neither, so both go here,
-          # inside this step's cap, before the SDK is provisioned.
-          bash ../tooling/e2e/ci/release-apk-build-outputs.sh /tmp
+          BLOSSOM_IMAGE: ${{ vars.BLOSSOM_IMAGE || 'ghcr.io/hzrd149/blossom-server@sha256:efef9fa3ef47934aff586dd2161f221bd9549f0ace4c3432f65e1afb5d3f4d0a' }}
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
+        run: bash tooling/e2e/ci/lane.sh prepare "${HAVEN_LANE}" "${RUNNER_TEMP}/in"
 
       - name: Enable KVM group perms
         run: |
@@ -309,825 +127,93 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      # Install and VERIFY every SDK package the emulator action needs, before
-      # its FIRST use below. The action installs them itself, with bare
-      # `sdkmanager --install` calls tried once and checked by nothing: in CI
-      # run 35524002720 the emulator's download failed, the action stopped,
-      # and the last thing it printed was its teardown's "could not connect to
-      # TCP port 5554" — a message about the emulator, from a job that ran no
-      # test.
-      # Unconditional, deliberately. The arguments MUST equal the
-      # api-level/target/arch of every
-      # emulator step in this job (check_android_sdk_provisioned.sh). Once the
-      # packages are present the action's own installs are no-ops (5 s).
-      # The cap is the script's worst case, 9.5 min (its 360 s budget + the one
-      # 180 s attempt that can start inside it + that attempt's 30 s emulator
-      # probe), plus the step's own startup, rounded up.
+      # Every SDK package the emulator action needs, installed and verified
+      # before its first use, with the same api/image/arch as the drive below
+      # (check_android_sdk_provisioned.sh). The cap is the script's worst case,
+      # 9.5 min, plus the step's own startup.
       - name: Provision the Android SDK
         timeout-minutes: 11
-        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
+        run: bash tooling/e2e/ci/provision-android-sdk.sh ${{ matrix.api }} ${{ matrix.image }} x86_64
 
-      - name: Start strfry relay
-        env:
-          # Pin to an immutable multi-arch manifest digest for
-          # supply-chain reproducibility (a floating `:latest` could
-          # silently change the relay's behaviour between runs).
-          # `sha256:5455...` is the digest of `dockurr/strfry:1.1.0`
-          # (== `:latest` as of 2026-06-07), resolved via the Docker
-          # Hub registry API; see docs/E2E_TROUBLESHOOTING.md for how
-          # to re-resolve and bump it. Set the `STRFRY_IMAGE` repo
-          # variable to override (it wins when non-empty);
-          # `start-strfry.sh` falls back to this same pinned digest
-          # when the variable is unset.
-          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
-        run: bash tooling/e2e/ci/start-strfry.sh
-
-      # The gated inbox relay's own store (HAVEN_E2E_GATED_INBOX_RELAY above):
-      # a second strfry, same pinned image and config, its own container, port
-      # and data dir, so start-strfry.sh's `docker rm -f` of its container name
-      # cannot take the first one down. Ungated itself — the proxy plays the
-      # gate in front of it.
-      - name: Start gated-inbox strfry relay
-        env:
-          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
-          STRFRY_CONTAINER: strfry-gated
-          STRFRY_PORT: "7778"
-          STRFRY_DATA_DIR: /tmp/strfry-gated-data
-        run: bash tooling/e2e/ci/start-strfry.sh
-
-      # Put the RECORDING PROXY in front of the relay, before the drive.
-      #
-      # It must start HERE and not later: it builds (cargo, release) and runs
-      # its own `--self-test` first, both of which need the network, and the
-      # drive step below installs the egress guard that drops outbound
-      # 80/443 for everything that follows inside it. Loopback is unaffected by
-      # that guard, so the proxy hop (guest -> 10.0.2.2:7788 -> 127.0.0.1) is
-      # untouched by it for the whole run.
-      #
-      # Starting does NOT fail open. Recording does (a journal that cannot be
-      # written never stops traffic), but a proxy that cannot BIND leaves the
-      # app pointed at a dead port, so a non-zero exit here reds the lane
-      # immediately rather than producing a run whose every oracle blames the
-      # scenario.
-      #
-      # The upstream literal lives on the start line ON PURPOSE. It is the one
-      # publish target this hermetic lane has, so the oracles' `--pool`
-      # arguments below are derived from it rather than restating it — and
-      # check_wire_oracle_lane_reachable.sh reads every OTHER literal `ws://`
-      # in this job as a relay URL that must name the proxy's LISTEN port,
-      # which is precisely the mistake a second copy would look like. The
-      # routing table repeats it because BOTH listen ports forward there (the
-      # second is HAVEN_E2E_LOCATION_RELAY's); the guard reads the table's
-      # listen ports, so the table must stay literal.
-      #
-      # The journal path is CLAIMED by the instance in a sidecar next to its
-      # pid file rather than chosen here: `HAVEN_WIRE_JOURNAL` overrides the
-      # per-instance default, and a lane that hardcodes one path is a lane that
-      # silently reads the wrong file the day it runs two recorders.
-      #
-      # The needle directory is rotated BEFORE the proxy starts, never after:
-      # the proxy creates its declaration sidecar there with O_EXCL on the
-      # drive's first declaration, so a file left by an earlier run on a reused
-      # runner would make it refuse (or, appended to, would seal a previous
-      # run's identifiers into this run's manifest), and a rotation once the
-      # proxy is live would unlink the file it holds open. Owner-only, because
-      # what lands there is every identifier the run declares, verbatim.
-      - name: Start recording wire proxy
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          mkdir -m 0700 -p /tmp/haven-soak/needles
-          rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
-          upstream=ws://127.0.0.1:7777; gated=ws://127.0.0.1:7778; HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777' bash tooling/e2e/ci/start-wire-proxy.sh
-          echo "WIRE_UPSTREAM=${upstream}" >> "${GITHUB_ENV}"
-          echo "WIRE_GATED_UPSTREAM=${gated}" >> "${GITHUB_ENV}"
-          claim=/tmp/haven-wire-proxy.journalpath
-          journal="$(head -n 1 "${claim}" 2>/dev/null || true)"
-          if [[ -z "${journal}" ]]; then
-            echo "ERROR: the wire proxy started but claimed no journal path in" >&2
-            echo "       ${claim}. Every oracle below reads that sidecar, so" >&2
-            echo "       continuing would run them against a path nobody wrote." >&2
-            exit 1
-          fi
-          echo "WIRE_JOURNAL=${journal}" >> "${GITHUB_ENV}"
-          echo "wire journal: ${journal}"
-
-      # Install + grant + drive ONLY — the APK was built in the
-      # "Build E2E test APK" step above, so this step does no Gradle
-      # work and the emulator is the dominant memory consumer.
-      #
-      # CRITICAL: the reactivecircus action's `timeout-minutes` does NOT
-      # reliably reap its backgrounded emulator/adb/drive subtree — a hang
-      # here ran the FULL ~45 min to the 60-min JOB timeout TWICE (runs
-      # 28056995601, 28065762568), and a job-timeout SIGKILL fires BEFORE
-      # the `if: failure()` diagnostic + artifact steps, leaving zero logs.
-      # We therefore do NOT trust `timeout-minutes`; the RELIABLE bound is
-      # an explicit `timeout` wrapping the script (a plain coreutils
-      # timeout, immune to the action's process handling). `timeout-
-      # minutes` is only a loose belt that MUST sit above the explicit
-      # inner bound PLUS this step's own emulator boot: the step also boots
-      # the AVD (`emulator-boot-timeout: 420` = 7 min) before the script
-      # runs, and run-with-deadline.sh's `--kill-after=60s` adds ~1 min grace,
-      # and the action's own work outside both bounds (SDK/AVD setup before
-      # the boot, post-boot settings, teardown) adds up to 2 min more — 42-79 s
-      # across the single-AVD lanes over twelve runs (2026-08/09), past the
-      # 42-57 s run 34488512808 alone showed. So the belt is
-      # deadline + 1 + 7 + 2: 54 + 1 + 7 + 2 = 64 on the flag-on path and
-      # 38 + 1 + 7 + 2 = 48 on the poll path, and GitHub's own step reaper can
-      # never fire before the explicit deadline lets the `if: failure()`
-      # diagnostics + secret scan run. The poll belt was 30 over a 16m bound
-      # until A8 widened the bound to fit the harness's retry budget, then 35
-      # over a 26m bound whose budget left out the harness's pre-drive waits
-      # (see the script comment below).
-      # scripts/ci/check_e2e_step_timeout_ordering.sh enforces this arithmetic
-      # on every lane so the two numbers cannot drift apart.
-      - name: Run e2e_combined on the emulator
-        timeout-minutes: ${{ inputs.live_sync && 64 || 48 }}
+      # The runner's own exit code is the step's: `lane.sh drive` runs the
+      # row's runner under its inner deadline (run-with-deadline.sh) and exits
+      # with what it returned. The cap is the deadline + 1 kill grace + 7
+      # boot timeout + 2 for the action's own setup and teardown.
+      - name: Drive
+        timeout-minutes: ${{ matrix.step_cap }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        # A runner may restart its relay mid-drive (clock-skew does). A row's
+        # `drive_env` is exported by `lane.sh drive`.
+        env:
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
         with:
-          api-level: 34
+          api-level: ${{ matrix.api }}
           arch: x86_64
-          target: google_apis
+          target: ${{ matrix.image }}
           profile: pixel_6
           force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
+          emulator-options: ${{ matrix.emulator_options }}
           disable-animations: true
-          # Bound a hung emulator BOOT so it fails fast (≤7 min) rather
-          # than stalling toward the job timeout with no diagnostics.
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          # Single-line `script:` — the reactivecircus action runs each
-          # line of a multi-line `script:` in a separate `sh -c`, so any
-          # shell state would be lost across lines; chaining with `&&`
-          # keeps it one shell.
-          #
-          # The whole script is wrapped in an explicit `timeout` (SIGTERM
-          # at the deadline below, SIGKILL 60 s later) because the action's
-          # own `timeout-minutes` does not reliably reap a hung emulator/adb/
-          # drive subtree (see the step comment above). A healthy run
-          # finishes far inside it (sizing evidence below), so it never cuts
-          # a passing run but converts ANY hang (the guard, adb install/grant,
-          # or the drive) into a CLEAN step failure whose `if: failure()`
-          # diagnostic + artifact steps actually run.
-          #
-          # The network-egress guard (drop outbound TCP 80/443) runs
-          # FIRST, INSIDE this script — i.e. AFTER the action has
-          # downloaded the emulator SDK and booted the AVD — so it guards
-          # only the flutter-drive test run and NEVER blocks the
-          # emulator's own SDK download (dl.google.com:443). Loopback /
-          # strfry (7777) / Docker-bridge / ESTABLISHED stay allowed, so
-          # an accidental blob-server upload during the avatar phase still
-          # cannot connect and fails the lane. It drops rather than refuses
-          # so the runner's own Listener is not cancelled by a refused
-          # lease renewal (setup-network-guard.sh, "Verdict rules"). The
-          # guard is torn down by the dedicated `if: always()` step below
-          # BEFORE any step needing outbound HTTPS — otherwise its own :443
-          # rule would leave the artifact-upload + cache-save POST steps
-          # unable to connect and silently lose the diagnostics.
-          #
-          # The in-guest app egress gate (app-egress-gate.sh, backlog C7) arms
-          # next — `adb root`, then counting rules keyed on every app UID no
-          # package held yet, so the app's — before the harness starts its
-          # logcat (adb root restarts adbd). `collect` reads the guest's
-          # counters after the drive, while the emulator is still up, writes
-          # the verdict, and exits with the drive's own rc (HAVEN_DRIVE_RC), so
-          # this step stays the product's verdict; "App egress verdict" below
-          # is the gate's. An arm that fails as infrastructure lets the drive
-          # run and reds that step instead (rc 3).
-          # Outer bound, via run-with-deadline.sh (same coreutils `timeout`,
-          # plus a banner naming this lane when it fires — an anonymous rc=124
-          # is what made these hangs expensive to triage).
-          #
-          # POLL PATH, corrected 2026-08-03 (CI_HARDENING_BACKLOG.md A8). The
-          # old pair was inner DRIVE_TIMEOUT 20m under a 16m outer wrapper: the
-          # inner bound could NEVER fire, so run-single-avd-scenario.sh's
-          # attributable "flutter drive for X exceeded 20m" was unreachable and
-          # every poll hang surfaced as a bare 124. Worse, the harness's own
-          # retry budget did not fit under 16 min either, so a run that hit the
-          # connect watchdog twice and then recovered was SIGKILLed
-          # mid-recovery. Re-derived from measurement: 21 successful poll runs
-          # (ci.yml, 2026-07/08) put the whole step at p50 4.8 / p95 5.1 / max
-          # 5.1 min, so the drive itself is comfortably under 5 min, and
-          # DRIVE_TIMEOUT 12m is ~2.4x that whole-step max.
-          # Net effect on a plain hang: it now dies at ~13 min NAMED (the inner
-          # DRIVE_TIMEOUT) instead of at 16 min anonymous.
-          # Flag-on (live_sync=true) runs the 10 real live-sync scenarios on top. Their
-          # measured organic runtime is ~20 min (live-sync group ~16 min + main + FE +
-          # teardown), which left ZERO slack under the then-default 20 min inner
-          # DRIVE_TIMEOUT (default in run-single-avd-scenario.sh): the drive was
-          # SIGKILLed mid-suite (rc=124) BEFORE any per-test `timeout:` could
-          # report cleanly. So the flag-on lane widens the inner DRIVE_TIMEOUT to
-          # 28 min (via HAVEN_DRIVE_TIMEOUT), and the per-test `timeout:`
-          # overrides inside e2e_combined.dart now have real headroom to convert
-          # any single stuck scenario into a clean, named failure instead of a
-          # blind SIGKILL.
-          #
-          # DEADLINE, both paths, by substitution into run-single-avd-scenario.sh's
-          # worst case (stated at its CONNECT_WATCHDOG_SECS), in seconds:
-          #                                                   poll / flag-on
-          #   egress guard's G2 + G3 probe waits, each a wall-clock
-          #     loop that can run one 1 s tick past PROBE_TIMEOUT, and
-          #     the `nc -w 1` fallback of each probe, 2 x (15 + 1 + 1)   34
-          #   INSTALL_BARRIER_SECS                                 120
-          #   GUEST_NET_DOWN_SECS                                   20
-          #   GUEST_NET_TIMEOUT_SECS                               120
-          #   NET_SETTLE_SECS                                       16
-          #   2 retried pre-connect stalls, each restoring the app the
-          #     failed attempt's teardown uninstalled — a flushed fresh
-          #     install — 2 x (300 + 5 + 120 + 5)                   860
-          #   last attempt, DRIVE_TIMEOUT + 30 kill-after     750 / 1710
-          #   the guard's `iptables -w 5` calls wait only on another
-          #     xtables-lock holder, and nothing in this job touches
-          #     iptables during this step (relays start in earlier steps)   0
-          #   the app egress gate's bounded adb calls — `adb root` (8 s),
-          #     the wait for adbd to come back as root (its 12 s window,
-          #     the 8 s read that can start at its end and one tick), and
-          #     three guest batches at 20 s — 8 + (12 + 8 + 1) + 3 x 20
-          #     = 89, charged for both of its invocations (arm, collect),
-          #     since the budget cannot tell its subcommands apart:
-          #     2 x 89                                              178
-          #                                          = 2098 s / 3058 s
-          #                                          = 34m58s / 50m58s
-          #   + the unbounded adb, guard and scan work, ~3 min: the figure the
-          #     earlier budget carried, kept because the sick device that
-          #     reaches the other bounds is the one that slows it (under 30 s
-          #     on run 34488512808's healthy single-target lanes)
-          #                                          = 37m58s / 53m58s
-          #   -> 38m / 54m. The gate's 20 s guest batches take what the
-          #   rounding left: no lane has timed an in-guest iptables batch.
-          #   scripts/ci/check_e2e_lane_budget.sh derives this sum from the
-          #   scripts' own constants on every push (`--explain` prints it).
-          # This was 2x5 + 12 + 3 = 25 inside 26m, and 2x5 + 28 + 3 = 41 inside
-          # 45m: both counted only the watchdog and drive timeouts, leaving out
-          # the waits before the drive and the retries' own tails, and the
-          # Phase-2 install barrier is one more such wait, and so is each
-          # retry's restore: a failed attempt's `flutter drive` teardown
-          # uninstalls the app, so each retry puts it back through install_app,
-          # with its barrier.
-          script: bash tooling/e2e/ci/run-with-deadline.sh ${{ inputs.live_sync && '54m' || '38m' }} "e2e-android drive (${{ inputs.live_sync && 'live-sync' || 'poll' }})" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && HAVEN_DRIVE_TIMEOUT=${{ inputs.live_sync && '28m' || '12m' }} HAVEN_LIVE_SYNC=${{ inputs.live_sync && 'true' || 'false' }} bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
+          script: bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"
 
-      # Publish what the guard OBSERVED (CI_HARDENING_BACKLOG C7). Must run
-      # BEFORE the teardown below, because the report cross-checks its parse of
-      # the kernel log against the chain's own packet counters (gate G5) and a
-      # flushed chain has none.
-      #
-      # `if: always()` and NOT best-effort: an absent or empty capture exits 3
-      # and reddens the lane. A guard whose failure mode is silence has to
-      # treat "no evidence" as a failure, or a lane that recorded nothing is
-      # indistinguishable from a lane that observed nothing — backlog A4.
-      - name: Report egress observations
+      # The belt for a runner killed before its own EXIT trap undid what it did
+      # to the network (the row's `restore`), ahead of every step that needs it.
+      # For a row behind the egress guard, also the guard's report, which reds
+      # this step when it could not see, and its removal: 100 s at worst; for a
+      # row with the recording proxy, its stop, which flushes the journal.
+      - name: Restore what the drive changed
         if: always()
-        run: bash tooling/e2e/ci/setup-network-guard.sh report
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/lane.sh restore "${HAVEN_LANE}"
 
-      # Tear the egress guard down BEFORE anything that needs outbound
-      # HTTPS. The guard's DROP of TCP 443 stays installed for the rest of
-      # the job otherwise, leaving the actions/upload-artifact +
-      # actions/cache POST steps (both upload over :443) unable to connect
-      # and silently dropping the very diagnostics we depend on — the root
-      # reason prior failures produced NO artifact. The guard has already
-      # covered the entire flutter-drive run above, so removing it now costs
-      # zero coverage. Best-effort so it can never turn a run red (the
-      # teardown subcommand also stops the ring-buffer follower and removes
-      # the IPv6 chain, which the inline commands here never did), and it
-      # then prints runner-cancel-cause.sh's one-line reading of the
-      # runner's own cancel lines.
-      - name: Remove network egress guard
-        if: always()
-        run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true
-
-      # Stop the recorder BEFORE reading its journal, and on EVERY outcome.
-      #
-      # Before, because SIGTERM is what makes the recorder flush and print its
-      # own shutdown summary ("N connection(s), N record(s) observed, N line(s)
-      # written [— DEGRADED]"); an oracle reading a live journal can catch a
-      # half-written final line and (correctly) call the whole run UNUSABLE.
-      #
-      # `if: always()` because the failure path is the one that leaks it. The
-      # proxy holds a CLAIM on its journal path and the next start refuses
-      # while a live instance holds the same path, so a leaked process on a
-      # reused runner would silently switch recording off for every later run
-      # — the first red run disabling the instrument for all of them. The
-      # script is best-effort and always exits 0, so it cannot redden a green
-      # run by itself.
-      - name: Stop recording wire proxy
-        if: always()
-        run: bash tooling/e2e/ci/stop-wire-proxy.sh
-
-      # The recorder's own account of its declaration channel, read back
-      # BEFORE anything trusts the sidecars it wrote. Its shutdown summary
-      # says how many declarations and canary manifests it recorded, refused
-      # or lost, and whether it found a previous run's file already there. A
-      # refused or lost declaration is a needle the scanner never searched
-      # for — its "clean" is quieter than the run believed; a STALE sidecar is
-      # a previous run's identifiers sealed into this run's manifest. Neither
-      # is visible anywhere else. Counts only, so this step's log carries
-      # nothing a value could ride on. Standard guard condition, not
-      # `always()`: the summary is written on every outcome (the stop step is
-      # `always()`), so its absence is a broken recorder or a lane that died
-      # before the recorder started (a failed provisioning step, CI run
-      # 35536892150). Red either way: no summary is no account of the channel.
-      - name: Proxy declaration channel stayed healthy
+      # The row's oracles over what the drive recorded, the diagnostics when
+      # something did not pass, then the one closed-world staging of what this
+      # lane uploads, every staged file scanned against the run's needles. Red
+      # on any oracle or scan that did not pass.
+      - name: Finish the lane
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash tooling/e2e/ci/check-proxy-sidecar-summary.sh /tmp/haven-wire-proxy.log
+        timeout-minutes: 10
+        run: bash tooling/e2e/ci/lane.sh finish "${HAVEN_LANE}"
 
-      # THE POINT OF ALL OF THE ABOVE: read the transcript.
-      #
-      # Four oracles, one journal, one sentinel. They run together in one step
-      # so a single red run reports every finding instead of hiding the second
-      # and third behind the first — the same reason repo-guards.yml runs its
-      # guards with `if: always()` between steps.
-      #
-      # No `|| true` anywhere below, and no code is normalised away. The exit
-      # set is CLOSED — {0,1,2,3,4} — and only 0 is a pass:
-      #
-      #   1 VIOLATION   a privacy finding on the wire.
-      #   2 USAGE       this lane called the oracle wrong.
-      #   3 UNUSABLE    the RECORDER (or the allow-list) broke. The run proves
-      #                 nothing EITHER WAY — believe no result from it.
-      #   4 META-FLOOR  the journal parsed but the SCENARIO proved too little:
-      #                 no sentinel to anchor on, no traffic under it, a kind
-      #                 published with no declared pool, a canary never planted.
-      #
-      # 3 and 4 reddening the lane is the entire point of the workstream: an
-      # instrument that reports "I saw nothing" and a lane that reports "there
-      # was nothing to see" are indistinguishable unless one of them fails.
-      #
-      # No `if:` — the default (`success()`) is deliberate. When the drive has
-      # already failed the lane is red regardless, and a partial journal from a
-      # half-run scenario would produce META-FLOOR noise that reads as a second
-      # independent fault.
-      - name: Wire privacy oracles
-        run: |
-          set -uo pipefail
-          first_rc=0
-          failures=""
-
-          verdict() { # verdict <label> <rc>
-            case "$2" in
-              0) echo "::notice::wire oracle $1: clean" ;;
-              1) echo "::error::wire oracle $1: VIOLATION (rc=1) — a privacy finding on the wire." ;;
-              2) echo "::error::wire oracle $1: USAGE (rc=2) — this lane invoked the oracle wrong; the wiring is broken, not the app." ;;
-              3) echo "::error::wire oracle $1: UNUSABLE (rc=3) — the recorder or its inputs broke. This run proves NOTHING either way; do not read it as a pass." ;;
-              4) echo "::error::wire oracle $1: META-FLOOR (rc=4) — the journal parsed but the scenario proved too little. Not a pass." ;;
-              *) echo "::error::wire oracle $1: undocumented exit code $2 — the contract is a closed set {0,1,2,3,4}; treat the oracle itself as broken." ;;
-            esac
-            if [[ "$2" -ne 0 ]]; then
-              failures="${failures} $1(rc=$2)"
-              # Worst, not first: a C2-C4 META-FLOOR (4) must not mask a C5
-              # VIOLATION (1). Severity order is 1 > 4 > 3 > 2, so a real wire
-              # finding always names the exit code.
-              case "$2" in
-                1) first_rc=1 ;;
-                4) [[ "${first_rc}" -eq 1 ]] || first_rc=4 ;;
-                3) [[ "${first_rc}" -eq 1 || "${first_rc}" -eq 4 ]] || first_rc=3 ;;
-                *) [[ "${first_rc}" -ne 0 ]] || first_rc="$2" ;;
-              esac
-            fi
-          }
-
-          # The harness's sockets, removed from every assertion that accepts
-          # them. `TestRelay` reaches the same proxied relay the app does, so
-          # its probes are IN the journal and are NOT Haven's privacy surface.
-          #
-          # Exclusion now has TWO sources, and the oracles union them:
-          #
-          #   * SELF-DECLARATION, read out of the journal. Every TestRelay emits
-          #     the proxy-intercepted sentinel VERB on every socket it opens
-          #     (`TestRelay._declareHarnessSocket`), including the fresh
-          #     conn_id a mid-run reconnect mints, so all three of the drive's
-          #     sockets (`ctx.relay`, FE-2's, M11's) are covered with no host
-          #     plumbing at all. This is what closed the gap that used to make
-          #     these floors mean "the scenario transmitted" rather than "the
-          #     app did" — and, more sharply, what stopped C5.1 reading two
-          #     SyntheticUser peers publishing 35 ms apart over ONE multiplexed
-          #     harness socket as a co-membership leak by the app.
-          #   * THIS GREP, which names the socket whose ack the drive printed.
-          #     Kept because it is an independent check that the recorder chain
-          #     is live end to end: a missing ack means the drive never reached
-          #     the proxy, and that has to be loud rather than inferred from a
-          #     journal that would then be describing some other run.
-          #
-          # The proxy returns the emitting `conn_id` in the sentinel ack and the
-          # drive prints that ack — which is the ONLY path by which the host can
-          # learn the id, so this grep is a load-bearing link of the recorder
-          # chain, not a convenience.
-          #
-          # It is NOT best-effort. A missing id would silently drop the flag and
-          # leave both oracles attributing the harness's own traffic to the app,
-          # which is precisely the weakness --exclude-conn exists to remove, so
-          # the absence is reported LOUDLY (rc 3 — an input to the instrument
-          # broke) and the oracles still run underneath it, unexcluded, so their
-          # other findings are not lost behind this one. Exclusion can only ever
-          # REMOVE evidence: an over-broad one fails closed on the oracles' own
-          # preconditions and can never manufacture a pass.
-          #
-          # `tail -n 1` because the drive log ACCUMULATES retried attempts
-          # (run-single-avd-scenario.sh appends each attempt with a header). Only
-          # a pre-test connect flake is ever retried, so a retried attempt emits
-          # no sentinel at all — but if that ever changes, the LAST ack is the
-          # one belonging to the attempt whose traffic the journal ends with.
-          harness_conn="$(LC_ALL=C grep -aoE 'wire-journal sentinel acked.*conn=[A-Za-z0-9_-]+' /tmp/flutter-drive.log 2>/dev/null | tail -n 1 | sed -E 's/.*conn=//' || true)"
-          # `${a[@]+"${a[@]}"}`, not `"${a[@]}"`: an EMPTY array expanded under
-          # `set -u` is an unbound-variable error on bash < 4.4, and this same
-          # shape is used verbatim by e2e-ios.yml, whose runner ships bash 3.2.
-          excl=()
-          if [[ -n "${harness_conn}" ]]; then
-            excl=(--exclude-conn "${harness_conn}")
-            echo "::notice::harness conn_id ${harness_conn} excluded from wire attribution (TestRelay's own probes are not Haven's traffic)."
-          else
-            echo "::error::the harness conn_id is not in /tmp/flutter-drive.log — no '[e2e_combined] wire-journal sentinel acked … conn=<id>' line was found. Without it --exclude-conn cannot be passed, so TestRelay's own probes count toward every floor and every attribution below: a run in which the production Flutter app transmitted NOTHING could still satisfy --min-distinct-publishers 2. Either the sentinel ack never came back (the oracles will also report no anchor) or the drive's print of it changed shape; fix the channel rather than dropping the flag." >&2
-            verdict "harness conn_id channel" 3
-          fi
-
-          # C2-C4 — closed-world structure (kinds, tags, frame verbs, REQ keys).
-          # A participant floor is REQUIRED or the meta-floor is vacuous: this is
-          # a four-actor flow (Alice on the UI; Bob, Carol and Dave in-process
-          # over the FFI), so at least two identities must have transmitted and
-          # at least two sockets must have carried traffic.
-          #
-          # Read honestly, that floor is still weaker than it looks even now
-          # that every harness socket is excluded: the SyntheticUsers publish
-          # real 30443/1059/445 over their own Rust-side sockets, so two
-          # distinct publishers can still be two synthetic peers. What the
-          # exclusion fixed is attribution — no harness traffic is counted as
-          # the app's any more — not the question of WHICH non-harness device a
-          # given frame came from. C5.1 is the one invariant that needs that
-          # answer, and it gets it by partitioning per connection rather than by
-          # naming the app; see check-wire-correlation.sh.
-          rc=0
-          bash tooling/e2e/ci/check-wire-journal.sh \
-            --journal "${WIRE_JOURNAL}" \
-            --sentinel "${WIRE_SENTINEL}" \
-            --min-distinct-publishers 2 \
-            --min-distinct-conns 2 \
-            ${excl[@]+"${excl[@]}"} || rc=$?
-          verdict "C2-C4 structural" "${rc}"
-
-          # C8 — relay-plane placement: every client->relay EVENT, REQ and
-          # NEG-OPEN on a listen whose roles admit it (check-wire-planes.sh, a
-          # wrapper over the haven-wire-planes binary start-wire-proxy.sh built
-          # beside the recorder). ABOVE the live_sync branch below on purpose:
-          # it needs no two-circle scenario — the family circle's kind-445s,
-          # the Welcomes, the KeyPackages and the invite lookups run on both
-          # paths — so the poll variant is judged too. Each listen declares the
-          # roles its relay holds: 7789 is the location pool's one entry; 7792
-          # the discovery override's one entry; 7788 the account's inbox AND
-          # key-package relay — one listen, because one debug override seeds
-          # both lists (haven-core `default_relays` / `default_inbox_relays`
-          # read the same `set_default_relays_for_test`), so C8 cannot tell a
-          # Welcome sent to a key-package-only relay from one sent to an inbox.
-          # 7790, the gated inbox relay, heads that same override and holds the
-          # same two roles; the REQs its gate refused are journalled `c2p` and
-          # judged as what Haven sent. 7791, the harness's ungated probe of that
-          # same store, declares its roles too: every route has one, and no
-          # client frame reaches it. Values never reach this log: the binary
-          # prints role names, kinds, rule ids and buckets only.
-          rc=0
-          bash tooling/e2e/ci/check-wire-planes.sh \
-            --journal "${WIRE_JOURNAL}" \
-            --sentinel "${WIRE_SENTINEL}" \
-            --plane inbox=127.0.0.1:7788 \
-            --plane keypackage=127.0.0.1:7788 \
-            --plane inbox=127.0.0.1:7790 \
-            --plane keypackage=127.0.0.1:7790 \
-            --plane inbox=127.0.0.1:7791 \
-            --plane keypackage=127.0.0.1:7791 \
-            --plane location=127.0.0.1:7789 \
-            --plane discovery=127.0.0.1:7792 \
-            ${excl[@]+"${excl[@]}"} || rc=$?
-          verdict "C8 planes" "${rc}"
-
-          # C5 — correlation and containment. Each pool is the set of relays a
-          # KIND may reach; this lane is hermetic, so every kind's pool is the
-          # single upstream the proxy forwards to. The pool names that UPSTREAM
-          # and not the guest-visible listen alias because the journal records
-          # `relay_url` (the endpoint behind the proxy) on every frame. Every
-          # kind the closed-world allow-list admits gets a pool: a kind that is
-          # published with none is a META-FLOOR, never a pass.
-          #
-          # C5.8 IS NOW ASSERTED, over ids the lane learns from a SIDECAR.
-          #   The real MLS group id cannot be derived from the journal — its
-          #   absence there is the whole assertion — and it is minted per run on
-          #   the device (CircleFfi.mlsGroupId), so it has to be declared. It
-          #   must NOT travel by the drive log: that file is uploaded with
-          #   14-day retention AND is C6's --manifest input, and haven/
-          #   integration_test/e2e/_lib/wire_canaries.dart records the standing
-          #   decision that a Rule-4 value goes only through a file the lane does
-          #   not upload. The sanctioned channel is the one that now exists: the
-          #   drive announces each id as a proxy CONTROL frame, the proxy
-          #   intercepts it (never forwarded upstream, never journalled) and
-          #   appends the distinct ids to a host-side sidecar next to its pid
-          #   file. The sidecar is read here and never uploaded, and the VALUES
-          #   are never echoed into this step log either — a job log on a public
-          #   repo is as durable a disclosure as an artifact. Only the COUNT is
-          #   printed; check-wire-correlation.sh does the same (its summary line
-          #   reports "N declared MLS group id(s)", and a C5.8 finding names the
-          #   event id and the tag, never the needle).
-          #
-          #   This replaces `--mls-group-id-not-asserted`, whose whole purpose
-          #   was to be deleted here. Do NOT reintroduce it as a fallback for an
-          #   empty sidecar: that would convert a broken control channel into a
-          #   permanently-skipped invariant that reports green. An empty or
-          #   absent sidecar is a FAILURE below (and the oracle independently
-          #   META-FLOORs on the same fact, since 445s are published with no id
-          #   declared). The two flags are also mutually exclusive by the
-          #   oracle's own argument parsing, so passing both is rc 2.
-          # C5.1's floor needs ONE connection to publish an APPLICATION
-          # kind-445 (one carrying `expiration`) for each of TWO distinct
-          # groups: a device serving two circles at once. The poll path never
-          # does. Its app holds one circle at a time — the family circle, then
-          # each INV scenario's, which starts from a wiped MLS store and
-          # asserts it holds none — and the two-circles-at-once scenarios are
-          # the M11 group's, registered only on a live-sync build
-          # (`_m11ScenarioTestWidgets`). Sequential circles could still meet the
-          # floor on a run whose socket outlives the wipe, which proves nothing
-          # and would make it an intermittent META-FLOOR; so it alone is waived.
-          # Waived BY NAME: the oracle prints the waiver and drops C5.1 from its
-          # banner; C5.1's collision check and C5.2-C5.11 run on both variants.
-          c51=()
-          if [[ "${{ inputs.live_sync }}" != "true" ]]; then
-            c51=(--c51-precondition-not-asserted "on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only")
-          fi
-          # One `--mls-group-id` per line of the sidecar. Values are NOT echoed
-          # (Security Rule 4); the count is, so a reader can see the channel
-          # carried something without the log carrying the id.
-          # Same precedence start-wire-proxy.sh resolves the path with, in the
-          # same order, so an override set for the recorder is honoured here
-          # instead of silently reading the default path it stopped writing.
-          mls_claim="${HAVEN_WIRE_PROXY_RUN_DIR:-/tmp}/haven-wire-proxy.mlsgroupidpath"
-          # Read the path the recorder CLAIMED, exactly as the journal path is
-          # read above, instead of rebuilding the default instance's filename.
-          # A guessed name reads the wrong file the day a lane runs two
-          # recorders, and a stale sidecar is worse than a missing one: C5.8
-          # would scan for a previous plane's ids, find none, and report clean.
-          mls_sidecar="$(head -n 1 "${mls_claim}" 2>/dev/null || true)"
-          if [[ -z "${mls_sidecar}" ]]; then
-            echo "::error::the recorder claimed no MLS-group-id sidecar (${mls_claim} absent or empty). Without it C5.8 has no ground truth for Security Rule 4."
-            verdict "C5.8 mls-group-id channel" 3
-            mls_sidecar="/nonexistent"
-          fi
-          mls_args=()
-          mls_count=0
-          if [[ -r "${mls_sidecar}" ]]; then
-            while IFS= read -r mls_id || [[ -n "${mls_id}" ]]; do
-              mls_id="${mls_id//[[:space:]]/}"
-              [[ -n "${mls_id}" ]] || continue
-              mls_args+=(--mls-group-id "${mls_id}")
-              mls_count=$((mls_count + 1))
-            done < "${mls_sidecar}"
-          fi
-          if [[ "${mls_count}" -eq 0 ]]; then
-            echo "::error::the MLS group-id sidecar ${mls_sidecar} is absent or empty, so the drive never announced a group id through the proxy control channel. C5.8 would then scan the wire against an EMPTY set of values and could not have failed — Security Rule 4 would be reported as holding by a check that looked for nothing. This is a broken control channel (drive announcement -> proxy interception -> sidecar), not a scenario finding, and it is deliberately NOT downgraded to --mls-group-id-not-asserted: a fallback would turn this into a permanently-skipped invariant that goes green." >&2
-            verdict "C5.8 mls-group-id channel" 3
-          else
-            echo "::notice::C5.8: ${mls_count} MLS group id(s) declared from the proxy sidecar (values withheld — Security Rule 4)."
-          fi
-          # ...and a non-empty needle set is not a COMPLETE one. Nothing in the
-          # journal can tell a set that shrank from a run that made fewer
-          # circles, so a lost declaration leaves C5.8 looking exactly as busy
-          # over fewer values while every verdict stays green. The drive prints
-          # a running count as it announces each circle (`_announceMlsGroupId`),
-          # produced independently of the sidecar the ids themselves travel to —
-          # holding the two against each other is what catches a declaration
-          # that never landed, a sidecar rotated under the recorder, or a
-          # scenario that stopped announcing. Counts only; the ids stay off this
-          # log (Security Rule 4). `sort -n | tail -n 1` because the drive log
-          # ACCUMULATES retried attempts (run-single-avd-scenario.sh appends
-          # each), so the highest count is the attempt that got furthest.
-          announced="$(LC_ALL=C grep -aoE 'announced MLS group id #[0-9]+' /tmp/flutter-drive.log 2>/dev/null | sed -E 's/.*#//' | sort -n | tail -n 1 || true)"
-          expect=()
-          if [[ -n "${announced}" ]]; then
-            expect=(--expect-mls-group-ids "${announced}")
-          else
-            echo "::error::no '[e2e_combined] announced MLS group id #<n>' line is in /tmp/flutter-drive.log, so the number of circles this run announced is unknown and the sidecar's ${mls_count} id(s) cannot be checked for COMPLETENESS. A needle set that lost entries scans fewer circles than the run created and still reports clean, which is the one failure mode C5.8 must not have. Either the scenario stopped announcing or the drive's print of it changed shape; fix the channel rather than dropping the flag." >&2
-            verdict "C5.8 announced-count channel" 3
-          fi
-          rc=0
-          bash tooling/e2e/ci/check-wire-correlation.sh \
-            --journal "${WIRE_JOURNAL}" \
-            --sentinel "${WIRE_SENTINEL}" \
-            --pool "0=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "5=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "445=${WIRE_UPSTREAM}" \
-            --pool "1059=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "10002=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "10050=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "30443=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            ${excl[@]+"${excl[@]}"} \
-            ${mls_args[@]+"${mls_args[@]}"} \
-            ${expect[@]+"${expect[@]}"} \
-            ${c51[@]+"${c51[@]}"} || rc=$?
-          verdict "C5 correlation" "${rc}"
-
-          # C6 — content canaries. The manifest of planted values is announced
-          # by the scenario over the proxy's control channel and lands in the
-          # per-role canary sidecar under /tmp/haven-soak/needles/ (JSON
-          # lines, one manifest per line) — never in the drive log, which is
-          # uploaded. The sidecar holds the planted VALUES: it is handed to the
-          # oracle as an argument, exactly as the raw journal is, and is never
-          # read into this log (check_wire_proxy_test_only.sh check 6). An
-          # unmatched glob reaches the oracle as a literal and is reported
-          # absent (rc 3); a sidecar that parses to no manifest is a
-          # META-FLOOR (rc 4) — the oracle's own self-test pins both.
-          rc=0
-          dart tooling/e2e/ci/check-wire-canaries.dart \
-            --journal "${WIRE_JOURNAL}" \
-            --manifest /tmp/haven-soak/needles/*.canaries.json \
-            --sentinel "${WIRE_SENTINEL}" || rc=$?
-          verdict "C6 canaries" "${rc}"
-
-          if [[ "${first_rc}" -ne 0 ]]; then
-            echo "::error::wire oracles FAILED:${failures}" >&2
-            exit "${first_rc}"
-          fi
-          echo "All four wire oracles read the journal and found it clean."
-
-      # The in-guest app egress gate's verdict (app-egress-gate.sh): 0 the app
-      # reached only the lane's own endpoints; 1 it sent packets elsewhere
-      # (counts by family and class, never a destination); 3 the check could
-      # not be installed or read — infrastructure, the run proves nothing about
-      # egress. After the wire oracles, which run only on success(): a red
-      # here must never skip them. Every step after it has its own `if:`. A
-      # file read, so no cap.
-      - name: App egress verdict
+      - name: Judge the lane
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash tooling/e2e/ci/app-egress-gate.sh verdict
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/lane.sh judge "${HAVEN_LANE}"
 
-      # The RAW journal is a full traffic transcript and must die with the
-      # runner (scripts/ci/check_wire_proxy_test_only.sh forbids uploading a
-      # `.ndjson` from any workflow — CI artifacts live for days on a public
-      # repo). This is the upload-safe form: counts, kinds, tag NAMES and
-      # endpoints, no values, and the summariser runs its own output through
-      # scan-logs-for-secrets.sh before it can become an artifact. Best-effort
-      # so a diagnostics step can never be the thing that reds an already-red
-      # lane; the summariser deletes its output rather than emit a leaky one.
-      - name: Summarize wire journal
-        if: failure()
-        run: |
-          bash tooling/e2e/ci/summarize-wire-journal.sh \
-            "${WIRE_JOURNAL:-}" /tmp/wire-summary.log || true
-
-      # Uploaded on EVERY outcome, unlike the failure-only artifact below.
-      # Observe mode exists to accumulate a destination baseline from GREEN
-      # runs, and an artifact that only appears on red would never produce one.
-      # Contents are IP/transport headers only — see the disclosure review in
-      # setup-network-guard.sh; the report has already run them through
-      # scan-logs-for-secrets.sh.
-      - name: Upload egress observation
+      # verdict.json holds the lane id, a closed class and the drive's exit
+      # code: never captured text.
+      - name: Upload the lane verdict
         if: always()
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: egress-android${{ inputs.live_sync && '-live-sync' || '' }}-${{ github.run_id }}
-          path: |
-            /tmp/haven-egress/egress-raw.log
-            /tmp/haven-egress/egress-summary.txt
-          retention-days: 14
+          name: lane-verdict-${{ matrix.id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane/verdict.json
           if-no-files-found: ignore
+          retention-days: 14
 
-      - name: Collect strfry logs
+      # Only what `finish` staged: scanned captures and fixed-text markers.
+      - name: Upload the lane's scanned logs
         if: always()
-        run: |
-          docker logs strfry > /tmp/strfry.log 2>&1 || true
-          docker logs strfry-gated > /tmp/strfry-gated.log 2>&1 || true
-
-      # Capture a snapshot of host + emulator state so a future "the
-      # failure was caused by OOM at 22:17" hypothesis can be tested
-      # from the artifact alone, without re-running. `|| true` on
-      # each command so a partial failure doesn't mask the real
-      # cause being uploaded above.
-      # `if: always()` and `.log`, not `.txt`: the scan step below runs on every
-      # outcome short of a cancellation and refuses an absent file, and the
-      # scanner's directory walk only ever picks up `*.log` — a `.txt` here
-      # would be the one uploaded path the guard cannot see.
-      - name: Capture host + emulator diagnostics
-        if: always()
-        run: |
-          # `adb` reaches PATH only through the emulator action's
-          # core.addPath(<sdk>/platform-tools); when that action never ran the
-          # slices below were `command not found`, and `|| true` kept it silent
-          # (run 35536892150). Resolve it from the SDK instead, and say in
-          # fixed words which case this diag is.
-          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if [ -n "${sdk}" ]; then PATH="${sdk}/platform-tools:${PATH}"; fi
-          if command -v adb >/dev/null 2>&1; then adb_state=resolved; else adb_state=absent; fi
-          devices=""
-          if [ "${adb_state}" = resolved ]; then devices="$(adb devices 2>/dev/null || true)"; fi
-          # Materialised: `adb devices | grep -q` reports the producer's
-          # SIGPIPE under pipefail, not the match.
-          if grep -qE '^[^[:space:]]+[[:space:]]+[a-z]+$' <<<"${devices}"; then device_state=present; else device_state=none; fi
-          {
-            echo "adb: ${adb_state}"
-            echo "device: ${device_state}"
-            echo
-            echo "=== df -h ==="
-            df -h || true
-            echo
-            echo "=== free -h ==="
-            free -h || true
-            echo
-            echo "=== adb devices -l ==="
-            adb devices -l || true
-            echo
-            echo "=== adb shell dumpsys meminfo com.oblivioustech.haven ==="
-            adb shell dumpsys meminfo com.oblivioustech.haven || true
-            echo
-            echo "=== top (1 sample) ==="
-            top -bn1 | head -40 || true
-          } > /tmp/diag.log 2>&1
-
-      # Where each uploaded log is scanned, and by what. The logcat and both
-      # drive logs go through the runner's log-privacy gate (HAVEN_LOGSCAN
-      # above): it seals the run's needle manifest from the proxy's declaration
-      # sidecar, runs tooling/e2e/ci/scan-logs.sh — the key-material floor AND
-      # the identifier scanner — and deletes them on a leak, before the drive
-      # log is echoed. The wire summary is run through the key-material floor
-      # by its producer. What is left is scanned HERE, against the SAME sealed
-      # manifest, by the same wrapper: the relay log (structural rules off —
-      # a relay legitimately holds pubkeys and event ids), the host
-      # diagnostics, the proxy's own log (lengths, counts, fixed labels and its
-      # loopback endpoints, which the manifest exempts by name), and the wire
-      # summary again, this time for identifiers — as a `diag` sink, NOT a
-      # `drive` one: it is a host-written digest the drive never planted a
-      # positive control into, and the `drive` class demands the Dart
-      # open/close plants and a hundred lines of every file, which the summary
-      # would fail on every red run for a reason that is not a finding. `diag`
-      # keeps the same term floor and structural rules with a one-line floor
-      # and no plant requirement. The summary is named only when it exists: it
-      # is produced `if: failure()`, so on a green run there is neither a file
-      # to scan nor one to upload, and the two predicates are the same.
-      # Scan-before-upload, as its OWN step on every outcome short of a
-      # cancellation: a leak (rc 1) deletes every scanned file and fails the
-      # lane even on an otherwise green run, so the upload finds nothing to
-      # publish; an unscannable log (rc 3), a broken guard (rc 2) or an unmet
-      # floor (rc 4) fails it and leaves the files as they are. The standard
-      # guard condition (not `always()`) is what lets
-      # docs/privacy/privacy_invariants.json cite this step as the runtime
-      # scanner's enforcing run.
-      - name: Scan captured logs for secrets before upload
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          summary=()
-          if [[ -f /tmp/wire-summary.log ]]; then summary=(--sink diag=/tmp/wire-summary.log); fi
-          rc=0
-          bash tooling/e2e/ci/scan-logs.sh \
-            --manifest-dir /tmp/haven-soak/needles \
-            --sink relay=/tmp/strfry.log,/tmp/strfry-gated.log \
-            --sink diag=/tmp/diag.log \
-            --sink proxy=/tmp/haven-wire-proxy.log \
-            ${summary[@]+"${summary[@]}"} \
-            --report /tmp/logscan-report-upload.ndjson || rc=$?
-          exit "${rc}"
-
-      - name: Upload failure artifacts
-        if: failure()
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # Suffix the flag-on run so it never collides with the poll-path
-          # e2e-android job's artifact when BOTH are called in one ci.yml run
-          # (upload-artifact@v4+ rejects a duplicate name in the same run).
-          name: e2e-android${{ inputs.live_sync && '-live-sync' || '' }}-${{ github.run_id }}
-          # The scanner's findings reports (/tmp/logscan-report.ndjson from the
-          # runner, /tmp/logscan-report-upload.ndjson from the step above) hold
-          # sink:line, class, encoding and rule ids only — never a value — but
-          # are NOT uploaded: check_wire_proxy_test_only.sh bans every .ndjson
-          # from an upload path, keyed on the extension alone. The same
-          # findings are printed as LEAK lines in the two scanning steps' logs.
-          path: |
-            /tmp/adb-logcat.log
-            /tmp/flutter-drive.log
-            /tmp/strfry.log
-            /tmp/strfry-gated.log
-            /tmp/diag.log
-            /tmp/scenario.apk
-            # Redacted wire-journal summary only. The raw transcript stays on
-            # the runner (check_wire_proxy_test_only.sh check 3).
-            /tmp/wire-summary.log
-            /tmp/haven-wire-proxy.log
-          retention-days: 14
+          name: lane-${{ matrix.id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane/out/
           if-no-files-found: ignore
+          retention-days: 14
 
-      # The declaration sidecars, the sealed manifest and the wire-canary
-      # manifest hold the run's identifiers verbatim. They are never uploaded
-      # (check_wire_proxy_test_only.sh) and they do not outlive the job either:
-      # removed on EVERY outcome, after every upload step, so a reused runner
-      # never starts the next run holding the last run's needles.
+      - name: Tear down the lane's relays
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/lane.sh teardown "${HAVEN_LANE}"
+
+      # The manifest holds the run's declared identifiers verbatim and is
+      # never uploaded; removed on every outcome, after every upload: the
+      # last step (check_logscan_wired_everywhere.sh (k)).
       - name: Discard needle manifests
         if: always()
-        run: rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
-
-      # Relay teardown (CI-1). Runs LAST and `if: always()` so the
-      # strfry container + its host data dir are removed on every
-      # outcome (pass, fail, or step timeout), leaving no stale events
-      # for a later run on a reused runner. Placed AFTER "Collect
-      # strfry logs" (which reads `docker logs strfry`) and the
-      # artifact upload so neither is starved of the container. The
-      # script is best-effort and always exits 0, so teardown can
-      # never turn a green run red.
-      - name: Tear down strfry relay
-        if: always()
-        run: |
-          bash tooling/e2e/ci/stop-strfry.sh
-          STRFRY_CONTAINER=strfry-gated STRFRY_DATA_DIR=/tmp/strfry-gated-data \
-            bash tooling/e2e/ci/stop-strfry.sh
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/lane.sh discard-needles

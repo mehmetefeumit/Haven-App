@@ -7,13 +7,12 @@
 //! # Why this exists
 //!
 //! Haven's production keyring code calls platform-native credential stores
-//! (Keychain, GNOME Keyring, Credential Manager, Android Keystore). Headless
-//! CI runners (no D-Bus session bus, no logged-in user) cannot provide those
-//! services, which causes our existing four integration tests
-//! (`keyring_test.dart` and friends) to skip on CI. This module installs the
-//! upstream `keyring_core::mock::Store` as the process-wide default so the
-//! Rust crypto layer can call `Entry::new(...)` and round-trip secrets
-//! without touching the OS.
+//! (Keychain, Credential Manager, Android Keystore; Linux has none). Headless
+//! CI runners (no logged-in user) cannot provide those services, which causes
+//! our existing four integration tests (`keyring_test.dart` and friends) to
+//! skip on CI. This module installs the upstream `keyring_core::mock::Store` as
+//! the process-wide default so the Rust crypto layer can call `Entry::new(...)`
+//! and round-trip secrets without touching the OS.
 //!
 //! # Lifecycle and zeroization caveat
 //!
