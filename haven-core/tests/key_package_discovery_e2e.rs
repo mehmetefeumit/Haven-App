@@ -6,126 +6,83 @@
 //! `KeyPackage` is stored on the read-only relay too, and a fetch that went
 //! there would still find it.
 
+mod helpers;
+
 use std::sync::{Arc, Mutex, OnceLock};
 
-use haven_core::circle::CircleManager;
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use haven_core::relay::{allow_ws_loopback_for_test, set_discovery_relays_for_test, RelayManager};
-use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag};
-use nostr_memory::MemoryDatabase;
-use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
-use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RelayBuilder};
-use nostr_sdk::prelude::NostrDatabase;
-use tempfile::TempDir;
+use haven_core::relay::scripted_relay::ScriptedRelay;
+use haven_core::relay::{set_discovery_relays_for_test, RelayManager};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey, Tag};
 
-/// Every REQ filter a relay admitted.
-#[derive(Clone, Default)]
-struct Queries(Arc<Mutex<Vec<Filter>>>);
+use helpers::{create_key_package_event, CircleMember};
 
-impl Queries {
-    fn all(&self) -> Vec<Filter> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-// A filter names authors; nothing here is rendered.
-impl std::fmt::Debug for Queries {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Queries").finish_non_exhaustive()
-    }
-}
-
-impl QueryPolicy for Queries {
-    fn admit_query<'a>(
-        &'a self,
-        query: &'a Filter,
-        _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
-        self.0.lock().unwrap().push(query.clone());
-        Box::pin(async { PolicyResult::Accept })
-    }
-}
-
+/// A relay that serves what it is sent and records every filter it is asked.
 struct Relay {
-    url: String,
-    db: MemoryDatabase,
-    queries: Queries,
+    relay: ScriptedRelay,
+    asked: Arc<Mutex<Vec<Filter>>>,
 }
 
 impl Relay {
-    async fn run() -> (Self, LocalRelay) {
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        let queries = Queries::default();
-        let relay = LocalRelay::new(
-            RelayBuilder::default()
-                .database(db.clone())
-                .query_policy(queries.clone()),
+    fn start() -> Self {
+        let relay = ScriptedRelay::start();
+        relay.serve_kept();
+        let asked: Arc<Mutex<Vec<Filter>>> = Arc::default();
+        let seen = Arc::clone(&asked);
+        // Matches nothing, so the relay still answers from what it kept.
+        relay.answer(
+            move |filter| {
+                seen.lock().expect("the filters").push(filter.clone());
+                false
+            },
+            Vec::new(),
         );
-        relay.run().await.expect("relay runs");
-        let url = relay.url().await.to_string();
-        (Self { url, db, queries }, relay)
+        Self { relay, asked }
+    }
+
+    fn asked(&self) -> Vec<Filter> {
+        self.asked.lock().expect("the filters").clone()
     }
 
     async fn store(&self, event: &Event) {
-        assert!(self.db.save_event(event).await.expect("save").is_success());
+        let accepted = RelayManager::new()
+            .publish_event(event, &[self.relay.url().to_owned()])
+            .await
+            .expect("the relay is sent it")
+            .accepted_by;
+        assert_eq!(accepted.len(), 1, "premise: the relay took the event");
     }
 }
 
 /// The discovery plane is process-wide (`set_discovery_relays_for_test` is
-/// one-shot), so its relay runs on a thread of its own and outlives every
-/// test's runtime.
+/// one-shot), so its one relay serves every test.
 fn discovery() -> &'static Relay {
     static DISCOVERY: OnceLock<Relay> = OnceLock::new();
     DISCOVERY.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime")
-                .block_on(async {
-                    let (relay, _server) = Relay::run().await;
-                    tx.send(relay).expect("hand the relay over");
-                    std::future::pending::<()>().await;
-                });
-        });
-        let relay = rx.recv().expect("discovery relay");
-        let _ = allow_ws_loopback_for_test();
-        set_discovery_relays_for_test(vec![relay.url.clone()]).expect("install discovery");
-        relay
+        let discovery = Relay::start();
+        set_discovery_relays_for_test(vec![discovery.relay.url().to_owned()])
+            .expect("install discovery");
+        discovery
     })
 }
 
 /// An invitee whose `KeyPackage` sits on both relays, and whose NIP-65 list
 /// marks one read-only and the other write-only.
-async fn invitee(read: &Relay, write: &Relay) -> (Keys, Event, TempDir) {
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-    let key_package = build_kp_maintenance_events(
-        manager.session(),
-        &keys,
-        std::slice::from_ref(&write.url),
-        None,
-        None,
-    )
-    .await
-    .expect("mint a key package")
-    .event;
+async fn invitee(read: &Relay, write: &Relay) -> (Keys, Event) {
+    let device = CircleMember::new();
+    let key_package =
+        create_key_package_event(device.host(), &device.keys, &[write.relay.url().to_owned()])
+            .await;
     read.store(&key_package).await;
     write.store(&key_package).await;
     let relay_list = EventBuilder::new(Kind::RelayList, "")
         .tags([
-            Tag::parse(["r", read.url.as_str(), "read"]).unwrap(),
-            Tag::parse(["r", write.url.as_str(), "write"]).unwrap(),
+            Tag::parse(["r", read.relay.url(), "read"]).expect("a tag"),
+            Tag::parse(["r", write.relay.url(), "write"]).expect("a tag"),
         ])
-        .sign_with_keys(&keys)
+        .finalize(&device.keys)
         .expect("sign the relay list");
     discovery().store(&relay_list).await;
-    (keys, key_package, dir)
+    (device.keys, key_package)
 }
 
 fn by(filter: &Filter, author: &PublicKey) -> bool {
@@ -145,9 +102,8 @@ fn asks_for(filter: &Filter, kind: u16) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kp_fetch_uses_write_capable_set_only() {
     discovery();
-    let (read, _read_server) = Relay::run().await;
-    let (write, _write_server) = Relay::run().await;
-    let (keys, key_package, _dir) = invitee(&read, &write).await;
+    let (read, write) = (Relay::start(), Relay::start());
+    let (keys, key_package) = invitee(&read, &write).await;
 
     let fetched = RelayManager::new()
         .fetch_keypackage(&keys.public_key().to_hex())
@@ -155,17 +111,16 @@ async fn kp_fetch_uses_write_capable_set_only() {
         .expect("the fetch runs")
         .expect("the key package is found");
 
-    assert_eq!(fetched.id, key_package.id);
+    assert!(fetched.id == key_package.id, "another package was found");
     assert!(
         write
-            .queries
-            .all()
+            .asked()
             .iter()
             .any(|filter| by(filter, &keys.public_key()) && asks_for(filter, 30443)),
         "the key package is asked for on the write-capable relay"
     );
     assert!(
-        read.queries.all().is_empty(),
+        read.asked().is_empty(),
         "a read-only relay is never asked for the invitee's key package"
     );
 }
@@ -173,9 +128,8 @@ async fn kp_fetch_uses_write_capable_set_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_10051_or_443_req_issued() {
     discovery();
-    let (read, _read_server) = Relay::run().await;
-    let (write, _write_server) = Relay::run().await;
-    let (keys, _key_package, _dir) = invitee(&read, &write).await;
+    let (read, write) = (Relay::start(), Relay::start());
+    let (keys, _key_package) = invitee(&read, &write).await;
 
     RelayManager::new()
         .fetch_keypackage(&keys.public_key().to_hex())
@@ -183,9 +137,9 @@ async fn no_10051_or_443_req_issued() {
         .expect("the fetch runs")
         .expect("the key package is found");
 
-    let asked: Vec<Filter> = [&discovery().queries, &read.queries, &write.queries]
+    let asked: Vec<Filter> = [discovery(), &read, &write]
         .iter()
-        .flat_map(|queries| queries.all())
+        .flat_map(|relay| relay.asked())
         .filter(|filter| by(filter, &keys.public_key()))
         .collect();
     assert!(
