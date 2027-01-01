@@ -2036,9 +2036,10 @@ caller was permitted to send and nothing has ended that since**:
   holds that make no commit and then sends, in one hold, what the wake was
   permitted to. Not permitted, it only sends again, byte for byte, a commit or
   a proposal a relay was already sent; once its token has ended it begins no
-  send. It seals and sends no location. Then, under the same consent read, it
-  carries on each leave this device asked for, claiming no foreground
-  (`LeaverBackstop` → `resume_leave_driven` with `foreground: false`). That
+  send. It seals and sends no location. Then, under the same consent read, an
+  Android wake carries on each leave this device asked for, claiming no
+  foreground; on iOS a burst does (`LeaverBackstop` → `resume_leave_driven`
+  with `foreground: false`). That
   carry-on makes the leave's next step, an admin's hand-over or step-down
   included, and ends a leave past its bound, only while permitted to send and
   not ended. Not permitted, it sends again at most what a relay was already
@@ -2086,9 +2087,11 @@ caller was permitted to send and nothing has ended that since**:
   so a post-logout wake cannot resurrect (or freshly create) a decryptable DB.
 
 **iOS: a location relaunch resumes the user's own sharing (owner-directed
-2026-11-26, OD-R1/OD-R3).** The wake handlers above stay receive-only:
+2026-11-26, OD-R1/OD-R3).** The wake handlers above share no location:
 `HavenSLCHandler`, `HavenBGTaskHandler`, `catchup_service.dart` and
-`ios_background_catchup.dart` have no publish call site. What changed is the
+`ios_background_catchup.dart` seal and publish none. The sweep they start may
+send a change of a circle, under the permission it is handed, as said above.
+What changed is the
 process iOS launches into the background that then receives a location event
 (owner decision 2026-11-28, D4: any location event) — a significant change,
 including the fix iOS delivers at once whenever significant-change monitoring
@@ -2356,7 +2359,7 @@ every other.
 
 Per-wake relay connections here are short-lived (one sweep, then shutdown) —
 this is the **no-foreground-service** background path (OS wakes that receive,
-carry a leave on, and make a commit only where permitted to send),
+on Android carry a leave on, and make a commit only where permitted to send),
 distinct from the live-sync engine's *standing* connection. That engine (the M6
 live-sync engine, LIVE by default since M11) keeps its socket up in the
 **foreground** and nowhere else. On **iOS** with background sharing on it no
@@ -2761,8 +2764,9 @@ epoch moved, stably, to the front.
   cut with same-second junk. The commit is then taken in alone, as above.
 - A pair at a future epoch cannot be classified before that epoch arrives. MDK
   retries such deferred rows in insertion order.
-- On the foreground's full planes, this device's own auto-commit for the
-  proposal can fall due before the commit is taken in. Convergence settles
+- In a hold that may send — the foreground's, or a background one permitted
+  to — this device's own auto-commit for the proposal
+  can fall due before the commit is taken in. Convergence settles
   the rivals, as it does for real-time arrivals.
 
 #### Publish resolution: what the engine replays, and what Haven owes it
@@ -4101,8 +4105,8 @@ threat model is honest:
   iOS with background sharing off, or either platform once the OS suspends or
   freezes the process — background delivery falls back to the short OS-wake
   sweeps described under "Scheduled background wakes (M7)" (which receive,
-  carry a leave on and make a commit only where permitted to send), which
-  connect briefly and shut down. On iOS with background sharing
+  on Android carry a leave on, and make a commit only where permitted to send),
+  which connect briefly and shut down. On iOS with background sharing
   **on**, delivery between bursts is the next burst, and those OS-wake sweeps
   take over only once the OS suspends the process. One case in that enumeration
   is NOT an OS-discretionary wake and is called out because it is materially
@@ -4145,8 +4149,9 @@ threat model is honest:
   caller was permitted to send and nothing has ended that since; otherwise a
   burst or the foreground service's cycle only finishes what was begun (a
   recorded commit sent again, unless the token has ended, or confirmed on a
-  stored acknowledgement). Every
-  background plane, the OS wake included, carries a leave on (see "Scheduled
+  stored acknowledgement). An
+  iOS burst, the foreground service's cycle and the Android OS wake each carry a
+  leave on (see "Scheduled
   background wakes (M7)"); a resubscribe re-issues REQs and publishes nothing.
   The engine pool's client never holds your private
   Nostr signing key — the inbox socket's holds it only inside `Nip42Signer`,
@@ -4664,9 +4669,9 @@ Twelve residuals, none of them optional:
       the pause's teardown, and the session then stands until the next
       burst's teardown. Where it is `inactive`, no pause runs: the session
       holds as in the next case, the heal timer ticks beside it, and the
-      KeyPackage and relay-list ticks, gated at arming only, fire but claim no
-      foreground: the first asks no relay, the second only where permitted to
-      send.
+      KeyPackage and relay-list ticks, gated at arming only, fire, and contact
+      their relays only if their caller claims the foreground or, for the
+      relay-list one, is permitted to send.
     - Mounted under `inactive` (neither the Android nor the iOS embedder
       sends `hidden`, so no binding rests on it at a mount there): the mount
       starts a session — unclaimed, staging nothing, arming no drive timer
