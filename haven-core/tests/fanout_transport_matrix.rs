@@ -22,7 +22,8 @@ use cgka_traits::transport_adapter::{
 };
 use cgka_traits::{GroupId, MemberId, MessageId, Timestamp};
 use futures::StreamExt as _;
-use haven_core::nostr::mls::StorageConfig;
+use haven_core::circle::{CircleStorage, CIRCLES_DB_FILENAME};
+use haven_core::nostr::mls::{CommitNotes, StorageConfig};
 use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::runtime_transport::{runtime_transport, DriveMode, RuntimeTransport};
@@ -36,6 +37,7 @@ use nostr::prelude::{Event, EventBuilder, EventId, Filter, FinalizeEvent as _, K
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
 use nostr_sdk::prelude::{Client, ReqTarget};
+use tempfile::TempDir;
 
 /// A relay change whose one relay took the commit and never answered, then
 /// answers every later send of it with `text`: it stays the pending commit,
@@ -109,19 +111,24 @@ fn json(event: &Event) -> serde_json::Value {
 }
 
 /// The transport a session's runtime sends through, open for a full hold, on
-/// a store of its own.
-fn transport() -> RuntimeTransport {
+/// a store of its own and over the notes of a circle store that holds no
+/// circle, so none is one the user left. The directory is the notes' own.
+fn transport() -> (RuntimeTransport, TempDir) {
     let store = StorageConfig::in_memory_storage().expect("a store");
+    let dir = tempfile::tempdir().expect("a directory");
+    let notes = CircleStorage::new(&dir.path().join(CIRCLES_DB_FILENAME), None)
+        .expect("the circle store opens");
     let clocks = MemberClocks::held();
     let transport = runtime_transport(
         Client::default(),
         store,
+        Arc::new(notes) as Arc<dyn CommitNotes>,
         Arc::clone(&clocks) as Arc<dyn WallClock>,
         clocks as Arc<dyn MonotonicClock>,
         Arc::default(),
     );
     transport.gate.set(DriveMode::Full);
-    transport
+    (transport, dir)
 }
 
 /// `payload` handed to the transport for `relay` as the frozen message `id`.
@@ -157,7 +164,7 @@ async fn hand_over(
 /// none; the genuine `event` it was made of is then taken, so the refusal was
 /// the payload's.
 async fn assert_never_handed_over(event: &Event, payload: Vec<u8>) {
-    let (relay, transport) = (ScriptedRelay::start(), transport());
+    let (relay, (transport, _notes_dir)) = (ScriptedRelay::start(), transport());
     let refused = hand_over(&transport, &relay, event.id, payload)
         .await
         .expect_err("it is refused");
