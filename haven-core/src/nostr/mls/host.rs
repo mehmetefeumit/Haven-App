@@ -217,6 +217,9 @@ pub enum NotMade {
     /// A location is sealed through [`Receive::sealing`], never sent as an
     /// intent.
     Location,
+    /// The user left the circle, or the rows could not say
+    /// ([`Receive::left`]).
+    Left,
 }
 
 /// The [`UnsentRemoval`] of a circle whose live epoch is `epoch`.
@@ -1330,6 +1333,24 @@ impl<'a> Receive<'a> {
 }
 
 impl Receive<'_> {
+    /// Whether the user's leave of `group` has ended and only its MLS state
+    /// is kept, for a held invitation; rows that cannot say count as yes.
+    /// Nothing is made for such a circle here, or sent for it by the
+    /// transport, and what MDK stores for it waits for the forget (tracker
+    /// T-LEAVE-FANOUT).
+    pub(crate) fn left(&self, group: &GroupId) -> bool {
+        self.host.notes.left(group)
+    }
+
+    /// The live circles a drive advances: every one but those left
+    /// ([`Self::left`]). `None` when either cannot be listed.
+    pub(crate) fn driven_group_ids(&self) -> Option<Vec<GroupId>> {
+        let left = self.host.notes.left_groups()?;
+        let mut live = self.live_group_ids().ok()?;
+        live.retain(|group| !left.contains(group));
+        Some(live)
+    }
+
     fn touch(&mut self, group: Option<&GroupId>) {
         match group {
             Some(group) => {
@@ -1364,13 +1385,17 @@ impl Receive<'_> {
     /// # Errors
     ///
     /// [`NotMade::RemovalUnsent`]: the circle owes an [`UnsentRemoval`], and
-    /// what it holds stays held. Otherwise, as [`Self::ingest_delivery`].
+    /// what it holds stays held. [`NotMade::Left`]: the circle was left.
+    /// Otherwise, as [`Self::ingest_delivery`].
     pub(super) async fn advance(
         &mut self,
         group: &GroupId,
         yield_requested: impl Future<Output = ()> + Send + 'static,
     ) -> Result<AccountResult<AccountDeviceEffects>, NotMade> {
         self.touch(Some(group));
+        if self.left(group) {
+            return Err(NotMade::Left);
+        }
         if owed_removal(&*self.rt, &self.host.store, group).map_or(true, |owed| owed.is_some()) {
             return Err(NotMade::RemovalUnsent);
         }
@@ -1602,6 +1627,14 @@ impl Receive<'_> {
             .collect();
         let (mut asks, mut later) = (Vec::new(), false);
         for group in groups {
+            match self.host.notes.left_groups() {
+                Some(left) if !left.contains(&group) => {}
+                Some(_) => continue,
+                None => {
+                    later = true;
+                    continue;
+                }
+            }
             let unsent = match owed_removal(&*self.rt, &self.host.store, &group) {
                 Ok(Some(unsent)) => unsent,
                 Ok(None) => continue,
@@ -1725,11 +1758,14 @@ impl<'a> std::ops::DerefMut for Drive<'a> {
 }
 
 impl Drive<'_> {
-    /// Refuses an intent for a circle that owes an [`UnsentRemoval`], unless
-    /// it is that removal asked again.
+    /// Refuses an intent for a circle the user left, and for one that owes an
+    /// [`UnsentRemoval`], unless it is that removal asked again.
     fn admits(&self, intent: &SendIntent) -> Result<(), NotMade> {
         if matches!(intent, SendIntent::AppMessage { .. }) {
             return Err(NotMade::Location);
+        }
+        if self.0.left(intent_group(intent)) {
+            return Err(NotMade::Left);
         }
         match owed_removal(&*self.0.rt, &self.0.host.store, intent_group(intent)) {
             Ok(None) => Ok(()),
@@ -4309,6 +4345,86 @@ pub mod tests {
         }
     }
 
+    /// A hold advances no circle the user left, makes no change for it and
+    /// asks again no removal it owes; a circle of which the notes cannot say
+    /// reads as left, and another is advanced as ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_makes_nothing_for_a_left_circle() {
+        let notes = Arc::new(UnreadTargets::default());
+        let beside = Beside {
+            notes: notes.clone(),
+            ..Beside::default()
+        };
+        let alice = Party::open_beside(Clocks::default(), beside);
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let other = found_at(&alice, [0x5e; 32], &[&relay], vec![]).await;
+        let sent = relay.offers();
+        let update = |group: &GroupId| SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        };
+
+        notes.left.lock().expect("the list").push(group.clone());
+        let mut drive = alice.host.drive().await.expect("a hold");
+        assert!(drive
+            .driven_group_ids()
+            .is_some_and(|driven| driven == [other.clone()]));
+        assert_eq!(
+            drive.advance(&group, std::future::pending()).await.err(),
+            Some(NotMade::Left)
+        );
+        assert_eq!(drive.send(update(&group)).await.err(), Some(NotMade::Left));
+        assert_eq!(
+            drive.send_host_change(update(&group)).await.err(),
+            Some(NotMade::Left)
+        );
+        assert!(drive
+            .advance(&other, std::future::pending())
+            .await
+            .is_ok_and(|advanced| advanced.is_ok()));
+        let epoch = drive.group_record(&group).expect("the circle").epoch;
+        alice
+            .host
+            .store()
+            .put_own_commit_intent(&OwnCommitIntent {
+                commit_id: MessageId::new(unique_id().to_vec()),
+                group_id: group.clone(),
+                source_epoch: epoch,
+                intent: SendIntent::RemoveMembers {
+                    group_id: group.clone(),
+                    members: vec![MemberId::new(unique_id().to_vec())],
+                },
+                baseline: OwnCommitBaseline::None,
+                reinvite: None,
+                reissue_attempts: 0,
+                created_at_ms: 0,
+            })
+            .expect("the intent is written");
+        assert!(
+            matches!(drive.unsent_removal(&group), Ok(Some(_))),
+            "premise: it owes a removal"
+        );
+        let asks = |drive: &Drive<'_>| {
+            drive
+                .removals_to_ask()
+                .map(|(asks, later)| (asks.len(), later))
+                .ok()
+        };
+        assert_eq!(asks(&drive), Some((0, false)));
+        notes.left.lock().expect("the list").clear();
+        assert_eq!(asks(&drive), Some((1, false)), "premise: one is asked");
+
+        notes.unread.store(true, Ordering::Release);
+        assert!(drive.driven_group_ids().is_none());
+        assert_eq!(asks(&drive), Some((0, true)), "a removal was given up");
+        assert_eq!(
+            drive.advance(&other, std::future::pending()).await.err(),
+            Some(NotMade::Left)
+        );
+        drop(drive);
+        assert_eq!(relay.offers(), sent, "something was sent");
+    }
+
     /// A location is sealed through the receive hold, never sent as an intent.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_drive_sends_no_location() {
@@ -4552,8 +4668,8 @@ pub mod tests {
         assert!(view.removal_unsent);
     }
 
-    /// Notes kept in memory, whose removals set aside cannot be read while
-    /// `unread` is set, and which keep no acknowledgement while `unwritten`
+    /// Notes kept in memory, whose removals set aside and left circles
+    /// cannot be read while `unread` is set, and which keep no acknowledgement while `unwritten`
     /// is, and no removal set aside while `unkept` is.
     #[derive(Default)]
     pub struct UnreadTargets {
@@ -4561,9 +4677,17 @@ pub mod tests {
         unread: AtomicBool,
         unwritten: AtomicBool,
         pub unkept: AtomicBool,
+        left: std::sync::Mutex<Vec<GroupId>>,
     }
 
     impl CommitNotes for UnreadTargets {
+        fn left_groups(&self) -> Option<Vec<GroupId>> {
+            (!self.unread.load(Ordering::Acquire)).then(|| {
+                let left = self.left.lock();
+                left.unwrap_or_else(PoisonError::into_inner).clone()
+            })
+        }
+
         fn set_removes_nobody(&self, group: &GroupId, known: bool) -> bool {
             self.notes.set_removes_nobody(group, known)
         }

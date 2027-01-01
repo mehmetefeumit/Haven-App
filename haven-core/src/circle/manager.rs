@@ -1412,12 +1412,18 @@ impl CircleManager {
         }
     }
 
-    /// Whether MDK still has a relay to send a circle's change to.
+    /// Whether MDK still has a relay to send a circle's change to; one of a
+    /// circle left is sent to none.
     fn owes_a_change(&self) -> bool {
         use cgka_traits::storage::OutboundFanoutStorage as _;
         let records = self.host.store().list_outbound_fanouts();
         let mut records = records.unwrap_or_default().into_iter();
-        records.any(|record| !record.outstanding_target_indexes().is_empty())
+        records.any(|record| {
+            !record.outstanding_target_indexes().is_empty()
+                && !record
+                    .group_id()
+                    .is_some_and(|group| self.host.notes().left(group))
+        })
     }
 
     /// Whether MDK still has an inbox relay to send an invitation to: of what
@@ -15048,12 +15054,13 @@ mod receive_tests {
     /// A sole admin's hand-over MDK queued, the circle still settling, is
     /// asked of the relays past the leave's bound, and the hold that asked
     /// ends the leave whether they refuse it or never answer, and its state is
-    /// forgotten. One they refused is never sent afterwards, by a group whose
-    /// forget waits for a held invitation either.
+    /// forgotten. Nothing of it is sent afterwards, by a group whose forget
+    /// waits for a held invitation either.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_hand_over_no_relay_takes_ends_the_leave_past_its_bound() {
         use crate::relay::fanout::LEAVE_BOUND_MS;
-        for (answers, forget_waits) in [(true, false), (true, true), (false, false)] {
+        for (answers, forget_waits) in [(true, false), (true, true), (false, false), (false, true)]
+        {
             let arm = format!("answers {answers}, forget waits {forget_waits}");
             let (alice, bob, relay, group) = pair().await;
             if forget_waits {
@@ -15107,6 +15114,267 @@ mod receive_tests {
                 driven(&alice, NOW_MS + 2 * LEAVE_BOUND_MS).await;
             }
             assert_eq!(relay.offers(), offered, "{arm}: sent after it ended");
+        }
+    }
+
+    /// The rows MDK keeps of what it makes for `group`: its epoch, the events
+    /// under way, the relays each is still owed to, and the changes queued.
+    fn made_for(
+        manager: &CircleManager,
+        group: &GroupId,
+    ) -> (EpochId, Vec<(MessageId, usize)>, Vec<MessageId>) {
+        use cgka_traits::storage::{OutboundFanoutStorage as _, OutboundIntentStorage as _};
+        let store = manager.host().store();
+        let rows = store
+            .list_outbound_fanouts_for_group(group)
+            .expect("the records");
+        let queued = store
+            .list_queued_outbound_intents(group)
+            .expect("the queue");
+        (
+            store.get_group(group).expect("the record").epoch,
+            rows.iter()
+                .map(|row| {
+                    (
+                        row.message_id().clone(),
+                        row.outstanding_target_indexes().len(),
+                    )
+                })
+                .collect(),
+            queued.into_iter().map(|queued| queued.id).collect(),
+        )
+    }
+
+    /// An hour on, and past every wait of the engine's.
+    fn an_hour_on(alice: &Device, hours: &mut u64) {
+        *hours += 1;
+        alice.to(SystemWallClock.now().0 + *hours * 3_600);
+        alice.window.advance_ms(60_000);
+    }
+
+    /// Alice, who left `group` and keeps it for a held invitation, through a
+    /// drive of every kind and then in a new process, whose first hold
+    /// advances it: nothing is made for it, `relay`, its own, is sent
+    /// nothing, and no drive reads as failed or as owing it anything.
+    async fn stays_inert(mut alice: Device, relay: &ScriptedRelay, group: &GroupId) -> Device {
+        assert!(live(&alice.manager).await.contains(group), "premise: kept");
+        let (offered, made) = (relay.offers(), made_for(&alice.manager, group));
+        let mut hours = 0;
+        for new_process in [false, true] {
+            if new_process {
+                alice = restarted(alice);
+            }
+            an_hour_on(&alice, &mut hours);
+            let mut d = alice.manager.host().drive().await.expect("a hold");
+            assert!(advanced(&alice, &mut d, group).await.is_none(), "advanced");
+            drop(d);
+            for plane in Maintaining::ALL {
+                an_hour_on(&alice, &mut hours);
+                let manager = Arc::new(alice.manager);
+                plane.runs(&manager).await;
+                alice.manager = Arc::into_inner(manager).expect("the plane has ended");
+                let arm = format!("{plane:?}, new process {new_process}");
+                assert_eq!(relay.offers(), offered, "{arm}: sent");
+                assert!(made_for(&alice.manager, group) == made, "{arm}: made");
+            }
+            an_hour_on(&alice, &mut hours);
+            let drive = alice
+                .manager
+                .drive_foreground(NOW_MS)
+                .await
+                .expect("driven");
+            assert!(!drive.resumed.errored, "a drive failed");
+            assert_eq!(drive.resumed.retry_after_ms, None, "a drive is owed");
+            assert!(drive.reinvited.is_empty(), "invited again");
+            assert_eq!(relay.offers(), offered, "sent");
+            assert!(made_for(&alice.manager, group) == made, "made");
+        }
+        alice
+    }
+
+    /// Alice's leave of `group`, pressed already, past its bound until it has
+    /// ended.
+    async fn ends_past_its_bound(alice: &Device, group: &GroupId) {
+        use crate::relay::fanout::LEAVE_BOUND_MS;
+        for _ in 0..=MAX_CONVERGENCE_RETICKS {
+            let _ = alice
+                .manager
+                .resume_leave_driven(group, NOW_MS + LEAVE_BOUND_MS, DriveHold::Foreground)
+                .await;
+            if gone(&alice.manager, group) {
+                return;
+            }
+            alice.window.advance_ms(60_000);
+        }
+        panic!("premise: the leave ended");
+    }
+
+    /// A self-update MDK owes `group`, due now.
+    async fn owe_self_update(device: &Device, group: &GroupId) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        let manager = &device.manager;
+        let mut rx = manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let _id = rx
+            .local(Some(group), |rt| rt.schedule_manual_self_update(group))
+            .unwrap_or_else(|_| panic!("scheduled"));
+        drop(rx);
+        let store = manager.host().store();
+        for mut owed in store
+            .list_maintenance_obligations_for_group(group)
+            .expect("listed")
+        {
+            owed.phase = cgka_traits::maintenance::MaintenancePhase::Jitter;
+            owed.not_before = Some(Timestamp(0));
+            store.put_maintenance_obligation(&owed).expect("planted");
+        }
+        manager.host().mark_caught_up(group);
+    }
+
+    /// Once a leave has ended nothing is made or sent for the circle, though
+    /// its state is kept for a held invitation and owes what an admin's
+    /// device makes by itself: a departed member's eviction, a self-update
+    /// and an invitation made again. Its state is forgotten when the wait
+    /// ends: the invitation answered, or, in a new process, the key package
+    /// it was made for replaced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_made_or_sent_for_a_left_circle_kept_for_a_held_invitation() {
+        use cgka_traits::storage::{
+            OutboundIntentStorage as _, OwnCommitBaseline, OwnCommitIntent, ReinviteRetry,
+        };
+        for answered in [true, false] {
+            let (alice, bob, carol, dave) = (device(), device(), device(), device());
+            let relay = ScriptedRelay::start();
+            let (group, welcomes) = invited(&alice, &relay, &[&bob, &carol]).await;
+            let _circle = joins(&bob, &welcomes[0]).await;
+            let _circle = joins(&carol, &welcomes[1]).await;
+            let invitation = another_invitation(&bob, &alice).await;
+            handed(&alice, &invitation).await;
+            let asked = carol.manager.leave_circle_driven(&group, NOW_MS).await;
+            assert_eq!(asked.expect("asked").status, LeaveStatus::Proposed);
+            let request = messages(&relay).pop().expect("her request");
+            let _handed = takes_in(&alice, &group, &request).await;
+            relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+            let _asked = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+            ends_past_its_bound(&alice, &group).await;
+
+            assert!(
+                matches!(
+                    pending_proposal_in_window(alice.manager.host().store(), &group),
+                    Ok(true)
+                ),
+                "premise: the eviction is owed"
+            );
+            owe_self_update(&alice, &group).await;
+            let store = alice.manager.host().store();
+            let epoch = store.get_group(&group).expect("the record").epoch;
+            store
+                .put_own_commit_intent(&OwnCommitIntent {
+                    commit_id: MessageId::new(vec![0x71; 32]),
+                    group_id: group.clone(),
+                    source_epoch: epoch,
+                    intent: SendIntent::Invite {
+                        group_id: group.clone(),
+                        key_packages: vec![package_of(&dave).await],
+                        initial_admins: Vec::new(),
+                    },
+                    baseline: OwnCommitBaseline::None,
+                    reinvite: Some(ReinviteRetry::default()),
+                    reissue_attempts: 0,
+                    created_at_ms: 0,
+                })
+                .expect("owed");
+            relay.on_publish(|_| Verdict::Keep);
+
+            let alice = stays_inert(alice, &relay, &group).await;
+
+            let offered = relay.offers();
+            if answered {
+                handed(&alice, &invitation).await;
+                alice
+                    .manager
+                    .decline_invitation(&invitation.id)
+                    .await
+                    .expect("declined");
+            } else {
+                alice.manager.note_key_package_replaced(false);
+                driven(&alice, NOW_MS).await;
+            }
+            assert!(!live(&alice.manager).await.contains(&group), "kept");
+            assert!(alice
+                .manager
+                .storage
+                .left_groups()
+                .expect("read")
+                .is_empty());
+            assert_eq!(relay.offers(), offered, "sent at its forget");
+        }
+    }
+
+    /// A commit no relay answered before the leave ended — the hand-over
+    /// MDK queued, or a self-update made ahead of it — stays where it is and
+    /// is offered to no relay again, the answer that comes late confirms
+    /// nothing, and the account's other circle goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_under_way_when_a_leave_ends_is_offered_to_no_relay_again() {
+        for self_update in [false, true] {
+            let arm = format!("self-update {self_update}");
+            let (alice, bob, relay, group) = pair().await;
+            handed(&alice, &another_invitation(&bob, &alice).await).await;
+            let other_relay = ScriptedRelay::start();
+            let other = {
+                let routing = [0x5e; 32];
+                let members = vec![package_of(&bob).await];
+                let request = circle_request_at(routing, &[endpoint(&other_relay)], members);
+                let mut d = alice.manager.host().drive().await.expect("a hold");
+                let (other, _unread) = d
+                    .create_group(request)
+                    .await
+                    .unwrap_or_else(|_| panic!("the circle is created"));
+                row(&alice.manager, &other, routing);
+                crate::relay::fanout::reroute(&**d, alice.manager.host(), &[], &other);
+                drop(d);
+                other
+            };
+            let (answer, told) = tokio::sync::watch::channel(false);
+            let late = move |_: &Event| Verdict::HoldThen(told.clone(), Box::new(Verdict::Keep));
+            if self_update {
+                owe_self_update(&alice, &group).await;
+                relay.on_publish(late);
+                driven(&alice, NOW_MS).await;
+                alice.manager.leave_circle_driven(&group, NOW_MS).await
+            } else {
+                settles_a_commit_of(&alice, &bob, &relay, &group).await;
+                let asked = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+                relay.on_publish(late);
+                asked
+            }
+            .expect("asked");
+            ends_past_its_bound(&alice, &group).await;
+            let (_epoch, under_way, queued) = made_for(&alice.manager, &group);
+            assert!(
+                under_way.iter().any(|(_, owed)| *owed > 0),
+                "premise: {arm}: no answer yet"
+            );
+            assert!(
+                self_update || !queued.is_empty(),
+                "the change it was made from left MDK's queue"
+            );
+            answer.send_replace(true);
+
+            let alice = stays_inert(alice, &relay, &group).await;
+
+            let handed = alice
+                .manager
+                .admin_handoff_driven(&other, &bob.keys.public_key())
+                .await
+                .expect("handed");
+            assert!(matches!(handed.status, EvolutionStatus::Confirmed), "{arm}");
+            alice.window.advance_ms(60_000);
+            assert!(shares(&alice, &other).await, "{arm}");
         }
     }
 

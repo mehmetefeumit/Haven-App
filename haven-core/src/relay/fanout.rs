@@ -2291,20 +2291,8 @@ impl Publishing<'_> {
     ///
     /// # Errors
     ///
-    /// The failure of the rows or of the queue: the leave stands, and the
-    /// next call ends it.
+    /// The rows' failure: the leave stands, and the next call ends it.
     pub(crate) fn end_here(&self, group: &GroupId) -> Result<LeaveOutcome, CircleError> {
-        // A group whose forget waits stays live: a change MDK keeps queued
-        // for it, as one every relay refused, would be made and sent yet.
-        let store = self.host.store();
-        store
-            .list_queued_outbound_intents(group)
-            .and_then(|queue| {
-                queue
-                    .iter()
-                    .try_for_each(|queued| store.delete_queued_outbound_intent(&queued.id))
-            })
-            .map_err(|_| CircleError::Mls("queue".to_owned()))?;
         self.circles
             .end_leave(group)
             .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?;
@@ -2536,7 +2524,8 @@ impl Publishing<'_> {
 
     // ── The drive ────────────────────────────────────────────────────────────
 
-    /// The drive over every circle, in the hold its caller took.
+    /// The drive over every circle but those left, in the hold its caller
+    /// took.
     ///
     /// Each circle MDK has something due for — a stored fanout whose relay
     /// is due, an advance the receive side owes it, a leave owed another
@@ -2565,7 +2554,7 @@ impl Publishing<'_> {
         self.begin(d, &mut pass);
         let gate = self.host.gate();
         let mut owed = self.state.take_owed_advance();
-        let circles = d.live_group_ids().unwrap_or_else(|_| {
+        let circles = d.driven_group_ids().unwrap_or_else(|| {
             // Owed to the next hold, which reads them again.
             self.state.owe_advance(&owed);
             pass.errored = true;
@@ -2880,7 +2869,8 @@ impl Publishing<'_> {
     /// looked up for the invitees no longer on the roster, with the hold
     /// released while the relays are asked, and MDK queues the invite again;
     /// the circle's advance in the same call stages it. A circle whose
-    /// routing collides is left owing (tracker T-REINVITE-DRIVER).
+    /// routing collides is left owing (tracker T-REINVITE-DRIVER), and one the
+    /// user left is asked nothing for.
     ///
     /// # Errors
     ///
@@ -2903,7 +2893,9 @@ impl Publishing<'_> {
                 .local(None, |rt| rt.pending_reinvites())
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|record| !self.collided_now(&**d, &record.group_id))
+                .filter(|record| {
+                    !d.left(&record.group_id) && !self.collided_now(&**d, &record.group_id)
+                })
                 .collect();
             drop(d);
             owed

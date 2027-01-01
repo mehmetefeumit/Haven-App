@@ -491,10 +491,10 @@ pub fn groups_owing_service(ingest: &AccountIngestEffects) -> Vec<GroupId> {
 /// days — and is owed nothing until a new epoch re-arms it: one
 /// undecryptable envelope anyone with the public tag can publish must not
 /// make every claim point re-advance the circle for a month. A runtime that
-/// cannot say reads as yes. A circle held for a removal it owes unsent is
-/// owed nothing: no advance is made for it ([`held_for_removal`]).
+/// cannot say reads as yes. A circle left, or held for a removal it owes
+/// unsent, is owed nothing: no advance is made for it ([`never_advanced`]).
 pub fn still_owes_advance(rx: &mut Receive<'_>, group: &GroupId) -> bool {
-    !held_for_removal(rx, group)
+    !never_advanced(rx, group)
         && (!matches!(rx.has_pending_convergence_inputs(group), Ok(false))
             || matches!(
                 rx.local(Some(group), |rt| rt.deferred_peel_cutoff_delay_ms(group)),
@@ -502,11 +502,11 @@ pub fn still_owes_advance(rx: &mut Receive<'_>, group: &GroupId) -> bool {
             ))
 }
 
-/// Whether the host refuses every advance of `group` for a removal it owes
-/// unsent ([`NotMade::RemovalUnsent`]), as it does when the store cannot
-/// say.
-fn held_for_removal(rx: &Receive<'_>, group: &GroupId) -> bool {
-    rx.unsent_removal(group).map_or(true, |owed| owed.is_some())
+/// Whether the host refuses every advance of `group`: the user left it
+/// ([`NotMade::Left`]), or it owes a removal unsent
+/// ([`NotMade::RemovalUnsent`]), as it does when the store cannot say.
+fn never_advanced(rx: &Receive<'_>, group: &GroupId) -> bool {
+    rx.left(group) || rx.unsent_removal(group).map_or(true, |owed| owed.is_some())
 }
 
 /// Whether `group` is being left — MDK holds its leave request or a queued
@@ -579,14 +579,14 @@ fn peel_drain_due(rx: &mut Receive<'_>, group: &GroupId) -> bool {
 ///
 /// `prepare_convergence_cutoff_delay_ms` is a command, not a read: it may
 /// open or rebase the group's convergence pass, exactly as MDK's own host
-/// scheduler uses it. A circle held for a removal it owes unsent is woken
-/// for nothing ([`held_for_removal`]).
+/// scheduler uses it. A circle left, or held for a removal unsent, is woken
+/// for nothing ([`never_advanced`]).
 pub fn receive_retick_after(
     rx: &mut Receive<'_>,
     group: &GroupId,
     commits: bool,
 ) -> Option<std::time::Duration> {
-    if held_for_removal(rx, group) {
+    if never_advanced(rx, group) {
         return None;
     }
     let after = rx.local(Some(group), |rt| {

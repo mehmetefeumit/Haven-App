@@ -64,6 +64,7 @@ use super::manager::{
 };
 use super::send_pool::SendPool;
 use super::url_norm::may_dial;
+use crate::nostr::mls::CommitNotes;
 
 // ── What a hold may send ─────────────────────────────────────────────────────
 
@@ -1441,6 +1442,7 @@ pub struct HavenAdapter {
     relay: Arc<OneRelay>,
     gate: Arc<PublishGate>,
     rows: Arc<dyn FanoutRows>,
+    notes: Arc<dyn CommitNotes>,
     change: Budget,
     location: Budget,
 }
@@ -1464,7 +1466,8 @@ impl HavenAdapter {
         (event.kind == kind).then_some(event)
     }
 
-    /// Why the hold or the clock keeps `event` from being sent at all.
+    /// Why a leave, the hold or the clock keeps `event` from being sent at
+    /// all.
     fn barred(
         &self,
         class: Class,
@@ -1474,6 +1477,16 @@ impl HavenAdapter {
         let mode = self.gate.mode();
         let full = mode == Some(DriveMode::Full);
         let id = &request.message.id;
+        // MDK's maintenance resumes a stored self-update, and what is stored
+        // beside it, of any circle it holds (tracker T-LEAVE-FANOUT).
+        if matches!(&request.target, TransportPublishTarget::Group { group_id, .. }
+            if self.notes.left(group_id))
+        {
+            return Some(match class {
+                Class::Location { .. } => Unsent::Declined,
+                _ => Unsent::Held,
+            });
+        }
         match class {
             // Its expiry is read by the send, once it holds the relay.
             Class::Location { .. } => mode.is_none().then_some(Unsent::Declined),
@@ -2190,6 +2203,7 @@ pub struct RuntimeTransport {
 ///
 /// The client is used as it is: no relay client is built here and none is
 /// given a signer. `store` is the host's handle on the session's store,
+/// `notes` what says which circles the user left,
 /// `wall` and `uptime` the session's own clocks — a location's expiration is
 /// judged on the wall that stamped it, a background window on the uptime —
 /// and `latch` the process's one [`SendsLatch`].
@@ -2197,16 +2211,18 @@ pub struct RuntimeTransport {
 pub fn runtime_transport(
     client: Client,
     store: SqliteAccountStorage,
+    notes: Arc<dyn CommitNotes>,
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
     latch: Arc<SendsLatch>,
 ) -> RuntimeTransport {
-    assemble(client, Arc::new(store), wall, uptime, latch)
+    assemble(client, Arc::new(store), notes, wall, uptime, latch)
 }
 
 fn assemble(
     client: Client,
     rows: Arc<dyn FanoutRows>,
+    notes: Arc<dyn CommitNotes>,
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
     latch: Arc<SendsLatch>,
@@ -2218,6 +2234,7 @@ fn assemble(
             relay: Arc::clone(&relay),
             gate: Arc::clone(&gate),
             rows,
+            notes,
             change: CHANGE_BUDGET,
             location: LOCATION_BUDGET,
         },
@@ -2392,6 +2409,7 @@ mod tests {
         } = assemble(
             client,
             Arc::clone(&rows) as Arc<dyn FanoutRows>,
+            Arc::new(crate::nostr::mls::InMemoryCommitNotes::default()),
             Arc::clone(&clock) as Arc<dyn WallClock>,
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
             Arc::clone(&latch),

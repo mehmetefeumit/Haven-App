@@ -1039,6 +1039,7 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
     let transport = runtime_transport(
         o.client,
         storage.clone(),
+        Arc::clone(&o.notes),
         Arc::clone(&o.wall),
         Arc::clone(&o.uptime),
         o.latch,

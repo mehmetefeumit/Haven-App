@@ -2296,9 +2296,9 @@ impl EngineProcessor {
         self.reconcile(directory).await;
     }
 
-    /// Advances each circle `rx` holds, one at a time, while the lifecycle
-    /// the pass began in stands, the hold is not cut short and `deadline_ms`
-    /// has not come, folding what each advance hands back into `owed`. With
+    /// Advances each circle `rx` holds but those left, one at a time, while
+    /// the lifecycle the pass began in stands, the hold is not cut short and
+    /// `deadline_ms` has not come, folding what each advance hands back into `owed`. With
     /// `retry_parked`, a pass MDK parked is tried again in its circle's
     /// advance, and one whose circle's turn does not come stays parked.
     /// Returns the circles advanced, and
@@ -2315,7 +2315,7 @@ impl EngineProcessor {
     ) -> (Vec<GroupId>, bool) {
         let host = self.host();
         let state = self.receive_state();
-        let groups = rx.live_group_ids().unwrap_or_default();
+        let groups = rx.driven_group_ids().unwrap_or_default();
         let mut advanced = Vec::with_capacity(groups.len());
         let mut cut = false;
         for group in groups {

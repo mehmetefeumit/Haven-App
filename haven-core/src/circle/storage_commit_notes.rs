@@ -953,6 +953,22 @@ impl CommitNotes for CircleStorage {
             .map(|circle| circle.is_some())
     }
 
+    fn left_groups(&self) -> Option<Vec<GroupId>> {
+        // One joined anew stays listed until the next forget lets go of it.
+        Self::left_groups(self)
+            .and_then(|listed| {
+                let mut left = Vec::with_capacity(listed.len());
+                for group in listed {
+                    if self.get_circle(&group)?.is_none() {
+                        left.push(group);
+                    }
+                }
+                Ok(left)
+            })
+            .inspect_err(|e| log::warn!("the left circles were not read: {}", e.code()))
+            .ok()
+    }
+
     fn keep_asked_change(
         &self,
         group_id: &GroupId,

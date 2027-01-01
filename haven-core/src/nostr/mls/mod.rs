@@ -61,6 +61,8 @@ pub use changes::{
     send_location_read, unmade_removal_members, ChangeError, Folded, LocationHeld, Made,
 };
 #[cfg(test)]
+pub(crate) use commit_notes::InMemoryCommitNotes;
+#[cfg(test)]
 pub(crate) use commit_notes::{
     a_notice_drops_only_what_it_read, asked_changes_and_oversized_welcomes_are_kept_per_circle,
 };

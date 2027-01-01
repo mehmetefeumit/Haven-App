@@ -459,6 +459,19 @@ pub trait CommitNotes: Send + Sync {
     /// nothing.
     fn circle_stands(&self, group_id: &GroupId) -> Option<bool>;
 
+    /// The groups this device left whose MLS state is still to be forgotten
+    /// and that no circle row names anew; `None` when that cannot be read.
+    /// A session with no circle store behind it leaves none.
+    fn left_groups(&self) -> Option<Vec<GroupId>> {
+        Some(Vec::new())
+    }
+
+    /// Whether `group` is one of [`Self::left_groups`]; notes that cannot
+    /// say count as yes.
+    fn left(&self, group: &GroupId) -> bool {
+        self.left_groups().is_none_or(|left| left.contains(group))
+    }
+
     /// Marks that the user's repair of the circle is being staged (`true`),
     /// or that the hold staging it has ended (`false`). Returns whether the
     /// write landed. A mark a process left standing tells the next open
@@ -525,7 +538,7 @@ pub struct AskedChange {
 /// does.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
-pub(super) struct InMemoryCommitNotes(Mutex<HashMap<GroupId, Kept>>);
+pub struct InMemoryCommitNotes(Mutex<HashMap<GroupId, Kept>>);
 
 /// The epoch and the commit, when named, that took a kept target out; `None`
 /// while it holds.

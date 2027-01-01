@@ -1506,8 +1506,8 @@ pub async fn run_catchup_in_foreground(
     out
 }
 
-/// Advances every circle the session holds in `drive`, one at a time,
-/// returning at the first circle the latch has cut the hold short at or
+/// Advances every circle the session holds in `drive` but those left, one at
+/// a time, returning at the first circle the latch has cut the hold short at or
 /// `past_bound` answers true at, and then runs the maintenance pass if the
 /// hold may still send in full and `may_maintain` answers true in it
 /// ([`CircleManager::may_run_maintenance`]); what the hold drained is
@@ -1529,7 +1529,7 @@ async fn drive_circles(
     if host.gate().mode() == Some(DriveMode::Full) {
         state.seed_stall_from_retained(&mut drive);
     }
-    let groups = drive.live_group_ids().unwrap_or_default();
+    let groups = drive.driven_group_ids().unwrap_or_default();
     for group in &groups {
         if host.gate().cut_short() {
             break;
@@ -1548,7 +1548,7 @@ async fn drive_circles(
             }
             Ok(Err(_)) => out.drive_errored = true,
             // Held for a removal it owes unsent: what it holds stays held.
-            Err(NotMade::RemovalUnsent | NotMade::Location) => {}
+            Err(NotMade::RemovalUnsent | NotMade::Location | NotMade::Left) => {}
         }
     }
     if !host.gate().cut_short() && host.gate().mode() == Some(DriveMode::Full) {

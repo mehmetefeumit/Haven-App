@@ -654,6 +654,7 @@ mod tests {
         let transport = runtime_transport(
             client(),
             StorageConfig::in_memory_storage().expect("a store"),
+            Arc::new(crate::nostr::mls::InMemoryCommitNotes::default()),
             Arc::new(SystemWallClock),
             Arc::new(marmot_session::SystemMonotonicClock::default()),
             Arc::default(),

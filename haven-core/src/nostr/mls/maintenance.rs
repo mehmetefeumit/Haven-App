@@ -363,12 +363,15 @@ impl SessionHost {
     }
 
     /// Of `groups`, those a pass authors no self-update for: not caught up in
-    /// this session, or held behind a stall.
+    /// this session, held behind a stall, or left ([`Receive::left`]).
     fn held(&self, state: &ReceiveState, groups: &[GroupId]) -> Vec<GroupId> {
+        let Some(left) = self.notes().left_groups() else {
+            return groups.to_vec();
+        };
         let caught_up = locked(&self.marks().caught_up);
         let mut held: Vec<GroupId> = groups
             .iter()
-            .filter(|group| !caught_up.contains(*group))
+            .filter(|group| left.contains(group) || !caught_up.contains(*group))
             .cloned()
             .collect();
         drop(caught_up);
