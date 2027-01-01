@@ -969,13 +969,28 @@ stands is read as "it does". A sole admin hands the circle over first, and an
 admin steps down; the leave is then a proposal, answered as proposed only once
 a relay took it, and proposed again at each later epoch. It ends on this device
 when the copy here is marked removed, at once when this device is alone in the
-circle or the circle is over, and otherwise a day after the press (or when a
-clock set back leaves the press more than a day ahead of it): at the first hold
-past that bound that may send and has offered the leave's step to every
-relay it is still owed to, whatever they answer. The day alone never ends it,
-and it never ends while the circle is still settling. Of an accept and a leave
-of one circle the later choice wins. A first request made in a hold that may
-not send, other than the press itself, is answered "foreground only".
+circle or the circle is over, and otherwise once a day has passed since the
+press (or when a clock set back leaves the press more than a day ahead of it):
+at the first hold past that bound that may send, once the leave's request was
+proposed, a commit it waits behind is pending, or a commit made in that hold was
+undone because no relay will take it. Each relay still owed a send is asked
+first, and no answer is waited for. A leave asked while another admin was left,
+and whose device has since become the circle's last admin, has no step to send
+and ends at the bound. The day alone never ends it: where MDK has made no step,
+as while the circle settles, the leave stands for the next hold. Of an accept
+and a leave of one circle the later choice wins. A first request made in a hold
+that may not send, other than the press itself, is answered "foreground only".
+
+Three limits. While the engine can stage no step at any hold, as when its store
+refuses the write, the leave stays pending past its bound, with nothing of the
+circle shared, and ends at the first hold that makes the step. Undecryptable
+events served under the circle's public routing id can use up a hold's time
+before the step is made, and the leave then waits for a later hold, with nothing
+shared meanwhile; the engine keeps at most 8192 of them for a circle
+(`MAX_PEEL_DEFERRED_ROWS_PER_GROUP`) and tries each once for each set of keys
+the circle's members bring about. A change queued ahead of the leave that no
+relay will take counts as the leave's try, so the leave can end without its own
+hand-over or step-down having been offered.
 
 Its end forgets the circle's MLS group (`forget_group_local`): state, epoch
 secrets, records and keys. Three things keep a group unforgotten, asked about
@@ -984,7 +999,10 @@ circle, whose tombstone the forget would delete; a group the engine cannot
 read; and an invitation from a member of its last roster held unanswered.
 Invitations held before a restart count until as many are held again, or a
 replaced key package ends the wait for them. Until then the old epochs' keys
-stay on the device, and nothing of the circle is followed, received or sent.
+stay on the device, nothing of the circle is followed or received, no location
+of it is sent, and no change still queued for it is made; only what the leave
+itself had under way — its own step, or a commit a relay may already hold — may
+yet be offered to the circle's relays.
 The first receive plane of each session also forgets every group held at its
 open that no circle row names and no consented join is owed for — except one
 whose Welcome a relay was asked to take, which is given its row.
@@ -1004,6 +1022,11 @@ Proof: `a_leave_holds_every_seal_and_ends_only_at_its_bound`,
 `admins_are_handed_over_and_the_last_is_never_demoted` (`relay/fanout.rs`);
 `a_leave_past_its_bound_ends_only_after_a_last_try_at_every_relay`,
 `a_leave_past_its_bound_waits_for_a_circle_still_settling`,
+`an_admins_leave_past_its_bound_waits_for_a_step_down_not_made`,
+`an_admins_leave_past_its_bound_waits_for_no_acknowledgement`,
+`a_queued_hand_over_no_relay_takes_ends_the_leave_past_its_bound`,
+`a_leave_past_its_bound_behind_a_queued_change_asks_and_ends`,
+`the_last_admins_blocked_leave_ends_at_its_bound`,
 `a_press_that_never_had_the_session_is_carried_on_by_the_next_process`,
 `a_leave_that_cannot_be_read_holds_the_seal`,
 `an_accept_after_a_press_that_never_had_the_session_ends_the_leave`,
@@ -3247,8 +3270,9 @@ REV-1 converges the deferred leave within a bounded window via two drivers:
   window has cleared — what removes the leaver in the common racing case
   above. The leave ends on this device when its copy is marked removed, at
   once when MDK holds the circle unrecoverable (it refuses every outbound
-  intent on a halted group, so no proposal could ever leave), or a day after
-  the first press. A marker an older build left in
+  intent on a halted group, so no proposal could ever leave), or at the first
+  hold that may send, a day or more after the press, that has offered the
+  leave's step (item 10). A marker an older build left in
   `SharedPreferences` (the circle's public `nostr_group_id` only) is migrated
   once at start-up: its circle is left the same way and the key is
   removed.
@@ -3257,8 +3281,8 @@ Net effect: a race-losing leave is retried as fast as the leaver's wakes come
 — driven by Driver 2 in the common racing case: seconds while its app is in
 front of its user, the next Android foreground-service cycle, iOS burst or
 WorkManager wake otherwise (minutes; WorkManager's floor is about fifteen) —
-until a day after the first press (`LEAVE_BOUND_MS`). That day bounds the
-leaver's retries, not the group's convergence: at it the leaver ends the leave
+until the first such hold a day after the press (`LEAVE_BOUND_MS`). That bounds
+the leaver's retries, not the group's convergence: in it the leaver ends the leave
 on its own device whether or not any member committed its removal, and a
 removal nobody committed stays in the group until an admin makes it (case (1)
 below).
@@ -3270,11 +3294,11 @@ vector), so there is no automatic admin-side backstop: a stale ghost is
 recoverable only by a normal manual admin removal. Crashing no longer
 matters: the intent is durable, and the Android foreground service and
 WorkManager carry the leave on without the app being opened. Two cases stay
-automatically unconverged. (1) The bound: at `LEAVE_BOUND_MS` (a day after the
-press) the leaver ends the leave on its own device whether or not any member
-committed it, and if its last proposal was for an epoch the circle has since
-left, no member ever commits that stale proposal. (2) No wake: the leaver's
-device takes none before the bound — switched off, or background sharing off
+automatically unconverged. (1) The bound: in the first hold past `LEAVE_BOUND_MS`
+(a day after the press) that has offered the leave's step, the leaver ends the
+leave on its own device whether or not any member committed it, and if its last
+proposal was for an epoch the circle has since left, no member ever commits that
+stale proposal. (2) No wake: the leaver's device takes none before the bound — switched off, or background sharing off
 with the app never opened again (every background carry-on runs only under
 that consent) — while its `SelfRemove` was deferred or lost the order race.
 In either case a stale roster ghost remains until an admin removes it. This is not a confidentiality regression for peers: the ghost is a
