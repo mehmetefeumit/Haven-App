@@ -160,11 +160,10 @@ TOCropViewController) are pinned by two committed files with the same pins,
 (a build's prefetch resolves against the project's, the build against the
 workspace's), and Xcode re-resolves without a word when a plugin's manifest no
 longer allows a pin.
-`ci/check_ios_native_pinned.py <SourcePackages dir>` runs after build-check's
-iOS build, the launch gate's candidate and the TestFlight archive: the pins the
-build left in both files and the checkouts `workspace-state.json` records
-must be HEAD's pins, the same in both files, and every pod in `Podfile.lock`
-must come from a path. A plugin bump that moves a pin needs both files bumped
+`ci/check_ios_native_pinned.py <SourcePackages dir>` runs after ios-build's
+iOS build, the launch gate's candidate and the TestFlight archive: the pins the build left in both files and the checkouts
+`workspace-state.json` records must be HEAD's pins, the same in both files, and
+every pod in `Podfile.lock` must come from a path. A plugin bump that moves a pin needs both files bumped
 by hand (`haven/DEVELOPMENT.md`, "iOS native packages"). `--self-test` runs its
 fixtures.
 

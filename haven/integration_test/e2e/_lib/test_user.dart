@@ -463,7 +463,7 @@ class TestUser {
     // `backgroundPublishDisclosureAccepted`), because it is the path that
     // publishes "even when the app is closed or not in use". Seeding only the
     // foreground flag would silently block every background-publish scenario —
-    // including `e2e-fgs-publish`, whose entire job is to reproduce P0-1, which
+    // including `fgs-publish`, whose entire job is to reproduce P0-1, which
     // it could no longer reach.
     //
     // At the current version: an older one re-shows the updated disclosure at

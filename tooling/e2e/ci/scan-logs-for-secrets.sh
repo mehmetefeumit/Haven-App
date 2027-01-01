@@ -106,7 +106,7 @@ readonly -a LABELS=(
   'unlabeled 32-byte array (key material or MLS group id)'
 )
 
-# On patterns 5-7 — added because the `e2e-fgs-publish` lane is the first to
+# On patterns 5-7 — added because the `fgs-publish` lane is the first to
 # open the MLS SQLCipher database TWICE in one process while capturing a
 # full-device debug log, which puts two previously-unmatched encodings in play:
 # the SQLCipher passphrase (a 64-char hex string, `haven-core/src/nostr/mls/
@@ -306,8 +306,7 @@ self_test() {
   mkdir -p "${dir_empty}" "${dir_clean}" "${dir_dirty}"
   # A non-.log file must NOT rescue a logless directory from the UNUSABLE
   # verdict — the directory walk only ever scans the `--ext` list, *.log by
-  # default, so anything else there is unscanned by construction (cf. the
-  # `.log`-not-`.txt` note in e2e-fgs-publish.yml's diag step).
+  # default, so anything else there is unscanned by construction.
   printf '%s\n' 'not a log' > "${dir_empty}/README.txt"
   cp "${clean}" "${dir_clean}/logcat.log"
   cp "${dirty}" "${dir_dirty}/logcat.log"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# B1 runtime-proof orchestrator for the `e2e-fgs-publish` CI lane
+# B1 runtime-proof orchestrator for the `fgs-publish` CI lane
 # (docs/CI_HARDENING_BACKLOG.md Workstream B, item B1 — "FGS-with-live-foreground").
 #
 # ## What this lane exists to catch (P0-1)
@@ -16,7 +16,7 @@
 #
 # The defect was found by static analysis and adversarially re-verified, but had
 # NEVER been observed at runtime, because nothing in CI ever ran the FGS publish
-# path at all. The `e2e-background-catchup` lane looks like coverage but is not:
+# path at all. The `background-catchup` lane looks like coverage but is not:
 # it force-runs the WorkManager CATCH-UP worker (a receive-only, separate-process
 # mechanism) and its `go_cold` helper kills the app (`am kill`) before waking it,
 # so the foreground session is gone — which is precisely the contention this lane

@@ -124,7 +124,7 @@ receiver and the resume notice read by name (`fgs_notification_sharing`,
 `android_resume_notice_title`, `…_body`, `…_channel_name`) are in the APK. A
 violation is rc 1; an input that proves nothing is rc 2. `repo-guards.yml` runs
 its `--self-test`. What the receiver then DOES on a device is the
-`e2e-android-resume.yml` lane's.
+`resume` and `resume-stop` lanes'.
 
 ### 1d. Foreground-service declarations — `scripts/ci/check_apk_fgs_declarations.sh`
 
@@ -354,8 +354,32 @@ running). That is why a v0.1.14-shaped candidate's red names
 | 0 | pass | every leg passed | — |
 | 1 | product | the candidate crashed, stalled, lost data, showed the intro after onboarding, kept a debug log plant, or did not replace the previous release; a photo tap opened no picker, or (API 33+) a known wrong picker — DocumentsUI, the GET_CONTENT alias, the Play services picker; Haven showed `avatarPickerUpdateError` or stayed in front instead of opening uCrop; Haven's own "isn't responding" or "keeps stopping" dialog held the picker's focus or held focus when a screen's window closed; uCrop did not return or its window never took input focus; the photo save was refused after the crop (`avatarPickerUpdateError`: root cause A's class), did not show within `APPLY_SECS`, or was gone after a cold restart; background sharing did not turn on with everything granted | fix the app; never re-run to green |
 | 2 | usage or harness | a missing input (directory, ARB key); Google Play services on the AOSP job's device; a picker or uCrop screen no selector knows (the summary lists the resource ids it does have: update the selectors for that system image), a system picker whose window never took input focus, or an activity the picker rules do not know (its component is listed: a newer Photopicker module, say); background sharing held off while Android showed the battery or notification snack the grants were meant to prevent; no leg reached MapShell; the gallery fixtures could not be seeded though the device answered (a push or a media-store query it refused, or a media store that never listed them) | fix the workflow or the selectors; never re-run to green |
-| 3 | infrastructure | the device went away, never booted, is not en-US, would not go offline, kept a process the boot left in an error state (an ANR or a crash being handled, or its dialog up) after `CLOSE_SYSTEM_DIALOGS`, refused an injected tap or BACK, failed at adb itself every dump of a window after an action, gave no answer while the gallery was seeded or never attached its shared storage, would not take a permission grant or the battery exemption, or showed another process's "isn't responding" or "keeps stopping" dialog over the picker or uCrop, or holding focus when one of Haven's screens' windows closed | re-run the job ("Re-run failed jobs" works: the launch jobs read the candidate hand-off, which is named by the run, not the attempt) |
-| 4 | upgrade source unusable | the previous release itself failed before the candidate was installed | add it to `scripts/ci/launch_gate_yanked_releases.txt` with the reason |
+| 3 | infrastructure | the device went away, never booted, is not en-US, would not go offline, kept a process the boot left in an error state (an ANR or a crash being handled, or its dialog up) after `CLOSE_SYSTEM_DIALOGS`, refused an injected tap or BACK, failed at adb itself every dump of a window after an action, gave no answer while the gallery was seeded or never attached its shared storage, would not take a permission grant or the battery exemption, or showed another process's "isn't responding" or "keeps stopping" dialog over the picker or uCrop, or holding focus when one of Haven's screens' windows closed or after a launch `am start -W` did not report ok; or adb did not answer a leg's closing read of the crash evidence | re-run the job ("Re-run failed jobs" works: the launch jobs read the candidate hand-off, which is named by the run, not the attempt) |
+| 4 | upgrade source unusable, or upgrade source failed | the previous release itself failed before the candidate was installed: "unusable — yank it" only with crash evidence of it (a crash or an ANR), else "failed, cause unproven" | unusable: add it to `scripts/ci/launch_gate_yanked_releases.txt` with the reason; failed: do not yank it on this run alone — read how far it got in the reason line, and yank it only once the release itself is shown to be at fault |
+
+**A launch that does not come up.** `Status: ok` from `am start -W` is the only
+proof the gate accepts that a launch drew a frame, so anything else ends the run red: never
+retried, never waited on longer, never excused by a live process. The runner
+first reads, once each and in fixed words, what `am` did (no answer,
+`Status: timeout`, an error, no known status), whether the app has a process,
+the furthest of `wm_restart_activity`, `wm_on_resume_called` and
+`wm_activity_launch_time` recorded for that process (names checked on API 34
+only: one not found decides nothing), one dump, and what holds input focus. It
+is infrastructure only when the device itself is gone or another process's
+error dialog holds focus: a process read adb did not answer is reported and
+decides nothing, because a Haven that starves the device can lose it. The evidence counts from before `am start`,
+so no earlier launch's screen is shown as this one's. CI job 160567173976
+(2026-12-26, API 34) is why: `am` never answered v0.1.20's first launch, and
+the verdict showed the fresh leg's last screen as "fresh, taken after it" and
+advised yanking a release nothing had been seen of. A read of the crash evidence
+that adb did not answer is said to be unread, never taken as "no crash".
+
+The most likely cause of that job and of 162636170251 is Android 14 killing the
+app just installed for the task of the one just uninstalled. Neither job kept
+the system log that would prove it; a drill reproduced it and the jobs' times
+fit. `install_fresh` now waits until it cannot happen
+(`docs/E2E_TROUBLESHOOTING.md` failure mode 11b), so read a new unanswered first
+launch afresh, not as this one again.
 
 The step prints one `::error::` line naming the leg, the state reached, the
 last observation (visible label keys, foreground package, EditText count), the
@@ -442,7 +466,7 @@ debug logging.
   the baseline leg the ONLY offline route to the MapShell photo round on a
   release build: if a migration ever stops supporting v0.1.13's data, the gate
   goes rc 2 rather than silently losing root cause A, and the debug photo UI
-  lane (`e2e-profile.yml` `e2e_profile_android_ui`) still catches it.
+  lane (`profile-android-ui`) still catches it.
 - The onboarding photo is not checked after a restart: offline, SETUP_HELD
   never shows it again.
 - Whether the photo is published: offline there is nothing to publish to; the
@@ -458,21 +482,22 @@ debug logging.
 ### Bounds
 
 Every wait polls a condition under a readonly bound in the runner (boot 60 s,
-offline 30 s, `am start -W` 60 s, each screen 60 s, the finish wait 120 s, the
-settle watch 30 s, a dump 15 s, a definite process read after a launch or a
-stop 20 s, an adb read 10 s) or in `photo-picker-lib.sh` (the gallery: 60 s
-for the shared storage to attach, then 60 s for both photos to be listed;
-tap → picker, picker → thumbnail, thumbnail → uCrop, uCrop → crop, crop →
-MainActivity 60 s each); nothing sleeps. After the crop the photo has
-`APPLY_SECS` = 45 s: the product's worst case, not its usual one — a crop that
-outlasts the 20 s excursion grace hands the session over, and the save then
-waits up to `kHandoffEndWait` (10 s) and the open up to `sessionYieldTimeout`
-(5 s) for the foreground service to give the session back and then up to
-`handoverTimeout` (20 s) for its stop — plus 10 s; the self-test pins the sum
-to `mls_session_handover.dart`. A shorter bound would race a correct build's slow
+offline 30 s, the task of the app about to be uninstalled 30 s, `am start -W`
+60 s, each screen 60 s, the finish wait 120 s, the settle watch 30 s, a dump 15
+s, a definite process read after a launch or a stop 20 s, an adb read 10 s) or
+in `photo-picker-lib.sh` (the gallery: 60 s for the shared storage to attach,
+then 60 s for both photos to be listed; tap → picker, picker → thumbnail,
+thumbnail → uCrop, uCrop → crop, crop → MainActivity 60 s each); nothing sleeps
+for a fixed time. After the crop the photo has `APPLY_SECS` = 45 s: the
+product's worst case, not its usual one — a crop that outlasts the 20 s
+excursion grace hands the session over, and the save then waits up to
+`kHandoffEndWait` (10 s) and the open up to `sessionYieldTimeout` (5 s) for the
+foreground service to give the session back and then up to `handoverTimeout`
+(20 s) for its stop — plus 10 s; the self-test pins the sum to
+`mls_session_handover.dart`. A shorter bound would race a correct build's slow
 path; the no-stall promise inside the grace is the Flutter fake_async tests'.
 `scripts/ci/check_e2e_lane_budget.sh --explain` sums them with the install
-barriers into each emulator step's 104-minute deadline (6239 s with the
+barriers into each emulator step's 106-minute deadline (6329 s with the
 allowance). A healthy run spends a few minutes in the emulator step.
 
 ### Running the pieces locally
@@ -511,7 +536,7 @@ gate. Re-run a red job only when its class is infrastructure (rc 3).
 
 Not a green proof: `candidate_release_tag: v0.1.13`. Its own fresh leg passes,
 but it must upgrade from v0.1.12, whose onboarding the gate cannot drive
-offline, so it ends rc 4 (upgrade source unusable) — the class working as
+offline, so it ends rc 4 (upgrade source failed) — the class working as
 intended. Every later candidate upgrades from v0.1.13 or newer.
 
 Recorded on 2026-11-14, before the gate landed (one GitHub Actions run, three
@@ -539,10 +564,11 @@ Every one of these jobs runs on GitHub's `xcode-27` image and selects Xcode
 (owner decision D1, 2026-11-28): from April 2027 App Store Connect refuses an
 upload not built with the iOS 27 SDK, and the gate launches what TestFlight
 receives. `scripts/ci/check_release_launch_gated.sh` holds the wiring: G9 the
-SDK check before the upload, before the launch and after every `build-check.yml`
-iOS build, each as an unconditional whole-command step, G10 every iOS-building job on
-the TestFlight job's runner and Xcode with the `xcode-NN` label at or above
-`IOS_SDK_FLOOR`, G11 the XCTest bundle below. The app targets iOS 15.0.
+SDK check before the upload, before the launch and after `ios-build.yml`'s
+iOS build, each as an unconditional whole-command
+step, G10 every iOS-building job on the TestFlight job's runner and Xcode with
+the `xcode-NN` label at or above `IOS_SDK_FLOOR`, G11 the XCTest bundle below.
+The app targets iOS 15.0.
 
 The gate must run green at least ten times on `ci.yml` before it is relied on as
 a required release gate; it is wired as one now (owner decision OD2).
@@ -662,13 +688,14 @@ as final.
 ### The app's XCTest bundle (RunnerTests)
 
 The legs drive the app from outside and read its semantics, which need no
-frame and no scene wiring. After them, on the same booted `iPhone 17`
-simulator, the workflow builds `haven/ios/RunnerTests`
-(`xcodebuild build-for-testing`, the scheme's Debug test configuration, derived
-data of its own so it cannot touch the Release-native candidate) and runs it
+frame and no scene wiring. On the same booted `iPhone 17` simulator the
+workflow builds `haven/ios/RunnerTests` before the legs ("The host settles
+first" below; `xcodebuild build-for-testing`, the scheme's Debug test
+configuration, derived data of its own, while the legs launch a copy of the
+candidate no build writes to), and runs it after them
 (`xcodebuild test-without-building -only-testing:RunnerTests`) with the legs'
 install and the simulator keychain removed first, so the test host starts as a
-fresh install. It proves what UIKit wires and only a run shows:
+fresh install. The legs run even when that build fails. The bundle proves what UIKit wires and only a run shows:
 
 | Test | Proves |
 |---|---|
@@ -887,7 +914,9 @@ within the settle window; and the termination records the simulator's unified
 log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
 code, explanation and watchdog event), as fixed phrases with no pid, identity
-or UUID. The `sample` and the log read are each bounded at 25 s, plus a 2 s
+or UUID; records that name only XCTest's own runner bundle, which every test
+installs and ends, are left out. Every leg also notes the host's load averages
+just before its test. The `sample` and the log read are each bounded at 25 s, plus a 2 s
 kill grace; one cut off there is recorded as still running after 25 s, one that
 exits non-zero by its exit status, and a `sample` that exits 0 having written
 nothing as such, so a read that never finished reads apart from a refusal;
@@ -921,6 +950,22 @@ app`. In 350 gate jobs with a verdict, 11 launches ended so (7 of about 1,042
 of the candidate, 3 of 247 of v0.1.19, 1 of 46 of v0.1.20), none with a crash
 report. No build stands out, so the simulator or its host is likely at fault;
 that is not proven.
+
+**The host settles first.** A simulator that has just booted keeps the 3-core
+runner busy for a long time: its 1-minute load reached 300 to 700 and took 670,
+813 and about 1180 s to fall below 12 in the three jobs that waited for it.
+Test runs of the two released builds were timed in throwaway jobs (27 and 28
+December 2026): of the 42 with a peak load above 400, 8 took 150 s or more
+(up to 439 s) and one of those ended in this failure; of the 90 at 400 or
+below none took longer than 105 s and none failed. So the job builds the
+RunnerTests bundle, work it does anyway, between the boot and the legs, which
+used to start at once. That gives the host the build's length, usually about 17
+minutes and 7.6 at the shortest of 177 builds; nothing waits for the load
+itself, which every leg notes. That the failure is the slowness's far end is
+likely, not proven: job 161348729179 ended so again on 27 December 2026, before
+this order. A simulator that died during the build is booted again before the
+legs, once and with a warning (`docs/E2E_TROUBLESHOOTING.md` failure mode 30);
+the legs then start on a host that has not settled.
 
 When such a leg has no crash report and the app's process is still there, the
 runner asks the simulator once, for at most 25 s and a 2 s kill grace, to launch

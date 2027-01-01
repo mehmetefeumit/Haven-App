@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# CI network-egress guard for the hermetic Android E2E lanes (e2e-android,
-# e2e-profile/android, e2e-location-provider-toggle, launch-gate-android).
+# CI network-egress guard for the hermetic Android E2E lanes (the core,
+# profile and location-provider-toggle rows of tooling/e2e/lanes.json, and
+# launch-gate-android).
 #
 # Workstream C proves, from the relay's side, that only expected data leaves
 # the device. This is the complement: it records every destination the runner
@@ -86,7 +87,7 @@
 # ## NO ENFORCE MODE, and what would have to be true first
 #
 # An enforce mode (REJECT, and fail the report on, every flow of the runner's
-# UID outside the list) was built for e2e-android's poll variant and dropped
+# UID outside the list) was built for the core lane's poll variant and dropped
 # before it merged (2026-12), because it was both:
 #
 #   FRAGILE  the list came from ten nightlies, and a scan of 17 later runs of
@@ -103,7 +104,7 @@
 # Both follow from the attribution ceiling below: from the host, the app's
 # sockets ARE the emulator's. "The app contacts no other host" is judged
 # inside the guest, on the app's own UID, by app-egress-gate.sh — on
-# e2e-android only, and as its own step ("App egress verdict"): guest
+# the core rows only, as an oracle of their own (`app-egress-verdict`): guest
 # `iptables`/`ip6tables` counting rules keyed on `--uid-owner`, allowing
 # `-o lo` and the lane's ports on 10.0.2.2. In an E2E build that is all the app
 # should dial: the build passes no STADIA_API_KEY, so the map never requests a
@@ -168,7 +169,7 @@
 #
 # Separating the AVD's traffic from Haven's needs the emulator running under
 # its own UID (the emulator-runner action gives no such hook) or a guest-side
-# rule set keyed on the app's UID: app-egress-gate.sh, on e2e-android only
+# rule set keyed on the app's UID: app-egress-gate.sh, on the core rows only
 # (see NO ENFORCE MODE above). This guard's log is never that claim.
 #
 # =============================================================================

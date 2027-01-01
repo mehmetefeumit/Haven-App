@@ -1,5 +1,6 @@
 # Reusable workflow: Cross-compilation checks
-# Verifies cfg-gated platform code in rust_builder compiles for all target OSes
+# Verifies cfg-gated platform code in rust_builder compiles for Windows and
+# Android; the macOS and iOS targets are checked in ios-build.yml.
 # Catches errors in #[cfg(target_os)] blocks that native Linux CI misses
 
 name: Cross Check
@@ -8,49 +9,6 @@ on:
   workflow_call:
 
 jobs:
-  apple:
-    name: Apple (macOS + iOS)
-    # The iOS toolchain runner: the build scripts (cc) compile against the
-    # SDKs of the Xcode that builds what ships.
-    runs-on: xcode-27
-    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 311 green runs, 2026-11-08..12-17 (run 49855270401), took 11.9 min; 30
-    # is over twice that.
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # The image's default Xcode is not its newest; select the newest stable
-      # one, the Xcode release-build.yml archives TestFlight builds with.
-      - name: Select Xcode
-        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: latest-stable
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin, aarch64-apple-ios
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            haven-core
-            haven/rust_builder
-          key: cross-apple-xcode27
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check macOS (aarch64-apple-darwin)
-        working-directory: haven/rust_builder
-        run: cargo check --target aarch64-apple-darwin
-
-      - name: Check iOS (aarch64-apple-ios)
-        working-directory: haven/rust_builder
-        run: cargo check --target aarch64-apple-ios
-
   windows:
     name: Windows (x64)
     runs-on: windows-latest

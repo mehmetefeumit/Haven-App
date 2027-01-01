@@ -26,16 +26,18 @@
 #      refused because a second job attached it after the first had published.
 #   G9 the TestFlight job runs check_ios_app_sdk.sh before uploading,
 #      launch-gate-ios.yml runs it on the candidate before launching it, and
-#      every build-check.yml job that builds the iOS app runs it on that build:
-#      from April 2027 App Store Connect refuses a build below the iOS 27 SDK.
+#      every job of ios-build.yml that builds the iOS app runs it on that
+#      build: from April 2027 App Store Connect refuses a build below the iOS
+#      27 SDK.
 #   G10 every job that builds for iOS or boots a simulator runs on the
 #      TestFlight job's runner and selects its Xcode before building, and that
 #      runner is an `xcode-NN` image with NN at least check_ios_app_sdk.sh's
 #      IOS_SDK_FLOOR: the gate and the lanes test what TestFlight receives, and
 #      the label cannot fall below the floor the archive is held to.
 #   G11 launch-gate-ios.yml runs the app's XCTest bundle (RunnerTests) on the
-#      booted simulator in three steps, after the legs and before any upload,
-#      each under its pinned `if:`, never continue-on-error, under `set -euo
+#      booted simulator in three steps before any upload, the build before the
+#      legs (which run whatever it did) and the rest after them, each under
+#      its pinned `if:`, never continue-on-error, under `set -euo
 #      pipefail`: a build-for-testing of arm64 alone and a
 #      test-without-building of what it built, each writing its transcript to
 #      a file, failing its step when xcodebuild fails and printing no file,
@@ -44,7 +46,9 @@
 #      did not succeed, a failed case and a run in which no case passed each
 #      echo an ::error:: and `exit 1`; and the summary it prints is
 #      scan-logs.sh's sink, the one thing printed, scanned before it is
-#      printed and not written after.
+#      printed and not written after. Between the build and the legs, under
+#      the build's `if:`, ios_sim_checkpoint boots a simulator that died in the
+#      build again.
 #   G12 no release is built before its predecessors' upgrade fixtures are
 #      found: every job of release-build.yml that needs no other runs, on a
 #      tag, check_upgrade_fixture_present.sh on the tags
@@ -85,8 +89,13 @@
 #      calls it. Inside a leg the source's data must survive, so a Haven build
 #      is installed there; what an opening proves first is the runner's
 #      --self-test.
+#   G18 ios-build.yml's job that builds the iOS app also probes that build for
+#      SQLCipher's logger and runs `cargo check` in haven/rust_builder, whose
+#      platform code it is for, for the macOS and the iOS target; those two may
+#      run after a failed step but under no other condition. A step that is
+#      gone is no failed job.
 #
-# G4, G9 and G16 read a script only from a step's `run:` line whose whole
+# G4, G9, G16 and G18 read a script only from a step's `run:` line whose whole
 # command is `bash <script> <args>` (`python3 -I` for a .py; no prefix, and no
 # `||`, `&&`, `;`, pipe, subshell or comment after it) in a step that is
 # neither conditional nor continue-on-error and names no `shell:` (a shell
@@ -108,14 +117,14 @@ readonly CI_REL='.github/workflows/ci.yml'
 readonly VERDICT_REL='scripts/ci/check_ci_verdict.sh'
 readonly LAUNCH_GATE_IOS_REL='.github/workflows/launch-gate-ios.yml'
 readonly SDK_CHECK_REL='scripts/ci/check_ios_app_sdk.sh'
-readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
+readonly IOS_BUILD_REL='.github/workflows/ios-build.yml'
 readonly RUST_CHECK_REL='.github/workflows/rust-check.yml'
 readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # What makes a job an Apple-toolchain job (G10): it builds for iOS or boots a
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=118
+readonly SELF_TEST_MUTATIONS=137
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -153,13 +162,17 @@ run_line() { # <script path ERE> [<args ERE>] [<launcher>]
 
 # Whether a step whose line matches <run ERE> is neither conditional nor
 # continue-on-error and comes before the first line matching <later ERE>, which
-# must exist ('' for no such line). Reads a job block or one-job workflow.
+# must exist ('' for no such line). Reads a job block or one-job workflow. YAML
+# folds a deeper-indented line after `run:` into its command, so such a step
+# does not run the matched line alone.
 gated_step() { # <run ERE> <later ERE>
   E="$1" B="$2" awk '
     function flush() { if (hit && !soft && !late) ok = 1; hit = 0; soft = 0; late = 0 }
     /^      - / { flush() }
     /^      (- |  )(if|continue-on-error|shell):/ { soft = 1 }
-    $0 ~ ENVIRON["E"] { hit = 1; late = later }
+    folds && /^         [[:space:]]*[^[:space:]#]/ { soft = 1 }
+    /[^[:space:]]/ { folds = 0 }
+    $0 ~ ENVIRON["E"] { hit = 1; late = later; folds = 1 }
     ENVIRON["B"] != "" && $0 ~ ENVIRON["B"] { later = 1 }
     END { flush(); exit !(ok && (ENVIRON["B"] == "" || later)) }'
 }
@@ -214,12 +227,12 @@ toolchain_of() { # <workflow> <job key>
 
 check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
-  local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}" bc="$1/${BUILD_CHECK_REL}"
+  local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}"
   local rc="$1/${RUST_CHECK_REL}" ios_runner="$1/${IOS_RUNNER_REL}"
-  local f errs=0 key publishers ios_jobs writers builders roots
+  local f errs=0 key target line step publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
-  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}" "${rc}" "${ios_runner}"; do
+  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${root}/${IOS_BUILD_REL}" "${rc}" "${ios_runner}"; do
     [[ -r "${f}" ]] || { echo "ERROR: ${f#"${root}"/} not found" >&2; return 2; }
   done
   err() { echo "FAIL $1" >&2; errs=$((errs + 1)); }
@@ -261,11 +274,20 @@ check() { # <root>
     || err "G16: every xcodebuild of launch-gate-ios.yml's candidate step (the one setting CANDIDATE_APP) must clone into haven/build/ios/SourcePackages (-clonedSourcePackagesDirPath), where the pin check reads"
   gated_step "$(run_line 'scripts/ci/check_ios_app_sdk\.sh' '--simulator "\$\{CANDIDATE_APP\}"[[:space:]]*$')" "${drive}" <"${lg}" \
     || err "G9: launch-gate-ios.yml must run check_ios_app_sdk.sh --simulator on the candidate before launching it, unconditionally and as its step's whole command"
-  builders="$(jobs_matching "${bc}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
-  [[ -n "${builders}" ]] || err "G9: no build-check.yml job builds the iOS app (expected ios)"
+  builders="$(jobs_matching "${root}/${IOS_BUILD_REL}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
+  [[ -n "${builders}" ]] || err "G9: no ${IOS_BUILD_REL##*/} job builds the iOS app"
   for key in ${builders}; do
-    job_block "${bc}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
-      || err "G9: build-check.yml ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
+    job_block "${root}/${IOS_BUILD_REL}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" '' \
+      || err "G9: ${IOS_BUILD_REL##*/} ${key} must run check_ios_app_sdk.sh on its iOS build, unconditionally and as its step's whole command"
+    job_block "${root}/${IOS_BUILD_REL}" "${key}" \
+      | gated_step "$(run_line '\.\./scripts/ci/check_sqlcipher_logger_omitted\.sh' 'build/ios/iphoneos/Runner\.app[[:space:]]*$')" '' \
+      || err "G18: ${IOS_BUILD_REL##*/} ${key} must run check_sqlcipher_logger_omitted.sh on its iOS build, unconditionally and as its step's whole command"
+    for target in aarch64-apple-darwin aarch64-apple-ios; do
+      line="^        run: cargo check --target ${target}[[:space:]]*\$"
+      step="$(job_block "${root}/${IOS_BUILD_REL}" "${key}" | grep -vxF '        if: ${{ !cancelled() }}' | steps_with "${line}")"
+      gated_step "${line}" '' <<<"${step}" && grep -qxF '        working-directory: haven/rust_builder' <<<"${step}" \
+        || err "G18: ${IOS_BUILD_REL##*/} ${key} must run cargo check --target ${target} in haven/rust_builder as its step's whole command, under no condition but !cancelled()"
+    done
   done
 
   local tf tf_runs tf_xc floor wf runs xc sel
@@ -293,9 +315,11 @@ check() { # <root>
 
   # shellcheck disable=SC2016 # workflow text, expanded by the workflow's shell
   local scan='bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles --sink diag="${summary}" --report /tmp/ios-logscan/runner-tests.ndjson'
-  local pinned="        if: \${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}"
+  local after_boot="        if: \${{ !cancelled() && steps.sim.outcome == 'success' }}"
+  local pinned="${after_boot% \}\}} && steps.drive.outcome != 'skipped' }}"
   local build_ere='xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner'
   local run_ere='-only-testing:RunnerTests'
+  local checkpoint='^[[:space:]]*ios_sim_checkpoint "\$\{UDID\}"$'
   local report_ere='--report /tmp/ios-logscan/runner-tests\.ndjson'
   local step bstep rstep pstep body
   # Sets step to the one launch-gate-ios.yml step holding <ERE>.
@@ -320,17 +344,20 @@ check() { # <root>
   one_step "${build_ere}" 'build RunnerTests (xcodebuild build-for-testing of the Runner scheme)' && bstep="${step}"
   one_step "${run_ere}" 'run RunnerTests (xcodebuild test-without-building -only-testing:RunnerTests)' && rstep="${step}"
   one_step "${report_ere}" "scan the RunnerTests summary (scan-logs.sh --report /tmp/ios-logscan/runner-tests.ndjson)" && pstep="${step}"
-  D="${drive}" A="${build_ere}" B="${run_ere}" C="${report_ere}" awk '
+  one_step "${checkpoint}" 'boot a dead simulator again (ios_sim_checkpoint) before the drive' && hard_step "${step}" "${after_boot}" checkpoint
+  D="${drive}" A="${build_ere}" P="${checkpoint}" B="${run_ere}" C="${report_ere}" awk '
     /^[[:space:]]*#/ { next }
     $0 ~ ENVIRON["D"] && !d { d = NR }
     /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+actions\/upload-artifact@/ && !up { up = NR }
     $0 ~ ENVIRON["A"] && !a { a = NR }
+    $0 ~ ENVIRON["P"] && !p { p = NR }
     $0 ~ ENVIRON["B"] && !b { b = NR }
     $0 ~ ENVIRON["C"] && !c { c = NR }
-    END { exit !(d && a > d && b > a && c > b && (!up || c < up)) }' "${lg}" \
-    || err "G11: the RunnerTests build, run and report steps must come in that order, after the drive and before every upload"
+    END { exit !(a && p > a && d > p && b > d && c > b && (!up || c < up)) }' "${lg}" \
+    || err "G11: the RunnerTests build must come before the drive, so the simulator settles meanwhile, the checkpoint between them, and its run and report after it, in that order and before every upload"
+  one_step "${drive}" 'launch the candidate' && { grep -Fxq -- "${after_boot}" <<<"${step}" || err "G11: the drive must run under its pinned if:, whatever the RunnerTests build did (${after_boot})"; }
   if [[ -n "${bstep}" ]]; then
-    hard_step "${bstep}" "${pinned}" build
+    hard_step "${bstep}" "${after_boot}" build
     grep -Fxq '        id: runner-tests-build' <<<"${bstep}" || err "G11: the RunnerTests build step must have id runner-tests-build"
     run_body <<<"${bstep}" | grep -Eq '^\(cd haven/ios && xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner .*-derivedDataPath "\$\{RUNNER_TEMP\}/runner-tests-dd" .*ARCHS=arm64 .*\) >"\$\{RUNNER_TEMP\}/runner-tests-out/build\.out" 2>&1$' \
       || err "G11: the RunnerTests build must build arm64 alone into runner-tests-dd, its transcript to runner-tests-out/build.out, failing its step when it fails"
@@ -424,13 +451,7 @@ check() { # <root>
   ! grep -Eq '^    if:.*(always|failure|cancelled)\(\)' "${rel}" \
     || err "G12: a job's if: runs it past a failed need, so past the fixture check"
   for key in ${roots}; do
-    job_block "${rel}" "${key}" | awk '
-      function done_step() { if (audit && !cond && !lenient) ok = 1; audit = cond = lenient = 0 }
-      /^      - / { done_step() }
-      /^        if:/ { cond = 1 }
-      /^        continue-on-error:/ { lenient = 1 }
-      /^        run: python3 -I scripts\/ci\/dependency_audit\.py full$/ { audit = 1 }
-      END { done_step(); exit !ok }' \
+    job_block "${rel}" "${key}" | gated_step '^        run: python3 -I scripts/ci/dependency_audit\.py full$' '' \
       || err "G15: ${key} needs no job, so it must run python3 -I scripts/ci/dependency_audit.py full as a whole step, with no if: and never continuing on error"
   done
 
@@ -480,7 +501,7 @@ check() { # <root>
     || err "G17: run-launch-gate-ios.sh main() must run reopen_egress_between_legs || return 3 directly before each leg_upgrade, and nothing else may call it"
 
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G17)"
+  echo "release launch gates wired (G1-G18)"
 }
 
 self_test() {
@@ -525,8 +546,8 @@ self_test() {
   expect "the gate selects another Xcode" 1 "${LAUNCH_GATE_IOS_REL}" "s/xcode-version: latest-stable/xcode-version: '27.0'/"
   expect "TestFlight stops selecting Xcode" 1 "${RELEASE_REL}" '/xcode-version: latest-stable/d'
   expect "an iOS lane runs on another image" 1 ".github/workflows/e2e-ios.yml" 's/^    runs-on: xcode-27 /    runs-on: macos-latest /'
-  expect "an iOS compile check selects no Xcode" 1 ".github/workflows/cross-check.yml" '/maxim-lobanov\/setup-xcode@/d'
-  expect "an iOS compile check builds before it selects Xcode" 1 ".github/workflows/cross-check.yml" 's/^(      - name: Select Xcode)$/      - run: cargo check --target aarch64-apple-ios\n\1/'
+  expect "an iOS compile check selects no Xcode" 1 "${IOS_BUILD_REL}" '/maxim-lobanov\/setup-xcode@/d'
+  expect "an iOS compile check builds before it selects Xcode" 1 "${IOS_BUILD_REL}" 's/^(      - name: Select Xcode)$/      - run: cargo check --target aarch64-apple-ios\n\1/'
   expect "the SDK floor rises above the runner's Xcode" 1 "${SDK_CHECK_REL}" 's/^readonly IOS_SDK_FLOOR=[0-9]+$/readonly IOS_SDK_FLOOR=28/'
   expect "the gate drops the app's XCTest bundle" 1 "${LAUNCH_GATE_IOS_REL}" '/-only-testing:RunnerTests/d'
   expect "an XCTest run with no test case passes" 1 "${LAUNCH_GATE_IOS_REL}" '/RunnerTests ran no test case/d'
@@ -547,6 +568,11 @@ self_test() {
   expect "the XCTest run is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        if: .*steps\.runner-tests-build\.outcome == .success. \}\})$/\1\n        continue-on-error: true/'
   expect "the XCTest build prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1\n          cat "${RUNNER_TEMP}\/runner-tests-out\/build.out"/'
   expect "the XCTest run prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1\n          tail -n 50 "${RUNNER_TEMP}\/runner-tests-out\/test.out"/'
+  expect "the XCTest build comes after the drive" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Build the app.s XCTest bundle$/,/build\.out" 2>&1$/{H;d}; /^          command: bash tooling\/e2e\/ci\/run-launch-gate-ios\.sh /G'
+  expect "no checkpoint after the XCTest build" 1 "${LAUNCH_GATE_IOS_REL}" '/ios_sim_checkpoint "/d'
+  expect "the checkpoint comes before the XCTest build" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Boot the simulator again if it died$/,/ios_sim_checkpoint "/d; s/^(      - name: Build the app.s XCTest bundle)$/      - name: Boot the simulator again if it died\n        if: ${{ !cancelled() \&\& steps.sim.outcome == '"'success'"' }}\n        run: |\n          set -euo pipefail\n          ios_sim_checkpoint "${UDID}"\n\1/'
+  expect "the checkpoint is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" '/^      - name: Boot the simulator again if it died$/s/$/\n        continue-on-error: true/'
+  expect "a failed XCTest build skips the drive" 1 "${LAUNCH_GATE_IOS_REL}" '/^        id: drive$/{n;d}'
   expect "the XCTest run tests a build of its own" 1 "${LAUNCH_GATE_IOS_REL}" 's/xcodebuild test-without-building -workspace/xcodebuild test -workspace/'
   expect "a run with no passed case is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/if \(\( passed == 0 \)\); then/if false; then/'
   expect "xcodebuild's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/(>"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1 || true/'
@@ -567,9 +593,22 @@ self_test() {
   expect "the IPA SDK check is skipped" 1 "${RELEASE_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
   expect "the gate's SDK check's failure is ignored" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: bash scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
   expect "the gate's SDK check is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: bash scripts\/ci\/check_ios_app_sdk\.sh .*)$/        continue-on-error: true\n\1/'
-  expect "build-check drops its SDK check" 1 "${BUILD_CHECK_REL}" '/check_ios_app_sdk\.sh/d'
-  expect "build-check's SDK check's failure is ignored" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
-  expect "build-check's SDK check is skipped" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
+  expect "ios-build drops its SDK check" 1 "${IOS_BUILD_REL}" '/check_ios_app_sdk\.sh/d'
+  expect "ios-build's SDK check's failure is ignored" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
+  expect "ios-build's SDK check is skipped" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
+  expect "ios-build moves off the TestFlight runner" 1 "${IOS_BUILD_REL}" 's/^    runs-on: .*/    runs-on: macos-latest/'
+  expect "ios-build builds no iOS app" 1 "${IOS_BUILD_REL}" 's/^(        run: )flutter build ios .*$/\1true/'
+  expect "ios-build drops its SQLCipher probe" 1 "${IOS_BUILD_REL}" '/check_sqlcipher_logger_omitted\.sh/d'
+  expect "ios-build's SQLCipher probe reads no build" 1 "${IOS_BUILD_REL}" 's/(check_sqlcipher_logger_omitted\.sh) build.*$/\1/'
+  expect "ios-build's SQLCipher probe is skipped" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_sqlcipher_logger_omitted\.sh .*)$/        if: false\n\1/'
+  expect "the macOS compile check is dropped" 1 "${IOS_BUILD_REL}" '/^        run: cargo check --target aarch64-apple-darwin$/d'
+  expect "the iOS compile check is dropped" 1 "${IOS_BUILD_REL}" '/^        run: cargo check --target aarch64-apple-ios$/d'
+  expect "the iOS compile check checks macOS again" 1 "${IOS_BUILD_REL}" 's/(cargo check --target aarch64-apple-)ios$/\1darwin/'
+  expect "the macOS compile check runs on main only" 1 "${IOS_BUILD_REL}" '/^      - name: Check macOS /,/run:/s/!cancelled\(\)/github.ref == "refs\/heads\/main"/'
+  expect "the iOS compile check compiles haven-core" 1 "${IOS_BUILD_REL}" '/^      - name: Check iOS /,/run:/s/haven\/rust_builder/haven-core/'
+  expect "ios-build's SDK check's failure is ignored on a folded line" 1 "${IOS_BUILD_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1\n\n          || true/'
+  expect "the macOS compile check's failure is ignored on a folded line" 1 "${IOS_BUILD_REL}" 's/^(        run: cargo check --target aarch64-apple-darwin)$/\1\n         || true/'
+  expect "the iOS compile check continues on error" 1 "${IOS_BUILD_REL}" 's/^(        run: cargo check --target aarch64-apple-ios)$/        continue-on-error: true\n\1/'
   expect "the upgrade-fixture step is dropped" 1 "${RELEASE_REL}" '/- name: Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present\.sh/d'
   expect "the upgrade-fixture step runs on a dispatch too" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{/if: github\.ref_type/d}'
   expect "the upgrade-fixture step is handed a fixed tag" 1 "${RELEASE_REL}" 's/--previous-of "\$\{GITHUB_REF_NAME\}"/--previous-of v0.1.19/'
@@ -600,6 +639,7 @@ self_test() {
   expect "the release's dependency audit runs on a tag only" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        if: github.ref_type != .tag./'
   expect "the release's dependency audit continues on error" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        continue-on-error: true/'
   expect "the release's dependency audit's failure is swallowed" 1 "${RELEASE_REL}" 's/^(        run: python3 -I scripts\/ci\/dependency_audit\.py full)$/\1 || true/'
+  expect "the release's dependency audit's failure is swallowed on a folded line" 1 "${RELEASE_REL}" 's/^(        run: python3 -I scripts\/ci\/dependency_audit\.py full)$/\1\n          || true/'
   expect "the release's dependency audit judges a change only" 1 "${RELEASE_REL}" 's/dependency_audit\.py full$/dependency_audit.py change HEAD~1/'
   expect "the archive's native-pin check is dropped" 1 "${RELEASE_REL}" '/check_ios_native_pinned\.py/d'
   expect "the archive's native-pin check is commented out" 1 "${RELEASE_REL}" 's/^        run: (python3 -I \.\.\/scripts\/ci\/check_ios_native_pinned\.py .*)$/        # run: \1/'
@@ -617,7 +657,7 @@ self_test() {
   expect "the gate's native-pin check names a shell" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: python3 -I scripts\/ci\/check_ios_native_pinned\.py .*)$/        shell: true {0}\n\1/'
   expect "a second candidate build clones nowhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            SYMROOT="\$\{PWD\}\/\.\.\/build\/ios" build\))$/\1\n          (cd ios \&\& xcodebuild -workspace Runner.xcworkspace -scheme Runner build)/'
   expect "a candidate build spelled otherwise clones nowhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            SYMROOT="\$\{PWD\}\/\.\.\/build\/ios" build\))$/\1\n          xcodebuild -workspace ios\/Runner.xcworkspace -scheme Runner build/'
-  expect "the candidate is named by a step that built nothing" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          app="\$\{PWD\}\/build\/ios\/Release-iphonesimulator\/Runner\.app")$/      - name: Name the candidate\n        working-directory: haven\n        run: |\n\1/'
+  expect "the candidate is named by a step that built nothing" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          app="\$\{RUNNER_TEMP\}\/candidate\/Runner\.app")$/      - name: Name the candidate\n        working-directory: haven\n        run: |\n\1/'
   expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.

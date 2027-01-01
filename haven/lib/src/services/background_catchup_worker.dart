@@ -64,7 +64,7 @@
 /// ## Logging (Security Rule 5/6)
 ///
 /// Every exit path emits a presence-only marker (public consts below, pinned
-/// by unit test AND grepped verbatim by the `e2e-background-catchup` CI lane).
+/// by unit test AND grepped verbatim by the `background-catchup` CI lane).
 /// Markers carry fixed strings + `CatchupResult` COUNTERS only — never
 /// coordinates, pubkeys, group ids, event ids, or raw errors. Failures are
 /// logged as `runtimeType` only. `callbackDispatcher` replicates `main()`'s
@@ -74,7 +74,7 @@
 /// ## Runtime proof (cannot be asserted in flutter test)
 ///
 /// The bootstrap path (RustLib.init + keyring + SQLCipher open in a
-/// WorkManager isolate) is proven by the `e2e-background-catchup` emulator lane
+/// WorkManager isolate) is proven by the `background-catchup` emulator lane
 /// (Phases A/B/C1/C2) and the local pixel8a runbook — see
 /// `docs/M7_BACKGROUND_SHARING.md` §5/§6/D6.
 library;
@@ -118,7 +118,7 @@ const String kBackgroundCatchupTaskName = 'haven.background_catchup';
 // ---------------------------------------------------------------------------
 // Logcat markers (public consts — A10)
 //
-// The e2e-background-catchup CI lane greps adb logcat for these EXACT strings
+// The background-catchup CI lane greps adb logcat for these EXACT strings
 // (docs/M7_BACKGROUND_SHARING.md D6, Phases A/C1/C2), and the unit tests pin the
 // literals. Change a marker, the lane script, and the test TOGETHER — a lone
 // edit here silently breaks the runtime-proof lane. All markers are
@@ -428,7 +428,7 @@ void executeWakeTask(BackgroundTaskHandler handler) {
 /// [callbackDispatcher] is nothing more than "prepare the isolate, then run
 /// this". The two are split so a caller that must prepare the isolate
 /// DIFFERENTLY can still run the identical wake instead of a hand-copied
-/// lookalike — the `e2e-background-catchup` lane's CI-only dispatcher
+/// lookalike — the `background-catchup` lane's CI-only dispatcher
 /// (`haven/integration_test/e2e/_lib/m7_worker_ci_oneoff.dart`) installs the
 /// debug `ws://` loopback opt-in in the cold worker process, which has no
 /// persistent form and therefore cannot be inherited from the drive process,
@@ -722,7 +722,7 @@ Future<void> registerBackgroundCatchup() async {
 ///
 /// Never initializes: the plugin reads the dispatcher handle the UI isolate
 /// stored, and overwriting it from here would replace the
-/// `e2e-background-catchup` lane's own dispatcher. [catchupEnabled] and
+/// `background-catchup` lane's own dispatcher. [catchupEnabled] and
 /// [isAndroid] are test seams.
 Future<void> armBackgroundCatchup({
   bool catchupEnabled = backgroundCatchupEnabled,

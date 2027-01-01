@@ -333,7 +333,8 @@ never tags or commits. Pushing `vX.Y.Z` (or `vX.Y.Z-beta.N` for a pre-release) t
 `origin` triggers `.github/workflows/release-build.yml`, which:
 
 1. Runs the gate: CI's push to `main` must have passed rust-check,
-   cross-check, coverage and the full repo-guards set (committed secrets,
+   cross-check, coverage, the iOS device build, the public-profile E2E lanes, the
+   iOS launch gate and the full repo-guards set (committed secrets,
    tile-provider policy and the other static invariants) on the tagged commit.
    The gate reads that verdict rather than running the checks again, so tag
    the commit a push to `main` ended on (CI runs only each push's tip). If its
@@ -521,9 +522,8 @@ prefetch (`xcodebuild -resolvePackageDependencies`, naming no workspace)
 against the project's file, then the build against the workspace's. When the
 plugin's `Package.swift` no longer allows a pin, Xcode re-resolves to the
 newest allowed release without saying so;
-`scripts/ci/check_ios_native_pinned.py`, run after build-check's iOS build, the
-launch gate's candidate and the TestFlight archive, then fails with the
-revision the build used and the one pinned. So a bump of `image_cropper` (or
+`scripts/ci/check_ios_native_pinned.py`, run after ios-build's iOS build, the launch gate's candidate and the TestFlight archive, then
+fails with the revision the build used and the one pinned. So a bump of `image_cropper` (or
 of any plugin that brings a remote Swift package) needs both files bumped by
 hand, in the same pull request:
 
@@ -539,7 +539,7 @@ hand, in the same pull request:
    spelled exactly as in `Package.swift`; `identity` is its last path component,
    lowercased, without `.git`. A package the plugin newly brings is a new native
    dependency: review it, then add a pin of the same shape.
-4. Let CI prove it: build-check's iOS job runs the check. On a Mac, after
+4. Let CI prove it: `ios-build` runs the check. On a Mac, after
    committing the bump (the check reads HEAD's pins), `flutter clean &&
    flutter build ios --debug --no-codesign && python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages`
    from `haven/` does the same; `flutter clean` drops the checkout an earlier

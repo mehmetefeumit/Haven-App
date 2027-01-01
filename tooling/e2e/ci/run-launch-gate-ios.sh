@@ -725,6 +725,9 @@ def phrases(msg):
     if "Assertion did invalidate due to timeout" in msg:
         out.append("an assertion expired")
     return out
+# Every test installs, and so terminates, the bundle of XCTest itself, whose id
+# starts with this one: a record naming only that is not about the app.
+runner, app = sys.argv[2] + ".launchgate.uitests", sys.argv[2]
 seen = []
 with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
     for raw in f:
@@ -736,7 +739,10 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
             continue
         proc = os.path.basename(str(rec.get("processImagePath") or ""))
         proc = proc if name.fullmatch(proc) else "?"
-        for p in phrases(str(rec.get("eventMessage") or "")):
+        msg = str(rec.get("eventMessage") or "")
+        if app not in msg.replace(runner, ""):
+            continue
+        for p in phrases(msg):
             line = "  %s: %s" % (proc, p)
             if line not in seen:
                 seen.append(line)
@@ -744,7 +750,7 @@ if not seen:
     print("  none")
 for line in seen[:24]:
     print(line)
-' "${out}" >"${out}.summary"
+' "${out}" "${BUNDLE_ID}" >"${out}.summary"
   note "leg $1: termination records the simulator logged for the app during the leg:"
   cat "${out}.summary" >>"${SUMMARY_LOG}"
 }
@@ -785,6 +791,7 @@ run_test() {
   LAUNCH_REASON=""
   local log="${WORK}/${leg}.log" mark="${WORK}/${leg}.ips-mark" crashes since diagnose=0
   : >"${log}"
+  note "leg ${leg}: host load before ${method}: $(uptime | sed 's/.*averages*: *//')"
   ips_mark "${mark}"
   since="$(date '+%Y-%m-%d %H:%M:%S')"
   run_bounded "${TEST_SECS}" "${KILL_GRACE_SECS}" "${log}" env "$@" xcodebuild test-without-building \
@@ -1032,7 +1039,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=138
+  local -r SELF_TEST_FIXTURES=139
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1331,7 +1338,8 @@ EOF
 {"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/usr/libexec/runningboardd","eventMessage":"[app<application.com.oblivioustech.haven.@DEVICE@(501)>:4242] Process exited: <RBSProcessExitContext| specific, status:<RBSProcessExitStatus| domain:signal(2) code:SIGKILL(9)>>."}
 {"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/sbin/launchd_sim","eventMessage":"[UIKitApplication:com.oblivioustech.haven[4f1d][rb-legacy] [4242]] exited due to SIGKILL | sent by runningboardd[77], ran for 146151ms"}
 {"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/sbin/launchd_sim","eventMessage":"[UIKitApplication:com.oblivioustech.haven[4f1d][rb-legacy] [4242]] termination reason: OS_REASON_RUNNINGBOARD | <RBSTerminateContext| code:0x8BADF00D>"}
-{"count":4,"finished":1}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/usr/libexec/runningboardd","eventMessage":"Received termination request from [osservice<com.apple.installcoordinationd>:77] on <RBSProcessPredicate <RBSProcessBundleIdentifierPredicate \"com.oblivioustech.haven.launchgate.uitests.xctrunner\">> with context <RBSTerminateContext| explanation:installcoordinationd app>"}
+{"count":5,"finished":1}
 EOF
   _app() { # <dir> <which>
     mkdir -p "$1"
@@ -1615,11 +1623,13 @@ EOF2
   _case "a vanished app's termination is read from the simulator's log" 1 \
     'LaunchGateUITests.swift:107: error: .*does not have a process ID' \
     '^leg upgrade: the app was not running after the test$' \
+    '^leg upgrade: host load before testUpgradedCandidateRelaunch: [0-9]+[.,][0-9]' \
     '^  runningboardd: terminated with context domain 10 code 0x8BADF00D \(scene-create watchdog transgression\) watchdog event scene-create$' \
     '^  runningboardd: exhausted its wall-clock allowance of 19.97 s$' \
     '^  runningboardd: process exit specific; domain signal\(2\) code SIGKILL\(9\)$' \
     '^  launchd_sim: exited on SIGKILL, sent by runningboardd, after 146151 ms$' \
     '^  launchd_sim: reason OS_REASON_RUNNINGBOARD$' '^  launchd_sim: terminated with context code 0x8BADF00D$'
+  _absent "a record of XCTest's own bundle is not the app's" 'installcoordinationd app'
   _absent "a termination record keeps no pid" '4242'
   _absent "a termination record keeps no identity" 'application.com.oblivioustech'
   _absent "a termination record keeps no device UUID" 'ABCDEF01-2345'

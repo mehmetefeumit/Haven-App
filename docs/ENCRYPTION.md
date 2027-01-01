@@ -91,9 +91,9 @@ platform secure storage:
 - **SQLCipher database key (Rust core):** stored via platform keyring backends from
   the [keyring-rs](https://github.com/open-source-cooperative/keyring-rs) ecosystem
   — `apple-native-keyring-store` (iOS/macOS Keychain),
-  `zbus-secret-service-keyring-store` (Linux Secret Service),
   `windows-native-keyring-store` (Windows Credential Manager),
-  `android-native-keyring-store` (Android Keystore).
+  `android-native-keyring-store` (Android Keystore). Linux is not a supported
+  platform: it has no store, and keyring setup there returns an error.
 - **Nostr identity secret bytes (Flutter):**
   [`flutter_secure_storage`](https://github.com/juliansteenbakker/flutter_secure_storage)
   (iOS Keychain / Android Keystore / etc.).
@@ -115,7 +115,7 @@ platform secure storage:
 | `poly1305` | 0.8.0 | Poly1305 MAC | https://github.com/RustCrypto/universal-hashes |
 | `ed25519-dalek` | 2.2.0 | Ed25519 signatures (MLS) | https://github.com/dalek-cryptography/curve25519-dalek |
 | `x25519-dalek` | 2.0.1, 3.0.0 | X25519 ECDH (MLS) | https://github.com/dalek-cryptography/curve25519-dalek |
-| `curve25519-dalek` | 4.1.3, 5.1.0 | Curve25519 field/group ops | https://github.com/dalek-cryptography/curve25519-dalek |
+| `curve25519-dalek` | 4.1.4, 5.1.0 | Curve25519 field/group ops | https://github.com/dalek-cryptography/curve25519-dalek |
 | `secp256k1` | 0.29.1 | secp256k1 Schnorr/ECDH (Nostr) | https://github.com/rust-bitcoin/rust-secp256k1 |
 | `bitcoin_hashes` | 0.14.1 | Hashes for Nostr/secp256k1 | https://github.com/rust-bitcoin/rust-bitcoin |
 | `sha2` | 0.10.9, 0.11.0 | SHA-256/512 | https://github.com/RustCrypto/hashes |

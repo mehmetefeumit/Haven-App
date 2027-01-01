@@ -11,13 +11,12 @@ plugins {
 
 android {
     namespace = "com.oblivioustech.haven"
-    // compileSdk = which API surface is visible at compile time. Newer
-    // androidx libraries pulled in by Flutter plugins (e.g. androidx.datastore
-    // via shared_preferences_android) require compileSdk 36, and the Android
+    // compileSdk = which API surface is visible at compile time. Libraries set
+    // its floor (zxing-cpp 3.2 requires 37), and the Android
     // toolchain treats this as backward-compatible. Runtime behaviour is
     // governed by targetSdk below, not by this value — do NOT pin this lower
     // to control FGS-type or background-start behaviour.
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

@@ -30,7 +30,7 @@
 /// boundary by `force_release_does_not_release_while_a_manager_handle_is_alive`
 /// and `a_live_manager_is_visible_to_the_session_liveness_query`
 /// (`rust_builder/src/api.rs`) — a released guard IS re-acquirable — and at
-/// runtime by the `e2e-fgs-publish` lane, for the ORDINARY pause-time handoff.
+/// runtime by the `fgs-publish` lane, for the ORDINARY pause-time handoff.
 /// No E2E lane currently drives a genuinely-killed main isolate through this
 /// exact reclaim path (the one-off `p0-1-session-probe` workflow that answered
 /// the underlying design question was deleted once its answer was recorded in

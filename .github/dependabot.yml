@@ -92,7 +92,6 @@ updates:
         patterns:
           - "keyring-core"
           - "*-native-keyring-store"
-          - "zbus-secret-service-keyring-store"
         update-types: ["minor", "patch"]
       # RustCrypto's hash traits: sha2, hmac and digest share `digest`'s
       # major, so one alone does not compile against the others.
@@ -123,7 +122,6 @@ updates:
         exclude-patterns:
           - "keyring-core"
           - "*-native-keyring-store"
-          - "zbus-secret-service-keyring-store"
           - "sha2"
           - "hmac"
           - "digest"
@@ -156,7 +154,6 @@ updates:
         exclude-patterns:
           - "keyring-core"
           - "*-native-keyring-store"
-          - "zbus-secret-service-keyring-store"
           - "sha2"
           - "hmac"
           - "digest"
@@ -185,8 +182,6 @@ updates:
       - dependency-name: "keyring-core"
         update-types: ["version-update:semver-major"]
       - dependency-name: "*-native-keyring-store"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "zbus-secret-service-keyring-store"
         update-types: ["version-update:semver-major"]
       #   sha2 0.11 / hmac 0.13 / digest 0.11: openmls and hkdf still pin
       #     hmac 0.12, and the new traits need call-site changes.

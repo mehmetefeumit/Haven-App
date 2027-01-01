@@ -1,8 +1,8 @@
-/// The e2e-integration lane builds exactly the targets it drives, and both
+/// The integration lane builds exactly the targets it drives, and both
 /// include the Welcome redelivery and the online onboarding scenarios.
 ///
-/// The two lists live in different files (`build-integration-apks.sh`
-/// builds, `e2e-integration.yml` drives). A target built but never driven
+/// The two lists are separate fields of its row in `tooling/e2e/lanes.json`
+/// (`apks` builds, `drive` drives). A target built but never driven
 /// reports nothing; one driven but never built fails at install, far from
 /// its cause. The redelivery scenario is the one proof, on a device, that an
 /// owed Welcome is sent again as the same event; the onboarding scenario is the
@@ -10,33 +10,30 @@
 /// would stay green.
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
 const _redelivery = 'integration_test/welcome_redelivery_test.dart';
 const _onboarding = 'integration_test/onboarding_online_test.dart';
-const _driveStep = 'script: bash tooling/e2e/ci/run-with-deadline.sh';
 
-Set<String> _built() => RegExp(
-  r'^\s+"(integration_test/[^"]+\.dart)"\s*$',
-  multiLine: true,
-)
-    .allMatches(
-      File('../tooling/e2e/ci/build-integration-apks.sh').readAsStringSync(),
-    )
-    .map((m) => m.group(1)!)
-    .toSet();
+final Map<String, dynamic> _row =
+    ((jsonDecode(File('../tooling/e2e/lanes.json').readAsStringSync())
+                as Map<String, dynamic>)['lanes']
+            as List)
+        .cast<Map<String, dynamic>>()
+        .singleWhere((lane) => lane['id'] == 'integration');
 
-Set<String> _driven() {
-  final drive = File('../.github/workflows/e2e-integration.yml')
-      .readAsLinesSync()
-      .singleWhere((line) => line.trimLeft().startsWith(_driveStep));
-  return RegExp(r'(integration_test/\S+\.dart)=')
-      .allMatches(drive)
-      .map((m) => m.group(1)!)
-      .toSet();
-}
+Set<String> _built() => {
+  for (final apk in _row['apks'] as List) (apk as Map)['target'] as String,
+};
+
+Set<String> _driven() => {
+  for (final drive in _row['drive'] as List)
+    for (final word in (drive as Map)['argv'] as List)
+      if ((word as String).contains('=')) word.substring(0, word.indexOf('=')),
+};
 
 void main() {
   test('the lane builds exactly the targets it drives', () {
