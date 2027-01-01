@@ -32,7 +32,7 @@ use crate::nostr::mls::types::{EpochId, GroupId, LocationMessageResult, MdkError
 use crate::nostr::mls::{
     event_to_transport_message, Held, RetentionBoundPeeler, ScreenedIngest, DEFAULT_EXPORTER_LABEL,
 };
-use crate::relay::fanout::Publishing;
+use crate::relay::fanout::{DriveMode, Publishing};
 use crate::relay::runtime_transport as transport;
 use crate::relay::VerifiedEvent;
 
@@ -50,6 +50,9 @@ pub use marmot_session::{MonotonicClock, SystemMonotonicClock};
 /// The shape the live plane's map has
 /// ([`LiveSyncCore::new_local_with_relay_map_for_test`](crate::relay::live_sync::LiveSyncCore::new_local_with_relay_map_for_test)),
 /// so one closure can serve both.
+///
+/// Each address needs a target of its own: two dialled at one socket would
+/// share one relay object, and dropping either would drop it for both.
 pub type RelayMap = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 // ── What bounds are priced from ──────────────────────────────────────────────
@@ -138,7 +141,9 @@ pub struct StoredReads {
     /// How many opened messages are kept from epochs above the circle's own:
     /// the engine's uncapped buffer (Security Rule 12).
     pub buffered_inputs: usize,
-    /// Whether the current epoch's group-event secret can be derived.
+    /// Whether the current epoch's group-event secret can be derived. `false`
+    /// only of a circle the engine loaded: one it does not answer for is an
+    /// error of the whole read.
     pub holds_group_secret: bool,
     /// Whether a proposal waits for a commit to carry it.
     pub proposal_pending: bool,
@@ -170,10 +175,13 @@ impl StoredInput {
 
 /// What one ingest answered, and what it and the advance after it handed on.
 pub struct Settled {
-    /// The engine's own answer, or the screen's.
-    pub ingest: ScreenedIngest,
+    /// The engine's own answer, or the screen's; `None` when the ingest erred
+    /// after something had been handed on.
+    pub ingest: Option<ScreenedIngest>,
     /// What a plane would have been handed.
     pub replayed: Vec<LocationMessageResult>,
+    /// See [`PollOutcome::errored`](crate::relay::fanout::PollOutcome::errored).
+    pub errored: bool,
 }
 
 /// The kind and the source epoch of an opened message's row; `None` for any
@@ -237,7 +245,8 @@ impl CircleManager {
     ///
     /// # Errors
     ///
-    /// When the store cannot say, or no session is open.
+    /// When the store cannot say, no session is open, or the engine does not
+    /// answer for the circle: not hydrated, quarantined, disbanded.
     pub async fn stored_reads_for_test(
         &self,
         group: &GroupId,
@@ -287,35 +296,47 @@ impl CircleManager {
                 .filter_map(projected)
                 .filter(|(_, source)| source.is_some_and(|source| source > epoch))
                 .count(),
-            holds_group_secret: reading.holds_group_secret_for_test(group),
+            holds_group_secret: reading
+                .group_secret_for_test(group)
+                .map_err(seam)?
+                .is_some(),
             proposal_pending: pending_proposal_in_window(store, group).map_err(unread)?,
             ids,
         })
     }
 
-    /// Takes `event` in as a plane that only finishes does, calls `step` —
-    /// where a test moves MDK's convergence clock past its window — and
-    /// advances the circles the ingest left owing it, all in one hold.
+    /// Takes `event` in as a poll that only finishes does
+    /// ([`Publishing::ingest_for_poll`]), calling `step` — where a test moves
+    /// MDK's convergence clock past its window — before it advances the
+    /// circles the ingest left owing it, all in one hold.
     ///
     /// Nothing is waited for: what the one advance leaves collecting is owed
-    /// to the next plane, as a plane leaves it.
+    /// to the next plane, as a plane leaves it. Like
+    /// [`Self::ingest_for_test`] it does not verify `event`: a forged one has
+    /// to come through a relay, where `Event::verify()` admits what is handed
+    /// on (Security Rule 16).
     ///
     /// # Errors
     ///
-    /// When no hold can be taken, or the ingest or an advance erred.
+    /// As [`Publishing::ingest_for_poll`].
     pub async fn ingest_and_settle_for_test(
         &self,
         event: &Event,
         step: impl FnOnce() + Send,
     ) -> Result<Settled> {
-        let (ingest, replayed) = Publishing {
+        let event = VerifiedEvent::from_pool(event.clone());
+        let (outcome, ingest) = Publishing {
             host: self.host(),
             state: self.receive_state(),
             circles: self,
         }
-        .ingest_and_settle_for_test(&VerifiedEvent::from_pool(event.clone()), step)
+        .poll_one(DriveMode::FinishOnly, &event, step)
         .await?;
-        Ok(Settled { ingest, replayed })
+        Ok(Settled {
+            ingest,
+            replayed: outcome.replayed,
+            errored: outcome.errored,
+        })
     }
 
     /// The newest message of `kind` this device stored opened for `group`,
@@ -363,9 +384,15 @@ impl CircleManager {
     /// Only the author of a commit keeps the note its confirm left on the row:
     /// to any other device the commit is a peer's.
     ///
+    /// The event is recorded processed too, as an ingest records it, so a
+    /// later copy of it is a duplicate — when `input` is the sender's own row:
+    /// a receiver's does not name its event, and one staged from it leaves
+    /// that event unprocessed.
+    ///
     /// # Errors
     ///
-    /// When `input` is not an opened message, or the store cannot be written.
+    /// When `input` is not an opened message, is a receiver's row of a
+    /// message this device sent, or the store cannot be written.
     pub async fn stage_stored_input_for_test(
         &self,
         input: &StoredInput,
@@ -386,9 +413,20 @@ impl CircleManager {
             .filter(|stamp| stamp.committer == reading.self_id())
             .cloned();
         let mut message = payload.as_openmls_wire().ok_or_else(not_opened)?.clone();
-        let kept = self.host().store().get_message(&source.id);
-        if !kept.is_ok_and(|row| projected(&row).is_some()) {
-            message.id = MessageId::new(input.received_id.to_vec());
+        let store = self.host().store();
+        let received_id = MessageId::new(input.received_id.to_vec());
+        let mut arrived_as = None;
+        match store.get_message(&source.id) {
+            Ok(row) if projected(&row).is_some() => {}
+            // The sender's own marker: its row is under the event's id.
+            Ok(_) if source.id == received_id => {
+                return Err(seam("this device sent it: stage its own row"));
+            }
+            Ok(_) | Err(StorageError::NotFound) => {
+                arrived_as = (source.id != received_id).then_some(&source.id);
+                message.id = received_id;
+            }
+            Err(e) => return Err(unread(e)),
         }
         let id = message.id.clone();
         message.timestamp = Timestamp(message.timestamp.0.saturating_sub(older_by));
@@ -396,8 +434,7 @@ impl CircleManager {
             Some(stamp) => StoredMessagePayload::own_commit_wire(message, stamp),
             None => StoredMessagePayload::openmls_wire(message),
         };
-        self.host()
-            .store()
+        store
             .put_message(&MessageRecord {
                 id,
                 group_id: source.group_id.clone(),
@@ -406,7 +443,12 @@ impl CircleManager {
                 payload: payload.encode().map_err(|_| not_opened())?,
                 deferred_peel: None,
             })
-            .map_err(unread)
+            .map_err(unread)?;
+        arrived_as.map_or(Ok(()), |event| {
+            store
+                .put_processed_transport_id(&source.group_id, event)
+                .map_err(unread)
+        })
     }
 
     /// `sealed`, a location of `group` signed at this device's current epoch,
@@ -435,6 +477,7 @@ impl CircleManager {
                 .await
                 .map_err(|Held| CircleError::EngineHeld)?
                 .group_secret_for_test(group)
+                .map_err(seam)?
                 .ok_or_else(|| seam("the circle has no group secret"))?;
             let route = self.nostr_group_id_for(group).map(|id| id.to_vec());
             GroupContextSnapshot::new(

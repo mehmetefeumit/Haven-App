@@ -1257,20 +1257,29 @@ impl std::ops::Deref for Reading<'_> {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Reading<'_> {
-    /// The epoch `group` is at and its group-event secret, when the runtime
-    /// can derive it.
+    /// The epoch `group` is at and its group-event secret; `None` when the
+    /// engine loaded the circle and could not derive it, as once this device
+    /// is out of it.
+    ///
+    /// # Errors
+    ///
+    /// The error's fixed code, when the engine does not answer for the
+    /// circle: not hydrated, quarantined, or its state unreadable.
     pub(crate) fn group_secret_for_test(
         &self,
         group: &GroupId,
-    ) -> Option<(EpochId, cgka_traits::SecretBytes)> {
-        self.0
+    ) -> Result<Option<(EpochId, cgka_traits::SecretBytes)>, &'static str> {
+        // Loads the circle: MDK gives a failed load and a refused export the
+        // same error, and the export reads the state this leaves in its cache.
+        kind_of(self.0.app_component(group, NOSTR_ROUTING_COMPONENT_ID))?;
+        match self
+            .0
             .exporter_secret_with_epoch(group, super::DEFAULT_EXPORTER_LABEL, 32)
-            .ok()
-    }
-
-    /// Whether the runtime can derive `group`'s current group-event secret.
-    pub(crate) fn holds_group_secret_for_test(&self, group: &GroupId) -> bool {
-        self.group_secret_for_test(group).is_some()
+        {
+            Ok(secret) => Ok(Some(secret)),
+            Err(e) if matches!(e.as_engine_error(), Some(EngineError::Backend(_))) => Ok(None),
+            Err(e) => Err(e.kind()),
+        }
     }
 }
 

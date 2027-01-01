@@ -1,19 +1,27 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use cgka_traits::ingest::IngestOutcome;
+use cgka_engine::ManualConvergenceClock;
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
 use nostr::prelude::{Keys, Kind};
 use nostr_sdk::local_relay::LocalRelay;
+use storage_sqlite::SqlCipherKey;
 use tokio::sync::broadcast::Receiver;
 
 use super::*;
 use crate::circle::relay_prefs::RelayType;
 use crate::circle::{CircleConfig, MemberKeyPackage};
 use crate::location::LocationMessage;
+use crate::nostr::mls::storage::{
+    delete_openmls_group_state_for_test, openmls_group_keys_for_test,
+    set_stored_message_write_fault_naming_for_test, StorageConfig,
+};
 use crate::nostr::mls::{
     admin_policy_payload_for_test, build_kp_maintenance_events, queue_admin_policy_intent_for_test,
     TestOpenOptions,
 };
+use crate::relay::fanout::{LocationSeal, SendHeld};
 use crate::relay::live_sync::{CircleSpec, Claim, LiveSyncCore, LiveSyncEvent};
 use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
 use crate::relay::RelayManager;
@@ -30,12 +38,16 @@ struct Clocks {
     started: Instant,
     started_ms: u64,
     ahead_ms: AtomicU64,
+    /// MDK's convergence clock of a device whose window passes only when a
+    /// test steps past it ([`device`]).
+    window: ManualConvergenceClock,
 }
 
 impl Clocks {
     fn step(&self, by: Duration) {
         let by = u64::try_from(by.as_millis()).expect("a test's step");
         self.ahead_ms.fetch_add(by, Ordering::SeqCst);
+        self.window.advance_ms(by);
     }
 
     fn ahead_ms(&self) -> u64 {
@@ -72,25 +84,49 @@ struct Device {
     manager: Arc<CircleManager>,
     keys: Keys,
     clocks: Arc<Clocks>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
+/// A device whose convergence windows pass only when its clocks are stepped.
 fn device() -> Device {
     device_dialling(None)
 }
 
 fn device_dialling(relay_map: Option<RelayMap>) -> Device {
+    let clocks = clocks();
+    let window = Arc::new(clocks.window.clone());
     let dir = tempfile::tempdir().expect("a directory");
-    let keys = Keys::generate();
-    let clocks = Arc::new(Clocks {
+    opened_in(dir, Keys::generate(), clocks, window, relay_map)
+}
+
+/// A device whose convergence windows pass by themselves, for a live plane.
+fn live_device() -> Device {
+    let clocks = clocks();
+    let dir = tempfile::tempdir().expect("a directory");
+    opened_in(dir, Keys::generate(), clocks.clone(), clocks, None)
+}
+
+fn clocks() -> Arc<Clocks> {
+    let started_ms = SystemWallClock.now_ms();
+    Arc::new(Clocks {
         started: Instant::now(),
-        started_ms: SystemWallClock.now_ms(),
+        started_ms,
         ahead_ms: AtomicU64::new(0),
-    });
+        window: ManualConvergenceClock::new(0, started_ms),
+    })
+}
+
+fn opened_in(
+    dir: tempfile::TempDir,
+    keys: Keys,
+    clocks: Arc<Clocks>,
+    convergence: Arc<dyn ConvergenceClock>,
+    relay_map: Option<RelayMap>,
+) -> Device {
     let options = TestOpenOptions {
         wall: clocks.clone(),
         uptime: clocks.clone(),
-        convergence: Some(clocks.clone()),
+        convergence: Some(convergence),
         relay_map,
     };
     let relays = Arc::new(RelayManager::new());
@@ -101,8 +137,31 @@ fn device_dialling(relay_map: Option<RelayMap>) -> Device {
         manager: Arc::new(manager),
         keys,
         clocks,
-        _dir: dir,
+        dir,
     }
+}
+
+impl Device {
+    /// This device's next session, `between` run over its store with none
+    /// open.
+    fn restarted_over(self, between: impl FnOnce(&Path, &SqlCipherKey)) -> Self {
+        let Self {
+            manager,
+            keys,
+            clocks,
+            dir,
+        } = self;
+        drop(manager);
+        with_store(dir.path(), between);
+        let window = Arc::new(clocks.window.clone());
+        opened_in(dir, keys, clocks, window, None)
+    }
+}
+
+/// Runs `with` over the session's store in `dir`.
+fn with_store(dir: &Path, with: impl FnOnce(&Path, &SqlCipherKey)) {
+    let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+    with(&StorageConfig::new(dir).database_path(), &key);
 }
 
 /// The map that dials `to` for `from`, and any other relay where it is.
@@ -135,6 +194,11 @@ async fn invitable(device: &Device, inbox: &str) -> MemberKeyPackage {
 
 /// A circle `founder` makes on `relay`, joined by `members`.
 async fn circle_of(founder: &Device, members: &[&Device], relay: &str) -> GroupId {
+    circle_on(founder, members, &[relay]).await
+}
+
+/// [`circle_of`], on each of `relays`.
+async fn circle_on(founder: &Device, members: &[&Device], relays: &[&str]) -> GroupId {
     let mut invited = Vec::new();
     for member in members {
         invited.push(invitable(member, "wss://inbox.example.com").await);
@@ -144,7 +208,7 @@ async fn circle_of(founder: &Device, members: &[&Device], relay: &str) -> GroupI
         .create_circle(
             &founder.keys,
             invited,
-            &CircleConfig::new("Test").with_relays([relay.to_owned()]),
+            &CircleConfig::new("Test").with_relays(relays.iter().map(|relay| (*relay).to_owned())),
         )
         .await
         .expect("the circle is created");
@@ -317,7 +381,7 @@ async fn a_device_stepped_a_day_ahead_shares_with_a_peer_on_real_time() {
     let relay = LocalRelay::new();
     relay.run().await.expect("the relay runs");
     let url = relay.url().await.to_string();
-    let (ahead, peer) = (device(), device());
+    let (ahead, peer) = (live_device(), live_device());
     let group = circle_of(&peer, &[&ahead], &url).await;
     let spec = [CircleSpec {
         group_id_hex: hex::encode(peer.manager.nostr_group_id_for(&group).expect("the id")),
@@ -380,13 +444,15 @@ async fn a_device_stepped_a_day_ahead_shares_with_a_peer_on_real_time() {
 // ── The stored state ─────────────────────────────────────────────────────────
 
 /// A commit a relay may hold reads pending under the address the circle
-/// names, though a map sent it elsewhere; the same bytes accepted, it reads
-/// confirmed or gone, and the circle holds its secret throughout.
+/// names, though a map sent it elsewhere, and what a peer sends meanwhile
+/// reads kept unopened; the same bytes accepted, the change reads gone, and
+/// the circle holds its secret throughout.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stored_reads_follow_a_change_from_pending_to_confirmed() {
     let (named, mapped) = (ScriptedRelay::start(), ScriptedRelay::start());
     let alice = device_dialling(Some(to_instead_of(&named, &mapped)));
-    let group = circle_of(&alice, &[&device()], named.url()).await;
+    let bob = device();
+    let group = circle_of(&alice, &[&bob], named.url()).await;
     let before = reads(&alice, &group, &[]).await;
     assert!(before.fanouts.is_empty() && before.queued_intents == 0);
     assert!(before.holds_group_secret && !before.proposal_pending);
@@ -413,6 +479,19 @@ async fn the_stored_reads_follow_a_change_from_pending_to_confirmed() {
         .as_ref()
         .is_some_and(|row| row.state == MessageState::Sent && !row.raw));
 
+    let waiting = shares(&bob, &group, 1.0).await;
+    let _held = alice
+        .manager
+        .ingest_for_test(&waiting)
+        .await
+        .expect("taken in");
+    let parked = &reads(&alice, &group, &[waiting.id.to_bytes()]).await.ids[0];
+    assert!(parked
+        .row
+        .as_ref()
+        .is_some_and(|row| row.raw && row.state == MessageState::Retryable));
+    assert!(!parked.processed);
+
     mapped.on_publish(|_| Verdict::Keep);
     alice.clocks.step(2 * RESEND_MAX);
     let now_ms = alice.clocks.now_ms();
@@ -431,6 +510,70 @@ async fn the_stored_reads_follow_a_change_from_pending_to_confirmed() {
         .iter()
         .all(|record| record.standing != FanoutStanding::Pending));
     assert!(after.holds_group_secret);
+}
+
+/// A change one of its two relays accepted reads confirmed, each relay with
+/// its own answer, while the other is still owed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_change_reads_each_relays_own_answer() {
+    let (keeps, hangs_up) = (ScriptedRelay::start(), ScriptedRelay::start());
+    let alice = device();
+    let group = circle_on(&alice, &[&device()], &[keeps.url(), hangs_up.url()]).await;
+    let before = epoch(&alice, &group);
+
+    hangs_up.on_publish(|_| Verdict::HangUp);
+    let _changed = alice
+        .manager
+        .add_members_driven(&group, &[invitable(&device(), keeps.url()).await])
+        .await
+        .expect("invited");
+
+    let read = reads(&alice, &group, &[]).await;
+    let changes: Vec<_> = read
+        .fanouts
+        .iter()
+        .filter(|record| is_change(&record.event))
+        .collect();
+    let [record] = changes.as_slice() else {
+        panic!("one change is recorded");
+    };
+    assert!(record.standing == FanoutStanding::Confirmed);
+    let answer_of = |relay: &ScriptedRelay| {
+        let named = |(url, _): &&(String, bool)| url.trim_end_matches('/') == relay.url();
+        record
+            .relays
+            .iter()
+            .find(named)
+            .map(|(_, accepted)| *accepted)
+    };
+    assert_eq!(
+        [answer_of(&keeps), answer_of(&hangs_up)],
+        [Some(true), Some(false)]
+    );
+    assert!(record.relays.len() == 2, "it goes to two relays");
+    assert!(epoch(&alice, &group) == before + 1, "applied");
+}
+
+/// A circle the engine set aside because it could not load it is an error,
+/// never one whose secret is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_circle_the_engine_did_not_load_is_not_read_as_one_without_its_secret() {
+    let alice = device();
+    let relay = ScriptedRelay::start();
+    let group = circle_of(&alice, &[&device()], relay.url()).await;
+    assert!(reads(&alice, &group, &[]).await.holds_group_secret);
+
+    let alice = alice.restarted_over(|db, key| {
+        for state in openmls_group_keys_for_test(db, key).expect("its MLS state") {
+            assert!(delete_openmls_group_state_for_test(db, key, &state).expect("deleted") > 0);
+        }
+    });
+    assert!(
+        alice.manager.host().store().get_group(&group).is_ok(),
+        "premise: the circle is still stored"
+    );
+    let read = alice.manager.stored_reads_for_test(&group, &[]).await;
+    assert!(matches!(read, Err(CircleError::Mls(_))));
 }
 
 /// A change waiting queued is counted, and a device removed from the circle
@@ -516,7 +659,8 @@ async fn a_commit_is_applied_in_one_call_when_its_window_is_stepped_past() {
         .ingest_and_settle_for_test(&commit, || bob.clocks.step(PAST_THE_WINDOW))
         .await
         .unwrap_or_else(|_| panic!("taken in"));
-    let ScreenedIngest::Ingested(answer) = &stepped.ingest else {
+    assert!(!stepped.errored);
+    let Some(ScreenedIngest::Ingested(answer)) = &stepped.ingest else {
         panic!("the engine answers");
     };
     assert!(!matches!(answer.outcome, IngestOutcome::Ignored { .. }));
@@ -531,9 +675,93 @@ async fn a_commit_is_applied_in_one_call_when_its_window_is_stepped_past() {
     let unstepped = carol
         .manager
         .ingest_and_settle_for_test(&commit, || ())
-        .await;
-    assert!(unstepped.is_ok());
+        .await
+        .unwrap_or_else(|_| panic!("taken in"));
+    assert!(!unstepped.errored);
     assert!(epoch(&carol, &group) == before, "collecting");
+}
+
+/// One poll by either entry: whether it erred, where the locations it handed
+/// on were, and whether it left the circle owed to the next plane.
+async fn polled(seam: bool, device: &Device, group: &GroupId, event: &Event) -> Polled {
+    let (errored, replayed) = if seam {
+        let settled = device
+            .manager
+            .ingest_and_settle_for_test(event, || ())
+            .await
+            .unwrap_or_else(|_| panic!("taken in"));
+        (settled.errored, settled.replayed)
+    } else {
+        let event = VerifiedEvent::from_pool(event.clone());
+        let outcome = device
+            .manager
+            .ingest_polled(DriveMode::FinishOnly, &event)
+            .await
+            .unwrap_or_else(|_| panic!("taken in"));
+        (outcome.errored, outcome.replayed)
+    };
+    Polled {
+        errored,
+        latitudes: replayed.iter().filter_map(latitude).collect(),
+        owed: device
+            .manager
+            .receive_state()
+            .take_owed_advance()
+            .contains(group),
+    }
+}
+
+#[derive(PartialEq)]
+struct Polled {
+    errored: bool,
+    latitudes: Vec<i32>,
+    owed: bool,
+}
+
+fn latitude(told: &LocationMessageResult) -> Option<i32> {
+    let LocationMessageResult::Location { content, .. } = told else {
+        return None;
+    };
+    let fix = LocationMessage::from_string(content).expect("a location");
+    #[allow(clippy::cast_possible_truncation)]
+    Some(fix.latitude.round() as i32)
+}
+
+/// A poll whose advance errs after its event was read hands the location on,
+/// says it erred and owes the circle on, by the product's entry and by the
+/// seam alike: the two are polled over the same stored state.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advance_that_errs_loses_nothing_the_poll_read_by_either_entry() {
+    let mut read = Vec::new();
+    for seam in [false, true] {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = circle_of(&alice, &[&bob], relay.url()).await;
+        let parked = shares(&bob, &group, 10.0).await;
+        let next = shares(&bob, &group, 20.0).await;
+
+        // Alice's commit is resent and confirmed by the first poll, and the
+        // replay of what was parked behind it fails for as long as the fault
+        // stands.
+        relay.on_publish(|_| Verdict::HangUp);
+        let _unanswered = alice
+            .manager
+            .add_members_driven(&group, &[invitable(&device(), relay.url()).await])
+            .await;
+        relay.on_publish(|_| Verdict::Keep);
+        alice.clocks.step(2 * RESEND_MAX);
+        with_store(alice.dir.path(), |db, key| {
+            set_stored_message_write_fault_naming_for_test(db, key, parked.id.as_bytes(), true)
+                .expect("the fault is set");
+        });
+        read.push([
+            polled(seam, &alice, &group, &parked).await,
+            polled(seam, &alice, &group, &next).await,
+        ]);
+    }
+    assert!(read[0] == read[1], "the two entries differ");
+    let [_, next] = &read[1];
+    assert!(next.errored && next.owed && next.latitudes == [20]);
 }
 
 // ── The stagers ──────────────────────────────────────────────────────────────
@@ -549,6 +777,7 @@ async fn a_staged_row_is_the_one_an_ingest_writes_and_gates_the_circle() {
     let commit = commits(&alice, &group).await;
     let input = stored(&alice, &group, OpenMlsContentKind::Commit).await;
     assert!(input.id() == commit.id.as_bytes());
+    let _premise = shares(&carol, &group, 1.0).await;
 
     bob.manager
         .ingest_for_test(&commit)
@@ -570,11 +799,73 @@ async fn a_staged_row_is_the_one_an_ingest_writes_and_gates_the_circle() {
         .row
         .as_ref()
         .is_some_and(|row| row.state == MessageState::Retryable && !row.raw));
-    assert!(carol
+    let held = carol
         .manager
-        .seal_location_for_test(&group, &LocationMessage::new(1.0, 2.0))
+        .seal_location_driven(
+            &group,
+            &LocationMessage::new(1.0, 2.0),
+            DriveMode::Full,
+            carol.manager.host().gate().sends_epoch(),
+        )
         .await
-        .is_err());
+        .expect("the seal is asked");
+    assert!(matches!(
+        held.seal,
+        LocationSeal::Deferred(SendHeld::StoredInput)
+    ));
+
+    // The event itself, arriving later, is as known to both.
+    for device in [&bob, &carol] {
+        let again = device
+            .manager
+            .ingest_and_settle_for_test(&commit, || ())
+            .await
+            .unwrap_or_else(|_| panic!("taken in"));
+        let Some(ScreenedIngest::Ingested(answer)) = &again.ingest else {
+            panic!("the engine answers");
+        };
+        assert!(matches!(
+            answer.outcome,
+            IngestOutcome::Ignored {
+                category: InputRejectionCategory::Duplicate
+            }
+        ));
+    }
+}
+
+/// A receiver's row names no event, so the one staged from it leaves the
+/// event unprocessed; and it is refused in its sender's store, which keeps
+/// the message under the event already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receivers_row_is_staged_without_its_event_and_never_at_its_sender() {
+    let (alice, bob, carol) = (device(), device(), device());
+    let relay = ScriptedRelay::start();
+    let group = circle_of(&alice, &[&bob, &carol], relay.url()).await;
+    let commit = commits(&alice, &group).await;
+    bob.manager
+        .ingest_for_test(&commit)
+        .await
+        .expect("taken in");
+    let input = stored(&bob, &group, OpenMlsContentKind::Commit).await;
+    assert!(input.id() == input.received_id());
+    let staged_at = |device: &Device| {
+        let manager = Arc::clone(&device.manager);
+        let input = &input;
+        async move {
+            manager
+                .stage_stored_input_for_test(input, MessageState::Retryable, 0)
+                .await
+        }
+    };
+
+    assert!(staged_at(&carol).await.is_ok());
+    let ids = [input.received_id(), commit.id.to_bytes()];
+    let read = reads(&carol, &group, &ids).await;
+    assert!(read.ids[0].row.is_some() && !read.ids[1].processed);
+
+    assert!(matches!(staged_at(&alice).await, Err(CircleError::Mls(_))));
+    let read = reads(&alice, &group, &ids).await;
+    assert!(read.ids[0].row.as_ref().is_some_and(|row| row.raw));
 }
 
 /// The author's own store keeps the note its commit was confirmed with, and
@@ -605,7 +896,10 @@ async fn a_row_staged_in_its_authors_store_keeps_its_note_and_moves_its_date() {
 
     let (kept, moved, state) = row();
     assert!(kept == note && state == MessageState::Created);
-    assert_eq!(moved, dated - 300);
+    assert!(
+        dated.checked_sub(moved) == Some(300),
+        "moved by the time asked"
+    );
 }
 
 /// A real location signed again under a future epoch opens at a peer, which
@@ -646,7 +940,7 @@ async fn a_location_naming_a_future_epoch_is_buffered_by_a_peer() {
         .ingest_and_settle_for_test(&forged, || ())
         .await
         .unwrap_or_else(|_| panic!("taken in"));
-    let ScreenedIngest::Ingested(answer) = &taken.ingest else {
+    let Some(ScreenedIngest::Ingested(answer)) = &taken.ingest else {
         panic!("the engine answers");
     };
     assert!(matches!(answer.outcome, IngestOutcome::Buffered { .. }));
