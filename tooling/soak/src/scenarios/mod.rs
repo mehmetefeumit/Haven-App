@@ -1438,7 +1438,12 @@ mod tests {
             .await
             .expect("the plane goes down");
         let lost = world
-            .send_fix(sender, &group, &LocationMessage::new(7.0, 7.0))
+            .send_fix_unheld(
+                sender,
+                &group,
+                &LocationMessage::new(7.0, 7.0),
+                bounds::round_trip(Recovery::Reconnect),
+            )
             .await
             .expect("the device answers");
         assert!(

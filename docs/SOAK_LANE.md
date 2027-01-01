@@ -773,7 +773,11 @@ deferral. What the offer comes to (lost to a downed relay, its `OK`
 swallowed, acknowledged) is not graded: a location is superseded, never
 re-sent. What IS graded is the slot's probe after the heal, at the pool's
 reconnect bound, with the device that sent into the fault among its senders
-(the chain otherwise leaves its last device out as one), and the teardown
+(the chain otherwise leaves its last device out as one) — a relay whose dial
+failed is passed over by that device's locations for the product's re-dial
+wait, so a probe coming back from an outage is sealed again once a second
+while no relay is reached, and its send and its arrival share the one
+bound — and the teardown
 round's O1/O2/O6/O7 over the whole walk — so a send into a fault that wedged
 its sender's send path, or left anything in flight, is red. The schedule's
 floor counts it: one canary per scheduled send, caught only by a send the
@@ -1586,7 +1590,9 @@ Three numbers that are easy to conflate, and are not the same thing:
 | **26 / 65 min** | the drive step's cap and the job's |
 
 **Why the ceiling sits so far above the measured run (D4).** A healthy `pr` run
-measures about **seventy seconds** (the CI step, 71 s, 2026-11-29); the budget above is **1 380**. The two are
+measured about **seventy seconds** (the CI step, 71 s, 2026-11-29, before the
+v0.24 port; the ported run has no CI figure yet, and took 140-190 s on a busy
+4-core machine, 2027-01-01); the budget above is **1 380**. The two are
 not in tension, because a derived bound is only ever PAID when something fails
 to happen. The arms cost ~216 s of bound and the background schedule ~755 s —
 five graded probe rounds at the 100-second round trip over a re-dial
@@ -1599,7 +1605,7 @@ may not do.
 
 The cost of the wider ceiling is therefore not lane time. It is **how long a
 HUNG run blocks a pull request before it is reaped**: 24 minutes instead of 6.
-Nothing else changes — the p95 stays at build + ~70 s, and what names WHAT went
+Nothing else changes: what names WHAT went
 wrong is still the rig's rc taxonomy, never the deadline.
 
 **Recorded, for the lane's owner:** the `pr` job cap sits at **65**, above the

@@ -34,7 +34,7 @@ use haven_core::nostr::mls::storage::{
 use haven_core::relay::fanout::{LocationPublish, LocationSeal};
 
 use crate::oracle::vacuity::{ExpectationFloor, Observed};
-use crate::oracle::{Invariant, Reach, Recovery};
+use crate::oracle::{bounds, Invariant, Reach, Recovery};
 use crate::rig::{poll_until, DeviceTag, LogDrain, RigError, Step, TimelineSink};
 use crate::scenarios::{
     closing_pairs, grade_round, round, Absence, Arm, ArmOutcome, ScenarioWorld, WithheldAcks,
@@ -159,9 +159,15 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
         canaries += 1;
     }
 
-    // 3. …and the sibling circle in the SAME store still sends.
+    // 3. …and the sibling circle in the SAME store still sends, once the
+    //    reopened engine has taken in its REQs' stored replay.
     let sent = world
-        .send_fix(victim, &sibling_group, &LocationMessage::new(7.5, 8.25))
+        .send_fix_unheld(
+            victim,
+            &sibling_group,
+            &LocationMessage::new(7.5, 8.25),
+            bounds::subscribe_ladder() + bounds::round_trip(Recovery::Undisturbed),
+        )
         .await?;
     let sends = matches!(
         sent.seal,

@@ -15,7 +15,9 @@ use haven_core::circle::{CircleConfig, MemberKeyPackage};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::is_session_live;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
-use haven_core::relay::fanout::{DriveMode, LeaveOutcome, LeaveStatus, ResumeOutcome, SealOutcome};
+use haven_core::relay::fanout::{
+    DriveMode, LeaveOutcome, LeaveStatus, LocationSeal, ResumeOutcome, SealOutcome, SendHeld,
+};
 use haven_core::relay::live_sync::processor::group_cursor_stream;
 use haven_core::relay::live_sync::StopOutcome;
 use haven_core::test_seams::FanoutStanding;
@@ -1375,6 +1377,41 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
             .map_err(|_| RigError::Core(Step::Publish))
     }
 
+    /// [`Self::send_fix`], once `device` has taken in what it fetched: a
+    /// foreground entry's NIP-77 pass and a REQ's stored replay hold every
+    /// seal for the circle (Security Rule 10, `SendHeld::StoredInput`), and a
+    /// socket that comes back opens a new replay at any moment. The product's
+    /// answer is to seal again once nothing holds it, so that deferral is
+    /// waited out and made again, for `bound` at the most; a hold outliving
+    /// it, and every other answer, is the answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_fix`], and [`RigError::SessionNotLive`] if `device`
+    /// runs no engine.
+    pub async fn send_fix_unheld(
+        &self,
+        device: DeviceTag,
+        group: &GroupId,
+        location: &LocationMessage,
+        bound: Duration,
+    ) -> Result<SealOutcome, RigError> {
+        let sender = self.device(device)?;
+        let deadline = tokio::time::Instant::now() + bound;
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        loop {
+            let taken_in = sender.entry_pass_ended(left()).await?
+                && sender.unread_input_taken_in(group, left()).await?;
+            let sent = self.send_fix(device, group, location).await?;
+            if !matches!(sent.seal, LocationSeal::Deferred(SendHeld::StoredInput))
+                || !taken_in
+                || left().is_zero()
+            {
+                return Ok(sent);
+            }
+        }
+    }
+
     /// Hands `event` to `device` as the app's foreground poll does: taken in,
     /// the circle advanced, and whatever that staged recorded and sent.
     ///
@@ -1820,7 +1857,7 @@ mod tests {
     use crate::rig::doubles::{test_planes, RecordingTimeline, StubDrain, TestRelay};
     use crate::rig::plane::CapturedLine;
     use crate::rig::KillKind;
-    use haven_core::relay::fanout::{LocationPublish, LocationSeal};
+    use haven_core::relay::fanout::LocationPublish;
     use tokio::time::{Instant, MissedTickBehavior};
 
     type TestWorld = SimWorld<TestRelay, RecordingTimeline, StubDrain>;

@@ -197,7 +197,12 @@ async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
     // Application bytes sealed at the higher epoch: the one shape the engine
     // deliberately never resolves.
     let sealed = world
-        .send_fix(sender, group, &LocationMessage::new(1.0, 2.0))
+        .send_fix_unheld(
+            sender,
+            group,
+            &LocationMessage::new(1.0, 2.0),
+            bounds::round_trip(Recovery::Undisturbed),
+        )
         .await?;
     let LocationSeal::Sealed {
         event: Some(event), ..

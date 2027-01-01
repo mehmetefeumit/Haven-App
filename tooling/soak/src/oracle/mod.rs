@@ -1133,18 +1133,6 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     let mut deliveries = world.device(to)?.engine()?.bus().subscribe();
 
     let sender = world.device(from)?;
-    // A device brought to the foreground holds its seals while the NIP-77
-    // pass its entry is owed fetches by id (Security Rule 10): a probe sealed
-    // inside that pass would grade the hold, not the device. Bounded: a pass
-    // that never ends is graded by the seal it then holds.
-    let _ = sender
-        .entry_pass_ended(bounds::round_trip(round.recovery))
-        .await?;
-    // Nor inside a REQ's stored replay not yet taken in, which holds seals
-    // the same way and opens again whenever a relay's CLOSED re-issues it.
-    let _ = sender
-        .unread_input_taken_in(circle.mls_group_id(), bounds::round_trip(round.recovery))
-        .await?;
     let deadline = Instant::now() + bounds::round_trip(round.recovery);
     match send_probe(world, sender, circle, probe, round.recovery, deadline).await? {
         Sent::Accepted => {}
@@ -1168,7 +1156,11 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
         circle,
         &sender.pubkey_hex(),
         probe,
-        deadline.saturating_duration_since(Instant::now()),
+        match round.recovery {
+            // The reader comes back from the same outage as the sender.
+            Recovery::Reconnect => deadline.saturating_duration_since(Instant::now()),
+            _ => bounds::round_trip(round.recovery),
+        },
     )
     .await;
     Ok(match arrival {
@@ -1192,7 +1184,10 @@ enum Sent {
     Refused(undecryptable::Verdict),
 }
 
-/// Seals `probe` for `circle` on `sender` and sends it: the app's own one call.
+/// Seals `probe` for `circle` on `sender` and sends it, the app's own one
+/// call, once `sender` has taken in what it fetched: a probe sealed inside
+/// that hold would grade the hold, not the device, and one that never ends is
+/// graded by the deferral it leaves.
 ///
 /// A location is one attempt per relay, and a relay whose dial just failed is
 /// passed over for the product's re-dial wait, so a device that sent into an
@@ -1213,7 +1208,12 @@ async fn send_probe<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     loop {
         ticker.tick().await;
         let sent = world
-            .send_fix(sender.tag, circle.mls_group_id(), &probe.as_location())
+            .send_fix_unheld(
+                sender.tag,
+                circle.mls_group_id(),
+                &probe.as_location(),
+                deadline.saturating_duration_since(Instant::now()),
+            )
             .await?;
         return Ok(match sent.seal {
             LocationSeal::Sealed {
@@ -1420,16 +1420,6 @@ async fn send_attempt<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     // Distinct from every O1 probe: a scenario reading its peers' buses must
     // never mistake a liveness attempt for a round's own probe.
     let attempt = ProbeToken::mint(PROBE_SPAN - 1, PROBE_SPAN - 1);
-    // As O1's probe: not inside the pass a foreground entry holds seals for.
-    let _ = device
-        .entry_pass_ended(bounds::round_trip(Recovery::Undisturbed))
-        .await?;
-    let _ = device
-        .unread_input_taken_in(
-            circle.mls_group_id(),
-            bounds::round_trip(Recovery::Undisturbed),
-        )
-        .await?;
     let deadline = Instant::now() + bounds::round_trip(recovery);
     let sent = send_probe(world, device, circle, attempt, recovery, deadline).await?;
     Ok(match sent {
