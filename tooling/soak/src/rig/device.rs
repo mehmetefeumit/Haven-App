@@ -661,6 +661,7 @@ impl SimDevice {
     ///
     /// As [`Self::go_offline`].
     pub(crate) async fn pause_engine(&self) -> Result<(), RigError> {
+        self.end_entry_pass().await?;
         let core = self.engine()?;
         // Production's order: settle first, so the convergence traffic a commit
         // provoked lands on a socket that is still open, and only then close
@@ -714,12 +715,19 @@ impl SimDevice {
     /// [`RigError::SessionNotLive`] if no engine is running.
     pub async fn take_in_replay(&self) -> Result<bool, RigError> {
         let settled = self.engine()?.wait_backlog_settled().await == BacklogOutcome::Settled;
-        let pass_ended = self
-            .entry_pass_ended(crate::oracle::bounds::round_trip(
-                crate::oracle::Recovery::Undisturbed,
-            ))
-            .await?;
-        Ok(settled && pass_ended)
+        Ok(self.end_entry_pass().await? && settled)
+    }
+
+    /// [`Self::entry_pass_ended`] inside one undisturbed round trip. What the
+    /// rig stops or pauses waits for it: the SDK closes a session cut in
+    /// mid-pass with a `CLOSE` for an id no `REQ` opened, which the relay-plane
+    /// judge has no row for, and whether a pass is cut would be the machine's
+    /// speed to say.
+    async fn end_entry_pass(&self) -> Result<bool, RigError> {
+        self.entry_pass_ended(crate::oracle::bounds::round_trip(
+            crate::oracle::Recovery::Undisturbed,
+        ))
+        .await
     }
 
     /// Waits, at most `bound`, until no NIP-77 pass a foreground entry of
@@ -891,16 +899,28 @@ impl SimDevice {
         own: Vec<String>,
         stored: Vec<String>,
     ) -> Result<(), RigError> {
-        let core = self.take_engine().ok_or(RigError::SessionNotLive)?;
-        let stopped = core.stop().await;
-        drop(core);
-        if stopped == haven_core::relay::live_sync::StopOutcome::TimedOut {
-            return Err(RigError::StopTimedOut);
-        }
+        self.stop_engine().await?;
         self.inbox_relays = own;
         self.stored_inbox = stored;
         let specs = std::mem::take(&mut self.specs);
         self.start_engine(specs).await
+    }
+
+    /// Stops the engine and drops it, once the NIP-77 pass its entry is owed
+    /// has ended.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::SessionNotLive`] if no engine runs,
+    /// [`RigError::StopTimedOut`] if its tasks did not drain.
+    pub(crate) async fn stop_engine(&mut self) -> Result<(), RigError> {
+        self.end_entry_pass().await?;
+        let core = self.take_engine().ok_or(RigError::SessionNotLive)?;
+        if core.stop().await == haven_core::relay::live_sync::StopOutcome::TimedOut {
+            // Its tasks still run and still hold the guard.
+            return Err(RigError::StopTimedOut);
+        }
+        Ok(())
     }
 
     /// Takes the engine out for a restart. The caller must DROP the returned

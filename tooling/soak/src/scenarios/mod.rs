@@ -1129,7 +1129,8 @@ mod tests {
     use crate::profiles::WorldShape;
     use crate::profiles::{ProfileName, ProfileSpec};
     use crate::rc::Rc;
-    use crate::relay::EndpointId;
+
+    use crate::relay::{EndpointId, NegFrame};
     use crate::rig::circle::{take_in, PAST_THE_WINDOW};
     use crate::rig::doubles::{RecordingTimeline, StubDrain};
     use crate::rig::{DeviceTag, RelayPlane, Roster, SimWorld};
@@ -1143,9 +1144,13 @@ mod tests {
     type MembershipWorld = super::ScenarioWorld<RecordingTimeline, StubDrain>;
 
     async fn membership_world() -> MembershipWorld {
+        world_of(1).await
+    }
+
+    async fn world_of(circles: usize) -> MembershipWorld {
         let shape = WorldShape {
             members: 3,
-            circles: 1,
+            circles,
             relays: 1,
             account_relays: 1,
             profile_relays: 0,
@@ -1372,6 +1377,26 @@ mod tests {
         )
         .await
         .expect("the peer comes to the epoch");
+    }
+
+    /// A rig that stops an engine as soon as it runs cuts no NIP-77 pass: a
+    /// cut one ends in a `CLOSE` the relay-plane judge has no row for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_engine_stopped_at_once_has_ended_its_entry_pass() {
+        let mut world = world_of(2).await;
+        for tag in [0, 1, 2].map(DeviceTag::new) {
+            let device = world.device_mut(tag).expect("a device");
+            device.stop_engine().await.expect("the engine stops");
+        }
+        assert_eq!(
+            world.relays()[0].ledger().neg_total(NegFrame::Open),
+            6,
+            "one session for each device's two circles, every one of them begun"
+        );
+        assert_eq!(
+            crate::oracle::planes::plane_containment(&world).expect("the frames are judged"),
+            Verdict::Holds
+        );
     }
 
     /// Every fault a send can be proved to have met.

@@ -231,12 +231,8 @@ async fn close<T: TimelineSink, L: LogDrain>(
 ) -> Result<(), RigError> {
     let db = world.device(device)?.session_db_path();
     let handle = world.device_mut(device)?;
-    if let Some(core) = handle.take_engine() {
-        let outcome = core.stop().await;
-        drop(core);
-        if outcome == haven_core::relay::live_sync::StopOutcome::TimedOut {
-            return Err(RigError::StopTimedOut);
-        }
+    if handle.engine().is_ok() {
+        handle.stop_engine().await?;
     }
     drop(handle.take_manager());
     poll_until(RELEASE_BOUND, RELEASE_POLL, || async {

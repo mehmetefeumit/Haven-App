@@ -20,7 +20,6 @@ use std::fmt;
 use std::time::Duration;
 
 use haven_core::nostr::mls::storage::is_session_live;
-use haven_core::relay::live_sync::StopOutcome;
 use haven_core::relay::RelayManager;
 use serde::Serialize;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -114,17 +113,10 @@ pub async fn kill_and_reopen(
     let engine_restarted = device.core.is_some();
     let specs = device.specs().to_vec();
 
-    if let Some(core) = device.take_engine() {
-        if kind == KillKind::Soft {
-            let outcome = core.stop().await;
-            if outcome == StopOutcome::TimedOut {
-                // The tasks are still running and still hold the guard. Say so
-                // rather than reporting a teardown that did not happen.
-                return Err(RigError::StopTimedOut);
-            }
-        }
-        drop(core);
+    if engine_restarted && kind == KillKind::Soft {
+        device.stop_engine().await?;
     }
+    drop(device.take_engine());
     drop(device.take_manager());
 
     let release = poll_until(RELEASE_BOUND, RESTART_POLL, || async {
