@@ -21,7 +21,7 @@ use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 use haven_core::relay::{DeviceClockComplaint, RelayManager, OFFER_ACK_TIMEOUT};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
 use nostr::nips::nip19::ToBech32 as _;
-use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 use OwnCell::{Checking, Current, Missing, NoAnswer, Outdated, Publishing, Refused, Unconfirmed};
 
 /// Bounds the wait for an `OK` only where none can come.
@@ -34,7 +34,7 @@ fn inbox_list(keys: &Keys, relays: &[String]) -> Event {
         .map(|url| Tag::parse(["relay", url]).expect("a relay tag"));
     EventBuilder::new(Kind::InboxRelays, "")
         .tags(tags)
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -182,6 +182,23 @@ impl Answer {
             Self::HangUp => Verdict::HangUp,
         }
     }
+
+    /// The bound on its `OK`: short only where no `OK` can come.
+    fn ack(self) -> Duration {
+        match self {
+            Self::Silence | Self::HangUp => NEVER,
+            Self::Keep | Self::Duplicate | Self::Refuse(_) => OFFER_ACK_TIMEOUT,
+        }
+    }
+}
+
+/// Yields until `relay` has read an offer: a send given up on at
+/// [`NEVER`] can still be on its way to it.
+async fn offered_once(relay: &ScriptedRelay) -> bool {
+    while relay.offers() == 0 {
+        tokio::task::yield_now().await;
+    }
+    relay.offers() == 1
 }
 
 /// Every answer a relay can give, from every verdict the probe can reach:
@@ -228,7 +245,7 @@ async fn every_answer_settles_its_cell_by_what_the_probe_proved() {
         );
         pass.judge(&[relay_answer(relay.url())], |_| probed);
         let offered = pass
-            .offer(&manager, &event, &target, OfferMode::Heal, NEVER)
+            .offer(&manager, &event, &target, OfferMode::Heal, case.ack())
             .await;
         drop(pass);
         assert_eq!(
@@ -237,9 +254,8 @@ async fn every_answer_settles_its_cell_by_what_the_probe_proved() {
             "{case:?} after {probed:?}"
         );
         assert_eq!(offered.accepted.is_empty(), expected != Current, "{case:?}");
-        assert_eq!(
-            relay.offers(),
-            1,
+        assert!(
+            offered_once(&relay).await,
             "{case:?}: offered once, never again in the pass"
         );
     }
@@ -304,7 +320,13 @@ async fn a_replacement_settles_what_turns_on_the_promotion_only_after_it() {
             },
         );
         let offered = pass
-            .offer(&manager, &event, &targets, OfferMode::Mint, NEVER)
+            .offer(
+                &manager,
+                &event,
+                &targets,
+                OfferMode::Mint,
+                OFFER_ACK_TIMEOUT,
+            )
             .await;
         assert!(offered.accepted.is_empty());
         let cells = |board: &OwnRelayBoard| {
@@ -398,7 +420,13 @@ async fn a_clock_refusal_is_reported_only_when_no_relay_accepted() {
             &targets,
         );
         let offered = pass
-            .offer(&manager, &event, &targets, OfferMode::Mint, NEVER)
+            .offer(
+                &manager,
+                &event,
+                &targets,
+                OfferMode::Mint,
+                OFFER_ACK_TIMEOUT,
+            )
             .await;
         assert_eq!(
             offered.clock_rejected,
@@ -552,7 +580,7 @@ fn signed_at(keys: &Keys, kind: Kind, tags: Vec<Tag>, at: u64) -> Event {
     EventBuilder::new(kind, "")
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -562,10 +590,8 @@ fn signed_at(keys: &Keys, kind: Kind, tags: Vec<Tag>, at: u64) -> Event {
 /// relay) and for the `KeyPackage` (an older package in the tracked slot).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
-    use haven_core::nostr::mls::TrackedKeyPackage;
-    use haven_core::relay::maintenance::{
-        serves_tracked_package, KeyPackageLifetime, TrackedKpLifetime, KIND_MARMOT_KEY_PACKAGE,
-    };
+    use haven_core::nostr::mls::KeyPackageState;
+    use haven_core::relay::maintenance::{serves_tracked_package, KIND_MARMOT_KEY_PACKAGE};
     const SLOT: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     let own = Keys::generate();
     let manager = RelayManager::new();
@@ -573,17 +599,12 @@ async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
     let slot = || vec![Tag::parse(["d", SLOT]).expect("a d tag")];
     let older_package = signed_at(&own, kp, slot(), 1_000);
     let tracked_package = signed_at(&own, kp, slot(), 2_000);
-    let tracked = TrackedKeyPackage {
-        slot: SLOT.to_owned(),
-        published: Some(tracked_package.clone()),
-        created_at: Some(tracked_package.created_at.as_secs()),
-        package: vec![1],
-        pending: None,
-        adopted: false,
-        replacement_owed: false,
-        consumed_but_held: false,
+    let tracked = KeyPackageState {
+        slot: Some(SLOT.to_owned()),
+        current: Some((tracked_package.id, tracked_package.created_at.as_secs())),
+        held: vec![tracked_package.id],
+        ..KeyPackageState::default()
     };
-    let lifetime = TrackedKpLifetime::Known(KeyPackageLifetime::new(0, u64::MAX));
 
     for kind in [OwnKind::InboxRelayList, OwnKind::KeyPackage] {
         let relay = ScriptedRelay::start();
@@ -600,7 +621,7 @@ async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
         relay.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
         let current = |mine: &[&Event]| {
             if kind == OwnKind::KeyPackage {
-                serves_tracked_package(mine, Some(&tracked), lifetime)
+                serves_tracked_package(mine, &own.public_key(), &tracked)
             } else {
                 names_configured_list(mine, &configured)
             }
@@ -681,7 +702,7 @@ async fn a_relay_that_never_ends_its_req_is_offered_and_reads_current_only_on_it
                     .author(own.public_key())
                     .limit(4),
                 &configured,
-                NEVER,
+                OFFER_ACK_TIMEOUT,
             )
             .await
             .expect("the per-relay read never fails as a whole");
@@ -718,7 +739,7 @@ async fn a_relay_that_never_ends_its_req_is_offered_and_reads_current_only_on_it
             panic!("a relay not proven current is a target");
         };
         assert_eq!(targets, [answers[1].relay_url.clone()], "{answer:?}");
-        pass.offer(&manager, &list, &targets, OfferMode::Heal, NEVER)
+        pass.offer(&manager, &list, &targets, OfferMode::Heal, answer.ack())
             .await;
         drop(pass);
 
@@ -730,7 +751,7 @@ async fn a_relay_that_never_ends_its_req_is_offered_and_reads_current_only_on_it
             ],
             "{answer:?}"
         );
-        assert_eq!(stalled.offers(), 1, "{answer:?}");
+        assert!(offered_once(&stalled).await, "{answer:?}");
         assert_eq!(
             served.offers(),
             0,
