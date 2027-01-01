@@ -1903,7 +1903,7 @@ mod tests {
         location: &LocationMessage,
     ) {
         let sent = world
-            .send_fix(device, group, location)
+            .send_fix_unheld(device, group, location, one_delivery_bound())
             .await
             .expect("the send is made");
         assert!(
