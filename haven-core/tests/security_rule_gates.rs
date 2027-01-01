@@ -5656,6 +5656,95 @@ fn a_change_of_a_circle_is_to_haven_what_it_is_to_mdk() {
 /// The figures Security Rule 13's sending rules are written in. Changing one
 /// changes what a relay is sent and how long a commit can hold a circle: it
 /// is a decision, made here in the open, never a tweak beside the code.
+/// Once a leave has ended, nothing is made for its circle and nothing is
+/// sent to its relays, whether its MLS state is gone or kept for an
+/// invitation held unanswered (tracker `T-LEAVE-FANOUT`). Every site that
+/// could advance, change or send for a circle asks Haven's list of left
+/// circles first, and a list that cannot be read counts every circle as left.
+#[test]
+fn nothing_is_made_or_sent_for_a_circle_the_user_left() {
+    assert_callers(
+        ".driven_group_ids(",
+        &[
+            "relay/catchup.rs: drive_circles",
+            "relay/fanout.rs: resume",
+            "relay/live_sync/processor.rs: drive_circles",
+        ],
+        "a drive walks the circles from somewhere new",
+    );
+    assert_callers(
+        ".live_group_ids(",
+        &[
+            "circle/manager.rs: rejoin_offers",
+            "nostr/mls/host.rs: driven_group_ids",
+            "nostr/mls/host.rs: holding",
+            "nostr/mls/host.rs: read_views",
+            "nostr/mls/maintenance.rs: run_due_maintenance",
+            "nostr/mls/maintenance.rs: run_maintenance",
+            "nostr/mls/maintenance.rs: wait_ms",
+            "nostr/mls/receive.rs: seed_stall_from_retained",
+            "relay/fanout.rs: reroute_named",
+            "relay/fanout.rs: route_standing",
+        ],
+        "every live circle, those the user left included, is listed somewhere new",
+    );
+    let notes = production("haven-core/src/nostr/mls/commit_notes.rs");
+    assert_body(
+        &notes,
+        "fn left(",
+        "{ self.left_groups().is_none_or(|left| left.contains(group)) }",
+        "a list of left circles that cannot be read no longer counts every circle as left",
+    );
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    assert_body(
+        &host,
+        "fn left(",
+        "{ self.host.notes.left(group) }",
+        "a hold asks something else whether the user left a circle",
+    );
+    assert!(
+        squash(fn_body(&host, "pub(super) async fn advance(").expect("advance"))
+            .starts_with("{self.touch(Some(group));ifself.left(group){returnErr(NotMade::Left);}"),
+        "a circle the user left is advanced",
+    );
+    assert!(
+        squash(fn_body(&host, "fn admits(").expect("admits")).contains(
+            "ifself.0.left(intent_group(intent)){returnErr(NotMade::Left);}matchowed_removal("
+        ),
+        "a change is made for a circle the user left",
+    );
+    assert!(
+        squash(fn_body(&host, "fn removals_to_ask(").expect("removals_to_ask")).contains(
+            "forgroupingroups{matchself.host.notes.left_groups(){\
+             Some(left)if!left.contains(&group)=>{}Some(_)=>continue,\
+             None=>{later=true;continue;}}"
+        ),
+        "a removal is asked again for a circle the user left, or given up unread",
+    );
+    let upkeep = production("haven-core/src/nostr/mls/maintenance.rs");
+    let held = squash(fn_body(&upkeep, "fn held(").expect("held"));
+    assert!(
+        held.starts_with("{letSome(left)=self.notes().left_groups()else{returngroups.to_vec();};")
+            && held.contains(".filter(|group|left.contains(group)||!caught_up.contains(*group))"),
+        "a pass authors a self-update for a circle the user left",
+    );
+    let fanout = production("haven-core/src/relay/fanout.rs");
+    assert!(
+        squash(fn_body(&fanout, "pub async fn reinvite(").expect("reinvite"))
+            .contains("!d.left(&record.group_id)&&!self.collided_now("),
+        "an invitation is made again for a circle the user left",
+    );
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    assert!(
+        squash(fn_body(&transport, "fn barred(").expect("barred")).contains(
+            "ifmatches!(&request.target,TransportPublishTarget::Group{group_id,..}\
+             ifself.notes.left(group_id)){returnSome(matchclass{\
+             Class::Location{..}=>Unsent::Declined,_=>Unsent::Held,});}matchclass{"
+        ),
+        "something is sent to the relays of a circle the user left",
+    );
+}
+
 #[test]
 fn rule13_fanout_constants_are_pinned() {
     use haven_core::relay::fanout::{
