@@ -874,7 +874,7 @@ mod tests {
         assert_eq!(meta.protocol_profile, ProtocolProfile::Legacy);
         let (publisher, _gate) = publisher(&party.keys);
 
-        let refused = publisher
+        let prepared = publisher
             .prepare_key_package(KeyPackagePublication {
                 account_id: party.id(),
                 key_package,
@@ -882,8 +882,11 @@ mod tests {
                 created_at: Timestamp(1),
                 endpoints: vec![TransportEndpoint("wss://relay.example".to_owned())],
             })
-            .await
-            .expect_err("not a Current package");
+            .await;
+        // Not `expect_err`, which would print the event it signed.
+        let Err(refused) = prepared else {
+            panic!("a package of another profile was signed")
+        };
         assert_eq!(refused.message, UNREADABLE);
     }
 
