@@ -1438,7 +1438,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         let sender = self.device(device)?;
         let deadline = tokio::time::Instant::now() + bound;
         let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-        loop {
+        offer_until(deadline, || async {
             sender.entry_pass_ended(left()).await?;
             let (sent, unread_seen) = sender
                 .watching_unread_input(group, self.offer_fix(device, group, location))
@@ -1451,10 +1451,10 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                     ..
                 })
             );
-            if !(held && unread_seen && sender.unread_input_taken_in(group, left()).await?) {
-                return Ok(sent);
-            }
-        }
+            let again = held && unread_seen && sender.unread_input_taken_in(group, left()).await?;
+            Ok((sent, again))
+        })
+        .await
     }
 
     /// Hands `event` to `device` as the app's foreground poll does: taken in,
@@ -1895,6 +1895,21 @@ fn next_world_ordinal() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Makes `offer` for as long as its answer says to make it again, and never
+/// once `deadline` has passed: the last answer stands.
+async fn offer_until<O, F, Fut>(deadline: tokio::time::Instant, mut offer: F) -> Result<O, RigError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(O, bool), RigError>>,
+{
+    loop {
+        let (answer, again) = offer().await?;
+        if !again || tokio::time::Instant::now() >= deadline {
+            return Ok(answer);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1918,6 +1933,21 @@ mod tests {
             account_relays: 1,
             profile_relays: 0,
         }
+    }
+
+    /// A hold that flaps is found ended at every look, so each answer asks for
+    /// another offer: the deadline bounds them, and no later answer stands for
+    /// the one it cut off.
+    #[tokio::test]
+    async fn an_offer_held_again_and_again_ends_at_its_deadline() {
+        let mut offers = 0_u32;
+        let answer = offer_until(Instant::now(), || {
+            offers += 1;
+            let nth = offers;
+            async move { Ok((nth, nth < 3)) }
+        })
+        .await;
+        assert_eq!(answer.ok(), Some(1));
     }
 
     async fn build_world(schedule: Schedule) -> TestWorld {
