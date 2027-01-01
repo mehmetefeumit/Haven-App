@@ -1130,7 +1130,7 @@ mod tests {
     use crate::profiles::{ProfileName, ProfileSpec};
     use crate::rc::Rc;
     use crate::relay::EndpointId;
-    use crate::rig::circle::PAST_THE_WINDOW;
+    use crate::rig::circle::{take_in, PAST_THE_WINDOW};
     use crate::rig::doubles::{RecordingTimeline, StubDrain};
     use crate::rig::{DeviceTag, RelayPlane, Roster, SimWorld};
     use haven_core::location::LocationMessage;
@@ -1332,6 +1332,46 @@ mod tests {
             world.outstanding_pending_refs() == 0,
             "a staged commit nobody resolved forks the group"
         );
+    }
+
+    /// A live plane that took a commit in waits its window out on the real
+    /// clock, its advance owed to no other plane. What the rig settles
+    /// does not wait for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_another_plane_took_in_first_is_applied_on_the_stepped_clock() {
+        let world = membership_world().await;
+        let circle = circle_without_the_third_device(&world).await;
+        let (admin, peer) = (DeviceTag::new(0), DeviceTag::new(1));
+        let before = epoch_of(&world, peer, &circle);
+        let (commit, _) = hand_off_admin(&world, admin, &circle, peer)
+            .await
+            .expect("the handoff stages and resolves");
+        let after = epoch_of(&world, admin, &circle);
+        assert!(after > before, "premise: a commit to apply");
+
+        let device = world.device(peer).expect("a device");
+        let manager = device.manager().expect("a manager");
+        manager
+            .ingest_and_settle_for_test(&commit, || ())
+            .await
+            .unwrap_or_else(|_| panic!("the first plane takes it in"));
+        // That plane took the advance as its own.
+        let _ = manager.receive_state().take_owed_advance();
+        assert_eq!(
+            epoch_of(&world, peer, &circle),
+            before,
+            "premise: its window is still open"
+        );
+
+        take_in(
+            device,
+            world.devices(),
+            circle.mls_group_id(),
+            std::slice::from_ref(&commit),
+            after,
+        )
+        .await
+        .expect("the peer comes to the epoch");
     }
 
     /// Every fault a send can be proved to have met.

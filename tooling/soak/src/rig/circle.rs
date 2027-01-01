@@ -524,27 +524,46 @@ async fn make_post_join(
         if device.epoch(group).is_err() {
             continue;
         }
-        for commit in &commits {
-            device
-                .manager()?
-                .ingest_and_settle_for_test(commit, || step_clocks(devices, PAST_THE_WINDOW))
-                .await
-                .map_err(|_| RigError::Core(Step::PostJoin))?;
-        }
-        // One advance may be cut by MDK's own real-time slices: what it left
-        // is owed, and a drive makes it.
-        for _ in 0..POST_JOIN_DRIVES {
-            if device.epoch(group)? == settled_at {
-                break;
-            }
-            step_clocks(devices, PAST_THE_WINDOW);
-            drive(device).await?;
-        }
-        if device.epoch(group)? != settled_at {
-            return Err(RigError::Core(Step::PostJoin));
-        }
+        take_in(device, devices, group, &commits, settled_at).await?;
     }
     Ok(())
+}
+
+/// Has `device` take `commits` in and come to `epoch`, on the stepped clocks
+/// alone, whatever its own live plane is doing meanwhile.
+pub(crate) async fn take_in(
+    device: &SimDevice,
+    devices: &[SimDevice],
+    group: &GroupId,
+    commits: &[Event],
+    epoch: u64,
+) -> Result<(), RigError> {
+    let manager = device.manager()?;
+    for commit in commits {
+        manager
+            .ingest_and_settle_for_test(commit, || step_clocks(devices, PAST_THE_WINDOW))
+            .await
+            .map_err(|_| RigError::Core(Step::PostJoin))?;
+    }
+    // One advance may be cut by MDK's own real-time slices. And a live plane
+    // that took a commit in first waits its window out on the real clock,
+    // leaving the advance named to no other plane: the drive is told it is
+    // owed, and makes it on the stepped clock.
+    for _ in 0..POST_JOIN_DRIVES {
+        if device.epoch(group)? == epoch {
+            return Ok(());
+        }
+        step_clocks(devices, PAST_THE_WINDOW);
+        manager
+            .receive_state()
+            .owe_advance(std::slice::from_ref(group));
+        drive(device).await?;
+    }
+    if device.epoch(group)? == epoch {
+        Ok(())
+    } else {
+        Err(RigError::Core(Step::PostJoin))
+    }
 }
 
 /// One maintenance pass as the live plane and the catch-up sweep make it in
