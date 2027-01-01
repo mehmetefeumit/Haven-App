@@ -4228,8 +4228,44 @@ pub mod tests {
             commit
         }
 
-        /// Every party takes in what it has not, every clock moves past
-        /// MDK's windows, and every party drives in full; again and again,
+        /// `which` drives in full, its clocks past MDK's windows, until MDK
+        /// owes it no advance and none of its changes is queued: MDK ends an
+        /// advance at a slice of its own system clock, done or not. While
+        /// Alice still lists Bob she seals nothing. How many messages it
+        /// read.
+        async fn drives(&self, which: usize) -> usize {
+            let (party, group) = (self.parties()[which], &self.group);
+            let mut read = 0;
+            for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+                self.clocks[which].pass();
+                let mut drive = party.host.drive().await.expect("a hold");
+                if let Ok(Ok(effects)) = drive.advance(group, std::future::pending()).await {
+                    read += messages_in(&effects);
+                }
+                if let Ok(effects) = drive.drain().await {
+                    read += messages_in(&effects);
+                }
+                let owed = super::super::receive::still_owes_advance(&mut drive, group);
+                drop(drive);
+                if which == 0 && lists(party, group, &self.bob) {
+                    let sent = self.relay.published().len();
+                    let mut rx = party.host.receive(DriveMode::Full).await.expect("a hold");
+                    let _ = send_location(&mut rx, &party.host, CIRCLE, group, a_fix(party)).await;
+                    drop(rx);
+                    assert!(
+                        self.relay.published().len() == sent,
+                        "sealed with Bob on the roster"
+                    );
+                }
+                let queue = party.host.store().list_queued_outbound_intents(group);
+                if !owed && queue.is_ok_and(|queue| queue.is_empty()) {
+                    return read;
+                }
+            }
+            panic!("premise: the runtime owes the circle no advance");
+        }
+
+        /// Every party takes in what it has not and drives; again and again,
         /// until the race is over. How many messages Bob read meanwhile.
         async fn settle(&mut self) -> usize {
             let mut bob_read = 0;
@@ -4242,22 +4278,10 @@ pub mod tests {
                         bob_read += read;
                     }
                 }
-                for clocks in &self.clocks {
-                    clocks.pass();
-                }
                 for which in 0..3 {
-                    let mut drive = self.parties()[which].host.drive().await.expect("a hold");
-                    if let Ok(Ok(effects)) =
-                        drive.advance(&self.group, std::future::pending()).await
-                    {
-                        if which == 1 {
-                            bob_read += messages_in(&effects);
-                        }
-                    }
-                    if let Ok(effects) = drive.drain().await {
-                        if which == 1 {
-                            bob_read += messages_in(&effects);
-                        }
+                    let read = self.drives(which).await;
+                    if which == 1 {
+                        bob_read += read;
                     }
                 }
             }
@@ -4301,13 +4325,12 @@ pub mod tests {
                 // on one epoch, neither an admin's, are MDK's own race.
                 assert_eq!(takes_in(&race.carol, &race.group, &[bobs]).await, 0);
                 race.seen[2] += 1;
-                race.clocks[2].pass();
-                let mut drive = race.carol.host.drive().await.expect("a hold");
-                assert!(matches!(
-                    drive.advance(&race.group, std::future::pending()).await,
-                    Ok(Ok(_))
-                ));
-                drop(drive);
+                race.drives(2).await;
+                assert!(
+                    epoch_and_roster(&race.carol, &race.group)
+                        == epoch_and_roster(&race.bob, &race.group),
+                    "premise: Carol builds on Bob's commit"
+                );
                 route(&race.alice, &race.group, &[&race.relay]);
             }
             // The session's first hold once the circle is routed.
