@@ -368,7 +368,7 @@ pub async fn change(
     intent: SendIntent,
 ) -> Result<(Made, AccountDeviceEffects, Folded), ChangeError> {
     let group = intent_group(&intent).clone();
-    let (made, effects) = ask(d, host, intent).await?;
+    let (made, effects) = ask(d, host, intent, false).await?;
     let folded = fold_effects(d, host, &effects);
     // Read here whatever the batch resolved: this circle is named by it.
     settle_asked(d, host, &group);
@@ -379,6 +379,10 @@ pub async fn change(
 /// [`change`] keeps it, and keyed to what carries it once the call returns.
 /// The batch is the caller's to fold.
 ///
+/// Asked `unattended`, for the user rather than by them, a call that fails
+/// with nothing left carrying its removal is told and holds the circle as an
+/// undone one does: nobody is there to read the error.
+///
 /// # Errors
 ///
 /// As [`change`].
@@ -386,6 +390,7 @@ pub(super) async fn ask(
     d: &mut Drive<'_>,
     host: &SessionHost,
     intent: SendIntent,
+    unattended: bool,
 ) -> Result<(Made, AccountDeviceEffects), ChangeError> {
     let group = intent_group(&intent).clone();
     let store = host.store();
@@ -419,7 +424,14 @@ pub(super) async fn ask(
         Ok(Err(error)) => {
             // MDK can fail after it recorded or queued the change: what
             // carries it keeps it.
-            let made = made_of(store, &group, &before, &intent, None);
+            let mut made = made_of(store, &group, &before, &intent, None);
+            if let Some(lost) = made.as_mut().filter(|made| {
+                unattended
+                    && made.carried_by.is_none()
+                    && matches!(d.unsent_removal(&group), Ok(None))
+            }) {
+                lost.made = Made::RolledBack;
+            }
             rekey_unstaged(
                 d,
                 host,

@@ -1859,7 +1859,7 @@ impl Drive<'_> {
         );
         let host = self.0.host;
         for ask in asks {
-            match super::changes::ask(self, host, ask).await {
+            match super::changes::ask(self, host, ask, true).await {
                 Ok((_, effects)) => kept.absorb_account_effects(effects),
                 Err(_) => done = false,
             }
@@ -6531,6 +6531,69 @@ pub mod tests {
         held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
         drop(drive);
         assert!(lists(&alice, &group, &bob));
+    }
+
+    /// A removal asked for again whose commit the store cannot record is
+    /// undone unsent: it holds the circle for the member and is told, across
+    /// a restart too and whether or not that hold could be written, until the
+    /// user removes them again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_asked_again_that_cannot_be_recorded_holds_until_the_user_answers() {
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        for unkept in [false, true] {
+            let targets = Arc::new(UnreadTargets::default());
+            let beside = || Beside {
+                notes: targets.clone(),
+                ..Beside::default()
+            };
+            let (alice, bob, relay, group, _, _) =
+                a_killed_removal_closed(false, Clocks::default()).await;
+            let alice = alice.opened_beside(Clocks::default(), beside());
+            route(&alice, &group, &[&relay]);
+            let record = |fails| {
+                set_engine_write_fault_for_test(
+                    &alice.db_path(),
+                    &key,
+                    EngineWrite::FanoutPut,
+                    fails,
+                )
+                .expect("the fault is set");
+            };
+            record(true);
+            targets.unkept.store(unkept, Ordering::Release);
+            let offered = relay.offers();
+            let mut drive = alice.host.drive().await.expect("a hold");
+            fold_asked_again(&alice, &drive);
+            let sent = send_location(&mut drive, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+            assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+            assert_eq!(relay.offers(), offered, "sent with no record");
+            drop(drive);
+            assert!(lists(&alice, &group, &bob), "premise: undone");
+            record(false);
+            targets.unkept.store(false, Ordering::Release);
+
+            let alice = alice.closed().opened_beside(Clocks::default(), beside());
+            route(&alice, &group, &[&relay]);
+            let mut drive = alice.host.drive().await.expect("a hold");
+            fold_asked_again(&alice, &drive);
+            // The batch the next pass over the circle folds.
+            let named = AccountDeviceEffects {
+                events: vec![cgka_traits::engine::GroupEvent::EpochChanged {
+                    group_id: group.clone(),
+                    from: EpochId(1),
+                    to: EpochId(1),
+                }],
+                ..AccountDeviceEffects::default()
+            };
+            fold_effects(&drive, &alice.host, &named);
+            held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
+            let made = change(&mut drive, &alice.host, remove(&group, &bob)).await;
+            assert!(matches!(made, Ok((Made::Confirmed, ..))), "not made");
+            assert!(!rx_lists(&drive, &group, &bob), "Bob is still listed");
+            let sent = send_location(&mut drive, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+            assert!(matches!(sent, Ok(Ok(_))), "still held");
+            drop(drive);
+        }
     }
 
     /// No location is sealed while who was set aside unmade cannot be read
