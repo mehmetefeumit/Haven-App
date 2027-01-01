@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use haven_core::circle::MemberKeyPackage;
+use haven_core::relay::dial_witness::DialWatch;
 use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::identity::{with_identity_relay, NotDialled};
 use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore};
@@ -31,7 +32,7 @@ use nostr::prelude::{
     ClientMessage, Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey,
     RelayUrl, SubscriptionId, Tag, Timestamp,
 };
-use nostr_sdk::prelude::RelayNotification;
+use nostr_sdk::prelude::{RelayNotification, RelayStatus};
 
 fn url(raw: &str) -> RelayUrl {
     RelayUrl::parse(raw).expect("a relay url")
@@ -279,22 +280,33 @@ fn challenged() -> Vec<Frame> {
 /// wake's budget ending mid-read — still closes the authenticated socket, and
 /// nothing dials or answers again. Haven adds nothing for this: the pool's
 /// last handle shuts it down when dropped, and this is what goes red the day
-/// an SDK bump stops doing so.
+/// an SDK bump stops doing so. A connection nothing shut down is closed by the
+/// pool too, once idle, so its status is what tells the two apart.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_dropped_mid_wait_still_closes_its_identity_socket() {
     let (signer, _dir) = nip42_signer_of(&Keys::generate());
     let relay = ScriptedRelay::start();
     relay.answer(|_| true, challenged());
     let front = RecordingFront::start(relay.url());
-    let inbox = [front.url().to_owned()];
+    let target = url(front.url());
+    let (hand_out, handed) = tokio::sync::oneshot::channel();
 
+    let read = with_identity_relay(signer, &target, |conn| async move {
+        let asked = ClientMessage::req(SubscriptionId::new("read"), vec![Filter::new()]);
+        conn.relay.send_msg(asked).await.expect("the REQ is sent");
+        assert!(hand_out.send(conn.relay.clone()).is_ok());
+        std::future::pending::<()>().await;
+    });
     tokio::select! {
-        _ = RelayManager::read_own_inbox_per_relay(&signer, None, 10, &inbox) => {
-            panic!("the read ended before the relay judged its answer")
-        }
+        _ = read => panic!("the read ended before the relay judged its answer"),
         () = within("the answer", front.wait_for(|frames| auths(frames) == 1)) => {}
     }
 
+    let held = handed.await.expect("the connection was made");
+    assert!(
+        held.status() == RelayStatus::Shutdown,
+        "the dropped read left its identity connection open"
+    );
     within("the dropped read's socket's end", front.wait_closed(1)).await;
     assert_eq!(front.connections(), 1, "the identity client dialled again");
     assert_eq!(auths(&front.frames()), 1, "the identity answered again");
@@ -343,14 +355,26 @@ async fn an_identity_connection_answers_one_challenge() {
     the_one_answer(&front, 0, me.public_key());
 }
 
-/// A relay Haven does not dial is not dialled: nothing is asked of it.
+/// A relay Haven does not dial is not dialled, where a failed dial would give
+/// the same answer: no connection to it is even attempted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_haven_does_not_dial_is_sent_nothing() {
     let (signer, _dir) = nip42_signer_of(&Keys::generate());
+    let relay = ScriptedRelay::start();
+    let Ok(watch) = DialWatch::arm() else {
+        panic!("another test of this binary watches the dials")
+    };
+
     let plaintext = url("ws://relay.example.com");
-    let asked = with_identity_relay(signer, &plaintext, |_| async {
+    let asked = with_identity_relay(Arc::clone(&signer), &plaintext, |_| async {
         panic!("a relay Haven does not dial was connected")
     })
     .await;
     assert_eq!(asked, Err::<(), _>(NotDialled));
+    let dialled = with_identity_relay(signer, &url(relay.url()), |_| async {}).await;
+    assert_eq!(dialled, Ok(()));
+
+    let dials: Vec<RelayUrl> = watch.dials().iter().map(|dial| url(dial)).collect();
+    assert!(dials.contains(&url(relay.url())), "premise: dials are seen");
+    assert!(!dials.contains(&plaintext), "it was dialled");
 }

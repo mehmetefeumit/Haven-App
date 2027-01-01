@@ -24,12 +24,14 @@ use cgka_traits::{GroupId, MemberId, MessageId, Timestamp};
 use futures::StreamExt as _;
 use haven_core::nostr::mls::StorageConfig;
 use haven_core::relay::fanout::EvolutionStatus;
+use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::runtime_transport::{runtime_transport, DriveMode, RuntimeTransport};
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
 use helpers::drive::{
     epoch, group_messages, records_of, stage_relays, staged, MemberClocks, HOUR_MS,
 };
 use helpers::setup_circle;
+use helpers::signals::within;
 use nostr::prelude::{Event, EventBuilder, EventId, Filter, FinalizeEvent as _, Keys, Kind, Tag};
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
@@ -199,10 +201,12 @@ async fn a_payload_that_is_not_an_event_is_never_handed_over() {
     assert_never_handed_over(&group_event(), b"not an event".to_vec()).await;
 }
 
-/// Against a real relay that demands NIP-42 authentication to write: Haven's
-/// commit is refused and undone and the relay keeps nothing, while a client
-/// that holds a key and answers the challenge gets an event of the same kind
-/// stored, so the refusal was the missing authentication and nothing else.
+/// Against a real relay that demands NIP-42 authentication to write: Haven
+/// writes its commit and nothing else, which is refused and undone, while a
+/// client that holds a key and answers the challenge gets an event of the same
+/// kind stored, so the refusal was the missing authentication and nothing
+/// else. The refusal alone would not show that no answer was made: an event is
+/// written once, whatever the relay is told after it.
 ///
 /// Answering would sign a relay's challenge with the identity key, bound by
 /// that signature to the group's routing id, the device's address and the
@@ -215,10 +219,11 @@ async fn the_publish_client_never_answers_a_nip42_challenge() {
         .build();
     relay.run().await.expect("the auth relay runs");
     let url = relay.url().await.to_string();
-    let fx = setup_circle(2, &[&url]).await;
+    let front = RecordingFront::start(&url);
+    let fx = setup_circle(2, &[front.url()]).await;
     let admin = fx.admin();
 
-    let moved = [url.clone(), "wss://moved.example.com".to_owned()];
+    let moved = [front.url().to_owned(), "wss://moved.example.com".to_owned()];
     let made = admin
         .circle
         .update_circle_relays_driven(&fx.group, &moved)
@@ -227,8 +232,19 @@ async fn the_publish_client_never_answers_a_nip42_challenge() {
     assert_eq!(
         made.status,
         EvolutionStatus::RolledBack,
-        "the publish client was not refused for want of authentication: it \
-         answered the challenge, or the relay never issued one",
+        "premise: the relay did not refuse the commit",
+    );
+    drop(fx);
+    within("the device's connection's end", front.wait_closed(1)).await;
+    let wrote: Vec<bool> = front
+        .frames()
+        .iter()
+        .map(|frame| frame.text.starts_with(r#"["EVENT""#))
+        .collect();
+    assert_eq!(
+        wrote,
+        [true],
+        "something besides the one commit was written"
     );
 
     let control = Client::builder()
