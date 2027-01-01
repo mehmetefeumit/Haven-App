@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 #
 # Starts the hermetic PROFILE-PLANE relay pool used by the public-profile E2E
-# lanes (.github/workflows/e2e-profile.yml and the profile rows of
-# tooling/e2e/lanes.json).
+# lanes (the profile rows of tooling/e2e/lanes.json).
 #
 # # Why a separate pool exists at all
 #

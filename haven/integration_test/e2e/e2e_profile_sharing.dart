@@ -2,7 +2,7 @@
 /// real Flutter app + production profile providers, Bob as an in-process
 /// synthetic peer.
 ///
-/// This is the driver for `e2e-profile.yml` and the `profile-android` lane
+/// This is the driver for the `profile-android` and `ios-profile-sharing` lanes
 /// (docs/PUBLIC_PROFILE_MIGRATION_PLAN.md §7.3). It exercises Haven's
 /// owner-directed public-profile feature end to end against BOTH a hermetic
 /// Nostr relay (strfry) AND a hermetic Blossom media server:

@@ -111,9 +111,9 @@
 # GitHub expressions of the form `${{ <cond> && A || B }}` are evaluated as
 # BOTH branches, paired positionally across the deadline/step/job values, so the
 # poll and live-sync variants of a lane are each checked in full. That pairing
-# holds only while a job's expressions all key on one condition
-# (`inputs.live_sync`, or `matrix.live_sync` in e2e-ios-background-publish.yml),
-# so C6 refuses a lane whose expressions key on two.
+# holds only while a job's expressions all key on one condition, so C6 refuses a
+# lane whose expressions key on two. (The lanes of tooling/e2e/lanes.json are
+# read rendered, with plain numbers.)
 #
 # Pure bash/awk over the checked-out tree, no toolchain — belongs in
 # repo-guards.yml.

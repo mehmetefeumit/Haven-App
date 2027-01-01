@@ -939,7 +939,7 @@ Two further findings from the same investigation:
 | A3b | **Fail the run when tests FAIL but `flutter drive` exits 0** — CONFIRMED LIVE and **DONE 2026-08-02**. See below | **DONE** |
 | A4 | `scan-logs-for-secrets.sh` exits 0 when its log files are absent — the crash case. 3 of 6 lane runners never invoke it. Extend `PATTERNS` to hex/base64/bech32 | **DONE 2026-08-03**. See below |
 | A5 | Per-path coverage floors + a ratchet. The gate is a single global aggregate (80%/50%), so any critical file may sit at 0%. The Rust threshold also passes on a parse failure | **DONE 2026-08-03**. See below |
-| A6 | iOS lanes retry on *any* failure with no flake classifier (`e2e-ios.yml:181,211`), unlike Android's narrow `is_connect_flake` | **DONE 2026-08-03**. See below |
+| A6 | iOS lanes retry on *any* failure with no flake classifier (`e2e-ios.yml:181,211` (deleted)), unlike Android's narrow `is_connect_flake` | **DONE 2026-08-03**. See below |
 | A7 | Poll/live-sync define leakage: 5 lanes omit the define and silently inherit `liveSyncEnabled = true` | **DONE 2026-08-03**. See below |
 | A8 | 4 emulator lanes lack a coreutils `timeout` wrapper; several step caps sit below worst-case runtime (integration 35m vs ~84m) | **DONE 2026-08-03** — first half held, second half was backwards. See below |
 | A9 | `haven-core` cannot take `--all-targets` clippy: 71 pre-existing lint errors in never-linted `#[cfg(test)]` code | **DONE** — the count was 123, not 71. See below |
@@ -1527,8 +1527,8 @@ watch-item rather than a change without a failure to justify it.
 
 
 **A6 — the premise held, and the evidence is stronger than the item claimed.**
-`e2e-ios.yml:181,211` are the two `max_attempts: 2` lines, and neither step (nor
-`e2e-profile.yml`'s iOS job, a **third** retry site the item missed — five sites
+`e2e-ios.yml:181,211` (deleted) are the two `max_attempts: 2` lines, and neither step (nor
+the iOS job of `e2e-profile.yml` (deleted), a **third** retry site the item missed — five sites
 today, all narrowed the same way) sets
 `retry_on`, so `nick-fields/retry`'s default `any` applied: every non-zero exit
 was retried, a genuine assertion failure exactly like a simulator that never
@@ -1981,7 +1981,7 @@ is a hand-maintained list only covers what someone remembered to list; this is
 the recurring failure mode of this document, found for once inside a guard rather
 than inside a lane.
 
-*What was built.* `.github/workflows/e2e-ios-real-gps.yml` +
+*What was built.* `.github/workflows/e2e-ios-real-gps.yml` (deleted) +
 `tooling/e2e/ci/run-b4-ios-real-gps.sh` +
 `haven/integration_test/b4_ios_real_gps_test.dart`. The seed is a
 both-negative South-Pacific point so a sign-dropping regression in the encode
@@ -2745,7 +2745,7 @@ returned untouched on the first attempt, and exhaustion naming every port that
 was taken. Proved deterministically — the interleaving is forced, so it fails
 100% pre-fix and passes 100% post-fix, with no sleeps.
 
-**Wiring, 2026-08-10.** Both `e2e-android.yml` (deleted) and `e2e-ios.yml` point the app at
+**Wiring, 2026-08-10.** Both `e2e-android.yml` (deleted) and `e2e-ios.yml` (deleted) point the app at
 the proxy on 7788, mint ONE sentinel token and thread the same string through the
 APK build, the drive and the host-side oracles. `e2e_combined.dart` emits the
 sentinel from a final `testWidgets` (not `tearDownAll`, whose failures never
@@ -2765,7 +2765,7 @@ after a green journal shows the oracle equivalent firing.
 all nine C5 invariants holding with a non-empty sample each, including the
 sidecar-fed C5.8. That discharges the exit condition **for the live-sync lanes
 only**: the whole C5 arm is gated on the `live_sync` input in both
-`e2e-android.yml` (deleted) and `e2e-ios.yml` (C5.1 needs an application kind-445 from two
+`e2e-android.yml` (deleted) and `e2e-ios.yml` (deleted) (C5.1 needs an application kind-445 from two
 distinct groups, which only the two-circle live-sync scenario produces), so on
 the poll lanes the oracle asserts none of C5.7/C5.8/C5.9. Deleting the in-drive
 ephemeral-key and group-id checks would therefore have left Security Rules 2 and

@@ -35,8 +35,8 @@ enforce-elsewhere scripts/ci/check_apk_loadable.sh launch-gate-android.yml
 enforce-elsewhere scripts/ci/check_apk_resume_wiring.sh launch-gate-android.yml
 enforce-elsewhere scripts/ci/dependency_audit.py audit.yml
 enforce-elsewhere scripts/ci/check_ios_app_loadable.sh launch-gate-ios.yml
-enforce-elsewhere scripts/ci/check_ios_app_sdk.sh build-check.yml
-enforce-elsewhere scripts/ci/check_ios_native_pinned.py build-check.yml
+enforce-elsewhere scripts/ci/check_ios_app_sdk.sh ios-build.yml
+enforce-elsewhere scripts/ci/check_ios_native_pinned.py ios-build.yml
 enforce-elsewhere scripts/ci/check_l10n_parity.sh flutter-check.yml
 enforce-elsewhere scripts/ci/check_lcov_aggregate.sh coverage.yml
 enforce-elsewhere scripts/ci/check_manifest_author_diff.sh privacy-manifest-author.yml
@@ -83,6 +83,8 @@ timeout tooling/e2e/ci/run-photo-ui-scenario.sh:self-test 480
 
 # Moved, not dropped: the same step in the job that runs flutter analyze.
 changed scripts/ci/check_l10n_parity.sh l10n-check.yml (deleted) merged into flutter-check.yml, 2026-12-19
+changed scripts/ci/check_ios_app_sdk.sh build-check.yml's iOS job is ios-build.yml's, whose device build the check reads, 2026-12-29
+changed scripts/ci/check_ios_native_pinned.py the same device build, in ios-build.yml, 2026-12-29
 retired scripts/ci/check_audit_ignores_live.sh folded into dependency_audit.py (owner decision D1), its fixtures with it, 2026-12-19
 retired scripts/ci/check_audit_ignores_live.sh:self-test folded into dependency_audit.py's self-test, 2026-12-19
 retired scripts/ci/check_pub_advisories.py its enforcing run is dependency_audit.py's in audit.yml, which imports it, 2026-12-19
@@ -90,5 +92,9 @@ retired scripts/ci/check_repo_guards_step_conditions.sh its rule (each job begin
 retired scripts/ci/check_repo_guards_step_conditions.sh:self-test retired with its check (phase 1b), 2026-12-26
 retired scripts/ci/rerun_runner_losses.sh no job is re-run automatically (owner decision D7), its workflow with it, 2026-12-26
 retired scripts/ci/rerun_runner_losses.sh:self-test retired with its script, 2026-12-26
+retired scripts/ci/check_migrating_lanes_frozen.sh no old lane workflow is left to freeze; which lanes run is pinned by check_all_jobs_passed.sh V6 and what each iOS lane runs by tooling/e2e/ios-lanes.pins.txt, 2026-12-29
+retired scripts/ci/check_migrating_lanes_frozen.sh:self-test retired with its check, 2026-12-29
+retired scripts/ci/check_ios_build_matches_old_jobs.sh the build-check.yml and cross-check.yml jobs it held ios-build.yml to are deleted, 2026-12-29
+retired scripts/ci/check_ios_build_matches_old_jobs.sh:self-test retired with its check, 2026-12-29
 retired scripts/ci/check_dalek_avx512_unreachable.sh it held the ground of the RUSTSEC-2026-0620 ignore, which went when curve25519-dalek 4.1.4 fixed it, 2026-12-30
 retired scripts/ci/check_dalek_avx512_unreachable.sh:self-test retired with its check, 2026-12-30

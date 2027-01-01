@@ -1,173 +1,65 @@
-# Reusable workflow: iOS-simulator E2E functional gate (Tier 1).
-#
-# Runs the SAME consolidated multi-user flow as the Android core rows
-# (`core-poll`, `core-live` in tooling/e2e/lanes.json)
-# (haven/integration_test/e2e/e2e_combined.dart) on a booted iOS simulator:
-# a real iOS-"Alice" UI drives the production Flutter app while Bob/Carol/Dave
-# participate as in-process `SyntheticUser` FFI peers. All actors coordinate
-# through a host-native Nostr relay, reached via the RECORDING WIRE PROXY on
-# ws://localhost:7788 (see "Wire recording" below).
-#
-# # Why an Apple Silicon (arm64) runner works
-#
-# Haven's QR scanner is its own (`HavenQrScannerHandler.swift`: AVFoundation +
-# Apple's Vision framework), with no pod. Google MLKit, which an earlier
-# scanner plugin used, shipped no arm64-simulator slice and forced
-# `EXCLUDED_ARCHS[...]=arm64`; nothing in the app excludes arm64 now, so it
-# builds and runs on the arm64 simulator the macOS runner provides.
-#
-# # Why a host-native relay (not the strfry container)
-#
-# macOS GitHub runners have NO Linux Docker daemon, so the Android lane's
-# `dockurr/strfry` container cannot run here. tooling/e2e/local-relay is a tiny
-# standalone Rust binary built from the same nostr wire stack the app
-# uses, reachable by the simulator at localhost (the simulator shares the host
-# network namespace — no `10.0.2.2` alias).
-#
-# # What this lane covers — and what it does NOT
-#
-# It catches iOS-specific regressions in FFI/Rust dylib loading, SQLCipher +
-# Keychain init, relay/WebSocket interop, and the MLS encrypt-publish-fetch-
-# decrypt pipeline rendered into the UI — i.e. the FOREGROUND send/receive
-# path the production iPhone bug lived in. It does NOT reproduce real-device
-# background SUSPENSION: the simulator keeps the app alive and the
-# integration_test VM-service stays attached, so a "background execution
-# stops" bug will not surface here. That class needs a real device, which is
-# out of scope for GitHub-hosted runners (see docs/E2E_TROUBLESHOOTING.md).
-#
-# # Wire recording (docs/WIRE_JOURNAL.md, backlog Workstream C)
-#
-# The relay keeps port 7777. The recording proxy listens on 7788, forwards
-# there, and writes an NDJSON journal of every WebSocket message in both
-# directions; the app and the harness are pointed at 7788 instead. Post-drive,
-# `check-wire-journal.sh` reads that journal on the HOST and asserts the
-# closed-world kind/tag/REQ-filter allow-list in tooling/e2e/wire_allowlist.json
-# over the sample the drive's sentinel anchors.
-#
-# This is the FIRST lane to feed those oracles real traffic — until now all
-# three were green solely from their own hermetic `--self-test` fixtures, the
-# exact "written, reviewed, self-tested, executes nowhere" shape
-# docs/CI_HARDENING_BACKLOG.md catalogues. `scripts/ci/
-# check_wire_oracle_lane_reachable.sh` pins the chain from repo-guards.yml.
-#
-# Two iOS-specific notes, because the Android lane's reasoning does NOT carry
-# over:
-#
-#   * This lane's relay is tooling/e2e/local-relay, NOT strfry, and it does not
-#     implement NIP-40 — it retains everything for the process lifetime. The
-#     "expired events are evicted before the assertion runs" argument that
-#     motivates a wire transcript on the strfry lanes is simply FALSE here. The
-#     reason to record on THIS lane is different and narrower: the journal is
-#     the only place the iOS send path is observed as bytes rather than as the
-#     app's own belief about what it sent.
-#   * macOS runners have no iptables, so the C7 egress guard
-#     (tooling/e2e/ci/setup-network-guard.sh) is deliberately NOT wired here.
-#     The recorder is a send-side instrument only; it does not bound egress.
-#
-# All test-only Rust hooks are `#[cfg(debug_assertions)]` and `flutter test`
-# builds debug, so the release pipeline is unaffected.
+name: E2E iOS batches
 
-name: E2E iOS
+# One macOS job per batch of iOS lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix B,
+# §8.12 to §8.14): one setup, one cold build of the app, one simulator, and the batch's
+# lanes one after another on it. What the lanes are is in the `ios_batches` of
+# tooling/e2e/lanes.json, and what each step does in tooling/e2e/ci/ios-batch.sh;
+# this file holds no lane. Every lane rebuilds the app for its own target and
+# defines, as `flutter test` does, so what a batch shares is the warm build.
+#
+# The lanes run in up to three fixed slots, because a step cannot be generated.
+# A red lane never stops the next one; the last step says which lanes are red.
+#
+# The guards that read lane workflows as text read `ios-batch.sh render`'s copy
+# of this file, one job per batch with every slot's caps and commands written
+# in (scripts/ci/lib/lane_render.sh). render refuses the file unless the slots
+# and everything after them are exactly the text it knows, so a change here is
+# a change there.
+#
+# What no lane here can show. A simulator keeps a backgrounded app alive, so a
+# bug of a device's suspension, of a relaunch or of BGTaskScheduler stays on the
+# physical checklist (docs/M7_BACKGROUND_SHARING.md §6). The relay is
+# tooling/e2e/local-relay, not strfry: it does not implement NIP-40, so an
+# expired event stays readable. And macOS has no iptables, so there is no egress
+# guard (tooling/e2e/ci/setup-network-guard.sh): the recorder sees what is sent
+# through it, and does not bound what is sent elsewhere.
 
 on:
   workflow_call:
     inputs:
-      live_sync:
+      batch:
+        description: The batch's id in tooling/e2e/lanes.json
+        type: string
+        required: true
+      job_cap:
         description: >-
-          Set HAVEN_LIVE_SYNC on the e2e_combined step ONLY (S1: never on the
-          shared ios_bg_mirror step, which must not start the engine). true
-          exercises the live-sync engine path.
-        type: boolean
-        default: false
-        required: false
+          The job's cap in minutes. check_e2e_step_timeout_ordering.sh holds it
+          to the sum of the batch's step caps.
+        type: number
+        required: true
 
 jobs:
-  e2e_ios:
-    name: e2e_ios
+  batch:
+    name: batch
     runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
-    # This job cap sits above every step cap, and it must clear their SUM: a
-    # job cap below it can SIGKILL a run whose every step is still inside its
-    # own cap, and a job-cap death skips every `if: failure()` step, so the
-    # lane dies anonymous (check_e2e_step_timeout_ordering.sh C6). The mirror step
-    # has no `if:`, so it follows any e2e_combined that passes, however close
-    # to its cap. It is therefore every step cap this job can run, plus the
-    # most the work no step cap bounds has taken:
-    #                                                          poll / flag-on
-    #   Build the runtime log scanner                            10
-    #   Pre-build the iOS app                                    35
-    #   Build and start host-native relay                        15
-    #   Build and start recording wire proxy                     20
-    #   Boot iOS simulator                                       15
-    #   Run e2e_combined on the simulator (2 x 30m / 2 x 45m
-    #     attempts, each restarting the relay and the recorder;
-    #     derived there)                                         65 / 95
-    #   Run iOS background-mirror scenario on the simulator      45
-    #   everything no step cap bounds (setup, diagnostics — since
-    #     2026-09-12 also two `log show` passes over the archive and
-    #     the secret scan, and since 0c the seal + identifier scan in
-    #     the runner and at the scan step, unmeasured yet: re-measure
-    #     — the post-job tail), measured to the job's COMPLETION time:
-    #     at most 5.4 min over 210 runs of both paths (ci.yml and
-    #     e2e-live-sync.yml (deleted), 2026-06-24..09-10). Worst is flag-on
-    #     run 29548776682, whose Setup Flutter failed and which
-    #     then sat 125 s past "Complete job" (unique in 5,131
-    #     jobs); poll's worst is 4.733 (29367847488)              6
-    #                                          = 211 / 241 -> 215 / 245
-    # Measured to completion, not to the last step: which one GitHub's job
-    # timer counts is not certain, and the stricter reading can only remove a
-    # false result. It was 4.7 to the last step; that figure would leave a
-    # healthy slow run exposed to an anonymous kill by the cap.
-    # Re-sum this whenever a step or its cap changes: two revisions left the
-    # flag-on sum above this cap, and the poll cap sat at 130 against its own
-    # 160.
+    # Measured on the core flow's own job, whose capless steps these are.
     # job-uncapped-minutes: 5.4 (210 runs, worst 29548776682)
-    timeout-minutes: ${{ inputs.live_sync && 245 || 215 }}
+    timeout-minutes: ${{ inputs.job_cap }}
     env:
-      # 7788 is the RECORDING PROXY, not the relay. The relay stays on 7777 and
-      # the proxy forwards to it, so this one line is what puts every byte the
-      # app and the harness send through the journal. Point it back at 7777 and
-      # the recorder sees nothing, the journal is empty-but-valid, and the
-      # oracle below reports CLEAN over an empty sample — which is why
-      # scripts/ci/check_wire_oracle_lane_reachable.sh cross-checks this port
-      # against the proxy's own start invocation.
-      HAVEN_E2E_RELAY: ws://localhost:7788
-      # The location relay pool's one entry, where the UI-created circle is
-      # placed: the proxy's SECOND route (7789), forwarding to the SAME relay.
-      # It must be another authority than HAVEN_E2E_RELAY, which is the
-      # account's inbox relay and so never picked, yet hold the same events,
-      # because the harness reads that circle's kind-445s through 7788 and C5.1
-      # flags groups whose kind-445s reach disjoint upstreams. Through the
-      # proxy, so the oracles see that circle's traffic too. Every circle the
-      # scenario creates (the UI one, FE-2's and the M11 ones over the FFI) is
-      # routed here, never to HAVEN_E2E_RELAY, and C8 holds each circle's
-      # kind-445s, `#h` REQs and NEG-OPENs to this listen alone.
-      # run-ios-sim-scenario.sh compiles it in as a --dart-define.
-      HAVEN_E2E_LOCATION_RELAY: ws://localhost:7789
       FLUTTER_SUPPRESS_ANALYTICS: "true"
-      # Flutter hands this to every xcodebuild as ARCHS: the simulator is arm64,
-      # and the x86_64 slice nothing runs is built by one lane, e2e-profile.yml's
-      # (scripts/ci/check_ios_simulator_arch.sh).
-      FLUTTER_XCODE_ARCHS: arm64
-      # The runtime log scanner is wired into this lane: run-ios-sim-scenario.sh
-      # reads the flag and, after each drive, seals the run's needle manifest
-      # and runs the transcript through tooling/e2e/ci/scan-logs.sh before the
-      # retry classification can see it. The profile is `proxy` for BOTH drive
-      # steps: the recording proxy stays in front of the relay for the whole
-      # job, so the mirror step's transcript is sealed against the sidecars
-      # e2e_combined declared (it declares none of its own — no TestRelay); the
-      # second gate finds the manifest the first sealed and reuses it rather
-      # than sealing again (logscan-gate.sh: the seal writes `create_new`, so
-      # a second seal at the same run id was rc 2 on every run).
-      HAVEN_LOGSCAN: "true"
-      HAVEN_LOGSCAN_PROFILE: proxy
+      HAVEN_BATCH: ${{ inputs.batch }}
 
     steps:
       - name: Checkout
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The image's default Xcode is not its newest; select the newest stable
-      # one, the Xcode release-build.yml archives TestFlight builds with.
+      # It also leaves FLUTTER_XCODE_ARCHS=arm64 to every step after it, but for
+      # the one batch that is built for both architectures.
+      - name: Plan the batch
+        id: plan
+        run: bash tooling/e2e/ci/ios-batch.sh plan "${HAVEN_BATCH}" >> "${GITHUB_OUTPUT}"
+
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
@@ -177,30 +69,18 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          # Simulator triple for Apple-Silicon runners — NOT the device
-          # `aarch64-apple-ios` that build-check.yml installs. cargokit builds
-          # the haven-core dylib for this target for the `flutter test` device
-          # build. (`nc`, used by start-local-relay.sh, is preinstalled.)
           targets: aarch64-apple-ios-sim
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            haven-core
-            tooling/e2e/local-relay
-            tooling/logscan
-          key: e2e-ios-sim-xcode27
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # The runtime log scanner, release-built ONCE, before Flutter and the
-      # simulator are resident (the build-before-boot discipline below). The
-      # runner seals and scans with it after each drive; the scan step at the
-      # bottom runs it over the exports and the upload-only logs. Capped so a
-      # cargo stall fails fast; the cap is a term of the job cap's sum above.
+      # No cargo cache: a hit saves 90 s, and the store is already over its size.
       - name: Build the runtime log scanner
         timeout-minutes: 10
         run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
+
+      # Every lane's attempt starts its own servers; built here, so that the
+      # first one does not pay for them out of its own time.
+      - name: Build the lanes' servers
+        timeout-minutes: 10
+        run: bash tooling/e2e/ci/ios-batch.sh servers "${HAVEN_BATCH}"
 
       - name: Pin Flutter
         run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
@@ -219,744 +99,118 @@ jobs:
         working-directory: haven
         run: flutter pub get
 
-      # The cold app build, before anything is resident and outside the drive's
-      # retry attempt (tooling/e2e/ci/prebuild-ios-app.sh says why). 35 min
-      # clears the worst cold build measured inside an attempt with the
-      # simulator resident, 1649 s (this lane's flag-on job, CI run
-      # 41492770461). The background-mirror scenario reuses it as well.
-      - name: Pre-build the iOS app
-        timeout-minutes: 35
-        env:
-          HAVEN_LIVE_SYNC: ${{ inputs.live_sync }}
-        run: bash tooling/e2e/ci/prebuild-ios-app.sh integration_test/e2e/e2e_combined.dart
-
-      # Build + start the relay BEFORE booting the simulator so the two
-      # multi-GB build peaks (relay/cargo, then the Flutter+Rust app build)
-      # never coincide with a resident simulator.
-      - name: Build and start host-native relay
-        # BOUNDED, and counted in the envelope below. This is a release cargo
-        # build, and it sat unbounded while the job envelope's arithmetic
-        # omitted it entirely — so a cold run could reach the outer envelope
-        # through a step nobody had budgeted, which is the blind-SIGKILL
-        # outcome that arithmetic exists to prevent.
-        timeout-minutes: 15
-        # The second instance is the GATED inbox relay's own store (7778): the
-        # proxy's `gate-read=1059` route (7790) stands in front of it — see the
-        # e2e_combined step's HAVEN_E2E_GATED_INBOX_RELAY. Same binary, so its
-        # build is the first start's cache hit.
-        run: |
-          bash tooling/e2e/ci/start-local-relay.sh 7777
-          bash tooling/e2e/ci/start-local-relay.sh 7778 gated
-
-      # Same build-before-boot discipline as the relay above: the proxy is
-      # another release cargo build out of tooling/e2e/local-relay (already in
-      # this job's rust-cache workspace list), and it runs its OWN --self-test
-      # on this runner before it starts serving. Doing that here, once, keeps
-      # the build peak and the ~seconds-long preflight away from a resident
-      # simulator and makes the per-attempt restart below almost free.
-      #
-      # This start is NOT the one that matters for evidence — see the retry
-      # command in the e2e_combined step, which restarts it per attempt.
-      #
-      # The upstream is bound to a shell variable ON THE START LINE and exported
-      # from there, rather than written as a job-level `env:`. C5's `--pool`
-      # arguments below need that URL, and
-      # scripts/ci/check_wire_oracle_lane_reachable.sh reads every OTHER literal
-      # relay URL in this job as an app-facing endpoint that must name the
-      # PROXY's listen port — which a second copy of the upstream would fail,
-      # correctly, since an app pointed at the relay port bypasses the recorder
-      # entirely. Keeping the one literal where it is recognisable as an
-      # upstream (the start invocation) is what makes that check meaningful.
-      # The per-attempt restart inside the retry command passes the same
-      # routing table, so this string stays true for the journal the oracles
-      # read. Both routes forward to it (the second is
-      # HAVEN_E2E_LOCATION_RELAY's); the guard reads the table's listen ports,
-      # so the table must stay literal.
-      #
-      # The needle directory is rotated BEFORE the proxy starts, never after:
-      # the proxy creates its declaration sidecar there with O_EXCL on the
-      # drive's first declaration, so a file left by an earlier run on a reused
-      # runner would make it refuse (or, appended to, would seal a previous
-      # run's identifiers into this run's manifest), and a rotation once the
-      # proxy is live would unlink the file it holds open. Owner-only, because
-      # what lands there is every identifier the run declares, verbatim. The
-      # per-attempt restart below rotates again, through
-      # tooling/e2e/ci/rotate-needle-dir.sh (the same three shapes), because a
-      # retry command may hold nothing but tooling scripts.
-      - name: Build and start recording wire proxy
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          mkdir -m 0700 -p /tmp/haven-soak/needles
-          rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
-          upstream=ws://127.0.0.1:7777; gated=ws://127.0.0.1:7778; HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777' bash tooling/e2e/ci/start-wire-proxy.sh
-          echo "WIRE_UPSTREAM=${upstream}" >> "${GITHUB_ENV}"
-          echo "WIRE_GATED_UPSTREAM=${gated}" >> "${GITHUB_ENV}"
-
-      # ONE token, minted ONCE, read by BOTH halves — the drive (as a
-      # --dart-define, forwarded by run-ios-sim-scenario.sh) and the host oracle
-      # (as --sentinel). Minting it in two places would yield two different
-      # random strings and the resulting "no anchor" META-FLOOR would read as a
-      # flake instead of as the wiring bug it is, which is precisely why
-      # check_wire_oracle_lane_reachable.sh compares the two halves statically.
-      #
-      # It is not secret (docs/WIRE_JOURNAL.md: it is written to the journal
-      # verbatim and echoed in the proxy's ack), but it MUST be unique per job:
-      # the oracle anchors on the highest wire_seq carrying this exact token, so
-      # a fixed token plus a stale journal on a reused runner would anchor the
-      # read at a boundary from someone else's run.
-      - name: Mint the wire-journal sentinel
-        run: |
-          token="HAVEN_WIRE_SENTINEL:$(openssl rand -hex 16)"
-          printf 'HAVEN_WIRE_SENTINEL=%s\n' "${token}" >> "${GITHUB_ENV}"
+      # Before the boot: Flutter asks Xcode for the build settings here, and
+      # allows it 60 s, too little on a host that has just booted a simulator
+      # (docs/E2E_TROUBLESHOOTING.md failure mode 36). It downloads pods and
+      # packages, so a lost network may run it again: three runs of the slowest
+      # measured, 93 s, and their waits take under 7 minutes.
+      - name: Configure the iOS app
+        timeout-minutes: 10
+        run: bash tooling/e2e/ci/ios-batch.sh configure "${HAVEN_BATCH}"
 
       - name: Boot iOS simulator
         id: sim
-        # macOS runners have no GNU coreutils `timeout`, so this step's
-        # only available bound is GitHub's — and it had none, meaning a sim
-        # that never reaches Booted ran to the JOB cap and skipped every
-        # if: always() diagnostic. Measured across 32 successful runs (ci.yml,
-        # 2026-07/08) the boot takes 136-215 s; 15 min is ~4x the observed max.
         timeout-minutes: 15
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
-      # `nick-fields/retry` absorbs the well-documented iOS-simulator
-      # launch/attach flake (which presents as a HANG, not a fast fail).
-      #
-      # The action itself retries on ANY non-zero exit — it has no `retry_on`
-      # predicate — so the NARROWING lives in the command it re-runs.
-      # run-ios-sim-scenario.sh classifies each failed attempt and leaves a
-      # verdict; attempt 2 refuses to run unless that verdict is the one
-      # admitted infrastructure signature (post-build, pre-first-test stall),
-      # and fails immediately with the original exit code otherwise. It fails
-      # CLOSED: an attempt that dies without classifying is not retried. That is
-      # what stops a real, reproducible red from going green on the second roll
-      # — measured over 156 attempts, 19 genuine test failures were retried here
-      # and every one of them could have. See tooling/e2e/ci/ios-flake-lib.sh
-      # (hermetic --self-test wired into repo-guards.yml).
-      #
-      # The same script also runs a first-test watchdog, so a stall is killed
-      # and attributed ~5 min after the build instead of consuming the whole
-      # per-attempt budget as an anonymous "Timeout of 1800000ms hit". The
-      # timeouts below are unchanged and remain the backstop — they still have
-      # to cover the HEALTHY worst case, which the watchdog does not shorten.
-      #
-      # The per-attempt timeout was sized for a COLD iOS build (then ~15 min)
-      # PLUS the inner test, and is left at that size: the cold build now runs
-      # in the pre-build step above, so an attempt pays only its incremental
-      # rebuild, and the old cold-build share is headroom. On the POLL path the
-      # inner test self-bounds at ~12 min, so 30 min/attempt is ample. FLAG-ON
-      # (live_sync=true) runs the 10 live-sync scenarios instead — a ~25 min
-      # inner suite (measured run 29262791698 attempt 2: full 12-test suite in
-      # ~25.3 min), hence 45 min/attempt. The step
-      # `timeout-minutes` MUST exceed max_attempts × timeout_minutes (flag-on:
-      # 2 × 45 = 90) + slack, otherwise the outer step timeout fires mid-second
-      # attempt and the retry buys nothing → flag-on step is 95 (poll keeps 65
-      # over its 2 × 30 = 60). Each attempt restarts the relay first
-      # (start-local-relay.sh stops any prior instance) so a retried attempt runs
-      # against a CLEAN in-memory store — no leftover events from a failed prior
-      # attempt (e.g. backdated NIP-59 gift-wraps) can leak across attempts. The
-      # relay binary was already compiled in the build-before-boot step, so this
-      # restart is fast.
-      #
-      # THE RECORDER RESTARTS WITH IT, IN THE SAME PLACE AND FOR THE SAME
-      # REASON, and getting this wrong permanently reds a working lane:
-      #
-      #   * `wire_seq` is per-PROCESS and starts at 0, and the journal is opened
-      #     in APPEND mode (a torn write must never truncate prior evidence). A
-      #     second proxy process appending to attempt 1's file therefore
-      #     restarts the counter — the journal comes out duplicated and
-      #     non-monotonic, and check-wire-journal.sh's usability gate correctly
-      #     returns UNUSABLE (rc 3) for every run thereafter. start-wire-proxy.sh
-      #     closes this by ROTATING (`rm -f`) the journal on each start, which
-      #     only happens if the start is inside this retry command.
-      #   * Even a proxy left running across both attempts (one process, so no
-      #     seq break) would be wrong here: the relay's store IS reset per
-      #     attempt, so one journal would splice attempt 2's traffic onto the
-      #     traffic of an attempt that failed against a different store. The
-      #     oracle anchors on attempt 2's sentinel and would silently take the
-      #     dead attempt's frames into its snapshot — the likeliest source of a
-      #     finding no one can reproduce.
-      #
-      # So: the journal ROTATES PER ATTEMPT, in lockstep with the relay's clean
-      # store — and so does the needle directory, for the reason on the first
-      # proxy start above: a restarted proxy appending to attempt 1's sidecar
-      # is a STALE sidecar the declaration-channel step below refuses. The
-      # proxy build is already cached from the build-before-boot step above,
-      # so this restart costs a fingerprint check plus the proxy's own
-      # few-second preflight.
-      - name: Run e2e_combined on the simulator
-        timeout-minutes: ${{ inputs.live_sync && 95 || 65 }}
-        # S1: live-sync scoped to THIS step via the env the shared
-        # run-ios-sim-scenario.sh reads — so it NEVER reaches the ios_bg_mirror
-        # step below (which must not start the engine). That step now sets
-        # HAVEN_LIVE_SYNC: "false" on itself rather than leaning on a built-in
-        # script default: the script REQUIRES the env, so "poll-path safe" is a
-        # stated per-step choice instead of a property of a default that a
-        # future edit could change without either step noticing (A7).
+      # Outside the attempts, for the reason prebuild-ios-app.sh gives, but after
+      # the boot: the host is overloaded for 11 to 20 minutes from then, and an
+      # app launched into that can take minutes to come up. Xcode builds alone, so
+      # Flutter asks it again only when that is done. The cap is the
+      # plan's, higher for the one batch built for both architectures
+      # (prebuild_cap_of in ios-batch.sh).
+      - name: Pre-build the iOS app
+        id: prebuild
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.prebuild_cap) }}
+        run: bash tooling/e2e/ci/ios-batch.sh prebuild "${HAVEN_BATCH}"
+
+      # Owner-only, and once: a lane's reset empties it of the lane before, and a
+      # lane behind the recorder rotates it again with every attempt.
+      - name: Rotate the needle directory
+        run: bash tooling/e2e/ci/rotate-needle-dir.sh
+
+      # The slots. The retry step re-runs a lane only on the one launch stall
+      # its runner admits (ios-flake-lib.sh), as in every iOS lane.
+      - name: Lane 1 — ${{ steps.plan.outputs.lane1 }}
+        id: lane1
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && steps.plan.outputs.lane1 != '' }}
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.lane1_step_cap) }}
         env:
-          HAVEN_LIVE_SYNC: ${{ inputs.live_sync }}
-          # Single-engine for the driver (see main.dart): e2e_combined does not
-          # exercise the foreground service, so skip its init to avoid a second
-          # Flutter engine colliding with `flutter drive`. NOT set on the
-          # background-mirror step below, which tests the background system.
-          HAVEN_E2E_NO_BACKGROUND: "true"
-          # The drive half of the sentinel. Redundant on paper — the mint step
-          # wrote it to $GITHUB_ENV, so every later step already inherits it —
-          # and deliberately kept, for the same reason HAVEN_LIVE_SYNC is
-          # spelled out above: it makes "the drive is handed the token" a
-          # statement of THIS step rather than a property of a job-wide env a
-          # future edit could rename without either half noticing. The define
-          # itself is added by run-ios-sim-scenario.sh, which forwards this env
-          # as --dart-define=HAVEN_WIRE_SENTINEL=… only when it is non-empty;
-          # that is the chain check_wire_oracle_lane_reachable.sh follows.
-          HAVEN_WIRE_SENTINEL: ${{ env.HAVEN_WIRE_SENTINEL }}
-          # The GATED inbox relay: the proxy's `gate-read=1059` route (7790), in
-          # front of a relay store of its own (7778). It answers as
-          # relay.damus.io does — takes a gift wrap, refuses every
-          # unauthenticated read of kind 1059 with `auth-required:`, and serves
-          # an inbox read that answers its NIP-42 challenge (A5) the gift wraps
-          # naming it — and the harness puts it FIRST in every account's inbox
-          # list, so an invite proves both that the Welcome reached every inbox
-          # relay and that the app's own inbox read authenticates there. Its
-          # own store, never 7777's: a gate in front of the store the plain
-          # route reads would let that route serve a Welcome only the gate
-          # took. Scoped to this step: the
-          # background-mirror scenario below runs on the account topology it
-          # always had. run-ios-sim-scenario.sh forwards both as dart-defines.
-          HAVEN_E2E_GATED_INBOX_RELAY: ws://localhost:7790
-          # The same store through an ungated route (7791), for the harness's
-          # own probe only: it proves the gated store holds the Welcome the
-          # invitee joined through, so the gate was exercised.
-          HAVEN_E2E_GATED_STORE_PROBE: ws://localhost:7791
-          # The discovery override's one entry (7792, the same store as 7788),
-          # so C8 judges discovery on a listen of its own.
-          HAVEN_E2E_DISCOVERY_RELAY: ws://localhost:7792
+          HAVEN_LANE: ${{ steps.plan.outputs.lane1 }}
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
-          timeout_minutes: ${{ inputs.live_sync && 45 || 30 }}
+          timeout_minutes: ${{ steps.plan.outputs.lane1_attempt }}
           max_attempts: 2
-          command: >-
-            bash tooling/e2e/ci/start-local-relay.sh 7777 &&
-            bash tooling/e2e/ci/start-local-relay.sh 7778 gated &&
-            bash tooling/e2e/ci/rotate-needle-dir.sh &&
-            HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777' bash tooling/e2e/ci/start-wire-proxy.sh &&
-            bash tooling/e2e/ci/run-ios-sim-scenario.sh
-            integration_test/e2e/e2e_combined.dart
-            ${{ steps.sim.outputs.udid }}
+          command: bash tooling/e2e/ci/ios-batch.sh attempt "${HAVEN_LANE}" "${{ steps.sim.outputs.udid }}"
 
-      # EVERYTHING THE ORACLES TAKE FROM THE DRIVE LOG, captured HERE and nowhere
-      # later, because the next step destroys the evidence:
-      # run-ios-sim-scenario.sh truncates (`: > "${log}"`) the single fixed
-      # /tmp/flutter-ios-test.log at the start of every invocation, so once the
-      # background-mirror scenario runs, e2e_combined's log — the sentinel ack
-      # printed in it AND the running count of announced MLS group ids — is
-      # gone. The Android core rows read both straight from the drive log (lane.sh
-      # run_oracles) because each runs ONE scenario into a log that is
-      # appended across attempts; this lane cannot, and anything added to the
-      # oracle step that greps this path reads the mirror check's log rather
-      # than the flow's — which is empty of both, on every run.
-      #
-      # (1) THE HARNESS'S OWN SOCKET. `TestRelay` reaches the same proxied relay
-      # the app does, so its probes are IN the journal and are NOT Haven's
-      # privacy surface. The proxy returns the emitting `conn_id` in the
-      # sentinel ack and the drive prints that ack; that print is the ONLY path
-      # by which the host can learn the id.
-      #
-      # The oracles no longer DEPEND on it for exclusion — every harness socket
-      # declares itself in the journal (`TestRelay._declareHarnessSocket`) — but
-      # capturing it stays load-bearing as a liveness check on the recorder
-      # chain: no ack means the drive never reached the proxy, and a journal
-      # that describes some other run must be reported, not inferred.
-      #
-      # (2) HOW MANY MLS GROUP IDS THE DRIVE ANNOUNCED. C5.8's needle set itself
-      # arrives by the proxy sidecar, which survives this step; this count is the
-      # INDEPENDENT second source that says whether that set is complete (see the
-      # oracle step). Counts only — a Rule-4 value never reaches this log.
-      #
-      # This step never fails the lane on its own. A missing capture is a real
-      # problem, but it is REPORTED where the rest of the wire verdicts are
-      # reported, under the same closed exit-code taxonomy — failing here would
-      # skip the oracle step entirely and lose every other finding with it.
-      # `tail -n 1` and `sort -n | tail -n 1` because a retried attempt appends
-      # nothing to this file (it is truncated per attempt), so the last ack and
-      # the highest count are always the surviving ones.
-      - name: Capture the e2e_combined drive-log evidence
-        run: |
-          set -uo pipefail
-          conn="$(LC_ALL=C grep -aoE 'wire-journal sentinel acked.*conn=[A-Za-z0-9_-]+' /tmp/flutter-ios-test.log 2>/dev/null | tail -n 1 | sed -E 's/.*conn=//' || true)"
-          echo "HARNESS_CONN=${conn}" >> "${GITHUB_ENV}"
-          if [[ -n "${conn}" ]]; then
-            echo "::notice::harness conn_id ${conn} captured; it is excluded from wire attribution below."
-          else
-            echo "no '[e2e_combined] wire-journal sentinel acked … conn=<id>' line in /tmp/flutter-ios-test.log; the wire oracle step will report this."
-          fi
-          announced="$(LC_ALL=C grep -aoE 'announced MLS group id #[0-9]+' /tmp/flutter-ios-test.log 2>/dev/null | sed -E 's/.*#//' | sort -n | tail -n 1 || true)"
-          echo "ANNOUNCED_MLS_GROUP_IDS=${announced}" >> "${GITHUB_ENV}"
-          if [[ -n "${announced}" ]]; then
-            echo "::notice::the drive announced ${announced} MLS group id(s); C5.8's needle set is held against that count below."
-          else
-            echo "no '[e2e_combined] announced MLS group id #<n>' line in /tmp/flutter-ios-test.log; the wire oracle step will report this."
-          fi
+      - name: Lane 1 — stop its servers
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/ios-batch.sh stop
 
-      # Background-mirror check (docs/M7_BACKGROUND_SHARING.md D7): a SECOND,
-      # cheap scenario on the SAME booted sim + relay. It proves the two iOS
-      # wiring facts a host-side Dart unit test cannot see:
-      # (a) writeCatchupEnabledMirror() reads back true, and (b) the Swift
-      # teardown channels are registered + retained (no MissingPluginException).
-      # Pods/Rust are cached from the e2e_combined build, so this incremental
-      # build is bounded — 20 min/attempt is ample. Wrapped in nick-fields/retry
-      # for the same sim launch/attach flake the first step absorbs, and under
-      # the same narrowing: the retry gate in run-ios-sim-scenario.sh keys on a
-      # verdict file named after the SCENARIO, so this step's decisions are
-      # independent of e2e_combined's and neither can retry on the other's.
-      #
-      # It deliberately does NOT restart the wire proxy. The relay is shared and
-      # already up; restarting the proxy here would ROTATE (`rm -f`) the journal
-      # e2e_combined just filled, and the oracle two steps down would read a
-      # file containing only this mirror check. This step's own traffic lands
-      # ABOVE e2e_combined's sentinel, so it is recorded but sits outside the
-      # anchored snapshot — which is the correct treatment for a scenario that
-      # is not the flow under assertion.
-      - name: Run iOS background-mirror scenario on the simulator
-        timeout-minutes: 45
-        # S1's other half, now explicit: this step must NOT start the live-sync
-        # engine (a second engine alongside the M7 mirror check is pure flake
-        # surface), and it says so rather than inheriting it. Deliberately NOT
-        # `${{ inputs.live_sync }}` — this step is poll-path in BOTH lane
-        # variants, which is precisely what S1 exists to guarantee.
+      - name: Lane 1 — oracles, diagnostics, scan, stage
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane1 }}" "${{ steps.lane1.outcome }}"
+
+      - name: Lane 2 — ${{ steps.plan.outputs.lane2 }}
+        id: lane2
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && steps.plan.outputs.lane2 != '' }}
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.lane2_step_cap) }}
         env:
-          HAVEN_LIVE_SYNC: "false"
-          # Same explicitness for the sentinel, and the same reason: the mint
-          # step put it in $GITHUB_ENV, so without this line it would be
-          # inherited here and silently add a --dart-define to a build that has
-          # no TestRelay and emits no marker — a needless recompile of a
-          # scenario whose compiled defines every other iOS lane relies on
-          # staying byte-identical. Empty means "not instrumented".
-          HAVEN_WIRE_SENTINEL: ""
+          HAVEN_LANE: ${{ steps.plan.outputs.lane2 }}
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
-          timeout_minutes: 20
+          timeout_minutes: ${{ steps.plan.outputs.lane2_attempt }}
           max_attempts: 2
-          command: >-
-            bash tooling/e2e/ci/run-ios-sim-scenario.sh
-            integration_test/ios_bg_mirror_test.dart
-            ${{ steps.sim.outputs.udid }}
+          command: bash tooling/e2e/ci/ios-batch.sh attempt "${HAVEN_LANE}" "${{ steps.sim.outputs.udid }}"
 
-      # NOTE: the background mirror is asserted at the OS (NSUserDefaults) layer INSIDE
-      # ios_bg_mirror_test.dart — it writes the mirror to REAL UserDefaults and,
-      # after reload(), reads it back from the NSUserDefaults domain the Swift side
-      # consumes (`UserDefaults.standard.bool(forKey:)`). An EXTERNAL post-test
-      # plist read (the former assert-ios-catchup-mirror.sh step) is impossible on
-      # this lane: `flutter test` removes the app + its data container on
-      # completion (unlike Android's `flutter drive`), so it could never resolve
-      # the container — it never once passed in CI. The in-app read-back is the
-      # authoritative check.
-
-      # Stop the recorder BEFORE anything reads its journal. Two reasons, and
-      # the second is the one that would be missed:
-      #   * the proxy prints its shutdown summary ("N connection(s), N
-      #     record(s) observed, N line(s) written [— DEGRADED]") on SIGTERM, and
-      #     that line is the only place a run says whether the instrument stayed
-      #     healthy for its whole life;
-      #   * it holds a CLAIM on its journal path in a sidecar next to its pid
-      #     file, and refuses to start while another live instance holds the
-      #     same path. A proxy leaked on the failure path therefore disables
-      #     recording for every later run on a reused runner — the first red run
-      #     silently switches the instrument off. `if: always()` is what closes
-      #     that, since the failure path is exactly the path a plain step skips.
-      # The script always exits 0, so this can never turn a green run red.
-      - name: Stop the recording wire proxy
+      - name: Lane 2 — stop its servers
         if: always()
-        run: bash tooling/e2e/ci/stop-wire-proxy.sh
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/ios-batch.sh stop
 
-      # The recorder's own account of its declaration channel, read back
-      # BEFORE anything trusts the sidecars it wrote: a refused or lost declaration is a needle the scanner never
-      # searched for, a STALE sidecar is a previous run's identifiers sealed
-      # into this run's manifest, and neither is visible anywhere else. This
-      # lane restarts the recorder per attempt, so the log can hold several
-      # summaries and every one must be healthy. Counts only. Standard guard
-      # condition, not `always()`: the stop step is `always()`, so an absent
-      # summary is a broken recorder or a lane that died before the recorder
-      # started. Red either way: no summary is no account of the channel.
-      - name: Proxy declaration channel stayed healthy
+      - name: Lane 2 — oracles, diagnostics, scan, stage
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash tooling/e2e/ci/check-proxy-sidecar-summary.sh /tmp/haven-wire-proxy.log
+        timeout-minutes: 20
+        run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane2 }}" "${{ steps.lane2.outcome }}"
 
-      # THE assertion this lane's recording exists for. Runs on the HOST because
-      # the journal is written by the proxy on the runner, not on the device —
-      # so it cannot live inside the drive target — and it runs POST-drive, in
-      # the same slot as the mandatory secret scan inside run-ios-sim-scenario.sh.
-      #
-      # `--sentinel` anchors the read at the marker the drive emitted, so the
-      # snapshot is everything at or below that wire_seq and nothing appended
-      # afterwards (the background-mirror step's traffic, say) can drift into
-      # it. The two floors are the meta-check that the sample is not vacuous:
-      # `--min-distinct-publishers 2` means two IDENTITY keys transmitted (445
-      # and 1059 are excluded because their author is a fresh ephemeral key per
-      # message, so they cannot stand in for a participant), and
-      # `--min-distinct-conns 2` is the weaker companion that still catches a
-      # client which never opened a socket.
-      #
-      # Read honestly, that floor is still weaker than it looks. Bob/Carol/Dave
-      # are in-process SyntheticUser FFI peers publishing real 30443/1059/445
-      # over their own Rust-side sockets, so two distinct publishers can be
-      # reached with the production Flutter app having transmitted nothing at
-      # all. What no longer inflates it is the harness itself: every TestRelay
-      # now emits the proxy-intercepted sentinel VERB on every socket it opens and
-      # re-emits it after each reconnect (`TestRelay._declareHarnessSocket`), so
-      # all three of the drive's sockets — and any a strfry drop mints
-      # mid-scenario — declare themselves in the journal and the oracles exclude
-      # them without needing a captured id. `--exclude-conn` below is the
-      # independent, host-side confirmation that the recorder chain ran at all.
-      #
-      # Attribution matters most to C5.1, which asks whether ONE device served
-      # two circles in one second: a TestRelay multiplexes several simulated
-      # peers, so counting it as a device turned two peers publishing 35 ms
-      # apart into a co-membership finding against the app. See
-      # check-wire-correlation.sh for the per-connection partition that
-      # replaced the journal-wide reading.
-      #
-      # Exit codes are a CLOSED set {0,1,2,3,4} and each one fails the step,
-      # which is the point: 3 (UNUSABLE — the recorder broke) and 4 (META-FLOOR
-      # — the scenario proved too little) are NOT passes. A run whose instrument
-      # was broken proves nothing about privacy and must not be reported as
-      # though it did. The oracles run in ONE step so a single red run reports
-      # every finding, and the step exits on the WORST verdict rather than the
-      # first: a C2-C4 META-FLOOR must never mask a C5 VIOLATION.
-      #
-      # C5 runs on both variants; only C5.1's floor is waived on poll.
-      # C5.1's floor needs ONE connection to publish an APPLICATION kind-445
-      # (one carrying `expiration`) for each of TWO distinct groups: a device
-      # serving two circles at once. The poll path never does. Its app holds
-      # one circle at a time — the family circle, then each INV scenario's,
-      # which starts from a wiped MLS store and asserts it holds none — and the
-      # two-circles-at-once scenarios are the M11 group's, registered only on a
-      # live-sync build (`_m11ScenarioTestWidgets`). Sequential circles could
-      # still meet the floor on a run whose socket outlives the wipe, which
-      # proves nothing and would make it an intermittent META-FLOOR; so it
-      # alone is waived, as the Android poll row does.
-      #
-      # C6 reads the canary manifest from the proxy's canary sidecar under
-      # /tmp/haven-soak/needles/, as the Android rows do — never the drive
-      # log. The background-mirror scenario declares no recorder, announces
-      # nothing and rotates nothing, so e2e_combined's manifest is still there.
-      - name: Assert wire privacy invariants
-        run: |
-          set -uo pipefail
-          first_rc=0
-          failures=""
-
-          verdict() { # verdict <label> <rc>
-            case "$2" in
-              0) echo "::notice::wire oracle $1: clean" ;;
-              1) echo "::error::wire oracle $1: VIOLATION (rc=1) — a privacy finding on the wire." ;;
-              2) echo "::error::wire oracle $1: USAGE (rc=2) — this lane invoked the oracle wrong; the wiring is broken, not the app." ;;
-              3) echo "::error::wire oracle $1: UNUSABLE (rc=3) — the recorder or its inputs broke. This run proves NOTHING either way; do not read it as a pass." ;;
-              4) echo "::error::wire oracle $1: META-FLOOR (rc=4) — the journal parsed but the scenario proved too little. Not a pass." ;;
-              *) echo "::error::wire oracle $1: undocumented exit code $2 — the contract is a closed set {0,1,2,3,4}; treat the oracle itself as broken." ;;
-            esac
-            if [[ "$2" -ne 0 ]]; then
-              failures="${failures} $1(rc=$2)"
-              # Worst, not first. Severity order is 1 > 4 > 3 > 2, so a real
-              # wire finding always names the exit code.
-              case "$2" in
-                1) first_rc=1 ;;
-                4) [[ "${first_rc}" -eq 1 ]] || first_rc=4 ;;
-                3) [[ "${first_rc}" -eq 1 || "${first_rc}" -eq 4 ]] || first_rc=3 ;;
-                *) [[ "${first_rc}" -ne 0 ]] || first_rc="$2" ;;
-              esac
-            fi
-          }
-
-          # `${a[@]+"${a[@]}"}`, not `"${a[@]}"`: expanding an EMPTY array under
-          # `set -u` is an unbound-variable error on the bash 3.2 that ships as
-          # /bin/bash on the macOS runners.
-          excl=()
-          if [[ -n "${HARNESS_CONN:-}" ]]; then
-            excl=(--exclude-conn "${HARNESS_CONN}")
-          else
-            echo "::error::the harness conn_id was never captured from the e2e_combined drive log, so --exclude-conn cannot be passed and TestRelay's own probes count toward every floor and every attribution below: a run in which the production Flutter app transmitted NOTHING could still satisfy --min-distinct-publishers 2. Either the sentinel ack never came back (the oracles will also report no anchor) or the drive's print of it changed shape; fix the channel rather than dropping the flag." >&2
-            verdict "harness conn_id channel" 3
-          fi
-
-          rc=0
-          bash tooling/e2e/ci/check-wire-journal.sh \
-            --journal /tmp/haven-wire-journal.ndjson \
-            --sentinel "${HAVEN_WIRE_SENTINEL}" \
-            --min-distinct-publishers 2 \
-            --min-distinct-conns 2 \
-            ${excl[@]+"${excl[@]}"} || rc=$?
-          verdict "C2-C4 structural" "${rc}"
-
-          # C8 — relay-plane placement: every client->relay EVENT, REQ and
-          # NEG-OPEN on a listen whose roles admit it (check-wire-planes.sh, a
-          # wrapper over the haven-wire-planes binary start-wire-proxy.sh built
-          # beside the recorder). ABOVE the live_sync branch below on purpose:
-          # it needs no two-circle scenario — the family circle's kind-445s,
-          # the Welcomes, the KeyPackages and the invite lookups run on both
-          # paths — so the poll variant is judged too. Each listen declares the
-          # roles its relay holds: 7789 is the location pool's one entry; 7792
-          # the discovery override's one entry; 7788 (and the gated 7790, with
-          # its probe 7791) the account's inbox AND key-package relay — one
-          # listen, because one debug override seeds both lists, so C8 cannot
-          # tell those two roles apart. Values never
-          # reach this log: the binary prints role names, kinds, rule ids and
-          # buckets only.
-          rc=0
-          bash tooling/e2e/ci/check-wire-planes.sh \
-            --journal /tmp/haven-wire-journal.ndjson \
-            --sentinel "${HAVEN_WIRE_SENTINEL}" \
-            --plane inbox=127.0.0.1:7788 \
-            --plane keypackage=127.0.0.1:7788 \
-            --plane inbox=127.0.0.1:7790 \
-            --plane keypackage=127.0.0.1:7790 \
-            --plane inbox=127.0.0.1:7791 \
-            --plane keypackage=127.0.0.1:7791 \
-            --plane location=127.0.0.1:7789 \
-            --plane discovery=127.0.0.1:7792 \
-            ${excl[@]+"${excl[@]}"} || rc=$?
-          verdict "C8 planes" "${rc}"
-
-          # C5 — correlation and containment. Each pool is the set of relays a
-          # KIND may reach; this lane is hermetic, so every kind's pool is the
-          # single upstream the proxy forwards to, exported by the proxy-start
-          # step. The pool names that UPSTREAM and not the app-facing listen
-          # alias because the journal records `relay_url` (the endpoint behind
-          # the proxy) on every frame. Every kind the closed-world allow-list
-          # admits gets a pool: a kind published with none is a META-FLOOR.
-          #
-          # C5.8 declares the real MLS group ids from the proxy SIDECAR. They
-          # cannot be derived from the journal — their absence there is the
-          # whole assertion — and they must not travel by the drive log, which
-          # is uploaded as a failure artifact. The drive announces each id as a
-          # proxy control frame; the proxy intercepts it (never forwarded, never
-          # journalled) and appends the distinct ids to a host-side file next to
-          # its pid file, which is read here and never uploaded. The VALUES are
-          # never echoed into this step log either — a job log on a public repo
-          # is as durable a disclosure as an artifact — so only the count is
-          # printed. An absent or empty sidecar FAILS: it is deliberately not
-          # downgraded to `--mls-group-id-not-asserted`, which would convert a
-          # broken control channel into a permanently-skipped invariant that
-          # reports green (and the oracle refuses both flags together anyway).
-          # Waived BY NAME: the oracle prints the waiver and drops C5.1 from its
-          # banner; C5.1's collision check and C5.2-C5.11 run on both variants.
-          c51=()
-          if [[ "${{ inputs.live_sync }}" != "true" ]]; then
-            c51=(--c51-precondition-not-asserted "on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only")
-          fi
-          # Same precedence start-wire-proxy.sh resolves the path with, in the
-          # same order, so an override set for the recorder is honoured here
-          # instead of silently reading the default path it stopped writing.
-          mls_claim="${HAVEN_WIRE_PROXY_RUN_DIR:-/tmp}/haven-wire-proxy.mlsgroupidpath"
-          # Read the path the recorder CLAIMED, exactly as the journal path is
-          # read above, instead of rebuilding the default instance's filename.
-          # A guessed name reads the wrong file the day a lane runs two
-          # recorders, and a stale sidecar is worse than a missing one: C5.8
-          # would scan for a previous plane's ids, find none, and report clean.
-          mls_sidecar="$(head -n 1 "${mls_claim}" 2>/dev/null || true)"
-          if [[ -z "${mls_sidecar}" ]]; then
-            echo "::error::the recorder claimed no MLS-group-id sidecar (${mls_claim} absent or empty). Without it C5.8 has no ground truth for Security Rule 4."
-            verdict "C5.8 mls-group-id channel" 3
-            mls_sidecar="/nonexistent"
-          fi
-          mls_args=()
-          mls_count=0
-          if [[ -r "${mls_sidecar}" ]]; then
-            while IFS= read -r mls_id || [[ -n "${mls_id}" ]]; do
-              mls_id="${mls_id//[[:space:]]/}"
-              [[ -n "${mls_id}" ]] || continue
-              mls_args+=(--mls-group-id "${mls_id}")
-              mls_count=$((mls_count + 1))
-            done < "${mls_sidecar}"
-          fi
-          if [[ "${mls_count}" -eq 0 ]]; then
-            echo "::error::the MLS group-id sidecar ${mls_sidecar} is absent or empty, so the drive never announced a group id through the proxy control channel. C5.8 would then scan the wire against an EMPTY set of values and could not have failed — Security Rule 4 would be reported as holding by a check that looked for nothing. This is a broken control channel (drive announcement -> proxy interception -> sidecar), not a scenario finding." >&2
-            verdict "C5.8 mls-group-id channel" 3
-          else
-            echo "::notice::C5.8: ${mls_count} MLS group id(s) declared from the proxy sidecar (values withheld — Security Rule 4)."
-          fi
-          # ...and a non-empty needle set is not a COMPLETE one. Nothing in the
-          # journal can tell a set that shrank from a run that made fewer
-          # circles, so a lost declaration leaves C5.8 looking exactly as busy
-          # over fewer values while every verdict stays green. The drive prints a
-          # running count as it announces each circle (`_announceMlsGroupId`),
-          # produced independently of the sidecar the ids themselves travel to —
-          # holding the two against each other is what catches a declaration
-          # that never landed, a sidecar rotated under the recorder, or a
-          # scenario that stopped announcing. Counts only; the ids stay off this
-          # log (Security Rule 4).
-          #
-          # READ FROM THE ENV THE CAPTURE STEP EXPORTED, NEVER BY GREPPING
-          # /tmp/flutter-ios-test.log HERE: that path holds the BACKGROUND-MIRROR
-          # scenario's log by now (run-ios-sim-scenario.sh truncates it per
-          # invocation), which announces no group id at all — so a grep at this
-          # point comes up empty on every run and fails the lane closed for a
-          # reason that has nothing to do with the app or the recorder.
-          expect=()
-          if [[ -n "${ANNOUNCED_MLS_GROUP_IDS:-}" ]]; then
-            expect=(--expect-mls-group-ids "${ANNOUNCED_MLS_GROUP_IDS}")
-          else
-            echo "::error::the count of MLS group ids this run announced was never captured, so the sidecar's ${mls_count} id(s) cannot be checked for COMPLETENESS. A needle set that lost entries scans fewer circles than the run created and still reports clean, which is the one failure mode C5.8 must not have. The count travels in \$GITHUB_ENV from the 'Capture the e2e_combined drive-log evidence' step, which reads the drive log while it is still e2e_combined's — so the break is in ONE of those two links: the scenario stopped announcing (or the drive's print changed shape), or that capture step no longer runs before the background-mirror scenario truncates /tmp/flutter-ios-test.log. Fix the channel rather than dropping the flag, and do not re-read the drive log here: by this point it belongs to the mirror check." >&2
-            verdict "C5.8 announced-count channel" 3
-          fi
-          rc=0
-          bash tooling/e2e/ci/check-wire-correlation.sh \
-            --journal /tmp/haven-wire-journal.ndjson \
-            --sentinel "${HAVEN_WIRE_SENTINEL}" \
-            --pool "0=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "5=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "445=${WIRE_UPSTREAM}" \
-            --pool "1059=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "10002=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "10050=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            --pool "30443=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
-            ${excl[@]+"${excl[@]}"} \
-            ${mls_args[@]+"${mls_args[@]}"} \
-            ${expect[@]+"${expect[@]}"} \
-            ${c51[@]+"${c51[@]}"} || rc=$?
-          verdict "C5 correlation" "${rc}"
-
-          # C6 — content canaries (see the comment above this step).
-          rc=0
-          dart tooling/e2e/ci/check-wire-canaries.dart \
-            --journal /tmp/haven-wire-journal.ndjson \
-            --manifest /tmp/haven-soak/needles/*.canaries.json \
-            --sentinel "${HAVEN_WIRE_SENTINEL}" || rc=$?
-          verdict "C6 canaries" "${rc}"
-
-          if [[ "${first_rc}" -ne 0 ]]; then
-            echo "::error::wire oracles FAILED:${failures}" >&2
-            exit "${first_rc}"
-          fi
-          echo "The wire oracles read the journal and found it clean."
-
-      # The unified-log archive is a full-device capture (binary tracev3,
-      # multi-GB) that the scanner cannot read, so it never leaves the runner:
-      # two `log show` exports replace it — Haven's own lines (the Rust
-      # `frb_user` oslog subsystem and the Runner process), uncapped, and the
-      # whole device under SIM_LOG_FULL_CAP_BYTES. `log show` emits in
-      # chronological order and the archive opens at BOOT, so a head cap kept
-      # the boot storm and nothing else: in CI run 35280144455 every lane's
-      # capped export ended 15-20 minutes BEFORE its app launched, because
-      # 64 MiB is ~2 minutes of a booting simulator. `tail -c` keeps the bytes
-      # nearest the archive's END, which is the `log collect` above and so the
-      # scenario itself; the residual — a partial first line, and the start of
-      # a run that logs more than the cap after boot — is discarded with the
-      # archive, evidence lost and nothing published. The exports, the transcript and the relay log are scanned
-      # by the next step, before the upload step can see them.
-      - name: Collect simulator diagnostics
-        if: always()
+      - name: Lane 3 — ${{ steps.plan.outputs.lane3 }}
+        id: lane3
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && steps.plan.outputs.lane3 != '' }}
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.lane3_step_cap) }}
         env:
-          SIM_LOG_FULL_CAP_BYTES: "67108864"
-        run: |
-          xcrun simctl spawn booted log collect --output /tmp/sim.logarchive 2>/dev/null || true
-          log show --archive /tmp/sim.logarchive --style syslog --info --debug \
-            --predicate 'subsystem == "frb_user" OR process == "Runner"' \
-            > /tmp/sim-unified.log 2>/dev/null || true
-          log show --archive /tmp/sim.logarchive --style syslog 2>/dev/null \
-            | tail -c "${SIM_LOG_FULL_CAP_BYTES}" > /tmp/sim-unified-full.log || true
-          rm -rf /tmp/sim.logarchive
-          cp /tmp/haven-local-relay.log /tmp/relay.log 2>/dev/null || true
-          cp /tmp/haven-local-relay-gated.log /tmp/relay-gated.log 2>/dev/null || true
-          cp /tmp/haven-wire-proxy.log /tmp/wire-proxy.log 2>/dev/null || true
-          # A REDACTED transcript, never the raw journal: the .ndjson is a
-          # complete record of every event body, REQ filter and endpoint the run
-          # touched, and CI artifacts outlive the runner on a public repo.
-          # summarize-wire-journal.sh keeps kinds, tag NAMES and lengths and
-          # drops ids, pubkeys, content and every tag VALUE, then runs the
-          # result through the secret scanner and deletes it if anything trips.
-          # `|| true` because this is triage material, not a gate — the gate is
-          # the oracle step above, which has already had its say.
-          bash tooling/e2e/ci/summarize-wire-journal.sh \
-            /tmp/haven-wire-journal.ndjson /tmp/wire-summary.log || true
+          HAVEN_LANE: ${{ steps.plan.outputs.lane3 }}
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: ${{ steps.plan.outputs.lane3_attempt }}
+          max_attempts: 2
+          command: bash tooling/e2e/ci/ios-batch.sh attempt "${HAVEN_LANE}" "${{ steps.sim.outputs.udid }}"
 
-      # Scan-before-upload, as its OWN step: every `.log` the upload step names
-      # goes through tooling/e2e/ci/scan-logs.sh here — the key-material floor
-      # AND the identifier scanner, against the manifest the runner sealed —
-      # on every outcome short of a cancellation, so a leak (rc 1) deletes the
-      # scanned files and fails the lane even on an otherwise green run, and an
-      # unscannable log (rc 3), a broken guard (rc 2) or an unmet floor (rc 4)
-      # fails it and leaves them as they are. The standard guard condition
-      # (not `always()`) is what lets docs/privacy/privacy_invariants.json
-      # cite this step as the runtime scanner's enforcing run. Typed sinks: the
-      # two `log show` exports are `ios`, the transcript (the mirror check's by
-      # now) is `drive`, the relay's own log is `relay`, the proxy's is `proxy`
-      # and the redacted wire summary is `diag` — named only when its producer
-      # wrote it, since summarize-wire-journal.sh is best-effort.
-      - name: Scan captured logs for secrets before upload
+      - name: Lane 3 — stop its servers
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/ios-batch.sh stop
+
+      - name: Lane 3 — oracles, diagnostics, scan, stage
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          summary=()
-          if [[ -f /tmp/wire-summary.log ]]; then summary=(--sink diag=/tmp/wire-summary.log); fi
-          # The drive sink is the PER-SCENARIO transcripts this lane's two
-          # invocations preserved, not the fixed path: run-ios-sim-scenario.sh
-          # truncates /tmp/flutter-ios-test.log at the start of every
-          # invocation, so by the time this step runs that path holds the
-          # mirror check's ~14 lines alone — rc 4 against a floor calibrated to
-          # the core flow's ~394. Named conditionally and falling back to the
-          # fixed path, so a lane that died before any gate could preserve one
-          # is still scanned and still uploaded rather than reported absent.
-          drives=(--sink drive=/tmp/flutter-ios-test.log)
-          if [[ -f /tmp/flutter-ios-test.e2e_combined.log ]]; then
-            drives=(--sink drive=/tmp/flutter-ios-test.e2e_combined.log)
-            if [[ -f /tmp/flutter-ios-test.ios_bg_mirror_test.log ]]; then
-              drives+=(--sink drive=/tmp/flutter-ios-test.ios_bg_mirror_test.log)
-            fi
-          fi
-          rc=0
-          bash tooling/e2e/ci/scan-logs.sh \
-            --manifest-dir /tmp/haven-soak/needles \
-            --sink ios=/tmp/sim-unified.log,/tmp/sim-unified-full.log \
-            "${drives[@]}" \
-            --sink relay=/tmp/relay.log,/tmp/relay-gated.log \
-            --sink proxy=/tmp/wire-proxy.log \
-            ${summary[@]+"${summary[@]}"} \
-            --report /tmp/logscan-report-upload.ndjson || rc=$?
-          exit "${rc}"
+        timeout-minutes: 20
+        run: bash tooling/e2e/ci/ios-batch.sh finish "${{ steps.plan.outputs.lane3 }}" "${{ steps.lane3.outcome }}"
 
+      # What each finish staged after its own scan, and nothing else.
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # Suffix the flag-on run so it never collides with the poll-path
-          # e2e-ios job's artifact when BOTH are called in one ci.yml run
-          # (upload-artifact@v4+ rejects a duplicate name in the same run).
-          name: e2e-ios${{ inputs.live_sync && '-live-sync' || '' }}-${{ github.run_id }}
-          # The raw wire journal (/tmp/haven-wire-journal.ndjson) is NEVER
-          # listed here — only the redacted summary; nor are the scanner's
-          # findings reports under /tmp/ios-logscan/ (sink:line, class and
-          # rule ids, never a value — the same findings are the LEAK lines in
-          # the scanning steps' logs). That boundary is enforced, not merely
-          # documented: scripts/ci/check_wire_proxy_test_only.sh fails CI if
-          # any workflow puts an .ndjson path in an upload-artifact step.
-          path: |
-            /tmp/flutter-ios-test.log
-            /tmp/flutter-ios-test.e2e_combined.log
-            /tmp/flutter-ios-test.ios_bg_mirror_test.log
-            /tmp/relay.log
-            /tmp/relay-gated.log
-            /tmp/sim-unified.log
-            /tmp/sim-unified-full.log
-            /tmp/wire-proxy.log
-            /tmp/wire-summary.log
+          name: e2e-${{ inputs.batch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lanes/
           retention-days: 14
           if-no-files-found: ignore
 
-      # The declaration sidecars, the sealed manifest and the wire-canary
-      # manifest hold the run's identifiers verbatim. They are never uploaded
-      # (check_wire_proxy_test_only.sh) and they do not outlive the job either:
-      # removed on EVERY outcome, after every upload step, so a reused runner
-      # never starts the next run holding the last run's needles.
       - name: Discard needle manifests
         if: always()
         run: rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
 
-      # Relay teardown. Runs LAST and `if: always()` so the relay process is
-      # killed on every outcome. The script always exits 0, so teardown can
-      # never turn a green run red.
-      - name: Tear down host-native relay
+      - name: Batch verdict
         if: always()
-        run: |
-          bash tooling/e2e/ci/stop-local-relay.sh
-          bash tooling/e2e/ci/stop-local-relay.sh gated
+        run: bash tooling/e2e/ci/ios-batch.sh verdict "${HAVEN_BATCH}"

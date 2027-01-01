@@ -103,12 +103,10 @@ integration_test/kp_rotation_wire_test.dart|kp_rotation_wire_test drives the And
 # ---------------------------------------------------------------------------
 # iOS-only lane targets — guard `if (!Platform.isIOS)`
 #
-#   b7_ios_auth_tier_test.dart  .github/workflows/e2e-ios-auth-tier.yml,
-#                               e2e-ios-batches.yml (lane ios-auth-tier)
-#   ios_bg_mirror_test.dart     .github/workflows/e2e-ios.yml (second step),
-#                               e2e-ios-batches.yml (lane ios-bg-mirror)
+#   b7_ios_auth_tier_test.dart  e2e-ios.yml (lane ios-auth-tier)
+#   ios_bg_mirror_test.dart     e2e-ios.yml (lane ios-bg-mirror)
 #
-# These workflows run on the xcode-27 macOS runner and drive a booted iOS
+# That workflow runs on the xcode-27 macOS runner and drive a booted iOS
 # simulator through `flutter test -d <udid>`, so `Platform.isIOS` holds. Note
 # these two are the lanes where the reporter's `~N` column DOES count a
 # runtime skip (package:test rather than flutter_test's on-device reporter), so

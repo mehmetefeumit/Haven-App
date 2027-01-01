@@ -1,11 +1,11 @@
 # Reusable workflow: the iOS device build and the Apple cross-check in one job.
 #
-# The two old jobs, build-check.yml's `ios` and cross-check.yml's `apple`, with
-# every command unchanged and one setup between them
-# (docs/CI_RESTRUCTURE_PLAN.md §8.15, owner decision D4). It runs beside them
-# until its parity runs are in and gates no release: the release still requires
-# cross-check.yml's `apple`. scripts/ci/check_ios_build_matches_old_jobs.sh
-# holds it to the text of both.
+# The device build proves the app builds end-to-end with the Rust core for iOS,
+# as build-check.yml's jobs do for Android; the cross-check compiles
+# rust_builder's cfg-gated code for the macOS and iOS targets, as cross-check.yml
+# does for the others. One job, because they share one setup
+# (docs/CI_RESTRUCTURE_PLAN.md §8.15, owner decision D4). A release requires it
+# (scripts/ci/check_ci_verdict.sh).
 
 name: iOS Build
 
@@ -18,9 +18,10 @@ jobs:
     # HAVEN_LIVE_SYNC-INTENT: production-default — build-check.yml's header.
     # This job builds what ships, and what ships passes no define.
     runs-on: xcode-27
-    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # green runs of the two old jobs took 11.9 and 17.9 min (their comments);
-    # 60 is twice their sum.
+    # A hang otherwise holds the runner to GitHub's six-hour limit. As jobs of
+    # their own, the slowest green device build of 211 took 17.9 min (run
+    # 48995795404) and the slowest cross-check of 311 took 11.9 (run
+    # 49855270401), 2026-11-08..12-17; 60 is twice their sum.
     timeout-minutes: 60
     defaults:
       run:
@@ -43,9 +44,8 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin, aarch64-apple-ios
 
-      # The entry cross-check.yml's `apple` job saves, under the name rust-cache
-      # gives that job's key: it holds what this job needs, and a second copy
-      # would take another 0.5 GB of a store that is already over its limit.
+      # The key is the name rust-cache gave the entry of the cross-check's own
+      # job, so the one main already holds serves here.
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -96,8 +96,8 @@ jobs:
       - name: Probe the iOS build for SQLCipher's logger
         run: bash ../scripts/ci/check_sqlcipher_logger_omitted.sh build/ios/iphoneos/Runner.app
 
-      # The cross-check. It ran whatever became of the device build while it
-      # was a job of its own, so a failed step above does not skip it.
+      # The cross-check: its answer does not depend on the device build's, so a
+      # failed step above does not skip it.
       - name: Check macOS (aarch64-apple-darwin)
         if: ${{ !cancelled() }}
         working-directory: haven/rust_builder

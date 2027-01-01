@@ -475,7 +475,7 @@ void main() {
     if (!gatedInboxConfigured) {
       throw StateError(
         'e2e_combined needs HAVEN_E2E_GATED_INBOX_RELAY and '
-        'HAVEN_E2E_GATED_STORE_PROBE (the core rows / e2e-ios.yml).',
+        'HAVEN_E2E_GATED_STORE_PROBE (the core rows).',
       );
     }
     ctx = await ScenarioHarness.bootstrap();
@@ -3392,7 +3392,7 @@ void main() {
           );
           debugPrint(
             // harness-log-ok: recording-proxy journal ordinals, not user data
-            // — parsed verbatim by lane.sh's and e2e-ios.yml's conn_id grep.
+            // — parsed verbatim by wire-oracles-lib.sh's conn_id grep.
             '[e2e_combined] wire-journal sentinel acked — '
             'wire_seq=${sentinel.wireSeq} conn=${sentinel.connId}',
           );

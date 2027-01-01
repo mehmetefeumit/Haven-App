@@ -16,7 +16,7 @@
 #                                 build-shard matrices for $GITHUB_OUTPUT: of
 #                                 every row, of the rows marked `nightly`, or of
 #                                 one row; or, for an iOS lane, its id, which
-#                                 e2e-ios-batches.yml runs as a batch of one.
+#                                 e2e-ios.yml runs as a batch of one.
 #                                 `platform` says which. A selection nothing
 #                                 answers to is an error, never an empty matrix
 #   build <out-dir> <id>...       (android-build) build each row's APKs and

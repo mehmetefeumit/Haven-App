@@ -37,7 +37,7 @@
 /// watcher and a negative about where that watcher may be installed; a tree
 /// with `_startIosBackgroundReceiveTimer` deleted outright still passes it —
 /// verified by mutation). OD4-d, §4 of `docs/POWER_EFFICIENCY_PLAN.md`, is the
-/// owner decision that closed that gap: the lane now runs a THIRD matrix leg
+/// owner decision that closed that gap: the lane now runs a THIRD leg
 /// at `HAVEN_LIVE_SYNC=false`, When-In-Use only, and this target branches on
 /// the compiled `liveSyncEnabled` to assert the receive plane that build
 /// actually has:
@@ -2972,10 +2972,9 @@ void main() {
     // seconds, so a run that approaches the sum has already failed one of the
     // assertions those ticks feed. Raising a value here is also not a local
     // edit: each must stay far enough inside the matching per-attempt retry
-    // deadline in e2e-ios-background-publish.yml, whose derivation reads these
-    // values and whose pairing check 15 of check_ios_background_publish.sh
-    // enforces branch by branch. Raise one and re-derive the other in the same
-    // commit.
+    // deadline (the lane's `attempt_min` in tooling/e2e/lanes.json): check 15
+    // of check_ios_background_publish.sh enforces it branch by branch. Raise
+    // one and re-derive the other in the same commit.
     timeout: const Timeout(Duration(minutes: liveSyncEnabled ? 40 : 37)),
   );
 }

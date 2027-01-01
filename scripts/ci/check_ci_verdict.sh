@@ -18,8 +18,8 @@
 # they drive debug builds with peers and relays. Two are in it. The iOS launch
 # gate: offline and peerless by design, so a red one on main is a real reason
 # not to tag (docs/LAUNCH_GATE.md). And the public-profile lanes, since
-# 2026-11-16 — e2e-profile.yml on iOS, the `profile-android` and
-# `profile-android-ui` rows of tooling/e2e/lanes.json on Android: hermetic
+# 2026-11-16 — the `ios-profile` batch and the `profile-android` and
+# `profile-android-ui` rows of tooling/e2e/lanes.json: hermetic
 # (local relays, local Blossom servers, no production host), peer-free on the
 # device (Bob is in-process), and the only lanes that see the picture DOWNLOAD
 # path a redirecting server takes — the half of the photo bug no offline gate
@@ -27,13 +27,16 @@
 # background sharing on against real servers (the Android launch gate runs that
 # trip offline). Re-run
 # one of those jobs only when its logs attribute the failure to infrastructure:
-# the photo UI job's verdict rc 3, or, for the two API-level jobs, which print
-# no verdict class, a red step outside the drive or a device lost mid-drive. A
+# the photo UI job's verdict rc 3, the iOS batch's result `infra`, or, for the
+# API-level Android job, which prints no verdict class, a red step outside the
+# drive or a device lost mid-drive. A
 # harness red is fixed in the harness, never re-run to green; any other red is
 # product and blocks the tag (docs/E2E_TROUBLESHOOTING.md failure mode 28).
 # Every Android lane is a leg of one ci.yml job, so a row gates by its own leg's
 # name, listed exactly once: the caller's prefix, which holds every job of a
-# gate workflow, would hold a release to all of them.
+# gate workflow, would hold a release to all of them. Every iOS batch is a
+# ci.yml job of its own that calls one workflow, so a batch gates by the name of
+# the one caller that passes it.
 # Android's launch gate is not in the list: release-build.yml launches the
 # tag's exact APKs itself.
 # While a gate job is still running the gate waits, so a tag may be pushed
@@ -41,8 +44,8 @@
 #
 # REQUIRED_JOBS is pinned, because a job that silently left the list would be
 # a deleted check that reports success. The no-argument mode derives the same
-# set from the gate's reusable workflows, the manifest's `release_gate` rows and
-# ci.yml's callers, and fails when the two differ.
+# set from the gate's reusable workflows, the manifest's `release_gate` rows,
+# GATE_BATCHES and ci.yml's callers, and fails when the two differ.
 #
 # Usage:
 #   bash scripts/ci/check_ci_verdict.sh                # pinned list == workflows
@@ -61,7 +64,7 @@ set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT_OVERRIDE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 readonly CI_YML_REL='.github/workflows/ci.yml'
-readonly GATE_WORKFLOWS=(rust-check.yml cross-check.yml coverage.yml repo-guards.yml e2e-profile.yml launch-gate-ios.yml)
+readonly GATE_WORKFLOWS=(rust-check.yml cross-check.yml coverage.yml repo-guards.yml ios-build.yml launch-gate-ios.yml)
 # <workflow>:<job key> that no good run executes. rust-check's and
 # repo-guards' `group` jobs fail a call whose group input is unknown, so each
 # is skipped on every good run; the "nothing failed" rule still holds them.
@@ -70,16 +73,19 @@ readonly EXEMPT_JOBS=('rust-check.yml:group' 'repo-guards.yml:group')
 readonly LANE_WORKFLOW=e2e-android.yml
 readonly LANE_JOBS=$'lane\tlane (${{ matrix.id }})'
 readonly LANES_REL='tooling/e2e/lanes.json'
+# The iOS batches: one workflow, called once per batch, and those a release needs.
+readonly BATCH_WORKFLOW=e2e-ios.yml
+readonly GATE_BATCHES=(ios-profile)
 readonly REQUIRED_JOBS=(
   'Coverage / Flutter Coverage'
   'Coverage / Rust Coverage'
   'Coverage / Rust Coverage (rust_builder)'
   'Cross-Platform Compile / Android (arm64)'
-  'Cross-Platform Compile / Apple (macOS + iOS)'
   'Cross-Platform Compile / Windows (x64)'
   'E2E Android Lanes / lane (profile-android)'
   'E2E Android Lanes / lane (profile-android-ui)'
-  'E2E Public Profile (iOS) / e2e_profile_ios'
+  'E2E iOS (profile batch) / batch'
+  'iOS Build / Device build and Apple cross-check'
   'Launch Gate (iOS) / Simulator launch, relaunch and upgrade'
   'Repo Guards / E2E harness self-tests'
   'Repo Guards / Static checks'
@@ -93,18 +99,17 @@ readonly REQUIRED_JOBS=(
 POLL_SECS="${CI_VERDICT_POLL_SECS:-60}"
 # A tag pushed with main can arrive before GitHub has created main's run.
 NO_RUN_GRACE_SECS="${CI_VERDICT_NO_RUN_GRACE_SECS:-300}"
-# The slowest gate jobs by cap are the photo UI lane (143 min), which starts
-# once its APK is built (22 min in run 52070708418), and e2e-profile.yml's iOS
-# job (135 min), which starts only after the rust stage; the iOS launch gate
-# builds the app cold after it too. Three hours covers either, with a margin for
-# queueing.
-DEADLINE_SECS="${CI_VERDICT_DEADLINE_SECS:-10800}"
+# The slowest gate job by cap is the profile batch (237 min), which starts only
+# after the rust stage and may then wait for a Mac: a run has eight Mac jobs, and
+# GitHub runs five at once. Five and a half hours leave that wait an hour and a
+# half with the rust stage in it; the job that runs this may last six at most.
+DEADLINE_SECS="${CI_VERDICT_DEADLINE_SECS:-19800}"
 # Consecutive API calls that may fail before the gate gives up: one blip in
-# two hours of polling must not fail a release.
+# hours of polling must not fail a release.
 readonly API_MISS_LIMIT=3
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=35
+readonly SELF_TEST_FIXTURES=40
 
 log() {
   printf '\033[1;34m[check_ci_verdict]\033[0m %s\n' "$*"
@@ -119,14 +124,16 @@ fail() { # <rc> <message>
 # The pinned list against the workflows.
 # ---------------------------------------------------------------------------
 
-# "<reusable file>\t<caller name>" for each job of ci.yml that calls one.
+# "<reusable file>\t<caller name>\t<its batch: input, or nothing>" for each job
+# of ci.yml that calls one.
 ci_callers() { # <ci.yml>
   awk '
-    function emit() { if (uses != "") print uses "\t" name; name = ""; uses = "" }
+    function emit() { if (uses != "") print uses "\t" name "\t" batch; name = ""; uses = ""; batch = "" }
     /^jobs:/ { j = 1; next }
     j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { emit() }
     j && /^    name:/ { v = $0; sub(/^    name:[[:space:]]*/, "", v); gsub(/^["\047]|["\047]$/, "", v); name = v }
     j && /^    uses:/ { v = $0; sub(/^    uses:[[:space:]]*\.\/\.github\/workflows\//, "", v); uses = v }
+    j && /^      batch:/ { batch = $2 }
     END { emit() }
   ' "$1"
 }
@@ -141,7 +148,7 @@ job_names() { # <workflow>
 }
 
 derived_jobs() { # <repo root>
-  local root="$1" wf caller key name callers
+  local root="$1" wf batch caller key name callers
   callers="$(ci_callers "${root}/${CI_YML_REL}")"
   for wf in "${GATE_WORKFLOWS[@]}"; do
     [[ -f "${root}/.github/workflows/${wf}" ]] || { echo "ERROR: .github/workflows/${wf} not found" >&2; return 2; }
@@ -154,6 +161,15 @@ derived_jobs() { # <repo root>
       [[ "${name}" != *'${{'* ]] || { echo "ERROR: ${wf} job ${key} computes its name; the gate cannot pin it" >&2; return 2; }
       printf '%s / %s\n' "${caller}" "${name}"
     done < <(job_names "${root}/.github/workflows/${wf}")
+  done
+  for batch in "${GATE_BATCHES[@]}"; do
+    caller="$(awk -F'\t' -v w="${BATCH_WORKFLOW}" -v b="${batch}" '$1 == w && $3 == b { print $2 }' <<<"${callers}")"
+    [[ -n "${caller}" && "${caller}" != *$'\n'* ]] \
+      || { echo "ERROR: ${CI_YML_REL} must call ${BATCH_WORKFLOW} for the batch ${batch} from exactly one job (found: ${caller:-none})" >&2; return 2; }
+    name="$(job_names "${root}/.github/workflows/${BATCH_WORKFLOW}" | cut -f 2)"
+    [[ -n "${name}" && "${name}" != *$'\n'* && "${name}" != *'${{'* ]] \
+      || { echo "ERROR: ${BATCH_WORKFLOW} must hold one job, under a fixed name (found: ${name:-none})" >&2; return 2; }
+    printf '%s / %s\n' "${caller}" "${name}"
   done
   # One calling job, not one name: a second under the same name would list each
   # leg twice.
@@ -173,10 +189,10 @@ check_pinned() { # <repo root>
   pinned="$(printf '%s\n' "${REQUIRED_JOBS[@]}")"
   if [[ "$(sort -u <<<"${derived}")" != "$(sort -u <<<"${pinned}")" ]]; then
     diff <(sort -u <<<"${pinned}") <(sort -u <<<"${derived}") | sed -n 's/^</  pinned only:  /p; s/^>/  workflow only:/p' >&2 || true
-    fail 1 "REQUIRED_JOBS in scripts/ci/check_ci_verdict.sh no longer matches the jobs ci.yml runs from ${GATE_WORKFLOWS[*]} and the release_gate rows of ${LANES_REL}. Update the list in the same change."
+    fail 1 "REQUIRED_JOBS in scripts/ci/check_ci_verdict.sh no longer matches the jobs ci.yml runs from ${GATE_WORKFLOWS[*]}, the release_gate rows of ${LANES_REL} and the batches ${GATE_BATCHES[*]}. Update the list in the same change."
     return
   fi
-  log "OK: the release gate requires all $(grep -c . <<<"${pinned}") jobs ci.yml runs from ${GATE_WORKFLOWS[*]} and the release_gate rows of ${LANES_REL}."
+  log "OK: the release gate requires all $(grep -c . <<<"${pinned}") jobs ci.yml runs from ${GATE_WORKFLOWS[*]}, the release_gate rows of ${LANES_REL} and the batches ${GATE_BATCHES[*]}."
 }
 
 # ---------------------------------------------------------------------------
@@ -287,7 +303,7 @@ self_test() {
     printf 'Rust Checks / group input is known\tcompleted\tskipped\n%.0s' 1 2 3
     printf 'Repo Guards / group input is known\tcompleted\tskipped\n%.0s' 1 2
     printf 'Flutter Checks / flutter analyze\tcompleted\tsuccess\n'
-    printf 'E2E Core Flow (iOS) / e2e_ios\tcompleted\tfailure\n'
+    printf 'E2E iOS (core batch) / batch\tcompleted\tfailure\n'
     printf 'E2E Android Lanes / lane (clock-skew)\tcompleted\tfailure\n'
   }
   _green >"${tmp}/green.tsv"
@@ -337,10 +353,10 @@ self_test() {
   _edit cancelled.tsv 's#^(Coverage / Rust Coverage\tcompleted\t)success#\1cancelled#'
   _case "a cancelled gate job fails" 1 _gate "${tmp}/cancelled.tsv"
 
-  _edit profile-red.tsv 's#^(E2E Public Profile \(iOS\) / e2e_profile_ios\tcompleted\t)success#\1failure#'
+  _edit profile-red.tsv 's#^(E2E iOS \(profile batch\) / batch\tcompleted\t)success#\1failure#'
   _case "a failed public-profile E2E job fails the gate" 1 _gate "${tmp}/profile-red.tsv"
 
-  _edit profile-running.tsv 's#^(E2E Public Profile \(iOS\) / e2e_profile_ios\t)completed\tsuccess#\1in_progress\t#'
+  _edit profile-running.tsv 's#^(E2E iOS \(profile batch\) / batch\t)completed\tsuccess#\1in_progress\t#'
   _case "a public-profile E2E job still running at the deadline fails" 1 _gate "${tmp}/profile-running.tsv"
 
   # A gate lane, each way its own leg can fall short.
@@ -372,8 +388,8 @@ self_test() {
   }
   _skipped_whole deps-red.tsv 'E2E Android Lanes' 'Android Gradle Dependencies / Resolve and verify offline'
   _case "gate lanes skipped because the Gradle dependency job failed fail the gate" 1 _gate "${tmp}/deps-red.tsv"
-  _skipped_whole analysis-red.tsv 'E2E Public Profile (iOS)' 'Flutter Checks / Analyze'
-  _case "the public-profile job skipped because the analysis failed fails the gate" 1 _gate "${tmp}/analysis-red.tsv"
+  _skipped_whole analysis-red.tsv 'E2E iOS (profile batch)' 'Flutter Checks / Analyze'
+  _case "the profile batch skipped because the analysis failed fails the gate" 1 _gate "${tmp}/analysis-red.tsv"
 
   { cat "${tmp}/green.tsv"; printf 'Rust Checks / a job added later\tcompleted\tfailure\n'; } >"${tmp}/unlisted.tsv"
   _case "a failed job under a gate workflow fails even when the list does not name it" 1 _gate "${tmp}/unlisted.tsv"
@@ -424,7 +440,7 @@ self_test() {
   _repo() { # <dir>
     mkdir -p "$1/.github/workflows"
     cp "${REPO_ROOT}/${CI_YML_REL}" "$1/${CI_YML_REL}"
-    for wf in "${GATE_WORKFLOWS[@]}" "${LANE_WORKFLOW}"; do cp "${REPO_ROOT}/.github/workflows/${wf}" "$1/.github/workflows/${wf}"; done
+    for wf in "${GATE_WORKFLOWS[@]}" "${LANE_WORKFLOW}" "${BATCH_WORKFLOW}"; do cp "${REPO_ROOT}/.github/workflows/${wf}" "$1/.github/workflows/${wf}"; done
     mkdir -p "$1/${LANES_REL%/*}"
     cp "${REPO_ROOT}/${LANES_REL}" "$1/${LANES_REL}"
   }
@@ -457,12 +473,27 @@ self_test() {
   sed -i "s#^  e2e-android-lanes:\$#  second:\n    name: E2E Android Lanes\n    uses: ./.github/workflows/${LANE_WORKFLOW}\n&#" "${tmp}/two-callers/${CI_YML_REL}"
   _case "two ci.yml jobs calling the lane workflow are a misconfiguration" 2 check_pinned "${tmp}/two-callers"
 
+  # The batch a release needs, by the job that calls it.
+  _repo "${tmp}/batches"
+  _batches() { sed "$1" "${REPO_ROOT}/${CI_YML_REL}" >"${tmp}/batches/${CI_YML_REL}"; }
+  _batches 's/^    name: E2E iOS (profile batch)$/    name: E2E iOS (profiles)/'
+  _case "a renamed ci.yml caller of a gate batch fails" 1 check_pinned "${tmp}/batches"
+  _batches 's/batch: ios-profile$/batch: swapped/; s/batch: ios-location$/batch: ios-profile/; s/batch: swapped$/batch: ios-location/'
+  _case "a gate batch passed by another caller fails" 1 check_pinned "${tmp}/batches"
+  _batches '/batch: ios-profile$/d'
+  _case "a gate batch no caller passes is a misconfiguration" 2 check_pinned "${tmp}/batches"
+  _batches 's/batch: ios-location$/batch: ios-profile/'
+  _case "a gate batch two callers pass is a misconfiguration" 2 check_pinned "${tmp}/batches"
+  cp "${REPO_ROOT}/${CI_YML_REL}" "${tmp}/batches/${CI_YML_REL}"
+  sed -i 's/^    name: batch$/    name: batch ${{ inputs.batch }}/' "${tmp}/batches/.github/workflows/${BATCH_WORKFLOW}"
+  _case "a batch job that computes its name is a misconfiguration" 2 check_pinned "${tmp}/batches"
+
   if (( checked != SELF_TEST_FIXTURES )); then
     printf '  \033[1;31mFAIL\033[0m ran %d fixtures, expected %d\n' "${checked}" "${SELF_TEST_FIXTURES}" >&2
     fails=1
   fi
   (( fails == 0 )) || { echo "check_ci_verdict.sh --self-test: FAILED" >&2; return 1; }
-  log "OK: self-test passed — each way a gate job can fail, skip, go missing or never finish (the public-profile E2E jobs among them, skipped whole when a job they need failed; a gate lane also renamed or listed twice, while another lane's failure is no concern of the gate), a missing or bare run, an API blip and outage, both queries, and each way the pinned list can drift."
+  log "OK: self-test passed — each way a gate job can fail, skip, go missing or never finish (the public-profile E2E jobs among them, skipped whole when a job they need failed; a gate lane also renamed or listed twice, while another lane's failure, or another batch's, is no concern of the gate), a missing or bare run, an API blip and outage, both queries, and each way the pinned list can drift."
 }
 
 case "${1:-}" in
