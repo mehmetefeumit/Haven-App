@@ -82,6 +82,9 @@ pub use planes::PlaneRole;
 pub use quiescence::PendingReason;
 pub use vacuity::FloorTerm;
 
+/// How often a probe nothing was reached for is sealed again.
+const PROBE_RESEAL: Duration = Duration::from_secs(1);
+
 /// How often a bounded wait for a delivery re-reads its receiver.
 ///
 /// A harness poll interval, not a product bound: no expectation is derived from
@@ -1142,7 +1145,8 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     let _ = sender
         .unread_input_taken_in(circle.mls_group_id(), bounds::round_trip(round.recovery))
         .await?;
-    match send_probe(world, sender, circle, probe).await? {
+    let deadline = Instant::now() + bounds::round_trip(round.recovery);
+    match send_probe(world, sender, circle, probe, round.recovery, deadline).await? {
         Sent::Accepted => {}
         Sent::Refused(cause) => {
             return Ok(Verdict::Failed(Finding::SendRefused {
@@ -1164,7 +1168,7 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
         circle,
         &sender.pubkey_hex(),
         probe,
-        bounds::round_trip(round.recovery),
+        deadline.saturating_duration_since(Instant::now()),
     )
     .await;
     Ok(match arrival {
@@ -1189,28 +1193,43 @@ enum Sent {
 }
 
 /// Seals `probe` for `circle` on `sender` and sends it: the app's own one call.
+///
+/// A location is one attempt per relay, and a relay whose dial just failed is
+/// passed over for the product's re-dial wait, so a device that sent into an
+/// outage reaches nobody until that wait ends, healed relay or not. Coming
+/// back from one, the claim is on its next sends: the same bytes are sealed
+/// again, as the app's next tick would seal its next fix, while the answer is
+/// that no relay was reached and until `deadline`, which the arrival shares.
 async fn send_probe<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
     sender: &SimDevice,
     circle: &SimCircle,
     probe: ProbeToken,
+    recovery: Recovery,
+    deadline: Instant,
 ) -> Result<Sent, RigError> {
-    Ok(
-        match world
+    let mut ticker = tokio::time::interval(PROBE_RESEAL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let sent = world
             .send_fix(sender.tag, circle.mls_group_id(), &probe.as_location())
-            .await?
-            .seal
-        {
+            .await?;
+        return Ok(match sent.seal {
             LocationSeal::Sealed {
                 publish: LocationPublish::Accepted,
                 ..
             } => Sent::Accepted,
+            LocationSeal::Sealed {
+                publish: LocationPublish::Unreachable,
+                ..
+            } if recovery == Recovery::Reconnect && Instant::now() < deadline => continue,
             LocationSeal::Sealed { .. } => Sent::NotAcknowledged,
             LocationSeal::Deferred(_) | LocationSeal::Stopped => {
                 Sent::Refused(undecryptable::Verdict::SendDeferred)
             }
-        },
-    )
+        });
+    }
 }
 
 /// What a bounded wait on one peer's bus saw.
@@ -1294,7 +1313,7 @@ async fn row_envelope<R: RelayPlane, T: TimelineSink, L: LogDrain>(
 /// O2: agreement first, then a send that really works.
 async fn send_path_liveness<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
-    _round: &Round<'_>,
+    round: &Round<'_>,
 ) -> Result<Verdict, RigError> {
     let online: Vec<&SimDevice> = world
         .devices()
@@ -1327,7 +1346,7 @@ async fn send_path_liveness<R: RelayPlane, T: TimelineSink, L: LogDrain>(
 
     for device in &online {
         for circle in world.circles() {
-            let verdict = send_attempt(world, device, circle).await?;
+            let verdict = send_attempt(world, device, circle, round.recovery).await?;
             if verdict != Verdict::Holds {
                 return Ok(verdict);
             }
@@ -1396,6 +1415,7 @@ async fn send_attempt<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
     device: &SimDevice,
     circle: &SimCircle,
+    recovery: Recovery,
 ) -> Result<Verdict, RigError> {
     // Distinct from every O1 probe: a scenario reading its peers' buses must
     // never mistake a liveness attempt for a round's own probe.
@@ -1410,7 +1430,9 @@ async fn send_attempt<R: RelayPlane, T: TimelineSink, L: LogDrain>(
             bounds::round_trip(Recovery::Undisturbed),
         )
         .await?;
-    Ok(match send_probe(world, device, circle, attempt).await? {
+    let deadline = Instant::now() + bounds::round_trip(recovery);
+    let sent = send_probe(world, device, circle, attempt, recovery, deadline).await?;
+    Ok(match sent {
         Sent::Accepted => Verdict::Holds,
         Sent::NotAcknowledged => Verdict::Failed(Finding::ProbeNotPublished {
             device: device.tag,

@@ -1100,21 +1100,23 @@ pub(crate) fn deliveries_for(device: &SimDevice, circle: CircleTag) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_member, hand_off_admin, registry, remove_member, Absence, Arm, PublishVerdict,
-        Scenario, SendFault, SimCircle, WithheldAcks, MINIMAL_SHAPE, NO_GATING_ROWS, WITNESS_BOUND,
+        add_member, grade_round, hand_off_admin, registry, remove_member, round, Absence, Arm,
+        PublishVerdict, Scenario, SendFault, SimCircle, WithheldAcks, MINIMAL_SHAPE,
+        NO_GATING_ROWS, WITNESS_BOUND,
     };
     use crate::nemesis::read::sealed_unheld;
     use crate::nemesis::types::{ByteCap, Fault, Schedule};
     use crate::oracle::bounds;
-    use crate::oracle::Recovery;
+    use crate::oracle::{Invariant, Reach, Recovery, Verdict};
     use crate::profiles::WorldShape;
     use crate::profiles::{ProfileName, ProfileSpec};
     use crate::relay::EndpointId;
-    use crate::rig::circle::{build_circle, PAST_THE_WINDOW};
+    use crate::rig::circle::PAST_THE_WINDOW;
     use crate::rig::doubles::{RecordingTimeline, StubDrain};
-    use crate::rig::{CircleTag, DeviceTag, RelayPlane, Roster, SimWorld};
+    use crate::rig::{DeviceTag, RelayPlane, Roster, SimWorld};
     use haven_core::location::LocationMessage;
     use haven_core::nostr::mls::types::GroupId;
+    use haven_core::relay::fanout::{LocationPublish, LocationSeal};
     use std::time::Duration;
 
     /// The world the membership cases run in: three real devices on a real
@@ -1416,6 +1418,62 @@ mod tests {
         assert!(
             world.sends_met_their_devices_endpoints(),
             "a send reached a plane at the address no device dials"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A device that sent into an outage reaches nobody for the product's
+    /// re-dial wait, healed relay or not: a probe coming back from an outage
+    /// is graded on its next send after that wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_probe_after_an_outage_is_the_first_send_that_reaches_the_healed_relay() {
+        let mut world = membership_world().await;
+        let plane = world.relays()[0].tag();
+        let (sender, peer) = (DeviceTag::new(0), DeviceTag::new(1));
+        let group = world.circles()[0].mls_group_id().clone();
+        world
+            .plane_mut(plane)
+            .expect("the plane")
+            .apply(Fault::Down)
+            .await
+            .expect("the plane goes down");
+        let lost = world
+            .send_fix(sender, &group, &LocationMessage::new(7.0, 7.0))
+            .await
+            .expect("the device answers");
+        assert!(
+            matches!(
+                lost.seal,
+                LocationSeal::Sealed {
+                    publish: LocationPublish::Unreachable,
+                    ..
+                }
+            ),
+            "premise: the send met the outage"
+        );
+        world
+            .plane_mut(plane)
+            .expect("the plane")
+            .apply(Fault::Heal)
+            .await
+            .expect("the plane heals");
+
+        let pairs = [(sender, peer)];
+        let recovered = round(
+            1,
+            Reach::These(&pairs),
+            Recovery::Reconnect,
+            Duration::from_millis(50),
+            NO_GATING_ROWS,
+            &[],
+            &[],
+        );
+        let graded = grade_round(&mut world, &recovered, &[Invariant::LocationRoundTrip])
+            .await
+            .expect("the round grades");
+        assert!(
+            graded == [(Invariant::LocationRoundTrip, Verdict::Holds)],
+            "a healed relay was never reached again"
         );
         world.teardown().await.expect("teardown");
     }
