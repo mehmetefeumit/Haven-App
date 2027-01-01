@@ -2801,6 +2801,16 @@ pub mod tests {
         drop(d);
     }
 
+    /// [`advance_and_drain`] until the circle's queued change is refused and
+    /// its refusal kept: MDK ends an advance at a slice of its own system
+    /// clock, drained or not.
+    async fn drained_and_refused(party: &Party, clocks: &Moved, group: &GroupId, folded: bool) {
+        while !party.host.gate().holds_refused_drain(group) {
+            clocks.pass();
+            advance_and_drain(party, group, folded).await;
+        }
+    }
+
     fn route(party: &Party, group: &GroupId, relays: &[&ScriptedRelay]) {
         party.host.routing().set_circle(
             CIRCLE.to_vec(),
@@ -3203,12 +3213,7 @@ pub mod tests {
         assert_eq!(made.0, Made::Queued, "premise: queued behind Bob's commit");
         drop(d);
         relay.on_publish(auth_required);
-        moved.pass();
-        advance_and_drain(&alice, &group, false).await;
-        assert!(
-            alice.host.gate().holds_refused_drain(&group),
-            "premise: kept"
-        );
+        drained_and_refused(&alice, &moved, &group, false).await;
 
         relay.on_publish(|_| Verdict::Keep);
         let before = relay.published().len();

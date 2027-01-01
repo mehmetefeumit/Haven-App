@@ -4479,13 +4479,7 @@ pub mod tests {
             // epoch it left.
             let carols = a_peer_commit(&race.carol, &race.relay, group).await;
             assert_eq!(takes_in(bob, group, std::slice::from_ref(&carols)).await, 0);
-            race.clocks[1].pass();
-            let mut drive = bob.host.drive().await.expect("a hold");
-            assert!(matches!(
-                drive.advance(group, std::future::pending()).await,
-                Ok(Ok(_))
-            ));
-            drop(drive);
+            settled(bob, &race.clocks[1], group).await;
             let bobs = a_peer_commit(bob, &race.relay, group).await;
 
             if outcome == Abandoned {
@@ -4519,8 +4513,7 @@ pub mod tests {
                 outcomes.extend(taken.effects.superseded_intents);
                 drop(rx);
             }
-            moved.pass();
-            let effects = advances(alice, group, DriveMode::FinishOnly).await;
+            let effects = settled(alice, &moved, group).await;
             outcomes.extend(effects.superseded_intents);
             assert!(
                 outcomes.iter().map(|report| report.outcome).eq([outcome]),
@@ -5761,6 +5754,27 @@ pub mod tests {
         fold_effects(&rx, &party.host, &effects);
         drop(rx);
         effects
+    }
+
+    /// What the circle's advances past MDK's windows do, until the runtime
+    /// owes it none: MDK ends each at a slice of its own system clock, done
+    /// or not.
+    async fn settled(party: &Party, clocks: &Moved, group: &GroupId) -> AccountDeviceEffects {
+        let mut all = AccountDeviceEffects::default();
+        loop {
+            clocks.pass();
+            all.absorb_account_effects(advances(party, group, DriveMode::FinishOnly).await);
+            let mut rx = party
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let owed = super::super::receive::still_owes_advance(&mut rx, group);
+            drop(rx);
+            if !owed {
+                return all;
+            }
+        }
     }
 
     /// Whether the circle has anything to tell its user.
