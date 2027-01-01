@@ -779,14 +779,18 @@ Proof: `a_change_is_confirmed_only_on_an_acknowledgement`,
 `Receive` or `Drive`; a call that can send exists on `Drive` alone, and a hold
 makes the calls of one plane while every other waits. A drive is full or
 finishing (`DriveMode`). In a finishing hold a location is sent; a commit or a
-proposal a relay was sent before is sent again, byte for byte; a commit the
-engine made and never sent is undone before any relay is asked; a change the
-user asked for waits, unsent, for a full hold; a commit whose record cannot be
-read is held; and a proposal or a Welcome never sent waits for a full hold. A
-background hold that asks for more is held to its gate: only where its caller
-was permitted, no end of background sends has come since, and its window has
-room for a first send (15 seconds). The one other full hold outside the
-foreground is a press of Leave, which the user made in front of the app.
+proposal a relay was sent before is sent again, byte for byte, unless the token
+its call was given has ended; a commit the engine made and never sent is undone
+before any relay is asked; a change the user asked for waits, unsent, for a
+full hold; a commit whose record cannot be read is held; and a proposal or a
+Welcome never sent waits for a full hold. A background hold that asks for more
+is held to its gate: only where its caller was permitted, no end of background
+sends has come since, and its window has room for a first send (15 seconds).
+Once an end has come since its token was read, a call begins no send at all, a
+re-send included; a hold that is running may finish the one attempt under way
+and still writes a commit it had already let go. The one other full hold
+outside the foreground is a press of Leave, which the user made in front of the
+app.
 
 What the finishing mode costs is a hold of its own. A commit recorded in the
 foreground that a relay may already have stays pending while the app is away
@@ -805,8 +809,13 @@ Proof: `the_runtimes_sending_calls_are_spelled_only_on_the_drive_guard`
 `a_commit_whose_record_cannot_be_read_is_neither_undone_nor_sent`,
 `a_welcome_or_a_proposal_never_sent_waits_for_a_full_hold`,
 `a_location_passes_in_a_receive_only_hold`,
-`a_background_hold_sends_only_while_permitted_unended_and_with_room`
+`a_background_hold_sends_only_while_permitted_unended_and_with_room`,
+`a_cut_hold_holds_every_resend_but_a_commit_a_full_answer_admitted`
 (`relay/runtime_transport.rs`);
+`a_background_call_since_ended_sends_nothing_and_one_not_permitted_nothing_new`,
+`a_leave_is_carried_on_in_the_background_only_while_permitted`,
+`a_relay_list_pass_away_from_the_foreground_publishes_only_while_permitted`
+(`haven/rust_builder/src/api.rs`);
 `a_relay_change_applied_away_holds_its_circle_until_a_full_drive`,
 `a_departure_that_cannot_be_read_holds_the_seal` (`relay/fanout.rs`).
 
@@ -1241,10 +1250,11 @@ Proof: `a_rotation_back_to_an_id_with_rows_under_it_merges_them`
 **18. The live session's lifecycle.** A session is *Launched*, *Foreground*,
 *Burst* or *Background* (`live_sync/drive.rs`), and that one value decides what
 its holds may do: the foreground receives and drives in full, a started session
-and a burst take in what arrives and finish what is stored, and a pause drives
-nothing and holds no REQ. The core cannot see the screen, so the foreground is
-never inferred. A start leaves its session *Launched*; it becomes the
-foreground's only on a caller's claim, which the bridge makes in one place
+and a burst take in what arrives and finish what is stored, but for the holds a
+permitted background call takes (paragraph 2), and a pause drives nothing and
+holds no REQ. The core cannot see the screen, so the foreground is never
+inferred. A start leaves its session *Launched*; it becomes the foreground's
+only on a caller's claim, which the bridge makes in one place
 (`foreground_claim`) from a flag the app fills from one strict read, that its
 lifecycle state is `resumed`. Android's background service passes `false`. The
 claim promotes a started session and never one in a burst or a pause; a health
@@ -2019,19 +2029,22 @@ that is an intentional privacy choice (a push gateway learning every peer's
 wake timing is strictly more metadata than a relay; the M7 architecture rejects
 it, enforced by a CI guard).
 
-Each wake **receives first, makes no commit, and is consent-gated**:
+Each wake **receives first, is consent-gated, and makes a commit only when its
+caller was permitted to send and nothing has ended that since**:
 
-- A wake runs the receive-only sweep (`run_catchup_all_circles`), which authors
-  no MLS state and seals and sends no location; it may send again, byte for
-  byte, a commit or a proposal a relay was already sent. Then, under the same
-  consent read, it carries on each leave this device asked for, claiming no
-  foreground (`LeaverBackstop` → `resume_leave_driven` with `foreground:
-  false`). That carry-on may send the leave's proposal — recorded, or as the
-  record it stands under — and may end the leave on this device at its bound or
-  once this device's copy is marked removed; it makes no commit: in the mode
-  that makes none, an admin's hand-over or step-down is refused
-  (`ForegroundOnly`) and no eviction is published (one the leave's preflight
-  stages is undone in the same hold).
+- A wake runs the catch-up sweep (`run_catchup_all_circles`), which receives in
+  holds that make no commit and then sends, in one hold, what the wake was
+  permitted to. Not permitted, it only sends again, byte for byte, a commit or
+  a proposal a relay was already sent; once its token has ended it begins no
+  send. It seals and sends no location. Then, under the same consent read, it
+  carries on each leave this device asked for, claiming no foreground
+  (`LeaverBackstop` → `resume_leave_driven` with `foreground: false`). That
+  carry-on makes the leave's next step, an admin's hand-over or step-down
+  included, and ends a leave past its bound, only while permitted to send and
+  not ended. Not permitted, it sends again at most what a relay was already
+  sent; given no word on sending, or an ended token, it sends nothing. Each
+  answers `ForegroundOnly` while a step is still to be asked of MDK. A leave
+  whose copy here is marked removed ends whatever the hold may send.
 
   *Corrected 2026-08-03:* this bullet previously said the sweep takes a
   "process-global `WRITER_LOCK` via `try_acquire_background()`", yielding to any
@@ -2087,7 +2100,7 @@ relaunch region centred on the last
 fix (`relaunchRegionRadiusMeters`, 200 m, smaller than the earlier 500 m so a
 terminated Haven needs less movement to come back — but only for a user
 `resumeConsented()` holds for; everyone else keeps 500 m,
-`receiveOnlyRegionRadiusMeters`, because for them a relaunch is receive-only and
+`receiveOnlyRegionRadiusMeters`, because for them a relaunch shares no location and
 a smaller circle would only add relay contact, Rule 10). `AppDelegate` marks it
 (`HavenLocationStreamHandler.launchedForLocation`, set once per process at the
 first location delivery to `HavenSLCHandler` while no scene has entered the
@@ -2111,7 +2124,7 @@ none — starts the native session background-capable
 (`GeolocatorLocationService.startBackgroundLaunchSession`, its one start site
 outside the foreground) and bursts at once over the burst plane of "iOS
 background sharing: presence only at publish instants (P4)" below; otherwise it
-starts nothing and the process stays receive-only. The native side refuses the
+starts nothing and the process shares no location. The native side refuses the
 start, and every other start from the background, unless
 `backgroundStartPermitted` holds: `launchedForLocation` AND Always
 authorization AND `HavenBackgroundSessionHandler.resumeConsented()` (the
@@ -2138,7 +2151,7 @@ process — five minutes on the monotonic clock
 Dart not ready and fell back to a BGTask is not counted — while the region
 always re-centres. Only the launch's first pause starts a session: a later
 significant-change, region or visit wake of a relaunched process that iOS has
-suspended again opens no launch window, its handler runs the receive-only
+suspended again opens no launch window, its handler runs the catch-up
 sweep, and nothing here claims whether that wake publishes (M7 §6 item 2j). What a relay of the user's circles can now
 see is this device's kind-445 after Haven was closed, at a time set by the
 user's movement and by iOS — a background refresh or an idle-time processing
@@ -2342,8 +2355,8 @@ runs until the user opens it: a force stop removes the watchdog's job with
 every other.
 
 Per-wake relay connections here are short-lived (one sweep, then shutdown) —
-this is the **no-foreground-service** background path (OS wakes that receive
-and carry a leave on, and make no commit),
+this is the **no-foreground-service** background path (OS wakes that receive,
+carry a leave on, and make a commit only where permitted to send),
 distinct from the live-sync engine's *standing* connection. That engine (the M6
 live-sync engine, LIVE by default since M11) keeps its socket up in the
 **foreground** and nowhere else. On **iOS** with background sharing on it no
@@ -3290,7 +3303,9 @@ REV-1 converges the deferred leave within a bounded window via two drivers:
   15 s doubling to the health tick's cadence where it named none). A wake
   honours the wait the core named for each circle except on a group update,
   which asks past it (the update may be the commit that ends the leave); the
-  relay schedule stays the core's, per record, either way. Within an epoch the
+  relay schedule stays the core's, per record, either way. Away from the
+  foreground a wake makes the leave's next step only where permitted to send
+  ("Scheduled background wakes (M7)"). Within an epoch the
   retry is the engine's own stored proposal; for a later epoch the engine
   mints the next one, which any receiving member auto-commits once a competing
   window has cleared — what removes the leaver in the common racing case
@@ -3303,8 +3318,8 @@ REV-1 converges the deferred leave within a bounded window via two drivers:
   once at start-up: its circle is left the same way and the key is
   removed.
 
-Net effect: a race-losing leave is retried as fast as the leaver's wakes come
-— driven by Driver 2 in the common racing case: seconds while its app is in
+Net effect: a race-losing leave is retried as fast as the leaver's wakes that
+may send come — driven by Driver 2 in the common racing case: seconds while its app is in
 front of its user, the next Android foreground-service cycle, iOS burst or
 WorkManager wake otherwise (minutes; WorkManager's floor is about fifteen) —
 until the first such hold a day after the press (`LEAVE_BOUND_MS`). That bounds
@@ -3319,14 +3334,17 @@ the peeked, unauthenticated `SelfRemove` sender, which closes a forged-removal
 vector), so there is no automatic admin-side backstop: a stale ghost is
 recoverable only by a normal manual admin removal. Crashing no longer
 matters: the intent is durable, and the Android foreground service and
-WorkManager carry the leave on without the app being opened. Two cases stay
+WorkManager carry the leave on, where permitted to send, without the app being
+opened. Two cases stay
 automatically unconverged. (1) The bound: in the first hold past `LEAVE_BOUND_MS`
 (a day after the press) that has offered the leave's step, the leaver ends the
 leave on its own device whether or not any member committed it, and if its last
 proposal was for an epoch the circle has since left, no member ever commits that
-stale proposal. (2) No wake: the leaver's device takes none before the bound — switched off, or background sharing off
-with the app never opened again (every background carry-on runs only under
-that consent) — while its `SelfRemove` was deferred or lost the order race.
+stale proposal. (2) No wake that may send: the
+leaver's device takes none before the bound — switched off, or background
+sharing off with the app never opened again (every background carry-on runs
+only under that consent), or no background call permitted to send — while its
+`SelfRemove` was deferred or lost the order race.
 In either case a stale roster ghost remains until an admin removes it. This is not a confidentiality regression for peers: the ghost is a
 departing, trusted, non-adversarial member who stays authorized until removed —
 exactly the posture of a member who had not yet chosen to leave — so no
@@ -4083,7 +4101,8 @@ threat model is honest:
   iOS with background sharing off, or either platform once the OS suspends or
   freezes the process — background delivery falls back to the short OS-wake
   sweeps described under "Scheduled background wakes (M7)" (which receive,
-  carry a leave on and make no commit), which connect briefly and shut down. On iOS with background sharing
+  carry a leave on and make a commit only where permitted to send), which
+  connect briefly and shut down. On iOS with background sharing
   **on**, delivery between bursts is the next burst, and those OS-wake sweeps
   take over only once the OS suspends the process. One case in that enumeration
   is NOT an OS-discretionary wake and is called out because it is materially
@@ -4091,7 +4110,7 @@ threat model is honest:
   background sharing on, there is no engine to pause, and
   `MapShell._startIosBackgroundReceiveTimer` — whose only guard is
   `if (liveSyncEnabled) return;` — arms a 90 s `Timer.periodic` that runs the
-  receive-only catch-up sweep for the whole background window. That is a
+  catch-up sweep for the whole background window. That is a
   fixed-cadence background presence signal on the publish pool's own
   connections, not a wake the OS chose the timing of, and it exists only on the
   flag-off path. A
@@ -4122,10 +4141,11 @@ threat model is honest:
   departure, the post-join self-update, a leave's proposal, and anything
   recorded and sent again byte for byte — is sent by MDK's runtime through
   Haven's transport on a publish pool of its own, every kind 445 under an
-  ephemeral key, and only
-  a foreground drive begins one. No background plane makes a commit: a burst or
-  the foreground service's cycle only finishes what was begun (a recorded
-  commit sent again, or confirmed on a stored acknowledgement), and every
+  ephemeral key. Away from the foreground a drive begins one only where its
+  caller was permitted to send and nothing has ended that since; otherwise a
+  burst or the foreground service's cycle only finishes what was begun (a
+  recorded commit sent again, unless the token has ended, or confirmed on a
+  stored acknowledgement). Every
   background plane, the OS wake included, carries a leave on (see "Scheduled
   background wakes (M7)"); a resubscribe re-issues REQs and publishes nothing.
   The engine pool's client never holds your private
@@ -4163,8 +4183,9 @@ threat model is honest:
   between publish and confirm on that path is the same commit sent again**: the
   runtime records every commit before its transport is called, so a later hold
   sends it again, byte for byte, and never rolls it back while a relay may hold
-  it. No background plane makes one: the eviction stays due
-  until the first foreground drive (residual 4 below).
+  it. A background hold makes one only where its caller was permitted to send:
+  until then, or the first foreground drive, the eviction stays due
+  (residual 4 below).
 
 - **Incremental subscribe/unsubscribe REQ shape (live-sync engine).** When the
   live-sync engine is on, a circle added mid-session (create / accept an
@@ -4245,11 +4266,14 @@ what it still does not do is guarantee a send at all, and what it now *adds* is
 a duration that scales with the circle count: all three are residual 11 below.
 
 Each publish tick runs one bounded **burst**, in the isolate that owns the MLS
-session (Security Rule 14): re-issue every REQ at its persisted cursor, wait for
+session (Security Rule 14): where its caller was permitted to send, run one
+drive that may send what a circle owes for a first time; re-issue every REQ at
+its persisted cursor, wait for
 the stored replay to land (`BURST_BACKLOG_WAIT_SECS`, per `(relay,
 subscription)` endpoint) so a peer's commit received here is applied *before*
 this device encrypts its own location, publish, fold any due KeyPackage /
-relay-list maintenance onto the warm publish pool, settle
+relay-list maintenance onto the warm publish pool (only while permitted to send:
+otherwise neither asks a relay, and a list answers `AwaitingForeground`), settle
 (`COMMIT_SETTLE_WINDOW_SECS` from the last commit activity, capped by
 `BURST_SETTLE_CAP_SECS`, which bounds idle follow-on activity only and never an
 in-flight publish), pause the engine, drain any commit-critical publish still on
@@ -4322,7 +4346,8 @@ before the first burst is covered too. The three **relay-contacting** Dart
 maintenance timers — KeyPackage, relay-list and the 15-min subscription-health
 tick — are foreground-only on this branch: `suspendForBackground` cancels all
 three at the pause, health is gated again where it fires and the other two at
-arming only. The burst *is* their repair, at 72–168 s rather than 15 min. The
+arming only. The burst *is* their repair, at 72–168 s rather than 15 min — of the
+KeyPackage and the relay lists only where it is permitted to send. The
 fourth timer is **not** foreground-only in that sense; it is residual 2's second
 case. Pinned by `INV-R-BACKGROUND-PRESENCE-ONLY-AT-PUBLISH` and
 `scripts/ci/check_engine_client_options.sh` — which gates the pause body's
@@ -4639,8 +4664,9 @@ Twelve residuals, none of them optional:
       the pause's teardown, and the session then stands until the next
       burst's teardown. Where it is `inactive`, no pause runs: the session
       holds as in the next case, the heal timer ticks beside it, and the
-      KeyPackage and relay-list ticks, gated at arming only, fire and contact
-      their relays.
+      KeyPackage and relay-list ticks, gated at arming only, fire but claim no
+      foreground: the first asks no relay, the second only where permitted to
+      send.
     - Mounted under `inactive` (neither the Android nor the iOS embedder
       sends `hidden`, so no binding rests on it at a mount there): the mount
       starts a session — unclaimed, staging nothing, arming no drive timer
