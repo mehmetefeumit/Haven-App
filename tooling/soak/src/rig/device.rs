@@ -18,7 +18,8 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use haven_core::circle::CircleManager;
 use haven_core::nostr::mls::build_kp_maintenance_events;
@@ -26,12 +27,13 @@ use haven_core::nostr::mls::storage::{is_session_live, StorageConfig};
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::nostr::mls::CommitStanding;
 use haven_core::nostr::mls::TestOpenOptions;
+use haven_core::relay::live_sync::config::REDIAL_INTERVAL_SECS;
 use haven_core::relay::live_sync::{
     BacklogOutcome, CircleSpec, Claim, LiveSyncCore, LiveSyncEvent,
 };
 use haven_core::relay::runtime_transport::SendsLatch;
 use haven_core::relay::RelayManager;
-use haven_core::test_seams::{StoredReads, WallClock};
+use haven_core::test_seams::{MonotonicClock, StoredReads, WallClock};
 use nostr::prelude::Keys;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
@@ -40,7 +42,7 @@ use zeroize::Zeroizing;
 use crate::clock::{DeviceClocks, PolicyNow, WallNow};
 use crate::nemesis::types::DeviceOp;
 use crate::rig::address_map::{endpoint_map, AliasBook};
-use crate::rig::{CircleTag, DeviceTag, RigError, SimCircle, Step};
+use crate::rig::{CircleTag, DeviceTag, RelayTag, RigError, SimCircle, Step};
 
 /// How often [`SimDevice::unread_input_taken_in`] reads the hold: the
 /// scenarios' condition poll.
@@ -150,6 +152,12 @@ impl fmt::Debug for DeviceLedger {
     }
 }
 
+/// Whether a dial that failed by `failed` no longer keeps the session from
+/// dialling again at `now`, both on its uptime.
+fn past_the_redial_wait(failed: Duration, now: Duration) -> bool {
+    now.saturating_sub(failed) >= Duration::from_secs(REDIAL_INTERVAL_SECS)
+}
+
 /// One device in the world.
 pub struct SimDevice {
     /// This device's handle — the only spelling of it anywhere.
@@ -184,6 +192,9 @@ pub struct SimDevice {
     /// What the bridge ends at a stop of the sharing task: the epoch every
     /// location send of this process is made in.
     sends: Arc<SendsLatch>,
+    /// Each plane a send of this device was proved to have found down, and
+    /// when, on its session's uptime ([`Self::dial_due`]).
+    unreached: Mutex<Vec<(RelayTag, Duration)>>,
     bus_rx: Option<Receiver<LiveSyncEvent>>,
     specs: Vec<CircleSpec>,
     /// The gift-wrap plane its engine subscribes on: its OWN endpoint on the
@@ -262,6 +273,7 @@ impl SimDevice {
             policy_offset_secs: 0,
             clocks: Arc::new(DeviceClocks::new()),
             sends: Arc::default(),
+            unreached: Mutex::default(),
             bus_rx: None,
             specs: Vec::new(),
             inbox_relays: inbox_own,
@@ -727,6 +739,59 @@ impl SimDevice {
             .await)
     }
 
+    /// Whether a send of this device begun now would dial `plane`, which a send
+    /// of it last found down when [`Self::note_unreached`] says: the session
+    /// passes over a relay whose dial failed for the first re-dial wait.
+    pub(crate) fn dial_due(&self, plane: RelayTag) -> bool {
+        let now = self.clocks.elapsed();
+        self.unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(down, _)| *down == plane)
+            .all(|(_, at)| past_the_redial_wait(*at, now))
+    }
+
+    /// Records that a send of this device just found `plane` down.
+    pub(crate) fn note_unreached(&self, plane: RelayTag) {
+        self.unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((plane, self.clocks.elapsed()));
+    }
+
+    /// Runs `step`, and answers beside what it came to whether `group` held
+    /// unread input at any point of it.
+    ///
+    /// Read each time `step` is resumed and each time it yields, so a hold that
+    /// stood when `step` read it is seen even if it ended before `step` did.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::SessionNotLive`] if no session is open.
+    pub(crate) async fn watching_unread_input<O>(
+        &self,
+        group: &GroupId,
+        step: impl std::future::Future<Output = O> + Send,
+    ) -> Result<(O, bool), RigError> {
+        let manager = self.manager()?;
+        let held = || {
+            manager
+                .receive_state()
+                .holds_unread_input(manager.host(), group)
+        };
+        let mut step = std::pin::pin!(step);
+        let mut seen = false;
+        let output = std::future::poll_fn(|cx| {
+            seen |= held();
+            let polled = step.as_mut().poll(cx);
+            seen |= held();
+            polled
+        })
+        .await;
+        Ok((output, seen))
+    }
+
     /// Waits, at most `bound`, until `group` holds no unread input, and
     /// answers whether that came to hold.
     ///
@@ -966,6 +1031,26 @@ mod tests {
         assert!(rendered.contains("5+"), "{rendered}");
         assert!(!rendered.contains('7'), "{rendered}");
         assert!(rendered.contains("DeviceLedger"), "{rendered}");
+    }
+
+    #[test]
+    fn a_plane_found_down_is_dialled_again_only_after_the_first_redial_wait() {
+        let wait = Duration::from_secs(REDIAL_INTERVAL_SECS);
+        let failed = Duration::from_secs(3);
+        assert!(!past_the_redial_wait(failed, failed));
+        assert!(!past_the_redial_wait(
+            failed,
+            failed + wait - Duration::from_millis(1)
+        ));
+        assert!(past_the_redial_wait(failed, failed + wait));
+
+        let device = device(0);
+        let (down, other) = (RelayTag::new(0), RelayTag::new(1));
+        device.note_unreached(down);
+        device.clocks.step(wait);
+        assert!(device.dial_due(down), "the wait has passed");
+        device.note_unreached(down);
+        assert!(device.dial_due(other), "another plane was never found down");
     }
 
     #[test]

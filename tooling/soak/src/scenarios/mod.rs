@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use haven_core::circle::MemberKeyPackage;
 use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::LocationPublish;
 use haven_core::relay::RelayStatus;
 use nostr::prelude::{Event, EventId};
 
@@ -965,6 +966,10 @@ pub struct SendFault {
     /// Dials of the device's endpoints nobody had answered when the fault
     /// stood.
     unanswered: usize,
+    /// Whether the session would dial the plane at all when the fault stood:
+    /// one whose dial just failed is passed over for the re-dial wait, and a
+    /// send inside it meets nothing.
+    dialled: bool,
 }
 
 impl SendFault {
@@ -1010,6 +1015,7 @@ impl SendFault {
             plane,
             fault,
             unanswered: 0,
+            dialled: world.device(device)?.dial_due(plane),
         };
         armed.unanswered = armed.unanswered_dials(armed.plane(world)?);
         Ok(armed)
@@ -1023,7 +1029,9 @@ impl SendFault {
     ///   device, and the relay does not store it;
     /// * a relay that is down: nobody carried it there, and the session's own
     ///   send pool holds that relay and no connection to it — the kernel
-    ///   refuses such a dial before the plane could count it;
+    ///   refuses such a dial before the plane could count it. The send must
+    ///   have been due to dial it, and a location's answer (`publish`) must be
+    ///   that no relay was reached, or that another one took it;
     /// * a relay that never answers: nobody carried it there, and the device
     ///   dialled it since the fault stood.
     ///
@@ -1035,6 +1043,7 @@ impl SendFault {
         &self,
         world: &ScenarioWorld<T, L>,
         event: &EventId,
+        publish: Option<LocationPublish>,
     ) -> Result<bool, RigError> {
         let plane = self.plane(world)?;
         let ledger = plane.ledger();
@@ -1051,9 +1060,14 @@ impl SendFault {
             }
             Fault::Down => {
                 let own = plane.url_for(self.device);
-                ledger.published(event) == 0
-                    && world
-                        .device(self.device)?
+                let device = world.device(self.device)?;
+                let met = self.dialled
+                    && matches!(
+                        publish,
+                        None | Some(LocationPublish::Unreachable | LocationPublish::Accepted)
+                    )
+                    && ledger.published(event) == 0
+                    && device
                         .manager()?
                         .drive_pool()
                         .get_relay_status()
@@ -1062,7 +1076,11 @@ impl SendFault {
                         .any(|relay| {
                             relay.url.trim_end_matches('/') == own.trim_end_matches('/')
                                 && relay.status != RelayStatus::Connected
-                        })
+                        });
+                if met {
+                    device.note_unreached(self.plane);
+                }
+                met
             }
             _ => ledger.published(event) == 0 && self.unanswered_dials(plane) > self.unanswered,
         })
@@ -1104,19 +1122,20 @@ mod tests {
         PublishVerdict, Scenario, SendFault, SimCircle, WithheldAcks, MINIMAL_SHAPE,
         NO_GATING_ROWS, WITNESS_BOUND,
     };
-    use crate::nemesis::read::sealed_unheld;
     use crate::nemesis::types::{ByteCap, Fault, Schedule};
     use crate::oracle::bounds;
-    use crate::oracle::{Invariant, Reach, Recovery, Verdict};
+    use crate::oracle::undecryptable;
+    use crate::oracle::{send_attempt, Finding, Invariant, Reach, Recovery, Verdict};
     use crate::profiles::WorldShape;
     use crate::profiles::{ProfileName, ProfileSpec};
+    use crate::rc::Rc;
     use crate::relay::EndpointId;
     use crate::rig::circle::PAST_THE_WINDOW;
     use crate::rig::doubles::{RecordingTimeline, StubDrain};
     use crate::rig::{DeviceTag, RelayPlane, Roster, SimWorld};
     use haven_core::location::LocationMessage;
-    use haven_core::nostr::mls::types::GroupId;
-    use haven_core::relay::fanout::{LocationPublish, LocationSeal};
+    use haven_core::nostr::mls::types::{GroupId, MessageState, OpenMlsContentKind};
+    use haven_core::relay::fanout::{LocationPublish, LocationSeal, SealOutcome, SendHeld};
     use std::time::Duration;
 
     /// The world the membership cases run in: three real devices on a real
@@ -1325,23 +1344,31 @@ mod tests {
         Fault::SwallowOk,
     ];
 
-    /// A location `device` sealed and offered to its relays, by id.
+    /// A location `device` sealed and offered to its relays: its id, and what
+    /// they came to.
     async fn sent_fix(
         world: &MembershipWorld,
         device: DeviceTag,
         group: &GroupId,
-    ) -> nostr::prelude::EventId {
-        sealed_unheld(
-            world,
-            device,
-            group,
-            &LocationMessage::new(5.0, 6.0),
-            bounds::round_trip(Recovery::Reconnect),
-        )
-        .await
-        .expect("the send is made")
-        .expect("nothing holds the circle")
-        .id
+    ) -> (nostr::prelude::EventId, LocationPublish) {
+        let sent = world
+            .send_fix_unheld(
+                device,
+                group,
+                &LocationMessage::new(5.0, 6.0),
+                bounds::round_trip(Recovery::Reconnect),
+            )
+            .await
+            .expect("the send is made");
+        let LocationSeal::Sealed { event, publish, .. } = sent.seal else {
+            panic!("nothing holds the circle");
+        };
+        // MDK drops the record of a location every relay refused, and the
+        // event with it: the relay that refused it has it.
+        let event = event
+            .map(|event| *event)
+            .or_else(|| world.relays()[0].ledger().oversized_from(device).pop());
+        (event.expect("the event is known").id, publish)
     }
 
     /// The seam every device-scoped arm stands on: the faulted device's own
@@ -1369,7 +1396,10 @@ mod tests {
                 .expect("the fault arms");
             let lost = sent_fix(&world, faulted, &group).await;
             assert!(
-                armed.met(&world, &lost).await.expect("the proof reads"),
+                armed
+                    .met(&world, &lost.0, Some(lost.1))
+                    .await
+                    .expect("the proof reads"),
                 "a location went round {}",
                 fault.label()
             );
@@ -1377,12 +1407,15 @@ mod tests {
             assert!(
                 world.relays()[0]
                     .ledger()
-                    .acked_at(EndpointId::Own(other), &heard),
+                    .acked_at(EndpointId::Own(other), &heard.0),
                 "{} reached a device it was not armed on",
                 fault.label()
             );
             assert!(
-                !armed.met(&world, &heard).await.expect("the proof reads"),
+                !armed
+                    .met(&world, &heard.0, Some(heard.1))
+                    .await
+                    .expect("the proof reads"),
                 "{} claims another device's send",
                 fault.label()
             );
@@ -1410,7 +1443,7 @@ mod tests {
         );
         assert!(
             armed
-                .met(&world, &commit.id)
+                .met(&world, &commit.id, None)
                 .await
                 .expect("the proof reads"),
             "a commit went round the fault"
@@ -1480,6 +1513,187 @@ mod tests {
             graded == [(Invariant::LocationRoundTrip, Verdict::Holds)],
             "a healed relay was never reached again"
         );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A circle the engine holds for a reason of its own, with no input left
+    /// unread, is a device that cannot send: the deferral is graded as it
+    /// stands, and never sealed again until the engine lets go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_deferral_with_nothing_unread_is_a_violation_at_once() {
+        let mut world = membership_world().await;
+        let (admin, held) = (DeviceTag::new(0), DeviceTag::new(1));
+        let group = world.circles()[0].mls_group_id().clone();
+        // Away while the circle moves on, so the commit reaches it by the
+        // stager alone, stored and not yet applied.
+        world
+            .device_mut(held)
+            .expect("a device")
+            .go_offline()
+            .await
+            .expect("it pauses");
+        let (_, verdict) = hand_off_admin(&world, admin, &world.circles()[0], held)
+            .await
+            .expect("the circle moves on");
+        assert!(verdict == PublishVerdict::Confirmed, "premise");
+        let commit = world
+            .device(admin)
+            .expect("a device")
+            .manager()
+            .expect("a manager")
+            .stored_input_for_test(&group, OpenMlsContentKind::Commit, 0)
+            .await
+            .unwrap_or_else(|_| panic!("the commit is stored"));
+        let device = world.device(held).expect("a device");
+        let manager = device.manager().expect("a manager");
+        manager
+            .stage_stored_input_for_test(&commit, MessageState::Retryable, 0)
+            .await
+            .unwrap_or_else(|_| panic!("it is staged"));
+        assert!(
+            !manager
+                .receive_state()
+                .holds_unread_input(manager.host(), &group),
+            "premise: nothing is unread"
+        );
+
+        let graded = send_attempt(&world, device, &world.circles()[0], Recovery::Undisturbed)
+            .await
+            .expect("the send grades");
+        assert!(
+            graded
+                == Verdict::Failed(Finding::SendRefused {
+                    device: held,
+                    circle: world.circles()[0].tag,
+                    cause: undecryptable::Verdict::SendDeferred,
+                }),
+            "a block of the engine's own was waited out"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// Input fetched and not yet taken in holds the seal; taken in, the same
+    /// call seals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_held_by_unread_input_is_sealed_once_it_is_taken_in() {
+        let world = membership_world().await;
+        let device = DeviceTag::new(0);
+        let group = world.circles()[0].mls_group_id().clone();
+        let location = LocationMessage::new(5.0, 6.0);
+        let held = || async {
+            matches!(
+                world.send_fix(device, &group, &location).await,
+                Ok(SealOutcome {
+                    seal: LocationSeal::Deferred(SendHeld::StoredInput),
+                    ..
+                })
+            )
+        };
+        let manager = world.device(device).expect("a device").manager();
+        let unread = manager.expect("a manager").receive_state();
+
+        unread.hold_live_replay(&group);
+        let (sent, still_held) = tokio::join!(
+            world.send_fix_unheld(
+                device,
+                &group,
+                &location,
+                bounds::round_trip(Recovery::Undisturbed),
+            ),
+            async {
+                // Asked second, so answered once the send above was deferred.
+                let still_held = held().await;
+                unread.release_live_replay(&group);
+                still_held
+            },
+        );
+        assert!(still_held, "premise: unread input defers a seal");
+        assert!(
+            matches!(
+                sent.expect("the send is made").seal,
+                LocationSeal::Sealed {
+                    publish: LocationPublish::Accepted,
+                    ..
+                }
+            ),
+            "the send was not made again once the input was taken in"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A send the engine refuses outright is the app failing to send, graded
+    /// as one: never a world that proves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_the_engine_refuses_is_a_violation_and_not_an_unusable_world() {
+        let world = membership_world().await;
+        let circle = circle_without_the_third_device(&world).await;
+        let outsider = DeviceTag::new(2);
+        let graded = send_attempt(
+            &world,
+            world.device(outsider).expect("a device"),
+            &circle,
+            Recovery::Undisturbed,
+        )
+        .await
+        .expect("a refusal is an answer, not a rig failure");
+        assert!(
+            graded
+                == Verdict::Failed(Finding::SendRefused {
+                    device: outsider,
+                    circle: circle.tag,
+                    cause: undecryptable::Verdict::Defect(undecryptable::Cause::OpaqueSendError),
+                }),
+            "a refused send was graded as something else"
+        );
+        assert!(graded.rc() == Rc::ViolationOrLeak);
+        world.teardown().await.expect("teardown");
+    }
+
+    /// Back from an outage, only a relay nobody reached is waited for, no
+    /// longer than the product's own re-dial wait, and the finding says so; a
+    /// relay that was handed the location and never answered fails it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_after_an_outage_waits_for_the_redial_and_for_nothing_else() {
+        let mut world = membership_world().await;
+        let plane = world.relays()[0].tag();
+        let (device, circle) = (DeviceTag::new(0), world.circles()[0].tag);
+        for (fault, recovery, finding) in [
+            (
+                Fault::SwallowOk,
+                Recovery::Reconnect,
+                Finding::ProbeNotPublished { device, circle },
+            ),
+            (
+                Fault::Down,
+                Recovery::Undisturbed,
+                Finding::ProbeNotPublished { device, circle },
+            ),
+            (
+                Fault::Down,
+                Recovery::Reconnect,
+                Finding::SendPastRedialWait { device, circle },
+            ),
+        ] {
+            world
+                .plane_mut(plane)
+                .expect("the plane")
+                .apply(fault)
+                .await
+                .expect("the fault stands");
+            let graded = send_attempt(
+                &world,
+                world.device(device).expect("a device"),
+                &world.circles()[0],
+                recovery,
+            )
+            .await
+            .expect("the send grades");
+            assert!(
+                graded == Verdict::Failed(finding),
+                "{} after {recovery:?}",
+                fault.label()
+            );
+        }
         world.teardown().await.expect("teardown");
     }
 

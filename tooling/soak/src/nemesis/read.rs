@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::relay::fanout::LocationSeal;
+use haven_core::relay::fanout::{LocationSeal, SealOutcome};
 use haven_core::relay::live_sync::LiveSyncEvent;
 use nostr::prelude::{Event, EventId};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -273,12 +273,11 @@ async fn refusing<T: TimelineSink, L: LogDrain>(
 /// for the circle until it is taken in (Security Rule 10,
 /// `SendHeld::StoredInput`); the product's answer is to seal once the hold has
 /// ended, and the driver's send waits it out the same way. A deferral the waits
-/// do not end is tried again at the poll's pace until `bound`.
+/// do not end, and a refusal, are tried again at the poll's pace until `bound`.
 ///
 /// # Errors
 ///
-/// [`RigError`] if `device` has no session or engine, or the send failed
-/// outright.
+/// [`RigError`] if `device` has no session or engine.
 pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     device: DeviceTag,
@@ -299,8 +298,10 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
                 .iter()
                 .map(|event| event.id)
                 .collect();
-            if let LocationSeal::Sealed { event, .. } =
-                world.send_fix(device, group, location).await?.seal
+            if let Ok(SealOutcome {
+                seal: LocationSeal::Sealed { event, .. },
+                ..
+            }) = world.offer_fix(device, group, location).await?
             {
                 return event
                     .map(|event| *event)

@@ -1368,22 +1368,42 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         group: &GroupId,
         location: &LocationMessage,
     ) -> Result<SealOutcome, RigError> {
-        let sender = self.device(device)?;
-        let _guard = self.note_pending_staged();
-        sender
-            .manager()?
-            .seal_location_driven(group, location, DriveMode::Full, sender.sends_epoch())
-            .await
+        self.offer_fix(device, group, location)
+            .await?
             .map_err(|_| RigError::Core(Step::Publish))
     }
 
-    /// [`Self::send_fix`], once `device` has taken in what it fetched: a
-    /// foreground entry's NIP-77 pass and a REQ's stored replay hold every
-    /// seal for the circle (Security Rule 10, `SendHeld::StoredInput`), and a
-    /// socket that comes back opens a new replay at any moment. The product's
-    /// answer is to seal again once nothing holds it, so that deferral is
-    /// waited out and made again, for `bound` at the most; a hold outliving
-    /// it, and every other answer, is the answer.
+    /// [`Self::send_fix`], with the product's refusal kept as its answer.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::SessionNotLive`] if `device` runs no session.
+    pub(crate) async fn offer_fix(
+        &self,
+        device: DeviceTag,
+        group: &GroupId,
+        location: &LocationMessage,
+    ) -> Result<haven_core::circle::Result<SealOutcome>, RigError> {
+        let sender = self.device(device)?;
+        let _guard = self.note_pending_staged();
+        Ok(sender
+            .manager()?
+            .seal_location_driven(group, location, DriveMode::Full, sender.sends_epoch())
+            .await)
+    }
+
+    /// [`Self::send_fix`], sealed again for as long as the circle is seen to
+    /// hold input `device` fetched and has not taken in.
+    ///
+    /// A REQ's stored replay and what a foreground entry's NIP-77 pass fetched
+    /// hold every seal for the circle (Security Rule 10,
+    /// `SendHeld::StoredInput`), and a socket that comes back opens a new
+    /// replay at any moment; the product's answer is to seal again once it is
+    /// taken in. The engine gives the same deferral for reasons of its own — a
+    /// convergence pass owed, an epoch not settled — and those are the
+    /// device's answer, returned at once: nothing unread was seen while the
+    /// call ran. A hold outliving `bound`, and every other answer, is the
+    /// answer too.
     ///
     /// # Errors
     ///
@@ -1396,17 +1416,42 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         location: &LocationMessage,
         bound: Duration,
     ) -> Result<SealOutcome, RigError> {
+        self.offer_fix_unheld(device, group, location, bound)
+            .await?
+            .map_err(|_| RigError::Core(Step::Publish))
+    }
+
+    /// [`Self::send_fix_unheld`], with the product's refusal kept as its
+    /// answer: what an oracle grades, where a [`RigError`] would say the world
+    /// proved nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::SessionNotLive`] if `device` runs no session or engine.
+    pub async fn offer_fix_unheld(
+        &self,
+        device: DeviceTag,
+        group: &GroupId,
+        location: &LocationMessage,
+        bound: Duration,
+    ) -> Result<haven_core::circle::Result<SealOutcome>, RigError> {
         let sender = self.device(device)?;
         let deadline = tokio::time::Instant::now() + bound;
         let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
         loop {
-            let taken_in = sender.entry_pass_ended(left()).await?
-                && sender.unread_input_taken_in(group, left()).await?;
-            let sent = self.send_fix(device, group, location).await?;
-            if !matches!(sent.seal, LocationSeal::Deferred(SendHeld::StoredInput))
-                || !taken_in
-                || left().is_zero()
-            {
+            sender.entry_pass_ended(left()).await?;
+            let (sent, unread_seen) = sender
+                .watching_unread_input(group, self.offer_fix(device, group, location))
+                .await?;
+            let sent = sent?;
+            let held = matches!(
+                sent,
+                Ok(SealOutcome {
+                    seal: LocationSeal::Deferred(SendHeld::StoredInput),
+                    ..
+                })
+            );
+            if !(held && unread_seen && sender.unread_input_taken_in(group, left()).await?) {
                 return Ok(sent);
             }
         }

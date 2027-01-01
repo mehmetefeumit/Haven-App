@@ -33,12 +33,14 @@ use haven_core::nostr::mls::types::UNRESOLVABLE_INPUT_MAX_AGE_SECS;
 use haven_core::profile::{PROFILE_BATCH_DEADLINE, PROFILE_MAX_RELAY_RANK, PROFILE_OWN_READ_BOUND};
 use haven_core::relay::live_sync::config::{
     delivery_silence_window_secs, BACKOFF_JITTER_FRACTION_BP, BACKOFF_MAX_SECS,
-    BURST_BACKLOG_WAIT_SECS, COMMIT_SETTLE_WINDOW_SECS, REDIAL_JITTER_SECS,
+    BURST_BACKLOG_WAIT_SECS, COMMIT_SETTLE_WINDOW_SECS, REDIAL_INTERVAL_SECS, REDIAL_JITTER_SECS,
     REDIAL_MAX_INTERVAL_SECS, SUBSCRIBE_CONNECT_WAIT_SECS, SUBSCRIBE_MAX_ATTEMPTS,
     SUBSCRIBE_RETRY_WAIT_SECS,
 };
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
-use haven_core::test_seams::{CHANGE_ANSWER, CHANGE_DIAL, RESEND_MAX, SILENT_RESEND_BASE};
+use haven_core::test_seams::{
+    CHANGE_ANSWER, CHANGE_DIAL, LOCATION_ANSWER, LOCATION_DIAL, RESEND_MAX, SILENT_RESEND_BASE,
+};
 
 /// Basis-point denominator, as `BACKOFF_JITTER_FRACTION_BP`'s own doc uses it.
 const BASIS_POINTS: u64 = 10_000;
@@ -187,6 +189,35 @@ pub const fn location_publish_window() -> Duration {
 #[must_use]
 pub const fn faulted_location_send() -> Duration {
     Duration::from_millis(haven_core::relay::fanout::LOCATION_SEND_MS)
+}
+
+/// How often a location that reached no relay after an outage is sealed again.
+///
+/// A harness poll interval: the product passes over a relay whose dial failed
+/// without saying until when.
+pub const RESEAL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long after an outage is healed a device's location may take to be
+/// accepted by a relay.
+///
+/// `REDIAL_INTERVAL_SECS + LOCATION_DIAL + LOCATION_ANSWER` = 10 + 5 + 5 s:
+/// the session passes over a relay whose dial failed for the first re-dial
+/// wait, unmoved by any jitter (`haven-core/src/relay/runtime_transport.rs`
+/// `too_soon`), and the send after it makes one attempt. The live plane's own
+/// re-dial, up to its cap, is no part of a send.
+///
+/// Over that, [`RESEAL_INTERVAL`], for a wait that ends just after a seal, and
+/// one [`burst_backlog_wait`], for the stored replay the live plane's own
+/// reconnect may open meanwhile, which holds the seal until it is taken in:
+/// **26 s**, scaled as [`round_trip`] is.
+#[must_use]
+pub fn send_after_outage() -> Duration {
+    (Duration::from_secs(REDIAL_INTERVAL_SECS)
+        + LOCATION_DIAL
+        + LOCATION_ANSWER
+        + RESEAL_INTERVAL
+        + burst_backlog_wait())
+        * wait_scale().factor()
 }
 
 /// What ONE profile offer costs when one relay of the pool is down and the
@@ -407,7 +438,7 @@ impl Recovery {
 /// different at the property.
 ///
 /// An **absence** window is never scaled, and the scale is applied at exactly
-/// one place ([`round_trip`]) to keep that structural rather than remembered:
+/// two places ([`round_trip`] and [`send_after_outage`]) to keep that structural rather than remembered:
 /// [`throttled_backoff_floor`] and [`silence_window`] are leaves, no composite
 /// they belong to is scaled, and [`self_check`]'s own cases would fail the day
 /// one of them stopped equalling its constant.
@@ -465,8 +496,9 @@ pub fn wait_scale() -> WaitScale {
 /// publish returned on, and the publish is separately proven by a witnessed
 /// `OK` before this bound starts.
 ///
-/// This is the ONE place [`WaitScale`] is applied: every term above bounds a
-/// transition, and every composite that pays for a delivery goes through here.
+/// [`WaitScale`] is applied here and in [`send_after_outage`] alone: every term
+/// above bounds a transition, and every composite that pays for a delivery
+/// goes through here.
 /// An absence window does not, and cannot be made to.
 #[must_use]
 pub fn round_trip(recovery: Recovery) -> Duration {
@@ -540,7 +572,7 @@ pub enum BoundDefect {
 /// to be nameable.
 ///
 /// The cases below are also what keeps [`WaitScale`] honest: the scale is
-/// applied at [`round_trip`] alone, so a scale that had leaked into a leaf
+/// applied at [`round_trip`] and [`send_after_outage`] alone, so a scale that had leaked into a leaf
 /// would show up here as a leaf that no longer equals its constant.
 ///
 /// # Errors
@@ -664,6 +696,18 @@ mod tests {
         assert!(resend_after_silence(1) < resend_after_silence(2));
         assert_eq!(resend_after_silence(8), RESEND_MAX);
         assert_eq!(resend_after_kill(), Duration::ZERO);
+    }
+
+    /// The send after an outage is held to the first re-dial wait: a send path
+    /// put on the live plane's capped one would outlast this bound.
+    #[test]
+    fn a_send_after_an_outage_is_not_given_the_live_planes_redial() {
+        assert!(send_after_outage() < Duration::from_secs(REDIAL_MAX_INTERVAL_SECS));
+        assert!(send_after_outage() < round_trip(Recovery::Reconnect));
+        assert!(
+            send_after_outage()
+                > Duration::from_secs(REDIAL_INTERVAL_SECS) + faulted_location_send()
+        );
     }
 
     #[test]

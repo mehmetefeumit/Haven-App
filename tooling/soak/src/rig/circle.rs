@@ -550,6 +550,11 @@ async fn make_post_join(
 /// One maintenance pass as the live plane and the catch-up sweep make it in
 /// front of the user: the pass that starts a caught-up joiner's grace, and
 /// makes the self-update once its waits are over.
+///
+/// Both first ask whether an invitation this account holds unread names the
+/// circle, and make no pass while one may. That screen is haven-core's own and
+/// is skipped here: the joiner has just accepted the only invitation it was
+/// sent.
 async fn maintain(device: &SimDevice) -> Result<(), RigError> {
     let manager = device.manager()?;
     let mut drive = manager

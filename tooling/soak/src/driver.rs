@@ -1157,23 +1157,26 @@ async fn send_location(
     // Ticks are counted, not slept through, so the first send can come
     // milliseconds after the engines start, inside a REQ's stored replay or
     // the NIP-77 pass a foreground entry is owed. It waits that hold out,
-    // bounded as a probe's own wait is; a hold outliving the bound, and any
-    // other deferral, is a send not made.
+    // bounded as a probe's own wait is; a hold outliving the bound, any other
+    // deferral and a refusal are a send not made, which the floor counts and
+    // the slot's probe grades.
     let sent = world
-        .send_fix_unheld(
+        .offer_fix_unheld(
             device,
             &group,
             &LocationMessage::new(12.5, -3.25),
             bounds::round_trip(Recovery::Reconnect),
         )
         .await?;
-    match (fault, sent.seal) {
+    match (fault, sent.map(|sent| sent.seal)) {
         (
             Some(fault),
-            LocationSeal::Sealed {
-                event: Some(event), ..
-            },
-        ) => fault.met(world, &event.id).await,
+            Ok(LocationSeal::Sealed {
+                event: Some(event),
+                publish,
+                ..
+            }),
+        ) => fault.met(world, &event.id, Some(publish)).await,
         _ => Ok(false),
     }
 }

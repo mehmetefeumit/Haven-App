@@ -125,6 +125,7 @@ fn every_finding() -> Vec<Finding> {
     let circle = CircleTag::new(2);
     vec![
         Finding::ProbeNotPublished { device, circle },
+        Finding::SendPastRedialWait { device, circle },
         Finding::ProbeNotDelivered {
             from: device,
             to: other,
@@ -192,7 +193,7 @@ fn every_finding() -> Vec<Finding> {
 }
 
 /// The number of `Finding` variants, pinned.
-const FINDING_VARIANTS: usize = 39;
+const FINDING_VARIANTS: usize = 40;
 
 /// A distinct ordinal per `Finding` variant.
 ///
@@ -242,6 +243,7 @@ const fn variant_index(finding: &Finding) -> usize {
         Finding::PlaneRecordFull { .. } => 36,
         Finding::PlaneUnobserved { .. } => 37,
         Finding::HeldEventRepeated { .. } => 38,
+        Finding::SendPastRedialWait { .. } => 39,
     }
 }
 
