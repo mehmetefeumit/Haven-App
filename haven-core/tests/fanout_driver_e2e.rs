@@ -286,6 +286,10 @@ async fn a_commit_is_undone_only_when_no_relay_can_hold_it() {
         (Unreachable, Unreachable, Pending, Pending),
         (Refused, Refused, Undone, Pending),
         (AuthRequired, AuthRequired, Undone, Undone),
+        (AuthRequired, Refused, Undone, Pending),
+        (AuthRequired, RateLimited, Pending, Pending),
+        (AuthRequired, Silent, Pending, Pending),
+        (AuthRequired, Unreachable, Pending, Pending),
         (Accepted, Refused, Applied, Applied),
         (Silent, Accepted, Applied, Applied),
     ];
@@ -356,7 +360,8 @@ async fn settles(one: Answer, two: Answer, change: Change, stands: Stands) {
                 later(admin, wait).await;
                 for (relay, answer) in relays.iter().zip([one, two]) {
                     let asked = match (answer, change) {
-                        (Answer::Refused, Change::Handoff) | (Answer::Unreachable, _) => 0,
+                        (Answer::Refused, Change::Handoff)
+                        | (Answer::AuthRequired | Answer::Unreachable, _) => 0,
                         _ => 1,
                     };
                     let handed = relay.taken();
@@ -833,9 +838,14 @@ async fn a_commit_with_no_relay_to_go_to_is_undone_in_the_hold_that_staged_it() 
         made.expect("the removal is asked for").status,
         EvolutionStatus::RolledBack
     );
+    let told = [ChangeNote::RemovalUndone, ChangeNote::QueuedRemovalDropped];
     assert!(
-        admin.circle.change_notice(&fx.group).notes.len() == 1 || !held(admin).is_empty(),
-        "nobody was told",
+        admin.circle.change_notice(&fx.group).notes == told,
+        "nobody was told that the removal was not made",
+    );
+    assert!(
+        held(admin) == last,
+        "the removal no longer holds its circle"
     );
     assert!(
         nothing_is_left(admin, &fx.group).await,
@@ -996,9 +1006,8 @@ async fn a_failed_confirm_is_never_a_rollback_and_the_next_drive_confirms_it() {
     );
     set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, false).expect("disarm");
 
-    // No relay is there to ask, and the next send in the background applies
-    // the commit all the same.
-    relay.answers(Answer::Unreachable);
+    // The next send in the background applies the commit, and the relay, which
+    // would take it again, is not asked to.
     assert_eq!(
         seal_held(admin, &fx.group, DriveMode::FinishOnly).await,
         None,
@@ -1007,7 +1016,13 @@ async fn a_failed_confirm_is_never_a_rollback_and_the_next_drive_confirms_it() {
     assert_eq!(epoch(admin, &fx.group), before + 1);
     assert_eq!(roster(admin, &fx.group).len(), 1);
     assert!(nothing_is_left(admin, &fx.group).await);
-    assert!(relay.taken().is_empty());
+    later(admin, HOUR_MS).await;
+    let handed = relay.taken();
+    assert!(!handed.is_empty(), "premise: it was handed the location");
+    assert!(
+        !handed.iter().any(is_a_change),
+        "a relay was asked again for a commit it had acknowledged",
+    );
 }
 
 // ── Rollback, and what follows it ────────────────────────────────────────────
@@ -1108,9 +1123,15 @@ async fn traffic_buffered_behind_a_pending_commit_is_delivered_by_either_resolut
         let drive = admin.circle.drive_foreground(0).await.expect("a hold");
         assert_eq!(epoch(admin, &fx.group), before + u64::from(applied));
         assert!(nothing_is_left(admin, &fx.group).await, "premise: resolved");
+        let locations = drive
+            .resumed
+            .replayed
+            .iter()
+            .filter(|result| matches!(result, LocationMessageResult::Location { .. }))
+            .count();
         assert!(
-            location(peer, &drive.resumed.replayed),
-            "the location held behind the commit was not handed back when the \
+            locations == 1 && location(peer, &drive.resumed.replayed),
+            "the location held behind the commit was not handed back once when the \
              commit was resolved (applied: {applied})",
         );
     }
@@ -1170,7 +1191,7 @@ async fn a_commit_buffered_behind_a_pending_commit_and_held_again_is_released_by
 {
     for applied in [true, false] {
         let (fx, one, two) = a_pending_commit(applied).await;
-        let (admin, peer) = (fx.admin(), &fx.members[1]);
+        let (admin, peer, last) = (fx.admin(), &fx.members[1], &fx.members[2]);
         // The peer's own way out, while the admin's commit waits.
         one.answers(Answer::Accepted);
         let removal = a_peers_removal(&fx, [&one, &two]).await;
@@ -1192,13 +1213,23 @@ async fn a_commit_buffered_behind_a_pending_commit_and_held_again_is_released_by
         }
         one.answers(Answer::Accepted);
         assert_eq!(seal_held(admin, &fx.group, DriveMode::Full).await, None);
-        // Applied, the admin's own commit is the older of the two rivals;
-        // undone, nothing rivals the peer's.
         assert_eq!(epoch(admin, &fx.group), epoch(peer, &fx.group));
-        if !applied {
+        if applied {
+            // The admin's own commit stands against its rival from the same
+            // epoch: nobody is removed, and its heir is an admin.
+            let (_, members, admins) = read(admin, &fx.group);
+            assert_eq!((members.len(), admins.len()), (3, 3), "which one stands");
+        } else {
+            // The peer's removal is the only commit from that epoch.
             assert!(
                 read(admin, &fx.group) == read(peer, &fx.group),
                 "the two devices differ"
+            );
+            assert_eq!(roster(admin, &fx.group).len(), 2);
+            let sealed = sealed_by(admin, &fx.group, LATITUDE).await;
+            assert!(
+                reads(peer, &sealed).await && !reads(last, &sealed).await,
+                "the location is not sealed on the peer's removal",
             );
         }
     }
