@@ -57,8 +57,10 @@ check() {
   for f in "${root}"/tooling/e2e/ci/run-*.sh; do
     [[ -f "${f}" ]] || continue
     code="$(_code "${f}")"
-    { printf '%s\n' "${code}"; _sourced_code "${root}" "${code}"; } \
-      | grep -qE 'adb[^|;&]*[[:space:]]emu[[:space:]]+geo[[:space:]]+fix' || continue
+    # Not piped: a match that ends `grep -q` early SIGPIPEs a writer, and
+    # pipefail would leave the lane out of the count.
+    grep -qE 'adb[^|;&]*[[:space:]]emu[[:space:]]+geo[[:space:]]+fix' \
+      <<<"${code}"$'\n'"$(_sourced_code "${root}" "${code}")" || continue
     lanes=$(( lanes + 1 ))
     seeds+="${f##*/}"$'\n'
     gate=location_ready_after_gms_restart

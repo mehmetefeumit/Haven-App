@@ -115,11 +115,12 @@ readonly HN_CIRCLE_NAME_STEM='Qzvx CIRCLE '
 readonly HN_PETNAME_STEM='Qzvx PETNAME '
 
 # Per-lane fixed coordinates, lat,lon. B1: run-b1-fgs-publish.sh's emulator fix
-# (Dam Square, Amsterdam). B3: HAVEN_B3_GEO_* in e2e-real-gps.yml and in the
-# real-gps row of tooling/e2e/lanes.json (Rothera Research Station, Adelaide
+# (Dam Square, Amsterdam). B3: HAVEN_B3_GEO_* in the real-gps row
+# of tooling/e2e/lanes.json (Rothera Research Station, Adelaide
 # Island — a public landmark in the southern AND western hemispheres, which is
-# what makes an NMEA hemisphere letter wrong loudly). B4: e2e-ios-real-gps.yml's HAVEN_B4_GEO_* (open Southern Ocean, both
-# axes negative, the opposite quadrant from every other sentinel here). Each is
+# what makes an NMEA hemisphere letter wrong loudly). B4: HAVEN_B4_GEO_* in
+# the ios-real-gps row of the same manifest (open Southern Ocean, both axes negative, the opposite quadrant from every other
+# sentinel here). Each is
 # passed by ITS runner as `--host-decl coordinate=…`.
 readonly HN_COORD_B1='52.370216,4.895168'
 readonly HN_COORD_B3='-67.573047,-68.069783'
@@ -412,8 +413,8 @@ hn_self_test() {
   # cannot be run here, so the guard is static: no bash-4-only construct
   # anywhere in this file (its own definition line excepted).
   ran=$(( ran + 1 ))
-  if grep -vF 'HOST_NEEDLES_BASH4_ONLY_RE=' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#' \
-       | grep -qE "${HOST_NEEDLES_BASH4_ONLY_RE}"; then
+  if grep -qE "${HOST_NEEDLES_BASH4_ONLY_RE}" \
+       <<<"$(grep -vF 'HOST_NEEDLES_BASH4_ONLY_RE=' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#')"; then
     echo "SELF-TEST FAIL (bash 3.2): a bash-4-only construct is in this file (the constructs are listed at the regex definition); macOS's /bin/bash cannot run it" >&2
     fail=1
   fi

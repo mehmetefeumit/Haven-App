@@ -9,6 +9,7 @@ library;
 import 'dart:async';
 import 'dart:io' show Platform;
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:haven/src/constants/location.dart';
@@ -413,6 +414,13 @@ class GeolocatorLocationService implements LocationService {
   /// — so [resumeStream] is the only thing that can replace it.
   bool _innerFailed = false;
 
+  /// When [_inner] was created; set wherever it is.
+  late DateTime _innerListenedAt;
+
+  /// How many losses of access this service has observed, so a one-shot can
+  /// tell that one happened while it ran.
+  int _accessLosses = 0;
+
   /// The background-sharing intent [_outer] was created with, so a
   /// [resumeStream] restart asks the iOS session for the same background
   /// capability rather than the parameter default.
@@ -491,11 +499,12 @@ class GeolocatorLocationService implements LocationService {
   /// Re-establishes the platform position subscription for the current
   /// outer stream, with the settings that outer was created with.
   ///
-  /// The restart site, foregrounded by construction (it is called from the
-  /// resume handler): iOS refuses to start a background-capable location
+  /// The restart site on iOS, foregrounded by construction (it is called from
+  /// the resume handler): iOS refuses to start a background-capable location
   /// session from the background, which is what the 2026-08-20 field failure
   /// was. The one exception is a location relaunch, which
-  /// [startBackgroundLaunchSession] starts.
+  /// [startBackgroundLaunchSession] starts. On Android
+  /// [_replaceSilentRegistration] restarts it too.
   ///
   /// A no-op when the current outer has no listener, and when its
   /// subscription is still alive — the iOS background-sharing branch never
@@ -506,11 +515,39 @@ class GeolocatorLocationService implements LocationService {
   void resumeStream() {
     final outer = _outer;
     if (outer == null || outer.isClosed || !outer.hasListener) return;
+    if (_inner != null && !_innerFailed) return;
+    _replaceInner(outer);
+  }
+
+  void _replaceInner(StreamController<Position> outer) {
     final inner = _inner;
-    if (inner != null && !_innerFailed) return;
     _inner = null;
     if (inner != null) unawaited(inner.cancel());
     _listenInner(outer);
+  }
+
+  /// Replaces the map's Android registration when the platform has just served
+  /// a one-shot while that registration delivers nothing.
+  ///
+  /// Android 14+ drops all of a package's location registrations when it
+  /// handles an update's or a restart's broadcast, which can come after Haven
+  /// was opened again, and tells the client nothing. A phone lying still looks
+  /// the same, and pays one cancel-and-listen for it.
+  ///
+  /// A registration no older than one one-shot may still be waiting for its
+  /// first fix; the same bound keeps concurrent one-shots to one replacement.
+  void _replaceSilentRegistration() {
+    final outer = _outer;
+    if (_isIOS ||
+        _streamProfile is! ForegroundStreamProfile ||
+        outer == null ||
+        _inner == null ||
+        _innerFailed ||
+        clock.now().difference(_innerListenedAt) <= kOneShotLocationTimeout ||
+        hasFreshStreamFix()) {
+      return;
+    }
+    _replaceInner(outer);
   }
 
   /// The platform permission request currently in flight, if any.
@@ -652,6 +689,7 @@ class GeolocatorLocationService implements LocationService {
   /// side of on an earlier call, so gating it on the Dart cache would leave it
   /// behind exactly when the loss repeats.
   void _noteAccessLost(String note) {
+    _accessLosses++;
     unawaited(_iosSource.clearLastBestFix());
     if (_lastStreamPosition == null) return;
     _lastStreamPosition = null;
@@ -1031,10 +1069,12 @@ class GeolocatorLocationService implements LocationService {
     }
 
     // Get location with best accuracy (default)
+    final lossesBefore = _accessLosses;
     try {
       final geoPosition = await _geolocator.getCurrentPosition(
         locationSettings: _currentPositionSettings(),
       );
+      if (_accessLosses == lossesBefore) _replaceSilentRegistration();
       return _convertPosition(geoPosition);
     } on Exception catch (e) {
       // Fallback to last known position if fresh position unavailable
@@ -1208,6 +1248,7 @@ class GeolocatorLocationService implements LocationService {
   /// background-launch session, which only feeds the cache.
   void _listenInner(StreamController<Position>? outer) {
     _innerFailed = false;
+    _innerListenedAt = clock.now();
     final backgroundSharingEnabled = _streamBackgroundSharing;
     final source = _isIOS
         ? _iosSource.positions(

@@ -240,7 +240,7 @@ b6_system_death_reason() {
   local f
   for f in "$@"; do
     [[ -f "${f}" ]] || continue
-    LC_ALL=C grep -ahoE \
+    LC_ALL=C grep -ahoE -m1 \
       'WATCHDOG KILLING SYSTEM PROCESS[^"]*|DeadSystemException[^"]*' "${f}" \
       | head -1 && return 0
   done
@@ -1108,7 +1108,7 @@ STUB
   if [[ "${addr_at}" =~ ^[0-9]+$ && "${trap_at}" =~ ^[0-9]+$ ]]; then
     refuse_at="$(sed -n "$(( addr_at + 1 )),\$p" <<<"${joined}" | grep -nE '^(  exit 2|fi)$' | head -n 1)"
     [[ "${refuse_at}" =~ ^[0-9]+:\ \ exit\ 2$ ]] && (( addr_at < trap_at )) \
-      && ! sed -n "1,${addr_at}p" <<<"${joined}" | grep -qE '^(adb |bash |docker )' \
+      && ! grep -qE '^(adb |bash |docker )' <<<"$(sed -n "1,${addr_at}p" <<<"${joined}")" \
       && grep -qxF 'readonly RELAY_IP="${RELAY_ADDR% *}" RELAY_PORT="${RELAY_ADDR#* }"' <<<"${joined}" \
       && rc=0
   fi

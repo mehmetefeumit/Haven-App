@@ -9,9 +9,9 @@
 # The wrapper (`tooling/e2e/ci/scan-logs.sh`: the key-material floor AND the
 # runtime identifier scanner, delete-on-leak, fail-closed) is only a guarantee
 # where it RUNS. Until Phase 0c it ran in one lane; the other sixteen scanned
-# with the bare floor, and two uploaded files no scanner had read
-# (`e2e-ios.yml`'s proxy log and wire summary — `logs=(…)` and `path:` were two
-# hand-kept lists that had already drifted by two entries). Nothing owned the
+# with the bare floor, and two uploaded files no scanner had read (the iOS core
+# lane's proxy log and wire summary — `logs=(…)` and `path:` were two hand-kept
+# lists that had already drifted by two entries). Nothing owned the
 # question "does every capture reach the wrapper?", so the answer decayed
 # silently. This guard owns it. The runtime scanner's own contract is the
 # crate's tests; the wrapper's is its `--self-test`; the runners' gate wiring
@@ -94,7 +94,7 @@
 #       found and refuses to choose.
 #
 #   (k) THE LANE TEMPLATE STAGES (docs/CI_RESTRUCTURE_PLAN.md A.4/A.5 row 3).
-#       e2e-android-lanes.yml captures through `lane.sh drive` and uploads
+#       e2e-android.yml captures through `lane.sh drive` and uploads
 #       what `lane.sh finish` staged, so (a)-(c) and (i) cannot read it;
 #       instead its one job runs `lane.sh prepare` (which rotates the needle
 #       directory) before `lane.sh drive`, then `lane.sh finish` (the one
@@ -109,6 +109,13 @@
 #       a runner in RUNNER_PINS, whose own gate scans before it echoes. What
 #       `stage` does with each sink class is lane.sh --self-test's, through
 #       the real gate and wrapper.
+#
+#   (l) AN iOS BATCH SCANS EACH LANE (B.6). e2e-ios.yml, read as
+#       `ios-batch.sh render` writes it, uploads the directory its lanes were
+#       staged in, which (b) cannot match with a sink; instead every drive in it
+#       is followed, before the job's next drive, by a scan-logs.sh over that
+#       lane's `ios` and `drive` sinks. The steps' conditions and the upload path
+#       are render's, which refuses any other text.
 #
 #   (h) and (i) are asked by what a job STARTS or DECLARES, not by what it
 #   captures: a proxy-starting or flag-on job whose capture this guard does
@@ -216,12 +223,13 @@ declare -A RULES_ONLY_SCRIPTS=(
 readonly RUST_TEST_SINK_RE='--sink[[:space:]]+rust-test='
 readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage' 'coverage.yml:rust-builder-coverage')
 
-# Measured 2026-09-18, with the soak lane landed: 21 e2e/soak jobs +
-# rust-check's five cargo jobs + coverage's flutter job = 27 capturing jobs; the
-# floor is 80 % of that. Ten tee'd transcripts since 2026-11-28 (rust-check's
-# six cargo jobs, haven-core-suite among them, coverage's two `cargo llvm-cov`
-# runs and its two flutter runs) — one fewer is a scan that stopped, which is a
-# decision to record here rather than to absorb.
+# Every capturing job, counted by hand 2026-12-29, when the last iOS lane
+# workflow went: 26 before, less the five old iOS lanes, whose batches are among
+# the 21. Those are the six iOS batches, the three launch gates, rust-check's six cargo jobs, coverage's three and soak-core's three. Ten
+# tee'd transcripts since 2026-11-28 (rust-check's six cargo jobs,
+# haven-core-suite among them, coverage's two `cargo llvm-cov` runs and its
+# two flutter runs) — one fewer is a scan that stopped, which is a decision to
+# record here rather than to absorb.
 readonly MIN_CAPTURING_JOBS=21
 readonly MIN_TEE_CAPTURES=10
 
@@ -274,7 +282,8 @@ VIOLATIONS=0
 BROKEN=0
 violation() { printf 'FAIL: %s\n' "$*" >&2; VIOLATIONS=$((VIOLATIONS + 1)); }
 
-readonly LANE_TEMPLATE='e2e-android-lanes.yml'
+readonly LANE_TEMPLATE='e2e-android.yml'
+readonly IOS_BATCHES='e2e-ios.yml'
 readonly LANE_SH='tooling/e2e/ci/lane[.]sh'
 readonly LANE_UPLOADS=('${{ runner.temp }}/lane/out/' '${{ runner.temp }}/lane/verdict.json')
 readonly STANDARD_IF="\${{ !cancelled() && steps.checkout.outcome == 'success' }}"
@@ -726,6 +735,24 @@ lane_step() {
 # fn_body <file> <function> → the function's lines, comments dropped.
 fn_body() { sed -n "/^$2() {/,/^}/p" "$1" | grep -vE '^[[:space:]]*#' || true; }
 
+# copy_workflows <from> <to> — every workflow GitHub would run, by either name.
+copy_workflows() {
+  local f
+  for f in "$1"/*.yml "$1"/*.yaml; do [[ ! -e "${f}" ]] || cp "${f}" "$2/"; done
+}
+
+check_ios_batches() { # check_ios_batches <workflow-dir>
+  local job n
+  while read -r job n; do
+    violation "(l) ${IOS_BATCHES}:${job}: ${n} of its drives are not followed by a scan-logs.sh over the lane's own \`ios\` and \`drive\` sinks before the next one, so what they staged is uploaded unscanned (or the job drives nothing at all)."
+  done < <(emit_records "$1/${IOS_BATCHES}" | awk -F'\t' '
+    !($2 in owed) { owed[$2] = drives[$2] = bad[$2] = 0 }
+    $5 != "cmd" { next }
+    $6 ~ /tooling[/]e2e[/]ci[/]run-[a-z0-9-]+[.]sh/ { bad[$2] += owed[$2]; owed[$2] = 1; drives[$2]++ }
+    $6 ~ /scan-logs[.]sh .*--sink ios=.*--sink drive=/ { owed[$2] = 0 }
+    END { for (j in owed) if (bad[j] + owed[j] || !drives[j]) print j, bad[j] + owed[j] }')
+}
+
 check_lane_template() { # check_lane_template <workflow-dir> <harness-dir>
   local wf="$1" harness="$2" records jobs job recs verb n p s last u ok
   local -A at=()
@@ -879,7 +906,12 @@ check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <
     fi
   done <<<"${jobs}"
 
-  [[ ! -f "${wf}/${LANE_TEMPLATE}" ]] || check_lane_template "${wf}" "${harness}"
+  if [[ -f "${wf}/${LANE_TEMPLATE}" ]]; then
+    check_lane_template "${wf}" "${harness}"
+  else
+    broken "(k) ${LANE_TEMPLATE} does not exist, so no Android lane was checked. If it was renamed, rename LANE_TEMPLATE with it."
+  fi
+  [[ ! -f "${wf}/${IOS_BATCHES}" ]] || check_ios_batches "${wf}"
 
   for base in "${!NO_CAPTURE_WORKFLOWS[@]}"; do
     [[ -f "${wf}/${base}" ]] || violation "NO_CAPTURE_WORKFLOWS names ${base}, which does not exist under ${wf#"${REPO_ROOT}"/}. A record of a workflow that is gone is a record nobody can re-derive; delete the entry."
@@ -1055,7 +1087,7 @@ YAML
 }
 
 write_ios_lane() { # write_ios_lane <wf-dir> — a retry-command lane rotating through the script, joining a scalar sink
-  cat > "$1/e2e-ios.yml" <<'YAML'
+  cat > "$1/e2e-mac-lane.yml" <<'YAML'
 name: ios
 on:
   workflow_call:
@@ -1229,7 +1261,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=79
+  local -r SELF_TEST_CASES=86
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1245,7 +1277,7 @@ self_test() {
     printf '#!/usr/bin/env bash\nbash tooling/e2e/ci/scan-logs.sh --rules-only --sink "diag=${OUT}/k.body.log"\n' \
       > "$1/scripts/file_soak_issue.sh"
     printf '#!/usr/bin/env bash\n# a comment naming --rules-only is not a site\ntrue\n' > "$1/scripts/other.sh"
-    write_lane "$1/wf" 'e2e-android.yml' 'e2e_android'
+    write_lane "$1/wf" 'e2e-lane.yml' 'e2e_android'
     write_ios_lane "$1/wf"
     write_transcript_lane "$1/wf" 'rust-check.yml'
     write_plain_workflow "$1/wf" 'flutter-check.yml'
@@ -1283,10 +1315,10 @@ self_test() {
   _expect "the base tree is silent about no-capture flutter-check.yml and the self-test-only guards workflow" "${b}" 0 "1 gated runner(s)"
 
   # (a)
-  local d="${tmp}/a1"; mut "${b}" "${d}" 'wf/e2e-android.yml' \
+  local d="${tmp}/a1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' \
     's|run-good.sh|run-other.sh|; /scan-logs.sh/d; /--manifest/d; /--sink/d; /--report/d; /summary=/d; /relays=/d; /rc=0/d; /exit "\$\{rc\}"/d; /if \[\[ -f/d'
   _expect "(a) a capturing job with neither the wrapper nor a gated runner fails" "${d}" 1 "never invokes tooling/e2e/ci/scan-logs.sh"
-  d="${tmp}/a2"; mut "${b}" "${d}" 'wf/e2e-android.yml' \
+  d="${tmp}/a2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' \
     's|run-good.sh|run-plain.sh|; /scan-logs.sh/d; /--manifest/d; /--sink/d; /--report/d; /summary=/d; /relays=/d; /rc=0/d; /exit "\$\{rc\}"/d; /if \[\[ -f/d'
   write_runner "${d}/harness" 'run-plain.sh' unsourced
   _expect "(a) an ungated runner does not count as the wrapper" "${d}" 1 "does not source logscan-gate.sh"
@@ -1294,14 +1326,14 @@ self_test() {
   _expect "(a) a listed runner without its wiring-pin fixture fails" "${d}" 1 "no longer carries its wiring-pin fixture"
   d="${tmp}/a4"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_runner "${d}/harness" 'run-good.sh' uncalled
   _expect "(a) a runner that sources the gate but never calls it fails" "${d}" 1 "never calls logscan_gate"
-  d="${tmp}/a5"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)bash tooling/e2e/ci/scan-logs.sh|\1# bash tooling/e2e/ci/scan-logs.sh|; s|run-good.sh|run-other.sh|'
+  d="${tmp}/a5"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)bash tooling/e2e/ci/scan-logs.sh|\1# bash tooling/e2e/ci/scan-logs.sh|; s|run-good.sh|run-other.sh|'
   _expect "(a) a commented-out wrapper call is not a wrapper call" "${d}" 1 "never invokes tooling/e2e/ci/scan-logs.sh"
   d="${tmp}/a6"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_runner "${d}/harness" 'run-good.sh' unsourced
   _expect "(a) a listed runner that no longer sources the gate is a stale entry" "${d}" 1 "no longer sources logscan-gate.sh"
   d="${tmp}/a7"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_runner "${d}/harness" 'run-extra.sh'
   _expect "(a) a runner that sources the gate but is not listed fails" "${d}" 1 "is not in RUNNER_PINS"
   d="${tmp}/a8"; rm -rf "${d}"; cp -r "${b}" "${d}"; rm "${d}/harness/run-good.sh"
-  sed -i 's|run-good.sh|run-other.sh|' "${d}/wf/e2e-android.yml" "${d}/wf/e2e-ios.yml" "${d}/wf/repo-guards.yml"
+  sed -i 's|run-good.sh|run-other.sh|' "${d}/wf/e2e-lane.yml" "${d}/wf/e2e-mac-lane.yml" "${d}/wf/repo-guards.yml"
   _expect "(a) a pin for a runner that is gone is stale" "${d}" 1 "which does not exist"
   d="${tmp}/a9"; mut "${b}" "${d}" 'wf/repo-guards.yml' 's|run-good.sh --self-test|run-good.sh x.dart|'
   _expect "(a) a runner invocation that is not a --self-test IS a capture (a fourth capturing job appears, wired by its gated runner)" "${d}" 0 "4 capturing job(s)"
@@ -1322,7 +1354,7 @@ self_test() {
       echo '  exit 0'
       echo 'fi'
     } > "$1/harness/run-wrap.sh"
-    sed -i 's|run-good.sh x.dart|run-wrap.sh x.dart|' "$1/wf/e2e-android.yml"
+    sed -i 's|run-good.sh x.dart|run-wrap.sh x.dart|' "$1/wf/e2e-lane.yml"
   }
   RUNNER_PINS['run-wrap.sh']="${FAKE_PIN}"
   d="${tmp}/b-wrap"; _wrap_tree "${d}" run-good.sh
@@ -1331,16 +1363,16 @@ self_test() {
   write_runner "${d}/harness" run-plain.sh unsourced
   _expect "(b) a wrapped runner that does not source the gate credits nothing" "${d}" 1 "names /tmp/adb-logcat.log"
   unset 'RUNNER_PINS[run-wrap.sh]'
-  d="${tmp}/a10"; mut "${b}" "${d}" 'wf/e2e-ios.yml' 's|bash tooling/e2e/ci/run-good.sh|bash tooling/e2e/ci/run-other.sh|'
+  d="${tmp}/a10"; mut "${b}" "${d}" 'wf/e2e-mac-lane.yml' 's|bash tooling/e2e/ci/run-good.sh|bash tooling/e2e/ci/run-other.sh|'
   _expect "(a) \`test -f …/run-x.sh\` is not an invocation (the iOS lane still has its wrapper step, so it passes)" "${d}" 0
 
   # (b)
-  d="${tmp}/b1"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|--sink diag=/tmp/diag.log|--sink diag=/tmp/other.log|'
+  d="${tmp}/b1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|--sink diag=/tmp/diag.log|--sink diag=/tmp/other.log|'
   _expect "(b) an uploaded .log no --sink names fails" "${d}" 1 "names /tmp/diag.log, which no --sink"
-  d="${tmp}/b2"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|/tmp/adb-logcat.log|/tmp/logcat-other.log|'
+  d="${tmp}/b2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|/tmp/adb-logcat.log|/tmp/logcat-other.log|'
   _expect "(b) an uploaded .log the gated runner does not hand to the gate fails" "${d}" 1 "names /tmp/logcat-other.log"
   _expect "(b) an array-expanded --sink credits its members, a wildcard upload is skipped, an allowlisted egress log passes (base)" "${b}" 0
-  d="${tmp}/b3"; mut "${b}" "${d}" 'wf/e2e-android.yml' \
+  d="${tmp}/b3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' \
     's|^(\s+)- name: Scan captured logs for secrets before upload|\1- name: Scan captured logs for secrets AFTER upload|'
   swap_scan_below_upload() { # swap the scan and upload blocks' order
     local f="$1"
@@ -1354,25 +1386,25 @@ self_test() {
       { print }
     ' "${f}" > "${f}.new" && mv "${f}.new" "${f}"
   }
-  swap_scan_below_upload "${d}/wf/e2e-android.yml"
+  swap_scan_below_upload "${d}/wf/e2e-lane.yml"
   _expect "(b) a --sink that comes AFTER the upload does not count" "${d}" 1 "which no --sink of scan-logs.sh earlier"
   _expect "(b) a scalar-joined --sink credits the assigning lines (iOS lane, base)" "${b}" 0
-  d="${tmp}/b4"; mut "${b}" "${d}" 'wf/e2e-ios.yml' '/^\s+relays=\/tmp\/relay.log$/d; s|relays="\$\{relays\},\$\{f\}"|relays="${relays:-}${relays:+,}${f}"|'
+  d="${tmp}/b4"; mut "${b}" "${d}" 'wf/e2e-mac-lane.yml' '/^\s+relays=\/tmp\/relay.log$/d; s|relays="\$\{relays\},\$\{f\}"|relays="${relays:-}${relays:+,}${f}"|'
   _expect "(b) a scalar-joined --sink does not credit a path no assigning line names" "${d}" 1 "names /tmp/relay.log"
-  d="${tmp}/b5"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|summary=\(--sink diag=/tmp/wire-summary.log\)|summary=(--sink diag=/tmp/wire-digest.log)|'
+  d="${tmp}/b5"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|summary=\(--sink diag=/tmp/wire-summary.log\)|summary=(--sink diag=/tmp/wire-digest.log)|'
   _expect "(b) an optional-sink array names the wrong file: the uploaded one is unscanned" "${d}" 1 "names /tmp/wire-summary.log"
 
   # (c)
-  d="${tmp}/c1"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)docker logs strfry > /tmp/strfry.log.*|\1cat /tmp/strfry.log\n&|'
+  d="${tmp}/c1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)docker logs strfry > /tmp/strfry.log.*|\1cat /tmp/strfry.log\n&|'
   _expect "(c) a read after the first gate (the runner) passes" "${d}" 0
-  d="${tmp}/c2"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: tail -n 20 /tmp/adb-logcat.log \|\| true\n\1- name: Drive|'
+  d="${tmp}/c2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: tail -n 20 /tmp/adb-logcat.log \|\| true\n\1- name: Drive|'
   _expect "(c) a tail of a captured log before the first gate fails" "${d}" 1 "reads a captured log into the job log"
-  d="${tmp}/c3"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: grep -c ready /tmp/adb-logcat.log \| tail -n 1 \|\| true\n\1- name: Drive|'
+  d="${tmp}/c3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: grep -c ready /tmp/adb-logcat.log \| tail -n 1 \|\| true\n\1- name: Drive|'
   _expect "(c) a tail reading a pipe, not a file, passes" "${d}" 0
   _expect "(c) tail -c redirected INTO a .log passes (iOS export, base)" "${b}" 0
-  d="${tmp}/c4"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: head -n 5 /tmp/adb-logcat.log > /tmp/peek.txt\n\1- name: Drive|'
+  d="${tmp}/c4"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: head -n 5 /tmp/adb-logcat.log > /tmp/peek.txt\n\1- name: Drive|'
   _expect "(c) a head of a captured log before the gate fails even when redirected" "${d}" 1 "reads a captured log"
-  d="${tmp}/c5"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: if cat /tmp/adb-logcat.log; then echo ok; fi\n\1- name: Drive|'
+  d="${tmp}/c5"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)- name: Drive|\1- name: Peek\n\1  run: if cat /tmp/adb-logcat.log; then echo ok; fi\n\1- name: Drive|'
   _expect "(c) a cat behind an \`if\` is still a read" "${d}" 1 "reads a captured log"
 
   # (d)
@@ -1382,11 +1414,11 @@ self_test() {
   _expect "(d) set -x in a comment passes" "${d}" 0
 
   # (e)
-  d="${tmp}/e1"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)/tmp/diag.log$|\1/tmp/diag.log\n\1/tmp/sim.logarchive|'
+  d="${tmp}/e1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)/tmp/diag.log$|\1/tmp/diag.log\n\1/tmp/sim.logarchive|'
   _expect "(e) a .logarchive upload fails" "${d}" 1 ".logarchive"
-  d="${tmp}/e2"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)/tmp/diag.log$|\1/tmp/diag.log\n\1/tmp/DIAG.txt|'
+  d="${tmp}/e2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)/tmp/diag.log$|\1/tmp/diag.log\n\1/tmp/DIAG.txt|'
   _expect "(e) a .txt upload fails" "${d}" 1 "leaves the runner unscanned"
-  d="${tmp}/e3"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^(\s+)/tmp/diag.log$|\1/tmp/diag.log\n\1/tmp/haven-egress/egress-summary.txt|'
+  d="${tmp}/e3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^(\s+)/tmp/diag.log$|\1/tmp/diag.log\n\1/tmp/haven-egress/egress-summary.txt|'
   _expect "(e) the allowlisted egress summary passes" "${d}" 0
 
   # (f)
@@ -1407,7 +1439,7 @@ self_test() {
   _expect "floor: fewer capturing jobs than pinned is BROKEN" "${b}" 2 "capturing job(s) found" 4 1
 
   # (g)
-  d="${tmp}/g1"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|--manifest-dir /tmp/haven-soak/needles|--rules-only|'
+  d="${tmp}/g1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|--manifest-dir /tmp/haven-soak/needles|--rules-only|'
   _expect "(g) --rules-only in a lane fails" "${d}" 1 "--rules-only appears"
   _expect "(g) --rules-only in rust-check.yml passes (base)" "${b}" 0
   d="${tmp}/g2"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_runner "${d}/harness" 'run-good.sh' rules
@@ -1415,7 +1447,7 @@ self_test() {
   # The `rust-test` sink class carries the cargo exemption, so it is confined to
   # the workflow that scans cargo transcripts. The base names it in
   # rust-check.yml, which is the passing half of this pair.
-  d="${tmp}/g3"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|--sink diag=/tmp/diag.log|--sink rust-test=/tmp/diag.log|'
+  d="${tmp}/g3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|--sink diag=/tmp/diag.log|--sink rust-test=/tmp/diag.log|'
   _expect "(g) a rust-test sink in a lane fails" "${d}" 1 "outside rust-check.yml"
   d="${tmp}/g4"; rm -rf "${d}"; cp -r "${b}" "${d}"; sed -i 's|--sink drive=/tmp/flutter-drive.log|--sink rust-test=/tmp/flutter-drive.log|' "${d}/harness/run-good.sh"
   _expect "(g) a rust-test sink in a lane runner fails" "${d}" 1 "appears in a lane runner"
@@ -1432,43 +1464,43 @@ self_test() {
 
   # (j) The base passes because both lanes hand over the DIRECTORY; putting the
   # pattern back is the regression this rule exists for.
-  d="${tmp}/j1"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's#--manifest-dir /tmp/haven-soak/needles#--manifest /tmp/haven-soak/needles/*.needles.json#'
+  d="${tmp}/j1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's#--manifest-dir /tmp/haven-soak/needles#--manifest /tmp/haven-soak/needles/*.needles.json#'
   _expect "(j) a --manifest glob in a lane fails" "${d}" 1 "still holding a glob character"
-  d="${tmp}/j2"; mut "${b}" "${d}" 'wf/e2e-android.yml' \
+  d="${tmp}/j2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' \
     's#^(\s+)\{ echo diag; \} > /tmp/diag\.log 2>&1$#\1dart tooling/e2e/ci/check-wire-canaries.dart --manifest /tmp/haven-soak/needles/*.canaries.json || true\n&#'
   _expect "(j) a glob on another tool's --manifest is not this rule's business" "${d}" 0
 
   # (h)
-  d="${tmp}/h1"; mut "${b}" "${d}" 'wf/e2e-android.yml' '/check-proxy-sidecar-summary.sh/d; /Proxy declaration channel stayed healthy/d'
+  d="${tmp}/h1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '/check-proxy-sidecar-summary.sh/d; /Proxy declaration channel stayed healthy/d'
   _expect "(h) a proxy lane without the sidecar summary fails" "${d}" 1 "never runs tooling/e2e/ci/check-proxy-sidecar-summary.sh"
-  d="${tmp}/h2"; mut "${b}" "${d}" 'wf/e2e-android.yml' '/Discard needle manifests/,$d'
+  d="${tmp}/h2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '/Discard needle manifests/,$d'
   _expect "(h) a proxy lane without the discard step fails" "${d}" 1 "no final \`if: always()\` step"
-  d="${tmp}/h3"; mut "${b}" "${d}" 'wf/e2e-android.yml' '/- name: Discard needle manifests/{n;s|if: always\(\)|if: success()|}'
+  d="${tmp}/h3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '/- name: Discard needle manifests/{n;s|if: always\(\)|if: success()|}'
   _expect "(h) a discard that is not always() fails" "${d}" 1 "no final \`if: always()\` step"
-  d="${tmp}/h4"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|\*\.canaries\.json$||'
+  d="${tmp}/h4"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|\*\.canaries\.json$||'
   _expect "(h) a discard missing one of the three shapes fails" "${d}" 1 "no final \`if: always()\` step"
   d="${tmp}/h5"; rm -rf "${d}"; cp -r "${b}" "${d}"
   awk '/- name: Discard needle manifests/ { d = 1 } d && n < 3 { disc = disc $0 "\n"; n++; next } /- name: Upload failure artifacts/ { printf "%s", disc } { print }' \
-    "${b}/wf/e2e-android.yml" > "${d}/wf/e2e-android.yml"
+    "${b}/wf/e2e-lane.yml" > "${d}/wf/e2e-lane.yml"
   _expect "(h) a discard BEFORE the upload fails" "${d}" 1 "after every upload-artifact step"
-  d="${tmp}/h6"; mut "${b}" "${d}" 'wf/e2e-android.yml' '/HAVEN_LOGSCAN_PROFILE: proxy/d'
+  d="${tmp}/h6"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '/HAVEN_LOGSCAN_PROFILE: proxy/d'
   _expect "(h) a proxy lane without HAVEN_LOGSCAN_PROFILE at job level fails" "${d}" 1 "does not declare HAVEN_LOGSCAN_PROFILE: proxy"
-  d="${tmp}/h7"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|HAVEN_LOGSCAN_PROFILE: proxy|HAVEN_LOGSCAN_PROFILE: host|'
+  d="${tmp}/h7"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|HAVEN_LOGSCAN_PROFILE: proxy|HAVEN_LOGSCAN_PROFILE: host|'
   _expect "(h) a proxy lane declaring the host profile fails" "${d}" 1 "does not declare HAVEN_LOGSCAN_PROFILE: proxy at job level (it declares host)"
   d="${tmp}/h8"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_proxy_only_lane "${d}/wf"
   _expect "(h) a proxy-starting job with no recognised capture still needs its discard" "${d}" 1 "e2e-proxy-only.yml:proxy_only: this job starts the recording proxy"
 
   # (i)
-  d="${tmp}/i1"; mut "${b}" "${d}" 'wf/e2e-android.yml' '/Build the runtime log scanner/,+1d'
+  d="${tmp}/i1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '/Build the runtime log scanner/,+1d'
   _expect "(i) a HAVEN_LOGSCAN lane without the scanner build fails" "${d}" 1 "builds the scanner"
-  d="${tmp}/i2"; mut "${b}" "${d}" 'wf/e2e-android.yml' '/mkdir -m 0700 -p \/tmp\/haven-soak\/needles/d'
+  d="${tmp}/i2"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '/mkdir -m 0700 -p \/tmp\/haven-soak\/needles/d'
   _expect "(i) a HAVEN_LOGSCAN lane without the mkdir half of the rotation fails" "${d}" 1 "needle directory is not rotated"
-  d="${tmp}/i3"; mut "${b}" "${d}" 'wf/e2e-android.yml' '0,/rm -f \/tmp\/haven-soak\/needles/{s|/tmp/haven-soak/needles/\*.needles.json ||}'
+  d="${tmp}/i3"; mut "${b}" "${d}" 'wf/e2e-lane.yml' '0,/rm -f \/tmp\/haven-soak\/needles/{s|/tmp/haven-soak/needles/\*.needles.json ||}'
   _expect "(i) a rotation missing one rm -f shape fails" "${d}" 1 "needle directory is not rotated"
   _expect "(i) rotate-needle-dir.sh inside a retry command counts (iOS lane, base)" "${b}" 0
-  d="${tmp}/i4"; mut "${b}" "${d}" 'wf/e2e-ios.yml' '/rotate-needle-dir.sh/d'
+  d="${tmp}/i4"; mut "${b}" "${d}" 'wf/e2e-mac-lane.yml' '/rotate-needle-dir.sh/d'
   _expect "(i) the iOS lane without either rotation shape fails" "${d}" 1 "needle directory is not rotated"
-  d="${tmp}/i5"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|HAVEN_LOGSCAN: "true"|HAVEN_LOGSCAN: "false"|; /Build the runtime log scanner/,+1d'
+  d="${tmp}/i5"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|HAVEN_LOGSCAN: "true"|HAVEN_LOGSCAN: "false"|; /Build the runtime log scanner/,+1d'
   _expect "(i) is asked only of a lane with the flag on (the proxy rules still hold)" "${d}" 0
 
   # (k) — the base tree's lane template passes; each clause, broken alone.
@@ -1497,13 +1529,40 @@ self_test() {
   _expect "(k) a drive env that does not turn the scan on fails" "${d}" 1 "HAVEN_LOGSCAN=true"
   d="${tmp}/k10"; mut "${b}" "${d}" 'harness/lane.sh' 's|^  stage "|  copy_logs "|'
   _expect "(k) a finish that does not stage fails" "${d}" 1 "does not call stage"
+  d="${tmp}/k11"; rm -rf "${d}"; cp -r "${b}" "${d}"; mv "${d}/${lt}" "${d}/wf/e2e-renamed.yml"
+  _expect "(k) a lane template that is gone or renamed is BROKEN, never clean" "${d}" 2 "no Android lane was checked"
+
+  # (l) — a batch of two lanes, and each way one goes unscanned.
+  local ib="wf/${IOS_BATCHES}"
+  d="${tmp}/l0"; rm -rf "${d}"; cp -r "${b}" "${d}"
+  { printf 'name: b\non:\n  workflow_call:\njobs:\n  batch-x:\n    runs-on: xcode-27\n    steps:\n'
+    for f in one two; do
+      printf '      - name: Lane %s\n        uses: nick-fields/retry@0\n        with:\n          command: bash tooling/e2e/ci/run-ios-sim-scenario.sh %s u\n' "${f}" "${f}"
+      printf '      - name: Scan %s\n        run: |\n          bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles --sink ios=/s/u.log --sink drive=/s/%s.log\n' "${f}" "${f}"
+    done; } > "${d}/${ib}"
+  _expect "(l) a batch that scans each lane before the next passes" "${d}" 0
+  local l0="${d}"
+  d="${tmp}/l1"; mut "${l0}" "${d}" "${ib}" '/scan-logs.sh .*one[.]log/s|bash.*|true|'
+  _expect "(l) a lane whose scan is gone fails, though the next one scans" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l2"; mut "${l0}" "${d}" "${ib}" 's|--sink ios=[^ ]+ (.*two[.]log)|\1|'
+  _expect "(l) a scan that leaves out the simulator's log fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l4"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh one|run-b7-ios-auth-tier.sh|; /scan-logs.sh .*one[.]log/s|bash.*|true|'
+  _expect "(l) a lane of a runner of its own fails as well without its scan" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 1 of"
+  d="${tmp}/l3"; mut "${l0}" "${d}" "${ib}" 's|run-ios-sim-scenario.sh|drive-ios.sh|'
+  _expect "(l) a batch with no drive this guard can see fails" "${d}" 1 "(l) ${IOS_BATCHES}:batch-x: 0 of"
+
+  # What main judges is a copy: a workflow the copy loses is one nobody read.
+  d="${tmp}/c1"; rm -rf "${d}"; cp -r "${b}" "${d}"; mkdir "${d}/given"; mv "${d}"/wf/* "${d}/given/"
+  printf 'name: z\non: push\njobs:\n  z:\n    runs-on: ubuntu-latest\n    steps:\n      - name: T\n        run: flutter test 2>&1 | tee /tmp/z.log\n' > "${d}/given/e2e-zz.yaml"
+  copy_workflows "${d}/given" "${d}/wf"
+  _expect "an unscanned capture in a .yaml workflow survives the copy and fails" "${d}" 1 "e2e-zz.yaml"
 
   # no-capture record, extractor cross-check
   d="${tmp}/n1"; mut "${b}" "${d}" 'wf/flutter-check.yml' 's|^(\s+)run: flutter analyze.*|\1run: flutter test 2>\&1 \| tee "${RUNNER_TEMP}/t.log"|'
   _expect "a NO_CAPTURE workflow that starts capturing is a stale record" "${d}" 1 "records this workflow as capturing nothing"
   d="${tmp}/n2"; rm -rf "${d}"; cp -r "${b}" "${d}"; rm "${d}/wf/flutter-check.yml"
   _expect "a NO_CAPTURE entry for a workflow that is gone is stale" "${d}" 1 "which does not exist"
-  d="${tmp}/x1"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|^jobs:|jobz:|'
+  d="${tmp}/x1"; mut "${b}" "${d}" 'wf/e2e-lane.yml' 's|^jobs:|jobz:|'
   _expect "a workflow the extractor cannot attribute is BROKEN, never clean" "${d}" 2 "stopped parsing"
 
   if (( cases != SELF_TEST_CASES )); then
@@ -1533,7 +1592,16 @@ main() {
     exit 2
   }
   log "checking that every captured log reaches the log-privacy wrapper (${wf#"${REPO_ROOT}"/}, ${harness#"${REPO_ROOT}"/})"
-  check_tree "${wf}" "${harness}" "${MIN_CAPTURING_JOBS}" "${MIN_TEE_CAPTURES}" "${REPO_ROOT}/scripts/ci"
+  # The iOS batches rendered, each a job of its own: their lanes' drives, scans
+  # and stops are then the text (a)-(i) read. The Android template stays as it
+  # is written, for (k). Not `local`: the EXIT trap outlives this function.
+  # shellcheck source=scripts/ci/lib/lane_render.sh
+  source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
+  RENDERED="$(mktemp -d)"
+  trap 'rm -rf "${RENDERED:?}"' EXIT
+  copy_workflows "${wf}" "${RENDERED}"
+  lane_render_ios "${REPO_ROOT}" "${RENDERED}" || exit 2
+  check_tree "${RENDERED}" "${harness}" "${MIN_CAPTURING_JOBS}" "${MIN_TEE_CAPTURES}" "${REPO_ROOT}/scripts/ci"
   if (( BROKEN > 0 )); then
     echo >&2
     echo "This guard could not see the repository the way it expects to. That is not" >&2

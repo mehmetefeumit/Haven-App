@@ -57,10 +57,10 @@ jobs:
     # passes no define (scripts/ci/check_live_sync_define_declared.sh).
     runs-on: xcode-27
     # The job cap clears every step cap it can run plus the uncapped work:
-    #   scanner 10 + app 34 + native pins 1 + UI tests 15 + load check 5
-    #   + SDK check 5 + SQLCipher probe 5 + package 5 + boot 15 + drive 193
-    #   + egress release 5 + cancel cause 1 + verdict 5 + XCTest build 35
-    #   + XCTest run 10 + XCTest report 5 + scan 5 = 354 + uncapped 5.4
+    #   scanner 10 + app 34 + native pins 1 + UI tests 15 + load check 3
+    #   + SDK check 1 + SQLCipher probe 5 + package 5 + boot 15 + XCTest build 35
+    #   + checkpoint 6 + drive 193 + egress release 5 + cancel cause 1
+    #   + verdict 5 + XCTest run 10 + XCTest report 5 + scan 5 = 354 + uncapped 5.4
     #   = 359.4 -> 360,
     #   GitHub's limit for a job on a hosted runner, so a further leg needs a
     #   job of its own.
@@ -139,7 +139,10 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
             -clonedSourcePackagesDirPath "${PWD}/../build/ios/SourcePackages" \
             SYMROOT="${PWD}/../build/ios" build)
-          app="${PWD}/build/ios/Release-iphonesimulator/Runner.app"
+          # A copy no later build writes to: what is checked and packaged below
+          # is what the legs launch.
+          app="${RUNNER_TEMP}/candidate/Runner.app"
+          ditto build/ios/Release-iphonesimulator/Runner.app "${app}"
           test -x "${app}/Runner"
           echo "CANDIDATE_APP=${app}" >> "${GITHUB_ENV}"
 
@@ -169,13 +172,13 @@ jobs:
 
       # The load failures a simulator start would also show, named before it.
       - name: Check the candidate can load
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: bash scripts/ci/check_ios_app_loadable.sh "${CANDIDATE_APP}"
 
       # The gate launches what TestFlight receives: the same iOS SDK floor,
       # read from the simulator build's own Info.plist.
       - name: Check the candidate's iOS SDK
-        timeout-minutes: 5
+        timeout-minutes: 1
         run: bash scripts/ci/check_ios_app_sdk.sh --simulator "${CANDIDATE_APP}"
 
       # Security Rule 15: this build becomes a public release asset.
@@ -205,6 +208,54 @@ jobs:
         timeout-minutes: 15
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
+      # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
+      # engine and the privacy blur as UIKit wires them, which only a run on a
+      # simulator shows. Built before the legs, because a simulator that has just
+      # booted takes this 3-core host 11 to 20 minutes to settle, and a launch
+      # on the busy host can take so long that XCTest gives up on it
+      # (docs/LAUNCH_GATE.md "The host settles first"). In the scheme's Debug
+      # test configuration and derived data of its own; the legs launch the
+      # copy made above, which it cannot touch.
+      # ARCHS=arm64, as for the candidate: Flutter's podhelper turns
+      # ONLY_ACTIVE_ARCH off for every pod in Debug, so cargokit would compile
+      # the Rust core a second time, for an x86_64 slice this arm64 simulator
+      # never runs. That second compile held the
+      # old build-and-test step at 1485-1869 s and took it past 35 minutes in
+      # run 47470531003, while the candidate's one-arch Rust phase took
+      # 536-703 s. 35 min keeps the E2E lanes' cold two-arch debug build bound
+      # (worst 1649 s with a simulator resident, run 41492770461) for one
+      # arch. Nothing is printed here: the report step below prints this
+      # transcript, filtered and scanned, also when this step was killed.
+      - name: Build the app's XCTest bundle
+        id: runner-tests-build
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
+        timeout-minutes: 35
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/runner-tests-out"
+          chmod 0700 "${RUNNER_TEMP}/runner-tests-out"
+          (cd haven/ios && xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner \
+            -destination "id=${UDID}" -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO) \
+            >"${RUNNER_TEMP}/runner-tests-out/build.out" 2>&1
+
+      # The simulator can die during the build above, before any app has run on
+      # it (job 162649235472). The checkpoint the other iOS lanes make between
+      # their build and their install boots it again, once, and says so. After
+      # the legs began, a dead simulator is the runner's to judge. The cap is
+      # ios-sim-lib.sh's SIM_CKPT_PRICE_SECS (300 s) and its state read.
+      - name: Boot the simulator again if it died
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          source tooling/e2e/ci/ios-sim-lib.sh
+          ios_sim_checkpoint "${UDID}"
+
       # One attempt is five xcodebuild runs (fresh, and two for each of the
       # upgrade and baseline legs) of at most 900 s each, their kill grace and
       # crash-report settle, a failed run's sample and log read (25 s and a 2 s
@@ -218,8 +269,11 @@ jobs:
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
       # a notice; the Verdict step decides from the runner's recorded verdict.
+      # Under its own if: a failed XCTest build must not keep the candidate
+      # from being launched.
       - name: Launch the candidate offline
         id: drive
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
         timeout-minutes: 193
         continue-on-error: true
         env:
@@ -267,35 +321,6 @@ jobs:
             5) echo "No iOS predecessor build to upgrade from; the fresh and relaunch legs passed." ;;
             *) echo "::error::iOS launch gate failed with rc ${rc} (1 product, 2 misuse, a malformed yanked list or a yanked baseline, 3 infrastructure, 4 upgrade source failed; the drive step's verdict line says why)"; exit 1 ;;
           esac
-
-      # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
-      # engine and the privacy blur as UIKit wires them, which only a run on a
-      # simulator shows. Built after the legs, in the scheme's Debug test
-      # configuration and derived data of its own, so it cannot touch the
-      # Release-native app they launched. ARCHS=arm64, as for the candidate:
-      # Flutter's podhelper turns ONLY_ACTIVE_ARCH off for every pod in Debug,
-      # so cargokit would compile the Rust core a second time, for an x86_64
-      # slice this arm64 simulator never runs. That second compile held the
-      # old build-and-test step at 1485-1869 s and took it past 35 minutes in
-      # run 47470531003, while the candidate's one-arch Rust phase took
-      # 536-703 s. 35 min keeps e2e-ios.yml's cold two-arch debug build bound
-      # (worst 1649 s with a simulator resident, run 41492770461) for one
-      # arch. Nothing is printed here: the report step below prints this
-      # transcript, filtered and scanned, also when this step was killed.
-      - name: Build the app's XCTest bundle
-        id: runner-tests-build
-        if: ${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}
-        timeout-minutes: 35
-        env:
-          UDID: ${{ steps.sim.outputs.udid }}
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/runner-tests-out"
-          chmod 0700 "${RUNNER_TEMP}/runner-tests-out"
-          (cd haven/ios && xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner \
-            -destination "id=${UDID}" -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO) \
-            >"${RUNNER_TEMP}/runner-tests-out/build.out" 2>&1
 
       # The legs' install and Keychain identity are removed first, so the test
       # host starts as a fresh install that no identity exists for. 10 min: a

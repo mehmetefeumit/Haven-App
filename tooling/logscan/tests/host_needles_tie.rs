@@ -194,24 +194,30 @@ fn the_canary_constants_are_wire_canaries_verbatim() {
     assert_eq!(constants["PETNAME_STEM"], format!("{stem}{petname}"));
 }
 
+fn lane_manifest() -> serde_json::Value {
+    serde_json::from_str(&read("tooling/e2e/lanes.json")).expect("lanes.json parses")
+}
+
+/// The Android lanes: the rows of `tooling/e2e/lanes.json`.
+fn manifest_lanes() -> Vec<serde_json::Value> {
+    lane_manifest()["lanes"].as_array().expect("lanes").clone()
+}
+
+/// The iOS lanes: the rows of the manifest's `ios_batches`.
+fn manifest_ios_lanes() -> Vec<serde_json::Value> {
+    lane_manifest()["ios_batches"]
+        .as_array()
+        .expect("ios_batches")
+        .iter()
+        .flat_map(|batch| batch["lanes"].as_array().expect("lanes").clone())
+        .collect()
+}
+
 #[test]
 fn every_lane_coordinate_is_the_lane_s_own_value() {
     let constants = library_constants();
-    let b3 = read(".github/workflows/e2e-real-gps.yml");
-    assert_eq!(
-        constants["COORD_B3"],
-        format!(
-            "{},{}",
-            between(&b3, "HAVEN_B3_GEO_LAT: \"", "\""),
-            between(&b3, "HAVEN_B3_GEO_LON: \"", "\"")
-        )
-    );
-    // The same lane as a manifest row, which outlives that workflow.
-    let manifest: serde_json::Value =
-        serde_json::from_str(&read("tooling/e2e/lanes.json")).expect("lanes.json parses");
-    let env = manifest["lanes"]
-        .as_array()
-        .expect("lanes")
+    let lanes = manifest_lanes();
+    let env = lanes
         .iter()
         .find(|lane| lane["id"] == "real-gps")
         .map(|lane| &lane["env"])
@@ -224,17 +230,22 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             env["HAVEN_B3_GEO_LON"].as_str().expect("longitude")
         )
     );
-    let b4 = read(".github/workflows/e2e-ios-real-gps.yml");
+    let ios_lanes = manifest_ios_lanes();
+    let env = ios_lanes
+        .iter()
+        .find(|lane| lane["id"] == "ios-real-gps")
+        .map(|lane| &lane["env"])
+        .expect("the ios-real-gps row");
     assert_eq!(
         constants["COORD_B4"],
         format!(
             "{},{}",
-            between(&b4, "HAVEN_B4_GEO_LAT: \"", "\""),
-            between(&b4, "HAVEN_B4_GEO_LON: \"", "\"")
+            env["HAVEN_B4_GEO_LAT"].as_str().expect("latitude"),
+            env["HAVEN_B4_GEO_LON"].as_str().expect("longitude")
         )
     );
     // …and the RUNNER's own fallback, which is a second source of truth: the
-    // workflow's value wins in CI, but the script's default is what a local
+    // row's value wins in CI, but the script's default is what a local
     // run and the runner's own --self-test use, and it is what the delegate
     // declares to the log-privacy seal. B1's tie reads its script the same way.
     let b4_script = read("tooling/e2e/ci/run-b4-ios-real-gps.sh");
@@ -245,7 +256,7 @@ fn every_lane_coordinate_is_the_lane_s_own_value() {
             between(&b4_script, "GEO_LAT=\"${HAVEN_B4_GEO_LAT:-", "}\""),
             between(&b4_script, "GEO_LON=\"${HAVEN_B4_GEO_LON:-", "}\"")
         ),
-        "run-b4-ios-real-gps.sh's default must be the workflow's value"
+        "run-b4-ios-real-gps.sh's default must be the row's value"
     );
     let b1 = read("tooling/e2e/ci/run-b1-fgs-publish.sh");
     assert_eq!(
@@ -574,7 +585,7 @@ fn the_offset_seeds_follow_the_dart_offset_rule() {
 /// the library so the value is searched like any other.
 #[test]
 fn only_a_declaring_lane_mints_an_offset_identity() {
-    // Derived from the workflows, never restated: a lane is `proxy` only where
+    // Derived from the workflows and the lane manifest, never restated: a lane is `proxy` only where
     // it says so, so a lane that loses its recorder moves itself into the
     // stricter half of this pin instead of drifting out of it.
     let mut proxy_lanes: Vec<String> = Vec::new();
@@ -595,9 +606,20 @@ fn only_a_declaring_lane_mints_an_offset_identity() {
             );
         }
     }
+    for lane in manifest_lanes() {
+        if lane["logscan_profile"] == "proxy" {
+            proxy_lanes.push(lane["id"].as_str().expect("id").to_owned());
+        }
+    }
+    // ios-batch.sh seals a lane behind the recorder under the proxy profile.
+    for lane in manifest_ios_lanes() {
+        if lane["servers"] == "recorder" {
+            proxy_lanes.push(lane["id"].as_str().expect("id").to_owned());
+        }
+    }
     assert_eq!(
         proxy_lanes,
-        ["e2e-android.yml", "e2e-ios.yml"],
+        ["core-poll", "core-live", "ios-core-poll", "ios-core-live"],
         "the recording lanes are the only ones that can declare a minted identity"
     );
 
@@ -634,15 +656,15 @@ fn only_a_declaring_lane_mints_an_offset_identity() {
     assert_eq!(
         callers,
         [
-            // Proxy profile (e2e-android.yml, e2e-ios.yml): every identity this
-            // drive mints is declared over the channel, offset included.
+            // Proxy profile (the core rows): every identity this drive mints is
+            // declared over the channel, offset included.
             "e2e/e2e_combined.dart",
-            // HOST profile (e2e-relay-management.yml). Its three offset
+            // HOST profile (the relay-management row). Its three offset
             // Bobs (`seedOffset: 1`, `2`, `3`) are derived from the canonical
             // Bob seed by a rule the host knows, so host-needles.sh declares
             // them and that lane's logs ARE searched for each pubkey.
             "relay_customization_publish_test.dart",
-            // HOST profile (e2e-integration.yml). Its offset Bobs (`31`, `32`)
+            // HOST profile (the integration row). Its offset Bobs (`31`, `32`)
             // and Carol (`32`) are declared the same way.
             "welcome_redelivery_test.dart",
         ],

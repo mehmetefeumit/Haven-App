@@ -25,8 +25,11 @@
 #
 # `group` splits the jobs between three callers in ci.yml: the E2E lanes wait
 # for `core` (haven-core, rust_builder, e2e tooling, logscan tooling) only —
-# not for the suite (`suite`) or the soak rig's build (`tooling`). `all`, the
-# default, is what every other caller gets.
+# not for the suite (`suite`) or the soak rig's build (`tooling`). The nightly
+# takes `lane-tools` (e2e tooling, logscan tooling):
+# what its Android lanes run on the host, and no lint of the shipped crates
+# between it and its lanes. `all`, the default, is what every other caller
+# gets.
 #
 # Both must pass clippy individually. Until 2026-05-24, rust_builder
 # was not clippy-checked, which masked a `too_many_arguments` issue
@@ -39,21 +42,22 @@ on:
   workflow_call:
     inputs:
       group:
-        description: "Which jobs run: all | core (haven-core, rust_builder, e2e tooling, logscan tooling) | suite (haven-core suite on stable) | tooling (soak tooling)"
+        description: "Which jobs run: all | core (haven-core, rust_builder, e2e tooling, logscan tooling) | lane-tools (e2e tooling, logscan tooling) | suite (haven-core suite on stable) | tooling (soak tooling)"
         type: string
         default: all
     outputs:
       scanner_sha256:
         description: >-
           The digest of the scanner logscan-tooling built, tested and uploaded
-          as `e2e-host-tools` (group core or all). The manifest-driven lanes
+          as `e2e-host-tools` (group core, lane-tools or all). The manifest-driven lanes
           verify the binary against it: the digest travels outside the
           artifact it protects.
         value: ${{ jobs.logscan-tooling.outputs.scanner_sha256 }}
       e2e_tools_sha256:
         description: >-
           The digests of the host binaries e2e-tooling built, tested and uploaded
-          as `e2e-host-harness-tools`, `<name>=<sha256>` words (group core or all).
+          as `e2e-host-harness-tools`, `<name>=<sha256>` words (group core,
+          lane-tools or all).
         value: ${{ jobs.e2e-tooling.outputs.e2e_tools_sha256 }}
 
 jobs:
@@ -61,7 +65,7 @@ jobs:
   # jobs all skipped reports success to the caller's `needs:`.
   group:
     name: group input is known
-    if: ${{ !contains(fromJSON('["all", "core", "suite", "tooling"]'), inputs.group) }}
+    if: ${{ !contains(fromJSON('["all", "core", "lane-tools", "suite", "tooling"]'), inputs.group) }}
     runs-on: ubuntu-latest
     # One echo. The cap bounds a runner that stalls once it has the job.
     timeout-minutes: 5
@@ -70,7 +74,7 @@ jobs:
         env:
           GROUP: ${{ inputs.group }}
         run: |
-          echo "::error::rust-check.yml was called with group '${GROUP}'; expected all, core, suite or tooling."
+          echo "::error::rust-check.yml was called with group '${GROUP}'; expected all, core, lane-tools, suite or tooling."
           exit 1
 
   haven-core:
@@ -230,10 +234,13 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
 
+      # `--no-fail-fast` here and in every other Rust test run: cargo otherwise
+      # stops at the first test binary that fails, and its failure hides those
+      # of every binary after it.
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test --tests 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+          cargo test --tests --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
 
       # The three examples (the upgrade-fixture writer and the mixed-version
       # pair), as plain binaries: `--tests` builds none, and `cargo test
@@ -365,7 +372,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/rust-builder-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/rust-builder-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -399,7 +406,7 @@ jobs:
   # ============================================================================
   e2e-tooling:
     name: e2e tooling (hermetic relay + wire proxy)
-    if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
+    if: ${{ inputs.group == 'all' || inputs.group == 'core' || inputs.group == 'lane-tools' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 331 green runs, 2026-11-08..12-17 (run 44493910305), took 4.6 min; 20
@@ -455,7 +462,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/e2e-tooling-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/e2e-tooling-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -496,7 +503,7 @@ jobs:
         working-directory: tooling/e2e/local-blossom
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee "${RUNNER_TEMP}/local-blossom-cargo-test.log"
+          cargo test --locked --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/local-blossom-cargo-test.log"
 
       - name: Scan the local-blossom test transcript for identifiers
         if: ${{ !cancelled() && steps.build-scanner.outcome == 'success' }}
@@ -545,7 +552,7 @@ jobs:
   # ============================================================================
   logscan-tooling:
     name: logscan tooling (runtime log-privacy scanner)
-    if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
+    if: ${{ inputs.group == 'all' || inputs.group == 'core' || inputs.group == 'lane-tools' }}
     runs-on: ubuntu-latest
     outputs:
       scanner_sha256: ${{ steps.publish.outputs.sha256 }}
@@ -596,7 +603,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/logscan-tooling-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/logscan-tooling-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -692,7 +699,7 @@ jobs:
           rm -rf "${RUNNER_TEMP}/logscan-mutation"
 
       # The binary every step above proved, handed to the manifest-driven
-      # Android lanes (e2e-android-lanes.yml) so they scan with it instead of
+      # Android lanes (e2e-android.yml) so they scan with it instead of
       # building their own: only after its tests, self-test and mutation check
       # passed, and with its digest as a job output, which `lane.sh prepare`
       # checks before it installs the file. `overwrite: true` for a re-run.
@@ -952,7 +959,7 @@ jobs:
       - name: Run tests
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee "${RUNNER_TEMP}/soak-tooling-cargo-test.log"
+          cargo test --no-fail-fast 2>&1 | tee "${RUNNER_TEMP}/soak-tooling-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.

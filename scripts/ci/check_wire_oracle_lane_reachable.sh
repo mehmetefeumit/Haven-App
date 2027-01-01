@@ -106,7 +106,7 @@
 #
 # ## The known-unwired list is pinned by EQUALITY
 #
-# Not every lane needs the recorder. `e2e-integration` never talks to a relay
+# Not every lane needs the recorder. The integration row never talks to a relay
 # as a user; the single-purpose B-lanes assert one runtime behaviour each and
 # a wire transcript adds nothing they do not already have. So exemptions are
 # allowed — declared in `KNOWN_UNWIRED_LANES` below, one line each with the
@@ -187,10 +187,15 @@ readonly DEFAULT_LISTEN_PORT='7788'
 # proxy. Adding a line is a reviewable act; a lane losing its wiring reds here.
 # ---------------------------------------------------------------------------
 readonly KNOWN_UNWIRED_LANES=(
+  # The Android lanes are rows of tooling/e2e/lanes.json, read as `lane.sh
+  # render` writes them, one job per row (main), and the iOS ones as
+  # `ios-batch.sh render` does, one per batch, so the core rows and batch meet
+  # the chain below and a new one is excused by name or meets it too.
+
   # Component integration tests. They exercise the FFI and service layer
   # against a relay, not the product's own publish path, so a send-side wire
   # transcript would assert over traffic no user ever generates.
-  'e2e-integration.yml:e2e_integration'
+  'e2e-android.yml:lane-integration'
 
   # Single-purpose runtime lanes. Each proves ONE behaviour with its own
   # purpose-built oracle (a publish count, a permission read, a servo log, an
@@ -198,31 +203,19 @@ readonly KNOWN_UNWIRED_LANES=(
   # their journals would carry a fraction of the kind set the closed-world
   # oracle is built to close over — and a lane whose oracle certifies a sample
   # it never had is the failure mode Workstream C exists to prevent.
-  'e2e-fgs-publish.yml:e2e_fgs_publish'
-  'e2e-real-gps.yml:e2e_real_gps'
-  'e2e-ios-real-gps.yml:e2e_ios_real_gps'
-  'e2e-ios-auth-tier.yml:e2e_ios_auth_tier'
-  'e2e-ios-background-publish.yml:e2e_ios_bg_publish'
-  'e2e-permission-revocation.yml:e2e_permission_revocation'
-  'e2e-location-provider-toggle.yml:e2e_location_provider_toggle'
-  # The same behaviours as rows of tooling/e2e/lanes.json, read as `lane.sh
-  # render` writes them, one job per row (main), so the core rows meet the
-  # chain below and a new row is excused by name or meets it too.
-  'e2e-android-lanes.yml:lane-clock-skew'
-  'e2e-android-lanes.yml:lane-fgs-publish'
-  'e2e-android-lanes.yml:lane-real-gps'
-  'e2e-android-lanes.yml:lane-permission-revocation'
-  'e2e-android-lanes.yml:lane-location-provider-toggle'
-  'e2e-android-lanes.yml:lane-network-reconnect'
-  'e2e-android-lanes.yml:lane-background-catchup'
-  'e2e-android-lanes.yml:lane-resume'
-  'e2e-android-lanes.yml:lane-resume-stop'
-  # The component integration tests' row, for e2e_integration's reason.
-  'e2e-android-lanes.yml:lane-integration'
-  'e2e-network-reconnect.yml:e2e_network_reconnect'
-  'e2e-background-catchup.yml:e2e_background_catchup'
-  'e2e-android-resume.yml:e2e_android_resume'
-  'e2e-android-resume.yml:e2e_android_resume_stop'
+  'e2e-ios.yml:batch-ios-location'
+  'e2e-ios.yml:batch-ios-bgp-when-in-use-live-sync'
+  'e2e-ios.yml:batch-ios-bgp-always-live-sync'
+  'e2e-ios.yml:batch-ios-bgp-when-in-use-poll'
+  'e2e-android.yml:lane-clock-skew'
+  'e2e-android.yml:lane-fgs-publish'
+  'e2e-android.yml:lane-real-gps'
+  'e2e-android.yml:lane-permission-revocation'
+  'e2e-android.yml:lane-location-provider-toggle'
+  'e2e-android.yml:lane-network-reconnect'
+  'e2e-android.yml:lane-background-catchup'
+  'e2e-android.yml:lane-resume'
+  'e2e-android.yml:lane-resume-stop'
 
   # Multi-relay lanes without the recorder. Proxying them would pull in the
   # `proxy` logscan profile, whose declaration floors belong to e2e_combined,
@@ -231,13 +224,11 @@ readonly KNOWN_UNWIRED_LANES=(
   # plane_store_check.dart): relay customization's R2 per test with that
   # test's roles and R1 for no kind 0, key-package rotation's R2 for the
   # key-package plane only.
-  'e2e-kp-rotation.yml:e2e_kp_rotation'
-  'e2e-relay-management.yml:e2e_relay_management'
-  'e2e-android-lanes.yml:lane-kp-rotation'
-  'e2e-android-lanes.yml:lane-relay-management'
+  'e2e-android.yml:lane-kp-rotation'
+  'e2e-android.yml:lane-relay-management'
 
   # The kind-0 + Blossom plane. C7's egress guard already runs here; the wire
-  # oracles have never been wired to this lane. The allow-list question that
+  # oracles have never been wired to these lanes. The allow-list question that
   # once parked them — whether kinds 10002 / 10050 could be marked required —
   # is settled: both are `required: true` in tooling/e2e/wire_allowlist.json on
   # real journals from the full flow. What remains is a standing exemption, not
@@ -245,20 +236,19 @@ readonly KNOWN_UNWIRED_LANES=(
   # (plane_store_check.dart): every profile-pool relay holds the profile
   # plane's kinds only, and the circle relay no kind 0 from anyone. Kind-0 REQ
   # containment needs a recorder and is proved by the Rust layers.
-  'e2e-profile.yml:e2e_profile_android'
-  'e2e-profile.yml:e2e_profile_ios'
-  # The photo UI job of the same lane: the same hosts, the same exemption. Its
+  'e2e-android.yml:lane-profile-android'
+  'e2e-ios.yml:batch-ios-profile'
+  # The photo UI row: the same hosts, the same exemption. Its
   # subject is the device-side trip through the picker and uCrop, which no
   # wire journal can see; its kind-0 plane is asserted per edit on every
   # profile relay and as zero kind-0 on the circle relay.
-  'e2e-profile.yml:e2e_profile_android_ui'
-  'e2e-android-lanes.yml:lane-profile-android'
-  'e2e-android-lanes.yml:lane-profile-android-ui'
+  'e2e-android.yml:lane-profile-android-ui'
 
   # Not lanes: each reaches start-strfry.sh only through lane.sh, whose
   # `prepare` starts relays, while the job itself runs `lane.sh plan` or
   # `lane.sh build`, which start none.
   'ci.yml:lane-plan'
+  'e2e-nightly.yml:lane-plan'
   'android-build.yml:build'
 )
 
@@ -401,10 +391,10 @@ token_is_bound() { # token_is_bound <normalised-token> <job-text>
   #
   # The binding must carry a NON-EMPTY value. `NAME: ""` is a binding in the
   # grammatical sense and none at all in the sense this check exists for: it
-  # is exactly the "both halves expand to empty" hole described above, and
-  # e2e-ios.yml really does carry `HAVEN_WIRE_SENTINEL: ""` on its
-  # deliberately-uninstrumented background-mirror step. Accepting it let the
-  # guard bless a lane whose mint step had been deleted.
+  # is exactly the "both halves expand to empty" hole described above. The old
+  # iOS core lane carried `HAVEN_WIRE_SENTINEL: ""` on its uninstrumented
+  # background-mirror step, and accepting it let the guard bless a lane whose
+  # mint step had been deleted.
   grep -qE "(^|[^[:alnum:]_.])${t}[[:space:]]*[:=][[:space:]]*(\"[^\"]+\"|'[^']+'|[^[:space:]\"'][^[:space:]]*)" \
     <<<"$(sed 's/--dart-define=[^[:space:]]*//g' <<<"${txt}")"
 }
@@ -619,8 +609,9 @@ readonly LOGSCAN_RUNNER_RE='run-(single-avd-scenario|ios-sim-scenario|ios-bg-pub
 check_logscan_is_on() { # <records> <file> <job>
   local records="$1" file="$2" job="$3"
   local decl value
-  job_records "${records}" "${file}" "${job}" | text_of \
-    | grep -qE -- "${LOGSCAN_RUNNER_RE}" || return
+  # Not piped: a SIGPIPEd writer would read as "no runner here", a pass.
+  grep -qE -- "${LOGSCAN_RUNNER_RE}" \
+    <<<"$(job_records "${records}" "${file}" "${job}" | text_of)" || return
   decl="$(step_records "${records}" "${file}" "${job}" 0 | text_of \
             | grep -E '^[[:space:]]*HAVEN_LOGSCAN[[:space:]]*:' | head -n 1 || true)"
   if [[ -z "${decl}" ]]; then
@@ -1271,9 +1262,9 @@ self_test() {
   # --- E5b. The same hole with a binding PRESENT but EMPTY. `NAME: ""` is a
   #          binding grammatically and none at all in the sense this check
   #          exists for -- both halves still expand to empty. It is not a
-  #          hypothetical shape: e2e-ios.yml carries `HAVEN_WIRE_SENTINEL: ""`
-  #          on its deliberately-uninstrumented background-mirror step, so a
-  #          lane whose mint step was deleted would still have looked bound.
+  #          hypothetical shape: the old iOS core lane carried it on its
+  #          uninstrumented background-mirror step, so a lane whose mint step
+  #          was deleted would still have looked bound.
   local e5b="${tmp}/e5b"; write_wired_lane "${e5b}"
   write_plain_lane "${e5b}" 'e2e-integration.yml' 'e2e_integration'
   sed -i 's|      HAVEN_WIRE_SENTINEL: HAVEN_WIRE_SENTINEL:.*|      HAVEN_WIRE_SENTINEL: ""|' \

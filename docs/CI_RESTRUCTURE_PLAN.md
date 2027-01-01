@@ -1,10 +1,9 @@
 # CI restructure plan
 
-Status: **phases 0, 1 and 3 built (§8.1–§8.3); phase 4 step 1 built beside the old lane (§8.4); the rest is PLAN.** Drafted 2026-12-17 from a full
+Status: **phases 0 to 6 built (§8.1–§8.17); two background-publish legs in one job (B.1(vi)) and E2 (B.7) are not.** Drafted 2026-12-17 from a full
 read of the CI tree and from GitHub Actions run history, then reviewed by
-three independent validators whose findings are folded in (§11). Five owner
-decisions (§7) are open; the phases in §8 do not start until they are
-answered.
+three independent validators whose findings are folded in (§11). The
+owner's decisions, all answered, are in §7.
 
 The requirement this plan answers: make the CI simpler, more reliable, faster
 and easier to extend, **without losing any test coverage**.
@@ -140,6 +139,9 @@ done (the 65 runs whose first attempt is in the data): median **9.7 h**, p90
   user-owned repository cannot use one.
 - One run needs 11 macOS jobs, **486 macOS-minutes** (sum of medians). Five
   runners give 7,200 minutes a day: room for 14.8 clean runs and nothing else.
+  Measured again over 13 runs of 2026-12-24/25: still 11 jobs, **447** minutes
+  (sum of medians), room for 16.1. Batching's saving is the same minutes off
+  the smaller number.
 - On 2026-12-13 → 12-16 completed runs occupied 61–86 % of that capacity, and
   68–93 % once the runs later cancelled are added (93 % on two days).
 - macOS jobs waited a median of **43–319 min** for a runner, by job (p90
@@ -214,7 +216,7 @@ unit tier      haven-core suite (stable)   coverage ×3   soak tooling → soak 
                cross-compile Windows/Android   dependency audit ×3
 build tier     android-build ×2 shards  (29 debug APKs)
                debug builds arm64, arm   launch-gate candidate (release APKs)
-device tier    e2e-android: 14 lanes (one matrix)  +  2 profile lanes (own callers)
+device tier    e2e-android: 16 lanes (one matrix; the 2 profile lanes gate a release by name)
                launch gate Android ×2
                e2e-ios batches: ios-core, ios-location, ios-profile, bg-publish ×3
                launch gate iOS      ios-build (device build + Apple cross-check)
@@ -286,7 +288,8 @@ verdict        every ci.yml job green, and the lane ids equal the pinned list
 - Between lanes the simulator is reset and the reset is verified (app removed,
   privacy grants, location, keychain); each lane's logs are scanned against
   its own needles before the next lane starts.
-- `ios-build` merges the iOS device build and the Apple cross-check.
+- `ios-build` merges the iOS device build and the Apple cross-check (built,
+  §8.15).
 - The bg-mirror target runs once instead of twice: both runs compile the same
   defines and assert the same things (confirmed by two reviewers).
 - **This layer cannot be made much smaller by structure alone** (§6).
@@ -295,8 +298,8 @@ verdict        every ci.yml job green, and the lane ids equal the pinned list
 
 - File names: the manifest-driven workflows keep today's names
   **`e2e-android.yml`** and **`e2e-ios.yml`** once migration ends (temporary
-  names while old and new coexist, Appendix C.6). Keeping the names keeps the
-  privacy manifest's `#workflow=` citations valid.
+  names while old and new coexisted, Appendix C.6). Both have them (§8.11,
+  §8.17), and the privacy manifest's `#workflow=` citations name them.
 - The scanner binary is shared by artifact only with the Android device lanes;
   unit-tier jobs, iOS batches and the launch gates keep building it in-job.
 - Gating: `android-build` needs `plan` + `gradle-deps`; device lanes need the
@@ -371,6 +374,7 @@ programs were linked.
   The gain there is compute, failure exposure and cheap re-runs.
 - iOS batching saves 7–15 % of macOS minutes — about 1.1–1.2× throughput.
   Lane drive time, diagnostics and the launch gate are 53 % of the 486 minutes
+  of 2026-12-16 (447 on 2026-12-24/25)
   and are untouched.
 - Time to verdict is queue time, and the macOS pool is 61–93 % full on busy
   days. What moves it, in order of expected effect:
@@ -378,9 +382,9 @@ programs were linked.
      being fixed (§3.4), and most red attempts are not the change's fault
      (§3.2). Every failure class removed takes its repair run out of the queue
      too. This is the largest lever, and its size cannot be estimated ahead.
-  2. **Fewer macOS minutes per run** — batching (in the plan), then
-     experiments E1 (arm64-only builds) and E2 (cached Rust target), which
-     overlap and are measured before they are counted.
+  2. **Fewer macOS minutes per run** — batching (in the plan) and arm64-only
+     simulator builds (experiment E1, adopted 2026-12-28, B.7). E2 (cached Rust
+     target) overlaps with E1 and is measured before it is counted.
   3. **Not starting macOS work that cannot pass** — the fast-tier gate.
   4. **More macOS capacity** — decision D5.
 - Re-runs themselves are only 3.6 % of macOS minutes; their cost is that each
@@ -516,7 +520,7 @@ Team alike. Three ways to lift it:
   from a real failure for ever, and it takes away the pressure to remove the
   cause.
 - **Owner ruling (2026-12-26): no automatic re-run.** The one that existed,
-  `rerun-runner-losses.yml` with `rerun_runner_losses.sh` (`CI` and
+  `rerun-runner-losses.yml` (deleted) with `rerun_runner_losses.sh` (`CI` and
   `Soak Nightly`), is deleted, and a person re-runs a lost job. Making such
   losses rarer is later work, not urgent.
 
@@ -532,9 +536,10 @@ Appendix C.6.
 | 1 Guard registry | `run_guards.sh` beside the 218 steps, parity shown, then the steps and comments are deleted (each rationale first confirmed present in its script header) | M |
 | 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
-| 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
-| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first | L |
-| 6 Scheduled / manual | nightly calls the reusables with a filter; delete `e2e-live-sync.yml` | S |
+| 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end (built, §8.4–§8.11) | L |
+| 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first (built, §8.12 to §8.15; the old jobs gone, §8.17) | L |
+| 6 Scheduled / manual | nightly calls the reusables (built, §8.10) with a filter, in place of `e2e-live-sync.yml` (deleted) (built, §8.16) | S |
+| Last step (owner-directed 2026-12-27) | once phases 4, 5 and 6 are complete and merged: every open Dependabot pull request is rebased on the newest main with Dependabot's own rebase command, and a fresh CI run is confirmed on each new head. Those pull requests are not fixed, merged or driven as part of this plan | S |
 
 Canaries before the phase that depends on them: whether a re-run of failed
 jobs can read attempt 1's artifacts (phase 4); whether a loaded relay image
@@ -583,7 +588,7 @@ red drill) has been shown. Its record follows 1a's.
 | Item | Built | Differs from C.1 |
 |---|---|---|
 | Discovery | `scripts/ci/run_guards.sh`: every `scripts/ci/check_*.sh` is an enforcing row; every `.sh`, `.py` or `.dart` directly in `scripts/ci/` or `tooling/e2e/ci/` that mentions `--self-test` is a self-test row (`static` for the scripts in `scripts/ci/`, `harness` for those in `tooling/e2e/ci/`). Today the static job runs 85 enforcing and 95 self-test rows, and the harness job 52; 17 more are recorded as run elsewhere or by hand | the launcher follows the extension (`bash`, `python3 -I`, `dart`), so there is no `interp` directive |
-| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml`, not `flutter-check.yml` (phase 3 then merged the two, §8.3); 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
+| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml` (deleted), not `flutter-check.yml` (phase 3 then merged the two, §8.3); 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
 | Completeness (rc 2) | an unknown or malformed directive, a duplicate, a path that does not exist, two run forms for one script, a check with no self-test and no `no-self-test` line (or one with that line that has a self-test), an `*-elsewhere` workflow that does not run the script, a `timeout`/`network`/`serial`/`changed` line naming no row, an output directory an earlier run used, and an empty row set | as planned |
 | A guard cannot vanish | `--baseline auto` reads the run's base commit (`PR_BASE_SHA` on a pull request, `PUSH_BEFORE` on a push; `scripts/ci/lib/ci_baseline.sh`), lists its rows from `git archive` of the two script trees, and fails on any row gone without a `retired` line, or run another way (its kind or command: an enforcing row made `local-only`, its arguments swapped) without a `changed` line. A pull request or push with no base is rc 2, and so is a base commit that does not exist; a base that has no registry yet compares with nothing and says so | C.1 compared the row set only, which a one-line manifest change could pass while turning a guard off; the plan's `retired` gains a twin, `changed` |
 | Privacy ratchet | `scripts/ci/privacy_invariants_ratchet.sh`: the old inline step, except that a pull request or push handed no base fails (rc 2) instead of running without the ratchet. `workflow_invocations` moved to `scripts/ci/lib/workflow_invocations.awk` so the registry reuses it; the privacy check's own output is byte-identical before and after | as planned |
@@ -630,7 +635,7 @@ elsewhere), against C.6's five, and the red drill was run 50383576757 (above).
 | Retired | `check_repo_guards_step_conditions.sh` and its self-test, with `retired` lines: its rule moved into privacy rule 6 (below), over the two jobs left, and `run_guards.sh --self-test` already proves the runner keeps going after a failing, timed-out or killed row. `scripts/ci/migration/check_guard_parity.py`, which ran only in the registry job and held nothing once the old jobs were gone | — |
 | Pre-commit | `run_source_guards.sh` runs `run_guards.sh --fast` in a temporary output directory: 85 rows where its grep of the workflow found 81, the five it missed (`check_coverage_floors.sh --lint`, `check_no_google_services.sh --static`, `check_vendored_current.sh --static`, `app-install-lib.sh --check-installs`, `drive-log-lib.sh --check-manifest`) now in, the retired check out | — |
 | Privacy rule 6 | a citation without `#workflow=` is wired when `run_guards.sh --list` has an enforcing row for it, and both runner steps of `repo-guards.yml` are intact whatever is cited: each is exactly its command (so no `--fast`, no `\|\| true`, the static one against the baseline), not `continue-on-error`, in a job whose `if:` selects its group alone, and some push/pull_request caller asks for each group; each job that runs the registry begins with `id: checkout` (no `if:`, no `continue-on-error`) and every later step carries exactly `${{ !cancelled() && steps.checkout.outcome == 'success' }}`. The check is a row of the static step, so an edit that skips that step, or swallows its failure, would hide the check with it and leave the job, `verdict` and the release gate green; the harness job therefore runs it too, in one step with no `if:` (so no step id can skip it), which the rule requires. A cited guard counts only when its row runs exactly `bash <path>`: a row with arguments (`enforce-args`) or a wrapper (`enforce-cmd`) may run a self-test, another mode or nothing, which no text check can tell from enforcement; such a guard is cited by `#workflow=`. `run_guards.sh` also refuses (rc 2) an enforcing row that runs a `--self-test`. `#workflow=` citations are read step by step as before. The fixtures are re-expressed against a fixture registry, with an excluded guard, a path named only in a manifest comment, a self-test-only row, a `--fast` step, an enforce-elsewhere path, `\|\| true`, a job `if:` naming no group, callers asking for one group only, and an unreadable registry, and the retired check's fixtures ported (a misspelt step id, a checkout without its `id:`, not first or conditional, a setup step with no `if:`, one commented out or inside `with:`), plus an `enforce-args` row (`--self-test`, any other argument) and an `enforce-cmd` wrapper (one that never runs its guard, one that runs its `--self-test`, one that runs it plainly), and the harness job's own run of the check missing, conditional, `continue-on-error`, swallowed or moved to the static job, and `continue-on-error` on either job; 139 fixtures | the caller check is new: a reusable workflow whose jobs all skip reports success to its caller, so `ci.yml` asking only for the harness group would have left every static row unrun and green. C.1 allowed a runner step with no `if:` and checked no setup step: a condition on a misspelt step id, or a checkout that lost its `id:`, skips every step and the job ends green with no row run, and a setup step with no `if:` is run 44523702729's wrong-cause cascade, so the retired check's whole rule is kept |
-| iOS tier | the six iOS-only jobs (`launch-gate-ios`, `e2e-ios`, `e2e-ios-live-sync`, `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish`) need `[rust, guards, flutter]`, the static checks and analysis, which usually end before `rust` | `e2e-profile` is not among them: it runs the Android and iOS jobs in one workflow, and an analysis or guard failure would hold its Android job back too. Debug Builds keeps both guard jobs, as it had the one |
+| iOS tier | the six iOS-only jobs (`launch-gate-ios`, `e2e-ios`, `e2e-ios-live-sync`, `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish`) need `[rust, guards, flutter]`, the static checks and analysis, which usually end before `rust` | `e2e-profile` was not among them while it ran its Android jobs too, which an analysis or guard failure would have held back; it is one since §8.11. Debug Builds keeps both guard jobs, as it had the one |
 
 **Coverage, re-proved.** Every command the two old jobs ran at `origin/main`
 (239, read with the parity script's own parser before it was deleted) is a
@@ -649,7 +654,7 @@ hold them, and actionlint read the workflows.
 | Item | Built | Differs from C.2 / C.6 |
 |---|---|---|
 | One test compile for haven-core | The `haven-core` job no longer runs `cargo test --no-run`. The suite job builds the three examples (`upgrade_fixture`, `release_peer`, `mixed_version_exchange`) after its tests, with `cargo build --profile test --examples` | Not `--examples` on the suite's `cargo test`: that builds each example as a test harness, with `cfg(test)` on, where `--no-run` builds it as the plain binary it ships as. On a scratch crate, an example whose `main` calls a `#[cfg(not(test))]` function builds under `--no-run` and fails under `cargo test --tests --examples`. Cargo's unit graph (`--unit-graph`, read locally with `RUSTC_BOOTSTRAP=1`; nothing built) shows `cargo test --tests` plus `cargo build --profile test --examples` producing every one of `--no-run`'s 526 units except the doctest unit, which the `haven-core` job's `cargo test --doc` compiles and runs; the two profiles' settings are identical here, and Cargo keys an artifact by a profile's settings, not its name. The test profile is the one `mixed_version_exchange.sh` already builds two of the examples with, so its build finds them done. A test or example that does not compile still reddens the `haven-core` job, at clippy (`--all-targets` type-checks both; the drill below shows it); only a link error, which clippy does not reach, now waits for the suite job, which no device lane waits for — the run is red either way, as C.2 says |
-| Analyze and l10n in one job | `flutter-check.yml`, job "flutter analyze + l10n parity": `flutter analyze --no-fatal-infos`, then `check_l10n_parity.sh` under `if: ${{ !cancelled() }}`, so it runs whatever the analysis concluded. The analysis runs first because the parity script regenerates `lib/l10n` in the checkout. Cap 15 min. `l10n-check.yml` and ci.yml's `localization` job are deleted, ci.yml has four stages, and the registry's row for the parity script names its new workflow with a `changed` line | `check_ci_verdict.sh` is unchanged: neither job is in the release gate's workflows |
+| Analyze and l10n in one job | `flutter-check.yml`, job "flutter analyze + l10n parity": `flutter analyze --no-fatal-infos`, then `check_l10n_parity.sh` under `if: ${{ !cancelled() }}`, so it runs whatever the analysis concluded. The analysis runs first because the parity script regenerates `lib/l10n` in the checkout. Cap 15 min. `l10n-check.yml` (deleted) and ci.yml's `localization` job are deleted, ci.yml has four stages, and the registry's row for the parity script names its new workflow with a `changed` line | `check_ci_verdict.sh` is unchanged: neither job is in the release gate's workflows |
 | Fast gate | The job every device lane waits for loses the duplicate compile (below) | The iOS tier's extra needs (guards static and analyze) waited for phase 1b, which built them (§8.2). A `needs:` names a whole `ci.yml` job, and `guards` ends with the harness jobs today (17.7 and 22.1 min in run 50370889887); analyze alone would add an edge, and an infrastructure failure of the Flutter job would skip seven iOS jobs, for a gate that catches only part of a static break. Phase 1b, which renames the registry jobs, is where `ci.yml` can call the static group alone |
 | Timeouts | none left to add | phase 0 added every one C.2 lists |
 | Cache keys | measured; **no key changed** | see below |
@@ -668,15 +673,15 @@ hold them, and actionlint read the workflows.
 
 ### 8.4 Phase 4, step 1 as built: the first lane beside its old workflow (2026-12-19)
 
-One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It ran twice in every run until parity was shown: as before in `e2e-clock-skew.yml`, and as the one row of `tooling/e2e/lanes.json` through the new path. Parity is shown (below), and the old workflow and its `ci.yml` job are deleted.
+One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It ran twice in every run until parity was shown: as before in `e2e-clock-skew.yml` (deleted), and as the one row of `tooling/e2e/lanes.json` through the new path. Parity is shown (below), and the old workflow and its `ci.yml` job are deleted.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
-| Manifest | `tooling/e2e/lanes.json`, schema 1, one row. `lane.sh` validates every rule: a known id that equals the pinned list (below), `env` of `HAVEN_*` strings that declares `HAVEN_LIVE_SYNC` (A.5 row 7's schema rule) and sets none of `lane.sh`'s own (`HAVEN_LOGSCAN*`, `HAVEN_LANE*`: a row may not choose the scanner, turn the scan off or move the lane's paths), APK targets that exist, a runner that exists and is a `run-*.sh`, `{apk:…}` placeholders that name one of the row's APKs, known `infra` and `diag` names, an integer deadline, and no unknown field | Two fields added: `uncapped_measured` (C6's provenance of `uncapped_min`, "33 runs, worst 31507917222", copied from the old workflow's line) and `logs` (the directories `finish` stages). Restricted until their homes exist: `oracles` empty (until §8.7), `logscan_profile` `host` (until §8.9), `release_gate` and `nightly` false, no `defines_extra`, and `drive` exactly one invocation of `argv` alone, because the step cap allows one deadline; relay-management's two invocations bring per-invocation deadlines when it moves. No `drive_env`: a row's `env` is rendered into its job's `env:`, where the lane budget reads a per-lane timeout such as `HAVEN_DRIVE_TIMEOUT`, and a per-drive mapping the rendering did not carry was invisible to it; a lane whose runner reads a variable outside `HAVEN_*` brings it back, rendered into the drive step's `env:`. An argv word holds only `[A-Za-z0-9_./{}:=+,-]`, so the rendered command reads as it runs |
+| Manifest | `tooling/e2e/lanes.json`, schema 1, one row. `lane.sh` validates every rule: a known id that equals the pinned list (below), `env` of `HAVEN_*` strings that declares `HAVEN_LIVE_SYNC` (A.5 row 7's schema rule) and sets none of `lane.sh`'s own (`HAVEN_LOGSCAN*`, `HAVEN_LANE*`: a row may not choose the scanner, turn the scan off or move the lane's paths), APK targets that exist, a runner that exists and is a `run-*.sh`, `{apk:…}` placeholders that name one of the row's APKs, known `infra` and `diag` names, an integer deadline, and no unknown field | Two fields added: `uncapped_measured` (C6's provenance of `uncapped_min`, "33 runs, worst 31507917222", copied from the old workflow's line) and `logs` (the directories `finish` stages). Restricted until their homes exist: `oracles` empty (until §8.7), `logscan_profile` `host` (until §8.9), `release_gate` and `nightly` false (until §8.10), no `defines_extra`, and `drive` exactly one invocation of `argv` alone, because the step cap allows one deadline; relay-management's two invocations bring per-invocation deadlines when it moves. No `drive_env`: a row's `env` is rendered into its job's `env:`, where the lane budget reads a per-lane timeout such as `HAVEN_DRIVE_TIMEOUT`, and a per-drive mapping the rendering did not carry was invisible to it; a lane whose runner reads a variable outside `HAVEN_*` brings it back, rendered into the drive step's `env:`. An argv word holds only `[A-Za-z0-9_./{}:=+,-]`, so the rendered command reads as it runs |
 | `lane.sh` | `plan`, `build`, `flutter-version`, `prepare`, `drive`, `render`, `finish`, `judge`, `discard-needles`, `teardown`, and `--self-test` (110 cases, the count pinned, a registry row in the harness group with its old `repo-guards.yml` step). Caps are derived: step = deadline + 10, job = the template's fixed caps (65, re-added from the workflow text by the self-test) + step + uncapped, rounded up. Clock-skew's come out at 41 and 110, the old workflow's | `--list-oracles` and the dispatch table wait for the first lane with an oracle (§8.9) |
 | Build once | `android-build.yml`: ≤ 2 shards, longest deadline first (superseded by §8.6: by receive path and env); each builds its lanes through `lane.sh build` (G1–G3 hold it: the Gradle guard counts `lane.sh build` as a build site) and uploads `android-apks-shard-<n>` with a `build-info.json` per lane: commit, the row's `env` and its digest, the Flutter version, and every APK's sha256. `prepare` refuses inputs from another commit, env, APK list or digest, and a Flutter other than the build's. A shard whose lanes' `env` differ is refused (superseded by §8.6) | One artifact per shard, not per lane: an upload step cannot loop over a matrix leg's lanes. `build-info.json` records the env the build was handed, not the defines read back from the APK |
 | Scanner | Built, tested and mutation-checked once in rust-check's `logscan-tooling` job, uploaded as `e2e-host-tools`, its sha256 published as a job output (`needs.rust.outputs.scanner_sha256`, outside the artifact it vouches for). `prepare` checks the file against it and installs it at the gate's default path; no lane builds the scanner any more | — |
-| Lane workflow | `e2e-android-lanes.yml` (temporary name, C.6), one job per row from `lane.sh plan`'s matrix: fetch the shard, the scanner and the relay image; `prepare`; provision the SDK; drive in the emulator action; `finish` and `judge` under the standard `if:`; upload the verdict and the staged directory; tear down; discard the needles last. `ci.yml` gains `lane-plan`, `android-build` and `e2e-android-lanes`, each in `verdict.needs` | The old diagnostics step's text moved verbatim into `lane.sh` as two named slices, `base` and `clock`. `finish` exits 1 on a leak only and a scan's own code otherwise, as the old step did (A.5 row 14), proved by the self-test |
+| Lane workflow | `e2e-android.yml` (under a temporary name until §8.11, C.6), one job per row from `lane.sh plan`'s matrix: fetch the shard, the scanner and the relay image; `prepare`; provision the SDK; drive in the emulator action; `finish` and `judge` under the standard `if:`; upload the verdict and the staged directory; tear down; discard the needles last. `ci.yml` gains `lane-plan`, `android-build` and `e2e-android-lanes`, each in `verdict.needs` | The old diagnostics step's text moved verbatim into `lane.sh` as two named slices, `base` and `clock`. `finish` exits 1 on a leak only and a scan's own code otherwise, as the old step did (A.5 row 14), proved by the self-test |
 | Staging | `stage` is the one writer of what a lane uploads: `*.log` files and three fixed-text markers, never a needle or canary file, scanned as a directory through the runners' own `logscan_gate_dir`. A leak empties the upload to its marker; a file the scan did not walk removes the upload; an unusable scan keeps its code and the captures. The copies are made and scanned beside the upload directory and renamed to it only after the verdict, so a cancel or a cap mid-scan leaves nothing for the `always()` upload. The self-test runs it through the real gate and wrapper with the shared fake binary: each of the four sink classes reaches the scan by name, and a leak verdict empties the upload | — |
 
 **Guards** (A.5), each with fixtures in its own self-test:
@@ -690,7 +695,7 @@ One lane moves first, clock-skew, chosen because it has no oracle, no proxy and 
 | wire oracle reachable | `KNOWN_UNWIRED_LANES` gains the template's job (no row may name `wire-proxy` yet; superseded by §8.9: one entry per row) and two jobs that only reference `lane.sh`, `lane-plan` and `android-build`, which start no relay |
 | relay image once | A job running `lane.sh prepare` starts a relay, whether or not it names `STRFRY_IMAGE` (R1 would otherwise see the template only through that incidental line). The template sets `STRFRY_IMAGE` on the two steps that start a relay (prepare, and the drive, whose runner restarts its relay), never at job level |
 | all jobs passed | New V6: the manifest's ids equal the literal `PINNED_LANE_IDS`; `lane.sh plan` refuses a set that differs |
-| new: `check_migrating_lanes_frozen.sh` | C.6's freeze: each old workflow whose lane is a row is pinned by sha256, and every row has one pinned. The diff that deletes an old workflow writes `retired` for its hash, which then requires the file gone |
+| new: `check_migrating_lanes_frozen.sh` (the iOS lanes alone since §8.11) | C.6's freeze: each old workflow whose lane is a row is pinned by sha256, and every row has one pinned. The diff that deletes an old workflow writes `retired` for its hash, which then requires the file gone |
 
 Not yet re-pointed, because nothing they key on has moved: privacy rule 6, `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, the M7 assertion, `app-egress-gate.sh`, `run-relay-management.sh`'s and `drive-log-lib.sh`'s self-tests. Each moves with its lane.
 
@@ -737,11 +742,11 @@ The owner ruled head-versus-base (§7 D1), and above that: Haven never ships wit
 - **For agents:** CLAUDE.md's "Audit exceptions" line names each one, and the audit refuses to vouch while that line and `audit.toml` disagree.
 - **For people:** the daily run keeps one open issue per exception, quoting its reason and lift condition, and closes it when the ignore is deleted.
 - **When it can go:** besides the stale-ignore check (an ignore that matches nothing is a finding), mode `full` takes every compatible update (`cargo update`) in a copy of the tracked files, and an ignored advisory that the update clears from a lockfile is a finding, `cargo-ignore-liftable`. Its first run reported one, RUSTSEC-2026-0097 (`rand`): the advisory is fixed from 0.8.6, 0.9.3 and 0.10.1, and the one affected copy left anywhere was `rand` 0.9.2 in `rust_builder`'s lockfile. So the ignore's lift condition already held. This change takes 0.9.5 there (a patch release `tooling/soak` already resolves) and deletes the ignore, leaving five.
-- **Periodic review:** each ignore carries `# review-by: YYYY-MM-DD` in its comment block, at most 90 days out (an ignore without a date, or with one further out, is "cannot vouch"). A date that has passed is a finding, `cargo-ignore-review`, so the daily run files it and the release is refused until the reason is re-checked and the date moved. A pull request is not failed by a date passing, since its base has the same finding. The first dates (2027-03-20) followed a re-check on 2026-12-20 of each remaining condition: nothing enables `hpke-rs-libcrux` in the three roots, MDK `fcc85ed` refuses every ciphersuite but the default and signs with k256 only under `cfg(test)`, `check_dalek_avx512_unreachable.sh` passes, and none of the five has a fixed release a compatible update reaches.
+- **Periodic review:** each ignore carries `# review-by: YYYY-MM-DD` in its comment block, at most 90 days out (an ignore without a date, or with one further out, is "cannot vouch"). A date that has passed is a finding, `cargo-ignore-review`, so the daily run files it and the release is refused until the reason is re-checked and the date moved. A pull request is not failed by a date passing, since its base has the same finding. The first dates (2027-03-20) followed a re-check on 2026-12-20 of each remaining condition: nothing enables `hpke-rs-libcrux` in the three roots, MDK `fcc85ed` refuses every ciphersuite but the default and signs with k256 only under `cfg(test)`, `check_dalek_avx512_unreachable.sh` (deleted 2026-12-30) passed, and none of the five had a fixed release a compatible update reached. The first to be lifted was RUSTSEC-2026-0620: `curve25519-dalek` 4.1.4 came out on 2026-12-26 and the daily audit reported the ignore as liftable.
 
 ### 8.6 Phase 4, batch 2 as built: four lanes beside their old workflows (2026-12-26)
 
-`fgs-publish`, `real-gps`, `permission-revocation` and `network-reconnect` run twice in every run: as before in their own workflows, frozen by hash, and as rows of `tooling/e2e/lanes.json`. Chosen because each has one APK, one strfry relay and no oracle, so the row schema needed one new field.
+`fgs-publish`, `real-gps`, `permission-revocation` and `network-reconnect` ran twice in every run until §8.11: as before in their own workflows, frozen by hash, and as rows of `tooling/e2e/lanes.json`. Chosen because each has one APK, one strfry relay and no oracle, so the row schema needed one new field.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -757,7 +762,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 **Guards.** `check_all_jobs_passed.sh` V6 and `check_migrating_lanes_frozen.sh` name the four. The step-timeout, SDK, lane-budget and logscan guards read every row already and needed no edit. `host_needles_tie.rs` ties the B3 coordinate the scanner searches for to the row as well as to the old workflow.
 
-**What adding a lane touches.** `lanes.json`; `PINNED_LANE_IDS`, on purpose: a row lost with its id would otherwise leave no trace; and, until the migration ends, a line in `check_migrating_lanes_frozen.sh`: `<id> - new` for a lane that never had a workflow, refused while any workflow names its runner or target, or the old file's hash for one that moves here. A new runner also needs its `RUNNER_PINS` entry and its `e2e_lane_budget.manifest` unit; a new kind of diagnostic, relay or restore, a case in `lane.sh`; a coordinate of its own, its host needle and tie.
+**What adding a lane touches.** `lanes.json`; `PINNED_LANE_IDS`, on purpose: a row lost with its id would otherwise leave no trace; and, since §8.11, its blocks in `tooling/e2e/lanes.pins.txt`. A new runner also needs its `RUNNER_PINS` entry and its `e2e_lane_budget.manifest` unit; a new kind of diagnostic, relay or restore, a case in `lane.sh`; a coordinate of its own, its host needle and tie.
 
 **What goes, or is counted again, when the four old workflows are deleted:**
 
@@ -771,7 +776,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 ### 8.7 Phase 4, batch 3 as built: a second relay, the egress guard, several APKs (2026-12-26)
 
-`kp-rotation`, `location-provider-toggle` and `background-catchup` run beside their old workflows, on the terms of §8.6; where two of these sections give different numbers, the later one is current.
+`kp-rotation`, `location-provider-toggle` and `background-catchup` ran beside their old workflows until §8.11, on the terms of §8.6; where two of these sections give different numbers, the later one is current.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -789,7 +794,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 ### 8.8 Phase 4, batch 4 as built: resume, resume-stop, integration, relay-management (2026-12-26)
 
-`resume` and `resume-stop` (the two jobs of `e2e-android-resume.yml`), `integration` and `relay-management` run beside their old workflows, on the terms of §8.6.
+`resume` and `resume-stop` (the two jobs of `e2e-android-resume.yml` (deleted)), `integration` and `relay-management` ran beside their old workflows until §8.11, on the terms of §8.6.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -800,10 +805,10 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 | Fault relays | `infra` `fault-relays`. `rust-check.yml`'s `e2e-tooling` job, which tests that crate, builds and uploads the binary with its digest as a job output, as `logscan-tooling` does the scanner; `prepare` checks the digest and installs the file where the runner looks. A row that needs it and did not get it is refused before the emulator starts. The runner still starts the processes, afresh for every target, and fails a target whose relays did not all start; teardown stops what a killed runner left | A.3 puts every host tool in one artifact; two jobs cannot write one, so the lane fetches `e2e-host-*` |
 | NIP-77 relay | `infra` `strfry-r2-nip77`: the second relay with `strfry-negentropy.conf` | — |
 | Diagnostics | Three slices, `foreground-services`, `meminfo` and `top`, and `diag_on_pass` on all four rows, as their old steps ran on every outcome. `diag.log` is written into the row's log directory, not beside it | — |
-| Caps | The largest shard artifact is about 2.3 GB (its APKs were 154-201 MB each in run 51921336231), the size of the Gradle set, so a lane's APK fetch has that set's 7 minutes and the shard's upload its 10. Every derived job cap rises by two minutes: 219, 234, 108 and 118 for the four. The last two are below the old jobs' 109 and 144, which held their builds | — |
+| Caps | The largest shard artifact is about 2.3 GB (its APKs were 154-201 MB each in run 51921336231), the size of the Gradle set, so a lane's APK fetch has that set's 7 minutes and the shard's upload its 10 (both fetches 11 since 2026-12-29, when a download ran past 7 and 458 others took up to 326 s; every derived job cap rose by four more). Every derived job cap rises by two minutes: 219, 234, 108 and 118 for the four. The last two are below the old jobs' 109 and 144, which held their builds | — |
 | Comparison with the old files | The old job is found by the runner it calls, since one file holds two. The APKs' order is compared too | — |
 
-**Not expressible yet:** `nightly`. `e2e-nightly.yml` still calls the old integration and relay-management workflows, and must call the lane workflow before those two files go.
+**Not expressible yet:** `nightly` (built since, §8.10).
 
 **What goes, or is counted again, when the three old workflows are deleted**, beside the lists of §8.6 and §8.7: `build-integration-apks.sh`'s `DEFAULT_TARGETS`, with `integration_lane_targets_test.dart`, which holds them to the old drive command; the halves of `run-relay-management.sh`'s and `resume-lane-lib.sh`'s self-tests that read the old files, which move to the rows; their two `reaper` lines and `KNOWN_UNWIRED_LANES` entries.
 
@@ -811,7 +816,7 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 
 ### 8.9 Phase 4, batch 5 as built: core-poll, core-live, profile-android, profile-android-ui (2026-12-26)
 
-`core-poll` and `core-live` (the two receive paths of `e2e-android.yml`), `profile-android` and `profile-android-ui` (the two Android jobs of `e2e-profile.yml`, whose iOS job stays where it is) run beside their old workflows, on the terms of §8.6. With them every Android lane is a row.
+`core-poll` and `core-live` (the two receive paths of the old `e2e-android.yml` (deleted, §8.11)), `profile-android` and `profile-android-ui` (the two Android jobs of `e2e-profile.yml` (deleted, §8.17), whose iOS job stays where it is) ran beside their old workflows until §8.11, on the terms of §8.6. With them every Android lane is a row.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -829,18 +834,326 @@ What a lane uploads narrows as clock-skew's did: `*.log` files and the fixed mar
 | Guards | `check_wire_oracle_lane_reachable.sh` reads the rendering: the two core rows meet its six links, and `KNOWN_UNWIRED_LANES` names each other row in place of the template's one job | A.5 row 4 |
 | Comparison with the old files | Eleven a lane: the oracles, by running the old steps and `run_oracles` under stubs over ten cases (a missing connection id, count, id file or last newline; each code) and comparing every argument and the code; the servers' and the recorder's start and stop with the relays' | — |
 
-**Not expressible yet:** `nightly` (§8.8) and `release_gate`. `profile` is a release gate through `check_ci_verdict.sh`, which reads the reusable workflow a job came from, not a row.
+**Not expressible yet:** `nightly` (§8.8) and `release_gate` (both built since, §8.10).
 
 **What goes, or is counted again, when the old jobs are deleted**, beside the lists of §8.6 to §8.8:
 
-- `release-build.yml` reads `e2e-profile.yml` as a gate through `check_ci_verdict.sh`'s `GATE_WORKFLOWS`, whose self-test also names its two Android jobs. Its Android half needs a new home there first: the lane workflow holds every lane, so gating on it whole would add every other lane to the release gate, and gating on one row needs a rule keyed on the job's name.
-- `e2e-nightly.yml` calls `e2e-android.yml` (poll) and `e2e-live-sync.yml` calls it (live); both must call the lane workflow first.
-- `e2e-profile.yml` keeps its iOS job, so it is edited, not deleted: `check_migrating_lanes_frozen.sh` knows a pinned file or a file that is gone, and needs the new hash or a third state.
-- What reads `e2e-android.yml` as text: `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, `app-egress-gate.sh`'s wiring self-test, `host_needles_tie.rs`'s set of `proxy` workflows, and the privacy manifest's `#workflow=e2e-android.yml` citations (A.5 rows 12, 15 and 16).
+- `check_ci_verdict.sh`'s two `REQUIRED_JOBS` entries for the Android jobs of `e2e-profile.yml` (deleted, §8.17), and its self-test's fixture that reddens one of them; the two lanes stay (§8.10).
+- `e2e-profile.yml` (deleted, §8.17) keeps its iOS job, so it is edited, not deleted: `check_migrating_lanes_frozen.sh` knows a pinned file or a file that is gone, and needs the new hash or a third state.
+- What reads the old `e2e-android.yml` (deleted, §8.11) as text: `check_sqlcipher_logger_omitted.sh`'s `STIMULUS_LANES`, `app-egress-gate.sh`'s wiring self-test, `host_needles_tie.rs`'s set of `proxy` workflows, and the privacy manifest's `#workflow=e2e-android.yml` citations (A.5 rows 12, 15 and 16).
 - `KNOWN_UNWIRED_LANES`' two Android profile entries, `check_logscan_wired_everywhere.sh`'s and `check_diag_scan_exit_codes.sh`'s floors, and the build halves of `start-wire-proxy.sh` and `start-local-blossom.sh` as far as no iOS lane or local run uses them.
 - In `lane.sh --self-test`, `compare_with_old`'s oracle comparison, replaced by literal pins of each oracle's arguments: nothing else holds the floors, the planes and the pools of the core rows to a value.
 
 **Only CI can show** that the four rows pass on an emulator, that the proxy, plane checker and Blossom server built in one job run in another, that the sentinel reaches the journal from an APK built in another job, that the profile rows' files stage and scan clean, and what the four shards really take.
+
+### 8.10 Phase 4, the callers as built: the nightly, the manual live-sync run and the release gate (2026-12-27)
+
+What had to change before an old Android workflow can go. Nothing `ci.yml` runs changes: the double run went on until §8.11.
+
+| Item | Built | Differs from Appendix A and C |
+|---|---|---|
+| Selection | `lane.sh plan` takes one optional argument: `nightly`, the rows marked so, or a lane id. No argument is every row, which only `ci.yml` asks for. A selection no row answers to, an empty one included, is refused, never an empty matrix. The shards are packed over the selected rows only, so nothing else is built. `lane.sh --self-test` runs each caller's own plan line and compares its lanes and its shards' lanes with a literal, so a lane leaves a run by two edits, as a job did | — |
+| Nightly | `e2e-nightly.yml` runs `core-poll`, `integration` and `relay-management`, the three lanes it ran, through `android-build.yml` and the lane workflow. Two shards: 14.4 minutes at worst for `core-poll`, 29.7 for the other two, under the 30-minute cap; the second holds 14 APKs, about 2.5 GB by the 176-185 MB each took in run 52070708418 | The dispatch `filter` input came in phase 6 (§8.16) |
+| Manual live-sync run | `e2e-live-sync.yml` (deleted, §8.16) ran the `core-live` row; its iOS job was unchanged. It was kept here, since its replacement, the nightly's `filter`, runs an iOS lane as a one-lane batch, which phase 5 built | — |
+| Host tools | Both call `rust-check.yml` with a new group, `lane-tools`: the two jobs that build, test and publish the scanner and the host binaries. With `core` a formatting or lint error in a shipped crate would keep their lanes from running, which it does not do today | A.2 names the core group, which `ci.yml` keeps |
+| Release gate | `check_ci_verdict.sh` requires a lane by its leg's own name, `E2E Android Lanes / lane (profile-android)` and `… (profile-android-ui)`: listed exactly once in the push run on main, and passed. No other leg of that job is read. A leg missing, renamed, skipped, cancelled, red or listed twice blocks the release, as does the whole job skipped. The old copies stayed required beside them until §8.11. The two names are in the literal `REQUIRED_JOBS`; the static mode derives them from the manifest's `release_gate` rows, the one `ci.yml` job that calls the lane workflow and the template's job name, and refuses any other shape | A.2 and C.4 give each gate lane a `ci.yml` caller of its own. A leg's name keeps the other lanes out as well, with no job added to `ci.yml` |
+| Manifest | `nightly` and `release_gate` are booleans the plan and the gate read, no longer refused | — |
+
+**What the gate inherits.** The lanes need `android-build`, so an APK of any lane that does not build skips them all, and the release waits for a re-run or a fix, as it did for the run's Gradle set.
+
+**Only CI can show** that the two callers' runs pass end to end, and what the nightly's second shard really takes to build and to fetch. Both have `workflow_dispatch`. `check_ci_verdict.sh` was run here over the real job lists of runs 52070708418 (both copies green: passes) and 51973000531 (before the two rows existed: refused). The first is a re-run, whose jobs GitHub mostly answers with a 502 when asked for 100 at a time, so the script now asks for 30.
+
+### 8.11 Phase 4 as finished: the old Android workflows are gone (2026-12-28)
+
+Every Android lane is a row and runs once per run. `ci.yml` has 31 jobs, 12 fewer: the callers of the eleven deleted workflows (two of them of the old `e2e-android.yml`). The lists "what goes, or is counted again" of §8.6 to §8.9 are done, and what they missed is marked below. The lane workflow then took the name of the first of them, in a change of its own ("The rename" below); so `e2e-android.yml` is a deleted file in every record of the time before, and the manifest-driven workflow in every other text.
+
+| Gone | In its place |
+|---|---|
+| The old `e2e-android.yml`, `e2e-android-resume.yml`, `e2e-background-catchup.yml`, `e2e-fgs-publish.yml`, `e2e-integration.yml`, `e2e-kp-rotation.yml`, `e2e-location-provider-toggle.yml`, `e2e-network-reconnect.yml`, `e2e-permission-revocation.yml`, `e2e-real-gps.yml`, `e2e-relay-management.yml` (deleted) | the 13 rows of those names (the old `e2e-android.yml` was `core-poll` and `core-live`) |
+| The two Android jobs of `e2e-profile.yml` (deleted, §8.17) | `profile-android`, `profile-android-ui`. Its iOS job stayed; with no Android job beside it, its caller joins §8.3's iOS tier and needs neither `gradle-deps` nor `relay-image` |
+| `lane.sh --self-test`'s comparison with the old files | `tooling/e2e/lanes.pins.txt`: per row, the literal caps, uncapped minutes, emulator options and drive command, step environment, build calls, oracle arguments over ten cases, relays and servers, diagnostics and when, belt, uploads. Written from the old files while they existed: what the comparison read from them (176 values) was dumped and equals the pins but for the differences it had always allowed (each job cap, the relay image's variable at the drive step, the scenario APK's path, real GPS's tolerance define). It must name exactly the manifest's rows |
+| `check_migrating_lanes_frozen.sh`'s Android rows | The guard stays for phase 5: it holds each old iOS workflow, and every lane of a batch to one, and names no Android row any more. F1 and F2 (each old file unchanged, or gone) have no Android subject. F3 (every row accounted for) is the pins file's rule and V6's there. F3 also refused a new row whose runner another workflow ran; nothing refuses that for an Android row now: it would be duplicate work, not lost coverage. `e2e-profile.yml` (deleted, §8.17) needs no third state: its iOS lane is pinned at the file's new hash. The comments edited in three other old iOS workflows, which named deleted files, take new pins too; no step of theirs changed |
+| `build-b3-real-gps-apk.sh`, `build-kp-rotation-apk.sh`, `build-integration-apks.sh`'s `DEFAULT_TARGETS` | `lane.sh build`, from the row's env. What they refused, `plan` refuses (a relay URL that is not loopback, two that are equal, an unset `HAVEN_LIVE_SYNC`), or `run-b3-real-gps.sh` (a malformed coordinate) |
+| `check_ci_verdict.sh`'s two old Android entries | 18 required jobs. The fixture that reddened one now reddens the iOS profile job, and a new one judges a run whose gate lanes were skipped whole |
+
+**Guards that read an old file as text, and read the rows now:** `check_sqlcipher_logger_omitted.sh`, `check_m7_background_delivery_assertion.sh`, `app-egress-gate.sh`, `run-m7-background-catchup.sh`, `resume-lane-lib.sh`, `run-relay-management.sh`, `host_needles_tie.rs`, `integration_lane_targets_test.dart`, `app_lifecycle_test.dart`. Privacy rule 6 reads `#workflow=` files through `lane_render.sh`, and its citations name the lane workflow; `render` shows the diagnostics scan too, and refuses a template whose `prepare`, `drive`, `restore`, `finish` or `judge` line is not exact, so no step swallows its code, or whose `strategy` is not exactly the planned matrix, so no leg goes missing. A guard that finds no template, or a rendering with no lane, is red, so the rename cannot leave one checking nothing. New, on no list: `drive-log-lib.sh --check-manifest` found a scenario's Android runner only in the old workflows, so once they were gone it would have stopped holding `run-single-avd-scenario.sh` to the scenarios' end markers, and stayed green; it reads the rendering now.
+
+**Floors, counted again by hand.** `check_logscan_wired_everywhere.sh`'s `MIN_CAPTURING_JOBS` was 21 of 40 capturing jobs, the six iOS batches among them. The 14 that left are rows, which its rule (k) holds; 40 − 14 = 26, and the floor is that count, tighter than the four fifths of the count the old one was set by (20). `check_diag_scan_exit_codes.sh`'s `MIN_STEPS` was 6, the six Android scenario workflows' diagnostics steps; 6 − 6 = 0, so the constant goes, and `lane.sh --self-test` holds `finish`'s codes. `check_wire_oracle_lane_reachable.sh` loses the 13 old jobs' exemptions, and `e2e_lane_budget.manifest` three `reaper` lines whose rows had their own.
+
+**The red drill (C.6, part 3).** Two throwaway commits on main 76d0000f, never merged and never a pull request: run 52160832872 broke all 15 lanes, run 52160834942 the two core lanes a second way, since a failed drive skips the wire oracles on both paths. In every lane the old job and the row's job were red for the same planted reason, with the predicted codes. M is a broken promise or marker, N a planted coordinate, K a forbidden kind on the wire, R a cut or removed capture, B a missing oracle binary or scanner.
+
+| Lane | Planted | Red on both paths |
+|---|---|---|
+| fgs-publish | M N | the platform location request; the diagnostics' scan |
+| real-gps | M R | the peer's decrypt marker; the relay log's floor |
+| permission-revocation | M N | the refused-fix marker; the diagnostics' scan |
+| network-reconnect | M R | the network change that re-dialled nothing; the relay log's floor |
+| kp-rotation | M R | the peer's decrypt marker; both relay logs' floor |
+| location-provider-toggle | M R | the missing banner; the egress report that could not see |
+| background-catchup | M B | the sweep marker; the missing scanner |
+| resume | M N | the notice never posted; the diagnostics' scan |
+| resume-stop | M R | the Stop never latched; the drive log's floor |
+| integration | M R | the failed target by name; its empty relay log |
+| relay-management | B | the missing fault relay |
+| core-poll | K B N, then M N | kind 10063 on the wire, the missing plane checker, the scan; then the scenario's end marker and the scan |
+| core-live | R, then K B N | the wire oracles' floors over a cut journal; then as core-poll |
+| profile-android | M N | the scenario's end marker; the diagnostics' scan |
+| profile-android-ui | M R | the photo rounds that do not add up; the egress report that could not see |
+
+`judge`'s word was `product` for 13, `unproven` for core-live (first run) and `harness` for profile-android-ui. The paths differ in four ways, none of which lets the new one pass what the old one refused: (1) a relay container that is gone is red on the new path only, since the old one wrote `docker logs`' error into the capture and passed it; (2) a red egress report or proxy account no longer skips the wire oracles; (3) the class word reads `product` when the drive failed too, whatever instrument was missing, and the step is red either way; (4) the egress report's code reddens `Restore` and `Judge`, not `Finish`. One gap both paths share is not fixed here: a sink class's line floor sums its files, so one of several relay logs cut short still passes.
+
+**The argv diff (C.6, part 2)**, taken once more on this change merged with main 27582cbd, in a throwaway tree that held the old files again (27582cbd's; clock-skew's, deleted before, as its last version stood). All 16 rows were compared, clock-skew's again too:
+
+- *Drive, oracles, build.* Main's own comparison (`lane.sh --self-test` there) of eleven things a lane — the environment, the emulator options and drive command, the caps, the uncapped minutes, the uploads, the build, the diagnostics and when, what runs under `always()` after the drive, the relays, and the oracles with their arguments and codes — finds all 176 equal but for the differences it has always allowed.
+- *Scan calls*, which nothing had recorded. A runner's own scans are one script on both paths, given the environment and arguments just compared. The one scan an old workflow made in its own steps was run from its text, and `lane.sh`'s two (the diagnostics', and the staged upload's) through its own functions, each with the scan wrapper or the scanner replaced by one that records its arguments. The old calls name 37 class-and-file pairs over the 16 lanes; each is in the new calls under the same class, with the same needle directory. For the four rows that upload single files (core and profile) the staged scan also reads the logcat and drive captures, which the old call did not name. None of these calls sets a line floor or a file count, so the scanner's own floors and the sealed ones hold on both paths.
+
+**Five consecutive green main runs with both paths (C.6, part 1).** Each is a push run of main at its first attempt; the runs between them were cancelled by a newer push:
+
+| Main run | Commit | Result |
+|---|---|---|
+| 52138804746 | 76d0000f | green, both paths |
+| 52181999995 | f1cb3393 | green, both paths |
+| 52219993693 | 411600d7 | green, both paths |
+| 52340883683 | 318726d3 | green, both paths |
+| 52411703706 | 27582cbd | green, both paths |
+
+**The rename (2026-12-29).** The lane workflow left its temporary name for `e2e-android.yml`, and what names the file followed: its three callers, `lane_render.sh`, `lane.sh`, the guards' constants and exemptions, the 14 `#workflow=` citations with their fixtures, comments and documents. Nothing any run does changed.
+
+- *The names a run shows stay*: the file is renamed, not the job. A release reads its required jobs from the main run of the tagged commit by their display names, `E2E Android Lanes / lane (<id>)` (§8.10), so another name would refuse every commit whose run used this one. The job key `e2e-android-lanes` in the callers stays with it.
+- *Records of the old file say so.* `e2e-android.yml` names two files over time, so each record of the first is marked: here, in the hardening backlog, in the rollout plan and in the manifest's measured minutes. Where an appendix says what a lane does "today", with a job or a line number, it means the old files. `check_logscan_wired_everywhere.sh`'s self-test had an invented lane in a file of that name, which its rule for the lane workflow would now have judged; the invented file has another name.
+- *C.4's guard* is `check_workflow_names_exist.sh`, on the registry like any other. A `<name>.yml` in tracked text is a workflow, another tracked file's name, or followed by `(deleted…`; it found 33 unmarked names, all history, which are marked now. In scripts it reads comments only, since their self-tests invent names. It cannot see a name that has passed to another file, which is why the records above were read by hand.
+
+**Only CI can show** that `ci.yml` without the old callers runs through, that the iOS profile job starts from its new needs, and that a release gate over such a run reads its 18 jobs.
+
+### 8.12 Phase 5, step 1 as built: the iOS batch runner and `ios-core` (2026-12-28)
+
+One macOS job builds the app once, boots one simulator and drives three lanes on it: `ios-core-poll`, `ios-bg-mirror`, `ios-core-live`. The old jobs, `e2e-ios` and `e2e-ios-live-sync`, ran beside it, unchanged, until §8.17. The batch gates no release.
+
+| Item | Built | Differs from Appendix B, and why |
+|---|---|---|
+| Rows | `ios_batches` in `tooling/e2e/lanes.json`: a batch is an id and up to three lanes; a lane is its scenario, its defines, the servers it talks to, its attempt minutes and, for a transcript of the reporter's skeleton alone, its `drive` floor. Step caps, scan profile and oracles follow from those. The ids are pinned a second time, `PINNED_IOS_LANE_IDS` (V6). A new lane is a row and its id there | A.1 has one list with a `platform` field. `lane.sh` and V6 hold every row of `.lanes` to Android's rules (APKs, an image, a deadline), so the iOS rows have a list of their own in the same file |
+| Workflow | `e2e-ios.yml` (then under a temporary name, §8.17): setup, tools, `configure`, boot, `prebuild`, then three fixed slots of three steps (attempt under `nick-fields/retry`, stop, finish), upload, needle discard, `Batch verdict` | B.3's `finish` stops the servers after the oracles. The recorder writes its account of itself when it stops, and an oracle reads it, so the stop comes first, as in the old job; it is a step of its own because every guard wants it under `always()`. B.3 builds the app before the boot; here the boot comes first, so that the host settles before the first launch (below), and a lane runs only if the build succeeded |
+| Runner | `tooling/e2e/ci/ios-batch.sh`: `plan`, `configure`, `prebuild`, `attempt`, `stop`, `finish`, `verdict`, `render`. The oracles moved from `lane.sh` to `wire-oracles-lib.sh`, one text for both platforms | — |
+| Reset | Before a lane's first attempt, once: first the job's checkpoint (`ios_sim_checkpoint`), which boots a dead simulator again, since no app of the lane has run (if it does not boot, the lane is `infra` and nothing is driven); then no `flutter` or `xcodebuild` of a killed attempt left, ports closed, the last lane's logs, journal and needles gone, app and container gone (the simulator's own list is asked), keychain, permissions, location, state Booted. Each step prints one line: done, refused (with the code), or could not tell. Any step not done: nothing is driven, the lane is `unproven` and red, and the retry step's second attempt refuses too. The next lane resets again for itself | `simctl privacy … reset all` names no app, which was meant as the wider reset. It is not one: on Xcode 27 it leaves every app's location answer, and Haven's goes with the uninstall (§8.13). For `ios-core`, whose lanes grant nothing, that changes nothing. The host half is new: B.1 lists the shared paths, and this proves them gone |
+| A lane's logs | `finish` ends and removes the app, collects the simulator's log from the lane's start instant and exports it, and refuses an export that is empty or holds an earlier line; a read that fails, or is cut off when the three have used their 360 s, makes the lane `unproven`, though what there is of it is still scanned and kept; scans what it staged; a leak leaves only a notice to upload, and so do logs that could not be searched for identifiers (§8.13); then `ios_sim_lane_boundary` boots a lost simulator again for the next lane, and charges the loss to this one only if it ran an app | The boundary has 7 fixtures, not 4. The collection takes `--start`, which B.1 left open: the third lane ends hours after the boot, and an archive of all of it could outlast the bound. In the old jobs all three reads took a median of 80–103 s and at most 200 (11 main runs each) over about half an hour of log; a lane's window is shorter |
+| Caps | 10 (scanner) + 10 (relay and recorder) + 10 (`configure`) + 15 (boot) + 35 (`prebuild`) for setup, 205 for the drives, 3 × (2 + 20) for stop and finish: 351, and 5.4 without a cap: 357, just under GitHub's 360 | B.1(vi) has 325, an estimate made without the stop steps and with one shorter pass per lane; `finish`'s own bounds add up to 19.5 minutes with every one of them used (3 × 30 s for the app, 6 × 60 s for the oracles and the summary, 360 s for the log, 300 s to boot again, 60 s for the scan), and the self-test holds that sum below the cap |
+| Old and new compared | `ios-batch.sh --self-test` runs each old step of `e2e-ios.yml` (deleted, §8.17) and the new lane under the same stubs and compares the whole environment each drive starts with (the job's, what every step before it leaves in `GITHUB_ENV`, each run under the stubs, and the step's own) and the actions before it, the servers and the drive, caps, every oracle's arguments, the two log queries, the scan's sinks by class and the uploaded files | — |
+| Freeze | `check_migrating_lanes_frozen.sh` pins `e2e-ios.yml` (deleted, §8.17) for the three lanes | — |
+
+**What the mirror lane does differently.** It runs once a run, not twice (B.1(i)). It has no recorder, so its logs are scanned with the host's needles alone; the old job scanned them with the core lane's too, and here nothing of that lane is left for them to find. Its transcript is no longer read beside the core lane's, so it carries its own floor of 4 lines, as the real-GPS, auth-tier and background-publish lanes do. And the target now loads the Rust library: the scan requires a line of Haven's Rust and of its Swift in each lane's window of the simulator's log, and the old job's window had them from the core drive.
+
+**What a batch shares, and what it costs meanwhile.** The poll and the live-sync lane compile different defines, and `flutter test` builds for its own target each time, so no lane reuses another's app. The three share one setup, one build of the tools, one cold build and one boot; each still pays its own incremental rebuild. Estimates from the medians of §3.1's second measurement: the batch takes 65–80 macOS-minutes; beside the two old jobs it adds that to every run, 15–18 % on 447. Once they go (93.5 minutes), a run is 14–28 minutes shorter: 22–25 for the shared part and 4–7 for the second mirror run, less the resets and the servers' own build. It has no cargo cache: the old job's cannot be read under another job's name, a hit saves 90 s, and the store is over its size (measured for all batches in §8.15).
+
+**Guards (B.6).** `lane_render.sh` renders both templates, one job per batch, each slot's environment, commands, caps, oracles and scan written in, and fails when the workflow is missing or renders no batch. `render` refuses the workflow unless everything from the first slot on is exactly the text it knows, so a `||`, a `continue-on-error`, a weaker `if:` or another upload path is red. The rendering is what `check_e2e_step_timeout_ordering.sh`, `check_e2e_lane_budget.sh`, `check_wire_oracle_lane_reachable.sh` and `check_logscan_wired_everywhere.sh` judge; the last has a rule for it, (l): every drive is followed by the scan of its own lane before the next one starts. `HAVEN_LIVE_SYNC` is required in every row. The six `#workflow=e2e-ios.yml` (deleted, §8.17) citations and the SQLCipher stimulus check stayed on the old file until §8.17.
+
+**A launch that never comes up.** On these Macs the app's first launch sometimes hangs. The lead is a host still overloaded after the simulator's boot (drills on the launch gate, 2026-12-28: a 1-minute load of 300 to 700 for 11 to 20 minutes; with a peak above 400, 8 of 42 launches took 150 s or more, one of which failed; at or below it, none of 90). `simctl install` is not the cause: the installer ends the app before that command returns. So the batch builds the app between the boot and the first lane: about 16 minutes, and that lane's own rebuild, about 5 more, before its launch. The price is a cold build beside a running simulator, against a median of 15 to 16 minutes before a boot: 17 to 22.4 minutes in the first four batches built for arm64 alone (the cap is 35), and for both architectures 26.6 in the first run below and 34.7 in `ios-profile`'s, whose cap is 55 (§8.14); the first run is below; whether the first lane still meets a busy host takes more of them. Such a hang reads as the launch stall the runner admits, whose one retry is the old one.
+
+**Xcode slow to answer after a boot.** Flutter gives Xcode's build settings query 60 s and one more try, and on a host that has just booted a simulator that can be too little: 59 of 258 first builds after a boot spent more than 60 s before Xcode's build step, and one job (161464269967) lost both tries. A build straight after the boot is the worst moment, and here it would cost three lanes. So `boot-ios-sim.sh` ended by asking the same question with more time, 120 s for each and 415 s in all, until an answer took at most 45 s; without one it warned, and the job went on (`docs/E2E_TROUBLESHOOTING.md` failure mode 36). It was one place for every iOS lane, the old ones included, and spent the boot step's cap, no attempt's. It was no retry: nothing had been built or tested when it asked. The question needs a configured project, and Flutter's configuring pass asks it too, under Flutter's limit; so the batch configures before the boot (`configure`), where that query took at most 22 s, and the old jobs already did. **Since 2026-12-29 a batch does not wait and does not need to:** two of 45 jobs lost both tries right after answers of 14 and 16 s, an old job's `flutter test` (162287550220) and a batch's cold `flutter build` (162287550172), and nothing the wait sees told them from those that passed. So a batch makes its cold build with `xcodebuild` itself, under the step's cap alone and with Flutter's arguments (`prebuild-ios-app.sh --build-only`), and Flutter asks next in the first lane, after a whole build, where it took at most 48 s in 220 jobs. The wait went with the old jobs (§8.17), and so did building the whole app in one call of that script: nothing else used either. Not chosen: waiting for the load to fall (11 to 20 minutes, and time alone did not shorten the first answer), or building the tools between the boot and the first query (the same few minutes that did not help).
+
+**The first run** (run 52233607283, 2026-12-28; every lane green at its first attempt, and both old jobs with it). The job took 61 minutes: 9 to the end of the boot step, 26.6 for the cold build beside the booted simulator, then 9.8, 4.6 and 11 for the three lanes, `finish` included. Xcode's own part of that cold build was 22.4 minutes, against 12.4 to 16.1 in the eight single jobs that built before their boot. The first lane got part of it back: its own build ended 3.7 minutes after its drive started, against 9.3 in the old poll job. The two old jobs took 48 and 50 minutes in the same run.
+
+| Asked of a Mac | Answer |
+|---|---|
+| How long Xcode takes to answer straight after a boot | Nine jobs of that run asked. The first ask took 31, 50, 81, 82, 88 and 100 s, and in three jobs it was cut off at its 120 s; those got theirs at the second ask, after 35, 57 and 65 s |
+| Whether the next ask is quick with no build between | Yes: 6, 10, 12, 13, 15, 25 and 25 s in the seven jobs that asked again after an answer above 45 s |
+| What the wait costs | 31 to 207 s in the eight single jobs, 122 on average; 87 in the batch, which no longer waits. It makes the failure rarer and does not rule it out (`docs/E2E_TROUBLESHOOTING.md` failure mode 36) |
+| The `reset:` lines on Xcode 27 | All that prove something were `done` before each of the three lanes: the list of apps, the keychain, the permissions without an app, the location, the ports, the processes, the files. For the permissions that said only that `simctl` exited 0, which it does without clearing a location answer (§8.13). Ending Haven and Settings was refused with exit 3 each time, as for an app that is not running |
+| The simulator's log | `log collect` takes `--start`, and both `log show` commands exit 0. Each lane's window met the `ios` sink's floor and its Rust and Swift lines, the mirror's too. The unfiltered export reached its 64 MiB cap in every lane, as in the old jobs |
+| Numeric caps from an output | The retry action read the planned `timeout_minutes` |
+
+**Only CI can still show** that `log show --start` cuts the window to the second (the unfiltered export is cut at its cap, so its first line is hours of output later than the start, and the filtered one has no line of an app that was not running yet); that a planned step cap really ends a step (none was reached); how a batch reads when a lane is red or a simulator is lost; and whether the times above are typical, since one run is one sample.
+
+**Not in this step:** `ios-location` (§8.13), `ios-profile` and the background-publish legs (§8.14), `ios-build` (§8.15), E1 and E2, the ledger file, and parity's red drill.
+
+### 8.13 Phase 5, step 2 as built: `ios-location` (2026-12-28)
+
+The second batch, on the runner of §8.12: `ios-auth-tier` (B7), then `ios-real-gps` (B4), in the job `e2e-ios-location`. The old jobs, `e2e-ios-auth-tier` and `e2e-ios-real-gps`, ran beside it, unchanged, until §8.17. It gates no release.
+
+| Item | Built | Differs from Appendix B or §8.12, and why |
+|---|---|---|
+| Rows | Three fields changed. `servers` says what a lane talks to: `none`, `relay` (one plain relay) or `recorder` (both relays and the recorder); it replaces the yes or no of `recorder`. `runner` names a lane's own script, which takes the simulator alone, prepares it (grant, simulated location) and calls the shared `run-ios-sim-scenario.sh`. `logs` names the transcripts that script keeps, which are staged, scanned as `drive`, and gone before the next lane | B7 and B4 need one plain relay and no recorder, which a yes or no cannot say. `plan` refuses a runner whose own scenario is not the row's |
+| Order | B7 first: the cold build is made for its target, as in its old job. B4's target is built warm by its own drive | — |
+| Not determined at the start | Every lane's reset, in both batches, now proves it by reading the store of the simulator's location daemon, since `simctl` can grant and reset a permission but not tell one. Maps is granted location first, and the store has to show it; then Maps' is reset by name, and neither Maps nor Haven may have an answer left. Haven's goes with its uninstall, a few steps before. A reset that names no app exits 0 and leaves every location answer, although `simctl`'s help calls the name optional (run 52276149342). A store that is missing, moved or written differently, a grant that does not show, or a reset that exits 0 and did nothing: the lane is not driven, and a `reset:` line says which | B.1(iii) asks for an assertion that the second lane starts there. An empty answer alone would not be one: a store that can no longer be read has none either, hence the grant to Maps |
+| The simulated location | `simctl` offers no way to ask which location is set, so the reset can show only that `location … clear` exited 0. The rest is order: `plan` refuses a batch in which a lane whose runner sets a location is followed by another, so no lane can meet one. The self-test pins which scripts set one: B4's and background publish's | A proof by reading it back is not possible; this one needs none. B4 also compares its first fix with its own coordinate, so a leftover from anywhere else is red there |
+| The simulator's re-boot | `attempt` spends the lane's first checkpoint before the reset. A lane with a `runner` gets another once the reset is proven, because its runner builds on the host first and asks again before it installs: a simulator that died beside that build has run no app of the lane, and is booted again as in the old job. If it does not boot, the lane is `infra`, not charged with a loss. One that dies after the lane's app ran is still lost. `plan` refuses a runner that does not ask | So a lane can boot twice, before its reset and after its build, 10 minutes at worst. The attempts took 17 and 15.5 minutes of their 45 and 35, whose cold-build share is spare since the pre-build |
+| A runner's refusal | `harness` for a lane's own runner too: those record a verdict for every failure, exit 2 included, and it read as `product` | — |
+| Caps | 80 for setup as in §8.12, 95 + 75 for the drives, 3 × (2 + 20) for stop and finish (the unused slot counts), and 5.4 without a cap: 322 | B.1(vi) has 270, made without the stop steps and with one shorter pass per lane. The attempts keep the old 45 and 35 minutes |
+| Old and new compared | §8.12's comparison, for each lane against its own old workflow, plus: every script the old job runs is one the batch's job runs | — |
+| Guards | (l) of `check_logscan_wired_everywhere.sh` sees any `run-….sh` as a drive, not the shared one alone. The tie of B4's coordinate to its needle reads the new row as well | — |
+
+**What the lanes do differently.** The needles are rotated once, as in the old jobs, and by each lane's reset; only a lane behind the recorder also rotates them with every attempt, since its needles are each drive's own. So a second attempt that is killed before it seals leaves the first one's manifest, which holds the same constants, and the scan still has its needles. If no manifest is left, as after a launch stall behind the recorder, the old jobs upload logs checked for key material alone. A batch, `ios-core` too, seals in `finish` what the test declared, or else the constants of `host-needles.sh` and the lane's own coordinate, and scans the logs with that. They are kept if clean; the lane is red all the same. If that seal fails, or the scan does not finish, a notice (`NOT_SCANNED.txt`) is uploaded in their place. What is not searched for by value, in either, is what the test minted in an earlier attempt behind the recorder: the simulator's log covers every attempt and the needles only the last one, so for those lines there are the constants and the structural rules. Neither has a cargo cache (§8.12). B4 no longer starts on a simulator that has run nothing: it follows B7, on what the reset leaves.
+
+**Minutes.** The batch took 64.6 minutes in its first whole run (52285499371): 34 to the first lane, 17 for B7 and 12 for B4, `finish` included. The old jobs took 33.7 (B4) and 43.6 (B7) built for arm64 alone (run 52279786734), 46.7 and 45.6 before that (52233607283). Beside them the batch is added to every run; once they go, a run is about 13 macOS-minutes shorter. These are single runs.
+
+**Goes with the old workflows (done, §8.17):** their two rows in `compare_with_old_jobs` and in the freeze; their lines in `KNOWN_UNWIRED_LANES` and `e2e_lane_budget.manifest`; the workflow named for each in `app_lifecycle_test.dart`, which reads there that the engine is compiled out and must then read it from the row.
+
+**What three runs on a Mac showed** (Xcode 27). In run 52270990193 the batch granted Maps location and saw it in the store at once, but `privacy … reset all` without an app left it there for the 10 s allowed, so the proof refused both lanes and drove neither. Run 52276149342 then read the store after each command, up to 37 s, all of them exiting 0:
+
+| Command | Location answers in the store |
+|---|---|
+| `privacy … reset all` or `reset location`, no app named | all stay, a test app's and Maps' |
+| the same with an app's id | that app's is gone at once |
+| `uninstall` | that app's is gone at once, and stays gone after a reinstall |
+
+A fresh simulator's store holds no location answer, and the file survives all of these. The reset now names Maps, and the self-test's `xcrun` behaves as in the table; with the old reset it is red.
+
+Run 52285499371 drove the batch with the new reset, alone on one Mac: the reset was proven before both lanes, and B7, then B4, passed at the first attempt. A small app that prints its own `authorizationStatus` then agreed with the store: While Using and Always after the grants, not determined after a reset by name and after an uninstall and reinstall. After the reset that names no app it printed no status, so for that one there is the store alone.
+
+**Still open:** what `reset all` does to permissions other than location. If the store moves or changes its form, every lane of both batches is red and undriven, and names it; that is the instrument's fault and no lane's.
+
+**Not in this step:** `ios-profile` and the background-publish legs (§8.14), `ios-build` (§8.15), E1 and E2, the ledger file, and parity's red drill.
+
+### 8.14 Phase 5, step 3 as built: `ios-profile` and the background-publish legs (2026-12-28)
+
+The last simulator lanes, on the runner of §8.12, one lane to a batch: `ios-profile` (the public profile and its photo) and `ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync` and `ios-bgp-when-in-use-poll`. `e2e_profile_ios` and `e2e-ios-background-publish` ran beside them, unchanged, until §8.17. None of the four gated a release until then: a release required `E2E Public Profile (iOS) / e2e_profile_ios` (`check_ci_verdict.sh`), and that name moved to the profile batch in the change that deleted the old lane.
+
+They stay four jobs. The profile lane is alone because a release will require it, so no other lane may hold it up. A background-publish leg may take two attempts of 70 minutes, and two such legs in one job are over GitHub's 360 (B.1(vi)). So these batches share no build and no boot: what they bring is one mechanism to maintain instead of three, not minutes.
+
+| Item | Built | Differs from Appendix B or §8.12, and why |
+|---|---|---|
+| The profile lane's servers | `servers: profile`: the relay, the three relays of the profile pool and both Blossom servers, with the old command's arguments, control ports included. The reset proves all their ports closed and their logs gone; `finish` stages, scans and uploads each log by name | The old scan listed whichever profile relays had left a log. One that is missing here is a file the scan cannot read, so the lane is not a pass |
+| Two architectures | `two_archs: true` on the batch. `plan` leaves `FLUTTER_XCODE_ARCHS=arm64` in the job's environment for every batch but that one, before anything is built; `prebuild` ends with the old job's `lipo` check, word for word. `check_ios_simulator_arch.sh` holds the batch to B.7's rules, and every other batch to arm64 | The variable stood in the workflow's own `env:`, which cannot leave it out for one batch; an empty value would reach Xcode as `ARCHS=` |
+| Order | `configure`, boot, `prebuild`, as in every batch. So the first build after the boot is Xcode's own, and Flutter's query comes after a whole build (§8.12); `render` refuses another order | Both old jobs build before the boot, and the first build after it is their drive's own. For the profile batch this costs most: its cold build took 34.7 minutes beside the simulator, and the order stays (§8.12) |
+| Built servers | A verb, `servers`, builds the relay and the recorder, and Blossom for the batch that has it, outside the attempt, as the old jobs do | — |
+| The system's lines about the app | `lifecycle_log: true`: the old jobs' third query (every other process that names the app), cut to its last 16 MiB, scanned under `ios` and kept. It may be empty, and then says so in the old job's words; a line from before the lane makes the lane `unproven`, as in the other two | — |
+| Time to read the log | A lane with no recorder has the time its oracles would have had as well: 720 s in all. `finish`'s bounds still add up to 19.5 minutes under its cap of 20 | The old legs took a median of 3.1 to 3.7 minutes to read the log and up to 7.5 (25 runs each), more than the 360 s of a lane with oracles |
+| The simulator's re-boot | `run-ios-bg-publish.sh` builds and then asks for the simulator before it installs, so its lanes get the fresh checkpoint of §8.13 | A leg can boot twice, 10 minutes at worst, where check 15 of `check_ios_background_publish.sh` prices one in an attempt's 27 minutes around its drive. Those still hold 15 for a cold build, which the attempt no longer makes |
+| Caps | Setup 80 as in §8.12, and 100 for the profile batch: `plan` gives a batch of two architectures 55 minutes for its cold build, not 35 (`prebuild_cap_of`). Profile: 65 for the drive, 66 for stop and finish, 5.4 without a cap: 237. Background publish: 145 or, on the poll path, 139, the same 66 and 5.4: 297 and 291. The self-test holds every job's cap to that sum, and each cold build's cap to half as long again as the slowest measured. Attempts keep the old 30, 70 and 67 minutes | B.2 has 135 and 230/230/224, the old jobs' own, which had no cap on their diagnostics or on the servers' build |
+| Old and new compared | §8.12's comparison, for one job of `e2e-profile.yml` (deleted, §8.17) and for each leg of the old matrix, plus: the legs are exactly the lanes; the old jobs' own collection and scan steps are now run under the stubs, not read, so a sink list built in a loop is compared as well; the sizes the log is cut to; and the architecture check | — |
+| Who runs them | `ci.yml`, in every run, like the first two: after the static checks and the analyzer, and in `verdict` | — |
+
+**The background-publish verdicts** (`holds`, `leak`, `relaunched`, `unproven`) are reached inside the attempt, by `run-ios-bg-publish.sh`: it owns the wire probe that outlives the app, and waits for it, before it returns. The runner's `stop` and `finish` come after, so the relay is up for as long as the probe reads it, and nothing of the runner's touches the simulator before the verdict stands. The self-test compares the command and the environment that runner is given with the old leg's. What changes is around it:
+
+- The simulator is reset inside the first attempt, before the runner starts, which took 12 to 15 s before each lane of `ios-core`'s first run.
+- `finish` ends and removes the app before it reads the log. So the system's lines may end with that; a line about the app that is later than the runner's verdict is the runner's doing.
+- A leg whose P3 is `unproven` is red as `product`, not as `unproven`: its script records every failure of its own as final (`genuine`), and the runner reads that. The leg's log says `P3 has NO verdict` and why; the word in the table only says where to look.
+
+**What else the lanes do differently.** There is no cargo cache (§8.12). When no attempt sealed needles, `finish` seals the constants and the logs are kept if they are clean, the lane red all the same (§8.13); the self-test holds what that seal exempts, the three profile relays and both Blossom servers too, to what the lane's own runner exempts. Location is the only permission any of the four is given, by `simctl privacy … grant`, and the old jobs give no other; so it does not matter here that nobody has measured what `reset all` does to the rest, and each has its simulator to itself.
+
+**Guards.** Checks 15 and 18 of `check_ios_background_publish.sh` (every leg's attempt outlasts its drive's own timeout by what surrounds it; a poll leg exists and runs under While Using) read the old matrix; check 20 holds the lanes of the manifest to both (since §8.17 they read nothing else).
+
+**Minutes.** The old profile job took a median of 38.9 minutes (at most 48.1) and the legs 53.9, 54.0 and 55.5 (at most 65.9), 25 green jobs each. In their first run on a Mac (52298948447) the profile batch took 58.3 minutes, 34.7 of them for the cold build, the only one still for two architectures, and the leg `when-in-use-live-sync` 51.1, with 17.5 for its own. If the two legs that have not run take as long, the four add about 210 macOS-minutes to every run that has them beside the old jobs, and save none when those go. Until then the four also share GitHub's five Mac slots with every other Mac job, so main's run ends later, and a release tagged before it has ended is more likely to meet the gate's deadline of 180 minutes.
+
+**Goes with the old workflows (done, §8.17):** their rows in `compare_with_old_jobs` and in the freeze; their lines in `KNOWN_UNWIRED_LANES` and `e2e_lane_budget.manifest`; the first line of `BOTH_ARCHS` in `check_ios_simulator_arch.sh`; checks 15 and 18's own reading of the old matrix; and the release's required name, which becomes the batch's. With that name, two limits made for the old job's cap of 135 minutes: the gate's own deadline of 180 (`DEADLINE_SECS` in `check_ci_verdict.sh`) and the 190 of the job that runs it in `release-build.yml`. The batch's cap is 237, so both must be set anew in the same change, or a slow run that is still going fails a release.
+
+**What the first run on a Mac showed** (52298948447: `ios-profile` and `ios-bgp-when-in-use-live-sync`, both green at the first attempt, every scan clean):
+
+- The profile lane's servers behave under the batch. All four relays and both Blossom servers answered, the media port with them; the peer got the photo, which the first server gives only from that port, and the refused upload went to the fallback.
+- The cold build for two architectures took 34 min 42 s, 18 seconds under the cap it had then. The two builds it was set by had taken 1597 and 1649 s.
+- The leg's app was seen in the background 17 s after its drive was ready, published and received there, and after the disable the probe read the relay and found nothing in the settle window.
+- The whole of `finish` took 95 s for the profile lane and 139 s for the leg, and no read of the log was cut off.
+
+**Only a Mac can show** what is still open: the other two legs; a run where iOS reclaims the app in P3's window, since here it survived and none of the four verdicts was called for; what the system says of the app in the leg's log, which was scanned clean but is uploaded only from a red run; and how far the times above vary.
+
+**Not in this step:** `ios-build` (§8.15), E2, the ledger file, two background-publish legs in one job (B.1(vi)), and parity's red drill.
+
+### 8.15 Phase 5, step 4 as built: `ios-build`, and the shared cargo cache not built (2026-12-29)
+
+One macOS job, `ios-build` in `.github/workflows/ios-build.yml`, runs what `build-check.yml`'s `ios` and `cross-check.yml`'s `apple` run (B.5, owner decision D4). Both old jobs ran beside it, unchanged, until §8.17. It gated no release until then: a release required `Cross-Platform Compile / Apple (macOS + iOS)` (`check_ci_verdict.sh`), and that name moved in the change that deleted the old jobs.
+
+| Item | Built | Differs from Appendix B, and why |
+|---|---|---|
+| Commands | The device build and its three checks (native pins, SDK floor, SQLCipher's logger), then `cargo check` for `aarch64-apple-darwin` and `aarch64-apple-ios`, each as in its old job. Every step of the build is unconditional; the two `cargo check` steps run whatever became of the steps before them, because the two proofs were independent as two jobs | B.5 does not name the native-pins check, which is newer than it is |
+| Configuration pass | `flutter build ios --debug --no-codesign --config-only` under `retry_on_network_failure.sh`, a step of its own before the build. It is where `pod install` and the Swift packages meet the network; the build itself is still tried once | — |
+| `needs:` | `[rust, guards, flutter]`, as every iOS-only job. Dropping `gradle-deps` is right: the job runs no Gradle, and `build-check.yml` waits for it only for its Android jobs | — |
+| Cargo cache | `shared-key: cross-apple-xcode27-apple`, the name rust-cache gives the entry of the old `apple` job, whose workspaces and toolchain are the same. So nothing is added to the store. On `main` the job that looks later usually finds what the other saved; if neither found it, both try to save it and the later one logs that it could not, as the second Android core lane does today | A key of its own would have been one more entry of 0.5 GB |
+| Cap | 60 minutes, twice the sum of the slowest green runs of the two old jobs (11.9 and 17.9) | — |
+| Old and new compared | `check_ios_build_matches_old_jobs.sh` derives the whole of `ios-build.yml`, comments aside, from the live text of the two old jobs and compares it: any step, flag, condition, environment or runner that is in one place only is red, whichever file it was changed in | Used instead of a frozen hash (`check_migrating_lanes_frozen.sh`), which holds whole files: these two also hold the Windows and Android jobs, which stay |
+| Guards | G9 (SDK floor) reads this file as it reads `build-check.yml`, with five mutations more, one of them of G10; G10's test for a job that builds for iOS (`flutter build ios`, `aarch64-apple-ios`) was read against it and matches. `check_live_sync_define_declared.sh` lists the file among those that build the shipped default. The Flutter pin, the pinned actions and `verdict` hold it without a change | — |
+
+**Minutes.** In main runs 52219993693 and 52340883683 and in pull request 242's run 52312481657 the two old jobs took 17.8, 18.6 and 15.2 minutes together. What the merge saves of that is one setup, about 20 s, and on `main` one cache save, about 23 s: less than B.5's estimate of 3 minutes. Its worth is the Mac slot. Until the old jobs go it adds 15 to 19 macOS-minutes to every run.
+
+**How much parity it needs.** §5 asks for five green main runs side by side. That stands, but the commands are held equal by the guard, so what a Mac can add is only that they work in one job: the first green run shows that, and a red drill (a failed `cargo check` and a failed probe, each turning the job red) shows the rest. Further runs beside the old jobs would show the same text running again.
+
+**Goes with the old jobs (done, §8.17):** `ios` in `build-check.yml` and `apple` in `cross-check.yml`, whose other jobs stay; `check_ios_build_matches_old_jobs.sh` (a `retired` line in `guards.manifest`); G9's reading of `build-check.yml` with its three mutations; and the release's required name, which becomes `iOS Build / Device build and Apple cross-check`, with `ios-build.yml` added to `GATE_WORKFLOWS`. The two `enforce-elsewhere` lines of `check_ios_app_sdk.sh` and `check_ios_native_pinned.py` move to `ios-build.yml`. The old `apple` job starts at once and this one waits for the static checks, so the gate then hears of it later.
+
+**One cargo cache for the simulator batches: measured, not built.** The question was whether one key shared by the six batches would shorten their cold build. Read from the logs of the three runs above (decimal units):
+
+| Asked | Measured |
+|---|---|
+| Does the kind of entry the old lanes have shorten it? | No. It holds the scanner's and the relay's builds and the crate downloads, about 371 MB, and nothing of the app's Rust, which cargokit builds in Xcode's own directory. Pre-build with the entry and without, by run: 853 s against 783 to 1173, 533 against 536 to 1187, 629 against 485 to 681 (lanes for arm64 alone). It saves the 80 to 90 s of tool builds, as §8.12 says |
+| What could an entry with cargokit's own directory save (E2)? | At most the crates that are not Haven's: done after 216 s in E1's arm64 job. The five arm64 batches took 995 to 1387 s for that build, so 16 to 22 %, or 18 minutes a run if every batch found the entry, before its restore. Built beside a simulator the same crates may take longer than 216 s, which was not measured. Haven's own crates and the link are built again in any case |
+| Its size | 468 MB for arm64, compressed; 0.84 GB with the tools |
+| Can the batch for two architectures share it? | It can read it, and would find its arm64 half but not the x86_64 one (281 and 192 s of the build in E1's job for two architectures; the profile batch's own log does not split them). rust-cache does not add to an entry it found, so the half that is there is that of whichever batch saved first; if that is the profile batch, every batch loads both halves, a size not measured |
+| Would the entry be there? | Mostly not. The two main runs saved 17.6 and 17.8 GB into the 10 GB store, 8.5 and 14.4 GB of it before their first simulator lane looked. Of the 33 Mac jobs in the three runs that look for a cargo cache, 5 found their entry: 2 of them because a twin with the same key had saved it about two hours earlier in the same run, 3 in the pull request's run, saved by that day's main run at 06:00 or later. What it had saved from 05:10 to 05:39 was gone |
+
+So it is not built. It would add 0.5 to 0.8 GB to a store that a main run fills nearly twice, where `haven-core`'s 1.0 GB, which the job every lane waits for would use, was missing in all three runs; and it is unproven that cargo accepts such a directory after a restore. The entries of the old iOS lanes (7, 2.6 GB) and the old Android ones (14, 4.4 GB) go with their workflows. A main run then still saves about 10.8 GB. E2 is worth its trial once that is clearly under 10; the trial is a Mac job that restores the directory and shows how many crates cargo builds again.
+
+**Only a Mac can show** that the configuration pass and then the build pass in this job, that the cross-check passes after them on the same machine, that the job finds the entry `apple` saved, and what it takes.
+
+**Not in this step:** E2, the ledger file, two background-publish legs in one job (B.1(vi)), and parity's red drill.
+
+### 8.16 Phase 6 as built: one lane by hand, and `e2e-live-sync.yml` (deleted) (2026-12-29)
+
+`e2e-nightly.yml` takes a `filter` when it is started by hand: `nightly`, the default, for what the schedule runs, or the id of one lane, on any branch: `gh workflow run e2e-nightly.yml --ref <branch> -f filter=ios-core-live`. That replaces the two jobs of `e2e-live-sync.yml` (deleted), now three starts, `core-live`, `ios-core-live` and `ios-bg-mirror` (the old iOS job's mirror step), and gives every other lane the same.
+
+| Item | Built | Differs from the plan, and why |
+|---|---|---|
+| The schedule | Runs the jobs it ran, with the same inputs, permissions and caches: it reads no input, its plan is given the word `nightly`, and the Gradle, relay image and Rust jobs still wait for nothing. One job more is listed, the iOS one, skipped | — |
+| The filter | Text someone typed. The workflow hands it to `lane.sh plan` through the environment, and every job after that gets an id from the manifest, never the text. It is compared whole. What answers to nothing, an empty filter, a batch's id and an id with something after it included, ends the plan with exit 2 and one line that quotes it. The plan job is then red, no lane starts, and the run is red | — |
+| An Android lane | The row, as `e2e-live-sync.yml` (deleted) ran `core-live` | — |
+| An iOS lane | `lane.sh plan` finds the id among the batches' lanes, has `ios-batch.sh plan` accept it, and answers `platform=ios` and the id. `e2e-ios.yml` gets that id as its `batch`: where `ios-batch.sh` takes a batch's id it takes a lane's too, as a batch of that lane alone, with its own cold build, its own servers and a verdict that asks for no other lane. `ios-profile-sharing` stays a build for two architectures | None (B.2). The template is unchanged, and the guards need no rendering of such a batch: what it runs is one slot of the batch that holds the lane |
+| Its job's cap | 357, a literal: `ios-core`'s, the largest. `ios-batch.sh` refuses one below any batch's, since no lane takes longer than the batch that holds it. Each step has its own cap as always | A cap of its own for each lane would be the template's fixed caps added up in one more place |
+| What is skipped | For an iOS lane the Gradle set, the relay image and the Rust jobs do not start: their `if:` reads the id's prefix, `ios-`, which `ios-batch.sh` requires of every iOS id. So nothing on the schedule waits for the plan | — |
+| `verdict` | It has to tell a job the plan left out from one skipped because something failed. `check_all_jobs_passed.sh` holds the two lists of jobs, by platform, and is told the platform by the plan's output. Only the other platform's jobs may be skipped; the plan itself never, and a plan that failed excuses nothing. V7: no other workflow's verdict may be told one, and this one only by that output. `ci.yml`'s knows no exemption, as before | C.4 has only the set of files the script reads. "A skipped job is red" cannot stand word for word in a run that may hold either platform; a job wrapped so that it always succeeds would have hidden the skip from the verdict |
+
+**Couplings.** `check_all_jobs_passed.sh` holds three workflows to a `verdict`, not four; `check_wire_oracle_lane_reachable.sh` loses that file's exemption; `lane.sh --self-test` its two lines. `check_relay_image_once.sh` and `check_gradle_build_hardened.sh` name no caller and needed no change. The comment of `e2e-ios.yml` (deleted, §8.17) that cites runs of the deleted file marks it so, and the file's pin in `check_migrating_lanes_frozen.sh` is new for that; no step changed. `gradle_deps.sh` still trusts a set only from the nightly's schedule, never from a start by hand.
+
+**Proved in CI, on f9536fe1.** Run 52435682299, started with the default, ran the jobs of the last scheduled nightly, 52441212173, compared name by name, and skipped the iOS one: the green nightly through the reusables that C.6 asks for. Run 52435709203, started with `ios-bg-mirror`, ran the plan, that lane alone on a Mac and `verdict`, and skipped the rest. Both passed at the first attempt. Not shown yet: the schedule's own start of this file, which reads the default branch.
+
+### 8.17 Phase 5 as finished: the old iOS workflows are gone (2026-12-29)
+
+Every iOS lane is a row of a batch and runs once per run, and `ios-build` is the only device build. `ci.yml` has 26 jobs, 6 fewer, and a run has eight Mac jobs: the six batches, `ios-build` and the launch gate. The lists "goes with the old workflows" of §8.13 to §8.15 are done, and what they missed is marked below. The batch workflow then took the name of the first of them, in a change of its own ("The rename" below); so `e2e-ios.yml` is a deleted file in every record of the time before, and the batch workflow in every other text.
+
+| Gone | In its place |
+|---|---|
+| The old `e2e-ios.yml` (deleted), called twice | `ios-core-poll`, `ios-bg-mirror`, `ios-core-live`. The mirror ran twice a run and runs once: both runs compiled the engine out and asserted the same (B.1(i)) |
+| `e2e-ios-auth-tier.yml`, `e2e-ios-real-gps.yml` (deleted) | `ios-auth-tier`, `ios-real-gps` |
+| `e2e-ios-background-publish.yml` (deleted), three legs | `ios-bg-publish-when-in-use-live-sync`, `ios-bg-publish-always-live-sync`, `ios-bg-publish-when-in-use-poll` |
+| `e2e-profile.yml` (deleted) | `ios-profile-sharing`, which still builds both simulator architectures and checks them |
+| `ios` in `build-check.yml`, `apple` in `cross-check.yml` | `ios-build.yml`, every command unchanged (§8.15) |
+| `ios-batch.sh --self-test`'s comparison with the old files | `tooling/e2e/ios-lanes.pins.txt`: per lane its caps, environment, servers and drive, oracles with their arguments, log queries and cuts, scan sinks, staged files; per batch its setup actions, cold build, stops and scripts, all literal. Written in the commit before this one, where the comparison still ran beside it: one run of the self-test found the same lanes equal to the old files and to the pins. It must name exactly the manifest's batches and lanes |
+| The wait for Xcode at the end of `boot-ios-sim.sh`, and `prebuild-ios-app.sh`'s build by Flutter | Nothing: only the old jobs used either. A batch builds with `xcodebuild` after its boot (§8.12), and the launch gate always did |
+| `check_migrating_lanes_frozen.sh` | Retired: no old file is left to freeze. That every batch lane is accounted for is the pins file's rule and V6's |
+| `check_ios_build_matches_old_jobs.sh` | Retired with the two jobs it compared `ios-build.yml` to. G9, the live-sync guard and the Flutter pin guard hold the file as they held the old ones, and G18 of `check_release_launch_gated.sh` holds what only that comparison did: the SQLCipher probe and the two `cargo check` targets |
+
+**The release gate.** 18 required jobs, as before: `E2E iOS (profile batch) / batch` for the old profile job, `iOS Build / Device build and Apple cross-check` for the old Apple cross-check, which makes the gate stricter by the device build and its three checks (owner decision D4). One workflow serves all six batches, so `check_ci_verdict.sh` finds a gating batch by the one `ci.yml` job that calls it for that batch, and a batch that is not on its list is not required. Its deadline is 330 minutes, not 180, and the job that runs it 350, not 190: the profile batch's cap is 237 minutes, it starts after the rust stage, and eight Mac jobs share GitHub's five slots. More is not to be had, since GitHub ends a job at 360. A main run in which the batch waits longer than that for a Mac fails the release, which is then re-run by hand once the run is over.
+
+**Guards that read an old file as text, and read the batches now:** `check_ios_background_publish.sh` (checks 15 and 18, through check 20), `check_ios_simulator_arch.sh`, `check_sqlcipher_logger_omitted.sh`, `host_needles_tie.rs`, `app_lifecycle_test.dart`, and the six `#workflow=` citations of the privacy manifest, which rule 6 reads through `lane_render.sh`. On no list: `check_ios_app_sdk.sh`'s and `check_ios_native_pinned.py`'s `enforce-elsewhere` lines need a `changed` line each, since the workflow is part of how a row runs.
+
+**Floors and lists, counted again by hand.** `check_logscan_wired_everywhere.sh`'s `MIN_CAPTURING_JOBS`: 26 less the five old iOS jobs is 21, and the floor is that count. `check_wire_oracle_lane_reachable.sh` loses four exemptions and `e2e_lane_budget.manifest` five lines, the old jobs'; the batches had their own. `ios-batch.sh --self-test` runs 347 cases, the 94 of the comparison fewer.
+
+**Parity (C.6), shown.** (1) Consecutive completed main runs with every old job and its batch green. The attempts of 52781931728 from the third on are full re-runs of one commit (`49bd1dd9`), which the owner let count (2026-12-29 and 2026-12-31).
+
+| Batches | Green runs in a row | Which |
+|---|---|---|
+| core, location | 9 | 52411703706, 52456968957, 52560850548, 52689278962, 52781931728 (attempts 1, 3, 4, 5, 6) |
+| profile, both live-sync background-publish batches | 8 | the same without the first, which did not have them yet |
+| `ios-build` | 6 | 52689278962, 52781931728 (attempts 1, 3, 4, 5, 6) |
+| poll background-publish batch | 5 | 52781931728 (attempts 1, 3, 4, 5, 6) |
+
+Run 52560850548 was red outside these lanes and skipped the old build job, so `ios-build` does not count it. Two jobs got no Mac (failure mode 10) and are counted by their one re-run: the location batch in 52560850548, the old Apple cross-check in 52781931728's first attempt. The poll batch's count starts again after 52689278962, where it failed (163069475299): the app was not in front within 60 s. The old job beside it passed, and so did the batch's re-run, which is not counted. The cause is unknown; that failure now names the app's last state (failure mode 35).
+
+(2) The diff of every oracle and scan call: the self-test's comparison named above covers each lane's oracles and sinks; a runner's own scans are one script on both paths, given the environment and arguments just compared. (3) The red drill of each lane class and of `ios-build`, next.
+
+**The red drills (C.6, part 3), 2026-12-29.** Two throwaway branches over `eda7034b` and the batches' own cold build (`3afcc05a`), never merged and never a pull request: run 52517171038 broke every lane and `ios-build`, run 52508023537 the core lanes a second way, since a failed drive skips the wire oracles on both paths. All 20 Mac jobs were red, and in every lane the old job and the batch for the same planted reason.
+
+| Lane | Planted | Red on both paths |
+|---|---|---|
+| ios-core-poll | the end marker is not printed; then a kind Haven never publishes, and no plane checker once the drive has passed | the missing `INV-ui` and the scan's floor (rc 4); then kind 10063 on the wire (rc 1), the plane oracle that could not run (rc 3), the correlation's floor (rc 4) |
+| ios-bg-mirror | the app mirrors the opposite of its catch-up flag | the test's assertion |
+| ios-core-live | the canary coordinate in the proxy's log; then the journal's second half cut off | the scan's leak; then the wire oracle's missing sentinel (rc 4) |
+| ios-auth-tier, ios-bg-publish-always-live-sync | the blue bar asked for under a confirmed Always; the canary in the relay's log | the indicator's assertion; the scan's leak |
+| ios-bg-publish-when-in-use-live-sync and -poll | a pause stops the publishing; the canary in the relay's log | the paused-publish assertion; the scan's leak |
+| ios-real-gps | the peer's proof is not reported; the relay's log is gone | the missing `[b4] PEER_DECRYPT_MATCH`; the scan that could not see (rc 3) |
+| ios-profile-sharing | the end marker is not printed; the canary in the relay's log | the missing `PROFILE-peer`; the scan's leak |
+| `ios-build` | a tracer string of SQLCipher's in the app; an error only `cargo check` for the Mac meets | both, in one job; in the old build job and the old Apple cross-check, one each |
+
+Not broken on a Mac, and held by the scripts' self-tests alone: the MLS-id finding of the correlation, a canary on the wire, the proxy's sidecar check, a leak in the unified-log exports or the transcript, the background-publish phases after the first pause, the auth tier's while-using run, `ios-build`'s pins, SDK floor and `aarch64-apple-ios` check, the profile build's two-architecture check, and the infrastructure outcomes. The old real-GPS job (162477175302) got no Mac in two hours and was cancelled by GitHub (failure mode 10); its one re-run (162555777962) is the result above.
+
+**The rename (2026-12-29).** The batch workflow left its temporary name for `e2e-ios.yml`, and what names the file followed: its seven callers, `lane_render.sh`, `ios-batch.sh`, the guards' constants and exemptions, the six `#workflow=` citations, comments and documents. Nothing any run does changed. As on Android (§8.11), the display names stay, since a release reads its required jobs by them, and the records of the first file say it is deleted. `check_logscan_wired_everywhere.sh`'s self-test had an invented lane in a file of that name, which its rule for the batch workflow would now have judged; the invented file has another name.
+
+**Only CI can show** that `ci.yml` without the old callers runs through and that a release gate over such a run reads its 18 jobs.
 
 ## 9. Measures of success
 
@@ -854,7 +1167,7 @@ removed (Appendix C.9):
 | Runs needing a second attempt | 26 / 70 (37 %) |
 | Time to verdict, attempt 1 | median 9.7 h, p90 19.0 h (65 runs) |
 | Runner time per run | median 18.7 h |
-| macOS minutes per run | 486 sum of medians; 447 measured mean |
+| macOS minutes per run | 486 sum of medians; 447 measured mean (2026-12-24/25: 447 sum of medians over 13 runs) |
 | macOS queue wait | median 43–319 min by job |
 | macOS pool use, busiest days | 61–86 % completed runs; 68–93 % with cancelled runs |
 | Pull requests that only repair the CI | 22 / 70 |
@@ -873,15 +1186,16 @@ removed (Appendix C.9):
   a sibling job can replace a same-run artifact.
 - ~~Whether a `docker load`ed image answers to its digest reference.~~
   Answered in phase 0 (§8.1): not until it is given a name in its repository.
-- `flutter test`'s architecture selection on iOS; the simulator reset
-  commands on Xcode 27; whether any iOS lane's assertions depend on a fresh
-  keychain beyond what the reset restores.
+- `flutter test`'s architecture selection on iOS; ~~the simulator reset
+  commands on Xcode 27~~ (answered in phase 5, §8.12: each exits 0; what the
+  permission reset leaves is proven per lane, §8.13); whether any iOS lane's
+  assertions depend on a fresh keychain beyond what the reset restores.
 - Define carry-over across consecutive APK builds in one tree.
 - Self-hosted runner rules for user-owned public repositories (the GitHub
   docs site was not reachable; the limits and merge-queue facts were read
   from the docs' source repository).
-- Every estimate. In particular the iOS incremental rebuild (3–9 min) rests
-  on three observations.
+- Every estimate. The iOS incremental rebuild (3–9 min) rested on three
+  observations; it has been measured since, over 64 lane jobs (B.0).
 
 ## 11. Validation record
 
@@ -951,11 +1265,11 @@ comments, so each row carries a `why` string. Schema (Android fields):
 | `apks[]` | `{target, defines_extra?}` — one debug APK per `IT` target |
 | `device` | `{api, image, memory_mb?}`; arch is always x86_64, profile always pixel_6 (template constants) |
 | `infra[]` | components `lane.sh` starts and tears down: `strfry`, `strfry-r2-nip77`, `strfry-gated`, `strfry-planes`, `fault-relays`, `profile-relays`, `local-blossom`, `blossom-fallback`, `wire-proxy`, `egress-guard`, `app-egress-gate` |
-| `drive[]` | one or more invocations, run in order, each `{argv, drive_env?}`: the argv of the lane's existing `run-*.sh` with `{apk:<name>}` placeholders, and the per-invocation variables that are not dart-defines (`HAVEN_DRIVE_TIMEOUT` is 28m / 12m / 20m / 27m by lane against a default of 20m; relay-management is **two** invocations with a different log directory each, `e2e-relay-management.yml:394`) |
+| `drive[]` | one or more invocations, run in order, each `{argv, drive_env?}`: the argv of the lane's existing `run-*.sh` with `{apk:<name>}` placeholders, and the per-invocation variables that are not dart-defines (`HAVEN_DRIVE_TIMEOUT` is 28m / 12m / 20m / 27m by lane against a default of 20m; relay-management is **two** invocations with a different log directory each, `e2e-relay-management.yml:394` (deleted)) |
 | `deadline_min` | the inner `run-with-deadline.sh` bound (today's literal) |
 | `uncapped_min` | today's measured `# job-uncapped-minutes:` value (C6) |
 | `logscan_profile` | `host` \| `proxy` |
-| `oracles[]` | host oracles, each a row of `lane.sh`'s dispatch table: `wire-journal`, `wire-correlation`, `wire-canaries`, `wire-planes`, `proxy-sidecar`, `app-egress-verdict`, and `egress-report` (the host guard's own verdict, which today reddens the lane when its capture is absent or empty, `e2e-android.yml:551-562`; required on every row with `egress-guard`) |
+| `oracles[]` | host oracles, each a row of `lane.sh`'s dispatch table: `wire-journal`, `wire-correlation`, `wire-canaries`, `wire-planes`, `proxy-sidecar`, `app-egress-verdict`, and `egress-report` (the host guard's own verdict, which today reddens the lane when its capture is absent or empty, `:551-562` of the old `e2e-android.yml` (deleted, §8.11); required on every row with `egress-guard`) |
 | `diag[]` | named diagnostic slices (clock, perms+appops, location, power …) |
 | `caller` | the `ci.yml` job that runs the row: `e2e-android` for most; each release-gate row has its own |
 | `release_gate`, `nightly` | booleans. `nightly` is true for exactly today's nightly set — `core-poll`, `integration`, `relay-management` (`e2e-nightly.yml`) — and false elsewhere |
@@ -963,7 +1277,7 @@ comments, so each row carries a `why` string. Schema (Android fields):
 Step and job caps are **derived**, never typed: `step_cap = deadline_min + 1
 (kill grace) + 7 (boot timeout 420 s) + 2`, `job_cap = fixed template step caps
 + step_cap + uncapped_min` — the same arithmetic the lane headers do by hand
-today (e2e-clock-skew.yml:263, before §8.4 deleted it: "41m = 31 + 1 + 7 …").
+today (e2e-clock-skew.yml:263 (deleted, §8.4): "41m = 31 + 1 + 7 …").
 
 Worked rows:
 
@@ -1152,7 +1466,7 @@ skipped step or a missing record is red.
 
 | Mechanism | Status |
 |---|---|
-| Matrix values in `runs-on`, `name`, `env`, job and step `timeout-minutes`, step `if:` and `with:` | Documented (the context-availability table of the Actions docs) and **already used here**: `e2e-ios-background-publish.yml:372` computes its job cap from `matrix.live_sync`. Job-level `if:` has no `matrix` context; the design does not use one |
+| Matrix values in `runs-on`, `name`, `env`, job and step `timeout-minutes`, step `if:` and `with:` | Documented (the context-availability table of the Actions docs) and **already used here**: `e2e-ios-background-publish.yml:372` (deleted, §8.17) computes its job cap from `matrix.live_sync`. Job-level `if:` has no `matrix` context; the design does not use one |
 | `strategy.matrix.include: ${{ fromJSON(inputs.x) }}` inside a reusable workflow | Documented; `inputs` is available to `strategy` |
 | Matrix job display names | `E2E Android / lane (clock-skew)` — the form the bg-publish legs already have in the run history (`… / e2e_ios_bg_publish (when-in-use-live-sync)`) |
 | Step `continue-on-error` | Not used on any verdict-bearing step |
@@ -1160,7 +1474,7 @@ skipped step or a missing record is red.
 | Artifacts across jobs | What `gradle-deps` does today |
 | **Artifacts of attempt 1 read by a re-run of failed jobs** | Not confirmed from documentation (job *outputs* of jobs not re-run are documented as kept). The "cheap re-run" claim rests on it — **canary before phase 4**. Fallback: the lane builds in-job through the same `lane.sh` |
 | Re-uploading an artifact name in a re-run | v4+ artifacts are immutable per name. Lane outputs carry `run_attempt`; build-shard and tool artifacts are uploaded with `overwrite: true` |
-| Release-gate names | `check_ci_verdict.sh` keeps its literal `REQUIRED_JOBS` list and its refusal of computed names. The one exception it learns: for a caller of `e2e-android.yml`, the required name is `<caller name> / lane (<id>)`, where `<id>` is the single manifest row whose `caller` is that `ci.yml` job. Each gate lane has its own caller, so the gate's "nothing failed under this prefix" rule (`check_ci_verdict.sh:179-187`) covers that lane and no other |
+| Release-gate names (superseded by §8.10: no caller of its own, the leg's name in `ci.yml`'s one lane job) | `check_ci_verdict.sh` keeps its literal `REQUIRED_JOBS` list and its refusal of computed names. The one exception it learns: for a caller of `e2e-android.yml`, the required name is `<caller name> / lane (<id>)`, where `<id>` is the single manifest row whose `caller` is that `ci.yml` job. Each gate lane has its own caller, so the gate's "nothing failed under this prefix" rule (`check_ci_verdict.sh:179-187`) covers that lane and no other |
 
 ## A.3 Build once
 
@@ -1193,7 +1507,7 @@ the SDK that drives is the SDK that compiled.
 
 **The wire sentinel can be minted in the build job.** It is a random token
 compiled into the APK and handed to the host oracles; the two must be the same
-string (e2e-android.yml:220-231). Its only uniqueness requirement is per
+string (:220-231 of the old e2e-android.yml (deleted, §8.11)). Its only uniqueness requirement is per
 journal — "a journal only ever covers one run, so a fixed default cannot
 collide" (IT/e2e/_lib/test_relay.dart:108-135) — and each lane job has its own
 journal. The build stage mints one per sentinel-carrying APK, writes it to that
@@ -1311,12 +1625,12 @@ against an already-booted emulator replaces the stale `scripts/run_e2e_local.sh`
 3. `drive <id>` — runs inside the emulator action. For each entry of the row's
    `drive[]`, in order: host guard install → in-guest egress gate `arm` →
    `run-with-deadline.sh <deadline> -- <argv>` with that entry's `drive_env` →
-   gate `collect` — the order `e2e-android.yml:549` has today, each part only
-   where the row lists it. Writes the verdict record and **exits with the
+   gate `collect` — the order the old `e2e-android.yml` (deleted, §8.11) has
+   today (`:549`), each part only where the row lists it. Writes the verdict record and **exits with the
    runner's exit code**.
 4. `finish <id>` — runs the row's oracles through **one dispatch table**
    (name → script and arguments) and one loop: the wire oracles only when the
-   drive passed, as today (`e2e-android.yml:635-641`); the host egress report
+   drive passed, as today (`:635-641` of that file); the host egress report
    on every outcome, before the guard is removed, as today (`:551-562`).
    Captures `diag[]` slices. Scans every sink with `scan-logs.sh`. Stages the
    upload directory (below). **Exits non-zero on any oracle or scan failure.**
@@ -1408,7 +1722,7 @@ draft missed.
 | 9 | check_m7_background_delivery_assertion | the catch-up lane asserts delivery (`M7_REQUIRE_DECRYPT=1`) | **(ii)** reads the `background-catchup` row's `env` |
 | 10 | check_all_jobs_passed | a skipped/cancelled job is never green; verdict needs every job | **(iii)** for static jobs (`verdict.needs` still names every `ci.yml` job, the lane callers included). **Plus** a literal list of lane ids pinned in the script, compared by equality with `lanes.json`: removing a lane takes two edits, as removing a job does today. `lane.sh plan` refuses to emit a set that differs |
 | 11 | rerun_runner_losses | a runner-loss re-run only for named egress-blocked steps within their caps | Removed: no job is re-run automatically (D7) |
-| 12 | check_privacy_invariants rule 6 (`#workflow=e2e-android.yml`) | a cited oracle's failure reddens a job on the PR path | **(ii)** the citation text stays (the file keeps its name). New definition, same strength: (a) the workflow's `lane.sh finish` step is enabled, carries the standard `if:`, is not `continue-on-error` and has no `\|\|`; (b) the cited script is in the dispatch table as printed by `lane.sh --list-oracles`, for at least one row the unfiltered `ci.yml` plan emits; (c) `lane.sh --self-test` proves, for **every** table entry and for the scan, that a stub returning 1, 2, 3, 4 or an unknown code, and a missing result record, each make `finish` and `judge` exit non-zero, and that an entry the loop never invokes fails the self-test. Fixtures: listed but not dispatched; listed only on a nightly row; `continue-on-error` or `\|\| true` on the step |
+| 12 | check_privacy_invariants rule 6 (`#workflow=e2e-android.yml`) | a cited oracle's failure reddens a job on the PR path | (as built, §8.11: rule 6 reads the rendering, whose `finish` step shows each row's oracles, and there is no `--list-oracles`) **(ii)** the citation text stays (the file keeps its name). New definition, same strength: (a) the workflow's `lane.sh finish` step is enabled, carries the standard `if:`, is not `continue-on-error` and has no `\|\|`; (b) the cited script is in the dispatch table as printed by `lane.sh --list-oracles`, for at least one row the unfiltered `ci.yml` plan emits; (c) `lane.sh --self-test` proves, for **every** table entry and for the scan, that a stub returning 1, 2, 3, 4 or an unknown code, and a missing result record, each make `finish` and `judge` exit non-zero, and that an entry the loop never invokes fails the self-test. Fixtures: listed but not dispatched; listed only on a nightly row; `continue-on-error` or `\|\| true` on the step |
 | 13 | check_wire_proxy_test_only (`e2e-*.yml`) | no raw journal upload; no lane chooses the scanner binary (rule 7) | **(ii)** the upload ban is checked on the staging function (A.4); rule 7 is extended to `lane.sh`, `ios-batch.sh` and the runners outside self-test code: the scanner path has one writer, `prepare`, after the sha256 check |
 | 14 | check_diag_scan_exit_codes (E1-E3) | rc 1 means leak only; unscannable keeps its own rc | **(ii)** re-pointed at `lane.sh finish`'s one implementation, proved by its self-test; still runs over the remaining workflows. `MIN_STEPS` stays a literal re-counted by hand, never re-derived to whatever passes |
 | 15 | check_sqlcipher_logger_omitted (`STIMULUS_LANES`, :68) | the two core lanes scan with the logger rule on and drive `e2e_combined` | **(ii)** reads the `core-*` rows (`HAVEN_LOGSCAN`, targets) instead of workflow text |
@@ -1506,16 +1820,16 @@ Scope: the 11 macOS jobs of one `ci.yml` run (8 simulator E2E jobs, the iOS laun
 
 ## B.0 Objections to the starting brief (read first)
 
-1. **"≤5 macOS jobs" is not reachable with exact release-gate semantics and today's retry budgets.** GitHub's 360-min job cap is checked arithmetically (job cap ≥ Σ step caps, `check_e2e_step_timeout_ordering.sh` C6), and each lane's step cap is `2 × attempt + slack`: bg-publish 145/139 (`e2e-ios-background-publish.yml:601-605`), core 65/95 + mirror 45 (`e2e-ios.yml:377,510`), B7 95 (`e2e-ios-auth-tier.yml:186`), B4 75 (`e2e-ios-real-gps.yml:214`). Fixed per-job caps are ~95–115 min (logscan 10, prebuild 35, relay 15, proxy 20, boot 15, uncapped ~6, post steps). So at most ~245 min of lane step caps fit in a job: two bg-publish legs (290) do **not** fit without restating their attempt budget. The honest floor is **8 jobs with no budget change, 7 with one restated budget, 6 only with a stricter release gate**.
-2. **Batching alone saves roughly 7–15 % of macOS minutes, not ~30 %.** A merged lane saves only the fixed part of its old job (~22–25 min: setup + cold build + boot) minus an incremental rebuild of 3–9 min. Lane drive time (~175 min) + diagnostics (~35 min) + launch gate (~50 min) is 53 % of the 486 and is untouched by this section.
+1. **"≤5 macOS jobs" is not reachable with exact release-gate semantics and today's retry budgets.** GitHub's 360-min job cap is checked arithmetically (job cap ≥ Σ step caps, `check_e2e_step_timeout_ordering.sh` C6), and each lane's step cap is `2 × attempt + slack`: bg-publish 145/139 (`e2e-ios-background-publish.yml:601-605` (deleted, §8.17)), core 65/95 + mirror 45 (`e2e-ios.yml:377,510` (deleted, §8.17)), B7 95 (`e2e-ios-auth-tier.yml:186` (deleted, §8.17)), B4 75 (`e2e-ios-real-gps.yml:214` (deleted, §8.17)). Fixed per-job caps are ~95–115 min (logscan 10, prebuild 35, relay 15, proxy 20, boot 15, uncapped ~6, post steps). So at most ~245 min of lane step caps fit in a job: two bg-publish legs (290) do **not** fit without restating their attempt budget. The honest floor is **8 jobs with no budget change, 7 with one restated budget, 6 only with a stricter release gate**.
+2. **Batching alone saves roughly 7–15 % of macOS minutes, not ~30 %.** A merged lane saves only the fixed part of its old job (~22–25 min: setup + cold build + boot) minus an incremental rebuild of 3–9 min (measured since over 64 lane jobs: a median of 334 s for a lane's first one, 152–568, and 181 s for a second, 110–292; 68 macOS-minutes a run. The first is slow whether its settings equal the prebuild's, 332 s, or not, 391 s). Lane drive time (~175 min) + diagnostics (~35 min) + launch gate (~50 min) is 53 % of the 486 and is untouched by this section.
 3. **Idle-pool wall-clock barely moves** (≈95–111 min vs ≈100–125 today): one run never needed more than 5 slots for long. The gain is throughput under contention and two fewer boots/builds of failure exposure.
 4. Use **static `ci.yml` callers per iOS batch**, not a dynamic matrix: batches are few, and `check_ci_verdict.sh:144` refuses computed job names for release gating.
 
 ## B.1 Verified facts the batching rests on
 
-**(i) The second bg-mirror run is a duplicate.** The mirror step pins `HAVEN_LIVE_SYNC: "false"` and `HAVEN_WIRE_SENTINEL: ""` in both callers of `e2e-ios.yml` ("poll-path in BOTH lane variants", `e2e-ios.yml:509-532`). The target (`haven/integration_test/ios_bg_mirror_test.dart`, 124 lines) imports only `backgroundCatchupEnabled` and `writeCatchupEnabledMirror` (lines 36-39) and asserts the NSUserDefaults read-back and two teardown channels. Same compiled defines, same assertions, same simulator image → the live-sync job's run (6.8 min measured) proves nothing the poll job's does not. **Run it once**, in the batch that holds core-poll. (Not a product promise lost: "mirror passes after a live-sync drive on the same simulator" is not a stated guarantee.)
+**(i) The second bg-mirror run is a duplicate.** The mirror step pins `HAVEN_LIVE_SYNC: "false"` and `HAVEN_WIRE_SENTINEL: ""` in both callers of `e2e-ios.yml` (deleted, §8.17) ("poll-path in BOTH lane variants", `e2e-ios.yml:509-532` (deleted, §8.17)). The target (`haven/integration_test/ios_bg_mirror_test.dart`, 124 lines) imports only `backgroundCatchupEnabled` and `writeCatchupEnabledMirror` (lines 36-39) and asserts the NSUserDefaults read-back and two teardown channels. Same compiled defines, same assertions, same simulator image → the live-sync job's run (6.8 min measured) proves nothing the poll job's does not. **Run it once**, in the batch that holds core-poll. (Not a product promise lost: "mirror passes after a live-sync drive on the same simulator" is not a stated guarantee.)
 
-**(ii) E2E builds are two-arch; the launch gate is not.** `launch-gate-ios.yml:253-261` states it: Flutter's podhelper turns `ONLY_ACTIVE_ARCH` off for pods in Debug, so cargokit (`build_pod.sh:19-20`, `CARGOKIT_DARWIN_ARCHS=$ARCHS`) compiles Rust for x86_64 as well; the gate passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`:270-273`) and its Rust phase is 536–703 s vs "e2e-ios.yml's cold two-arch debug build" worst 1649 s. `prebuild-ios-app.sh:44-48` passes no arch setting (generic simulator destination). **Unverified:** whether the later `flutter test -d <udid>` build inside the attempt is already arm64-only (Flutter adds `ONLY_ACTIVE_ARCH=YES` for a concrete device) — if so the prebuild warms a slice the attempt does not use, or builds one it does not need. The runners are Apple silicon (`runs-on: xcode-27 # Apple Silicon; arm64 simulator`, `e2e-ios.yml:86`), so an x86_64 slice is never executed. → experiment E1, not assumed.
+**(ii) E2E builds were two-arch, the launch gate's was not** (since 2026-12-28 only the profile lane's is, B.7). `launch-gate-ios.yml:253-261` states it: Flutter's podhelper turns `ONLY_ACTIVE_ARCH` off for pods in Debug, so cargokit (`build_pod.sh:19-20`, `CARGOKIT_DARWIN_ARCHS=$ARCHS`) compiles Rust for x86_64 as well; the gate passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`:270-273`) and its Rust phase is 536–703 s vs "the E2E lanes' cold two-arch debug build" worst 1649 s. `prebuild-ios-app.sh:44-48` passes no arch setting (generic simulator destination). Answered since from Flutter's source: the later `flutter test -d <udid>` build inside the attempt is two-arch too. Flutter passes `ONLY_ACTIVE_ARCH=YES ARCHS=…` for a physical device only (`ios/devices.dart:549`, `mac.dart:445`); for a simulator it passes neither (`simulators.dart:566`), and only the Runner target narrows itself. The runners are Apple silicon (`runs-on: xcode-27 # Apple Silicon; arm64 simulator`, `e2e-ios.yml:86` (deleted, §8.17)), so an x86_64 slice is never executed. → experiment E1, adopted.
 
 **(iii) State left on the simulator, and the between-lane reset.**
 
@@ -1529,14 +1843,14 @@ Scope: the 11 macOS jobs of one `ci.yml` run (8 simulator E2E jobs, the iOS laun
 Reset at every lane boundary, each step **verified, not assumed**: `simctl terminate` Haven and `com.apple.Preferences`; `simctl uninstall`; `simctl privacy <udid> reset all <bundle>`; `simctl location <udid> clear`; `simctl keychain <udid> reset` (the launch gate does one per leg, `run-launch-gate-ios.sh:424`); assert state `Booted`. The terminate and uninstall happen in the finishing lane's `finish`, **before** its log export, so no line of that lane can be written after its needles are gone. `ios-core` holds only lanes that grant nothing (fake location service), so a reset that silently did nothing cannot change them. `ios-location` holds two lanes that both grant: there the reset is load-bearing, and the batch self-test asserts that the second lane starts from "not determined" location authorization. What a batch gives up is stated in B.9: on a fresh simulator a red is attributable to its lane alone; in a batch that rests on the reset. Whether any auth-tier, real-GPS or background-publish assertion depends on Keychain or TCC freshness beyond this was **not verified**; it is a phase-5 entry check per lane.
 
 Shared host paths that collide when two lanes share a job, and the fix:
-- `/tmp/flutter-ios-test.log` is one fixed path truncated per invocation (`run-ios-sim-scenario.sh:1478`; `e2e-ios.yml:466-470`), and preserved copies are named by scenario — two bg-publish legs share a name. → after each lane's scan, move its files to `$RUNNER_TEMP/lanes/<lane-id>/`.
+- `/tmp/flutter-ios-test.log` is one fixed path truncated per invocation (`run-ios-sim-scenario.sh:1478`; `e2e-ios.yml:466-470` (deleted, §8.17)), and preserved copies are named by scenario — two bg-publish legs share a name. → after each lane's scan, move its files to `$RUNNER_TEMP/lanes/<lane-id>/`.
 - Retry verdict files are `/tmp/haven-ios-retry-verdict-<scenario slug>` (`ios-flake-lib.sh:509-518`). → set `HAVEN_IOS_RETRY_STATE_DIR` per lane (the override exists).
-- Needle manifest is `<needle_dir>/<run_id>-<attempt>.needles.json`, written `create_new` (`logscan-gate.sh:215-216,232-233`; `e2e-ios.yml:153-155`) in the constant `/tmp/haven-soak/needles`. → per lane: `rotate-needle-dir.sh` before the first capture (it removes `*.needles.json`), and the lane's **upload scan runs before the next lane's rotation**. Host needles are identical for every lane (`host-needles.sh:208-233`), so no lane loses a needle by sharing a job.
-- `log collect` is device-wide from boot (`e2e-ios.yml:842`). → record a lane start instant and export with `log show --archive … --start <instant>` (works at export time whatever `log collect` supports); `finish` asserts the export's earliest timestamp is at or after that instant, else it deletes the export and fails as an unusable instrument — a sink must never span two lanes while only one lane's needles exist (`scan-logs.sh:273-279` refuses two manifests). The 64 MiB `tail -c` cap then applies per lane, which is strictly more coverage of the lane than today's "last 64 MiB of the job".
+- Needle manifest is `<needle_dir>/<run_id>-<attempt>.needles.json`, written `create_new` (`logscan-gate.sh:215-216,232-233`; `e2e-ios.yml:153-155` (deleted, §8.17)) in the constant `/tmp/haven-soak/needles`. → per lane: `rotate-needle-dir.sh` before the first capture (it removes `*.needles.json`), and the lane's **upload scan runs before the next lane's rotation**. Host needles are identical for every lane (`host-needles.sh:208-233`), so no lane loses a needle by sharing a job.
+- `log collect` is device-wide from boot (`e2e-ios.yml:842` (deleted, §8.17)). → record a lane start instant and export with `log show --archive … --start <instant>` (works at export time whatever `log collect` supports); `finish` asserts the export's earliest timestamp is at or after that instant, else it deletes the export and fails as an unusable instrument — a sink must never span two lanes while only one lane's needles exist (`scan-logs.sh:273-279` refuses two manifests). The 64 MiB `tail -c` cap then applies per lane, which is strictly more coverage of the lane than today's "last 64 MiB of the job".
 
 **(iv) Checkpoint rule.** `ios_sim_checkpoint` re-boots only at the job's first checkpoint; once the marker reads `handed`, a non-Booted simulator is `IOS-SIM-LOST` rc 1, "an app has run on it … so its loss is not attributed to infrastructure" (`ios-sim-lib.sh:198-262`). In a batch that would turn a simulator death during lane 2's incremental build into a product red. Change (small, in `ios-sim-lib.sh`): add `ios_sim_lane_boundary <udid>` — at lane END, read the state; not Booted → the loss is attributed to **the lane that just ran** (its result is red, exactly today's rule); then boot again with `boot-ios-sim.sh` for the next lane (a fresh boot before the next lane's app has run is not a retry of anything). Booted → delete the `first-checkpoint` marker, so the next lane has its own one re-boot "before any app ran". Per-lane price is the existing `SIM_CKPT_PRICE_SECS=300` (`:85`), already inside each lane's attempt overhead (check 15). Self-test fixtures 17 → +4.
 
-**(v) Ports.** core uses 7777/7778(gated) + proxy 7788–7792; profile uses 7777 + 7778–7780 + 3000–3002. Lanes run sequentially and each attempt already starts its own servers in its command chain (`e2e-ios.yml:428-435`); the boundary must **stop** the previous lane's servers and assert the ports closed (today only job-end teardown does). No clash once that is done.
+**(v) Ports.** core uses 7777/7778(gated) + proxy 7788–7792; profile uses 7777 + 7778–7780 + 3000–3002. Lanes run sequentially and each attempt already starts its own servers in its command chain (`e2e-ios.yml:428-435` (deleted, §8.17)); the boundary must **stop** the previous lane's servers and assert the ports closed (today only job-end teardown does). No clash once that is done.
 
 **(vi) Cap arithmetic** (existing step caps, no restating): core-poll 65 + mirror 45 + core-live 95 = 205, fixed ≈ 120 (incl. proxy and two oracle/diag passes) → **325 ✓**. B7 95 + B4 75 = 170 + ≈100 → **270 ✓**. bg-publish pair 145+145 = 290 + ≈105 → **395 ✗**. Restating is needed only for the pair: attempt 2 is admitted solely on the proven pre-test stall (`ios-flake-lib.sh:600-621`), whose watchdog fires 300 s after "Xcode build done"; if attempt 2 is granted only when attempt 1 ended within a **stall cap of 30 min** (incremental rebuild worst 651.8 s + checkpoint 300 s + watchdog 300 s + teardown), the lane cap becomes 30 + 70 = 100, pair 200 + 105 = **305 ✓**. That is fail-closed and slightly stricter than today (a stall after a >30-min build is no longer retried). Deferred to phase 2.
 
@@ -1544,7 +1858,7 @@ Shared host paths that collide when two lanes share a job, and the fix:
 
 | Job (static caller) | Lanes, in order | Est. min | Job cap |
 |---|---|---|---|
-| `ios-build` | device debug build + SDK floor + SQLCipher probe + `cargo check` darwin & ios | ~16 | 60 |
+| `ios-build` (built, §8.15) | device debug build + native pins + SDK floor + SQLCipher probe + `cargo check` darwin & ios | ~16 | 60 |
 | `launch-gate-ios` | unchanged | 49.5 (median) | 360 |
 | `ios-profile` | profile | 43 (median) | 135 |
 | `ios-core` | core-poll → mirror → core-live | ~72–84 | 325 |
@@ -1554,7 +1868,7 @@ Shared host paths that collide when two lanes share a job, and the fix:
 
 Phase 1 = **8 jobs, ≈ 436–450 macOS-min (−7 to −10 %)**; phase 2 = **7 jobs, ≈ 412–431 (−11 to −15 %)**. Derivation: merged lane = old job median − its fixed part (22–25 min in the green run) + an incremental rebuild + its own diagnostics; mirror duplicate −6.8. The incremental rebuild is the soft number. `prebuild-ios-app.sh:10-17` records 107–158 s from one earlier run; two failure logs in the measured window show 495 s and 549 s for an in-attempt rebuild after a warm prebuild; the green run's mirror step (rebuild **and** run, different target and defines) took 3.2 and 6.8 min. The ranges above use 3–9 min.
 
-A batch input may also name a single lane (a one-lane batch): that is how the nightly and on-demand workflows run one iOS lane alone.
+A batch input may also name a single lane (a one-lane batch): that is how `e2e-nightly.yml`'s `filter` runs one iOS lane alone (built, §8.16).
 
 Alternatives considered: folding profile into `ios-core` (−22 min, **release gate becomes stricter**: both core flows would gate a release) — not proposed; three lanes + in one job everywhere (re-run blast radius ~100+ min per red lane) — rejected; all three bg-publish legs in one job — exceeds 360 even restated.
 
@@ -1618,24 +1932,26 @@ jobs:
 
 `ios-batch.sh` contract (one new script, ~300 lines + self-test; it only sequences existing scripts):
 - `attempt <lane>` = lane-boundary reset (first attempt only) → export the lane's env/defines from the manifest → start the lane's servers → `rotate-needle-dir.sh` → proxy if declared → the lane's **existing** runner (`run-ios-sim-scenario.sh` / `run-b4…` / `run-b7…` / `run-ios-bg-publish.sh`). Byte-for-byte the command chains in today's YAML.
-- `finish <lane> <outcome>` = the lane's oracles through the same dispatch table and loop as Android (A.4; the 112-line "Assert wire privacy invariants" block and its evidence capture are **moved verbatim** from `e2e-ios.yml:472-821`) → stop servers → terminate and uninstall the app → windowed `log show` exports → `scan-logs.sh` with the lane's typed sinks (leak rc 1 deletes the files and reds the lane on a green drive too, as `e2e-ios.yml:862-905`) → stage through the closed-world function of A.4 into `$RUNNER_TEMP/lanes/<lane>/` → discard needles → `ios_sim_lane_boundary` → write `<lane>.result`. **Exits non-zero on any oracle or scan failure**; a skipped lane is recorded `not-run`, which is red. A leak is judged before retry classification, as today ("a leak is never infrastructure, and must never be re-rolled", `run-ios-sim-scenario.sh:1690`).
+- `finish <lane> <outcome>` = the lane's oracles through the same dispatch table and loop as Android (A.4; the 112-line "Assert wire privacy invariants" block and its evidence capture are **moved verbatim** from `e2e-ios.yml:472-821` (deleted, §8.17)) → stop servers → terminate and uninstall the app → windowed `log show` exports → `scan-logs.sh` with the lane's typed sinks (leak rc 1 deletes the files and reds the lane on a green drive too, as `e2e-ios.yml:862-905` (deleted, §8.17)) → stage through the closed-world function of A.4 into `$RUNNER_TEMP/lanes/<lane>/` → discard needles → `ios_sim_lane_boundary` → write `<lane>.result`. **Exits non-zero on any oracle or scan failure**; a skipped lane is recorded `not-run`, which is red. A leak is judged before retry classification, as today ("a leak is never infrastructure, and must never be re-rolled", `run-ios-sim-scenario.sh:1690`).
 - `plan` emits a numeric cap for an unused slot, so no `fromJSON('')` is ever evaluated.
 - A red lane **never** stops later slots (`!cancelled()`, not `success()`); only a simulator that cannot be booted again marks the remaining lanes `not-run (infrastructure)`, which is red.
 - Results use the one closed class set of A.4 (`pass` / `product` / `infra` / `harness` / `unproven`), classified by the runner's exit code **and** the marker it wrote: iOS infrastructure is exit 3 with `IOS-SIM-INFRA` (`ios-sim-lib.sh:207-250`), while exit 3 from `scan-logs.sh` is an unusable instrument. `verdict` prints one table to `$GITHUB_STEP_SUMMARY` and one `::error title=<lane>::` per red lane. Every non-pass is a red job; the class only names it.
 
 ## B.4 Release-gate wiring (identical semantics)
 
-Today's iOS gate jobs (`check_ci_verdict.sh:59-81`): `Cross-Platform Compile / Apple (macOS + iOS)`, `E2E Public Profile (Android + iOS) / e2e_profile_ios`, `Launch Gate (iOS) / Simulator launch, relaunch and upgrade`.
+Today's iOS gate jobs (`check_ci_verdict.sh:59-81`): `Cross-Platform Compile / Apple (macOS + iOS)`, `E2E Public Profile (iOS) / e2e_profile_ios`, `Launch Gate (iOS) / Simulator launch, relaunch and upgrade`.
 
 - Launch gate: workflow, job name and steps **unchanged** → G4–G8, G11, G14 of `check_release_launch_gated.sh` unchanged.
 - Profile: `ci.yml` caller `ios-profile` (`name: E2E iOS (profile)`) → `REQUIRED_JOBS` entry becomes `'E2E iOS (profile) / batch'`. The proof set gating a release is the same lane, alone in its job, with the same single-signature retry it has today and no other.
 - `check_ci_verdict.sh` change: gating is keyed by workflow **file** (`GATE_WORKFLOWS`), and one reusable workflow now serves gate and non-gate callers. Add `GATE_CALLERS` (ci.yml job keys) and derive names for those callers only; keep the computed-name refusal (`:144`). Fixtures 21 → +3 (a non-gate caller of the same file is not required; a gate caller missing is red; a renamed caller is drift).
 - `ios-build` (B.5) carries the Apple cross-check, so the required name changes to its new display name. **This makes the gate stricter by the device debug build + SDK floor + SQLCipher probe** — all three are repeated on the TestFlight archive by `release-build.yml` itself. Exact-semantics alternative: do not merge (costs ~3 macOS-min and one slot). Owner decision D4.
-- `DEADLINE_SECS` comment (`:86-90`) is sized to the 135-min profile job: unchanged.
+- `DEADLINE_SECS` comment (`:86-90`) is sized to the 135-min profile job: unchanged. ***Not so:*** *the batch's cap is 237 (§8.14), so the deadline is set anew (§8.17).*
 
 ## B.5 The merged build-only job
 
-build-check `ios` proves: shipped-default device build compiles (`flutter build ios --debug --no-codesign`, intent token `HAVEN_LIVE_SYNC-INTENT: production-default`), SDK floor from the bundle (G9), SQLCipher logger absent from the device artifact. cross-check `apple` proves `cargo check` of `rust_builder` for `aarch64-apple-darwin` (the only darwin compile anywhere) and `aarch64-apple-ios`. The merged job runs **all of those commands unchanged**, in one job, sharing checkout/Xcode/Rust/cache setup (the two target dirs differ, so no compile is shared; saving ≈ setup only, ~3 min, plus a slot). Also fixes the inventory's gap: wrap the config pass in `retry_on_network_failure.sh` as `prebuild-ios-app.sh:44` does. G9 must be re-pointed at the new file/job; G10 (same runner label and Xcode as TestFlight) holds by construction but its job-detection predicate must be re-read against the new files — **not verified here**. The job no longer `needs: gradle-deps` (today a Gradle-deps failure skips an iOS build that never used it).
+**Built 2026-12-29 (§8.15 has what differs); the two old jobs are gone (§8.17).**
+
+build-check `ios` proves: shipped-default device build compiles (`flutter build ios --debug --no-codesign`, intent token `HAVEN_LIVE_SYNC-INTENT: production-default`), SDK floor from the bundle (G9), SQLCipher logger absent from the device artifact. cross-check `apple` proves `cargo check` of `rust_builder` for `aarch64-apple-darwin` (the only darwin compile anywhere) and `aarch64-apple-ios`. The merged job runs **all of those commands unchanged**, in one job, sharing checkout/Xcode/Rust/cache setup (the two target dirs differ, so no compile is shared; saving ≈ setup only, ~3 min estimated, under one measured, §8.15, plus a slot). Also fixes the inventory's gap: wrap the config pass in `retry_on_network_failure.sh` as `prebuild-ios-app.sh:44` does. G9 must be re-pointed at the new file/job; G10 (same runner label and Xcode as TestFlight) holds by construction but its job-detection predicate must be re-read against the new files (done, §8.15). The job no longer `needs: gradle-deps` (today a Gradle-deps failure skips an iOS build that never used it).
 
 ## B.6 Guard migration (no invariant dropped)
 
@@ -1644,24 +1960,41 @@ build-check `ios` proves: shipped-default device build compiles (`flutter build 
 | `check_ios_background_publish.sh` 15 | per attempt: 27-min overhead + drive `Timeout(40/37)` ≤ attempt 70/67, polarity keyed on live-sync | **Re-pointed**: reads the three legs' `attempt_minutes` from `lanes.json` instead of the first `timeout_minutes:` expression (`:1658-1760`) |
 | …check 18 | three legs; a `live_sync:false` leg exists and is when-in-use (`:1910-1942`) | **Re-pointed** to manifest rows |
 | `check_e2e_step_timeout_ordering.sh` | inner < step < job; C6 job ≥ Σ steps + uncapped | **Re-pointed**: simulator-step marker becomes `ios-batch.sh attempt`; Σ is computed from the manifest and compared with `job_cap` in `ci.yml` (≤ 360) |
-| `e2e_lane_budget.manifest:517-521` `unbudgeted` rows | macOS attempts are bounded only by `nick-fields/retry` | **Re-pointed**: one row `e2e-ios.yml::batch`; the acceptance rule (retry step on an `xcode-NN` runner) is unchanged because the retry step is kept |
+| `e2e_lane_budget.manifest:517-521` `unbudgeted` rows | macOS attempts are bounded only by `nick-fields/retry` | **Re-pointed**: one row per batch; the acceptance rule (retry step on an `xcode-NN` runner) is unchanged because the retry step is kept |
 | `check_logscan_wired_everywhere.sh` | every capture scanned before echo/upload; uploaded `.log` was a `--sink`; `RUNNER_PINS` (`:215-240`) | Runner pins **unchanged** (runners untouched). Upload rule **re-pointed** at the closed-world staging function (A.4), one mutation fixture per banned shape. `MIN_CAPTURING_JOBS` stays a literal, re-counted by hand in the commit that merges jobs — the count falls because jobs merge, not because scans stop |
 | `check_wire_oracle_lane_reachable.sh` | proxy start, port 7788, oracle after proxy and drive, one sentinel binding, stop under always | **Re-pointed** to follow `ios-batch.sh` + the manifest's `oracles` field; `KNOWN_UNWIRED_LANES` keys become lane ids |
 | `privacy_invariants.json` `#workflow=e2e-ios.yml` (6 citations: scan-logs ×4, wire-journal, wire-planes) | cited oracle really runs on the PR path | **Citation unchanged** (the batch workflow keeps the name `e2e-ios.yml`); rule 6 takes the definition of A.5 row 12, applied to each slot's `finish` step and `ios-batch.sh --list-oracles` |
 | `check_live_sync_define_declared.sh` | every app build declares `HAVEN_LIVE_SYNC` | **By construction**: the manifest schema requires `live_sync` per lane; `prebuild-ios-app.sh` already refuses an unset value (`:34-37`) |
-| G9 / G10 | SDK floor on the device build; runner/Xcode parity | G9 re-pointed; G10 see B.5 |
+| G9 / G10 | SDK floor on the device build; runner/Xcode parity | G9 reads the new job, alone since §8.17; G10 finds it as it stands (§8.15) |
 
 ## B.7 Experiments (not assumed by the arithmetic above)
 
 | # | Change | Est. saving | Risk | Measure |
 |---|---|---|---|---|
-| E1 | `ARCHS=arm64` in prebuild/wrapper builds (via `FLUTTER_XCODE_*` or xcodebuild settings) | 4–8 min per cold build × 6–7 | changes build settings the later `flutter test` build compares → may force a full rebuild (the reason `prebuild-ios-app.sh:23` avoids `--no-codesign`) | one dispatch run: cold build seconds and the attempt's "Xcode build done" seconds, before/after |
-| E2 | cache cargokit's Rust target dir (deps only), one shared key for all simulator jobs, saved on main | 5–8 min per cold build | 10 GB cache budget; fingerprint misses make it a no-op; must keep the cargokit flags so the SQLCipher probes still describe what ran | cache size + hit rate over 10 runs; probe still green |
+| E1 (**adopted 2026-12-28**, below) | `ARCHS=arm64` in every simulator build of a lane (`FLUTTER_XCODE_ARCHS=arm64` in the job's environment) | 4–8 min per cold build × 6–7 | changes build settings the later `flutter test` build compares → may force a full rebuild (the reason `prebuild-ios-app.sh:23` avoids `--no-codesign`) | one dispatch run: cold build seconds and the attempt's "Xcode build done" seconds, before/after |
+| E2 | (before it: main run 51817294543 saved 18.5 GiB of caches into the 10 GB store, and 53 of 64 iOS lane jobs restored nothing; a hit saves 90 s of tool builds) cache cargokit's Rust target dir (deps only), one shared key for all simulator jobs, saved on main | 5–8 min per cold build | 10 GB cache budget; fingerprint misses make it a no-op; must keep the cargokit flags so the SQLCipher probes still describe what ran | cache size + hit rate over 10 runs; probe still green |
 | E3 | build host tools (logscan, local-relay, wire proxy, local-blossom) once in `ios-build`, share as artifact | 2–4 min per sim job | artifact download adds a network touch | step seconds |
 | E4 | pin Flutter on iOS lanes to the Android pin | none (removes a float) | none | — (done 2026-12-20: every job installs `flutter_pin.env`'s SDK, §8.5) |
 | E5 | `log show --start` windows also shrink the 5–6 min bg-publish diagnostics | 2–3 min per leg | export must still cover the app's whole life in the lane | export sizes; scanner floors still met |
 
-E1 and E2 both remove cold Rust compile time, so their savings overlap and must not be added. Either one is probably worth more than phase-2 batching; measure both first.
+E1 and E2 both remove cold Rust compile time, so their savings overlap and must not be added.
+
+**E1: result and decision (2026-12-28).** Run 52260784974 built and drove the background-mirror scenario in two jobs that differed in the variable alone (jobs 161613824825 and 161613825185, both green):
+
+| | both architectures | arm64 alone |
+|---|---|---|
+| Cold build, Xcode's own time | 925.5 s | 469.0 s |
+| of it cargo, arm64 / x86_64 | 444 s / 344 s | 360 s / — |
+| The same build again | 54.2 s | 44.4 s |
+| `flutter test -d <udid>`'s build | 178.1 s | 323.2 s, recompiling no Rust crate, pod or package |
+
+The rule was fixed before the run: adopt if cargo's x86_64 pass takes at least 150 s (it took 344) and the cold build falls by at least 180 s once the two runners' speeds are evened out by their arm64 passes (it fell by 347). The feared full rebuild (the Risk column) did not happen. The last row is one pair, and says nothing either way: a lane's first rebuild varied from 152 to 568 s before E1, over 64 lane jobs.
+
+- *What changed.* `FLUTTER_XCODE_ARCHS: arm64` in the environment of `e2e-ios.yml` (deleted, §8.17), `e2e-ios-auth-tier.yml` (deleted, §8.17), `e2e-ios-real-gps.yml` (deleted, §8.17), `e2e-ios-background-publish.yml` (deleted, §8.17) and the batch workflow (there from `plan`, §8.14). Flutter hands it to each xcodebuild it runs, so all builds of a job see the same setting. Tests, defines, scans and step caps are as they were. Estimate: about 34 macOS-minutes a run (range 21–45), 293 s for each of the seven old lane jobs, the mean gap inside one run between a lane's cold build and build-check's one-architecture one; less once batches share a cold build.
+- *What keeps x86_64.* `e2e_profile_ios` still builds both, and a step after its pre-build fails unless the Rust static library, the framework linked from it and the app's `Runner` and `Runner.debug.dylib` each hold both (`lipo -archs`). It is the only place left that compiles or links `x86_64-apple-ios`: `cross-check.yml` checks `aarch64-apple-darwin` and `aarch64-apple-ios`, and build-check, the launch gate and TestFlight are arm64. The manual `e2e-live-sync.yml` (deleted, §8.16) ran `e2e-ios.yml` (deleted, §8.17) without the profile lane, so it no longer compiled x86_64, while every `ci.yml` run does. It is the profile lane because a release requires that one and no other simulator E2E lane (B.4). The slice is compiled, never run, as before.
+- *What holds it.* `check_ios_simulator_arch.sh`: exactly one simulator lane builds both, it is the profile one, it runs that step, and the variable is `arm64` and nothing else everywhere else, a batch judged as it runs. Since §8.17 that one is the `ios-profile` batch (§8.14).
+
+**E2 has not been tried.** In the arm64-only job the crates that are not Haven's were done after 216 s and compress to 468 MB, within the bounds set for trying it (at least 180 s, at most 700 MB). But one main run's saves do not fit the 10 GB store even without it: two saved 17.6 and 17.8 GB, and about 10.8 GB would be left once the old lanes' entries go. So it waits for that (§8.15).
 
 ## B.8 Reliability: each observed signature
 
@@ -1672,7 +2005,7 @@ E1 and E2 both remove cold Rust compile time, so their savings overlap and must 
 | Simulator refused to install the v0.1.19 baseline (×1) | none | **Not proposed.** The gate declines by design today, and the launch gate is a release gate |
 | Runner lost under the pf egress block (×1 + cancelled ×3) | stays red until a person re-runs it (D7); DROP did not remove it | n/a (runner, not simulator). A narrower block would change what "offline" proves, so it is not proposed; the block opens between legs instead, while no Haven build is installed (docs/LAUNCH_GATE.md "Offline") |
 | SDK header unreadable, "Invalid argument" (×1, twice on re-run) | none; a different runner is what clears it | **No** — same runner, same image |
-| "No Xcode build settings have been found" (×1) | fewer in-attempt cold builds (prebuild is warm for every lane of a batch) | **Yes with positive evidence** (that exact tool line, no test started, simulator Booted) — but it widens `ios-flake-lib.sh`'s single admitted signature: owner decision D3 |
+| "No Xcode build settings have been found" (×3) | fewer in-attempt cold builds (prebuild is warm for every lane of a batch); since 2026-12-29 Flutter asks nothing between the boot and the end of the batch's cold build, which `xcodebuild` makes alone (§8.12), so no retry is needed for it | **Yes with positive evidence** (that exact tool line, no test started, simulator Booted) — but it widens `ios-flake-lib.sh`'s single admitted signature: owner decision D3 |
 | `subosito/flutter-action@v2` unresolvable (×7 incl. Android) | pin every action by SHA; 11 → 7–8 jobs resolving it | n/a; fails before any step can retry |
 
 The plan itself adds no retry. The two D3 candidates above both require evidence written before any test started; the two latent product bugs the analysis found (profile kind-0, FGS) would not have matched either.
@@ -1684,7 +2017,7 @@ The plan itself adds no retry. The two D3 candidates above both require evidence
 | macOS jobs per run | 11 | 8 | 7 | 7 |
 | Cold native builds | 11 | 9 | 8 | 8 (cheaper) |
 | Simulator boots | 9 | 7 | 6 | 6 |
-| macOS-min per run (est.) | 486 | ≈ 436–450 | ≈ 412–431 | lower; not estimated until E1/E2 are measured |
+| macOS-min per run (est.; 486 is 2026-12-16, on 2026-12-24/25 it was 447) | 486 | ≈ 436–450 | ≈ 412–431 | E1: about 24 lower than phase 1, 20 than phase 2 (293 s for each lane job but the profile one, B.7); E2 not measured |
 | Runs/day at 7200 min | 14.8 | 16.0–16.5 | 16.7–17.5 | — |
 | Idle-pool wall-clock (est.) | 100–125 | 95–111 | 95–105 | 85–95 |
 
@@ -1692,10 +2025,9 @@ The plan itself adds no retry. The two D3 candidates above both require evidence
 
 ## B.10 Risks and unverified points
 
-- `xcrun simctl privacy … reset all` and `location clear` behaving as documented on Xcode 27 — to be proven by the reset's own verification step and a self-test with the stubbed `xcrun`.
-- Whether a leftover TCC grant survives uninstall (assumed yes → explicit reset + clean-first ordering).
-- `flutter test`'s arch selection (E1) and cargokit cache-ability (E2).
-- G10's job-detection predicate was not read line by line against the new files.
+- `xcrun simctl privacy … reset all` on Xcode 27: it does not do what its help says. Without an app's id it leaves every location answer (§8.13), so the reset names the app, and its verification step, which found this, stays. `location clear` can be seen only to exit 0.
+- Whether a leftover grant survives an uninstall: a location answer does not (§8.13); no other permission was measured.
+- cargokit cache-ability (E2).
 - The fixed part and the incremental rebuild come from one green run, two failure logs and `prebuild-ios-app.sh:10-17`; the totals are ranges for that reason.
 - `simctl keychain reset` on Xcode 27, and whether `always()` steps run after a job-level timeout.
 - `steps.plan.outputs.*` in a step's `timeout-minutes` / `with:` is standard expression evaluation at step start, but must be confirmed for `nick-fields/retry`'s numeric inputs (`fromJSON` used for that reason).
@@ -1858,7 +2190,7 @@ rows prove parallel-safe.
 | Rust Checks / e2e tooling, logscan tooling | ubuntu | 2.5, 1.6 | timeouts; merge optional (C.0-3) | all incl. mutation check |
 | Rust Checks / soak tooling | ubuntu | 41.0 | none (its `check_lockfile_universe.sh`, :706, duplicates the guards row at repo-guards.yml:1557; leave it — one grep, and the header at :88 ties it to this job) | all |
 | Coverage / Rust, rust_builder, Flutter | ubuntu | 36.1, 8.9, 10.2 | Flutter: HTML rendering can no longer fail the job (C.6 P0); timeout | every gate, both suites, flag-off run |
-| Flutter Checks / analyze + Localization | ubuntu | 0.8 + 0.6 | one job in `flutter-check.yml`, two steps with the `!cancelled()` condition; delete `l10n-check.yml` | both checks, both reported |
+| Flutter Checks / analyze + Localization | ubuntu | 0.8 + 0.6 | one job in `flutter-check.yml`, two steps with the `!cancelled()` condition; delete `l10n-check.yml` (deleted 2026-12-19) | both checks, both reported |
 | Cross-Platform Compile / Windows, Android | win, ubuntu | 8.3, 2.0 | timeouts | both (Android duplicates Debug Builds arm64 but is a pinned release-gate job; 2 min; leave) |
 | Cross-Platform Compile / Apple; Debug Builds / iOS | macOS | 6.7, 11.9 | Appendix B | — |
 | Dependency Audit ×3 | ubuntu | 2.9, 0.1, 0.1 | C.3; cargo-audit prebuilt | all three checks |
@@ -1968,18 +2300,21 @@ about the pull request, and makes the release strictly better checked than it is
 
 | Outcome | Files |
 |---|---|
-| Kept, edited | `ci.yml`, `rust-check.yml`, `coverage.yml`, `cross-check.yml`, `flutter-check.yml` (+ l10n), `audit.yml`, `build-check.yml`, `repo-guards.yml` (≈ 60 lines), `e2e-android.yml` (becomes the manifest-driven Android reusable, Appendix A), `e2e-ios.yml` (same, Appendix B), `e2e-nightly.yml` (calls the reusable with a `nightly` filter; gains a dispatch `filter` input), `launch-gate-android.yml`, `launch-gate-ios.yml`, `release-build.yml` |
+| Kept, edited | `ci.yml`, `rust-check.yml`, `coverage.yml`, `cross-check.yml`, `flutter-check.yml` (+ l10n), `audit.yml`, `build-check.yml`, `repo-guards.yml` (≈ 60 lines), `e2e-android.yml` (becomes the manifest-driven Android reusable, Appendix A), `e2e-ios.yml` (same, Appendix B), `e2e-nightly.yml` (calls the reusable with a `nightly` filter; gains a dispatch `filter` input, §8.16), `launch-gate-android.yml`, `launch-gate-ios.yml`, `release-build.yml` |
 | Kept, untouched | `android-gradle-deps.yml`, `soak-core.yml`, `soak-nightly.yml`, `soak-weekly.yml`, `launch-gate-android-dispatch.yml`, `dependabot-lockfile-sync.yml`, `ios-certificates.yml`, `claude.yml`, `claude-code-review.yml`, `l10n-ai-review.yml`, `privacy-invariants-ai-review.yml`, `privacy-manifest-author.yml` |
 | Merged into `e2e-android.yml` (12) | `e2e-integration`, `e2e-relay-management`, `e2e-background-catchup`, `e2e-android-resume`, `e2e-fgs-publish`, `e2e-real-gps`, `e2e-clock-skew`, `e2e-kp-rotation`, `e2e-location-provider-toggle`, `e2e-permission-revocation`, `e2e-network-reconnect`, `e2e-profile` (Android jobs; iOS job → `e2e-ios.yml`) |
 | Merged into `e2e-ios.yml` (3) | `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish` |
-| Merged into `flutter-check.yml` (1) | `l10n-check.yml` |
-| Deleted (2) | `e2e-live-sync.yml` — its two jobs are `ci.yml`'s `*-live-sync` jobs run by hand; replaced by `e2e-nightly.yml`'s dispatch `filter` (Android: a lane id; iOS: a one-lane batch, B.2); `rerun-runner-losses.yml` (D7) |
+| Merged into `flutter-check.yml` (1) | `l10n-check.yml` (deleted) |
+| Deleted (2) | `e2e-live-sync.yml` (deleted) — its two jobs are `ci.yml`'s `*-live-sync` jobs run by hand; replaced by `e2e-nightly.yml`'s dispatch `filter` (Android: a lane id; iOS: a one-lane batch, B.2); `rerun-runner-losses.yml` (deleted) (D7) |
 | New (2) | `android-build.yml` (Appendix A.3); the scheduled dependency-audit workflow with its issue filer (C.3) |
 
 26 of today's 44 files remain; with the two new ones the tree holds 28.
 
+*As built (2026-12-29):* 30 files, phase 5's old iOS ones gone (§8.17): these 28,
+`relay-image.yml` (phase 0, §8.1) and `ios-build.yml` (§8.15).
+
 Couplings to update in the same PR as each change:
-- **`check_ci_verdict.sh`**: `GATE_WORKFLOWS` loses `e2e-profile.yml`; the three profile jobs
+- **`check_ci_verdict.sh`** (its Android half superseded by §8.10): `GATE_WORKFLOWS` loses `e2e-profile.yml` (deleted, §8.17); the three profile jobs
   become three static `ci.yml` callers, each with its own display-name prefix, and
   `REQUIRED_JOBS` stays a literal list with their new names (A.2, B.4). This matters because
   `judge()` (:179-187) fails a release on **any** failed job under a required job's caller
@@ -1988,7 +2323,7 @@ Couplings to update in the same PR as each change:
   stated exception for a lane-workflow caller. Its no-argument derivation fails on any drift,
   which is the safety net.
 - **`check_all_jobs_passed.sh`**: targets are `ci.yml` and every caller of
-  `android-gradle-deps.yml` (:23-25); `e2e-live-sync.yml` leaves the set. `ci.yml`'s
+  `android-gradle-deps.yml` (:23-25); `e2e-live-sync.yml` (deleted) left the set. `ci.yml`'s
   `verdict.needs` still names every `ci.yml` job; there are fewer of them because the lane jobs
   are now legs of caller jobs. The lane-id list pinned in this script closes the gap a matrix
   would otherwise open (A.5 row 10).
@@ -2003,11 +2338,12 @@ Couplings to update in the same PR as each change:
   in-job pathspecs after lane files are deleted; add `scripts/ci/guards.manifest`.
 - **`check_privacy_invariants.sh`** `#workflow=` citations: C.1.
 - **Docs** (accuracy is a pillar): CLAUDE.md "CI Pipeline" and "Commands", `haven/lib/l10n/README.md`
-  (names `l10n-check.yml`), `docs/E2E_TROUBLESHOOTING.md` lanes table, `scripts/README.md` — and
+  (names `l10n-check.yml` (deleted)), `docs/E2E_TROUBLESHOOTING.md` lanes table, `scripts/README.md` — and
   many more: validation counted 228 references in 45 files outside `.github/` to workflow files
   this plan deletes (`tooling/e2e`, `scripts/ci`, `haven-core/SECURITY.md`,
   `docs/LAUNCH_GATE.md`, prose inside `privacy_invariants.json`). A list will miss some, so a
-  registered guard fails while any tracked file names a workflow file that does not exist.
+  registered guard fails while any tracked file names a workflow file that does not exist
+  (built, `check_workflow_names_exist.sh`, §8.11).
 
 ## C.5 Optional: change-scoped execution on PRs (OWNER DECISION D2) — not adopted (owner, 2026-12-19)
 
@@ -2069,7 +2405,7 @@ cannot be lost at deletion.
 | **3 Non-E2E tidy** | drop `test --no-run` and add `--examples` to the suite step; flutter+l10n job; fast gate; cache measurement and key set | 4–6 rows | suite job compiles the same tests and the examples (ledger row cites it); both Flutter checks still fail independently in a draft PR | `check_ci_verdict.sh` derivation; l10n docs | revert | S–M |
 | **4 Android lanes** | Appendix A | — | Appendix A | — | — | L |
 | **5 iOS lanes** | Appendix B | — | Appendix B | — | — | L |
-| **6 Scheduled/manual** | C.4 file moves; delete `e2e-live-sync.yml` | 2–3 rows | nightly run green through the reusable | `check_all_jobs_passed.sh` targets | revert | S |
+| **6 Scheduled/manual** (built, §8.16) | C.4 file moves; delete `e2e-live-sync.yml` (deleted) | 2 rows | nightly run green through the reusable | `check_all_jobs_passed.sh` targets | revert | S |
 | **7 Change-scoped** | dropped: D2 not adopted (owner, 2026-12-19) | none (frequency, not coverage) | classifier fixtures; shadow mode logging "would skip" for 2 weeks with zero misses | judge semantics | flag off | M |
 
 **Measured incidents phase 0 would have addressed** (from the 80 failed executions):
@@ -2101,8 +2437,12 @@ incidents whose fixes are likely but unproven. Phase 2 addresses a further 13 ex
 | C-001 | coverage gate | coverage.yml `check_lcov_aggregate.sh … 80` | haven-core < 80% | unchanged |
 | C-014 | rollback path | coverage.yml flag-off `flutter test … HAVEN_LIVE_SYNC=false` | poll path unit break | unchanged |
 | L-001 | log gate | rust-check doctest transcript `scan-logs.sh --rules-only` | identifier in test output | unchanged |
-| W-003 | wire oracle | e2e-android.yml "Wire privacy oracles" C5 | real group id on the wire | lanes `core-poll`, `core-live`, oracle `wire-journal` (Appendix A) |
-| DV-B3 | device proof | e2e-real-gps.yml / `run-b3-real-gps.sh` | peer decrypts ≠ injected fix | lane `real-gps` (Appendix A) |
+| W-003 | wire oracle | e2e-android.yml (deleted, §8.11) "Wire privacy oracles" C5 | real group id on the wire | lanes `core-poll`, `core-live`, oracle `wire-journal` (Appendix A) |
+| W-004 | wire oracle | e2e-ios.yml (deleted, §8.17) "Assert wire privacy invariants" C2–C6, C8, and the recorder's own account | a planted canary, a real group id or a kind on a foreign plane on the wire | lanes `ios-core-poll`, `ios-core-live`, every oracle of `wire-oracles-lib.sh` (§8.12) |
+| DV-BGM | device proof | e2e-ios.yml (deleted, §8.17) "Run iOS background-mirror scenario", twice a run | the native mirror does not read back what Dart wrote; a teardown channel does not answer | lane `ios-bg-mirror`, once a run (§8.12) |
+| DV-B3 | device proof | e2e-real-gps.yml (deleted, §8.11) / `run-b3-real-gps.sh` | peer decrypts ≠ injected fix | lane `real-gps` (Appendix A) |
+| MR-A | re-run by hand | e2e-live-sync.yml (deleted, §8.16) "E2E Core Flow (Android, live-sync)" | the core flow on the live path, on any branch | `e2e-nightly.yml` with `filter` = `core-live` |
+| MR-I | re-run by hand | the same file, "E2E Core Flow (iOS, live-sync)" | the same on iOS; its mirror step is the lane `ios-bg-mirror` | `e2e-nightly.yml` with `filter` = `ios-core-live` (§8.16) |
 | LG-A3 | launch-gate leg | launch-gate-android.yml api-34 AOSP upgrade leg | release APK dies over previous release | unchanged |
 | R-001 | release gate | `check_ci_verdict.sh` REQUIRED_JOBS (18 names) | tag on a commit whose gate job is not green | same script, the literal list kept and edited |
 | X-001 | external-state | audit.yml `cargo audit` ×6 lockfiles | advisory on a locked crate | same job; per D1 |

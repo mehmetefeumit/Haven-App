@@ -152,7 +152,7 @@ jobs:
           HAVEN_TEST_WAIT_SCALE: '4'
         run: |
           set -o pipefail
-          cargo llvm-cov --all-features --lcov --output-path coverage.lcov \
+          cargo llvm-cov --all-features --no-fail-fast --lcov --output-path coverage.lcov \
             --ignore-filename-regex 'frb_generated' 2>&1 | tee "${RUNNER_TEMP}/haven-core-cargo-test.log"
 
       # Security Rule 15 over the transcript, before anything else reads it.
@@ -341,7 +341,7 @@ jobs:
           HAVEN_TEST_WAIT_SCALE: '4'
         run: |
           set -o pipefail
-          cargo llvm-cov --all-features --lcov --output-path coverage.lcov \
+          cargo llvm-cov --all-features --no-fail-fast --lcov --output-path coverage.lcov \
             --ignore-filename-regex 'frb_generated' 2>&1 | tee "${RUNNER_TEMP}/rust-builder-coverage-test.log"
 
       - name: Scan the test transcript for identifiers

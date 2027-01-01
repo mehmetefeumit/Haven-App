@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. While a lane's old workflow still runs beside its row, the two must stay equal: the row's env, target, runner, deadline and emulator options are the old job's, verbatim (lane.sh --self-test compares them).",
+  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. What each row does is pinned literally in tooling/e2e/lanes.pins.txt, which lane.sh --self-test compares it to.",
   "lanes": [
     {
       "id": "clock-skew",
@@ -18,7 +18,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b8-clock-skew.sh", "{apk:b8_clock_skew_test}", "integration_test/b8_clock_skew_test.dart"]}
       ],
-      "deadline_min": 31,
+      "deadline_min": 32,
       "uncapped_min": 3.1,
       "uncapped_measured": "33 runs, worst 31507917222",
       "logscan_profile": "host",
@@ -46,7 +46,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b1-fgs-publish.sh", "{apk:b1_fgs_live_foreground_test}", "integration_test/b1_fgs_live_foreground_test.dart"]}
       ],
-      "deadline_min": 32,
+      "deadline_min": 33,
       "uncapped_min": 3.0,
       "uncapped_measured": "47 runs, worst 30792258968",
       "logscan_profile": "host",
@@ -76,7 +76,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b3-real-gps.sh", "{apk:b3_real_gps_test}", "integration_test/b3_real_gps_test.dart"]}
       ],
-      "deadline_min": 26,
+      "deadline_min": 27,
       "uncapped_min": 2.9,
       "uncapped_measured": "33 runs, worst 32661622879",
       "logscan_profile": "host",
@@ -104,7 +104,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b5-permission-revocation.sh", "{apk:b5_permission_revocation_test}", "integration_test/b5_permission_revocation_test.dart"]}
       ],
-      "deadline_min": 47,
+      "deadline_min": 48,
       "uncapped_min": 4.1,
       "uncapped_measured": "33 runs, worst 32646436116",
       "logscan_profile": "host",
@@ -161,7 +161,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-kp-rotation.sh", "{apk:kp_rotation_wire_test}", "integration_test/kp_rotation_wire_test.dart"]}
       ],
-      "deadline_min": 32,
+      "deadline_min": 33,
       "uncapped_min": 2.7,
       "uncapped_measured": "31 runs, worst 31868809387",
       "logscan_profile": "host",
@@ -254,7 +254,7 @@
           "drive_env": {"RESUME_EMULATOR_OPTIONS": "{emulator_options}"}
         }
       ],
-      "deadline_min": 136,
+      "deadline_min": 137,
       "uncapped_min": 3.6,
       "uncapped_measured": "52 runs, worst 34488512808",
       "logscan_profile": "host",
@@ -286,7 +286,7 @@
           "drive_env": {"RESUME_EMULATOR_OPTIONS": "{emulator_options}"}
         }
       ],
-      "deadline_min": 151,
+      "deadline_min": 152,
       "uncapped_min": 3.6,
       "uncapped_measured": "52 runs, worst 34488512808",
       "logscan_profile": "host",
@@ -334,7 +334,7 @@
       "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
-      "nightly": false
+      "nightly": true
     },
     {
       "id": "relay-management",
@@ -373,7 +373,7 @@
       "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
-      "nightly": false
+      "nightly": true
     },
     {
       "id": "core-poll",
@@ -399,7 +399,7 @@
           "drive_env": {"HAVEN_DRIVE_TIMEOUT": "12m"}
         }
       ],
-      "deadline_min": 38,
+      "deadline_min": 39,
       "uncapped_min": 12.9,
       "uncapped_measured": "149 runs, worst 30792258968",
       "logscan_profile": "proxy",
@@ -410,7 +410,7 @@
       "restore": [],
       "caller": "e2e-android",
       "release_gate": false,
-      "nightly": false
+      "nightly": true
     },
     {
       "id": "core-live",
@@ -436,7 +436,7 @@
           "drive_env": {"HAVEN_DRIVE_TIMEOUT": "28m"}
         }
       ],
-      "deadline_min": 54,
+      "deadline_min": 55,
       "uncapped_min": 12.9,
       "uncapped_measured": "149 runs, worst 30792258968",
       "logscan_profile": "proxy",
@@ -472,9 +472,9 @@
           "drive_env": {"HAVEN_DRIVE_TIMEOUT": "12m"}
         }
       ],
-      "deadline_min": 35,
+      "deadline_min": 36,
       "uncapped_min": 12.9,
-      "uncapped_measured": "201 runs with e2e-android.yml's, worst 30792258968",
+      "uncapped_measured": "201 runs with the deleted e2e-android.yml's, worst 30792258968",
       "logscan_profile": "host",
       "logs": ["/tmp/profile-android-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-profile-7778.log", "/tmp/strfry-profile-7779.log", "/tmp/strfry-profile-7780.log", "/tmp/blossom-summary.log", "/tmp/blossom-primary.log"],
       "oracles": ["egress-report"],
@@ -482,7 +482,7 @@
       "diag_on_pass": true,
       "restore": [],
       "caller": "e2e-android",
-      "release_gate": false,
+      "release_gate": true,
       "nightly": false
     },
     {
@@ -517,8 +517,182 @@
       "diag_on_pass": true,
       "restore": [],
       "caller": "e2e-android",
-      "release_gate": false,
+      "release_gate": true,
       "nightly": false
+    }
+  ],
+  "ios_batches": [
+    {
+      "id": "ios-core",
+      "why": "The iOS lanes that grant the app nothing: one macOS job builds the app once and drives them in this order on one simulator, tooling/e2e/ci/ios-batch.sh (docs/CI_RESTRUCTURE_PLAN.md Appendix B).",
+      "lanes": [
+        {
+          "id": "ios-core-poll",
+          "why": "The circle flow in the foreground, e2e_combined through the production UI, on the poll receive path: the app publishes through the recording proxy, whose ports are its relays (core-poll says which), and the wire oracles judge what left it. First, because the cold build is made for its defines.",
+          "scenario": "integration_test/e2e/e2e_combined.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7788",
+            "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
+            "HAVEN_E2E_GATED_INBOX_RELAY": "ws://localhost:7790",
+            "HAVEN_E2E_GATED_STORE_PROBE": "ws://localhost:7791",
+            "HAVEN_E2E_DISCOVERY_RELAY": "ws://localhost:7792",
+            "HAVEN_E2E_NO_BACKGROUND": "true",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "servers": "recorder",
+          "attempt_min": 30
+        },
+        {
+          "id": "ios-bg-mirror",
+          "why": "The background-refresh mirror and the Swift teardown channels, driven once, not once for each receive path: its drive compiles the engine out. It starts no relay: its two relay defines are the core lanes', and nothing dials them. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
+          "scenario": "integration_test/ios_bg_mirror_test.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7788",
+            "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "servers": "none",
+          "drive_floor": 4,
+          "attempt_min": 20
+        },
+        {
+          "id": "ios-core-live",
+          "why": "ios-core-poll with the live-sync engine compiled in, and the live-sync scenarios on top.",
+          "scenario": "integration_test/e2e/e2e_combined.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7788",
+            "HAVEN_E2E_LOCATION_RELAY": "ws://localhost:7789",
+            "HAVEN_E2E_GATED_INBOX_RELAY": "ws://localhost:7790",
+            "HAVEN_E2E_GATED_STORE_PROBE": "ws://localhost:7791",
+            "HAVEN_E2E_DISCOVERY_RELAY": "ws://localhost:7792",
+            "HAVEN_E2E_NO_BACKGROUND": "true",
+            "HAVEN_LIVE_SYNC": "true"
+          },
+          "servers": "recorder",
+          "attempt_min": 45
+        }
+      ]
+    },
+    {
+      "id": "ios-location",
+      "why": "The iOS lanes that need a real CoreLocation authorization, on one simulator and one warm build like the batch above. The reset between them is what the second one's grant rests on, so ios-batch.sh proves that location permission is not determined before each. HAVEN_LIVE_SYNC is false in both on purpose: what they prove is acquired and published, and received by a peer of the harness's.",
+      "lanes": [
+        {
+          "id": "ios-auth-tier",
+          "why": "Backlog B7: one target driven under Always and then under While Using, whose runs must have observed different tiers. First, because the cold build is made for its target, and because it sets no simulated location.",
+          "scenario": "integration_test/b7_ios_auth_tier_test.dart",
+          "runner": "run-b7-ios-auth-tier.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "servers": "relay",
+          "logs": ["b7-ios-always.log", "b7-ios-wheninuse.log"],
+          "attempt_min": 45
+        },
+        {
+          "id": "ios-real-gps",
+          "why": "Backlog B4: a CoreLocation fix set with simctl must reach a peer unchanged. Last, because it sets a simulated location, which no reset can prove gone. The coordinates are HN_COORD_B4 of tooling/e2e/ci/host-needles.sh, whose tie test reads this row too.",
+          "scenario": "integration_test/b4_ios_real_gps_test.dart",
+          "runner": "run-b4-ios-real-gps.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "false",
+            "HAVEN_B4_GEO_LAT": "-63.076429",
+            "HAVEN_B4_GEO_LON": "-141.927821",
+            "HAVEN_B4_GEO_TOLERANCE_DEG": "1e-5"
+          },
+          "servers": "relay",
+          "logs": ["b4-ios-real-gps.log"],
+          "attempt_min": 35
+        }
+      ]
+    },
+    {
+      "id": "ios-profile",
+      "why": "The public profile and its photo, alone: a release requires this batch (scripts/ci/check_ci_verdict.sh), and no other lane may be able to hold that up. The one batch whose cold build is for both simulator architectures, which it then checks.",
+      "two_archs": true,
+      "lanes": [
+        {
+          "id": "ios-profile-sharing",
+          "why": "Kind 0 on its own three relays and the photo over HTTP, off the Blossom server that mimics Primal and off the fallback when that one fails. HAVEN_LIVE_SYNC is false as it always was here; the Android lanes of the scenario run the production default. drive_floor: its transcript is the reporter's skeleton, not the core flow's hundreds of lines.",
+          "scenario": "integration_test/e2e/e2e_profile_sharing.dart",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_E2E_PROFILE_RELAY": "ws://localhost:7778",
+            "HAVEN_E2E_PROFILE_RELAYS": "ws://localhost:7778,ws://localhost:7779,ws://localhost:7780",
+            "HAVEN_E2E_BLOSSOM_URLS": "http://localhost:3000,http://localhost:3002",
+            "HAVEN_E2E_NO_BACKGROUND": "true",
+            "HAVEN_LIVE_SYNC": "false"
+          },
+          "servers": "profile",
+          "drive_floor": 4,
+          "attempt_min": 30
+        }
+      ]
+    },
+    {
+      "id": "ios-bgp-when-in-use-live-sync",
+      "why": "Background publishing, one leg to a batch: a leg holds the simulator for up to two attempts of 70 minutes, and two of them are over the 360 minutes GitHub allows a job. Three legs and not four: an Always leg on the poll path would read the tier's policy a second time (run-ios-bg-publish.sh).",
+      "lanes": [
+        {
+          "id": "ios-bg-publish-when-in-use-live-sync",
+          "why": "A real background transition, and publishing that goes on in it, under the grant most users give, on the shipped receive path.",
+          "scenario": "integration_test/ios_bg_publish_test.dart",
+          "runner": "run-ios-bg-publish.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "true",
+            "HAVEN_BGP_AUTH_TIER": "when-in-use"
+          },
+          "servers": "relay",
+          "logs": ["bg-publish-ios.log"],
+          "lifecycle_log": true,
+          "attempt_min": 70
+        }
+      ]
+    },
+    {
+      "id": "ios-bgp-always-live-sync",
+      "why": "Background publishing again, as the batch above says: the Always leg.",
+      "lanes": [
+        {
+          "id": "ios-bg-publish-always-live-sync",
+          "why": "As above, under the Always grant, where the native session shows no indicator.",
+          "scenario": "integration_test/ios_bg_publish_test.dart",
+          "runner": "run-ios-bg-publish.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "true",
+            "HAVEN_BGP_AUTH_TIER": "always"
+          },
+          "servers": "relay",
+          "logs": ["bg-publish-ios.log"],
+          "lifecycle_log": true,
+          "attempt_min": 70
+        }
+      ]
+    },
+    {
+      "id": "ios-bgp-when-in-use-poll",
+      "why": "Background publishing again, as the batch above says: the poll leg.",
+      "lanes": [
+        {
+          "id": "ios-bg-publish-when-in-use-poll",
+          "why": "As above, under the rollback path, whose P2d reads the 90 s receive timer. Under While Using only: an Always grant would add a third writer of the store that phase reads (check_ios_background_publish.sh, checks 18 and 20).",
+          "scenario": "integration_test/ios_bg_publish_test.dart",
+          "runner": "run-ios-bg-publish.sh",
+          "env": {
+            "HAVEN_E2E_RELAY": "ws://localhost:7777",
+            "HAVEN_LIVE_SYNC": "false",
+            "HAVEN_BGP_AUTH_TIER": "when-in-use"
+          },
+          "servers": "relay",
+          "logs": ["bg-publish-ios.log"],
+          "lifecycle_log": true,
+          "attempt_min": 67
+        }
+      ]
     }
   ]
 }

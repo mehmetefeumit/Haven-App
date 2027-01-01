@@ -34,6 +34,12 @@
 # belongs above it. Full-line comments are not code. An `exit 1` inside a quoted
 # string counts: this reads text, and says so rather than guessing.
 #
+# No workflow writes such a marker today: every Android lane's diagnostics are
+# `lane.sh finish`'s, whose codes lane.sh --self-test (5b) holds by running them.
+# So there is no floor on the steps graded; the check that the extractor saw
+# every marker write a raw grep finds is what keeps a new step from passing
+# unread.
+#
 # Pure bash/awk over the checked-out tree, no toolchain — belongs in
 # repo-guards.yml.
 #
@@ -44,8 +50,7 @@
 # Exit codes:
 #   0  every leak-reporting step keeps 1 for the leak
 #   1  a step violates one of E1-E3
-#   2  the extractor cannot read a step it must grade, the tree holds fewer
-#      such steps than are known to exist, or the self-test failed
+#   2  the extractor cannot read a step it must grade, or the self-test failed
 
 set -euo pipefail
 
@@ -54,10 +59,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # A redirect INTO the marker, so an upload `path:` naming one is not a write.
 readonly LEAK_RE='>[[:space:]]*[^[:space:]]*_LEAK[.]txt'
 readonly UNSCANNABLE_RE='>[[:space:]]*[^[:space:]]*_UNSCANNABLE[.]txt'
-# The six Android scenario lanes' "Capture host + emulator diagnostics" steps;
-# a manifest lane's are `lane.sh finish`'s, whose codes lane.sh --self-test
-# (5b) holds. A floor, not an equality: a new lane with the same step is welcome.
-readonly MIN_STEPS=6
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -344,8 +345,7 @@ WORKFLOW_DIR="${REPO_ROOT}/.github/workflows"
 log "checking leak-reporting steps' exit codes in .github/workflows"
 check_dir "${WORKFLOW_DIR}"
 check_extractor_sees_the_dir "${WORKFLOW_DIR}"
-(( GRADED_STEPS >= MIN_STEPS )) || misconfig "graded ${GRADED_STEPS} leak-reporting step(s), fewer than the ${MIN_STEPS} known to exist; this guard has gone blind rather than found a clean tree."
-(( UNSCANNABLE_BRANCHES >= MIN_STEPS )) || misconfig "graded ${UNSCANNABLE_BRANCHES} unscannable branch(es), fewer than the ${MIN_STEPS} known to exist; E2 is checking nothing."
+(( UNSCANNABLE_BRANCHES >= GRADED_STEPS )) || misconfig "graded ${GRADED_STEPS} leak-reporting step(s) but only ${UNSCANNABLE_BRANCHES} unscannable branch(es); E2 is checking nothing in one of them."
 
 if (( VIOLATIONS > 0 )); then
   fail_msg "${VIOLATIONS} violation(s). In a step that writes a leak marker, \`exit 1\` belongs to the leak branch alone and the unscannable branch exits with the scanner's code."

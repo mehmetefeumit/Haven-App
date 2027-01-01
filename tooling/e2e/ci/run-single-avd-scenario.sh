@@ -66,8 +66,8 @@
 #                    the run's declared identifiers and scanned by
 #                    haven-logscan as well as by the key-material floor
 #                    (see log_privacy_gate). The proxy must have been started
-#                    AFTER `/tmp/haven-soak/needles/` was rotated, exactly as
-#                    e2e-android.yml does — a stale sidecar there is the
+#                    AFTER `/tmp/haven-soak/needles/` was rotated, as
+#                    `lane.sh prepare` does — a stale sidecar there is the
 #                    proxy's, not this script's, to refuse.
 #   HAVEN_LOGSCAN_BIN  the scanner binary (default: tooling/logscan's release build).
 #
@@ -198,8 +198,8 @@ stage_named_apk() {
 # drive log, plants reconciled against the slice.
 #
 # The profile is HAVEN_LOGSCAN_PROFILE when the workflow states it; otherwise
-# `proxy` when the workflow exported the recorder's upstream (e2e-android.yml,
-# the one caller that runs the recording proxy — WIRE_UPSTREAM is what the
+# `proxy` when the caller exported the recorder's upstream (the core rows, the
+# only callers that run the recording proxy — WIRE_UPSTREAM is what the
 # seal already exempts), else `host`. A proxy lane keeps e2e_combined.dart's
 # declaration floors: three roles, the three role fakes plus the canary
 # coordinate, one circle name, one petname, at least one circle, and the three
@@ -795,8 +795,8 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
   fi
 
   # ---------------------------------------------------------------
-  # (9) The secret-leak gate CONTAINS as well as detects. e2e-android.yml
-  # uploads the drive log and the logcat `if: failure()`, and a leak is a
+  # (9) The secret-leak gate CONTAINS as well as detects. A lane
+  # uploads its drive log and logcat on a failure, and a leak is a
   # failure — so unless the gate removes what it flagged, the lane publishes
   # exactly the line it went red on. Driven with a FAKE scanner (no device):
   # the gate's own logic is what is under test, not the patterns.
@@ -1430,7 +1430,7 @@ echo "Phase 2/4 — Installed."
 # never enters that path. Beware: the hard-restricted gate is a bare
 # `return` after a `Log.e`, so a REJECTED grant still exits 0 — always
 # verify with `dumpsys package`, never with `$?`. The
-# `e2e-fgs-publish` lane carries a probe that records the empirical
+# `fgs-publish` lane carries a probe that records the empirical
 # read-back on every run.)
 # -----------------------------------------------------------------
 # A function because a retried drive (Phase 4) has to put the grants back.
@@ -1683,11 +1683,11 @@ fi
 #
 # A single-target lane's wrapper must cover this sum plus whatever else it runs
 # inside its deadline, or a run that stalls and then recovers on a full retry
-# trips a blind outer SIGKILL that loses the failure diagnostics; e2e-android and
-# e2e-profile substitute their values into it at their drive steps. A
+# trips a blind outer SIGKILL that loses the failure diagnostics
+# (check_e2e_lane_budget.sh holds each lane's deadline to it). A
 # multi-target lane runs it once per target and cannot cover N of them, so its
-# aggregate deadline is the reaper by design (e2e-integration and
-# e2e-relay-management say so at theirs).
+# aggregate deadline is the reaper by design (the `reaper`
+# rows of scripts/ci/e2e_lane_budget.manifest).
 readonly CONNECT_WATCHDOG_SECS="${HAVEN_DRIVE_CONNECT_WATCHDOG_SECS:-300}"
 readonly WATCHDOG_POLL_SECS="${HAVEN_DRIVE_WATCHDOG_POLL_SECS:-5}"
 # How long the watchdog's SIGTERM gets before its SIGKILL.
