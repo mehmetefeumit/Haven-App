@@ -515,7 +515,7 @@ fn held_for_removal(rx: &Receive<'_>, group: &GroupId) -> bool {
 /// per epoch (cgka-engine `message_processor/send.rs` 1697-1729); a leave's
 /// own calls lay the circle's route first. Reads that cannot say count as
 /// leaving and unrouted.
-fn leave_unrouted(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
+pub(super) fn leave_unrouted(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
     let leaving = rx.leave_in_progress(group).unwrap_or(true)
         || host
             .store()

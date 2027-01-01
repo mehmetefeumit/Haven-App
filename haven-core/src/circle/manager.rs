@@ -26490,6 +26490,63 @@ mod tests {
         assert_eq!(failed_pass(&owing), before);
     }
 
+    /// Alice's parked pass in a circle she is leaving, which a routing
+    /// collision leaves no route of its own.
+    async fn parked_pass_of_an_unrouted_leave() -> TwoPartyCircle {
+        use crate::nostr::mls::types::SendIntent;
+        use cgka_traits::storage::{OutboundIntentStorage as _, QueuedOutboundIntent};
+        let tp = parked_pass().await;
+        let host = tp.alice.host();
+        host.store()
+            .put_queued_outbound_intent(&QueuedOutboundIntent {
+                id: cgka_traits::MessageId::new(vec![7; 32]),
+                group_id: tp.mls_group_id.clone(),
+                intent: SendIntent::Leave {
+                    group_id: tp.mls_group_id.clone(),
+                },
+                created_at_ms: 1,
+                reissue_attempts: 0,
+            })
+            .expect("the leave is queued");
+        assert!(host
+            .notes()
+            .note(&tp.mls_group_id, ChangeNote::RoutingCollision));
+        host.routing().set_circle(tp.nostr_group_id.to_vec(), None);
+        tp
+    }
+
+    /// The live drive advances no circle whose leave has no route to go by,
+    /// so a foreground entry leaves its pass parked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreground_entry_leaves_an_unrouted_leaves_pass_parked() {
+        use crate::relay::live_sync::Claim;
+        let tp = parked_pass_of_an_unrouted_leave().await;
+        let before = failed_pass(&tp);
+        let core = live_session(&tp);
+
+        core.claim_foreground(Claim::Foreground).await;
+        live_drive(&core).await;
+
+        assert_eq!(failed_pass(&tp), before);
+        let _ = core.stop().await;
+    }
+
+    /// The same of the user's Repair, which still answers why it waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_leaves_an_unrouted_leaves_pass_parked() {
+        let tp = parked_pass_of_an_unrouted_leave().await;
+        let before = failed_pass(&tp);
+
+        let asked = tp
+            .alice
+            .repair_epoch_rotation(&tp.mls_group_id, past_every_rotation_window())
+            .await
+            .expect("answered");
+
+        assert_eq!(asked, RepairOutcome::Deferred);
+        assert_eq!(failed_pass(&tp), before);
+    }
+
     /// The session's drive task, once.
     async fn live_drive(core: &crate::relay::live_sync::LiveSyncCore) {
         core.processor().for_test().drive_due().await;

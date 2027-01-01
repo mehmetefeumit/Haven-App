@@ -58,6 +58,7 @@ use super::maintenance::MaintenanceMarks;
 use super::open::{hand_back_parked_input, OpenPass, RuntimeParts};
 use super::open_timings::{MigrationBuckets, SessionOpenBuckets};
 use super::reads::SessionHeld;
+use super::receive::leave_unrouted;
 use super::storage::LiveSessionGuard;
 use super::types::{
     AccountDeviceEffects, AccountIngestEffects, EpochId, GroupId, MdkErrorKind, MemberId,
@@ -1401,7 +1402,7 @@ impl Receive<'_> {
     /// circle's next advance, if it parked it. A fault that has cleared since
     /// then no longer holds the circle, and a pass that fails again is parked
     /// again at once. Whether it will: never for a circle no advance is made
-    /// for ([`NotMade::RemovalUnsent`]).
+    /// for ([`NotMade::RemovalUnsent`], [`leave_unrouted`]).
     ///
     /// MDK keeps the grant until an attempt spends it, in whichever hold that
     /// is: called immediately before the circle's own advance, and only in
@@ -1410,6 +1411,7 @@ impl Receive<'_> {
     pub(crate) fn retry_parked_pass(&mut self, group: &GroupId) -> bool {
         self.convergence_pass_parked(group).unwrap_or(false)
             && matches!(self.unsent_removal(group), Ok(None))
+            && !leave_unrouted(self, self.host, group)
             && self
                 .local(Some(group), |rt| rt.retry_failed_convergence_pass(group))
                 .unwrap_or(false)
