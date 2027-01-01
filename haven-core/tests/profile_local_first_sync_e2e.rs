@@ -35,7 +35,9 @@
 //! gate and releases it explicitly.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -52,12 +54,12 @@ use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 use haven_core::relay::{allow_ws_loopback_for_test, normalize_relay_url, RelayManager};
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use nostr::prelude::{
-    Event, EventBuilder, Filter, Keys, Kind, Metadata, PublicKey, RelayUrl, Timestamp,
-    ToBech32 as _,
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Metadata, PublicKey, RelayUrl,
+    Timestamp, ToBech32 as _,
 };
-use nostr::util::BoxedFuture;
-use nostr_relay_builder::prelude::PolicyResult;
-use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RelayBuilder, WritePolicy};
+use nostr_sdk::local_relay::{
+    LocalRelay, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
+};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 
@@ -182,7 +184,7 @@ impl WritePolicy for LedgerWritePolicy {
         &'a self,
         event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             let author = event.pubkey.to_hex();
             // Both locks are released before the await below — a std guard held
@@ -210,7 +212,7 @@ impl WritePolicy for LedgerWritePolicy {
                     }
                 }
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -226,9 +228,9 @@ struct LedgerQueryPolicy {
 impl QueryPolicy for LedgerQueryPolicy {
     fn admit_query<'a>(
         &'a self,
-        query: &'a Filter,
+        query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
         if let Some(authors) = &query.authors {
             let mut queried = self
                 .ledger
@@ -239,7 +241,7 @@ impl QueryPolicy for LedgerQueryPolicy {
                 *queried.entry(author.to_hex()).or_default() += 1;
             }
         }
-        Box::pin(async { PolicyResult::Accept })
+        Box::pin(async { QueryPolicyResult::Accept })
     }
 }
 
@@ -275,15 +277,14 @@ fn plane() -> &'static ProfilePlane {
                 let relays = runtime.block_on(async {
                     let mut started = Vec::with_capacity(POOL_SIZE);
                     for _ in 0..POOL_SIZE {
-                        let relay = LocalRelay::new(
-                            RelayBuilder::default()
-                                .write_policy(LedgerWritePolicy {
-                                    ledger: Arc::clone(&ledger_for_relays),
-                                })
-                                .query_policy(LedgerQueryPolicy {
-                                    ledger: Arc::clone(&ledger_for_relays),
-                                }),
-                        );
+                        let relay = LocalRelay::builder()
+                            .write_policy(LedgerWritePolicy {
+                                ledger: Arc::clone(&ledger_for_relays),
+                            })
+                            .query_policy(LedgerQueryPolicy {
+                                ledger: Arc::clone(&ledger_for_relays),
+                            })
+                            .build();
                         relay.run().await.expect("local relay runs");
                         let url = relay.url().await.to_string();
                         started.push((relay, url));
@@ -366,7 +367,7 @@ async fn sync(manager: &CircleManager, keys: &Keys, now: i64) -> ProfileSyncRepo
 fn signed(keys: &Keys, content: &str, at: u64) -> Event {
     EventBuilder::new(Kind::Metadata, content)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -2188,7 +2189,7 @@ async fn a_slow_sync_dates_its_backoff_from_when_it_ends() {
 
 /// An in-process relay that stores what it is sent and serves it back.
 async fn storing_relay() -> (LocalRelay, String) {
-    let relay = LocalRelay::new(RelayBuilder::default());
+    let relay = LocalRelay::new();
     relay.run().await.expect("local relay runs");
     let url = relay.url().await.to_string();
     (relay, url)
