@@ -1,6 +1,7 @@
 //! The self-update: the epoch-rotation repair any member may make, and the
 //! one post-join self-update MDK records at every Welcome join, made by a
-//! full drive after catch-up — and never by a wake, a timer or elapsed time.
+//! full drive after catch-up — and never by a wake that may not send, a timer
+//! or elapsed time.
 //!
 //! Members drive their own circle API over a loopback relay, on clocks that
 //! stand where the test put them; "a kill" is the manager dropped and the
@@ -9,7 +10,7 @@
 mod helpers;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use cgka_traits::maintenance::{
@@ -23,7 +24,7 @@ use haven_core::relay::catchup::{run_catchup_in_background, run_catchup_in_foreg
 use haven_core::relay::fanout::ResumeOutcome;
 use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, SendsLatch};
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
-use haven_core::relay::RelayManager;
+use haven_core::relay::{set_discovery_relays_for_test, RelayManager};
 use haven_core::util::unix_now_secs;
 use helpers::drive::{
     epoch, finishes, group_messages, has_fix, records_of, roster, sealed_by, settle, staged,
@@ -46,6 +47,15 @@ const REFUSED_WAIT_MS: u64 = MINUTE_MS;
 /// self-update, each [`A_WAIT_MS`] after the last.
 const DRIVES: usize = 8;
 const A_WAIT_MS: u64 = 3 * MINUTE_MS;
+
+/// The process's discovery plane, a loopback relay: whatever a drive looks up,
+/// it asks nobody else.
+static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
+    relay
+});
 
 /// A member's wall and uptime, which stand still between two steps, and what
 /// ends its background sends.
@@ -105,6 +115,7 @@ impl Member {
 
     /// Starts a process over a member's stores, on `clock`.
     fn over(closed: ClosedMember, clock: Arc<StillClock>) -> Self {
+        LazyLock::force(&DISCOVERY);
         let ClosedMember { keys, dir, clocks } = closed;
         let mut options = clocks.options();
         options.wall = Arc::clone(&clock) as Arc<dyn WallClock>;
@@ -695,12 +706,11 @@ async fn a_join_during_pending_publish_still_self_updates_after_restart() {
         "a self-update was made beside the commit the circle already holds"
     );
 
-    let before = commits_on(&relay).len();
     relay.on_publish(|_| Verdict::Keep);
-    b.resume(HOUR_MS).await;
-    let confirmed = commits_on(&relay).split_off(before);
+    b.clock.step(HOUR_MS);
+    let confirmed = b.makes_one(&relay).await;
     assert!(
-        confirmed.len() == 1 && confirmed[0].id.as_bytes() == own[0].message_id().as_slice(),
+        confirmed.id.as_bytes() == own[0].message_id().as_slice(),
         "what was sent is not the pending commit, alone"
     );
     assert!(staged(&b.at, &group).await.is_none(), "it is confirmed");
@@ -900,7 +910,7 @@ async fn the_upgrade_burst_makes_one_self_update_a_resume_and_spaces_the_next() 
     b.resume(GAP_MS.start() - 1).await;
     let (one, other) = made();
     assert_eq!(one + other, 1, "inside the gap");
-    b.resume(GAP_MS.end() - GAP_MS.start() + 1).await;
+    b.makes_one(if one == 0 { &first } else { &second }).await;
     assert_eq!(made(), (1, 1), "the other circle's, once the gap is over");
     for group in &groups {
         settle(&b.at, group).await;
