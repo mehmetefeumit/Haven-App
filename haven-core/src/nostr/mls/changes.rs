@@ -22,7 +22,7 @@ use marmot_session::AccountResult;
 use storage_sqlite::SqliteAccountStorage;
 
 use super::commit_notes::{AskedChange, BroughtBack, ChangeNote, ChangeNotice, CommitNotes};
-use super::host::{intent_group, Drive, NotMade, Receive, SealHeld, SessionHost};
+use super::host::{intent_group, Drive, NotMade, Receive, SealHeld, SessionHost, UnsentRemoval};
 use super::receive::{note_taken_out, MAX_REQUEUE_ATTEMPTS};
 use super::types::{AccountDeviceEffects, EpochState, GroupId, MemberId, MessageId};
 use crate::relay::fanout::reroute_named;
@@ -425,12 +425,8 @@ pub(super) async fn ask(
             // MDK can fail after it recorded or queued the change: what
             // carries it keeps it.
             let mut made = made_of(store, &group, &before, &intent, None);
-            if let Some(lost) = made.as_mut().filter(|made| {
-                unattended
-                    && made.carried_by.is_none()
-                    && matches!(d.unsent_removal(&group), Ok(None))
-            }) {
-                lost.made = Made::RolledBack;
+            if unattended {
+                made = made.and_then(|made| left_undone(made, &d.unsent_removal(&group)));
             }
             rekey_unstaged(
                 d,
@@ -573,6 +569,20 @@ fn made_of(
         made,
         carried_by: None,
     })
+}
+
+/// What a failed call nobody reads the error of left of its removal: one
+/// nothing carries was undone, unless MDK still holds its commit `unsent`.
+/// `None` when that could not be read, so the removal stays kept and holds.
+fn left_undone(made: Outcome, unsent: &StorageResult<Option<UnsentRemoval>>) -> Option<Outcome> {
+    match unsent {
+        Ok(None) if made.carried_by.is_none() => Some(Outcome {
+            made: Made::RolledBack,
+            ..made
+        }),
+        Err(_) if made.carried_by.is_none() => None,
+        _ => Some(made),
+    }
 }
 
 /// Moves the change kept under [`unstaged`] to what carries it now, or
@@ -958,8 +968,20 @@ fn made(host: &SessionHost, group: &GroupId, change: &AskedChange) {
 /// listed was made.
 fn settle_unstaged(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, change: &AskedChange) {
     let notes = host.notes();
+    // A removal asked while another commit is pending is refused by MDK: that
+    // commit does not carry it.
+    let makes_it = |commit: &MessageId| {
+        change.removes.is_empty()
+            || host.store().list_own_commit_intents(Some(group)).is_ok_and(|own| {
+                own.iter().any(|own| {
+                    own.commit_id == *commit
+                        && matches!(&own.intent, SendIntent::RemoveMembers { members, .. } if *members == change.removes)
+                })
+            })
+    };
     let carrier = rx.pending_commit(group).ok().flatten().and_then(|pending| {
-        matches!(pending.origin, Some(ChangeOrigin::Direct)).then_some(pending.message_id)
+        (matches!(pending.origin, Some(ChangeOrigin::Direct)) && makes_it(&pending.message_id))
+            .then_some(pending.message_id)
     });
     let carrier = carrier.or_else(|| {
         host.store()
@@ -1016,8 +1038,8 @@ enum Hold {
 /// not made ([`ChangeNote::QueuedRemovalDropped`]). A roster that cannot be
 /// read holds for every one of them (decision 250); one it does not list
 /// holds nothing, and is owed the hold while a commit is pending. Every kept
-/// change that names only members so held is then forgotten: the hold carries
-/// them.
+/// change that names only members so held, now or before, is then forgotten:
+/// the holds carry them.
 fn hold(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, removes: &[MemberId]) -> Hold {
     let (notes, gate) = (host.notes(), host.gate());
     let (listed, gone): (Vec<MemberId>, Vec<MemberId>) = rx.members(group).map_or_else(
@@ -1056,9 +1078,13 @@ fn hold(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, removes: &[Member
         gate.end_owed_hold(group, Some(member));
     }
     if let Some(kept) = notes.asked_changes(group) {
+        let held = notes.removal_targets(group).unwrap_or_default();
         for change in kept {
-            if !change.removes.is_empty()
-                && change.removes.iter().all(|member| listed.contains(member))
+            if change.removes.iter().any(|member| listed.contains(member))
+                && change
+                    .removes
+                    .iter()
+                    .all(|member| listed.contains(member) || held.contains(member))
             {
                 notes.forget_asked_change(group, &change.asked);
             }
@@ -2783,6 +2809,95 @@ pub mod tests {
         assert_eq!(answered.ok(), Some(false));
         drop(rx);
         held_for(&alice, &relay, &group, &bob).await;
+    }
+
+    /// The hold a removal of two members owes is written for both at once,
+    /// so the user's one answer ends it.
+    #[tokio::test]
+    async fn an_owed_hold_for_two_members_ends_with_the_users_one_answer() {
+        let targets = Arc::new(UnreadTargets::default());
+        let beside = Beside {
+            notes: targets.clone(),
+            ..Beside::default()
+        };
+        let alice = Party::open_beside(Clocks::default(), beside);
+        let (bob, carol) = (Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let mut invited = Vec::new();
+        for party in [&bob, &carol] {
+            invited.push(key_package(party, &inbox).await);
+            let routing = alice.host.routing();
+            routing.set_inbox(party.id(), endpoints(&[&inbox]));
+        }
+        let group = found(&alice, &[&relay], invited).await;
+        let mut d = alice.host.drive().await.expect("a hold");
+        let both = [bob.id(), carol.id()];
+        assert!(targets.keep_asked_change(&group, &unstaged(), &both));
+        targets.unkept.store(true, Ordering::Release);
+        fold_effects(&d, &alice.host, &names(&group));
+        assert_eq!(alice.host.gate().owed_holds().len(), 2, "premise: owed");
+
+        targets.unkept.store(false, Ordering::Release);
+        fold_effects(&d, &alice.host, &AccountDeviceEffects::default());
+        let held = targets.removal_targets(&group).expect("read");
+        assert!(both.iter().all(|member| held.contains(member)), "not held");
+        ends_with_the_users_answer(&alice, &mut d, &group).await;
+        drop(d);
+    }
+
+    /// A removal the session asked for again, of which the store cannot say
+    /// what its failed call left, stays kept and holds the circle; the next
+    /// fold holds and tells it.
+    #[tokio::test]
+    async fn a_removal_whose_failed_call_cannot_be_read_stays_kept_and_holds() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        assert!(alice
+            .host
+            .notes()
+            .keep_asked_change(&group, &unstaged(), &[bob.id()]));
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let nothing = Outcome {
+            made: Made::AlreadySo,
+            carried_by: None,
+        };
+        let unread = Err(StorageError::Backend("unread".to_owned()));
+        let left = left_undone(nothing, &unread);
+        let none = AccountDeviceEffects::default();
+        rekey_unstaged(&rx, &alice.host, &group, left.as_ref(), &none);
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        fold_effects(&rx, &alice.host, &names(&group));
+        drop(rx);
+        held_for(&alice, &relay, &group, &bob).await;
+    }
+
+    /// A removal whose call never returned is not carried by another change
+    /// of the circle still pending: it holds the circle and is told.
+    #[tokio::test]
+    async fn a_cut_off_removal_is_not_carried_by_another_pending_change() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let d = alice.host.drive_background(BackgroundSends {
+            permitted: false,
+            window: None,
+            epoch: alice.latch.epoch(),
+        });
+        let mut d = d.await.expect("a hold");
+        let renamed = d.send_host_change(rename(&group)).await;
+        assert!(matches!(renamed, Ok(Ok(_))), "premise: asked");
+        let pending = d.pending_commit(&group).ok().flatten();
+        assert!(pending.is_some(), "premise: pending");
+        let notes = alice.host.notes();
+        assert!(notes.keep_asked_change(&group, &unstaged(), &[bob.id()]));
+        fold_effects(&d, &alice.host, &names(&group));
+        drop(d);
+        assert_eq!(notes.removal_targets(&group), Some(vec![bob.id()]));
+        assert_eq!(notes.peek(&group), [ChangeNote::QueuedRemovalDropped]);
+        assert!(kept_by(&alice.host, &group).is_empty(), "keyed to another");
     }
 
     /// The commits MDK can still withdraw the circle's removals by.
