@@ -3732,15 +3732,15 @@ fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
 /// A change of a group the user asked for that cannot be made now is queued,
 /// and never unsaid (Security Rule 13, invariant 3). The engine keeps the
 /// queue, a later full hold makes it, and no plane drops it without telling
-/// its circle, but for the end of a leave, which takes the circle with it.
+/// its circle.
 ///
 /// Pinned: a change is asked for only over a hold that may begin one, by the
 /// one road that keeps what it was asked before it asks; what the engine
 /// answers crosses to the app as a typed outcome that has a `Queued`; a full
 /// hold's resume counts a circle with a queue as due, and the live plane's
-/// drive starts from every live circle; and each deletion from the queue comes
-/// after the note that tells it. That the drive then advances each of them is
-/// `live_sync::processor`'s
+/// drive starts from every live circle but those the user left; and each
+/// deletion from the queue comes after the note that tells it. That the drive
+/// then advances each of them is `live_sync::processor`'s
 /// `a_drive_begins_no_circle_once_its_lifecycle_has_ended_or_its_deadline_has_come`.
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -3925,7 +3925,8 @@ fn no_product_path_leaves_a_group_change_queued() {
     );
 
     // The queue is made by the next full hold: a resume counts a circle that
-    // has one as due, and the live plane's drive starts from every circle.
+    // has one as due, and the live plane's drive starts from every circle but
+    // those the user left.
     assert!(
         squash(fn_body(&fanout, "pub async fn resume(").expect("resume")).contains(
             "letdue=was_owed||parked||self.advance_due(d,group);\
@@ -3946,9 +3947,18 @@ fn no_product_path_leaves_a_group_change_queued() {
     let live = production("haven-core/src/relay/live_sync/processor.rs");
     let drive = squash(fn_body(&live, "async fn drive_circles(").expect("drive_circles"));
     assert!(
-        drive.contains("letgroups=rx.live_group_ids().unwrap_or_default();")
+        drive.contains("letgroups=rx.driven_group_ids().unwrap_or_default();")
             && drive.contains("forgroupingroups{"),
         "the live plane's drive passes over a circle whose change may be queued",
+    );
+    assert_body(
+        &production("haven-core/src/nostr/mls/host.rs"),
+        "fn driven_group_ids(",
+        "{ let left = self.host.notes.left_groups()?;
+            let mut live = self.live_group_ids().ok()?;
+            live.retain(|group| !left.contains(group));
+            Some(live) }",
+        "a drive passes over a circle the user did not leave",
     );
 
     // Nothing leaves the queue untold.
@@ -3964,9 +3974,6 @@ fn no_product_path_leaves_a_group_change_queued() {
             "nostr/mls/changes.rs: settle_refused_drains",
             // The self-update an abandoned removal is undone with.
             "nostr/mls/host.rs: abandon_staged_removal",
-            // A circle the user left, its row deleted in the same call: the
-            // leave is the later choice, and nobody is left to tell.
-            "relay/fanout.rs: end_here",
         ],
         "a queued change is deleted somewhere new",
     );
