@@ -3404,14 +3404,14 @@ mod tests {
     use super::*;
     use crate::nostr::mls::host_tests::{
         a_circle_bob_joined, a_peer_commit, circle_request, found, found_at, kill_in, takes_in,
-        Beside, Clocks, HandUptime, KillAfterIntent, Moved, Party, CIRCLE,
+        Beside, Clocks, HandUptime, KillAfterIntent, Moved, Party, UnreadTargets, CIRCLE,
     };
     use crate::nostr::mls::storage::{
         corrupt_group_record_for_test, set_engine_write_fault_for_test,
         set_new_stored_message_fault_naming_for_test, set_stored_message_write_fault_for_test,
         set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
-    use crate::nostr::mls::types::{EpochId, ProtocolProfile};
+    use crate::nostr::mls::types::{EpochId, MessageId, ProtocolProfile};
     use crate::nostr::mls::{
         accept_welcome, acknowledge_change_notice, change_notice, unmade_removal_members, Unnoted,
         DEFERRED_PEEL_DRAIN_BUDGET,
@@ -10196,6 +10196,190 @@ mod tests {
             )
             .await;
             circle.everything_read("redelivered").await;
+        }
+    }
+
+    // ── A hold still owed ────────────────────────────────────────────────────
+
+    /// Alice's circle with Bob, whose queued removal MDK refused while no hold
+    /// can be written, so the hold is owed; the circle's commits go by a way
+    /// that is down.
+    struct Owing {
+        alice: Party,
+        bob: Party,
+        relay: ScriptedRelay,
+        way: Way,
+        group: GroupId,
+        moved: Moved,
+        uptime: Arc<HandUptime>,
+        targets: Arc<UnreadTargets>,
+    }
+
+    impl Owing {
+        async fn a_hold() -> Self {
+            let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+            let targets = Arc::new(UnreadTargets::default());
+            let beside = Beside {
+                notes: targets.clone(),
+                ..Beside::default()
+            };
+            let alice = Party::open_beside(on_hand(&moved, &uptime), beside);
+            let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+            targets
+                .unkept
+                .store(true, std::sync::atomic::Ordering::Release);
+            let way = Way::down_to(&relay).await;
+            let owing = Self {
+                alice,
+                bob,
+                relay,
+                way,
+                group,
+                moved,
+                uptime,
+                targets,
+            };
+            let intent_id = MessageId::new(vec![7; 32]);
+            let (host, group) = (&owing.alice.host, &owing.group);
+            assert!(host
+                .notes()
+                .keep_asked_change(group, &intent_id, &[owing.bob.id()]));
+            let refused = AccountDeviceEffects {
+                events: vec![GroupEvent::QueuedIntentRefused {
+                    group_id: group.clone(),
+                    intent_id,
+                    intent_kind: "remove_members".to_owned(),
+                    reason: "not_group_admin".to_owned(),
+                    artifact: None,
+                    size_class: None,
+                }],
+                ..AccountDeviceEffects::default()
+            };
+            let d = host.drive().await.expect("a hold");
+            let _ = fold_effects(&d, host, &refused);
+            drop(d);
+            owing.is_owed();
+            routed_by(&owing.alice, &owing.group, &owing.way.url);
+            owing
+        }
+
+        fn is_owed(&self) {
+            assert_eq!(self.alice.host.gate().owed_holds().len(), 1, "not owed");
+        }
+
+        /// The user asks for Bob's removal.
+        async fn removes_bob(&self) -> EvolutionStatus {
+            let (state, rows) = (a_state(), Rows::default());
+            let mut d = self.alice.host.drive().await.expect("a hold");
+            let asked = publishing(&self.alice, &state, &rows)
+                .remove_members(&mut d, &self.group, vec![self.bob.id()])
+                .await
+                .unwrap_or_else(|_| panic!("the removal is asked"));
+            drop(d);
+            asked.status
+        }
+
+        /// A full drive past every wait. Whether a commit is pending after
+        /// it, and whether Bob is listed.
+        async fn resumed(&self) -> (bool, bool) {
+            self.moved.pass();
+            self.uptime.advance(std::time::Duration::from_mins(1));
+            let (state, rows) = (a_state(), Rows::default());
+            state.owe_advance(std::slice::from_ref(&self.group));
+            let mut d = self.alice.host.drive().await.expect("a hold");
+            let _ = publishing(&self.alice, &state, &rows).resume(&mut d).await;
+            let pending = d
+                .pending_commit(&self.group)
+                .unwrap_or_else(|_| panic!("the commit is read"));
+            let after = (pending.is_some(), listed(&d, &self.group, &self.bob.id()));
+            drop(d);
+            after
+        }
+
+        /// Once the commit that takes Bob off the roster is pending the hold
+        /// can be written again: it stays owed.
+        async fn stays_owed_while_pending(&self) {
+            assert_eq!(self.resumed().await, (true, false), "premise: pending");
+            self.is_owed();
+            self.targets
+                .unkept
+                .store(false, std::sync::atomic::Ordering::Release);
+            assert_eq!(self.resumed().await, (true, false), "premise: pending");
+            self.is_owed();
+        }
+
+        fn way_up(&self) {
+            self.way
+                .up
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        /// What holds the circle's next location, and how many were sent.
+        async fn shares(&self) -> (Option<SendHeld>, usize) {
+            self.relay.on_publish(|_| Verdict::Keep);
+            let offered = self.relay.offers();
+            let (state, rows) = (a_state(), Rows::default());
+            let mut d = self.alice.host.drive().await.expect("a hold");
+            let sealed = publishing(&self.alice, &state, &rows)
+                .seal_location(&mut d, &self.group, a_fix(&self.alice), 0)
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            drop(d);
+            (deferred(&sealed), self.relay.offers() - offered)
+        }
+    }
+
+    /// A hold owed for a member stands while a removal of them the user asked
+    /// for again is pending: refused, it holds the circle for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_asked_again_and_refused_leaves_nothing_sealed_for_its_member() {
+        let owing = Owing::a_hold().await;
+        assert_eq!(owing.removes_bob().await, EvolutionStatus::Unresolved);
+        owing.stays_owed_while_pending().await;
+        refusing(&owing.relay);
+        owing.way_up();
+        assert_eq!(owing.resumed().await, (false, true), "premise: refused");
+        assert_eq!(
+            owing.shares().await,
+            (Some(SendHeld::RemovalUnmade), 0),
+            "sealed for a member whose removal stands refused"
+        );
+        let held = owing.targets.removal_targets(&owing.group);
+        assert!(held == Some(vec![owing.bob.id()]), "not written");
+    }
+
+    /// A hold owed for a member who then leaves ends once a relay takes the
+    /// commit of their leave, and not before: refused, it holds the circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_hold_ends_with_its_members_leave_only_once_that_is_made() {
+        for made in [true, false] {
+            let owing = Owing::a_hold().await;
+            owing.relay.on_publish(|_| Verdict::Keep);
+            let before = owing.relay.published().len();
+            let mut d = owing.bob.host.drive().await.expect("a hold");
+            let left = d
+                .send(SendIntent::Leave {
+                    group_id: owing.group.clone(),
+                })
+                .await;
+            assert!(matches!(left, Ok(Ok(_))), "premise: Bob leaves");
+            drop(d);
+            let leave = owing.relay.published()[before..].to_vec();
+            assert_eq!(takes_in(&owing.alice, &owing.group, &leave).await, 0);
+            owing.stays_owed_while_pending().await;
+
+            if !made {
+                refusing(&owing.relay);
+            }
+            owing.way_up();
+            assert_eq!(owing.resumed().await, (false, !made), "premise");
+            let held = (!made).then_some(SendHeld::RemovalUnmade);
+            assert_eq!(owing.shares().await, (held, usize::from(made)));
+            assert!(owing.alice.host.gate().owed_holds().is_empty());
+            let told = owing
+                .targets
+                .stands(&owing.group, ChangeNote::QueuedRemovalDropped);
+            assert_eq!(told, Some(!made));
         }
     }
 }

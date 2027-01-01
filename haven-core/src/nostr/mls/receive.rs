@@ -1984,7 +1984,9 @@ fn note_changes(rx: &Receive<'_>, host: &SessionHost, events: &[GroupEvent]) {
                     GroupStateChange::MemberRemoved { member } | GroupStateChange::MemberLeft { member },
                 origin_commit_id,
                 ..
-            } => note_taken_out(notes, group_id, member, epoch.0, origin_commit_id.as_ref()),
+            } => {
+                note_taken_out(notes, group_id, member, epoch.0, origin_commit_id.as_ref());
+            }
             // A re-invite is the circle's choice, whoever made it and
             // whatever batch it arrives in: nobody it adds is removed
             // unattended — held and told, never asked for.
@@ -2034,20 +2036,23 @@ fn note_changes(rx: &Receive<'_>, host: &SessionHost, events: &[GroupEvent]) {
 /// A member a commit this device applied took out no longer holds the
 /// circle for a removal set aside unmade, and is not asked for again,
 /// whoever removed them. With the last of them the note is taken back.
-fn note_taken_out(
+/// Whether the circle held for them.
+pub(super) fn note_taken_out(
     notes: &dyn CommitNotes,
     group_id: &GroupId,
     member: &MemberId,
     epoch: u64,
     by: Option<&MessageId>,
-) {
-    if notes.take_out_removal_targets(group_id, std::slice::from_ref(member), epoch, by)
+) -> bool {
+    let held = notes.take_out_removal_targets(group_id, std::slice::from_ref(member), epoch, by);
+    if held
         && notes
             .removal_targets(group_id)
             .is_some_and(|held| held.is_empty())
     {
         notes.settle_removal(group_id);
     }
+    held
 }
 
 /// Branch selection re-adopted `commit`. When it is a removal of the user's
@@ -5603,6 +5608,31 @@ mod tests {
         let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix()).await;
         assert!(matches!(sent, Ok(Ok(_))), "held once Bob was kept");
         drop(rx);
+    }
+
+    /// A hold still owed for a member a commit took out ends untold and holds
+    /// nothing, and holds again, told, once branch selection withdraws that
+    /// commit, as a written one does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_hold_for_a_member_taken_out_holds_again_once_withdrawn() {
+        let party = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&party, &[&relay], vec![]).await;
+        let (state, notes) = (a_state(), party.host.notes());
+        let member = MemberId::new(vec![0x11; 32]);
+        party.host.gate().owe_hold(&group, Some(&member));
+        folded(&party, &state, vec![moved(&group, 2, 2)]).await;
+        assert!(party.host.gate().owed_holds().is_empty(), "still owed");
+        assert_eq!(notes.removal_targets(&group), Some(Vec::new()));
+        assert!(notes.peek(&group).is_empty(), "told");
+
+        let commit = MessageId::new(vec![0x33; 32]);
+        folded(&party, &state, vec![withdrawn(&group, &commit)]).await;
+        assert!(
+            notes.removal_targets(&group) == Some(vec![member]),
+            "not held"
+        );
+        assert_eq!(notes.peek(&group), [ChangeNote::QueuedRemovalDropped]);
     }
 
     /// A pass that accepted more than one commit — the epochs it moved and
