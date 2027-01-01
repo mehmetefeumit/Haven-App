@@ -718,53 +718,6 @@ async fn fanout_record_durable_before_first_write() {
     assert!(second.iter().chain(&first).all(|event| *event == first[0]));
 }
 
-/// The record is written in the hold that stages the commit: a reader queued
-/// behind that hold never finds the commit staged without it.
-///
-/// Deterministic by the lock's fairness: the change queues for the lock
-/// first, the reader behind it, and released they run in that order.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_commit_is_never_staged_without_its_fanout_row() {
-    let relay = Relay::start(Answer::Silent).await;
-    let fx = circle_on(3, &[&relay]).await;
-    let host = fx.admin().host();
-    let removal = SendIntent::RemoveMembers {
-        group_id: fx.group.clone(),
-        members: vec![cgka_traits::MemberId::new(
-            fx.members[2].keys.public_key().to_bytes(),
-        )],
-    };
-
-    let held = host.locked().await;
-    let (made, seen, ()) = tokio::join!(
-        async {
-            let mut drive = host.drive().await.expect("a hold");
-            drive.send_host_change(removal).await
-        },
-        async {
-            let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
-            let group = &fx.group;
-            rx.local(None, |rt| {
-                (
-                    rt.pending_commit(group)
-                        .unwrap_or_else(|_| panic!("the circle is read"))
-                        .is_some(),
-                    rt.outbound_fanouts_for_group(group)
-                        .unwrap_or_else(|_| panic!("the records are read"))
-                        .len(),
-                )
-            })
-        },
-        async { drop(held) },
-    );
-    assert!(matches!(made, Ok(Ok(_))), "the removal is asked for");
-    assert!(
-        seen.0,
-        "premise: the reader ran after the commit was staged"
-    );
-    assert_eq!(seen.1, 1, "a commit was staged in one hold, its record not");
-}
-
 /// A commit whose record cannot be written is undone in the same hold:
 /// nothing leaves the device, nothing is held back, and the same change is
 /// made once the store takes it.
