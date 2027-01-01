@@ -45,8 +45,8 @@ pub enum Class {
     /// A frame no row admits: unknown verb, `COUNT`, an unparsable
     /// frame, a stray tag or key, a filter spanning two rows, a REQ whose
     /// filters land on different planes, a `CLOSE` naming a subscription its
-    /// relay was never sent, a `NEG-*` naming a session its connection never
-    /// opened.
+    /// relay was never sent ([`Judge::cut`] aside), an id `Judge::cut` excused
+    /// named again, a `NEG-*` naming a session its connection never opened.
     UnknownFrame,
     /// An ephemeral row authored by a known identity or a reused key, or an
     /// identity row authored by someone other than the known sender.
@@ -122,6 +122,12 @@ struct Judge<'t> {
     table: &'t PlaneTable,
     reqs: HashMap<RelayIx, HashSet<String>>,
     negs: HashMap<u64, HashSet<String>>,
+    /// Each connection's NIP-77 sessions still open, and how many of them the
+    /// SDK has begun to close as cut ([`Judge::cut`]).
+    open_negs: HashMap<u64, (usize, usize)>,
+    /// The ids [`Judge::cut`] excused: each was the SDK's own, so no other
+    /// frame may name one.
+    cut_ids: HashSet<String>,
     ephemeral: HashMap<String, String>,
     conns: BTreeMap<u64, Carried>,
     /// Each relay's `auth-required:` demands, by event id: the earliest
@@ -216,6 +222,8 @@ pub fn judge_answered<'a>(
         table,
         reqs: HashMap::new(),
         negs: HashMap::new(),
+        open_negs: HashMap::new(),
+        cut_ids: HashSet::new(),
         ephemeral: HashMap::new(),
         conns: BTreeMap::new(),
         demanded,
@@ -318,6 +326,34 @@ fn opened(open: Option<&HashSet<String>>, sub: &str) -> Result<Vec<(Row, Plane)>
 }
 
 impl Judge<'_> {
+    /// Whether a `CLOSE` for `sub`, which no `REQ` opened, is the SDK closing
+    /// a NIP-77 session of `conn` that failed or was dropped: its guard writes
+    /// one, for the random id it kept for a download, before the session's
+    /// `NEG-CLOSE`. At most one for each open session, and only for an id of
+    /// the SDK's shape that names nothing on any relay: one another relay
+    /// holds would link the two.
+    fn cut(&mut self, conn: u64, sub: &str) -> bool {
+        let generated = sub.len() == 32
+            && sub
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        let named = self.reqs.values().any(|ids| ids.contains(sub))
+            || self.negs.values().any(|ids| ids.contains(sub))
+            || self.cut_ids.contains(sub);
+        if !generated || named {
+            return false;
+        }
+        match self.open_negs.get_mut(&conn) {
+            Some((open, cut)) if *open > 0 => {
+                *open -= 1;
+                *cut += 1;
+                self.cut_ids.insert(sub.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn frame(&mut self, index: usize, obs: &Observed<'_>) -> Result<Vec<(Row, Plane)>, Reject> {
         match obs.frame {
             Frame::Event(event) => {
@@ -332,6 +368,9 @@ impl Judge<'_> {
             }
             Frame::Req { sub, filters } => {
                 self.reqs.entry(obs.relay).or_default().insert(sub.clone());
+                if self.cut_ids.contains(sub) {
+                    return Err(UNKNOWN);
+                }
                 let mut admitted = Vec::with_capacity(filters.len());
                 for filter in filters {
                     let row = filter_row(filter, Verb::Req).ok_or(UNKNOWN)?;
@@ -349,12 +388,28 @@ impl Judge<'_> {
                 initial,
             } => {
                 self.negs.entry(obs.conn).or_default().insert(sub.clone());
+                self.open_negs.entry(obs.conn).or_default().0 += 1;
+                if self.cut_ids.contains(sub) {
+                    return Err(UNKNOWN);
+                }
                 let row = filter_row(filter, Verb::NegOpen).ok_or(UNKNOWN)?;
                 require(initial == NEG_INITIAL_MESSAGE, row, Class::UnknownFrame)?;
                 Ok(vec![(row, self.filter(row, filter, obs)?)])
             }
-            Frame::Close(sub) => opened(self.reqs.get(&obs.relay), sub),
-            Frame::NegMsg(sub) | Frame::NegClose(sub) => opened(self.negs.get(&obs.conn), sub),
+            Frame::Close(sub) => opened(self.reqs.get(&obs.relay), sub).or_else(|unknown| {
+                if self.cut(obs.conn, sub) {
+                    Ok(Vec::new())
+                } else {
+                    Err(unknown)
+                }
+            }),
+            Frame::NegMsg(sub) => opened(self.negs.get(&obs.conn), sub),
+            Frame::NegClose(sub) => {
+                let (open, cut) = self.open_negs.entry(obs.conn).or_default();
+                let closed = if *cut > 0 { cut } else { open };
+                *closed = closed.saturating_sub(1);
+                opened(self.negs.get(&obs.conn), sub)
+            }
             Frame::Auth(event) => {
                 let row = event_row(event, Verb::Auth).ok_or(UNKNOWN)?;
                 self.account_author(row, event, obs)?;
