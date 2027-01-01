@@ -238,7 +238,7 @@ pub enum TimelineRecord {
         /// literal — [`BUFFER_GREW`] or [`BUFFER_DID_NOT_GROW`].
         grew: &'static str,
     },
-    /// How long a commit stayed pending on its relays — from the driver's
+    /// How long a commit stayed pending on its relays — from the session's
     /// first send to the drive that confirmed it — in the window a flood arm
     /// held open. A duration, measured; the circle's sends waited that long.
     PendingWindow {

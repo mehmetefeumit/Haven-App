@@ -10,16 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use haven_core::circle::DriveHold;
 use haven_core::circle::{CircleConfig, MemberKeyPackage};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::is_session_live;
-use haven_core::nostr::mls::types::{ConvergedRoster, FanoutMls, GroupId};
-use haven_core::relay::fanout::{
-    FanoutClock, LeaveStatus, LocationPublish, PollOutcome, ResumeOutcome, SealOutcome, WallClock,
-};
+use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
+use haven_core::relay::fanout::{DriveMode, LeaveOutcome, LeaveStatus, ResumeOutcome, SealOutcome};
 use haven_core::relay::live_sync::processor::group_cursor_stream;
 use haven_core::relay::live_sync::StopOutcome;
-use nostr::prelude::Event;
+use haven_core::test_seams::FanoutStanding;
+use nostr::prelude::{Event, EventId};
 use sha2::{Digest, Sha256};
 
 use crate::clock::WallNow;
@@ -27,14 +27,12 @@ use crate::nemesis::types::DropClass;
 use crate::nemesis::types::{DeviceOp, Fault, Op, Schedule, ScheduledOp};
 use crate::profiles::WorldShape;
 use crate::rc::Rc;
-use crate::relay::plane_instant;
-use crate::rig::circle::{
-    build_circle, publish_witnessed, DeviceDriver, PacingClock, PublishVerdict,
-};
+use crate::relay::{plane_instant, EndpointId};
+use crate::rig::circle::{build_circle, publish_witnessed, step_clocks, PublishVerdict};
 use crate::rig::declare::DeclareSink;
 use crate::rig::plane::{CapturedLine, LogDrain, RelayPlane, TimelineRecord, TimelineSink};
 use crate::rig::{
-    kill_and_reopen, poll_until, sim_magnitude, CircleTag, DeviceTag, RelayTag, RigError,
+    kill_and_reopen, poll_until, sim_magnitude, CircleTag, DeviceTag, RelayTag, RigError, Roster,
     SimCircle, SimDevice, Step, WorldId,
 };
 
@@ -169,8 +167,8 @@ fn discovery_held_dead() -> bool {
         })
 }
 
-/// A change a scenario asks a device's product driver to make: the app's own
-/// entries, one for one.
+/// A change a scenario asks a device to make: the app's own entries, one for
+/// one.
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
     /// Replace the circle's relay list.
@@ -220,41 +218,36 @@ impl Change<'_> {
     }
 }
 
-/// What a change came to when the driver's call returned.
+/// What a change came to when the device's call returned.
 ///
 /// No `Debug`: the events are signed, and an event id is an identifier.
 pub struct Changed {
     /// Where it stands.
     pub verdict: PublishVerdict,
-    /// The commit sent for it — by this driver, or by another drive of the
-    /// device during the call, read off the planes — else the one its record
-    /// holds; `None` when none was staged (queued, already so, unrecorded,
-    /// refused).
+    /// The commit made for it: the one its send record holds, or the one the
+    /// planes carried when the record is already settled and gone; `None` when
+    /// none was staged (queued, already so, refused).
     pub commit: Option<Event>,
-    /// The Welcomes it published: this driver's, and, when it staged a
-    /// commit, those another drive of the device carried to an inbox plane
-    /// during the call.
+    /// The Welcomes the device's endpoints carried to an inbox plane during
+    /// the call.
     pub welcomes: Vec<Event>,
 }
 
-/// The frozen events of `device`'s commit records for `group` still pending:
-/// what a change's own commit is told apart from, and where it is read when
-/// no plane carried it yet.
-async fn pending_commits(device: &SimDevice, group: &GroupId) -> Result<Vec<Event>, RigError> {
-    let session = device.session()?;
-    let mut commits = Vec::new();
-    for id in session
-        .fanout_ids_for_test(group)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
-    {
-        if let Ok(Some(probe)) = session.fanout_probe_for_test(&id).await {
-            if let Ok(event) = Event::from_json(&probe.payload) {
-                commits.push(event);
-            }
-        }
+/// The events `device`'s send records hold for its changes of `group`, still
+/// pending or settled: what a change's own commit is told apart from, and
+/// where it is read.
+async fn recorded_changes(device: &SimDevice, group: &GroupId) -> Result<Vec<Event>, RigError> {
+    if !device.answers_for(group)? {
+        return Ok(Vec::new());
     }
-    Ok(commits)
+    Ok(device
+        .stored_reads(group, &[])
+        .await?
+        .fanouts
+        .into_iter()
+        .filter(|sent| sent.standing != FanoutStanding::NoChange)
+        .map(|sent| sent.event)
+        .collect())
 }
 
 /// Whether `event` names routing id `h` in its `#h`.
@@ -265,57 +258,45 @@ fn routed_to(event: &Event, h: &str) -> bool {
     })
 }
 
-/// Whether `device` holds no commit record whose MLS half is still pending,
-/// in any circle it keeps: the obligation a staged commit leaves, in the one
-/// store the product records it in.
+/// Whether `device` holds no commit still pending, in any circle its engine
+/// answers for: the obligation a staged commit leaves, in the one store the
+/// product records it in.
 ///
 /// # Errors
 ///
 /// [`RigError::Core`] if a circle or a record cannot be read.
 pub async fn no_pending_fanout(device: &SimDevice) -> Result<bool, RigError> {
-    let session = device.session()?;
     let circles = device
         .manager()?
         .get_circles()
-        .await
         .map_err(|_| RigError::Core(Step::ReadConvergenceState))?;
     for held in circles {
-        for id in session
-            .fanout_ids_for_test(&held.circle.mls_group_id)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
+        let group = &held.circle.mls_group_id;
+        if device.answers_for(group)?
+            && device
+                .stored_reads(group, &[])
+                .await?
+                .fanouts
+                .iter()
+                .any(|sent| sent.standing == FanoutStanding::Pending)
         {
-            let probe = session
-                .fanout_probe_for_test(&id)
-                .await
-                .map_err(|_| RigError::Core(Step::ReadConvergenceState))?;
-            if probe.is_some_and(|probe| probe.mls == FanoutMls::Pending) {
-                return Ok(false);
-            }
+            return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// One staged-but-unresolved commit, counted while it is outstanding.
+/// One call of the rig's that may stage a commit, counted while it runs.
 ///
-/// The rig is the world's only publisher, so it owns every `PendingStateRef`
-/// there is — and a quiescence predicate that ignored them would call a world
-/// settled while a commit was staged and unpublished, which is precisely the
-/// state Rule 13 exists to make impossible.
+/// A quiescence predicate that ignored it would call a world settled while a
+/// change was being staged and sent.
 #[derive(Debug)]
 pub struct PendingGuard {
     outstanding: Arc<AtomicUsize>,
 }
 
 impl PendingGuard {
-    /// Counts one staged commit against `outstanding` until this is dropped.
-    ///
-    /// `pub(crate)` because the world's own counter is private and a caller
-    /// outside the rig has [`SimWorld::note_pending_staged`]; the create path
-    /// needs this one because it stages its commit while the world is still
-    /// being built.
-    pub(crate) fn staged(outstanding: &Arc<AtomicUsize>) -> Self {
+    fn staged(outstanding: &Arc<AtomicUsize>) -> Self {
         outstanding.fetch_add(1, Ordering::AcqRel);
         Self {
             outstanding: Arc::clone(outstanding),
@@ -376,27 +357,24 @@ pub struct RosterDigest([u8; 32]);
 
 impl RosterDigest {
     /// Digests a roster verdict. The two non-roster verdicts get distinct
-    /// constants: "the engine has no such group" and "a commit is in flight"
+    /// constants: "the session has no such group" and "a commit is in flight"
     /// are different states, and a fingerprint that folded them together would
     /// call a world stable across the transition.
-    fn of(roster: &ConvergedRoster) -> Self {
+    fn of(roster: &Roster) -> Self {
         let mut hasher = Sha256::new();
         match roster {
-            ConvergedRoster::Converged {
-                member_pubkeys_hex,
-                removed,
-            } => {
+            Roster::Converged { members, removed } => {
                 hasher.update([0_u8]);
                 hasher.update([u8::from(*removed)]);
-                let mut sorted: Vec<&String> = member_pubkeys_hex.iter().collect();
+                let mut sorted: Vec<&String> = members.iter().collect();
                 sorted.sort();
                 for pubkey in sorted {
                     hasher.update(pubkey.as_bytes());
                     hasher.update([0_u8]);
                 }
             }
-            ConvergedRoster::NotConverged => hasher.update([1_u8]),
-            ConvergedRoster::Absent => hasher.update([2_u8]),
+            Roster::InFlight => hasher.update([1_u8]),
+            Roster::Absent => hasher.update([2_u8]),
         }
         Self(hasher.finalize().into())
     }
@@ -452,8 +430,8 @@ pub struct CircleFingerprint {
     pub circle: CircleTag,
     /// Epochs advanced since the world's origin. A delta, never the epoch.
     pub epoch_delta: u64,
-    /// Convergence inputs still gating the circle's sends.
-    pub gating_rows: usize,
+    /// Whether input the session has not taken in gates the circle's sends.
+    pub gated: bool,
     /// The roster, reduced.
     pub roster: RosterDigest,
     /// The catch-up position — cursor and backfill floor — reduced.
@@ -467,7 +445,7 @@ impl fmt::Debug for CircleFingerprint {
         f.debug_struct("CircleFingerprint")
             .field("circle", &self.circle)
             .field("epoch_delta", &self.epoch_delta)
-            .field("gating_rows", &sim_magnitude(self.gating_rows))
+            .field("gated", &self.gated)
             .field("roster", &self.roster)
             .field("progress", &self.progress)
             .finish()
@@ -530,7 +508,7 @@ impl fmt::Debug for DeviceFingerprint {
 pub struct WorldFingerprint {
     /// Every device, in device order.
     pub devices: Vec<DeviceFingerprint>,
-    /// Staged commits the rig has not resolved.
+    /// Calls of the rig's that may stage a commit and have not returned.
     pub outstanding_pending_refs: usize,
 }
 
@@ -592,7 +570,7 @@ impl<R: RelayPlane> Planes<R> {
             .collect();
         let inbox = self.account.first().ok_or(RigError::ShapeMismatch)?;
         let key_package = self.account.get(1).unwrap_or(inbox);
-        let mut device = SimDevice::open_behind(
+        SimDevice::open_behind(
             tag,
             routes,
             vec![inbox.url_for(tag).to_owned()],
@@ -600,9 +578,8 @@ impl<R: RelayPlane> Planes<R> {
                 vec![inbox.url().to_owned()],
                 vec![key_package.url().to_owned()],
             ),
-        )?;
-        device.hold_aliases(aliases);
-        Ok(device)
+            aliases,
+        )
     }
 }
 
@@ -871,7 +848,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
 
     /// An arm's own invitation: `admin` founds a circle on this world's relays
     /// inviting `members`, each as the admin's lookup found it — inbox list
-    /// included — through the admin's driver, and the circle is declared and
+    /// included — through the app's own create, and the circle is declared and
     /// its routing recorded as [`Self::build_extra_circle`]'s is. Nobody joins
     /// it here: an invitee takes its Welcome the way the app does, or does not.
     ///
@@ -885,7 +862,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
     pub async fn invite_to_new_circle(
         &self,
         admin: DeviceTag,
-        members: Vec<MemberKeyPackage>,
+        members: &[MemberKeyPackage],
     ) -> Result<(GroupId, usize), RigError> {
         let ordinal = self.next_extra_circle.fetch_add(1, Ordering::AcqRel);
         let urls = self.relay_urls();
@@ -894,11 +871,9 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         // Not a rig handle, for `build_circle`'s reason.
         let name = format!("soak-circle-{ordinal}");
         let config = CircleConfig::new(&name).with_relays(urls.clone());
-        let clock = PacingClock::default();
-        let driver = DeviceDriver::new(admin, &clock)?;
-        let created = driver
-            .publishing()
-            .create_circle(admin.manager()?, &admin.keys, members, &config)
+        let created = admin
+            .manager()?
+            .create_circle_driven(members, &config)
             .await
             .map_err(|_| RigError::Core(Step::CreateCircle))?;
         let h = hex::encode(created.circle.nostr_group_id);
@@ -914,7 +889,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                 &name,
             )?;
         }
-        Ok((created.circle.mls_group_id, created.welcomes_sent))
+        Ok((created.circle.mls_group_id, created.outcome.welcomes_sent))
     }
 
     /// Opens `count` members beyond the world's shape and declares them:
@@ -939,7 +914,8 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         for _ in 0..count {
             let ordinal = self.devices.len() + self.passive.len();
             let tag = DeviceTag::new(u32::try_from(ordinal).map_err(|_| RigError::ShapeMismatch)?);
-            let member = SimDevice::open_behind(tag, Vec::new(), Vec::new(), lists.clone())?;
+            let member =
+                SimDevice::open_behind(tag, Vec::new(), Vec::new(), lists.clone(), Vec::new())?;
             if let Some(sink) = &self.declarations {
                 sink.declare_device(&member.secret_hex_for_declaration(), &member.pubkey_hex())?;
             }
@@ -1162,15 +1138,15 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
     ///
     /// Each event goes to the planes its row admits, as production sends it:
     /// a key package and the key-package list to the device's key-package
-    /// plane, the inbox list to its inbox plane, a kind 445 to the location
-    /// planes of its `#h` circle's routing. The rig's own traffic is then
+    /// plane, the inbox list to its inbox plane. The rig's own traffic is then
     /// plane-legal by construction, and O7 grades it like the product's.
+    /// Nothing a circle sends comes here: it leaves through the device's
+    /// session alone (Security Rule 13).
     ///
     /// # Errors
     ///
-    /// [`RigError::UnknownTarget`] for an event no row sends anywhere, or a
-    /// kind 445 whose circle routes over no location plane; [`RigError`] if
-    /// the witness condition could not be read.
+    /// [`RigError::UnknownTarget`] for an event no row sends anywhere;
+    /// [`RigError`] if the witness condition could not be read.
     pub async fn publish_witnessed(
         &self,
         device: DeviceTag,
@@ -1191,21 +1167,6 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         let targets = match event.kind.as_u16() {
             30443 | 10002 => account(1),
             10050 => account(0),
-            445 => {
-                let h = event
-                    .tags
-                    .iter()
-                    .find_map(|tag| match tag.as_slice() {
-                        [name, value, ..] if name == "h" => Some(value.clone()),
-                        _ => None,
-                    })
-                    .ok_or(RigError::UnknownTarget)?;
-                let routed = self.routing_current(&h);
-                self.relays
-                    .iter()
-                    .filter(|plane| routed.iter().any(|relay| relay == plane.url()))
-                    .collect()
-            }
             _ => Vec::new(),
         };
         if targets.is_empty() {
@@ -1214,124 +1175,90 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         Ok(targets)
     }
 
-    /// Makes `change` through `device`'s product driver, on the device's wall
-    /// clock, and records how it stands when the call returns.
+    /// Moves every device's session clocks `by` forward, together: how an arm
+    /// passes a wait of MDK's or of Haven's instead of sleeping through it. An
+    /// arm that has stepped grades no location through a catch-up sweep, whose
+    /// upper edge is the real clock.
+    pub fn step_clocks(&self, by: Duration) {
+        step_clocks(&self.devices, by);
+        step_clocks(&self.passive, by);
+    }
+
+    /// Makes `change` on `device` through the app's own entry and records how
+    /// it stands when the call returns.
     ///
     /// # Errors
     ///
     /// [`RigError::Core`] with [`Step::StageCommit`] when the product refused
     /// the change (nothing was staged).
     pub async fn change(&self, device: DeviceTag, change: Change<'_>) -> Result<Changed, RigError> {
-        self.change_on(device, change, &WallClock).await
-    }
-
-    /// [`Self::change`], the driver pacing its relays on `clock`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::change`].
-    pub async fn change_on(
-        &self,
-        device: DeviceTag,
-        change: Change<'_>,
-        clock: &dyn FanoutClock,
-    ) -> Result<Changed, RigError> {
         let sender = self.device(device)?;
         let manager = sender.manager()?;
         let group = change.group();
-        let before: Vec<nostr::EventId> = pending_commits(sender, group)
+        let before: Vec<EventId> = recorded_changes(sender, group)
             .await?
             .iter()
+            .chain(&self.carried_from(device))
             .map(|event| event.id)
             .collect();
-        let carried_before: Vec<nostr::EventId> = self
-            .carried_from(device)
-            .iter()
-            .map(|event| event.id)
-            .collect();
-        let driver = DeviceDriver::new(sender, clock)?;
         let guard = self.note_pending_staged();
         let started = tokio::time::Instant::now();
-        let publishing = driver.publishing();
         let outcome = match change {
             Change::Relays { group, relays } => {
-                // At staging, before the driver sends a byte: the routing the
-                // rig asked for is the ground truth from here, whatever the
-                // commit comes to (an unresolved one is still sent there).
+                // Before a byte is sent: the routing the rig asked for is the
+                // ground truth from here, whatever the commit comes to (an
+                // unresolved one is still sent there).
                 self.note_routing_of(group, relays);
-                publishing.update_relays(manager, group, relays).await
+                manager.update_circle_relays_driven(group, relays).await
             }
             Change::Remove { group, members } => {
-                publishing.remove_members(manager, group, members).await
+                manager.remove_members_driven(group, members).await
             }
-            Change::Add { group, members } => publishing.add_members(manager, group, members).await,
+            Change::Add { group, members } => manager.add_members_driven(group, members).await,
             Change::AdminHandoff { group, successor } => {
-                publishing.admin_handoff(manager, group, successor).await
+                manager.admin_handoff_driven(group, successor).await
             }
-            Change::SelfDemote { group } => publishing.self_demote(manager, group).await,
+            Change::SelfDemote { group } => manager.self_demote_driven(group).await,
         }
         .map_err(|_| RigError::Core(Step::StageCommit))?;
         let elapsed = started.elapsed();
         drop(guard);
         let verdict = PublishVerdict::from(outcome.status);
-        let recorded = driver.recorded();
-        let mut welcomes: Vec<Event> = driver
-            .unrecorded()
-            .into_iter()
-            .filter(|event| DropClass::of(event) == Some(DropClass::GiftWrap))
-            .collect();
-        // Any of the device's drives may send the change's commit and its
-        // Welcomes — its live plane's, between this call's staging and its
-        // own drive — and this call then reports the change by its row: so
-        // when the call staged a commit, what this driver did not send is
-        // looked for on the planes, and the commit in its record when no
-        // plane carried it yet.
         let staged = matches!(
             verdict,
-            PublishVerdict::Confirmed
-                | PublishVerdict::Unresolved
-                | PublishVerdict::RolledBack
-                | PublishVerdict::Stale
+            PublishVerdict::Confirmed | PublishVerdict::Unresolved | PublishVerdict::RolledBack
         );
-        let routing = self.routing_id_of(group);
-        let carried: Vec<Event> = if staged {
-            self.carried_from(device)
+        let (mut commit, mut welcomes) = (None, Vec::new());
+        if staged {
+            let fresh = |event: &Event| !before.contains(&event.id);
+            let carried: Vec<Event> = self
+                .carried_from(device)
                 .into_iter()
-                .filter(|event| !carried_before.contains(&event.id))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let commit = match recorded.iter().find(|event| {
-            DropClass::of(event) == Some(DropClass::Handshake) && !before.contains(&event.id)
-        }) {
-            Some(event) => Some(event.clone()),
-            None if staged => match carried.iter().find(|event| {
-                DropClass::of(event) == Some(DropClass::Handshake)
-                    && !before.contains(&event.id)
-                    && routing.as_deref().is_some_and(|h| routed_to(event, h))
-            }) {
-                Some(event) => Some(event.clone()),
-                None => pending_commits(sender, group)
-                    .await?
-                    .into_iter()
-                    .find(|event| !before.contains(&event.id)),
-            },
-            None => None,
-        };
-        for wrap in carried {
-            if DropClass::of(&wrap) == Some(DropClass::GiftWrap)
-                && !welcomes.iter().any(|kept| kept.id == wrap.id)
-            {
-                welcomes.push(wrap);
-            }
+                .filter(fresh)
+                .collect();
+            let routing = self.routing_id_of(group);
+            commit = recorded_changes(sender, group)
+                .await?
+                .into_iter()
+                .find(fresh)
+                .or_else(|| {
+                    carried
+                        .iter()
+                        .find(|event| {
+                            DropClass::of(event) == Some(DropClass::Handshake)
+                                && routing.as_deref().is_some_and(|h| routed_to(event, h))
+                        })
+                        .cloned()
+                });
+            welcomes = carried;
+            welcomes.retain(|event| DropClass::of(event) == Some(DropClass::GiftWrap));
         }
         self.timeline.record(TimelineRecord::Published {
             tick: self.current_tick(),
             device,
             outcome: verdict.label(),
             witness_ms: (verdict == PublishVerdict::Confirmed).then(|| millis(elapsed)),
-            events: sim_magnitude(recorded.len() + welcomes.len()),
+            events: sim_magnitude(usize::from(commit.is_some()) + welcomes.len()),
         });
         Ok(Changed {
             verdict,
@@ -1340,38 +1267,27 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         })
     }
 
-    /// Drives every stored record of `device` that has something due, as a
-    /// foreground tick does (`Publishing::resume`).
+    /// The drive the app in front makes on `device`: everything MDK owes —
+    /// sends, advances, Welcomes, maintenance — that is due.
     ///
     /// # Errors
     ///
-    /// [`RigError`] if the device has no session.
+    /// [`RigError::Core`] with [`Step::ServeConvergence`] if the session
+    /// hands out no hold.
     pub async fn resume(&self, device: DeviceTag) -> Result<ResumeOutcome, RigError> {
-        self.resume_paced(device, &WallClock).await
-    }
-
-    /// [`Self::resume`], the driver pacing its relays on `clock`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::resume`].
-    pub async fn resume_paced(
-        &self,
-        device: DeviceTag,
-        clock: &dyn FanoutClock,
-    ) -> Result<ResumeOutcome, RigError> {
         let sender = self.device(device)?;
-        let driver = DeviceDriver::new(sender, clock)?;
-        let guard = self.note_pending_staged();
-        let outcome = driver.publishing().resume(sender.manager()?).await;
-        drop(guard);
-        Ok(outcome)
+        let _guard = self.note_pending_staged();
+        sender
+            .manager()?
+            .drive_foreground(sender.now_ms())
+            .await
+            .map(|drive| drive.resumed)
+            .map_err(|_| RigError::Core(Step::ServeConvergence))
     }
 
-    /// `device` leaves `group` through the product driver (`Publishing::leave`):
-    /// the intent written, the proposal recorded and sent. Returns where the
-    /// leave stands, every event the driver sent under a record, and every
-    /// one it published without.
+    /// `device` leaves `group` as the user's press does. Returns where the
+    /// leave stands and every handshake the device's endpoints carried during
+    /// the call.
     ///
     /// # Errors
     ///
@@ -1381,23 +1297,19 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         &self,
         device: DeviceTag,
         group: &GroupId,
-    ) -> Result<(LeaveStatus, Vec<Event>, Vec<Event>), RigError> {
+    ) -> Result<(LeaveStatus, Vec<Event>), RigError> {
         let leaver = self.device(device)?;
-        let driver = DeviceDriver::new(leaver, &WallClock)?;
-        let guard = self.note_pending_staged();
-        let outcome = driver
-            .publishing()
-            .leave(leaver.manager()?, group, &leaver.keys.public_key())
-            .await
-            .map_err(|_| RigError::Core(Step::StageCommit))?;
-        drop(guard);
-        Ok((outcome.status, driver.recorded(), driver.unrecorded()))
+        self.leaving(
+            device,
+            leaver
+                .manager()?
+                .leave_circle_driven(group, leaver.now_ms()),
+        )
+        .await
     }
 
-    /// Carries `device`'s leave of `group` on through the product driver
-    /// (`Publishing::resume_leave`): the admin step a leave takes first, then
-    /// its proposal. Returns where the leave stands, every event the driver
-    /// sent under a record, and every one it published without.
+    /// Carries `device`'s leave of `group` on, as the app in front does.
+    /// Returns what [`Self::leave`] does.
     ///
     /// # Errors
     ///
@@ -1407,99 +1319,97 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         &self,
         device: DeviceTag,
         group: &GroupId,
-    ) -> Result<(LeaveStatus, Vec<Event>, Vec<Event>), RigError> {
+    ) -> Result<(LeaveStatus, Vec<Event>), RigError> {
         let leaver = self.device(device)?;
-        let driver = DeviceDriver::new(leaver, &WallClock)?;
-        let guard = self.note_pending_staged();
-        let outcome = driver
-            .publishing()
-            .resume_leave(leaver.manager()?, group, &leaver.keys.public_key())
-            .await
-            .map_err(|_| RigError::Core(Step::StageCommit))?;
-        drop(guard);
-        Ok((outcome.status, driver.recorded(), driver.unrecorded()))
+        self.leaving(
+            device,
+            leaver
+                .manager()?
+                .resume_leave_driven(group, leaver.now_ms(), DriveHold::Foreground),
+        )
+        .await
     }
 
-    /// Seals `location` for `group` on `device` through the product driver
-    /// (`Publishing::seal_location`), on `clock`: sealed under its record, or
+    async fn leaving(
+        &self,
+        device: DeviceTag,
+        step: impl std::future::Future<Output = haven_core::circle::Result<LeaveOutcome>> + Send,
+    ) -> Result<(LeaveStatus, Vec<Event>), RigError> {
+        let before: Vec<EventId> = self
+            .carried_from(device)
+            .iter()
+            .map(|event| event.id)
+            .collect();
+        let guard = self.note_pending_staged();
+        let outcome = step.await.map_err(|_| RigError::Core(Step::StageCommit))?;
+        drop(guard);
+        let sent = self
+            .carried_from(device)
+            .into_iter()
+            .filter(|event| {
+                !before.contains(&event.id) && DropClass::of(event) == Some(DropClass::Handshake)
+            })
+            .collect();
+        Ok((outcome.status, sent))
+    }
+
+    /// Seals `location` for `group` on `device` and sends it, as the app in
+    /// front does in one call: what it sealed and what its relays answered, or
     /// what holds it.
     ///
     /// # Errors
     ///
     /// [`RigError::Core`] with [`Step::Publish`] when the send failed outright.
-    pub async fn seal_fix(
+    pub async fn send_fix(
         &self,
         device: DeviceTag,
         group: &GroupId,
         location: &LocationMessage,
-        clock: &dyn FanoutClock,
     ) -> Result<SealOutcome, RigError> {
         let sender = self.device(device)?;
-        let driver = DeviceDriver::new(sender, clock)?;
-        let guard = self.note_pending_staged();
-        let sealed = driver
-            .publishing()
-            .seal_location(sender.manager()?, group, location)
+        let _guard = self.note_pending_staged();
+        sender
+            .manager()?
+            .seal_location_driven(group, location, DriveMode::Full, sender.sends_epoch())
             .await
-            .map_err(|_| RigError::Core(Step::Publish));
-        drop(guard);
-        sealed
+            .map_err(|_| RigError::Core(Step::Publish))
     }
 
-    /// Sends a location `device`'s driver sealed (`Publishing::publish_location`),
-    /// on `clock`: its one offer to its record's relays, or why there was none.
-    ///
-    /// # Errors
-    ///
-    /// [`RigError`] if the device has no session.
-    pub async fn publish_location(
-        &self,
-        device: DeviceTag,
-        event: &Event,
-        clock: &dyn FanoutClock,
-    ) -> Result<LocationPublish, RigError> {
-        let sender = self.device(device)?;
-        let driver = DeviceDriver::new(sender, clock)?;
-        Ok(driver
-            .publishing()
-            .publish_location(sender.manager()?, event)
-            .await)
-    }
-
-    /// Hands `event` to `device` as the app's poll does: ingested, the engine
-    /// advanced, and whatever that staged recorded and driven
-    /// (`Publishing::ingest_for_poll`).
+    /// Hands `event` to `device` as the app's foreground poll does: taken in,
+    /// the circle advanced, and whatever that staged recorded and sent.
     ///
     /// # Errors
     ///
     /// [`RigError::Core`] with [`Step::ServeConvergence`] if the ingest erred
     /// with nothing collected.
-    pub async fn ingest(&self, device: DeviceTag, event: &Event) -> Result<PollOutcome, RigError> {
-        self.ingest_on(device, event, &WallClock).await
-    }
-
-    /// [`Self::ingest`], the driver pacing its relays — and timing the waits
-    /// a refused eviction earns — on `clock`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::ingest`].
-    pub async fn ingest_on(
+    pub async fn ingest(
         &self,
         device: DeviceTag,
         event: &Event,
-        clock: &dyn FanoutClock,
-    ) -> Result<PollOutcome, RigError> {
-        let receiver = self.device(device)?;
-        let driver = DeviceDriver::new(receiver, clock)?;
-        let guard = self.note_pending_staged();
-        let outcome = driver
-            .publishing()
-            .ingest_for_poll(receiver.manager()?, event)
+    ) -> Result<Vec<LocationMessageResult>, RigError> {
+        let _guard = self.note_pending_staged();
+        self.device(device)?
+            .manager()?
+            .ingest_staging_for_test(event)
             .await
-            .map_err(|_| RigError::Core(Step::ServeConvergence));
-        drop(guard);
-        outcome
+            .map_err(|_| RigError::Core(Step::ServeConvergence))
+    }
+
+    /// Whether every commit, Welcome, location and key package the world's
+    /// planes carried came through a device's own or alias endpoint.
+    ///
+    /// The canonical endpoint is what storage names, and every device dials
+    /// its own instead: a send that reached a plane there met none of the
+    /// faults an arm armed on its device, and the arm proved nothing.
+    #[must_use]
+    pub fn sends_met_their_devices_endpoints(&self) -> bool {
+        self.all_planes()
+            .filter_map(RelayPlane::plane_ledger)
+            .all(|ledger| {
+                ledger
+                    .sent_of(EndpointId::Canonical, &[445, 1059, 30443])
+                    .is_empty()
+            })
     }
 
     /// The last tick this world reached.
@@ -1508,18 +1418,16 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         self.tick.load(Ordering::Acquire)
     }
 
-    /// Counts one staged commit until the returned guard is dropped.
-    ///
-    /// [`Self::publish_and_confirm`] does this itself. A caller resolving a
-    /// pending by another route (a relay update finalises through its own
-    /// call) must hold one of these, or the world will call itself quiescent
-    /// with a commit staged.
+    /// Counts one call that may stage a commit until the returned guard is
+    /// dropped. Every entry of the world's own does this itself; an arm that
+    /// calls a device's manager directly must hold one, or the world will call
+    /// itself quiescent in the middle of it.
     #[must_use]
     pub fn note_pending_staged(&self) -> PendingGuard {
         PendingGuard::staged(&self.outstanding)
     }
 
-    /// Staged commits the rig has not resolved.
+    /// Calls of the rig's that may stage a commit and have not returned.
     #[must_use]
     pub fn outstanding_pending_refs(&self) -> usize {
         self.outstanding.load(Ordering::Acquire)
@@ -1536,20 +1444,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
             let manager = device.manager()?;
             let mut circles = Vec::with_capacity(self.circles.len());
             for circle in &self.circles {
-                let epoch = manager
-                    .group_epoch(circle.mls_group_id())
-                    .await
-                    .map_err(|_| RigError::Core(Step::ReadEpoch))?;
-                let roster = device
-                    .session()?
-                    .converged_member_pubkeys(circle.mls_group_id())
-                    .await
-                    .map_err(|_| RigError::Core(Step::ReadRoster))?;
-                let gating_rows = device
-                    .session()?
-                    .gating_input_count(circle.mls_group_id())
-                    .await
-                    .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
+                let group = circle.mls_group_id();
                 // The engine's own stream key, so the two reads are of the rows
                 // the processor writes rather than of a key nothing is stored
                 // under.
@@ -1562,9 +1457,9 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                     .map_err(|_| RigError::Core(Step::ReadCursor))?;
                 circles.push(CircleFingerprint {
                     circle: circle.tag,
-                    epoch_delta: epoch.saturating_sub(circle.origin_epoch()),
-                    gating_rows,
-                    roster: RosterDigest::of(&roster),
+                    epoch_delta: device.epoch(group)?.saturating_sub(circle.origin_epoch()),
+                    gated: device.gated(group)?,
+                    roster: RosterDigest::of(&device.roster(group)?),
                     progress: ProgressDigest::of(cursor_ms, backfill_floor),
                 });
             }
@@ -1925,6 +1820,7 @@ mod tests {
     use crate::rig::doubles::{test_planes, RecordingTimeline, StubDrain, TestRelay};
     use crate::rig::plane::CapturedLine;
     use crate::rig::KillKind;
+    use haven_core::relay::fanout::{LocationPublish, LocationSeal};
     use tokio::time::{Instant, MissedTickBehavior};
 
     type TestWorld = SimWorld<TestRelay, RecordingTimeline, StubDrain>;
@@ -1960,6 +1856,29 @@ mod tests {
     fn one_delivery_bound() -> Duration {
         crate::oracle::bounds::subscribe_ladder()
             + crate::oracle::bounds::round_trip(crate::oracle::Recovery::Undisturbed)
+    }
+
+    /// `device` seals one location for `group` and its relay takes it.
+    async fn send_acknowledged(
+        world: &TestWorld,
+        device: DeviceTag,
+        group: &GroupId,
+        location: &LocationMessage,
+    ) {
+        let sent = world
+            .send_fix(device, group, location)
+            .await
+            .expect("the send is made");
+        assert!(
+            matches!(
+                sent.seal,
+                LocationSeal::Sealed {
+                    publish: LocationPublish::Accepted,
+                    ..
+                }
+            ),
+            "the relay acknowledged the location to its publisher"
+        );
     }
 
     /// A bounded wait that needs `&mut world`, which `poll_until` cannot
@@ -2004,25 +1923,10 @@ mod tests {
             built.devices[0].circles[0].roster,
             built.devices[1].circles[0].roster
         );
-        assert_eq!(built.devices[0].circles[0].gating_rows, 0);
+        assert!(!built.devices[0].circles[0].gated);
         assert_eq!(built.outstanding_pending_refs, 0);
 
-        let sender = world.device(alice).expect("alice");
-        let (event, _, _) = sender
-            .manager()
-            .expect("manager")
-            .seal_location_for_test(&group, &LocationMessage::new(40.12, -74.34))
-            .await
-            .expect("alice encrypts a location");
-
-        assert!(
-            world
-                .publish_witnessed(alice, std::slice::from_ref(&event))
-                .await
-                .expect("witness reads")
-                .is_some(),
-            "the relay acknowledged the location to its publisher"
-        );
+        send_acknowledged(&world, alice, &group, &LocationMessage::new(40.12, -74.34)).await;
 
         assert!(
             drain_until(&mut world, one_delivery_bound(), |world| {
@@ -2060,17 +1964,7 @@ mod tests {
         let group = world.circles()[0].mls_group_id().clone();
         let before = world.fingerprint().await.expect("fingerprint");
 
-        let sender = world.device(alice).expect("alice");
-        let (event, _, _) = sender
-            .manager()
-            .expect("manager")
-            .seal_location_for_test(&group, &LocationMessage::new(51.5, -0.12))
-            .await
-            .expect("alice encrypts a location");
-        world
-            .publish_witnessed(alice, std::slice::from_ref(&event))
-            .await
-            .expect("witness reads");
+        send_acknowledged(&world, alice, &group, &LocationMessage::new(51.5, -0.12)).await;
         assert!(
             drain_until(&mut world, one_delivery_bound(), |world| {
                 world
@@ -2166,7 +2060,9 @@ mod tests {
 
         world.tick(5).await.expect("tick 5");
         let mut widened = world.relay_urls();
-        widened.push("wss://second.example.com".to_owned());
+        // A port nothing listens on: the double gives a device no alias
+        // endpoint, so the address is dialled as written.
+        widened.push("ws://127.0.0.1:1".to_owned());
         let changed = world
             .change(
                 alice,
@@ -2176,10 +2072,10 @@ mod tests {
                 },
             )
             .await
-            .expect("the driver makes the change");
+            .expect("the device makes the change");
         assert!(
             changed.verdict == PublishVerdict::Confirmed && changed.commit.is_some(),
-            "an acknowledged relay update is confirmed, and its commit is read off the driver"
+            "an acknowledged relay update is confirmed, and its commit is read off its record"
         );
 
         // Handing the admin bit to the admin is already so: nothing is sent,
@@ -2196,7 +2092,7 @@ mod tests {
                 },
             )
             .await
-            .expect("the driver answers the second change");
+            .expect("the device answers the second change");
         assert!(
             repeated.verdict == PublishVerdict::AlreadySo && repeated.commit.is_none(),
             "a change the circle already holds sends no commit ({})",
@@ -2299,7 +2195,7 @@ mod tests {
 
         world.tick(1).await.expect("tick 1");
 
-        // The store survived: same epoch, same roster, same gating rows, read
+        // The store survived: same epoch, same roster, same gating, read
         // back through a manager that was dropped and reopened. The catch-up
         // POSITION is deliberately not in this comparison — a restart
         // re-anchors, so a moved cursor is the restart working rather than the
@@ -2308,7 +2204,7 @@ mod tests {
         let (was, now) = (&before.devices[1].circles[0], &after.devices[1].circles[0]);
         assert_eq!(was.epoch_delta, now.epoch_delta);
         assert_eq!(was.roster, now.roster);
-        assert_eq!(was.gating_rows, now.gating_rows);
+        assert_eq!(was.gated, now.gated);
         assert!(world.device(bob).expect("bob").engine().is_ok());
 
         world.tick(2).await.expect("tick 2");
@@ -2683,23 +2579,23 @@ mod tests {
 
     #[test]
     fn a_roster_digest_separates_the_three_verdicts_and_renders_none_of_them() {
-        let converged = RosterDigest::of(&ConvergedRoster::Converged {
-            member_pubkeys_hex: vec!["aa".repeat(32), "bb".repeat(32)],
+        let converged = RosterDigest::of(&Roster::Converged {
+            members: vec!["aa".repeat(32), "bb".repeat(32)],
             removed: false,
         });
-        let reordered = RosterDigest::of(&ConvergedRoster::Converged {
-            member_pubkeys_hex: vec!["bb".repeat(32), "aa".repeat(32)],
+        let reordered = RosterDigest::of(&Roster::Converged {
+            members: vec!["bb".repeat(32), "aa".repeat(32)],
             removed: false,
         });
-        let removed = RosterDigest::of(&ConvergedRoster::Converged {
-            member_pubkeys_hex: vec!["aa".repeat(32), "bb".repeat(32)],
+        let removed = RosterDigest::of(&Roster::Converged {
+            members: vec!["aa".repeat(32), "bb".repeat(32)],
             removed: true,
         });
         assert_eq!(converged, reordered, "roster order is not roster identity");
         assert_ne!(converged, removed);
         assert_ne!(
-            RosterDigest::of(&ConvergedRoster::NotConverged),
-            RosterDigest::of(&ConvergedRoster::Absent),
+            RosterDigest::of(&Roster::InFlight),
+            RosterDigest::of(&Roster::Absent),
             "an in-flight commit and an absent group are different states"
         );
 
@@ -2720,8 +2616,8 @@ mod tests {
                 circles: vec![CircleFingerprint {
                     circle: CircleTag::new(0),
                     epoch_delta: 2,
-                    gating_rows: 9,
-                    roster: RosterDigest::of(&ConvergedRoster::Absent),
+                    gated: false,
+                    roster: RosterDigest::of(&Roster::Absent),
                     progress: ProgressDigest::of(Some(1_764_500_000_000), Some(1_764_499_000)),
                 }],
             }],
@@ -2734,7 +2630,6 @@ mod tests {
             "a delta names no epoch"
         );
         assert!(!rendered.contains(": 7"), "{rendered}");
-        assert!(!rendered.contains(": 9"), "{rendered}");
         assert!(!rendered.contains(": 6"), "{rendered}");
         assert!(!rendered.contains(": 11"), "{rendered}");
         assert!(rendered.contains("5+"), "{rendered}");

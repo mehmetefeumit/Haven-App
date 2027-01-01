@@ -1326,7 +1326,6 @@ dependencies = [
 name = "haven-soak"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "cgka-engine",
  "cgka-traits",
  "haven-core",

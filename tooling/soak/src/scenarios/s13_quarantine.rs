@@ -26,12 +26,12 @@
 
 use std::time::Duration;
 
-use haven_core::circle::CircleManager;
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::{
     delete_openmls_group_state_for_test, is_session_live, openmls_group_keys_for_test,
     OpenMlsGroupKey, StorageConfig,
 };
+use haven_core::relay::fanout::{LocationPublish, LocationSeal};
 
 use crate::oracle::vacuity::{ExpectationFloor, Observed};
 use crate::oracle::{Invariant, Reach, Recovery};
@@ -151,21 +151,25 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
     //    session.
     let quarantined = world
         .device(victim)?
-        .session()?
-        .quarantined_group_ids()
-        .await;
+        .manager()?
+        .host()
+        .read_groups(|groups| groups.quarantined_group_ids());
     let sibling_group = world.circle(sibling)?.mls_group_id().clone();
     if quarantined.contains(victim_circle.mls_group_id()) && !quarantined.contains(&sibling_group) {
         canaries += 1;
     }
 
     // 3. …and the sibling circle in the SAME store still sends.
-    let sends = world
-        .device(victim)?
-        .manager()?
-        .seal_location_for_test(&sibling_group, &LocationMessage::new(7.5, 8.25))
-        .await
-        .is_ok();
+    let sent = world
+        .send_fix(victim, &sibling_group, &LocationMessage::new(7.5, 8.25))
+        .await?;
+    let sends = matches!(
+        sent.seal,
+        LocationSeal::Sealed {
+            publish: LocationPublish::Accepted,
+            ..
+        }
+    );
     if sends {
         canaries += 1;
     }
@@ -241,9 +245,7 @@ async fn reopen<T: TimelineSink, L: LogDrain>(
     device: DeviceTag,
 ) -> Result<(), RigError> {
     let handle = world.device_mut(device)?;
-    let manager = CircleManager::new_unencrypted(handle.dir.path(), &handle.keys)
-        .map_err(|_| RigError::Core(Step::OpenStore))?;
-    handle.restore_manager(std::sync::Arc::new(manager));
+    handle.reopen_manager()?;
     let specs = handle.specs().to_vec();
     handle.start_engine(specs).await
 }

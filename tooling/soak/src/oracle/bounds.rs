@@ -38,6 +38,7 @@ use haven_core::relay::live_sync::config::{
     SUBSCRIBE_RETRY_WAIT_SECS,
 };
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
+use haven_core::test_seams::{CHANGE_ANSWER, CHANGE_DIAL, RESEND_MAX, SILENT_RESEND_BASE};
 
 /// Basis-point denominator, as `BACKOFF_JITTER_FRACTION_BP`'s own doc uses it.
 const BASIS_POINTS: u64 = 10_000;
@@ -63,23 +64,23 @@ pub fn subscribe_ladder() -> Duration {
 
 /// The timeout of one dial of a relay, in seconds.
 ///
-/// nostr-relay-pool 0.44.3's `DEFAULT_CONNECTION_TIMEOUT`
-/// (`src/relay/constants.rs:12`), which the connection task `Relay::connect()`
-/// spawns hands to its one `_try_connect` (`src/relay/inner.rs:713`).
+/// nostr-sdk 0.45's `DEFAULT_CONNECTION_TIMEOUT` (`src/relay/constants.rs`),
+/// the `connect_timeout` a relay's options carry unless they are given another
+/// (`src/relay/options.rs`); `live_relay_options()` gives none.
 ///
 /// # Why this one is a literal and the grep step is its control
 ///
 /// The constant is `pub(super)`, so no expression in this crate can name it:
 /// the value is written out here with the citation above it. A test that
-/// restated `60` would be asserting this file against itself, which is why the
+/// restated `15` would be asserting this file against itself, which is why the
 /// `soak-tooling` job's grep of the vendored source — not a unit test — is what
 /// holds it, and that grep also pins that the dial still passes this timeout.
-pub const POOL_DIAL_TIMEOUT_SECS: u64 = 60;
+pub const POOL_DIAL_TIMEOUT_SECS: u64 = 15;
 
 /// How long a live relay may take to get a dropped socket back.
 ///
 /// `REDIAL_MAX_INTERVAL_SECS + REDIAL_JITTER_SECS +` [`POOL_DIAL_TIMEOUT_SECS`]
-/// = `60 + 3 + 60` seconds. The engine and inbox pools run no retry of their
+/// = `60 + 3 + 15` seconds. The engine and inbox pools run no retry of their
 /// own (`reconnect(false)`); the session re-dials a relay whose connection
 /// ended after at most the capped wait moved by its jitter
 /// (`haven-core/src/relay/live_sync/repair.rs` `redial_delay`), and that dial
@@ -90,12 +91,13 @@ pub const fn pool_reconnect() -> Duration {
     Duration::from_secs(REDIAL_MAX_INTERVAL_SECS + REDIAL_JITTER_SECS + POOL_DIAL_TIMEOUT_SECS)
 }
 
-/// What ONE publish costs when the relay is reachable and its `OK` never
-/// arrives.
+/// What ONE `RelayManager::publish_event` costs when the relay is reachable and
+/// its `OK` never arrives: a relay list or the self-test's profile. No commit,
+/// Welcome, location or key package is sent this way, so none is priced here.
 ///
 /// `MAX_PUBLISH_ATTEMPTS × DEFAULT_TIMEOUT + (MAX_PUBLISH_ATTEMPTS − 1) ×
 /// PUBLISH_RETRY_BACKOFF` = 3 × 10 s + 2 × 2 s = **34 s**
-/// (`haven-core/src/relay/manager.rs:36`, `:110`, `:117`; the ladder's shape is
+/// (`haven-core/src/relay/manager.rs:60`, `:165`, `:172`; the ladder's shape is
 /// pinned by that crate's own
 /// `publish_with_retry_pays_the_backoff_between_attempts_and_never_after_the_last`).
 ///
@@ -112,45 +114,55 @@ pub const fn withheld_publish_ladder() -> Duration {
     Duration::from_secs(34)
 }
 
-/// What ONE durable-fanout call costs when the relay is reachable and its `OK`
-/// never arrives.
+/// What ONE send of a commit, a proposal or a Welcome costs when the relay is
+/// reachable and its `OK` never arrives.
 ///
-/// The product's fanout driver waits for MDK's relay client, which gives up
-/// on a call after its own ceiling
-/// (`haven_core::relay::fanout::MDK_CALL_CEILING_SECS`, pinned against MDK's
-/// source by haven-core's `mdks_call_ceiling_is_the_one_a_drive_is_said_to_wait`).
-/// A drive calls its relays at once, so one drive pays it once however many
-/// planes withhold. Named, not a literal: the constant is haven-core's.
+/// One attempt, and the product's own wait for its answer: a drive calls its
+/// relays at once, so it pays this once however many planes withhold. Named,
+/// not a literal: the constant is haven-core's.
 #[must_use]
 pub const fn fanout_call_ceiling() -> Duration {
-    Duration::from_secs(haven_core::relay::fanout::MDK_CALL_CEILING_SECS)
+    CHANGE_ANSWER
 }
 
-/// How long after a durable-fanout call that got no answer — or never
-/// returned, because the process died with it out — the product's driver
-/// sends the same record to that relay again.
+/// How long after the `calls`-th send in a row that got no answer a relay is
+/// asked again, on the device's session clocks.
 ///
-/// The driver paces a relay on what its last attempt left stored: an
-/// ambiguous one is sent again `AMBIGUOUS_RETRY_BASE_MS` after it began
-/// (haven-core `relay::fanout`, MDK's own base for a silent relay). An arm
-/// that kills a device with such a call out waits this once before the
-/// record's re-send can be acknowledged. Named, not a literal: the constant
-/// is haven-core's.
+/// Haven's own pace in front of MDK's runtime, doubling from
+/// `SILENT_RESEND_BASE` to `RESEND_MAX`. An arm steps its world's clocks past
+/// this; it never waits it out.
 #[must_use]
-pub const fn fanout_resend_after_silence() -> Duration {
-    Duration::from_millis(haven_core::relay::fanout::AMBIGUOUS_RETRY_BASE_MS)
+pub fn resend_after_silence(calls: u32) -> Duration {
+    SILENT_RESEND_BASE
+        .saturating_mul(2_u32.saturating_pow(calls.saturating_sub(1)))
+        .min(RESEND_MAX)
+}
+
+/// How long after its process died with a send out a device waits before it
+/// asks that relay again: not at all.
+///
+/// The pace lives in memory, and MDK's record of a send it made and heard
+/// nothing of is sent again by the first hold that may send.
+#[must_use]
+pub const fn resend_after_kill() -> Duration {
+    Duration::ZERO
+}
+
+/// How long after the `calls`-th unanswered send of a Welcome its next one is
+/// due: [`resend_after_silence`], and one second for the whole second MDK
+/// dates a Welcome's own retry in.
+#[must_use]
+pub fn welcome_resend(calls: u32) -> Duration {
+    resend_after_silence(calls) + Duration::from_secs(ONE_WALL_SECOND)
 }
 
 /// What ONE LOCATION publish costs when the relay is reachable and its `OK`
 /// never arrives.
 ///
 /// `LOCATION_PUBLISH_ATTEMPTS × LOCATION_ACK_WINDOW` = 1 × 5 s = **5 s**
-/// (`haven-core/src/relay/manager.rs:193`, `:165`). A location is not a commit:
+/// (`haven-core/src/relay/manager.rs:216`, `:218`). A location is not a commit:
 /// it takes ONE bounded attempt with no retry and no backoff, because the next
-/// tick publishes a fresher position rather than re-sending this one — so an
-/// arm that priced a withheld location acknowledgement at
-/// [`withheld_publish_ladder`] would be waiting three attempts the product does
-/// not make.
+/// tick publishes a fresher position rather than re-sending this one.
 ///
 /// A literal with its citation for [`POOL_DIAL_TIMEOUT_SECS`]'s reason: both constants
 /// are private to their module, so no expression in this crate can name them
@@ -170,16 +182,10 @@ pub const fn location_publish_window() -> Duration {
 /// What one location send into a background fault costs at most: the connect
 /// and the acknowledgement window, once.
 ///
-/// haven-core's `LOCATION_SEND_MS` less its one authenticated resend
-/// (`AUTH_RETRY_MS`), which no fault the generator draws can provoke: none
-/// answers a write `auth-required:` (`Closed` closes `REQ`s), and a downed
-/// relay costs at most the connect. Both terms are haven-core's own, so this
-/// moves when they do.
+/// haven-core's own `LOCATION_SEND_MS`, so this moves when it does.
 #[must_use]
 pub const fn faulted_location_send() -> Duration {
-    Duration::from_millis(
-        haven_core::relay::fanout::LOCATION_SEND_MS - haven_core::relay::AUTH_RETRY_MS,
-    )
+    Duration::from_millis(haven_core::relay::fanout::LOCATION_SEND_MS)
 }
 
 /// What ONE profile offer costs when one relay of the pool is down and the
@@ -187,7 +193,7 @@ pub const fn faulted_location_send() -> Duration {
 /// its own connect succeeds.
 ///
 /// `CONNECTION_TIMEOUT + PROFILE_PUBLISH_ACK_TIMEOUT` = 5 + 6 = **11 s**
-/// (`haven-core/src/relay/manager.rs:121`, `:193`). A literal with its
+/// (`haven-core/src/relay/manager.rs:131`, `:202`). A literal with its
 /// citation for [`POOL_DIAL_TIMEOUT_SECS`]'s reason: the relay manager's module is
 /// private, so no expression here can name them; the `soak-tooling` grep step
 /// is the control.
@@ -196,19 +202,21 @@ pub const fn profile_offer() -> Duration {
     Duration::from_secs(11)
 }
 
-/// What ONE key-package publish and ONE lookup of it cost at the most.
+/// What ONE key-package publish to an account's `relays` key-package relays and
+/// ONE lookup of it cost at the most.
 ///
-/// The publish ladder (`PUBLISH_LADDER_MS` = 3 × (5 + 10) + 2 × 2 = 49 s) and
-/// the lookup's connect and default wait (`CONNECTION_TIMEOUT +
-/// DEFAULT_TIMEOUT` = 15 s), `haven-core/src/relay/manager.rs:149`, `:121`,
-/// `:50`; literals and grep-guarded for [`profile_offer`]'s reason.
+/// The publish asks the relays in turn, each one attempt of a change
+/// (`CHANGE_DIAL + CHANGE_ANSWER` = 5 + 10 = 15 s); the lookup's connect and
+/// default wait (`CONNECTION_TIMEOUT + DEFAULT_TIMEOUT` = 15 s,
+/// `haven-core/src/relay/manager.rs:131`, `:60`) is a literal and grep-guarded
+/// for [`profile_offer`]'s reason.
 #[must_use]
-pub const fn key_package_round_trip() -> Duration {
-    Duration::from_secs(49 + 15)
+pub fn key_package_round_trip(relays: u32) -> Duration {
+    (CHANGE_DIAL + CHANGE_ANSWER) * relays + Duration::from_secs(15)
 }
 
 /// What S26's identity-plane turns cost at the most in a world of `members`
-/// devices.
+/// devices, each with `relays` key-package relays.
 ///
 /// Each device syncs its profile twice: once reading its own profile
 /// (`PROFILE_OWN_READ_BOUND`) and offering it to the pool ([`profile_offer`]),
@@ -219,14 +227,14 @@ pub const fn key_package_round_trip() -> Duration {
 /// of the `members − 1` members then publishes a key package and the admin
 /// looks it up ([`key_package_round_trip`]), the publish's witness poll
 /// (`WITNESS_BOUND`) on top. With the product's values: `m × 2 × (9 + 11) + m
-/// × (m − 1) × 3 × 20 + (m − 1) × (64 + 10)` seconds — 1 102 s for four
-/// devices, 1 696 s for five.
+/// × (m − 1) × 3 × 20 + (m − 1) × (15 × r + 15 + 10)` seconds — 1 045 s for
+/// four devices and 1 620 s for five, each with two relays.
 #[must_use]
-pub fn identity_planes(members: u32) -> Duration {
+pub fn identity_planes(members: u32, relays: u32) -> Duration {
     let peers = members.saturating_sub(1);
     (PROFILE_OWN_READ_BOUND + profile_offer()) * 2 * members
         + PROFILE_BATCH_DEADLINE * profile_rungs() * members * peers
-        + (key_package_round_trip() + crate::rig::circle::WITNESS_BOUND) * peers
+        + (key_package_round_trip(relays) + crate::rig::circle::WITNESS_BOUND) * peers
 }
 
 /// The rungs of the profile retry ladder: the assigned relay and every rank
@@ -500,10 +508,12 @@ pub enum BoundDefect {
     BurstBacklogWait,
     /// A composite bound does not dominate the terms it is composed of.
     Composite,
-    /// A location's single bounded attempt no longer costs strictly less than
-    /// the commit ladder, so one of the two literals has drifted from the
-    /// source it cites.
+    /// A location's single bounded attempt no longer costs less than a change's
+    /// answer wait, so the literal has drifted from the source it cites.
     LocationPublishWindow,
+    /// The pace of an unanswered send no longer doubles from its base to its
+    /// cap.
+    ResendPace,
     /// The resubscribe lookback no longer sits exactly one wall second past
     /// the product's resubscribe buffer.
     ResubscribeLookback,
@@ -518,15 +528,15 @@ pub enum BoundDefect {
 /// Re-derives every bound from its source constant — the `--self-test` case.
 ///
 /// [`POOL_DIAL_TIMEOUT_SECS`], [`withheld_publish_ladder`],
-/// [`location_publish_window`], [`profile_offer`] and
+/// [`location_publish_window`], [`profile_offer`] and the lookup half of
 /// [`key_package_round_trip`] have no re-derivation here, because their
 /// source constants are private to their own modules (`pub(super)` in the
 /// pinned pool crate, plain `const` in `haven-core`'s relay manager), so a case
 /// would compare this file to itself; [`pool_reconnect`] is checked as their
 /// composition with haven-core's re-dial constants. The `soak-tooling` grep step against
 /// those sources is their control, as their docs say; what IS checked here is
-/// the relation between the publish ladders, which does not need any of those
-/// constants to be nameable.
+/// the relation between the publish waits, which needs none of those constants
+/// to be nameable.
 ///
 /// The cases below are also what keeps [`WaitScale`] honest: the scale is
 /// applied at [`round_trip`] alone, so a scale that had leaked into a leaf
@@ -569,14 +579,20 @@ pub fn self_check() -> Result<(), BoundDefect> {
     if burst_backlog_wait() != Duration::from_secs(BURST_BACKLOG_WAIT_SECS) {
         return Err(BoundDefect::BurstBacklogWait);
     }
-    // The one relation between the two private-constant ladders that this
-    // crate CAN state: a location is one bounded attempt and a commit is three
-    // with backoff between them, so the day these two meet, one of the literals
-    // has drifted from the source it cites.
+    // A location is superseded in seconds and a change is not, so a location's
+    // wait meeting a change's means the literal drifted.
     if location_publish_window() == Duration::ZERO
-        || location_publish_window() >= withheld_publish_ladder()
+        || location_publish_window() >= fanout_call_ceiling()
+        || fanout_call_ceiling() >= withheld_publish_ladder()
     {
         return Err(BoundDefect::LocationPublishWindow);
+    }
+    if resend_after_silence(1) != SILENT_RESEND_BASE
+        || resend_after_silence(2) != SILENT_RESEND_BASE * 2
+        || resend_after_silence(u32::MAX) != RESEND_MAX
+        || welcome_resend(1) <= resend_after_silence(1)
+    {
+        return Err(BoundDefect::ResendPace);
     }
     if resubscribe_lookback()
         != Duration::from_secs(GROUP_RESUBSCRIBE_BUFFER_SECS.unsigned_abs())
@@ -588,14 +604,13 @@ pub fn self_check() -> Result<(), BoundDefect> {
         return Err(BoundDefect::WallSecondTurnover);
     }
     // The public terms, named here once more over the smallest world that has
-    // a peer; the two private ladders only by their relation to each other (a
-    // profile offer is one attempt, a key package's three).
-    if identity_planes(2)
+    // a peer; the two private waits only by their relation to each other.
+    if identity_planes(2, 1)
         != (PROFILE_OWN_READ_BOUND + profile_offer()) * 2 * 2
             + PROFILE_BATCH_DEADLINE * profile_rungs() * 2
-            + key_package_round_trip()
+            + key_package_round_trip(1)
             + crate::rig::circle::WITNESS_BOUND
-        || profile_offer() >= key_package_round_trip()
+        || profile_offer() >= key_package_round_trip(1)
     {
         return Err(BoundDefect::ProfileRoundTrip);
     }
@@ -617,8 +632,8 @@ mod tests {
     fn every_bound_re_derives_from_the_constant_its_doc_quotes() {
         self_check().expect("a bound drifted from its source constant");
         assert_eq!(
-            (identity_planes(4), identity_planes(5)),
-            (Duration::from_secs(1_102), Duration::from_secs(1_696)),
+            (identity_planes(4, 2), identity_planes(5, 2)),
+            (Duration::from_secs(1_045), Duration::from_secs(1_620)),
             "the identity-plane figures the doc quotes for the nightly and weekly worlds"
         );
     }
@@ -640,14 +655,14 @@ mod tests {
     }
 
     #[test]
-    fn a_location_costs_one_bounded_attempt_and_a_commit_costs_a_ladder() {
+    fn a_location_waits_less_than_a_change_and_a_silent_relay_is_asked_ever_less_often() {
         // The product's own trade: a location is superseded by the next tick,
-        // so it is never re-sent; a commit is neither superseded nor re-sendable
-        // later, so it keeps its retries (Security Rule 13). An arm that priced
-        // a withheld location at the commit ladder would wait three attempts
-        // the product does not make.
-        assert!(location_publish_window() < withheld_publish_ladder());
-        assert!(location_publish_window() > Duration::ZERO);
+        // so it is never re-sent; a commit is neither superseded nor dropped,
+        // so the same bytes go again (Security Rule 13).
+        assert!(location_publish_window() < fanout_call_ceiling());
+        assert!(resend_after_silence(1) < resend_after_silence(2));
+        assert_eq!(resend_after_silence(8), RESEND_MAX);
+        assert_eq!(resend_after_kill(), Duration::ZERO);
     }
 
     #[test]

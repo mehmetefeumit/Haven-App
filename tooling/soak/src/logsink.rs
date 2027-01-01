@@ -15,7 +15,7 @@
 //! mirrored here exactly, and it has to be. `openmls::ciphersuite::kdf_label`
 //! logs the whole MLS group context as contiguous hex at `DEBUG` — a real MLS
 //! group id, a circle name and relay URLs, 643 lines in one two-device
-//! scenario — and `nostr-relay-pool` logs relay URLs at the same level. A rig
+//! scenario — and `nostr-sdk`'s relay pool logs relay URLs at the same level. A rig
 //! transcript carrying what the app silences would not be the app's log: it
 //! would be a leak the rig itself created, uploaded from a lane, and reported
 //! against a product that never emitted it.
@@ -838,7 +838,7 @@ mod tests {
         // logs the whole group context as contiguous hex at DEBUG, and the pool
         // logs relay URLs.
         assert!(!target_allowed("openmls::ciphersuite"));
-        assert!(!target_allowed("nostr_relay_pool::relay::inner"));
+        assert!(!target_allowed("nostr_sdk::relay::inner"));
         assert!(!target_allowed("tungstenite"));
         // A crate merely NAMED like one of ours inherits nothing.
         assert!(!target_allowed("haven_core_extra"));

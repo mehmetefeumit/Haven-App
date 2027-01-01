@@ -92,7 +92,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
 
     // What "quiet" is measured against: the stamps the WRITE side recorded, not
     // the offset the rig is about to apply.
-    let before_epoch = epoch(world, quiet, circle_tag).await?;
+    let before_epoch = epoch(world, quiet, circle_tag)?;
     let before_stamps = world
         .device(quiet)?
         .manager()?
@@ -112,7 +112,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
         .manager()?
         .circle_rotation_state(&group_id)
         .map_err(|_| RigError::Core(Step::OpenStore))?;
-    let idle = epoch(world, quiet, circle_tag).await? == before_epoch
+    let idle = epoch(world, quiet, circle_tag)? == before_epoch
         && stamp_secs(after_stamps.last_inbound_event_at_ms)
             == stamp_secs(before_stamps.last_inbound_event_at_ms)
         && stamp_secs(after_stamps.last_epoch_change_seen_at_ms)
@@ -273,18 +273,14 @@ fn prune_straddles_the_rows_own_horizon<T: TimelineSink, L: LogDrain>(
 }
 
 /// One device's epoch for one circle.
-async fn epoch<T: TimelineSink, L: LogDrain>(
+fn epoch<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     device: DeviceTag,
     circle: crate::rig::CircleTag,
 ) -> Result<u64, RigError> {
-    let group = world.circle(circle)?.mls_group_id().clone();
     world
         .device(device)?
-        .manager()?
-        .group_epoch(&group)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadEpoch))
+        .epoch(world.circle(circle)?.mls_group_id())
 }
 
 /// A rotation stamp in seconds. The stamps are milliseconds and every gate

@@ -1,20 +1,18 @@
 //! **S06** — a stored input the engine can never resolve neither wedges the
 //! circle nor outlives the window a relay would redeliver it in.
 //!
-//! The field incident this scenario exists for: one unresolvable row —
-//! application bytes sealed at an epoch this device will never reach — used to
-//! gate the circle's outbound path until a sweep retired it. At MDK v0.10.4 an
-//! application row gates only while competing commit edges make it a branch
-//! witness (`ConvergenceInputContext::gates_outbound`), so the row no longer
-//! gates at all, and the circle keeps sending. The sweep's half is unchanged and
-//! still graded: the row survives a sweep below the horizon (retiring it sooner
-//! would discard a message the group could still converge on) and is retired by
-//! one past it.
+//! The row is application bytes sealed at an epoch this device will never
+//! reach. Such a row gates the circle only while competing commit edges make it
+//! a branch witness (`ConvergenceInputContext::gates_outbound`), so here it
+//! gates nothing and the circle keeps sending. The sweep's half is graded with
+//! it: the row survives a sweep below the horizon (retiring it sooner would
+//! discard a message the group could still converge on) and is retired by one
+//! past it.
 //!
 //! # The row is real, and so is the gate
 //!
 //! The stuck row is a REAL record another member really stored, copied into this
-//! device's store with the id production writes. Nothing is fabricated: a
+//! device's store as its own ingest would have written it. Nothing is fabricated: a
 //! hand-built row would carry an id the engine can never dispose of, and the
 //! scenario would then "prove" a wedge the product cannot reach.
 //!
@@ -30,7 +28,8 @@
 use std::time::Duration;
 
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{MessageState, OpenMlsContentKind};
+use haven_core::nostr::mls::types::{GroupId, MessageState, OpenMlsContentKind};
+use haven_core::relay::fanout::LocationSeal;
 
 use crate::clock::WallNow;
 use crate::oracle::bounds;
@@ -85,26 +84,19 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
 
     let mut canaries = 0_usize;
 
-    // 1. The row really is stored, with the disposition a crash leaves — and it
-    //    does not gate the circle.
-    let state = world
-        .device(stuck)?
-        .session()?
-        .stored_message_record_for_test(&row)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadGatingRows))?
-        .map(|probe| probe.state);
-    if gating(world, stuck, &group).await? == 0 && state == Some(MessageState::Retryable) {
+    // 1. The send path is open: nothing the device holds defers the seal. What
+    //    its relays answer is another arm's subject — this device is paused.
+    let sent = world
+        .send_fix(stuck, &group, &LocationMessage::new(3.0, 4.0))
+        .await?;
+    if matches!(sent.seal, LocationSeal::Sealed { event: Some(_), .. }) {
         canaries += 1;
     }
 
-    // 2. …so the send path stays open.
-    let sent = world
-        .device(stuck)?
-        .manager()?
-        .seal_location_for_test(&group, &LocationMessage::new(3.0, 4.0))
-        .await;
-    if sent.is_ok() {
+    // 2. …with the row really stored, in the disposition a crash leaves, and
+    //    the session's own read calling the circle open. Read after the send,
+    //    because that read is published as a hold ends.
+    if !world.device(stuck)?.gated(&group)? && still_pending(world, stuck, &group, row).await? {
         canaries += 1;
     }
 
@@ -117,7 +109,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
         .sweep_unresolvable_inputs(now.secs())
         .await
         .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
-    if early.disposed_messages == 0 && still_pending(world, stuck, &row).await? {
+    if early.disposed_messages == 0 && still_pending(world, stuck, &group, row).await? {
         canaries += 1;
     }
 
@@ -134,7 +126,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
         .sweep_unresolvable_inputs(aged.secs())
         .await
         .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
-    if swept.disposed_messages > 0 && !still_pending(world, stuck, &row).await? {
+    if swept.disposed_messages > 0 && !still_pending(world, stuck, &group, row).await? {
         canaries += 1;
     }
 
@@ -169,10 +161,11 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
     })
 }
 
-/// Puts one unresolvable row into `stuck`'s store and returns its id.
+/// Puts one unresolvable row into `stuck`'s store and returns the id a
+/// receiver keeps it under.
 ///
 /// The row is a REAL record `sender` really stored, at an epoch `stuck` will
-/// never reach, copied in with the id production writes. A hand-built row would
+/// never reach, copied in as `stuck`'s own ingest would have written it. A hand-built row would
 /// carry an id the engine can never dispose of, and the arm would then "prove" a
 /// wedge the product cannot reach.
 async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
@@ -180,8 +173,8 @@ async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
     sender: DeviceTag,
     stuck: DeviceTag,
     circle_tag: crate::rig::CircleTag,
-    group: &haven_core::nostr::mls::types::GroupId,
-) -> Result<haven_core::nostr::mls::types::MessageId, RigError> {
+    group: &GroupId,
+) -> Result<[u8; 32], RigError> {
     // The gated device stops receiving first, so the commit below leaves it a
     // genuine epoch behind rather than one it would immediately catch up on.
     world.device_mut(stuck)?.go_offline().await?;
@@ -198,34 +191,30 @@ async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
         return Err(RigError::WelcomeNeverAcked);
     }
 
-    let ahead = world
-        .device(sender)?
-        .manager()?
-        .group_epoch(group)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadEpoch))?;
+    let ahead = world.device(sender)?.epoch(group)?;
 
     // Application bytes sealed at the higher epoch: the one shape the engine
     // deliberately never resolves.
-    world
-        .device(sender)?
-        .manager()?
-        .seal_location_for_test(group, &LocationMessage::new(1.0, 2.0))
-        .await
-        .map_err(|_| RigError::Core(Step::Publish))?;
+    let sealed = world
+        .send_fix(sender, group, &LocationMessage::new(1.0, 2.0))
+        .await?;
+    if !matches!(sealed.seal, LocationSeal::Sealed { event: Some(_), .. }) {
+        return Err(RigError::Core(Step::Publish));
+    }
     let source = world
         .device(sender)?
-        .session()?
-        .stored_convergence_input_for_test(group, OpenMlsContentKind::Application, ahead)
+        .manager()?
+        .stored_input_for_test(group, OpenMlsContentKind::Application, ahead)
         .await
         .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
 
     world
         .device(stuck)?
-        .session()?
-        .stage_convergence_input_for_test(&source, MessageState::Retryable, 0)
+        .manager()?
+        .stage_stored_input_for_test(&source, MessageState::Retryable, 0)
         .await
-        .map_err(|_| RigError::Core(Step::ReadGatingRows))
+        .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
+    Ok(source.received_id())
 }
 
 /// The first two devices: the one that commits and the one that gets stuck.
@@ -239,33 +228,19 @@ fn two_devices<T: TimelineSink, L: LogDrain>(
     Ok((*sender, *stuck))
 }
 
-/// How many rows are gating `group` on `device`.
-async fn gating<T: TimelineSink, L: LogDrain>(
-    world: &ScenarioWorld<T, L>,
-    device: DeviceTag,
-    group: &haven_core::nostr::mls::types::GroupId,
-) -> Result<usize, RigError> {
-    world
-        .device(device)?
-        .session()?
-        .gating_input_count(group)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadGatingRows))
-}
-
 /// Whether `row` still awaits a disposition in `device`'s store.
 async fn still_pending<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     device: DeviceTag,
-    row: &haven_core::nostr::mls::types::MessageId,
+    group: &GroupId,
+    row: [u8; 32],
 ) -> Result<bool, RigError> {
-    Ok(world
-        .device(device)?
-        .session()?
-        .stored_message_record_for_test(row)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadGatingRows))?
-        .is_some_and(|probe| probe.state == MessageState::Retryable))
+    let read = world.device(device)?.stored_reads(group, &[row]).await?;
+    Ok(read
+        .ids
+        .first()
+        .and_then(|read| read.row.as_ref())
+        .is_some_and(|row| row.state == MessageState::Retryable))
 }
 
 #[cfg(test)]
@@ -286,7 +261,7 @@ mod tests {
         );
         assert!(
             arm.floor.canaries_caught == 4,
-            "gating, deferral, the declined sweep and the retiring sweep are the arm"
+            "the open send, the stored row, the declined sweep and the retiring sweep are the arm"
         );
         assert!(
             arm.floor.faults_applied == 0,

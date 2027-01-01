@@ -1,22 +1,21 @@
 //! The `CLOSED` frames: the two the relay produces on its own, and the text the
 //! proxy forges for every prefix.
 //!
-//! `nostr-relay-builder` has exactly two hook layers — build-time fields and
-//! per-`EVENT`/per-`REQ` policy plugins — and neither can spell an arbitrary
-//! machine-readable prefix: `WritePolicy::Reject` always renders
-//! `OK false "blocked: …"` and `QueryPolicy::Reject` always renders
-//! `CLOSED "error: …"`. So every prefix the scenarios need is forged by the
-//! proxy, and these build-time knobs exist for one purpose: to be the CONTROL
-//! that proves the forged bytes are the bytes a relay really sends.
+//! nostr-sdk's `LocalRelay` takes its knobs and its policies when it is built,
+//! so none of them is a fault a schedule can arm mid-run. Every prefix the
+//! scenarios need is therefore forged by the proxy, and these build-time knobs
+//! exist for one purpose: to be the CONTROL that proves the forged bytes are
+//! the bytes a relay really sends.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nostr::message::MachineReadablePrefix;
 use nostr::prelude::Filter;
-use nostr::util::BoxedFuture;
-use nostr_relay_builder::builder::PolicyResult;
 use nostr_sdk::local_relay::{
-    QueryPolicy, RateLimit, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
+    LocalRelayBuilder, LocalRelayBuilderNip42, QueryPolicy, QueryPolicyResult, RateLimit,
 };
 
 use crate::nemesis::types::{ClosedPrefix, RigCount};
@@ -53,7 +52,7 @@ impl NativeClosed {
     }
 
     /// Configures `builder` to refuse every subscription this way.
-    pub(crate) fn configure(self, builder: RelayBuilder) -> RelayBuilder {
+    pub(crate) fn configure(self, builder: LocalRelayBuilder) -> LocalRelayBuilder {
         match self {
             // The relay refuses a REQ when the session already holds max_reqs
             // subscriptions, so a maximum of zero refuses the first one. The
@@ -66,12 +65,9 @@ impl NativeClosed {
             }),
             // Read mode only: the same relay must still accept an EVENT, so the
             // control can publish and then be refused its subscription.
-            Self::AuthRequired => builder.nip42(RelayBuilderNip42 {
-                mode: RelayBuilderNip42Mode::Read,
-            }),
+            Self::AuthRequired => builder.nip42(LocalRelayBuilderNip42::read()),
             // Only the registration is build-time: `admit_query` takes `&self`
-            // behind an `Arc` (`nostr-relay-builder-0.44.1/src/local/inner.rs:56-57`),
-            // so the policy counts, as the crate's own `examples/policy.rs` does.
+            // behind an `Arc`, so the policy counts.
             Self::RefusesPage { nth } => builder.query_policy(RefuseNth {
                 nth: nth.get(),
                 seen: AtomicUsize::new(0),
@@ -84,7 +80,7 @@ impl NativeClosed {
 ///
 /// Counted per filter, which is per `REQ` for the one-filter `REQ`s the control
 /// sends: the relay calls a query policy once for every filter of a `REQ`
-/// (`local/inner.rs:859-862`).
+/// (nostr-sdk `local_relay/local/inner.rs`, "Check query policy").
 #[derive(Debug)]
 struct RefuseNth {
     nth: usize,
@@ -94,15 +90,15 @@ struct RefuseNth {
 impl QueryPolicy for RefuseNth {
     fn admit_query<'a>(
         &'a self,
-        _query: &'a Filter,
+        _query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
         let seen = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
         Box::pin(async move {
             if seen == self.nth {
-                PolicyResult::Reject(ERROR_REASON.to_owned())
+                QueryPolicyResult::reject(MachineReadablePrefix::Error, ERROR_REASON)
             } else {
-                PolicyResult::Accept
+                QueryPolicyResult::Accept
             }
         })
     }
@@ -111,7 +107,7 @@ impl QueryPolicy for RefuseNth {
 /// What follows `error:` in a refused subscription's `CLOSED`, forged or native.
 ///
 /// One constant for both, so the byte-fidelity control compares the relay's
-/// framing — `format!("{prefix}: {msg}")` at `local/inner.rs:862-875` — and
+/// framing — `format!("{prefix}: {message}")` — and
 /// never two spellings of the reason.
 const ERROR_REASON: &str = "the relay could not serve this subscription";
 

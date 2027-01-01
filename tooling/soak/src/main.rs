@@ -623,7 +623,7 @@ async fn case_o6(logs: &SoakLogs) -> Result<bool, Refusal> {
 /// row the ingest wrote. A past-epoch disposition with no row to read cannot be
 /// folded into "no branch was lost", and the oracle has to say so.
 async fn case_o5(logs: &SoakLogs) -> Result<bool, Refusal> {
-    use haven_soak::oracle::undecryptable::{self, StoredRow};
+    use haven_soak::oracle::undecryptable;
 
     let mut world = self_test_world(logs).await?;
     let alice = world.devices()[0].tag;
@@ -653,15 +653,23 @@ async fn case_o5(logs: &SoakLogs) -> Result<bool, Refusal> {
 
     // Both engines stopped: a live engine would ingest the peer's commit first,
     // and the classifier would then be reading the second look, where a lost
-    // branch reads as a duplicate. Stopped, not paused: a paused plane's
-    // driver only finishes, as the bridge's does, and makes no commit to race.
-    haven_soak::scenarios::s14_restart_race::deafen(&mut world, (alice, bob)).await?;
+    // branch reads as a duplicate. Stopped, not paused: a drive over a paused
+    // plane only finishes, as the bridge's does, and makes no commit to race.
+    for tag in [alice, bob] {
+        if let Some(core) = world.device_mut(tag)?.take_engine() {
+            if core.stop().await == haven_core::relay::live_sync::StopOutcome::TimedOut {
+                return Err(Refusal::Rig(RigError::StopTimedOut));
+            }
+        }
+    }
 
     let mut commits = Vec::with_capacity(2);
     for (index, tag) in [alice, bob].into_iter().enumerate() {
         let mut relays = world.relay_urls();
+        // A name no plane serves: the device dials the endpoint of its own
+        // that stands for it, never a host.
         relays.push(format!("wss://race-{index}.example.com"));
-        // Through the product driver: applied only once a relay acknowledged
+        // Through the app's own entry: applied only once a relay acknowledged
         // it. Anything else here would make the case's world a forked one and
         // everything it then classified a fiction.
         let changed = world
@@ -679,16 +687,17 @@ async fn case_o5(logs: &SoakLogs) -> Result<bool, Refusal> {
         commits.push(commit);
     }
 
-    // MDK v0.10.4 holds each sibling for the convergence pass that adjudicates
-    // the race; the branch is read once that pass has closed, and here with no
-    // row named, which is the plant.
+    // Each sibling is held for the convergence pass that adjudicates the race,
+    // so the clocks are stepped past the window before that pass; the branch is
+    // read once it has closed, and here with no row named, which is the plant.
     let mut classified = Vec::with_capacity(2);
     for (ingester, source) in [(bob, 0_usize), (alice, 1_usize)] {
-        let device = world.device(ingester)?;
-        undecryptable::classify(device, &commits[source], StoredRow::Unknown).await?;
-        device
-            .session()?
-            .settle_receive_for_test(&group)
+        world
+            .device(ingester)?
+            .manager()?
+            .ingest_and_settle_for_test(&commits[source], || {
+                world.step_clocks(haven_soak::rig::circle::PAST_THE_WINDOW);
+            })
             .await
             .map_err(|_| RigError::Core(haven_soak::rig::Step::ServeConvergence))?;
         classified.push(undecryptable::classify_settled_sibling(
@@ -850,13 +859,7 @@ async fn epochs_agree(
     let outcome = haven_soak::rig::poll_until(bound, Duration::from_millis(20), || async {
         let mut epochs = Vec::with_capacity(world.devices().len());
         for device in world.devices() {
-            epochs.push(
-                device
-                    .manager()?
-                    .group_epoch(group)
-                    .await
-                    .map_err(|_| RigError::Core(haven_soak::rig::Step::ReadEpoch))?,
-            );
+            epochs.push(device.epoch(group)?);
         }
         Ok(epochs.windows(2).all(|pair| pair[0] == pair[1]))
     })

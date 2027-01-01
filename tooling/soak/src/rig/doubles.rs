@@ -18,8 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use nostr::prelude::{EventId, Filter};
 use nostr_sdk::local_relay::MockRelay;
-use nostr_sdk::prelude::Client;
-use nostr_sdk::RelayPoolNotification;
+use nostr_sdk::prelude::{Client, ClientNotification, StreamExt as _};
 
 use crate::nemesis::types::Fault;
 use crate::profiles::WorldShape;
@@ -78,7 +77,7 @@ impl TestRelay {
         witness.add_relay(&url).await.expect("witness adds relay");
         witness.connect().await;
         witness
-            .subscribe(Filter::new(), None)
+            .subscribe(Filter::new())
             .await
             .expect("witness subscribes");
 
@@ -86,8 +85,8 @@ impl TestRelay {
         let sink = Arc::clone(&witnessed);
         let mut notifications = witness.notifications();
         tokio::spawn(async move {
-            while let Ok(notification) = notifications.recv().await {
-                if let RelayPoolNotification::Event { event, .. } = notification {
+            while let Some(notification) = notifications.next().await {
+                if let ClientNotification::Event { event, .. } = notification {
                     sink.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(event.id);

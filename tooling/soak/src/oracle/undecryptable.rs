@@ -4,23 +4,20 @@
 //! # One event, one ingest, one call
 //!
 //! [`classify`] calls exactly one ingest entry point —
-//! `SessionManager::process_event_typed_for_test` — and never
-//! `process_event` as well. The engine records every message's disposition and
-//! answers a second ingest of the same MLS content with `Ignored { Duplicate }`,
-//! so a classifier that looked twice would report the SECOND look: a fork would
-//! silently read as a duplicate. The seam is production's own body with one
-//! substitution (the ingest error is not flattened through `map_mls_err`), so
-//! the pre-authentication screen still runs and the verdicts below are the ones
-//! production would have produced.
+//! `CircleManager::ingest_and_settle_for_test`, a poll's own body — and never a
+//! second. The engine records every message's disposition and answers a second
+//! ingest of the same MLS content with `Ignored { Duplicate }`, so a classifier
+//! that looked twice would report the SECOND look: a fork would silently read
+//! as a duplicate. The pre-authentication screen still runs, and the verdicts
+//! below are the ones production would have produced.
 //!
 //! # Matched, never formatted (Security Rule 15)
 //!
-//! `SessionError` and `EngineError` reach this module only so their variants can
-//! be MATCHED. `EngineError::ForkedEpoch`'s derived `Debug` prints a real MLS
-//! group id and its `Display` prints two absolute epochs, so nothing here
-//! renders either: no `{:?}`, no `{e}`, no `.expect()` on a
-//! `Result<_, SessionError>`. Every [`Verdict`] is value-free by construction —
-//! the only payload in the whole enum is one `bool`.
+//! An engine error is never rendered here — no `{:?}`, no `{e}` — because one
+//! may carry a real MLS group id and absolute epochs. An ingest that errs is
+//! [`Cause::EngineFailure`], whatever it erred with. Every [`Verdict`] is
+//! value-free by construction — the only payload in the whole enum is one
+//! `bool`.
 //!
 //! # What the engine does NOT tell a caller, and how this module answers anyway
 //!
@@ -31,8 +28,8 @@
 //!   `overflow-checks`). [`Verdict::CommitGap`] therefore carries no distance;
 //!   a scenario that wants one derives it from the PRODUCING epoch its own
 //!   schedule knows, with `saturating_sub`.
-//! * **A stored row is keyed by its CONTENT, not by the event.** The engine keys
-//!   every row on `SHA-256` over the peeled MLS bytes, deliberately, so that one
+//! * **An opened row is keyed by its CONTENT, not by the event.** The engine keys
+//!   it on `SHA-256` over the peeled MLS bytes, deliberately, so that one
 //!   MLS message re-wrapped in a fresh kind-445 envelope collapses to a single
 //!   duplicate. A caller holding only the signed event therefore CANNOT name the
 //!   row its own ingest just wrote — which is why the row is an explicit
@@ -43,8 +40,8 @@
 
 use haven_core::circle::CircleError;
 use haven_core::nostr::mls::types::{
-    EngineError, IngestOutcome, InputRejectionCategory, LocalIngestState, MessageId, MessageState,
-    ScreenedIngest, SessionError, StaleReason, StoredMessageProbe,
+    GroupId, IngestOutcome, InputRejectionCategory, LocalIngestState, MessageState, ScreenedIngest,
+    StaleReason,
 };
 use haven_core::nostr::NostrError;
 use nostr::prelude::Event;
@@ -86,8 +83,8 @@ pub enum Verdict {
     /// This device's own leaf was removed.
     SelfEvicted,
     /// The engine dropped this event unpersisted because the per-group
-    /// `PeelDeferred` store was already at its cap: `ResourceRefused`, which
-    /// MDK v0.10.4 reports positively and never as a duplicate on redelivery.
+    /// `PeelDeferred` store was already at its cap: `ResourceRefused`, which the
+    /// engine reports positively and never as a duplicate on redelivery.
     PeelDeferredCapped,
     /// The engine proved this input can never apply here: an invalid encoding
     /// or signature, a missing required feature, a failed authorization, a
@@ -99,13 +96,12 @@ pub enum Verdict {
     RejoinPending,
     /// The group is frozen by hydration quarantine for the life of this session.
     Quarantined,
-    /// Addressed to another client, or to a group this device does not hold.
+    /// Addressed to another client or device, or to a group this device does not
+    /// hold.
     Routing,
     /// The outer transport layer would not peel, and the engine kept the
     /// object for its own re-peel (`TransportDeferred`).
     PeelFailed,
-    /// The engine detected a fork it could not resolve.
-    Fork,
     /// The engine queued the send instead of encrypting it: a stored row is
     /// still gating this circle's outbound path.
     SendDeferred,
@@ -120,9 +116,10 @@ pub enum Verdict {
 /// Why a [`Verdict::Defect`] was returned. Value-free, like everything here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// A hard engine failure that is not a fork. Deliberately not narrowed
-    /// further: every other `EngineError` variant renders a group id, an epoch
-    /// or remote-authored prose, so telling them apart would mean carrying one.
+    /// The ingest erred, or answered with what no group message can be (an
+    /// inbox or recovery control). Deliberately not narrowed further: an engine
+    /// error renders a group id, an epoch or remote-authored prose, so telling
+    /// them apart would mean carrying one.
     EngineFailure,
     /// The message targets an epoch this device has left, but the caller could
     /// not name the stored row, so whether a branch was LOST is unknown. Never
@@ -141,11 +138,10 @@ pub enum Cause {
 /// See the module docs for why this cannot be derived from the event.
 #[derive(Clone, Copy)]
 pub enum StoredRow<'a> {
-    /// The engine's content-derived id for this event's MLS bytes — which a
-    /// caller knows when it staged the row itself
-    /// (`stage_convergence_input_for_test` returns the id it used) or when it
-    /// located the row through `stored_convergence_input_for_test`.
-    Named(&'a MessageId),
+    /// The circle, and the id the device keeps this event's message under:
+    /// `StoredInput::received_id` for one it opened, which a caller knows when
+    /// it staged the row itself or located it through `stored_input_for_test`.
+    Named(&'a GroupId, [u8; 32]),
     /// The caller cannot name the row. An `AlreadyAtEpoch` then classifies as
     /// [`Cause::BranchLossUndetermined`], never as "no branch was lost".
     Unknown,
@@ -163,27 +159,37 @@ pub async fn classify(
     event: &Event,
     row: StoredRow<'_>,
 ) -> Result<Verdict, RigError> {
-    let session = device.session()?;
-    let ingested = session.process_event_typed_for_test(event).await;
+    let manager = device.manager()?;
+    let settled = manager.ingest_and_settle_for_test(event, || ()).await;
     // Read AFTER the ingest: the disposition this classification turns on is
     // the one the ingest just wrote.
     let probe = match row {
-        StoredRow::Named(id) => session
-            .stored_message_record_for_test(id)
-            .await
-            .map_or(Probe::Unreadable, Probe::Read),
+        StoredRow::Named(group, id) => {
+            device
+                .stored_reads(group, &[id])
+                .await
+                .map_or(Probe::Unreadable, |held| {
+                    Probe::Read(
+                        held.ids
+                            .first()
+                            .and_then(|read| read.row.as_ref())
+                            .map(|row| row.state),
+                    )
+                })
+        }
         StoredRow::Unknown => Probe::Unnamed,
     };
-    Ok(classify_ingest(&ingested, probe))
+    let ingested = settled.ok().and_then(|settled| settled.ingest);
+    Ok(classify_ingest(ingested.as_ref(), probe))
 }
 
-// Presence only. A `MessageId` is the engine's `SHA-256` over the peeled MLS
-// bytes and its own `Debug` renders the whole hex run — which is both a value
-// this run minted and exactly the shape a structural rule matches (Rule 15).
+// Presence only. The id is the engine's `SHA-256` over the peeled MLS bytes: a
+// value this run minted and exactly the shape a structural rule matches
+// (Rule 15).
 impl std::fmt::Debug for StoredRow<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shape = match self {
-            Self::Named(_) => "named",
+            Self::Named(..) => "named",
             Self::Unknown => "unnamed",
         };
         f.debug_tuple("StoredRow").field(&shape).finish()
@@ -191,56 +197,40 @@ impl std::fmt::Debug for StoredRow<'_> {
 }
 
 /// What the classifier knows about the stored row.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum Probe {
-    /// The row was looked up; `None` means no row carries that id.
-    Read(Option<StoredMessageProbe>),
+    /// The row was looked up, and its disposition; `None` means no row carries
+    /// that id.
+    Read(Option<MessageState>),
     /// The caller named no row.
     Unnamed,
     /// The store refused the read.
     Unreadable,
 }
 
-// Presence and disposition only. `StoredMessageProbe` carries an ABSOLUTE
-// epoch and deliberately has no `Debug` of its own; deriving one here would
-// hand that epoch straight back to every `{:?}` (Security Rule 15).
-impl std::fmt::Debug for Probe {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let shape = match self {
-            Self::Read(Some(_)) => "read",
-            Self::Read(None) => "absent",
-            Self::Unnamed => "unnamed",
-            Self::Unreadable => "unreadable",
-        };
-        f.debug_tuple("Probe").field(&shape).finish()
-    }
-}
-
 impl Probe {
     /// The row's disposition, when there is one.
     const fn state(self) -> Option<MessageState> {
         match self {
-            Self::Read(Some(probe)) => Some(probe.state),
-            Self::Read(None) | Self::Unnamed | Self::Unreadable => None,
+            Self::Read(state) => state,
+            Self::Unnamed | Self::Unreadable => None,
         }
     }
 }
 
-/// The pure half: one typed ingest result plus what is known about the stored
-/// row, in, one verdict out.
+/// The pure half: one ingest's answer plus what is known about the stored row,
+/// in, one verdict out. `None` is an ingest that erred.
 ///
-/// Separated from [`classify`] so the arms that only a constructed engine error
-/// can reach — [`Verdict::Fork`] above all — are testable without pretending a
-/// scenario produced them.
+/// Separated from [`classify`] so an arm no scenario produces is testable
+/// without pretending one did.
 #[must_use]
-pub fn classify_ingest(ingested: &Result<ScreenedIngest, SessionError>, probe: Probe) -> Verdict {
-    let effects = match ingested {
-        Err(SessionError::Engine(EngineError::ForkedEpoch { .. })) => return Verdict::Fork,
-        Err(_) => return Verdict::Defect(Cause::EngineFailure),
-        Ok(ScreenedIngest::RejectedBeforeAuth(reason)) => return pre_auth(*reason),
-        Ok(ScreenedIngest::Ingested(effects)) => effects,
+pub fn classify_ingest(ingested: Option<&ScreenedIngest>, probe: Probe) -> Verdict {
+    let outcome = match ingested {
+        None => return Verdict::Defect(Cause::EngineFailure),
+        Some(ScreenedIngest::RejectedBeforeAuth(reason)) => return pre_auth(*reason),
+        Some(ScreenedIngest::Ingested(ingested)) => &ingested.outcome,
     };
-    match &effects.outcome {
+    match outcome {
         IngestOutcome::Processed => Verdict::Applied,
         // The short-circuit path reports a stored `Retryable` row; the genuine
         // buffering paths have written no such row.
@@ -261,13 +251,16 @@ pub fn classify_ingest(ingested: &Result<ScreenedIngest, SessionError>, probe: P
         IngestOutcome::ResourceRefused { .. } => Verdict::PeelDeferredCapped,
         IngestOutcome::Rejected { .. } => Verdict::Invalid,
         IngestOutcome::Stale { reason } => stale(reason, probe),
+        IngestOutcome::GroupRecovery { .. } | IngestOutcome::InboxSealed => {
+            Verdict::Defect(Cause::EngineFailure)
+        }
     }
 }
 
 /// What became of a same-epoch sibling commit once the convergence pass that
 /// adjudicates it closed.
 ///
-/// MDK v0.10.4 holds both siblings of a race for its quiescence window, so the
+/// MDK holds both siblings of a race for its quiescence window, so the
 /// ingest itself only says `Buffered`; the branch is decided when the pass
 /// closes, and the sibling's stored row is what says which way: `Processed`
 /// when this device adopted it, `ConvergenceDeferred` when this device's own
@@ -292,9 +285,9 @@ const fn ignored(category: InputRejectionCategory) -> Verdict {
     match category {
         InputRejectionCategory::Duplicate => Verdict::Duplicate,
         InputRejectionCategory::OwnEcho => Verdict::OwnEcho,
-        InputRejectionCategory::WrongRecipient | InputRejectionCategory::UnknownGroup => {
-            Verdict::Routing
-        }
+        InputRejectionCategory::WrongRecipient
+        | InputRejectionCategory::UnknownGroup
+        | InputRejectionCategory::NotAddressedToThisDevice => Verdict::Routing,
         InputRejectionCategory::InvalidEncoding
         | InputRejectionCategory::InvalidSignature
         | InputRejectionCategory::UnsupportedRequiredFeature
@@ -318,7 +311,7 @@ const fn pre_auth(reason: haven_core::nostr::mls::types::PreAuthRejection) -> Ve
 /// The engine's convergence exclusions.
 ///
 /// The deprecated variants are matched because the enum still carries them;
-/// MDK v0.10.4 reports each through its replacement (`Ignored` / `LocalState`),
+/// MDK reports each through its replacement (`Ignored` / `LocalState`),
 /// and they classify the same way.
 #[allow(deprecated)]
 const fn stale(reason: &StaleReason, probe: Probe) -> Verdict {
@@ -357,15 +350,14 @@ impl Cause {
     }
 }
 
-/// The send side, as a circle-level caller sees it.
+/// A send that failed outright, as a circle-level caller sees it.
 ///
-/// Only a deferral is typed at this layer — a seal held back is answered
-/// [`CircleError::EngineHeld`]; every other send failure arrives as
-/// `CircleError::Mls`, whose payload is redacted prose that
-/// Haven forbids classifying (an error string interpolates remote-authored text,
-/// so a substring match is a remotely-influenceable control channel). Use
-/// [`classify_session_send`] where the session layer's typed errors are
-/// available.
+/// A hold is typed in the send's own answer (`LocationSeal::Deferred`) and
+/// never comes here; [`CircleError::EngineHeld`] is the session itself
+/// refusing its lock, which holds the send the same way. Every other failure
+/// carries redacted prose that Haven forbids classifying (an error string
+/// interpolates remote-authored text, so a substring match is a
+/// remotely-influenceable control channel).
 #[must_use]
 pub const fn classify_send(error: &CircleError) -> Verdict {
     match error {

@@ -1,23 +1,22 @@
 # The nightly soak profile: everything the PR budget cannot hold.
 #
 # Superset of `pr` — every PR arm runs here too, so a nightly red is never
-# something the PR lane silently stopped covering. The scenarios that appear
-# only here (S02, S03, S04, S05, S08, S09, S10, S12, S14, S16, S17, S18, S19,
-# S20, S21, S22, S23, S24, S26) have lane execution only in `soak-nightly.yml` — its
-# schedule (four slots, Monday to Saturday) or a dispatch of it — never on a
-# pull request.
+# something the PR lane silently stopped covering. An arm that appears only here
+# has lane execution only in `soak-nightly.yml` — its schedule (four slots,
+# Monday to Saturday) or a dispatch of it — never on a pull request.
+#
+# The arms the crate does not run on the current engine yet are named in
+# `tests/budget.rs` `UNPORTED`, with the profiles each one returns to in
+# `ORIGINAL`.
 #
 # # No expected-red arm is here
 #
 # `verdict.log` records a run's FIRST violation only: an expected-red arm early
 # in the walk would mask every later defect from the issue path, and no night
-# could ever be all-slot green, so the fourteen-night gate
-# could never start. An arm required red stays asserted so on every commit by
-# `tests/oracles.rs` `EXPECTED_RED` and runs in `weekly`; it returns here in the
-# same change that fixes its defect, as S23 `chained-commit-backlog` did with
-# C7's fix, S05 `kill-sweep-eviction` with W9q's, and S08 `buried-past-the-cap`
-# with R4's NIP-77 pass (C8), beside the recorded relay-without-NIP-77 residual
-# and S20's two same-second pile-up arms (C10).
+# could ever be all-slot green, so the fourteen-night gate could never start. An
+# arm required red stays asserted so on every commit by `tests/oracles.rs`
+# `EXPECTED_RED` and runs in `weekly`; it returns here in the same change that
+# fixes its defect.
 #
 # `run_budget_secs` is the work: the ARMS and the background nemesis phase the
 # driver walks before them, both priced at the product's own worst-case
@@ -25,36 +24,9 @@
 # healthy run measures minutes, because a bound is only paid when something
 # fails to happen. Every term in the sum is exact, so the sum moves only when
 # the arm set moves or a product constant does; the slack it leaves is what an
-# added arm spends, and a plain arm (undisturbed recovery, two probe rounds, a
-# resubscribe) costs 48.75 s of it. Raise the budget rather than loosen a bound.
-# With the expected-red arm out (S08's burial), S08's `unpacked-control` back,
-# S23 returned, S09's two expiration arms added, S16's outsider flood back
-# (its MDK v0.10.4 red fixed in Haven) and S16's `processed-ids-growth` added
-# (26.75 s), and S14's `race-restart-before-confirm` paying for the one
-# fanout drive whose acknowledgement it withholds (20 s), the run was 4 845.25
-# s of 4 860. Since every commit went through the product's driver (W9p) each
-# arm pays what the driver waits rather than the rig's old ladder: S22's two
-# refused commits wait for nothing (a refusal is an answer) and its wedge for
-# one drive, S18 gained two arms at one drive each, and S14's control now
-# restarts the racers' engines; S24 joined (26.75 s). S05's
-# `kill-sweep-eviction` returned once W9q fixed its red (35.75 s). R4 added S08
-# `buried-past-the-cap` and `buried-on-a-relay-without-negentropy` and S20's two
-# pile-up arms, each pile-up paying the NIP-77 spacing it waits out: the priced
-# run became 4 782.25 s, which with the margin is 5 082.25 s, past the 4 860 s
-# budget, so the budget rose to the next whole minute, 5 100 s (85 min), and the
-# deadline and the lane's caps with it (PLAN_PHASE2 §7.5). S26 joined with
-# its identity-plane turns at the product's own profile and key-package
-# ceilings — every device's own read and publish, a retry ladder per peer
-# read, a key-package round trip per member (1 108.75 s): the priced run
-# became 5 891 s, 6 191 s with the margin, so the budget rose to the next
-# whole minute, 6 240 s (104 min), and the deadline (114 min) and the lane's
-# caps with it. The background schedule's two sends into a fault (one per
-# relay, 10 s each) took 20 s of the slack: 6 231 s of 6 240. Pricing the
-# random phase's reads (one read slot per relay, 44 s each) made it 6 319 s,
-# so the budget rose to the next whole minute, 6 360 s (106 min), and the
-# deadline (116 min) and the lane's caps with it. The budget is not
-# lowered with the price: the rule (PLAN §2) moves it only when the priced run
-# outgrows it.
+# added arm spends. Raise the budget rather than loosen a bound. It is not
+# lowered with the price: it holds the whole arm set, and is priced again when
+# the last arm is back.
 #
 # `deadline_secs` is the timeout the lane arms above it: the budget plus twice
 # the margin, as every profile here does. `check_soak_lane_reachable.sh` L6 ties
@@ -79,105 +51,13 @@ id = "S01"
 arms = ["single-relay-outage", "all-relay-outage", "rolling-outage"]
 
 [[scenarios]]
-id = "S02"
-arms = ["partitioned-receiver", "commit-class-only"]
-
-[[scenarios]]
-id = "S03"
-arms = ["lost-commit-strands"]       # the 684-second silence form is weekly-only
-
-[[scenarios]]
-id = "S04"
-arms = ["offline-quiet", "offline-across-commits", "offline-past-retention",
-        "offline-across-removal"]
-
-[[scenarios]]
-id = "S05"
-arms = ["confirm-err-is-not-a-failure", "kill-send-plane", "negative-gates-silent",
-        "kill-sweep-eviction"]
-# kill-receive-auto-commit grades rc 0 since MDK v0.10.4 but stays weekly:
-# returning it is the owner's call (O5). Its 65.75 s bound no longer fits the
-# 44.75 s of slack kill-sweep-eviction left, so returning it raises the budget.
-
-[[scenarios]]
 id = "S06"
 arms = ["stuck-row-sweep"]
-
-[[scenarios]]
-id = "S08"
-arms = ["buried-past-the-cap", "unpacked-control", "buried-on-a-relay-without-negentropy"]
-
-[[scenarios]]
-id = "S09"
-arms = ["standing-adversary", "rewrap-created-at-binding", "member-commit-past-expiration-applied",
-        "past-expiration-dropped-by-the-relay-pool"]
 
 [[scenarios]]
 id = "S11"
 arms = ["quiet-circle-resume"]
 
 [[scenarios]]
-id = "S12"
-arms = ["kp-rotation-slot", "kp-expired-rejected"]
-
-[[scenarios]]
 id = "S13"
 arms = ["hydration-quarantine"]
-
-[[scenarios]]
-id = "S14"
-arms = ["race-no-restart", "race-restart-after-confirm", "race-restart-before-confirm",
-        "race-anchor-exhausted"]
-
-[[scenarios]]
-id = "S17"
-arms = ["closed-prefixes", "notice"]
-
-[[scenarios]]
-id = "S18"
-arms = [
-    "swallowed-ok-founding-welcome",
-    "swallowed-ok-relay-update",
-    "swallowed-ok-peers-online-converge",
-    "swallowed-ok-location-send",
-    "location-resumes-after-the-ack",
-]
-
-[[scenarios]]
-id = "S19"
-arms = ["duplicate-replay", "reordered-pages", "cross-sub-eose", "commit-gap"]
-
-[[scenarios]]
-id = "S22"
-arms = ["oversized-commit", "refusal-is-relay-count-invariant", "oversized-welcome",
-        "oversized-removal-wedges-the-circle"]
-
-[[scenarios]]
-id = "S10"
-arms = ["ten-circle-roster"]
-
-[[scenarios]]
-id = "S23"
-arms = ["chained-commit-backlog"]
-
-[[scenarios]]
-id = "S16"
-arms = ["outsider-flood", "member-future-header-flood", "pending-window-flood",
-        "processed-ids-growth"]
-
-[[scenarios]]
-id = "S20"
-arms = ["healthy-drain", "clamped-limit", "refused-page", "cold-first-connect",
-        "future-dated-page", "same-second-pile-up", "same-second-pile-up-without-negentropy"]
-
-[[scenarios]]
-id = "S21"
-arms = ["removal-withheld-commit", "removal-delivered-commit", "removal-lag"]
-
-[[scenarios]]
-id = "S24"
-arms = ["collided-circles-leave-apart"]
-
-[[scenarios]]
-id = "S26"
-arms = ["identity-planes-under-faults"]

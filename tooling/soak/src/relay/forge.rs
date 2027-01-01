@@ -23,8 +23,9 @@
 
 use std::borrow::Cow;
 
-use nostr::prelude::{Event, EventBuilder, EventId, Keys, Kind, Tag, Timestamp};
-use nostr::TagStandard;
+use nostr::prelude::{
+    Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag, Timestamp,
+};
 
 use crate::rig::{RigError, Step};
 
@@ -393,12 +394,12 @@ fn recipe(forgery: Forgery, source: Option<&Event>) -> Result<EventBuilder, RigE
             let observed = source.ok_or(RigError::Core(Step::ApplyFault))?;
             // The expiration is dropped rather than copied: a rewrap's whole
             // subject is the SIGNATURE and the date, and an expiry would add a
-            // second clock — `nostr-relay-pool` drops an event once its
+            // second clock — the relay pool drops an event once its
             // expiration passes, before any subscriber sees it.
             let tags: Vec<Tag> = observed
                 .tags
                 .iter()
-                .filter(|tag| !matches!(tag.as_standardized(), Some(TagStandard::Expiration(_))))
+                .filter(|tag| tag.kind() != "expiration")
                 .cloned()
                 .collect();
             EventBuilder::new(observed.kind, observed.content.clone())
@@ -439,7 +440,7 @@ fn recipe(forgery: Forgery, source: Option<&Event>) -> Result<EventBuilder, RigE
 /// Signs `builder` with a key generated for it alone, belonging to nobody.
 fn sign(builder: EventBuilder) -> Result<Event, RigError> {
     builder
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .map_err(|_| RigError::Core(Step::ApplyFault))
 }
 
@@ -453,7 +454,7 @@ const fn kind() -> Kind {
 /// [`EXPIRED_BY_SECS`] in the past beside its own tags.
 ///
 /// Not a plane recipe: the relay double refuses to store it and
-/// `nostr-relay-pool` drops it before notifying, so a scenario hands it to a
+/// the relay pool drops it before notifying, so a scenario hands it to a
 /// processor directly.
 ///
 /// # Errors
@@ -464,7 +465,7 @@ pub fn past_expiration(observed: &Event) -> Result<Event, RigError> {
     let mut tags: Vec<Tag> = observed
         .tags
         .iter()
-        .filter(|tag| !matches!(tag.as_standardized(), Some(TagStandard::Expiration(_))))
+        .filter(|tag| tag.kind() != "expiration")
         .cloned()
         .collect();
     tags.push(Tag::expiration(Timestamp::from(
@@ -472,7 +473,7 @@ pub fn past_expiration(observed: &Event) -> Result<Event, RigError> {
     )));
     EventBuilder::new(observed.kind, observed.content.clone())
         .tags(tags)
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .map_err(|_| RigError::Core(Step::ApplyFault))
 }
 
@@ -632,7 +633,7 @@ mod tests {
                 Tag::expiration(Timestamp::from(Timestamp::now().as_secs() + 228)),
             ])
             .custom_created_at(Timestamp::from(1_700_000_000))
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .expect("a member's own event signs")
     }
 
@@ -640,7 +641,7 @@ mod tests {
         event
             .tags
             .iter()
-            .filter(|tag| tag.kind().as_str() == "h")
+            .filter(|tag| tag.kind() == "h")
             .filter_map(|tag| tag.content().map(str::to_owned))
             .collect()
     }
@@ -655,14 +656,9 @@ mod tests {
         )
         .expect("mints");
         assert_eq!(routing_values(&event), vec![hex::encode(A_ROUTING_ID)]);
-        let expiry = event
-            .tags
-            .find(nostr::TagKind::Expiration)
-            .and_then(|tag| tag.content().map(str::to_owned))
-            .expect("an expiration");
-        let expiry: u64 = expiry.parse().expect("an expiration is seconds");
+        let expiry = event.tags.expiration().expect("an expiration");
         assert!(
-            expiry < Timestamp::now().as_secs(),
+            expiry < Timestamp::now(),
             "an expired forgery whose expiry is in the future is not expired"
         );
         assert!(event.verify().is_ok(), "it must be a real, signed event");
@@ -690,7 +686,7 @@ mod tests {
             source.created_at.as_secs() + 600
         );
         assert!(
-            forged.tags.find(nostr::TagKind::Expiration).is_none(),
+            forged.tags.expiration().is_none(),
             "the expiry is dropped so Haven's own expiry screen does not answer first"
         );
         assert!(forged.verify().is_ok());

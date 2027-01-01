@@ -37,9 +37,9 @@ use std::time::Duration;
 use serde::{Serialize, Serializer};
 use tokio::time::{Instant, MissedTickBehavior};
 
-pub use circle::{PacingClock, PublishVerdict, SimCircle};
+pub use circle::{PublishVerdict, SimCircle};
 pub use declare::DeclareSink;
-pub use device::{DeviceLedger, SimDevice};
+pub use device::{DeviceLedger, Roster, SimDevice};
 pub use plane::{
     CapturedLine, LogDrain, RelayPlane, TimelineRecord, TimelineSink, AFTER_KILL_REMOVAL_PUBLISHED,
     AFTER_KILL_REMOVAL_REPORTED, AFTER_KILL_SENDS_RESUMED, AFTER_KILL_SEND_CLASSIFIED,
@@ -197,10 +197,6 @@ pub enum Step {
     CreateCircle,
     /// Publishing an event to a relay plane.
     Publish,
-    /// Confirming a staged commit after its ack.
-    ConfirmPublished,
-    /// Rolling a staged commit back after no ack.
-    RollBackPublish,
     /// Processing a gift-wrapped invitation.
     ProcessInvitation,
     /// Accepting an invitation.
@@ -217,7 +213,7 @@ pub enum Step {
     ReadEpoch,
     /// Reading a circle's converged roster.
     ReadRoster,
-    /// Reading a circle's gating-input count.
+    /// Reading whether a circle holds input that gates its sends.
     ReadGatingRows,
     /// Reading a circle's catch-up position: its sync cursor or its backfill
     /// floor. One step for both, because they are one question — how far this
@@ -298,6 +294,10 @@ pub enum RigError {
     /// key encoding moved, and an induction aimed at something this arm did not
     /// identify would be worse than no arm at all.
     InductionMechanismMoved,
+    /// A commit, Welcome, location or key package reached a plane at its
+    /// canonical endpoint, which no device dials: whatever fault an arm armed
+    /// on its sender, the send did not meet it.
+    SentPastItsEndpoint,
     /// A bounded wait ran out.
     Timeout(Wait),
     /// A haven-core call failed at this step.
@@ -326,6 +326,7 @@ impl RigError {
             // it would have graded proves anything.
             Self::WelcomeNeverAcked
             | Self::PublishNeverAcked
+            | Self::SentPastItsEndpoint
             | Self::Timeout(_)
             | Self::Core(_) => crate::rc::Rc::Unusable,
         }
@@ -349,6 +350,9 @@ impl fmt::Display for RigError {
             }
             Self::InductionMechanismMoved => {
                 f.write_str("rig: the induction mechanism no longer matches the pinned engine")
+            }
+            Self::SentPastItsEndpoint => {
+                f.write_str("rig: a send went round its device's own endpoint")
             }
             Self::Timeout(wait) => write!(f, "rig: bounded wait elapsed ({wait:?})"),
             Self::Core(step) => write!(f, "rig: step failed ({step:?})"),

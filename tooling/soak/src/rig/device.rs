@@ -2,9 +2,10 @@
 //!
 //! Nothing here is a stand-in for the subject. A device is a `CircleManager`
 //! over its own `SQLCipher` store in its own directory, optionally wrapped in a
-//! `LiveSyncCore`, and it publishes through haven-core's own `RelayManager` —
-//! so a Rule-13 ack is the same ack production waits for, not one the harness
-//! invented.
+//! `LiveSyncCore`. What a circle sends leaves through MDK's runtime and the
+//! session's own transport, and what has no send record (relay lists, key
+//! packages, profiles) through haven-core's own `RelayManager` — so a Rule-13
+//! ack is the same ack production waits for, not one the harness invented.
 //!
 //! # Secret hygiene, and the one residual
 //!
@@ -20,21 +21,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use haven_core::circle::CircleManager;
+use haven_core::nostr::mls::build_kp_maintenance_events;
 use haven_core::nostr::mls::storage::{is_session_live, StorageConfig};
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::nostr::mls::SessionManager;
-use haven_core::relay::fanout::RelayMappedFanout;
+use haven_core::nostr::mls::CommitStanding;
+use haven_core::nostr::mls::TestOpenOptions;
 use haven_core::relay::live_sync::{
     BacklogOutcome, CircleSpec, Claim, LiveSyncCore, LiveSyncEvent,
 };
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use haven_core::relay::{FanoutTransport, RelayManager};
+use haven_core::relay::runtime_transport::SendsLatch;
+use haven_core::relay::RelayManager;
+use haven_core::test_seams::{StoredReads, WallClock};
 use nostr::prelude::Keys;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use zeroize::Zeroizing;
 
-use crate::clock::{PolicyNow, WallNow};
+use crate::clock::{DeviceClocks, PolicyNow, WallNow};
 use crate::nemesis::types::DeviceOp;
 use crate::rig::address_map::{endpoint_map, AliasBook};
 use crate::rig::{CircleTag, DeviceTag, RigError, SimCircle, Step};
@@ -42,6 +45,23 @@ use crate::rig::{CircleTag, DeviceTag, RigError, SimCircle, Step};
 /// How often [`SimDevice::unread_input_taken_in`] reads the hold: the
 /// scenarios' condition poll.
 const HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// A circle's roster as one device holds it. No `Debug`: it is a list of
+/// public keys.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Roster {
+    /// Every commit of this device's is settled, and this is who is in.
+    Converged {
+        /// The members, by public key hex.
+        members: Vec<String>,
+        /// Whether this device's own copy was removed.
+        removed: bool,
+    },
+    /// A commit of this device's is staged and unresolved.
+    InFlight,
+    /// The session does not answer for the circle.
+    Absent,
+}
 
 /// What a device has seen on its engine bus.
 ///
@@ -147,8 +167,9 @@ pub struct SimDevice {
     /// restart: it holds `Arc` clones of the manager and of the processor, and
     /// `stop()` takes `&self`, so stopping alone releases nothing.
     pub core: Option<LiveSyncCore>,
-    /// The harness publish plane — haven-core's own client, so a publish is
-    /// the production publish.
+    /// The harness's own publish and fetch plane — haven-core's own client, so
+    /// a publish is the production publish. Never the session's pool
+    /// ([`CircleManager::drive_pool`]), which the engine closes at every pause.
     pub relays: RelayManager,
     /// Whether the engine is paused. "Offline" is realised as the engine's own
     /// pause/resume, which is the only in-process way to stop receiving
@@ -157,6 +178,12 @@ pub struct SimDevice {
     /// How far this device's POLICY clock is stepped from wall time. Never
     /// applied to a cursor, anchor or processor window (see [`crate::clock`]).
     pub policy_offset_secs: i64,
+    /// The clocks its session is opened on, kept across a restart. Stepped
+    /// with every other device's or not at all ([`crate::clock`]).
+    clocks: Arc<DeviceClocks>,
+    /// What the bridge ends at a stop of the sharing task: the epoch every
+    /// location send of this process is made in.
+    sends: Arc<SendsLatch>,
     bus_rx: Option<Receiver<LiveSyncEvent>>,
     specs: Vec<CircleSpec>,
     /// The gift-wrap plane its engine subscribes on: its OWN endpoint on the
@@ -165,15 +192,15 @@ pub struct SimDevice {
     /// canonical ([`Self::stored_inbox`]).
     inbox_relays: Vec<String>,
     /// Each plane's STORED address and the device's own endpoint on it: what
-    /// the live plane's sends swap a stored address for
-    /// (`rig/address_map.rs`).
+    /// the session's sends and the live plane's dials swap a stored address
+    /// for (`rig/address_map.rs`).
     routes: Vec<(String, String)>,
     /// The canonical addresses of its inbox and key-package lists, as an
     /// inviter learns them.
     stored_inbox: Vec<String>,
     stored_key_package: Vec<String>,
     /// The endpoints standing for addresses no plane serves, shared by every
-    /// address map built for this device.
+    /// address map built for this device and kept across a restart.
     aliases: Arc<AliasBook>,
     ledger: DeviceLedger,
     /// The raw gift wraps its engine handed up as Welcomes, not yet taken: the
@@ -186,15 +213,15 @@ pub struct SimDevice {
 }
 
 impl SimDevice {
-    /// Opens a fresh device: new keys, new directory, new store.
+    /// Opens a fresh device: new keys, new directory, new store. Every relay
+    /// in `relays` is its inbox, its key-package list and a plane it dials as
+    /// named.
     ///
     /// # Errors
     ///
     /// [`RigError::Core`] with [`Step::OpenStore`] if the store cannot be
     /// opened — which includes another live session already holding it
     /// (Rule 14).
-    /// Every relay in `relays` is its inbox, its key-package list and a plane
-    /// it dials as named.
     pub fn open(tag: DeviceTag, relays: &[String]) -> Result<Self, RigError> {
         Self::open_behind(
             tag,
@@ -204,12 +231,14 @@ impl SimDevice {
                 .collect(),
             relays.to_vec(),
             (relays.to_vec(), relays.to_vec()),
+            Vec::new(),
         )
     }
 
     /// Opens a device that dials each stored address of `routes` at its own
-    /// endpoint, subscribes for its invitations on `inbox_own`, and lists the
-    /// canonical `(inbox, key package)` addresses an inviter learns.
+    /// endpoint, subscribes for its invitations on `inbox_own`, lists the
+    /// canonical `(inbox, key package)` addresses an inviter learns, and holds
+    /// `aliases` to stand for addresses no plane serves.
     ///
     /// # Errors
     ///
@@ -219,31 +248,79 @@ impl SimDevice {
         routes: Vec<(String, String)>,
         inbox_own: Vec<String>,
         (stored_inbox, stored_key_package): (Vec<String>, Vec<String>),
+        aliases: Vec<String>,
     ) -> Result<Self, RigError> {
         let dir = tempfile::TempDir::new().map_err(|_| RigError::Core(Step::OpenStore))?;
-        let keys = Keys::generate();
-        let manager = CircleManager::new_unencrypted(dir.path(), &keys)
-            .map_err(|_| RigError::Core(Step::OpenStore))?;
-        Ok(Self {
+        let mut device = Self {
             tag,
-            keys,
+            keys: Keys::generate(),
             dir,
-            circle: Some(Arc::new(manager)),
+            circle: None,
             core: None,
             relays: RelayManager::new(),
             offline: false,
             policy_offset_secs: 0,
+            clocks: Arc::new(DeviceClocks::new()),
+            sends: Arc::default(),
             bus_rx: None,
             specs: Vec::new(),
             inbox_relays: inbox_own,
             routes,
             stored_inbox,
             stored_key_package,
-            aliases: AliasBook::new(Vec::new()),
+            aliases: AliasBook::new(aliases),
             ledger: DeviceLedger::default(),
             welcome_wraps: Vec::new(),
             applied_ops: Vec::new(),
-        })
+        };
+        device.reopen_manager()?;
+        Ok(device)
+    }
+
+    /// Opens the device's store, on its own clocks and behind its own address
+    /// map, over a drive pool of its own: the one place the rig opens a
+    /// session, at the first open and after a kill alike.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::Core`] with [`Step::OpenStore`] if the store cannot be
+    /// opened — which includes a live session still holding it (Rule 14).
+    pub(crate) fn reopen_manager(&mut self) -> Result<(), RigError> {
+        let mut options = TestOpenOptions::default();
+        options.wall = Arc::clone(&self.clocks) as _;
+        options.uptime = Arc::clone(&self.clocks) as _;
+        options.convergence = Some(Arc::clone(&self.clocks) as _);
+        options.relay_map = Some(Arc::new(self.endpoint_route()));
+        self.sends = Arc::default();
+        let manager = CircleManager::new_on_clocks_for_test(
+            self.dir.path(),
+            &self.keys,
+            Arc::new(RelayManager::new()),
+            Arc::clone(&self.sends),
+            options,
+        )
+        .map_err(|_| RigError::Core(Step::OpenStore))?;
+        self.circle = Some(Arc::new(manager));
+        Ok(())
+    }
+
+    /// The device's session clocks.
+    #[must_use]
+    pub const fn clocks(&self) -> &Arc<DeviceClocks> {
+        &self.clocks
+    }
+
+    /// What its session's wall clock reads, in milliseconds: the instant a
+    /// caller hands the calls that take one. Never rendered.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.clocks.now_ms()
+    }
+
+    /// The epoch a location send is made in, as the bridge reads it before one.
+    #[must_use]
+    pub fn sends_epoch(&self) -> u64 {
+        self.sends.epoch()
     }
 
     /// The device's manager.
@@ -257,13 +334,85 @@ impl SimDevice {
         self.circle.as_ref().ok_or(RigError::SessionNotLive)
     }
 
-    /// The device's MLS session.
+    /// What the device's store holds of `group`, and under each of `ids`.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::Core`] with [`Step::ReadConvergenceState`] if the store
+    /// cannot say, or the engine does not answer for the circle
+    /// ([`Self::answers_for`]).
+    pub async fn stored_reads(
+        &self,
+        group: &GroupId,
+        ids: &[[u8; 32]],
+    ) -> Result<StoredReads, RigError> {
+        self.manager()?
+            .stored_reads_for_test(group, ids)
+            .await
+            .map_err(|_| RigError::Core(Step::ReadConvergenceState))
+    }
+
+    /// Whether the engine answers for `group`: it is hydrated, not
+    /// quarantined and not disbanded.
     ///
     /// # Errors
     ///
     /// As [`Self::manager`].
-    pub fn session(&self) -> Result<&Arc<SessionManager>, RigError> {
-        Ok(self.manager()?.session())
+    pub fn answers_for(&self, group: &GroupId) -> Result<bool, RigError> {
+        Ok(self.manager()?.host().read_groups(|groups| {
+            groups
+                .recovery(group)
+                .is_some_and(|held| !held.quarantined && !held.unread && !held.disbanded)
+        }))
+    }
+
+    /// Whether the session holds input for `group` it has not taken in, which
+    /// is what gates the circle's sends: the product's own read.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::Core`] with [`Step::ReadGatingRows`] if the session does
+    /// not hold the circle.
+    pub fn gated(&self, group: &GroupId) -> Result<bool, RigError> {
+        self.manager()?
+            .host()
+            .read_groups(|groups| groups.recovery(group))
+            .map(|held| held.stored_input)
+            .ok_or(RigError::Core(Step::ReadGatingRows))
+    }
+
+    /// `group`'s epoch on this device. Never rendered.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::Core`] with [`Step::ReadEpoch`] if the session does not
+    /// answer for the circle.
+    pub fn epoch(&self, group: &GroupId) -> Result<u64, RigError> {
+        self.manager()?
+            .group_epoch(group)
+            .map_err(|_| RigError::Core(Step::ReadEpoch))
+    }
+
+    /// `group`'s roster as this device holds it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::manager`].
+    pub fn roster(&self, group: &GroupId) -> Result<Roster, RigError> {
+        Ok(self.manager()?.host().read_groups(|groups| {
+            let Some(held) = groups.recovery(group) else {
+                return Roster::Absent;
+            };
+            if held.commit != CommitStanding::None {
+                return Roster::InFlight;
+            }
+            groups
+                .member_pubkeys(group)
+                .map_or(Roster::Absent, |members| Roster::Converged {
+                    members,
+                    removed: held.removed,
+                })
+        }))
     }
 
     /// The device's engine.
@@ -370,7 +519,7 @@ impl SimDevice {
     /// mint one.
     pub async fn mint_key_package(&self) -> Result<nostr::prelude::Event, RigError> {
         build_kp_maintenance_events(
-            self.session()?,
+            self.manager()?.host(),
             &self.keys,
             &self.stored_key_package,
             None,
@@ -422,31 +571,10 @@ impl SimDevice {
         &self.applied_ops
     }
 
-    /// The product's durable-fanout transport on this device's publish plane,
-    /// each stored (canonical) relay address dialled at the device's own
-    /// endpoint on that plane — the same address map its engine's publisher
-    /// goes through ([`endpoint_map`]). A fault armed on the device's endpoint
-    /// reaches a fanout call exactly as it reaches every other publish.
-    #[must_use]
-    pub fn fanout_transport(&self) -> RelayMappedFanout<FanoutTransport> {
-        let transport = self.relays.fanout_transport();
-        let transport = match &self.circle {
-            Some(circle) => transport.authenticating(circle.nip42_signer()),
-            None => transport,
-        };
-        RelayMappedFanout::new(transport, self.endpoint_route())
-    }
-
     /// Each stored (canonical) relay address mapped to this device's own
     /// endpoint on that plane ([`endpoint_map`]).
     pub fn endpoint_route(&self) -> impl Fn(&str) -> String + Send + Sync + 'static {
         endpoint_map(self.routes.clone(), Arc::clone(&self.aliases))
-    }
-
-    /// Hands this device the endpoints that stand for addresses no plane
-    /// serves, before anything dials one.
-    pub(crate) fn hold_aliases(&mut self, endpoints: Vec<String>) {
-        self.aliases = AliasBook::new(endpoints);
     }
 
     /// Whether this device named more unserved addresses than it holds
@@ -462,14 +590,9 @@ impl SimDevice {
     ///
     /// [`RigError::Core`] with [`Step::StartEngine`] if a subscription fails.
     pub async fn start_engine(&mut self, specs: Vec<CircleSpec>) -> Result<(), RigError> {
-        let manager = Arc::clone(self.manager()?);
-        // The engine's own publish pool for its fanout drives, as the
-        // product gives it one: never the pool the rig's ladder publishes
-        // through, which the engine would close at every pause.
         let core = LiveSyncCore::new_local_with_relay_map_for_test(
-            manager,
-            Arc::new(RelayManager::new()),
-            endpoint_map(self.routes.clone(), Arc::clone(&self.aliases)),
+            Arc::clone(self.manager()?),
+            self.endpoint_route(),
         );
         // Subscribed BEFORE start: a broadcast receiver only sees what is sent
         // after it subscribes, and the first deliveries can land inside start.
@@ -478,7 +601,7 @@ impl SimDevice {
             .await
             .map_err(|_| RigError::Core(Step::StartEngine))?;
         // As the app does once it is in front of its user: a started plane
-        // has claimed nothing, and the driver's mode reads the claim.
+        // has claimed nothing, and a drive's mode reads the claim.
         core.claim_foreground(Claim::Foreground).await;
         self.specs = specs;
         self.bus_rx = Some(bus_rx);
@@ -622,9 +745,11 @@ impl SimDevice {
         group: &GroupId,
         bound: std::time::Duration,
     ) -> Result<bool, RigError> {
-        let session = self.session()?;
+        let manager = self.manager()?;
         let taken_in = crate::rig::poll_until(bound, HOLD_POLL, || async {
-            Ok(!session.holds_unread_input_for_test(group))
+            Ok(!manager
+                .receive_state()
+                .holds_unread_input(manager.host(), group))
         })
         .await?;
         Ok(taken_in.is_some())
@@ -726,11 +851,6 @@ impl SimDevice {
     #[must_use]
     pub const fn take_manager(&mut self) -> Option<Arc<CircleManager>> {
         self.circle.take()
-    }
-
-    /// Puts a freshly reopened manager back.
-    pub fn restore_manager(&mut self, manager: Arc<CircleManager>) {
-        self.circle = Some(manager);
     }
 }
 

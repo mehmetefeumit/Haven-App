@@ -1,24 +1,24 @@
-//! The address map every send of a device's live plane goes through — its
-//! fanout drive and its publish of what has no record — pointing each stored
-//! address at the device's own endpoint.
+//! The address map every dial of a device's session and of its live plane goes
+//! through, pointing each stored address at the device's own endpoint.
 //!
-//! # Why the plane needs one at all
+//! # Why a device needs one at all
 //!
 //! Every device's pool holds only that device's per-device endpoints
 //! (`world.rs`), while the circle row in storage names each plane's canonical
 //! address — and must, because `resync_circle_relays_from_mdk` rewrites it from
-//! the group's routing component after every group update. A fanout freezes
-//! its targets from that routing, and the pool refuses an address it does not
-//! hold (`nostr-relay-pool-0.44.3/src/pool/mod.rs:762-765`), so unmapped every
-//! commit a device makes — an eviction, a re-proposed leave — would stay unsent
-//! for ever: a failure the product, whose pool and storage agree, never has.
+//! the group's routing component after every group update. MDK's durable send
+//! record takes its targets from that routing, so unmapped every send of a
+//! device would reach the plane at the shared canonical address, past the
+//! endpoint a scenario broke for that one device.
 //!
 //! # An address map, not a fake
 //!
-//! The seam (`LiveSyncCore::new_local_with_relay_map_for_test`) takes a map
-//! from address to address and nothing else: the sends are still the session's
-//! own drive pool — its fanout transport and its publisher — so the pool, the
-//! socket and the ≥1-relay OK rule (Rule 13) are production's by construction.
+//! The seams (`TestOpenOptions::relay_map` for the session's sends,
+//! `LiveSyncCore::new_local_with_relay_map_for_test` for the live plane's
+//! pools) take a map from address to address and nothing else: the sends are
+//! still MDK's runtime through the session's own transport, and every record
+//! is still kept under the stored address, so the pool, the socket and the
+//! ≥1-relay OK rule (Rule 13) are production's by construction.
 //! A fault armed on the device's endpoint (`apply_for`) or plane-wide (`apply`)
 //! reaches the send exactly as it reaches the engine's REQs. The pairs are URLs,
 //! so nothing here is ever rendered.
@@ -94,14 +94,13 @@ impl AliasBook {
 ///
 /// A `wss` address no plane stored gets an endpoint of its own from `aliases`:
 /// a listener of its own in front of the FIRST plane's relay, so it is a relay
-/// of its own to the pool, to the driver's per-relay gate and to the count of
+/// of its own to the pool, to the transport's per-relay gate and to the count of
 /// relays that acknowledged. A scenario moves an epoch by committing a relay
 /// list that names such an address, and the product follows its circles to
 /// what they list; dialled as written it would leave the host (a DNS query at
 /// the least). Past the book's last endpoint it falls back to the first
 /// plane's own endpoint and the book records the overflow, which the world's
-/// teardown refuses. Any other address passes through unchanged, so the pool
-/// refuses it exactly as production's would refuse a relay it never held.
+/// teardown refuses. Any other address passes through unchanged.
 pub fn endpoint_map(
     routes: Vec<(String, String)>,
     aliases: Arc<AliasBook>,

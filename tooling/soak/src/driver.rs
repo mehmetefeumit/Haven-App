@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use haven_core::location::LocationMessage;
-use haven_core::relay::fanout::{LocationSeal, SendHeld, WallClock};
+use haven_core::relay::fanout::{LocationSeal, SendHeld};
 use haven_logscan::manifest::{Manifest, MANIFEST_SUFFIX};
 
 use crate::banner::{Banner, Measured, Provenance};
@@ -44,16 +44,16 @@ use crate::coverage::{Coverage, PROBE_ROUND, SETTLED_ROUND};
 use crate::logsink::{self, Needles, SinkError, SoakLogs};
 use crate::nemesis::generator::REQ_FAULTS;
 use crate::nemesis::read::{self, ForcedRead};
-use crate::nemesis::types::{Op, Schedule, ScheduledOp};
+use crate::nemesis::types::{Fault, Op, Schedule, ScheduledOp};
 use crate::oracle::{bounds, vacuity, Invariant, Reach, Recovery, Round, Verdict};
 use crate::profiles::{ProfileName, ProfileSpec, WorldShape};
 use crate::rc::{Rc, Verdicts};
 use crate::relay::planes_for;
 use crate::rig::{
-    sim_magnitude, CapturedLine, CircleTag, DeclareSink, DeviceTag, RigError, SessionStoreUse,
-    SimWorld,
+    sim_magnitude, CapturedLine, CircleTag, DeclareSink, DeviceTag, RelayTag, RigError,
+    SessionStoreUse, SimWorld,
 };
-use crate::scenarios::{Scenario, ScenarioReport, ScenarioWorld};
+use crate::scenarios::{Scenario, ScenarioReport, ScenarioWorld, SendFault};
 use crate::timeline::{self, Snapshot, Timeline};
 use crate::verdict::{RunVerdict, VerdictError, Violation};
 
@@ -526,7 +526,7 @@ impl Run {
         // Counted only when the world reports applying, on the send's own tick,
         // the fault it was placed on (no heal shares a fault's tick): a send
         // into a fault that never fired would have the floor count traffic
-        // that overlapped nothing. A read counts only once its fault was met.
+        // that overlapped nothing. Either counts only once its fault was met.
         let mut met_faults = 0_usize;
         let mut senders: Vec<DeviceTag> = Vec::new();
         let mut reads = 0_u32;
@@ -558,10 +558,9 @@ impl Run {
                     .count();
             }
             if let Some((device, circle)) = report.send_requested {
-                let standing = fired && due.iter().any(|op| matches!(op.op, Op::Fault { .. }));
-                if send_location(world, device, circle).await? && standing {
-                    met_faults += 1;
-                }
+                let due: Vec<Op> = due.iter().map(|op| op.op).collect();
+                let fault = read::fault_due(&due).filter(|_| fired);
+                met_faults += usize::from(send_location(world, device, circle, fault).await?);
                 senders.push(device);
             }
             if let Some(target) = report.read_requested {
@@ -1138,20 +1137,24 @@ pub fn chain_pairs(world: &RunWorld) -> Vec<(DeviceTag, DeviceTag)> {
     tags.windows(2).map(|pair| (pair[0], pair[1])).collect()
 }
 
-/// Seals one location from `device` for the world circle `circle` and sends
-/// it through the device's driver; whether it was sealed and offered.
+/// Sends one location from `device` for the world circle `circle` into
+/// `fault`; whether the send met it.
 ///
-/// Whatever the offer comes to is the product's answer to the fault it met —
-/// lost to a downed relay, its `OK` swallowed, stored and acknowledged — and
-/// none is graded here: a location is superseded rather than re-sent, so the
-/// claim is the slot's probe after the heal, on this device's own next send.
+/// Whatever the send comes to is the product's answer to the fault it met —
+/// lost to a downed relay, its `OK` swallowed — and none is graded here: a
+/// location is superseded rather than re-sent, so the claim is the slot's probe
+/// after the heal, on this device's own next send.
 async fn send_location(
     world: &RunWorld,
     device: DeviceTag,
     circle: CircleTag,
+    fault: Option<(RelayTag, Fault)>,
 ) -> Result<bool, RigError> {
     let group = world.circle(circle)?.mls_group_id().clone();
     let sender = world.device(device)?;
+    let fault = fault
+        .map(|(plane, fault)| SendFault::standing(world, device, plane, fault))
+        .transpose()?;
     // Ticks are counted, not slept through, so the first send can come
     // milliseconds after the engines start, inside a REQ's stored replay or
     // the NIP-77 pass a foreground entry is owed: input not yet taken in,
@@ -1161,18 +1164,15 @@ async fn send_location(
     // send not made, and no other deferral is waited out.
     let deadline = tokio::time::Instant::now() + bounds::round_trip(Recovery::Reconnect);
     loop {
-        let sealed = world
-            .seal_fix(
-                device,
-                &group,
-                &LocationMessage::new(12.5, -3.25),
-                &WallClock,
-            )
+        let sent = world
+            .send_fix(device, &group, &LocationMessage::new(12.5, -3.25))
             .await?;
-        match sealed.seal {
+        match sent.seal {
             LocationSeal::Sealed { event, .. } => {
-                let _ = world.publish_location(device, &event, &WallClock).await?;
-                return Ok(true);
+                let (Some(fault), Some(event)) = (fault, event) else {
+                    return Ok(false);
+                };
+                return fault.met(world, &event.id).await;
             }
             LocationSeal::Deferred(SendHeld::StoredInput) => {
                 let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1183,7 +1183,7 @@ async fn send_location(
                     return Ok(false);
                 }
             }
-            LocationSeal::Deferred(_) => return Ok(false),
+            LocationSeal::Deferred(_) | LocationSeal::Stopped => return Ok(false),
         }
     }
 }
@@ -1240,10 +1240,9 @@ fn glob_matches(pattern: &str, value: &str) -> bool {
 mod tests {
     /// What a test waits for the capture lease: the product's own
     /// delivery-silence window, derived rather than invented. A holder can be a
-    /// whole world another test in this binary is running — at MDK v0.10.4 one
-    /// pays the quiescence window on every commit it applies, which outlasted
-    /// the settle window this used to be — so the bound fails a leaked lease
-    /// rather than a slow neighbour.
+    /// whole world another test in this binary is running, which outlasts a
+    /// settle window, so the bound fails a leaked lease rather than a slow
+    /// neighbour.
     fn lease_bound() -> Duration {
         crate::oracle::bounds::silence_window()
     }

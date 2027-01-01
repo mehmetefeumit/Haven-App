@@ -49,10 +49,6 @@ nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f601
 nostr-database = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
-# The product driver's transport trait (`FanoutSend`) is an `async_trait`, and
-# the rig wraps it to read what the driver sent. Already resolved through
-# haven-core at the same version, so this adds ZERO crates.
-async-trait = "0.1"
 rand = "0.8"
 tempfile = "3.10"
 hex = "0.4"
