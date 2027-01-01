@@ -581,7 +581,7 @@ in.
   `own_inbox_read_e2e::a_relay_that_refuses_after_authentication_is_refused`).
   The call awaits the client's shutdown before it returns; one dropped
   mid-await closes its connection when the client's last handle is dropped
-  (`nip42_identity_e2e::a_send_dropped_mid_wait_still_closes_its_identity_socket`).
+  (`nip42_identity_e2e::a_read_dropped_mid_wait_still_closes_its_identity_socket`).
 
 What a relay learns from an answer: the identity key's signature over its
 challenge ties that connection — its address and timing — to the identity.

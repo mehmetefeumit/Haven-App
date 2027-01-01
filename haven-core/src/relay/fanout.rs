@@ -565,8 +565,9 @@ pub enum LocationSeal {
     /// Encrypted for the circle's current epoch and sent once to each of its
     /// relays; its record is gone, and nothing sends it again.
     Sealed {
-        /// The kind-445 event, read from its record before the record was
-        /// deleted; `None` when that read failed.
+        /// The kind-445 event, read from its record; `None` when that read
+        /// failed or MDK had already retired the record, as it does for one
+        /// every relay refused.
         event: Option<Box<nostr::prelude::Event>>,
         /// The circle's public routing id.
         nostr_group_id: [u8; 32],

@@ -3810,7 +3810,7 @@
           "name": "the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_circle"
         },
         {
-          "file": "haven-core/tests/auth_retry_e2e.rs",
+          "file": "haven-core/tests/no_identity_resend_e2e.rs",
           "name": "a_welcome_an_inbox_relay_takes_anonymously_draws_no_authentication"
         },
         {
