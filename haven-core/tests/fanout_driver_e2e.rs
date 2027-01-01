@@ -1182,6 +1182,26 @@ async fn a_peers_removal(fx: &CircleFixture, relays: [&Relay; 2]) -> Event {
     commit.clone()
 }
 
+/// The third member leaves and the second commits its eviction: the two
+/// events, in the order they were sent.
+async fn a_peers_eviction(fx: &CircleFixture, relays: [&Relay; 2]) -> [Event; 2] {
+    let peer = &fx.members[1];
+    let leave = leave_of(fx, 2).await;
+    make_a_departure_due(peer, &fx.group, &leave).await;
+    for relay in relays {
+        let _ = relay.taken();
+    }
+    peer.circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(&fx.group));
+    later(peer, 1).await;
+    assert_eq!(roster(peer, &fx.group).len(), 2, "premise: it was evicted");
+    let handed: Vec<Event> = relays.into_iter().flat_map(Relay::taken).collect();
+    let eviction = handed.first().expect("a relay was handed it");
+    assert!(handed.iter().all(|event| event == eviction), "one commit");
+    [leave, eviction.clone()]
+}
+
 /// A peer's commit held unread behind this device's pending commit, and held
 /// again by a page that still reads it as current, is released by either
 /// resolution: MDK reads it when the pending commit resolves, so the circle's
@@ -1194,12 +1214,13 @@ async fn a_commit_buffered_behind_a_pending_commit_and_held_again_is_released_by
         let (admin, peer, last) = (fx.admin(), &fx.members[1], &fx.members[2]);
         // The peer's own way out, while the admin's commit waits.
         one.answers(Answer::Accepted);
-        let removal = a_peers_removal(&fx, [&one, &two]).await;
+        let [leave, eviction] = a_peers_eviction(&fx, [&one, &two]).await;
         one.answers(Answer::Refused);
-        let _ = two.taken();
-        assert!(parks(admin, &removal).await, "premise: held unread");
+        for event in [&leave, &eviction] {
+            assert!(parks(admin, event).await, "premise: held unread");
+        }
         let state = admin.circle.receive_state();
-        state.hold_pager_commits(&fx.group, [&removal.id]);
+        state.hold_pager_commits(&fx.group, [&eviction.id]);
         assert!(state.holds_unread_input(admin.host(), &fx.group), "premise");
 
         later(admin, MINUTES_5).await;
@@ -1215,12 +1236,12 @@ async fn a_commit_buffered_behind_a_pending_commit_and_held_again_is_released_by
         assert_eq!(seal_held(admin, &fx.group, DriveMode::Full).await, None);
         assert_eq!(epoch(admin, &fx.group), epoch(peer, &fx.group));
         if applied {
-            // The admin's own commit stands against its rival from the same
-            // epoch: nobody is removed, and its heir is an admin.
+            // MDK ranks an admin's change above an eviction from the same
+            // epoch: the leaver is still listed, and the handover stands.
             let (_, members, admins) = read(admin, &fx.group);
             assert_eq!((members.len(), admins.len()), (3, 3), "which one stands");
         } else {
-            // The peer's removal is the only commit from that epoch.
+            // The peer's eviction is the only commit from that epoch.
             assert!(
                 read(admin, &fx.group) == read(peer, &fx.group),
                 "the two devices differ"
@@ -1229,7 +1250,7 @@ async fn a_commit_buffered_behind_a_pending_commit_and_held_again_is_released_by
             let sealed = sealed_by(admin, &fx.group, LATITUDE).await;
             assert!(
                 reads(peer, &sealed).await && !reads(last, &sealed).await,
-                "the location is not sealed on the peer's removal",
+                "the location is not sealed on the peer's eviction",
             );
         }
     }
