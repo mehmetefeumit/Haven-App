@@ -2012,7 +2012,7 @@ async fn a_photo_removal_is_local_and_the_next_sync_publishes_the_cleared_pictur
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_photo_removal_by_an_account_that_never_published_publishes_nothing() {
     let plane = plane();
-    let (_dir, manager, keys, own_hex) = account_that_asks_no_relay();
+    let (_dir, manager, keys, own_hex) = account();
     let photo = photo(100).await;
     manager
         .stage_own_profile_picture(&own_hex, &photo.staged, NOW)
