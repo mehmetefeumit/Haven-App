@@ -4230,9 +4230,8 @@ pub mod tests {
 
         /// `which` drives in full, its clocks past MDK's windows, until MDK
         /// owes it no advance and none of its changes is queued: MDK ends an
-        /// advance at a slice of its own system clock, done or not. While
-        /// Alice still lists Bob she seals nothing. How many messages it
-        /// read.
+        /// advance at a slice of its own system clock, done or not. How many
+        /// messages it read.
         async fn drives(&self, which: usize) -> usize {
             let (party, group) = (self.parties()[which], &self.group);
             let mut read = 0;
@@ -4247,6 +4246,10 @@ pub mod tests {
                 }
                 let owed = super::super::receive::still_owes_advance(&mut drive, group);
                 drop(drive);
+                // A guard on the stalled path: an advance that completes takes
+                // Bob off the roster. That nothing is sealed while his removal
+                // is queued is proved by
+                // `a_queued_invite_and_a_queued_removal_keep_all_they_owe_in_a_hold_that_may_not_send`.
                 if which == 0 && lists(party, group, &self.bob) {
                     let sent = self.relay.published().len();
                     let mut rx = party.host.receive(DriveMode::Full).await.expect("a hold");
