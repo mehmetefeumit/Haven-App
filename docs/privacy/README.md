@@ -346,7 +346,7 @@ exist:
   `onEngineCreate` wiring and every `acquire` becomes a swallowed
   `MissingPluginException` — and the answer was a guard pinning that wiring **by
   name**, with fixtures, not a test of the behaviour.) And the only runtime reads of these values anywhere are the
-  simulator/emulator lanes — `e2e-ios-background-publish`'s bounded poll of the
+  simulator/emulator lanes — the `ios-bg-publish-*` lanes' bounded poll of the
   live `manager.desiredAccuracy` from the backgrounded process, and the
   `dumpsys location` / `dumpsys power` samplers in the FGS lane — which observe
   what the OS was handed on a virtual device, and are not rules this gate

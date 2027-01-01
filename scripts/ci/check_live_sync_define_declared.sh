@@ -20,10 +20,10 @@
 # budget derived from the poll path (a 20-minute per-iteration DRIVE_TIMEOUT
 # against a suite the core lane gave 28 minutes), failing most nights on
 # `[MapShell] live-sync start error` while its header still said it mirrored the
-# poll lane. `e2e-profile.yml` was worse-shaped: its Android job (a row of
-# tooling/e2e/lanes.json since) inherited Dart's default (live) while its iOS job
-# took run-ios-sim-scenario.sh's default (poll), so ONE lane ran ONE scenario file on TWO receive paths, and no file in the repo
-# stated either. Both are CI_HARDENING_BACKLOG.md A7.
+# poll lane. The public-profile workflow was worse-shaped: its Android job
+# inherited Dart's default (live) while its iOS job took
+# run-ios-sim-scenario.sh's default (poll), so ONE workflow ran ONE scenario file
+# on TWO receive paths, and no file in the repo stated either. Both are CI_HARDENING_BACKLOG.md A7.
 #
 # This guard makes the mode un-inheritable: not "pass the define everywhere",
 # but "no job may build the app without an answer on the record".
@@ -218,8 +218,8 @@ readonly BUILD_SCRIPT_EXEMPT_RE='scripts/ci/build_apk_with_retry\.sh$|scripts/bu
 # Check 1 — every workflow job that builds the app declares the receive path.
 #
 # Job-scoped, not file-scoped: two jobs of one file can build the same scenario
-# on two platforms, as e2e-profile.yml's did, and a file-level check would let
-# one declare while the other inherited — which is the exact defect that shipped.
+# on two platforms, as the public-profile workflow's did, and a file-level check
+# would let one declare while the other inherited — which is the exact defect that shipped.
 #
 # Scoping is by indentation. Under `jobs:` every job key sits at exactly two
 # spaces and everything belonging to it is indented further, which is uniform
@@ -406,7 +406,7 @@ jobs:
         run: bash tooling/e2e/ci/build-integration-apks.sh
 '
 
-  # (4) A templated value is a decision too (e2e-ios.yml threads its input).
+  # (4) A templated value is a decision too.
   _wf_case "expression-valued declaration passes" 0 "expr.yml" \
 'name: Expr
 jobs:
@@ -468,7 +468,7 @@ jobs:
 '
 
   # (6) CROSS-JOB LEAK. One job declares, its sibling does not. A file-scoped
-  #     implementation passes this, and e2e-profile.yml once shipped it.
+  #     implementation passes this, and the public-profile workflow once shipped it.
   _wf_case "sibling job without a declaration FAILS" 1 "twojobs.yml" \
 'name: Two
 jobs:

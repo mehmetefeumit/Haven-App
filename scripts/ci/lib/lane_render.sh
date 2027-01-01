@@ -9,7 +9,7 @@
 # to follow, so it reads `lane.sh render`'s copy instead — one job per row,
 # with the values and the command `lane.sh drive` runs written in — and holds
 # each row to the same rules a hand-written lane meets
-# (docs/CI_RESTRUCTURE_PLAN.md A.5). e2e-ios-batches.yml is one too, its slots
+# (docs/CI_RESTRUCTURE_PLAN.md A.5). e2e-ios.yml is one too, its slots
 # filled from the manifest's `ios_batches`, and `ios-batch.sh render` writes one
 # job per batch (B.6).
 
@@ -42,7 +42,7 @@ lane_render_workflows() {
 # batch workflow replaced by its rendering. Returns 2 when there is no such
 # workflow, its rendering fails or it holds no batch.
 lane_render_ios() {
-  local root="$1" out="$2/e2e-ios-batches.yml"
+  local root="$1" out="$2/e2e-ios.yml"
   if ! HAVEN_LANE_REPO_ROOT="${root}" bash "${root}/tooling/e2e/ci/ios-batch.sh" render "${out}" >/dev/null \
      || ! grep -qE '^  batch-[a-z0-9-]+:$' "${out}"; then
     echo "lane_render: tooling/e2e/ci/ios-batch.sh render failed or wrote no batch; the iOS batches cannot be checked" >&2

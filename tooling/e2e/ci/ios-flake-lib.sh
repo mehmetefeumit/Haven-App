@@ -498,9 +498,8 @@ ios_log_is_launch_stall() {
 # ---------------------------------------------------------------------------
 # Cross-attempt verdict state.
 #
-# One file per SCENARIO, so the two steps of e2e-ios.yml (e2e_combined, then
-# ios_bg_mirror) cannot inherit each other's verdict, and so e2e-profile.yml's
-# single step is isolated from both.
+# One file per SCENARIO, so the lanes of one batch (e2e_combined, then
+# ios_bg_mirror) cannot inherit each other's verdict.
 # ---------------------------------------------------------------------------
 
 # Overridable ONLY so the self-test can run hermetically in a temp dir. CI and
@@ -1632,7 +1631,7 @@ ios_flake_lib_self_test() {
     fail=1
   fi
 
-  # (G7) Per-SCENARIO isolation: e2e-ios.yml runs two scenarios in one job, and
+  # (G7) Per-SCENARIO isolation: a batch runs several scenarios in one job, and
   #      the first one's leftover verdict must not gate the second.
   local vf2
   vf2="$(ios_retry_verdict_file 'integration_test/ios_bg_mirror_test.dart')"

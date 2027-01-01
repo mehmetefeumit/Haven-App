@@ -675,7 +675,7 @@ kill; does NOT enter stopped state; jobs survive).
 ### D7 — iOS wiring proof in CI: one tiny extra sim target + a shell plist assert; the BGTask fire is owner-only
 
 `e2e_combined` pumps `HavenApp` directly — production `main()` never runs, so the mirror write is not
-exercisable there. Additions to `e2e-ios.yml` (both cheap, non-flaky):
+exercisable there. Additions to `e2e-ios.yml` (deleted) (both cheap, non-flaky):
 1. New target `integration_test/ios_bg_mirror_test.dart`, run as a SECOND `run-ios-sim-scenario.sh`
    invocation after `e2e_combined` (same booted sim + relay; pods/Rust cached). Asserts on a real iOS
    runtime: `writeCatchupEnabledMirror()` → SharedPreferences reads back `true`; the Swift teardown
@@ -797,7 +797,7 @@ the flag pin), new `m7_worker_setup_test.dart` / `m7_worker_pending_wipe_test.da
 
 **CI:** `scripts/ci/check_m7_native_wake_guards.sh` (checks 14a–14i + header, D5),
 `.github/workflows/e2e-background-catchup.yml` (deleted) (new, D6), `ci.yml` (fan-out `needs: [rust-check]`),
-`e2e-ios.yml` (second scenario + plist assert, D7), `tooling/e2e/ci/run-m7-background-catchup.sh`
+`e2e-ios.yml` (deleted) (second scenario + plist assert, D7), `tooling/e2e/ci/run-m7-background-catchup.sh`
 (new orchestrator). `build-integration-apks.sh` needs NO change.
 
 **Docs:** this file + `docs/WN_RELAY_EPOCH_SYNC_MIGRATION.md` + `haven-core/SECURITY.md` per D9.
@@ -839,7 +839,7 @@ D6 Phase D (`write_lock.rs:128,149`; `manager.rs:6691,9765`).
 |---|---|---|
 | `repo-guards.yml` Background-wake invariants (existing, every push) | guard checks 14a–14i | released state pinned; silent regression to inert impossible |
 | `e2e-background-catchup.yml` (deleted) (new, `needs: rust-check`) | Phases A/B/C1/C2 + secret scan | worker isolate boots Rust+SQLCipher+keyring cold; sweep decrypts real peer traffic; job survives reboot; RebootReceiver resolvable; consent + wipe gates hold at runtime with zero network |
-| `e2e-ios.yml` (extended) | second target + plist assert | mirror true on-device; Swift handlers registered/reachable |
+| `e2e-ios.yml` (deleted) (extended) | second target + plist assert | mirror true on-device; Swift handlers registered/reachable |
 | `flutter test` / `cargo test` (existing) | §3 units | gate order, fail-modes, flag pins |
 
 All scripts checked-in under `tooling/e2e/ci/` with strict flags + trap cleanup + bounded polls +
@@ -1357,7 +1357,7 @@ assume them, restoring the exact pre-M7-E posture (which shipped green):
 4. `check_m7_native_wake_guards.sh`: revert checks 14a/14c/14e/14f/14g/14h/14i (14b/14d — the
    liveSync and RestartReceiver pins — stay; state-independent).
 5. `tooling/e2e/lanes.json`: remove the `background-catchup` row (the lane's script self-guards on the flag
-   and fails loudly if forgotten). `e2e-ios.yml` mirror assert flips its expectation or is removed;
+   and fails loudly if forgotten). The `ios-bg-mirror` row's mirror assert flips its expectation or is removed;
    `ios_bg_mirror_test.dart`'s internal `isTrue` assert flips too (A10).
 6. `ios_background_catchup_test.dart`: flag pin back to `isFalse`.
 

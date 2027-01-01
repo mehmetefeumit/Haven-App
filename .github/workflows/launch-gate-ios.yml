@@ -206,7 +206,7 @@ jobs:
       - name: Boot iOS simulator
         id: sim
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17" no-flutter-build
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
       # engine and the privacy blur as UIKit wires them, which only a run on a
@@ -222,7 +222,7 @@ jobs:
       # never runs. That second compile held the
       # old build-and-test step at 1485-1869 s and took it past 35 minutes in
       # run 47470531003, while the candidate's one-arch Rust phase took
-      # 536-703 s. 35 min keeps e2e-ios.yml's cold two-arch debug build bound
+      # 536-703 s. 35 min keeps the E2E lanes' cold two-arch debug build bound
       # (worst 1649 s with a simulator resident, run 41492770461) for one
       # arch. Nothing is printed here: the report step below prints this
       # transcript, filtered and scanned, also when this step was killed.

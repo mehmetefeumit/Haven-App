@@ -14,9 +14,8 @@
 # script is a liveness result only for the capture it was given. The blocker is
 # a lane property, not an instrument one: no Android lane has a publish window
 # that is both longer than the 228 s bound and guaranteed to carry the two
-# events the grader needs, and the lane that does (e2e-ios-background-publish,
-# 396 s, >= 2 events already asserted) runs the in-memory
-# tooling/e2e/local-relay, which has no export path. What it would take is
+# events the grader needs, and the lanes that do (ios-bg-publish-*, 396 s,
+# >= 2 events already asserted) run the in-memory tooling/e2e/local-relay, which has no export path. What it would take is
 # itemised in POWER_EFFICIENCY_PLAN.md §5.1's LIVENESS block.
 #
 # ## Why this exists

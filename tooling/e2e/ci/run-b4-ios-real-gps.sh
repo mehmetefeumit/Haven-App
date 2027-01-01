@@ -456,8 +456,8 @@ readonly LIVE_SYNC="${HAVEN_LIVE_SYNC}"
 # carry no 4-digit run and no repeated 3-digit group, which is what keeps the
 # 4- and 5-decimal spellings this lane declares as needles from matching the
 # numbers a device-wide `log show` already holds (host-needles.sh's
-# HN_COORD_B4, and e2e-ios-real-gps.yml, which is where the lane's value really
-# comes from).
+# HN_COORD_B4, and the ios-real-gps row of tooling/e2e/lanes.json, which is
+# where the lane's value really comes from).
 GEO_LAT="${HAVEN_B4_GEO_LAT:--63.076429}"
 GEO_LON="${HAVEN_B4_GEO_LON:--141.927821}"
 GEO_TOLERANCE="${HAVEN_B4_GEO_TOLERANCE_DEG:-1e-5}"

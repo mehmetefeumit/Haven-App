@@ -163,7 +163,7 @@ void main() {
     // C4's driver-teardown side (`_bgSharingPausedSub` cancelling
     // `_receiveTimer`/scheduler on a mid-pause disable) cannot be exercised
     // here: `_MapShellState` is private and needs the Rust bridge. Its
-    // RUNTIME proof lives in the e2e-ios-background-publish lane
+    // RUNTIME proof lives in the ios-bg-publish-when-in-use-poll lane
     // (integration_test/ios_bg_publish_test.dart flips the toggle off while
     // OS-backgrounded and asserts relay silence + session disarm); the C3
     // chokepoint above remains the in-process backstop even if the timer
