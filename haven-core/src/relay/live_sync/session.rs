@@ -980,11 +980,16 @@ impl SubscribeCtx<'_> {
                 });
             }
         }
-        if self.processor.narrow_eose_to(sub_id, issued, &covering) {
+        let completed = self.processor.narrow_eose_to(sub_id, issued, &covering);
+        if self.processor.owes_no_eose(sub_id) {
+            // No relay is left whose answer takes in what the REQ's replay
+            // still holds, and holds its circles' sends with.
+            flush_stored(self.processor, Some(sub_id)).await;
+        }
+        if completed {
             // Every relay still covering had answered before the narrowing, so
             // no further EOSE redeems the advance: redeemed here, as a release
-            // redeems one, once what the REQ's replay still held is taken in.
-            flush_stored(self.processor, Some(sub_id)).await;
+            // redeems one. A REQ no relay covers has no end to redeem.
             for hex in group_ids_hex {
                 let _ = self.processor.redeem_end_of_stored_events(hex);
             }

@@ -462,6 +462,15 @@ impl EoseCoverage {
             .and_then(|coverage| coverage.since.get(&key.relay_url).copied())
     }
 
+    /// Whether no relay owes `sub_id`'s REQ an `EOSE`.
+    fn owes_none(&self, sub_id: &SubscriptionId) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(sub_id)
+            .is_none_or(Coverage::complete)
+    }
+
     /// When the first REQ still owed an `EOSE` will have waited `bound`.
     fn next_release(&self, bound: Duration) -> Option<Instant> {
         self.inner
@@ -1029,6 +1038,12 @@ impl EngineProcessor {
         let completed = self.eose_coverage.expect(sub_id, issued, covering);
         self.coverage_changed.notify_waiters();
         completed
+    }
+
+    /// Whether no relay owes `sub_id`'s REQ an `EOSE`: every one in its
+    /// coverage has answered, or none is in it.
+    pub(super) fn owes_no_eose(&self, sub_id: &SubscriptionId) -> bool {
+        self.eose_coverage.owes_none(sub_id)
     }
 
     /// When the first group REQ still owed an `EOSE` will have waited out

@@ -3,7 +3,8 @@
 //! The live plane holds what a relay sends ahead of its `EOSE`, orders it, and
 //! while it does the circle seals no location (Security Rules 10, 12): for a
 //! REQ issued while the session is live as for one its open issued. When the
-//! plane closes the REQ, no answer of a relay's ends the hold: the close does.
+//! plane closes the REQ, or none of its relays is left to answer it, no answer
+//! of a relay's ends the hold: the plane itself does.
 
 mod helpers;
 
@@ -14,11 +15,12 @@ use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::fanout::{DriveMode, LocationSeal, SendHeld};
 use haven_core::relay::live_sync::{group_cursor_stream, CircleSpec, LiveSyncCore, LiveSyncEvent};
+use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use helpers::drive::{
     epoch, group_messages, is_at, make_a_departure_due, ngid, roster, sealed_by, settle, takes_in,
 };
-use helpers::{invitable, joins, setup_circle, setup_circle_of, CircleMember};
+use helpers::{found_circle, invitable, joins, setup_circle, setup_circle_of, CircleMember};
 use nostr::prelude::{Event, Filter, Kind, RelayUrl};
 use tokio::sync::broadcast::Receiver;
 
@@ -462,5 +464,75 @@ async fn a_moved_circles_new_req_holds_and_orders_its_stored_replay() {
         .await;
     assert_follows_the_eviction(carol, alice, bob, &fx.group).await;
     assert_eq!(seal_held(carol, &fx.group).await, None);
+    let _ = core.stop().await;
+}
+
+/// A REQ re-issued while none of its relays is connected is one no relay can
+/// answer: what it held is taken in, oldest first, and the circle seals, with
+/// no pause. No end of stored events came, so the cursor stands and the relay
+/// still owes the circle its history.
+#[tokio::test]
+async fn a_req_no_relay_is_left_to_answer_hands_in_what_it_held() {
+    const LATITUDES: [f64; 2] = [11.0, 12.0];
+    let relay = ScriptedRelay::start();
+    let front = RecordingFront::start(relay.url());
+    let (alice, bob) = (CircleMember::new(), CircleMember::new());
+    let group = found_circle(&alice, &[&bob], &[front.url()]).await;
+    let other = found_circle(&alice, &[&bob], &[front.url()]).await;
+    let mut stored = Vec::new();
+    for latitude in LATITUDES {
+        stored.push((sealed_by(&bob, &group, latitude).await, latitude));
+    }
+    stored.sort_by_key(|(event, _)| (event.created_at, event.id));
+    let (_never, stalls) = tokio::sync::watch::channel(false);
+    relay.answer(
+        group_req,
+        vec![
+            Frame::Event(stored[1].0.clone()),
+            Frame::Event(stored[0].0.clone()),
+            Frame::Hold(stalls),
+        ],
+    );
+
+    let _still = StillClock::hold();
+    let core = LiveSyncCore::new_local(Arc::clone(&alice.circle));
+    let specs = [&group, &other].map(|group| spec(&alice, group, &[front.url()]));
+    core.start(&specs, &[]).await.expect("the engine starts");
+    taken_in(&core, 2).await;
+    assert_eq!(
+        seal_held(&alice, &group).await,
+        Some(SendHeld::StoredInput),
+        "premise: the REQ holds what the relay stored"
+    );
+    front.sever();
+    while core.relay_health().await.connected > 0 {
+        tokio::task::yield_now().await;
+    }
+    let (cursor, _) = position(&alice, &group, front.url());
+
+    let mut bus = core.bus().subscribe();
+    core.unsubscribe_circle(&specs[1].group_id_hex)
+        .await
+        .expect("the REQ is issued again for the circle that stays");
+
+    assert!(
+        !holds_unread_input(&alice, &group),
+        "the circle's sends wait on a REQ no relay is left to answer"
+    );
+    assert_eq!(
+        handed_on(&mut bus, &LATITUDES),
+        [stored[0].1, stored[1].1],
+        "what the REQ held was not taken in, in order"
+    );
+    let (after, owed) = position(&alice, &group, front.url());
+    assert_eq!(
+        after, cursor,
+        "the cursor moved with no end of stored events"
+    );
+    assert!(
+        owed.is_some(),
+        "a relay that answered nothing owes the circle nothing"
+    );
+    assert_eq!(seal_held(&alice, &group).await, None);
     let _ = core.stop().await;
 }

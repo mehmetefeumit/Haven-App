@@ -35,13 +35,13 @@
 //! endpoints' `EOSE` or `CLOSED`, ordered so a current-epoch proposal goes
 //! ahead of the commit that commits it ([`flush_stored`]): MDK drops for
 //! good a commit it takes in first (`docs/MDK_UPSTREAM_TRACKER.md`
-//! T-COMMIT-BEFORE-PROPOSAL). A REQ the session closes hands its batch in
-//! then. Every REQ's batch is taken in at a pause, at
-//! the release of a relay silent past the `EOSE` wait, at the worker's exit,
-//! and when [`WORKER_QUEUE_CAP`] events are held: never dropped, and always
-//! before the cursor anchor, the settle a burst waits on, or the pause ack
-//! that vouches for it. What arrives after an endpoint's `EOSE` is taken in
-//! as it comes.
+//! T-COMMIT-BEFORE-PROPOSAL). A REQ the session closes, or issues with no
+//! relay left to answer it, hands its batch in then. Every REQ's batch is
+//! taken in at a pause, at the release of a relay silent past the `EOSE` wait,
+//! at the worker's exit, and when [`WORKER_QUEUE_CAP`] events are held: never
+//! dropped, and always before the cursor anchor, the settle a burst waits on,
+//! or the pause ack that vouches for it. What arrives after an endpoint's
+//! `EOSE` is taken in as it comes.
 //!
 //! # Write serialization (Rule 14)
 //!
