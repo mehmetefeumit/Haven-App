@@ -64,6 +64,7 @@ readonly PLANE_CALLERS=(
   "haven-core/src/relay/fanout.rs:reissue"
   "haven-core/src/relay/fanout.rs:resume"
   "haven-core/src/relay/fanout.rs:seal_location"
+  "haven-core/src/relay/fanout.rs:settle"
   "haven-core/src/relay/live_sync/processor.rs:drain_convergence"
   "haven-core/src/relay/live_sync/processor.rs:drive_circles"
 )
