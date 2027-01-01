@@ -67,7 +67,7 @@ use nostr::prelude::{
 use nostr_memory::MemoryDatabase;
 use nostr_sdk::error::ErrorKind;
 use nostr_sdk::local_relay::LocalRelay;
-use nostr_sdk::prelude::NostrDatabase;
+use nostr_sdk::prelude::{Client, NostrDatabase};
 use tempfile::TempDir;
 
 /// The longest any one awaited frame or outcome may take, unscaled.
@@ -1125,10 +1125,8 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         )],
     );
 
-    // Plants 2 and 3 send an event of the session's transport again. Its
-    // record ended on the acknowledgement, so the plain publish takes it.
-    //
-    // Plant 2: Alice's location in A on her own inbox.
+    // Plant 2: Alice's location in A on her own inbox. Its record ended on
+    // the acknowledgement, so the plain publish takes it.
     w.next();
     alice
         .pool
@@ -1147,7 +1145,8 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         )],
     );
 
-    // Plant 3: Carol's Welcome on Bob's inbox.
+    // Plant 3: Carol's Welcome on Bob's inbox, put there by an outsider: no
+    // entry of Haven's sends a Welcome that has a record.
     w.next();
     let carol_welcome = w
         .front(R::CInbox)
@@ -1155,11 +1154,19 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         .iter()
         .find_map(|frame| sent_event(frame).filter(|event| event.kind == Kind::GiftWrap))
         .expect("carol's welcome was recorded");
-    alice
-        .pool
-        .publish_event(&carol_welcome, &[w.url(R::BInbox)])
+    let outsider = Client::builder().build();
+    outsider
+        .add_relay(w.url(R::BInbox))
         .await
-        .expect("the relay takes it");
+        .expect("the relay is added");
+    outsider.connect().and_wait(budget()).await;
+    let sent = outsider
+        .send_event(&carol_welcome)
+        .ok_timeout(budget())
+        .await
+        .expect("the copy is sent");
+    outsider.shutdown().await;
+    assert_eq!(sent.success.len(), 1, "the relay takes it");
     plant(
         &mut w,
         3,
