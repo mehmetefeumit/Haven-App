@@ -672,9 +672,12 @@ fn consumer() -> LiveEvents {
 /// has returned — the order Dart attaches in.
 async fn start_live(bob: &Account) -> (LiveSyncFfi, LiveEvents) {
     let (live, inbox) = live_over_no_circle(bob).await;
-    within("the live start", live.start_session(Vec::new(), inbox))
-        .await
-        .expect("a session with no circle starts");
+    within(
+        "the live start",
+        live.start_session(Vec::new(), inbox, true, None),
+    )
+    .await
+    .expect("a session with no circle starts");
     (live, consumer())
 }
 
@@ -684,9 +687,10 @@ async fn start_live(bob: &Account) -> (LiveSyncFfi, LiveEvents) {
 async fn start_burst_and_settle(bob: &Account) -> (LiveSyncFfi, LiveEvents) {
     let (live, inbox) = live_over_no_circle(bob).await;
     let budget_ms = u64::try_from(budget().as_millis()).expect("a budget in milliseconds");
+    let epoch = super::sends_latch().epoch();
     within(
         "the burst start",
-        live.start_session_into_burst(Vec::new(), inbox, budget_ms),
+        live.start_session_into_burst(Vec::new(), inbox, budget_ms, true, epoch),
     )
     .await
     .expect("a burst over no circle starts");

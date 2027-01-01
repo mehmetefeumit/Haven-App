@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `answer_press`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `bare`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `drive_hold`, `drive_mode`, `drive_now_ms`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `in_front`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `made`, `maintain_relay_list_category`, `max_log_level`, `member_key_packages`, `newly_accepted`, `no_network`, `now_ms`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `run_blocking`, `sends_latch`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `told`, `unknown`, `usable_profile_pool`
+// These functions are ignored because they are not marked as `pub`: `answer_press`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `bare`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `drive_hold`, `drive_mode`, `drive_now_ms`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `in_front`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `made`, `maintain_relay_list_category`, `max_log_level`, `member_key_packages`, `newly_accepted`, `no_network`, `now_ms`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `run_blocking`, `sends_latch`, `sends_token`, `serialized_event`, `session_to_pause`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `told`, `unknown`, `usable_profile_pool`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InMemoryStorage`, `ProfileStampLists`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `delete`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `exists`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `retrieve`, `store`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
@@ -1872,21 +1872,10 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// the fold permanently un-applied — every burst would re-request the
   /// bounded inbox window, which is the metadata cost the fold exists to cut.
   ///
-  /// A burst makes no commit. What it receives is applied without staging
-  /// anything, and what is stored is driven only as far as finishing it: a
-  /// commit sent before goes again to a relay that is due, and one a relay
-  /// has acknowledged is confirmed.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if there is no active session, the lock is poisoned, or
-  /// a re-subscription fails.
-  Future<void> openBackgroundBurst();
-
-  /// [`Self::open_background_burst`] for a caller that measured the OS
-  /// budget the burst has, `budget_ms` from now: no drive of the burst
-  /// begins a relay call it would not have the room to finish, so the OS
-  /// ending the process never leaves one stored as possibly exposed.
+  /// The caller measured the OS budget the burst has, `budget_ms` from now:
+  /// no drive of the burst begins a relay call it would not have the room to
+  /// finish, so the OS ending the process never leaves one stored as
+  /// possibly exposed.
   ///
   /// `sends_permitted` is whether Haven is allowed to restart sharing on its
   /// own, read after `sends_epoch`
@@ -1898,8 +1887,8 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   ///
   /// # Errors
   ///
-  /// As [`Self::open_background_burst`], except that no session — none
-  /// installed, or one that has stopped — is the typed
+  /// Returns an error if the lock is poisoned or a re-subscription fails. No
+  /// session — none installed, or one that has stopped — is the typed
   /// [`BurstOpenFfi::NoSession`].
   Future<BurstOpenFfi> openBackgroundBurstWithin({
     required BigInt budgetMs,
@@ -1918,7 +1907,7 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// Call it from a `finally`, and only after [`Self::settle_before_pause`] —
   /// the pause itself waits for the in-flight publish gauge, but settling
   /// first is what gives a commit the socket time its convergence traffic
-  /// needs (Security Rule 13).
+  /// needs (Security Rule 13). `foreground` and `background` are as there.
   ///
   /// # Errors
   ///
@@ -1930,7 +1919,10 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// [`Self::is_running`] is `!shutdown && !wedged`, and it answers `false`
   /// for an absent slot, an unreadable one and a shutting-down core alike.
   /// Past that pre-flight check the pause is best-effort and reports `Ok`.
-  Future<void> pauseSubscriptions();
+  Future<void> pauseSubscriptions({
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  });
 
   /// How many long-lived subscriptions the engine pool holds right now,
   /// across every relay.
@@ -1974,7 +1966,7 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// tick's whole-session repair. It always carries the inbox REQ, so an
   /// app that is simply open can always receive an invitation.
   ///
-  /// A background burst must use [`Self::open_background_burst`] instead —
+  /// A background burst must use [`Self::open_background_burst_within`] instead —
   /// the two are separate in the core precisely because only the burst may
   /// consume a position in the inbox fold, and Rust cannot tell the callers
   /// apart through one entry point.
@@ -2016,10 +2008,20 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// committed inside it — the common case costs nothing. The core call is
   /// infallible; the `Result` is the session gate.
   ///
+  /// `foreground` and `background` are
+  /// [`RelayManagerFfi::resume_driven`]'s, `background` read for this call.
+  /// Away from the foreground the session stops working as the
+  /// foreground's at the call, before it waits for anything, and from there
+  /// sends again only what a relay was already sent, only while
+  /// `background` permits it and its token stands.
+  ///
   /// # Errors
   ///
   /// Returns an error if there is no active session or the lock is poisoned.
-  Future<void> settleBeforePause();
+  Future<void> settleBeforePause({
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  });
 
   /// Starts the live session over `groups` + `inbox_relays`, replacing any
   /// session already installed.
@@ -2032,6 +2034,13 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// may have left. The caller claims once this has returned
   /// ([`Self::claim_foreground`]), from a fresh read of the lifecycle.
   ///
+  /// `foreground` and `background` are
+  /// [`RelayManagerFfi::resume_driven`]'s, and say only what the finishing
+  /// may send again until that claim or a burst's open: in front of the
+  /// user, whatever is due, until background sends end
+  /// ([`RelayManagerFfi::end_background_sends`]); elsewhere, only while
+  /// `background` permits it and its token stands.
+  ///
   /// # Errors
   ///
   /// Returns an error if a group spec is malformed, the lock is poisoned, or a
@@ -2039,6 +2048,8 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   Future<void> startSession({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   /// [`Self::start_session`] for a background wake that finds no session
@@ -2046,8 +2057,9 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// subscribed, making no commit — and the caller waits out its backlog
   /// and pauses it as it does any burst
   /// (`LiveSyncCore::start_into_burst`). `budget_ms` is the OS budget the
-  /// caller measured for the burst, from now
-  /// ([`Self::open_background_burst_within`]).
+  /// caller measured for the burst, from now, and `sends_permitted` and
+  /// `sends_epoch` are as at [`Self::open_background_burst_within`]; the
+  /// start itself begins no change, and not permitted it sends nothing.
   ///
   /// # Errors
   ///
@@ -2056,6 +2068,8 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   });
 
   /// Stops + drops the live session (logout/teardown). Idempotent.
@@ -2331,14 +2345,9 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// now", coming back to the app) and for the end of an operating system's
   /// window. It waits for nothing, and counts though no session is open.
   ///
-  /// It does not reach a call that takes no token. Away from the foreground
-  /// each of these may send again a change a relay was already sent, and
-  /// nothing else: a session started, into a burst or not, until an open
-  /// gives it a token; a burst opened with none; a pause after either, or
-  /// after a foreground open; the refetch of refused events; the ingest of
-  /// a polled one. A press of Leave may also send for a first time, wherever
-  /// the app is by then. A change of a circle and a `KeyPackage` tick are
-  /// refused there before they take a hold.
+  /// Away from the foreground no change, `KeyPackage` or location is sent
+  /// without a token that stands, except for a press of Leave, which sends
+  /// wherever the app is by then.
   void endBackgroundSends();
 
   /// Fetches the gift wraps (kind 1059) addressed to `circle`'s own
@@ -2478,10 +2487,15 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// Ingests one received `kind:445` (a poll's), once it is shown to be its
   /// author's (Security Rule 16); whatever the engine stages on the way is
   /// recorded and sent.
+  ///
+  /// `foreground` and `background` are [`Self::resume_driven`]'s. Away from
+  /// the foreground it begins no change, and sends again one a relay was
+  /// already sent only while `background` permits it and its token stands.
   Future<IngestOutcomeFfi> ingestDriven({
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   /// The user's press of Leave, taken wherever the app is by now, since it
@@ -2679,9 +2693,14 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// one ([`haven_core::relay::catchup::run_refused_refetch`]): what the live
   /// plane's `RefetchOwed` asks for. Sweeps no window and moves no cursor.
   /// Returns presence-only counters.
+  ///
+  /// `foreground` and `background` as at [`Self::ingest_driven`]; in front
+  /// too it begins no change.
   Future<CatchupResultFfi> runRefusedRefetch({
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   /// Seals a fix for the circle and sends it once to each of its relays, in

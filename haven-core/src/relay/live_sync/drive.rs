@@ -43,7 +43,8 @@ pub enum Lifecycle {
     /// Started — a start claims nothing — and claimed for by no caller
     /// since: a background wake that cold-launched the process, a launch
     /// whose first frame has not arrived, a visit that ended while the start
-    /// was in flight.
+    /// was in flight; or the foreground's until its caller said the app has
+    /// left its user, and not yet paused.
     Launched,
     /// A caller has claimed the foreground ([`Claim::Foreground`]): the
     /// claim made once a start has returned or by the heal that follows a
@@ -141,19 +142,26 @@ impl LifecycleCell {
     /// background lifecycle is left as it is, since only its own next open
     /// ends it.
     pub(super) fn prove_foreground(&self) -> bool {
-        let proven = self
+        self.change(Lifecycle::Launched, Lifecycle::Foreground)
+    }
+
+    /// `Foreground` becomes `Launched`: the app has left its user, and the
+    /// pause that says so has still to end the session's work. Any other
+    /// lifecycle is left as it is.
+    pub(super) fn end_foreground(&self) {
+        self.change(Lifecycle::Foreground, Lifecycle::Launched);
+    }
+
+    /// `from` becomes `to`, and the answer is whether it did.
+    fn change(&self, from: Lifecycle, to: Lifecycle) -> bool {
+        let changed = self
             .state
-            .compare_exchange(
-                Lifecycle::Launched as u8,
-                Lifecycle::Foreground as u8,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
+            .compare_exchange(from as u8, to as u8, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
-        if proven {
+        if changed {
             self.changes.fetch_add(1, Ordering::SeqCst);
         }
-        proven
+        changed
     }
 }
 

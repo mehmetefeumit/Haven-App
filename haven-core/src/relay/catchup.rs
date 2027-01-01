@@ -1801,9 +1801,29 @@ pub async fn run_refused_refetch(
     relay_mgr: &RelayManager,
     max_duration_secs: u64,
 ) -> CatchupOutcome {
+    let plane = refetch_plane(relay_mgr, sweep_deadline(max_duration_secs));
+    refused_refetch(circle_mgr, &plane).await
+}
+
+/// [`run_refused_refetch`] for a caller away from the foreground: every hold
+/// is cut once the latch has moved past `sends_epoch`.
+pub async fn run_refused_refetch_in_background(
+    circle_mgr: &CircleManager,
+    relay_mgr: &RelayManager,
+    max_duration_secs: u64,
+    sends_epoch: u64,
+) -> CatchupOutcome {
+    let plane = Plane::new(
+        relay_mgr,
+        BackgroundSends::receive_only(sends_epoch),
+        sweep_deadline(max_duration_secs),
+    );
+    refused_refetch(circle_mgr, &plane).await
+}
+
+async fn refused_refetch(circle_mgr: &CircleManager, plane: &Plane<'_>) -> CatchupOutcome {
     let mut out = CatchupOutcome::default();
-    let deadline = sweep_deadline(max_duration_secs);
-    let plane = refetch_plane(relay_mgr, deadline);
+    let deadline = plane.deadline;
     let Ok(circles) = circle_mgr.routable_circles() else {
         return out;
     };
@@ -1822,7 +1842,7 @@ pub async fn run_refused_refetch(
         let addresses = circle_mgr.routing_addresses(group_id, &cwm.circle.relays);
         let refetch = Refetch {
             circle_mgr,
-            plane: &plane,
+            plane,
             group_id,
             relays: &addresses,
             deadline,

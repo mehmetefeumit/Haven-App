@@ -3328,12 +3328,12 @@ mod tests {
             let rig = rig();
             rig.gate.set(DriveMode::Full);
             let change = change_event(&rig);
-            let mut taken = Vec::new();
+            let mut answers = Vec::new();
             for relay in order {
                 let request = to_circle(&change, &[relay.url()]);
-                taken.push(rig.adapter.publish_commit(request).await.is_ok());
+                answers.push(rig.adapter.publish_commit(request).await.is_ok());
             }
-            assert_eq!(taken, [!told, told], "premise");
+            assert_eq!(answers, [!told, told], "premise");
             assert!(rig.gate.take_tally().clock.is_some(), "premise: {told}");
             assert_eq!(rig.gate.take_change_accepted(), told);
             assert!(!rig.gate.take_change_accepted(), "told once");

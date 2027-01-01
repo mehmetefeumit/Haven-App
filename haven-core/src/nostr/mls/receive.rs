@@ -1276,6 +1276,12 @@ impl ReceiveState {
         self.refused.record(group, &[id], self.now_secs())
     }
 
+    /// [`Self::owe_refetch`], for a test of a plane outside this crate.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn owe_refetch_for_test(&self, group: &GroupId, id: EventId) -> bool {
+        self.owe_refetch(group, id)
+    }
+
     /// [`Self::fold`] over what holds drained beyond their callers' own
     /// calls since it was last asked ([`SessionHost::take_asked_again`]),
     /// inside the hold `rx`: every plane calls it in each hold it takes.

@@ -51,7 +51,7 @@ use crate::nostr::mls::KeptAnswer;
 use crate::nostr::mls::TestOpenOptions;
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
 use crate::nostr::mls::{
-    ChangeNote, ChangeNotice, GroupReads, OpenError, ReceiveState, SessionHost, Standing,
+    ChangeNote, ChangeNotice, GroupReads, HoldGate, OpenError, ReceiveState, SessionHost, Standing,
 };
 use crate::nostr::mls::{PendingWelcome, PendingWelcomeStore};
 use crate::nostr::mls::{Receive, RuntimeReads};
@@ -1597,7 +1597,7 @@ impl CircleManager {
     }
 
     /// One polled event taken in through [`Publishing::ingest_for_poll`], in
-    /// a hold of `mode`, and the member directory brought to what the call
+    /// a hold through `gate`, and the member directory brought to what the call
     /// folded: a poll has no plane to ask for that pass.
     ///
     /// # Errors
@@ -1605,10 +1605,10 @@ impl CircleManager {
     /// As [`Publishing::ingest_for_poll`].
     pub async fn ingest_polled(
         &self,
-        mode: DriveMode,
+        gate: impl Into<HoldGate> + Send,
         event: &VerifiedEvent,
     ) -> Result<PollOutcome> {
-        let outcome = self.publishing().ingest_for_poll(mode, event).await?;
+        let outcome = self.publishing().ingest_for_poll(gate, event).await?;
         if let Some(verdict) = DirectoryReconcile::for_receive_results(&outcome.replayed) {
             self.reconcile_member_directory_best_effort(verdict).await;
         }

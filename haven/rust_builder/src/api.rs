@@ -1784,6 +1784,7 @@ use haven_core::circle::{
     DirectoryTier as CoreDirectoryTier, DriveHold, Invitation as CoreInvitation,
 };
 use haven_core::nostr::mls::types::{GroupId, GroupIdExt};
+use haven_core::nostr::mls::HoldGate;
 use haven_core::relay::maintenance::Coalesced;
 use haven_core::relay::runtime_transport::{
     BackgroundSends, DriveMode, SendsLatch, FIRST_SEND_ROOM,
@@ -8416,6 +8417,20 @@ impl From<BackgroundSendsFfi> for BackgroundSends {
     }
 }
 
+/// The token of no end: a hold held to it is cut from its start.
+const NO_SENDS: u64 = u64::MAX;
+
+/// The token a call that begins no send of its own is held to away from the
+/// foreground: its caller's while sharing is permitted, else [`NO_SENDS`].
+/// `None` in front of the user.
+fn sends_token(foreground: bool, background: Option<BackgroundSendsFfi>) -> Option<u64> {
+    (!foreground).then(|| {
+        background
+            .filter(|sends| sends.permitted)
+            .map_or(NO_SENDS, |sends| sends.epoch)
+    })
+}
+
 /// What a call's hold may send: everything only when the caller says the app
 /// is in front of its user, and nothing at all when it names neither that nor
 /// what the background may (`docs/MDK_UPSTREAM_TRACKER.md` T-BACKGROUND-DRIVE).
@@ -8427,8 +8442,7 @@ fn drive_hold(foreground: bool, background: Option<BackgroundSendsFfi>) -> Drive
             BackgroundSends {
                 permitted: false,
                 window: None,
-                // The token of no end: the hold is cut from its start.
-                epoch: u64::MAX,
+                epoch: NO_SENDS,
             },
             Into::into,
         ))
@@ -8706,14 +8720,9 @@ impl RelayManagerFfi {
     /// now", coming back to the app) and for the end of an operating system's
     /// window. It waits for nothing, and counts though no session is open.
     ///
-    /// It does not reach a call that takes no token. Away from the foreground
-    /// each of these may send again a change a relay was already sent, and
-    /// nothing else: a session started, into a burst or not, until an open
-    /// gives it a token; a burst opened with none; a pause after either, or
-    /// after a foreground open; the refetch of refused events; the ingest of
-    /// a polled one. A press of Leave may also send for a first time, wherever
-    /// the app is by then. A change of a circle and a `KeyPackage` tick are
-    /// refused there before they take a hold.
+    /// Away from the foreground no change, `KeyPackage` or location is sent
+    /// without a token that stands, except for a press of Leave, which sends
+    /// wherever the app is by then.
     #[frb(sync)]
     pub fn end_background_sends(&self) {
         sends_latch().end();
@@ -8921,17 +8930,26 @@ impl RelayManagerFfi {
     /// Ingests one received `kind:445` (a poll's), once it is shown to be its
     /// author's (Security Rule 16); whatever the engine stages on the way is
     /// recorded and sent.
+    ///
+    /// `foreground` and `background` are [`Self::resume_driven`]'s. Away from
+    /// the foreground it begins no change, and sends again one a relay was
+    /// already sent only while `background` permits it and its token stands.
     pub async fn ingest_driven(
         &self,
         circle: &CircleManagerFfi,
         event_json: String,
         foreground: bool,
+        background: Option<BackgroundSendsFfi>,
     ) -> Result<IngestOutcomeFfi, String> {
         let event = serde_json::from_str(&event_json)
             .ok()
             .and_then(haven_core::relay::VerifiedEvent::verify)
             .ok_or_else(|| "Invalid event".to_string())?;
-        let ingested = circle.inner.ingest_polled(drive_mode(foreground), &event);
+        let gate = sends_token(foreground, background)
+            .map_or(HoldGate::Mode(DriveMode::Full), |epoch| {
+                BackgroundSends::receive_only(epoch).into()
+            });
+        let ingested = circle.inner.ingest_polled(gate, &event);
         let mut outcome = IngestOutcomeFfi::answer(ingested.await)?;
         outcome.change_newly_accepted = newly_accepted(circle, outcome.clock_rejected);
         Ok(outcome)
@@ -9699,18 +9717,25 @@ impl RelayManagerFfi {
     /// one ([`haven_core::relay::catchup::run_refused_refetch`]): what the live
     /// plane's `RefetchOwed` asks for. Sweeps no window and moves no cursor.
     /// Returns presence-only counters.
+    ///
+    /// `foreground` and `background` as at [`Self::ingest_driven`]; in front
+    /// too it begins no change.
     pub async fn run_refused_refetch(
         &self,
         circle: &CircleManagerFfi,
         max_duration_secs: u64,
+        foreground: bool,
+        background: Option<BackgroundSendsFfi>,
     ) -> Result<CatchupResultFfi, String> {
-        let circle_mgr = circle.inner.clone();
-        let outcome = haven_core::relay::catchup::run_refused_refetch(
-            &circle_mgr,
-            &self.inner,
-            max_duration_secs,
-        )
-        .await;
+        use haven_core::relay::catchup;
+        let (circle, relays) = (&circle.inner, &self.inner);
+        let outcome = match sends_token(foreground, background) {
+            None => catchup::run_refused_refetch(circle, relays, max_duration_secs).await,
+            Some(epoch) => {
+                catchup::run_refused_refetch_in_background(circle, relays, max_duration_secs, epoch)
+                    .await
+            }
+        };
         Ok(CatchupResultFfi::from(outcome))
     }
 
@@ -10772,7 +10797,7 @@ mod tests {
             ("add_members_driven", ".add_members_driven(&group, "),
             ("admin_handoff_driven", ".admin_handoff_driven(&group, "),
             ("create_circle_driven", ".create_circle_driven(&members, "),
-            ("ingest_driven", ".ingest_polled(drive_mode(foreground), "),
+            ("ingest_driven", ".ingest_polled(gate, "),
             ("leave_driven", ".leave_circle_driven(&group, "),
             // Sends nothing: the seal sent it, and this tells the answer.
             ("publish_location_driven", ".publish\n"),
@@ -10798,6 +10823,13 @@ mod tests {
                 "`{name}` does not hand its work to `{core}`",
             );
         }
+        let ingest = entries.iter().find(|(name, _)| *name == "ingest_driven");
+        assert!(
+            ingest.is_some_and(
+                |(_, body)| body.contains("let gate = sends_token(foreground, background)\n")
+            ),
+            "an ingest takes a hold its caller's word did not make",
+        );
         let resume = entries.iter().find(|(name, _)| *name == "resume_driven");
         assert!(
             resume.is_some_and(|(_, body)| body
@@ -12347,6 +12379,19 @@ fn live_session_core() -> Result<Option<Arc<LiveSyncCore>>, String> {
         .map(Arc::clone))
 }
 
+/// The active engine for a pause, told first that the app is not in front
+/// unless its caller says it is.
+fn session_to_pause(
+    foreground: bool,
+    background: Option<BackgroundSendsFfi>,
+) -> Result<Option<Arc<LiveSyncCore>>, String> {
+    let core = live_session_core()?;
+    if let (Some(core), Some(epoch)) = (&core, sends_token(foreground, background)) {
+        core.leave_front(epoch);
+    }
+    Ok(core)
+}
+
 /// The active live-sync engine. `RwLock<Option<Arc<…>>>` (not `OnceLock`) so
 /// logout can reset it to `None`; every access uses `.map_err(...)` and NEVER
 /// `.unwrap()`, so a poisoned lock surfaces as an `Err`, never a panic across
@@ -12641,6 +12686,13 @@ impl LiveSyncFfi {
     /// may have left. The caller claims once this has returned
     /// ([`Self::claim_foreground`]), from a fresh read of the lifecycle.
     ///
+    /// `foreground` and `background` are
+    /// [`RelayManagerFfi::resume_driven`]'s, and say only what the finishing
+    /// may send again until that claim or a burst's open: in front of the
+    /// user, whatever is due, until background sends end
+    /// ([`RelayManagerFfi::end_background_sends`]); elsewhere, only while
+    /// `background` permits it and its token stands.
+    ///
     /// # Errors
     ///
     /// Returns an error if a group spec is malformed, the lock is poisoned, or a
@@ -12649,8 +12701,14 @@ impl LiveSyncFfi {
         &self,
         groups: Vec<FfiGroupSpec>,
         inbox_relays: Vec<String>,
+        foreground: bool,
+        background: Option<BackgroundSendsFfi>,
     ) -> Result<(), String> {
-        self.start_session_as(groups, inbox_relays, None).await
+        // Read at the call: the app may leave, and sends end, before the
+        // session is there to be told.
+        let token = sends_token(foreground, background).unwrap_or_else(|| sends_latch().epoch());
+        self.start_session_as(groups, inbox_relays, token, None)
+            .await
     }
 
     /// [`Self::start_session`] for a background wake that finds no session
@@ -12658,8 +12716,9 @@ impl LiveSyncFfi {
     /// subscribed, making no commit — and the caller waits out its backlog
     /// and pauses it as it does any burst
     /// (`LiveSyncCore::start_into_burst`). `budget_ms` is the OS budget the
-    /// caller measured for the burst, from now
-    /// ([`Self::open_background_burst_within`]).
+    /// caller measured for the burst, from now, and `sends_permitted` and
+    /// `sends_epoch` are as at [`Self::open_background_burst_within`]; the
+    /// start itself begins no change, and not permitted it sends nothing.
     ///
     /// # Errors
     ///
@@ -12669,16 +12728,25 @@ impl LiveSyncFfi {
         groups: Vec<FfiGroupSpec>,
         inbox_relays: Vec<String>,
         budget_ms: u64,
+        sends_permitted: bool,
+        sends_epoch: u64,
     ) -> Result<(), String> {
-        self.start_session_as(groups, inbox_relays, Some(budget_ms))
+        let token = if sends_permitted {
+            sends_epoch
+        } else {
+            NO_SENDS
+        };
+        self.start_session_as(groups, inbox_relays, token, Some(budget_ms))
             .await
     }
 
-    /// `burst_budget_ms` is `Some` for a start into a burst.
+    /// Every hold of the session is held to `token` until it is claimed for
+    /// or opens a burst. `burst_budget_ms` is `Some` for a start into a burst.
     async fn start_session_as(
         &self,
         groups: Vec<FfiGroupSpec>,
         inbox_relays: Vec<String>,
+        token: u64,
         burst_budget_ms: Option<u64>,
     ) -> Result<(), String> {
         // Validate + map specs BEFORE reserving the session slot.
@@ -12692,6 +12760,7 @@ impl LiveSyncFfi {
         }
 
         let core = Arc::new(LiveSyncCore::new_local(Arc::clone(&self.circle)));
+        core.leave_front(token);
 
         // Install this handle's session as the single live engine, REPLACING
         // any existing one. The previous "if guard.is_some() { return Ok(()) }"
@@ -12801,7 +12870,7 @@ impl LiveSyncFfi {
     /// tick's whole-session repair. It always carries the inbox REQ, so an
     /// app that is simply open can always receive an invitation.
     ///
-    /// A background burst must use [`Self::open_background_burst`] instead —
+    /// A background burst must use [`Self::open_background_burst_within`] instead —
     /// the two are separate in the core precisely because only the burst may
     /// consume a position in the inbox fold, and Rust cannot tell the callers
     /// apart through one entry point.
@@ -12894,28 +12963,10 @@ impl LiveSyncFfi {
     /// the fold permanently un-applied — every burst would re-request the
     /// bounded inbox window, which is the metadata cost the fold exists to cut.
     ///
-    /// A burst makes no commit. What it receives is applied without staging
-    /// anything, and what is stored is driven only as far as finishing it: a
-    /// commit sent before goes again to a relay that is due, and one a relay
-    /// has acknowledged is confirmed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is no active session, the lock is poisoned, or
-    /// a re-subscription fails.
-    pub async fn open_background_burst(&self) -> Result<(), String> {
-        let Some(core) = live_session_core()? else {
-            return Err("no active live-sync session".to_string());
-        };
-        core.open_background_burst()
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// [`Self::open_background_burst`] for a caller that measured the OS
-    /// budget the burst has, `budget_ms` from now: no drive of the burst
-    /// begins a relay call it would not have the room to finish, so the OS
-    /// ending the process never leaves one stored as possibly exposed.
+    /// The caller measured the OS budget the burst has, `budget_ms` from now:
+    /// no drive of the burst begins a relay call it would not have the room to
+    /// finish, so the OS ending the process never leaves one stored as
+    /// possibly exposed.
     ///
     /// `sends_permitted` is whether Haven is allowed to restart sharing on its
     /// own, read after `sends_epoch`
@@ -12927,8 +12978,8 @@ impl LiveSyncFfi {
     ///
     /// # Errors
     ///
-    /// As [`Self::open_background_burst`], except that no session — none
-    /// installed, or one that has stopped — is the typed
+    /// Returns an error if the lock is poisoned or a re-subscription fails. No
+    /// session — none installed, or one that has stopped — is the typed
     /// [`BurstOpenFfi::NoSession`].
     pub async fn open_background_burst_within(
         &self,
@@ -12979,7 +13030,7 @@ impl LiveSyncFfi {
     /// Call it from a `finally`, and only after [`Self::settle_before_pause`] —
     /// the pause itself waits for the in-flight publish gauge, but settling
     /// first is what gives a commit the socket time its convergence traffic
-    /// needs (Security Rule 13).
+    /// needs (Security Rule 13). `foreground` and `background` are as there.
     ///
     /// # Errors
     ///
@@ -12991,8 +13042,12 @@ impl LiveSyncFfi {
     /// [`Self::is_running`] is `!shutdown && !wedged`, and it answers `false`
     /// for an absent slot, an unreadable one and a shutting-down core alike.
     /// Past that pre-flight check the pause is best-effort and reports `Ok`.
-    pub async fn pause_subscriptions(&self) -> Result<(), String> {
-        let Some(core) = live_session_core()? else {
+    pub async fn pause_subscriptions(
+        &self,
+        foreground: bool,
+        background: Option<BackgroundSendsFfi>,
+    ) -> Result<(), String> {
+        let Some(core) = session_to_pause(foreground, background)? else {
             return Err("no active live-sync session".to_string());
         };
         core.pause_subscriptions().await.map_err(|e| e.to_string())
@@ -13026,11 +13081,22 @@ impl LiveSyncFfi {
     /// committed inside it — the common case costs nothing. The core call is
     /// infallible; the `Result` is the session gate.
     ///
+    /// `foreground` and `background` are
+    /// [`RelayManagerFfi::resume_driven`]'s, `background` read for this call.
+    /// Away from the foreground the session stops working as the
+    /// foreground's at the call, before it waits for anything, and from there
+    /// sends again only what a relay was already sent, only while
+    /// `background` permits it and its token stands.
+    ///
     /// # Errors
     ///
     /// Returns an error if there is no active session or the lock is poisoned.
-    pub async fn settle_before_pause(&self) -> Result<(), String> {
-        let Some(core) = live_session_core()? else {
+    pub async fn settle_before_pause(
+        &self,
+        foreground: bool,
+        background: Option<BackgroundSendsFfi>,
+    ) -> Result<(), String> {
+        let Some(core) = session_to_pause(foreground, background)? else {
             return Err("no active live-sync session".to_string());
         };
         core.settle_before_pause().await;
@@ -15246,7 +15312,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("relay manager");
         let outcome = relays
-            .ingest_driven(&bob, lure.welcome_events[0].event.as_json(), true)
+            .ingest_driven(&bob, lure.welcome_events[0].event.as_json(), true, None)
             .await
             .expect("a refused event is no error");
 
@@ -24131,7 +24197,7 @@ mod driver_real_ffi_tests {
         // A received event, ingested through the driver.
         let bobs_fix = alice_hears_from(&bob, &bob_keys, &created).await;
         let ingested = relays
-            .ingest_driven(&alice, bobs_fix, true)
+            .ingest_driven(&alice, bobs_fix, true, None)
             .await
             .expect("the ingest");
         assert_eq!(ingested.verdict, ReceiveVerdictFfi::Applied);
@@ -24964,7 +25030,7 @@ mod driven_entries_tests {
             "repair",
             told(repaired, |outcome| format!("{:?}", outcome.kind)),
         ));
-        let ingested = relays.ingest_driven(manager, quoted, true).await;
+        let ingested = relays.ingest_driven(manager, quoted, true, None).await;
         answers.push(("ingest", told(ingested, |outcome| format!("{outcome:?}"))));
         let sealed = relays
             .seal_location_driven(
@@ -25014,14 +25080,14 @@ mod driven_entries_tests {
         let held = alice.manager.inner.host().drive().await.expect("a hold");
         for field in ["content", "id", "sig", "pubkey"] {
             let mut ingest: Pending<'_, _> =
-                Box::pin(relays.ingest_driven(&alice.manager, forged(field, &another), true));
+                Box::pin(relays.ingest_driven(&alice.manager, forged(field, &another), true, None));
             assert!(
                 matches!(polled(&mut ingest), Poll::Ready(Err(_))),
                 "an event with another's {field} was not refused at once",
             );
         }
         let mut ingest: Pending<'_, _> =
-            Box::pin(relays.ingest_driven(&alice.manager, genuine.as_json(), true));
+            Box::pin(relays.ingest_driven(&alice.manager, genuine.as_json(), true, None));
         assert!(
             polled(&mut ingest).is_pending(),
             "premise: the hold is taken"
@@ -25115,7 +25181,7 @@ mod driven_entries_tests {
             .expect("signed");
         for foreground in [true, false] {
             let ingested = relays
-                .ingest_driven(&alice.manager, event.as_json(), foreground)
+                .ingest_driven(&alice.manager, event.as_json(), foreground, None)
                 .await
                 .expect("typed");
             assert_eq!(
@@ -26237,42 +26303,269 @@ mod driven_entries_tests {
         }
     }
 
-    /// A session started with no token, after an end, sends again the change a
-    /// relay was already sent and begins nothing: the `KeyPackage` also owed
-    /// waits for the foreground.
+    /// A live-sync handle over `alice`, and its one circle as a start takes it.
+    fn live_of(alice: &Device) -> (super::LiveSyncFfi, Vec<super::FfiGroupSpec>) {
+        let live =
+            super::LiveSyncFfi::new_instance(&alice.manager, alice.keys.public_key().to_hex())
+                .expect("a live-sync handle");
+        let circles = alice.manager.inner.get_visible_circles().expect("read");
+        let groups = circles
+            .iter()
+            .map(|circle| super::FfiGroupSpec {
+                nostr_group_id: circle.circle.nostr_group_id.to_vec(),
+                relays: circle.circle.relays.clone(),
+            })
+            .collect();
+        (live, groups)
+    }
+
+    /// What a caller says of the app and of the background, and when the
+    /// user ends background sends. Each but the last two may send nothing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Word {
+        /// Not in front, and no word for the background.
+        Nothing,
+        /// Haven may not restart sharing; the token was read after the end.
+        NotPermitted,
+        /// Permitted, and ended since the token was read.
+        Ended,
+        /// Permitted, under a token that stands.
+        Permitted,
+        InFront,
+    }
+
+    impl Word {
+        const ALL: [Self; 5] = [
+            Self::Nothing,
+            Self::NotPermitted,
+            Self::Ended,
+            Self::Permitted,
+            Self::InFront,
+        ];
+
+        /// The arguments, read now.
+        fn read(self, relays: &RelayManagerFfi) -> (bool, Option<super::BackgroundSendsFfi>) {
+            let background = super::BackgroundSendsFfi {
+                epoch: relays.background_sends_epoch(),
+                permitted: self != Self::NotPermitted,
+                window_ms: None,
+            };
+            let given = !matches!(self, Self::Nothing | Self::InFront);
+            (self == Self::InFront, given.then_some(background))
+        }
+
+        /// The kinds sent of what [`owing`] leaves: the change a relay was
+        /// already sent, never the `KeyPackage`.
+        fn sends(self) -> &'static [Kind] {
+            match self {
+                Self::Permitted | Self::InFront => &[Kind::Custom(445)],
+                Self::Nothing | Self::NotPermitted | Self::Ended => &[],
+            }
+        }
+    }
+
+    fn sent_kinds(relay: &ScriptedRelay) -> Vec<Kind> {
+        relay.published().iter().map(|event| event.kind).collect()
+    }
+
+    /// Away from the foreground a start sends again the change a relay was
+    /// already sent only while it is permitted to and its token stands; in
+    /// front it does as ever. Whichever it is, it begins nothing: the
+    /// `KeyPackage` also owed waits for the foreground.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_session_started_after_an_end_sends_again_only_what_a_relay_was_sent() {
+    async fn a_start_away_from_the_foreground_sends_only_under_a_token_that_stands() {
         const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let relays = relays().await;
-        let relay = ScriptedRelay::start();
-        let alice = owing(&relay).await;
-        let offered = relay.offers();
-        let circle = alice.manager.inner.get_visible_circles().expect("read");
-        relays.end_background_sends();
+        for into_burst in [false, true] {
+            for word in Word::ALL {
+                // A start into a burst is never the foreground's, and always
+                // says what it may send.
+                if into_burst && matches!(word, Word::Nothing | Word::InFront) {
+                    continue;
+                }
+                let relay = ScriptedRelay::start();
+                let alice = owing(&relay).await;
+                let (live, groups) = live_of(&alice);
+                let (foreground, background) = word.read(&relays);
+                if word == Word::Ended {
+                    relays.end_background_sends();
+                }
 
-        let core = super::LiveSyncCore::new_local(Arc::clone(&alice.manager.inner));
-        core.start(
-            &[super::CoreCircleSpec {
-                group_id_hex: hex::encode(circle[0].circle.nostr_group_id),
-                relays: circle[0].circle.relays.clone(),
-            }],
-            &[],
-        )
-        .await
-        .expect("a running session");
-        let drove = core.processor().for_test().drives_ended(1, BOUND).await;
-        core.pause_subscriptions().await.expect("the pause");
-        let sent = relay.offers() - offered;
-        let kinds: Vec<Kind> = relay.published().iter().map(|event| event.kind).collect();
-        let _ = core.stop().await;
+                let started = match background {
+                    Some(sends) if into_burst => {
+                        live.start_session_into_burst(
+                            groups,
+                            vec![],
+                            60_000,
+                            sends.permitted,
+                            sends.epoch,
+                        )
+                        .await
+                    }
+                    _ => {
+                        live.start_session(groups, vec![], foreground, background)
+                            .await
+                    }
+                };
+                let core = super::live_session_core().expect("read").expect("running");
+                let drove = core.processor().for_test().drives_ended(1, BOUND).await;
+                live.stop_session().await.expect("stopped");
 
-        assert!(drove, "premise: it drives");
-        assert_eq!(sent, 1);
-        assert_eq!(kinds, [Kind::Custom(445)]);
-        let _ = relays.resume_driven(&alice.manager, true, None).await;
-        assert!(relay.offers() > offered + sent, "control: more was owed");
+                assert_eq!(started, Ok(()), "premise");
+                assert!(drove, "premise: it drives");
+                let case = format!("{word:?}, into a burst: {into_burst}");
+                assert_eq!(sent_kinds(&relay), word.sends(), "{case}");
+                let _ = relays.resume_driven(&alice.manager, true, None).await;
+                assert!(
+                    sent_kinds(&relay).len() > word.sends().len(),
+                    "control: more was owed, {case}"
+                );
+            }
+        }
+    }
+
+    /// The settle and the pause that end a foreground, each told the app is
+    /// not in front, send only under a permitted token that stands — whether
+    /// it ended before their holds or none was given — and begin nothing. In
+    /// front, and under a token that stands, they send again what a relay was
+    /// already sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pause_after_the_foreground_sends_only_under_a_token_that_stands() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for settles in [true, false] {
+            for word in Word::ALL {
+                // Settled in front, the session is the foreground's still.
+                if settles && word == Word::InFront {
+                    continue;
+                }
+                let relay = ScriptedRelay::start();
+                let alice = owing(&relay).await;
+                let (live, _) = live_of(&alice);
+                let core = Arc::new(super::LiveSyncCore::new_local(Arc::clone(
+                    &alice.manager.inner,
+                )));
+                let session = core.processor().for_test();
+                session.set_background_burst(false);
+                *super::SESSION.write().expect("session lock") = Some(Arc::clone(&core));
+                let (foreground, background) = word.read(&relays);
+
+                let paused = if settles {
+                    live.settle_before_pause(foreground, background).await
+                } else {
+                    live.pause_subscriptions(foreground, background).await
+                };
+                if word == Word::Ended {
+                    relays.end_background_sends();
+                }
+                // A hold of each: a drive asked for behind the settle, and
+                // the drain's advance in the pause.
+                if settles {
+                    session.drive_due().await;
+                } else {
+                    alice
+                        .manager
+                        .inner
+                        .receive_state()
+                        .owe_advance(&[GroupId::new(alice.group())]);
+                    session.owe_come_back();
+                    session.come_back_if_owed().await;
+                }
+                *super::SESSION.write().expect("session lock") = None;
+                let _ = core.stop().await;
+
+                assert_eq!(paused, Ok(()), "premise");
+                assert_eq!(
+                    sent_kinds(&relay),
+                    word.sends(),
+                    "{word:?}, settles: {settles}"
+                );
+            }
+        }
+    }
+
+    /// A polled ingest and the refetch of refused events, each of an event
+    /// that leaves its circle owing an advance, send only under the same
+    /// word as a start, and begin nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ingest_and_a_refetch_send_only_under_a_token_that_stands() {
+        use haven_core::relay::scripted_relay::Frame;
+        use nostr::prelude::FinalizeEvent as _;
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for refetches in [false, true] {
+            for word in Word::ALL {
+                let relay = ScriptedRelay::start();
+                let alice = owing(&relay).await;
+                let circle = alice.manager.inner.get_visible_circles().expect("read");
+                // An envelope of the right shape no key of the circle opens.
+                let sealed = format!("{}Bw==", "BwcH".repeat(21));
+                let event = nostr::prelude::EventBuilder::new(Kind::Custom(445), sealed)
+                    .tag(nostr::prelude::Tag::custom(
+                        "h",
+                        [hex::encode(circle[0].circle.nostr_group_id)],
+                    ))
+                    .finalize(&Keys::generate())
+                    .expect("signed");
+                let (foreground, background) = word.read(&relays);
+                if word == Word::Ended {
+                    relays.end_background_sends();
+                }
+
+                if refetches {
+                    let asked = event.id;
+                    relay.answer(
+                        move |filter| filter.ids.as_ref().is_some_and(|ids| ids.contains(&asked)),
+                        vec![Frame::Event(event), Frame::Eose],
+                    );
+                    let group = GroupId::new(alice.group());
+                    let state = alice.manager.inner.receive_state();
+                    assert!(state.owe_refetch_for_test(&group, asked), "premise");
+                    relays
+                        .run_refused_refetch(&alice.manager, 60, foreground, background)
+                        .await
+                        .expect("the refetch");
+                } else {
+                    relays
+                        .ingest_driven(&alice.manager, event.as_json(), foreground, background)
+                        .await
+                        .expect("the ingest");
+                }
+
+                assert_eq!(
+                    sent_kinds(&relay),
+                    word.sends(),
+                    "{word:?}, refetches: {refetches}"
+                );
+            }
+        }
+    }
+
+    /// The one word every call that begins no send of its own goes by: none
+    /// in front; else the caller's token while permitted, and the token of no
+    /// end otherwise.
+    #[test]
+    fn a_word_is_a_token_only_while_permitted_and_none_only_in_front() {
+        let background = |permitted| {
+            Some(super::BackgroundSendsFfi {
+                epoch: 7,
+                permitted,
+                window_ms: None,
+            })
+        };
+        for (foreground, given, token) in [
+            (true, None, None),
+            (true, background(false), None),
+            (false, None, Some(super::NO_SENDS)),
+            (false, background(false), Some(super::NO_SENDS)),
+            (false, background(true), Some(7)),
+        ] {
+            assert_eq!(super::sends_token(foreground, given), token);
+        }
     }
 
     /// A drive says a change was newly accepted exactly when a relay
@@ -26352,7 +26645,7 @@ mod driven_entries_tests {
                         .finalize(&Keys::generate())
                         .expect("signed")
                         .as_json();
-                    let ingested = relays.ingest_driven(circle, event, false).await;
+                    let ingested = relays.ingest_driven(circle, event, false, None).await;
                     ingested.map(|outcome| outcome.change_newly_accepted)
                 }
                 "seal" => {

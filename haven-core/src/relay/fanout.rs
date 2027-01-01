@@ -53,7 +53,8 @@ use crate::nostr::mls::types::{
 use crate::nostr::mls::{
     change, event_group_id, fold_effects, groups_owing_advance, groups_owing_service, ingest,
     removal_unmade, send_location_read, ChangeError, ChangeNote, CommitNotes, Drive, Held,
-    LocationHeld, Made, Receive, ReceiveState, RuntimeReads, ScreenedIngest, SealHeld, SessionHost,
+    HoldGate, LocationHeld, Made, Receive, ReceiveState, RuntimeReads, ScreenedIngest, SealHeld,
+    SessionHost,
 };
 use crate::relay::catchup::{cursor_verdict, ReceiveOnlyOutcome};
 use crate::relay::clock_skew::DeviceClockComplaint;
@@ -3079,7 +3080,7 @@ impl Publishing<'_> {
     // ── Polling ──────────────────────────────────────────────────────────────
 
     /// One polled event, for a receive plane that polls, in a hold of its
-    /// own in `mode`: taken in, then each circle it leaves owing an advance
+    /// own through `gate`: taken in, then each circle it leaves owing an advance
     /// advanced once, everything folded.
     ///
     /// What the advances leave owing — a convergence pass still collecting,
@@ -3097,10 +3098,10 @@ impl Publishing<'_> {
     /// [`PollOutcome::errored`], and the event is held.
     pub async fn ingest_for_poll(
         &self,
-        mode: DriveMode,
+        gate: impl Into<HoldGate> + Send,
         event: &VerifiedEvent,
     ) -> Result<PollOutcome, CircleError> {
-        let (outcome, _answer) = self.poll_one(mode, event, || ()).await?;
+        let (outcome, _answer) = self.poll_one(gate, event, || ()).await?;
         Ok(outcome)
     }
 
@@ -3113,12 +3114,13 @@ impl Publishing<'_> {
     /// As [`Self::ingest_for_poll`].
     pub(crate) async fn poll_one(
         &self,
-        mode: DriveMode,
+        gate: impl Into<HoldGate> + Send,
         event: &VerifiedEvent,
         taken_in: impl FnOnce() + Send,
     ) -> Result<(PollOutcome, Option<ScreenedIngest>), CircleError> {
+        let gate = gate.into();
         let mut pass = Pass::default();
-        let (mut rx, owed) = plane_hold(self.host, self.state, mode)
+        let (mut rx, owed) = plane_hold(self.host, self.state, gate)
             .await
             .map_err(|Held| CircleError::EngineHeld)?;
         pass.replayed
@@ -3130,7 +3132,7 @@ impl Publishing<'_> {
             errored: pass.errored,
             clock_rejected: clock,
         };
-        let observe = mode == DriveMode::Full;
+        let observe = gate.is_full();
         let screened = ingest(
             &mut rx,
             self.host,

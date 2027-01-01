@@ -797,8 +797,12 @@ pub struct EngineProcessor {
     /// ([`Self::set_burst_end`]); `None` outside a burst and for one whose
     /// opener gave no budget.
     burst_end: Mutex<Option<BurstEnd>>,
-    /// The token the last open's caller read ([`Self::set_burst_token`]);
-    /// `None` when it was given none.
+    /// The token every hold outside the foreground is held to, as the last
+    /// burst's opener ([`Self::set_burst_token`]) or the caller that said the
+    /// app is not in front ([`Self::leave_front`]) read it; `None` while the
+    /// app is in front, and for a burst opened with none. Held across each
+    /// write of the foreground lifecycle, so an entry asked before the app
+    /// left never lands after it.
     burst_token: Mutex<Option<u64>>,
     /// How long after the last drive there is next something to do for a
     /// stored record, as that drive reported it. Relative, and never logged.
@@ -1762,7 +1766,7 @@ impl EngineProcessor {
     }
 
     /// The gate of a hold that makes no commit: cut by the latch once it has
-    /// moved past the token the burst was opened with, when it was given one.
+    /// moved past the token the session is held to, when it is held to one.
     fn finishing(&self) -> HoldGate {
         self.burst_token
             .lock()
@@ -2479,6 +2483,45 @@ impl EngineProcessor {
             .unwrap_or_else(PoisonError::into_inner) = token;
     }
 
+    /// The token the session is held to.
+    pub(super) fn burst_token(&self) -> Option<u64> {
+        *self
+            .burst_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the session to `epoch`, for a caller that says the app is not
+    /// in front: from here no hold begins as the foreground's, and none sends
+    /// once the latch has moved past `epoch`. Waits for nothing, so a hold
+    /// already under way ends as it began.
+    // The lifecycle moves under the token's lock.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(super) fn leave_front(&self, epoch: u64) {
+        let mut token = self
+            .burst_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *token = Some(epoch);
+        self.lifecycle.end_foreground();
+    }
+
+    /// Puts the session in the foreground for an open, and answers whether it
+    /// did: not when the app has left since the open was asked.
+    // The lifecycle moves under the token's lock.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(super) fn enter_foreground(&self) -> bool {
+        let token = self
+            .burst_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let in_front = token.is_none();
+        if in_front {
+            self.set_background_burst(false);
+        }
+        in_front
+    }
+
     /// Records that the session has been started, and that nobody has yet
     /// claimed the foreground for it ([`Lifecycle::Launched`]).
     pub(super) fn note_launched(&self) {
@@ -2495,10 +2538,15 @@ impl EngineProcessor {
 
     /// Puts a session that had only been started in the foreground, and
     /// answers whether it did. For a caller that holds a foreground claim
-    /// ([`super::Claim::Foreground`]) and for no other. A background
-    /// lifecycle is ended by its own next open and by nothing else.
+    /// ([`super::Claim::Foreground`]) and for no other, and not when the app
+    /// has left since the claim was made. A background lifecycle is ended by
+    /// its own next open and by nothing else.
     pub(super) fn prove_foreground(&self) -> bool {
-        self.lifecycle.prove_foreground()
+        let token = self
+            .burst_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        token.is_none() && self.lifecycle.prove_foreground()
     }
 
     /// Records that the session is paused or being stopped: the foreground
