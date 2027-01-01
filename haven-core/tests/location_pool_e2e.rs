@@ -64,6 +64,13 @@ fn add(device: &CircleMember, relay: &str, category: RelayType) {
         .expect("the relay is stored");
 }
 
+/// How many MLS groups `device` holds, whether or not a circle names them.
+fn group_count(device: &CircleMember) -> usize {
+    device
+        .host()
+        .read_groups(|groups| groups.live_group_ids().len())
+}
+
 /// A device seeded as a new install is: inbox relays from the inbox seed,
 /// key-package relays from the account seed, profile relays from the profile pool.
 fn seeded() -> CircleMember {
@@ -171,10 +178,7 @@ async fn create_never_picks_a_relay_the_account_uses_for_its_identity() {
 
     add(&device, &pool[7], RelayType::Profile);
     let circles = device.circle.get_circles().expect("the circles").len();
-    let groups = device
-        .host()
-        .read_groups(|groups| groups.live_group_ids())
-        .len();
+    let groups = group_count(&device);
     let ledger = device
         .circle
         .list_contaminated_relays()
@@ -189,10 +193,7 @@ async fn create_never_picks_a_relay_the_account_uses_for_its_identity() {
         "a refused create stored a circle",
     );
     assert_eq!(
-        device
-            .host()
-            .read_groups(|groups| groups.live_group_ids())
-            .len(),
+        group_count(&device),
         groups,
         "a refused create made an MLS group",
     );
@@ -293,10 +294,7 @@ async fn create_is_refused_when_the_accounts_own_lists_cover_the_whole_pool() {
         .expect_err("no pool relay is left");
     assert!(matches!(refused, CircleError::NoLocationRelay));
     assert!(device.circle.get_circles().expect("the circles").is_empty());
-    assert!(device
-        .host()
-        .read_groups(|groups| groups.live_group_ids())
-        .is_empty());
+    assert_eq!(group_count(&device), 0);
     assert_eq!(
         device
             .circle
