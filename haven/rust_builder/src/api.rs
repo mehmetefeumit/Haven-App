@@ -12967,7 +12967,12 @@ impl LiveSyncFfi {
     ///
     /// An asynchronous entry is heard when its task first runs, not when Dart
     /// calls it: one asked just before this call may be heard after it, and is
-    /// then taken as the app's return.
+    /// then taken as the app's return. Until the pause's next call the session
+    /// may then make a foreground's first sends: a queued change, an eviction
+    /// or a self-update, a Welcome, a `KeyPackage`. Never a location: a session
+    /// sends none. A location's seal is a call of its own, which this one does
+    /// not reach: what stops one asked in front is an end of background sends
+    /// ([`RelayManagerFfi::end_background_sends`]).
     ///
     /// It cannot hold up the thread that calls it: it takes the lock of the
     /// session slot and the one of this state, each held anywhere only to read
@@ -26621,6 +26626,37 @@ mod driven_entries_tests {
         assert_eq!(glanced, []);
         assert_eq!(reopened, Ok(super::BurstOpenFfi::Opened), "premise");
         assert_eq!(sent_kinds(&relay), [Kind::Custom(445)]);
+    }
+
+    /// A claim made during a burst is not the foreground's entry, and leaves
+    /// the burst its own token: once that one is ended the burst sends nothing,
+    /// though nobody says the app has left again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_during_a_burst_never_revives_its_ended_sends() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let relays = relays().await;
+        for ended in [false, true] {
+            let relay = ScriptedRelay::start();
+            let alice = owing(&relay).await;
+            let (live, _) = live_of(&alice);
+            let core = installed_in_front(&alice);
+            let epoch = relays.background_sends_epoch();
+            let opened = live
+                .open_background_burst_within(60_000, false, epoch)
+                .await;
+            if ended {
+                relays.end_background_sends();
+            }
+            let claimed = live.claim_foreground(true).await;
+            core.processor().for_test().drive_due().await;
+            uninstalled(&core).await;
+
+            assert_eq!(opened, Ok(super::BurstOpenFfi::Opened), "premise");
+            assert_eq!(claimed, Ok(()), "premise");
+            let word = if ended { Word::Ended } else { Word::Permitted };
+            assert_eq!(sent_kinds(&relay), word.sends(), "ended: {ended}");
+        }
     }
 
     /// A burst whose sends were ended, by the end of its window, is not

@@ -2663,6 +2663,7 @@ impl LiveSyncCore {
             return Err(LiveSyncError::NotForeground);
         };
         let lifecycle = self.lifecycle.lock().await;
+        self.still_asked(kind)?;
         log::info!("[live_sync] the network changed: re-dialling every live socket");
         if !self.paused.load(Ordering::Acquire) {
             self.pause_locked(&lifecycle).await?;
@@ -2823,6 +2824,7 @@ impl LiveSyncCore {
         ends: Option<BurstEnd>,
         sends: Option<BackgroundSends>,
     ) -> LiveSyncResult<()> {
+        self.still_asked(kind)?;
         // Close the window BEFORE anything that can fail. Everything below —
         // the shutdown checks, and `register_and_subscribe`'s short-circuit on
         // the first bucket no relay accepted — returns `Err` with REQs of the
@@ -3008,6 +3010,18 @@ impl LiveSyncCore {
             self.processor.request_drive();
         }
         Ok(())
+    }
+
+    /// Refuses a foreground open the app has left since it was asked, before it
+    /// touches the session: the app may be back by now, and what its return
+    /// entered, or the burst that runs, is not this open's to pause.
+    fn still_asked(&self, kind: BurstKind) -> LiveSyncResult<()> {
+        match kind {
+            BurstKind::Foreground { heard } if self.processor.departures() != heard => {
+                Err(LiveSyncError::NotForeground)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether an open of `kind` issues the inbox REQ: every foreground one;
@@ -10202,8 +10216,7 @@ mod tests {
         core.leave_front(0);
         drop(held);
         assert!(matches!(opened.await, Err(LiveSyncError::NotForeground)));
-        assert_eq!(core.processor.lifecycle(), Lifecycle::Background);
-        assert!(core.paused.load(Ordering::Acquire));
+        assert_eq!(core.processor.lifecycle(), Lifecycle::Launched);
 
         core.resume_after_background(Claim::Foreground)
             .await
@@ -10239,7 +10252,7 @@ mod tests {
             let served = core.processor.lifecycle();
             if left_again {
                 assert!(matches!(back, Err(LiveSyncError::NotForeground)));
-                assert_eq!((served, paused), (Lifecycle::Background, true));
+                assert_eq!((served, paused), (Lifecycle::Burst, false), "the burst's");
             } else {
                 assert!(back.is_ok(), "nobody left");
                 assert_eq!((served, paused), (Lifecycle::Foreground, false));
@@ -10249,6 +10262,44 @@ mod tests {
                     "a foreground holds no token"
                 );
             }
+        }
+    }
+
+    /// A health tick and a re-dial asked before the app left, which act only
+    /// once it is back, do nothing to the session its return entered: neither
+    /// pauses it.
+    #[tokio::test]
+    async fn an_entry_that_acts_after_the_app_left_and_came_back_does_not_pause_it() {
+        use super::super::Lifecycle;
+        use futures::FutureExt as _;
+        for ticks in [true, false] {
+            let (core, _dir) = build_core();
+            let _held_up = lose_a_req(&core).await;
+            let held = core.lifecycle.lock().await;
+            let mut stale = std::pin::pin!(async {
+                if ticks {
+                    let tick = core.maintain_subscription_health(Claim::Foreground);
+                    tick.await.map(drop)
+                } else {
+                    core.reconnect_after_network_change(Claim::Foreground).await
+                }
+            });
+            assert!(stale.as_mut().now_or_never().is_none(), "premise: waits");
+            core.leave_front(u64::MAX);
+            let mut back = std::pin::pin!(core.claim_foreground(Claim::Foreground));
+            assert!(back.as_mut().now_or_never().is_none(), "premise: waits");
+            drop(held);
+
+            let (stale, ()) = futures::join!(stale, back);
+            assert!(matches!(stale, Err(LiveSyncError::NotForeground)));
+            assert_eq!(
+                (
+                    core.processor.lifecycle(),
+                    core.paused.load(Ordering::Acquire)
+                ),
+                (Lifecycle::Foreground, false),
+                "a tick: {ticks}",
+            );
         }
     }
 
