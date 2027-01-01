@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -108,9 +109,12 @@ void main() {
     late _Pool pool;
     setUp(() => pool = _Pool());
 
-    Future<void> drive() => markingRelayService(
-      openPool: () async => pool,
-    ).resume(circle: _Manager(), foreground: false, background: null);
+    Future<void> drive() =>
+        markingRelayService(openPool: () async => pool).resume(
+          circle: _Manager(),
+          inFront: neverInFront,
+          background: unreadBackgroundSends,
+        );
 
     test('leaves the bare mark when a relay took a change, and only '
         'then', () async {
@@ -135,8 +139,8 @@ void main() {
       await markingRelayService(openPool: () async => pool).resumeLeave(
         circle: _Manager(),
         mlsGroupId: const [1],
-        foreground: false,
-        background: null,
+        inFront: neverInFront,
+        background: unreadBackgroundSends,
       );
       await pumpEventQueue();
       expect(store, {stored: true});
@@ -176,25 +180,32 @@ void main() {
   });
 
   test('both background isolates that can finish a change build that '
-      'service, and no other place builds a plain one unseen', () {
-    final plain = RegExp(r'(?<!\w)NostrRelayService\(\)');
+      'service, and every other place that builds one is named', () {
+    // Any construction or tear-off: one handed `onClockRejected: null` leaves
+    // no mark either.
+    final built = RegExp(r'(?<!\w)NostrRelayService(\(|\.)');
     final marking = RegExp(r'(?<!\w)markingRelayService\(\)');
     final found = <String, (int, int)>{};
     for (final file in Directory(
       'lib',
     ).listSync(recursive: true).whereType<File>()) {
       if (!file.path.endsWith('.dart')) continue;
+      if (file.path == 'lib/src/services/nostr_relay_service.dart') continue;
       final code = file.readAsLinesSync().where(
         (line) => !line.trimLeft().startsWith('//'),
       );
       final source = code.join('\n');
       final counts = (
-        plain.allMatches(source).length,
+        built.allMatches(source).length,
         marking.allMatches(source).length,
       );
       if (counts != (0, 0)) found[file.path] = counts;
     }
     expect(found, {
+      // The app's own, whose clock detector hears it directly.
+      'lib/src/providers/service_providers.dart': (1, 0),
+      // The marking one itself: what it does is proved above.
+      'lib/src/services/change_taken_mark.dart': (1, 0),
       // Only wipes a store at launch.
       'lib/main.dart': (1, 0),
       'lib/src/services/background_catchup_worker.dart': (0, 1),
