@@ -12,6 +12,7 @@ mod helpers;
 
 use std::time::Duration;
 
+use cgka_traits::maintenance::WallClock as _;
 use haven_core::circle::{CircleConfig, MemberKeyPackage};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
@@ -183,6 +184,34 @@ async fn a_welcome_refused_for_authentication_is_offered_again_only_as_the_same_
         sent[0].pubkey != founder.keys.public_key(),
         "the wrap names the inviter"
     );
+}
+
+/// The offers end 95 hours after the wrap's stamp, Haven's own cut, though
+/// the relay's wait is over and MDK would go on for seven days.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_refused_for_authentication_is_offered_until_95_hours_after_its_stamp() {
+    let (circle, (inbox, front)) = (ScriptedRelay::start(), demanding_auth());
+    let (founder, carol) = (CircleMember::new(), CircleMember::new());
+    let invited = [invited_at(&carol, &[front.url()]).await];
+    let config = CircleConfig::new("Invite").with_relays([circle.url().to_owned()]);
+    founder
+        .circle
+        .create_circle_driven(&invited, &config)
+        .await
+        .expect("the circle is created");
+    let offered = sent_anonymously(&front);
+    assert_eq!(offered.len(), 1, "premise: the relay was asked");
+    assert!(inbox.published().is_empty(), "premise: it refused");
+
+    // NIP-59 dates the stamp up to two days back, so it is counted from.
+    let end = offered[0].created_at.as_secs() + 95 * 3_600;
+    let left = end - founder.clocks.now().0;
+    drive_after(&founder, Duration::from_secs(left - 1_800)).await;
+    assert_eq!(sent_anonymously(&front).len(), 2, "ended too soon");
+    drive_after(&founder, HOUR).await;
+    let sent = sent_anonymously(&front);
+    assert_eq!(sent.len(), 2, "offered past its end");
+    assert!(sent[1] == sent[0], "another wrap was sent");
 }
 
 /// An inbox relay that never asks is never signed in to.

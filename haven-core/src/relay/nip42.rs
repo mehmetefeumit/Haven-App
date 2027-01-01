@@ -1,11 +1,11 @@
 //! The identity key's one relay-facing use: answering a NIP-42 challenge.
 //!
 //! Owner-directed (2026-11-16, narrowed 2026-12-19): Haven authenticates for
-//! its own inbox reads and for nothing else; `auth-required:` is a relay's
-//! final refusal of an event Haven sends. The pool hands a relay's challenge
-//! to the authenticator its client holds and sends back the event that
-//! returns, so the authenticator IS the scope: this one builds the answer
-//! itself — kind 22242, empty content, exactly the `challenge` and `relay`
+//! its own inbox reads and for nothing else; an event Haven sends that a relay
+//! answers `auth-required:` is never sent as the identity. The pool hands a
+//! relay's challenge to the authenticator its client holds and sends back the
+//! event that returns, so the authenticator IS the scope: this one builds the
+//! answer itself — kind 22242, empty content, exactly the `challenge` and `relay`
 //! tags of `ClientAuthentication` — signs it under the identity key, and
 //! implements none of the signing or encryption traits. A client holding it
 //! cannot be made to sign a profile, a relay list, a gift wrap or a commit,

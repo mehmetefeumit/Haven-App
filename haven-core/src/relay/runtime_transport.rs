@@ -14,7 +14,8 @@
 //! No client is built here and none is given a signer: sends go out on the
 //! publish client this module is handed, which answers no NIP-42 challenge,
 //! and nothing is sent again as the identity: `auth-required:` is that relay's
-//! final refusal (owner-directed 2026-12-19, tracker T-AUTH-TERMINAL; Security
+//! final refusal of a commit, and a Welcome it refuses is offered to it again,
+//! anonymously (owner-directed 2026-12-19, tracker T-AUTH-TERMINAL; Security
 //! Rule 16). Every event is held to `Event::verify()` before it is written
 //! ([`Checked`]).
 //!
