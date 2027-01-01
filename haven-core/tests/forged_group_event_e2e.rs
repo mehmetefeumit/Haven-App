@@ -662,6 +662,16 @@ async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine
             .any(|frame| frame.text.contains("Zm9yZ2Vk")),
         "premise: the forger served its copy"
     );
+    // Only the reconciliation pass asks a relay for the commit by id: the
+    // pager's filter names none.
+    let wanted = commit.id.to_hex();
+    assert!(
+        forger
+            .frames_of(Dir::ToRelay, "REQ")
+            .iter()
+            .any(|frame| frame.text.contains(&wanted)),
+        "premise: the forger was asked for the commit by id"
+    );
     assert_eq!(
         circle.epoch(&circle.bob),
         before + 1,
