@@ -473,7 +473,8 @@ static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
 static LEFT_BEHIND: StdMutex<BTreeSet<Vec<u8>>> = StdMutex::new(BTreeSet::new());
 
 /// Every event `store` has a record of sending: a group message's fanout row,
-/// and a Welcome's delivery record, which names its gift wrap.
+/// and a Welcome's delivery record, which names its gift wrap (tracker
+/// T-SECOND-HANDLE).
 fn recorded_sends(store: &SqliteAccountStorage) -> StorageResult<Vec<MessageId>> {
     let rows = store.list_outbound_fanouts()?;
     let welcomes = store.list_transport_fanouts()?;

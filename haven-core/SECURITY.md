@@ -494,7 +494,7 @@ identity key on a socket that carries a circle's routing id.
 `the_policy_admits_an_answer_only_on_the_identity_client` pin it, and
 `the_publish_client_never_answers_a_nip42_challenge` shows the effect against a
 relay that demands authentication to write. `auth-required:` is therefore a
-refusal, and it is final: nothing is sent again on an authenticated connection
+refusal, and nothing is ever sent again on an authenticated connection
 (owner-directed 2026-12-19; below, "A relay that asks for authentication to
 take a write").
 
@@ -661,8 +661,8 @@ is ever sent on an engine socket (`live_sync_inbox_socket_e2e`).
 Some relays answer an event with `OK false auth-required:`. Haven publishes
 nothing on a connection that answered a NIP-42 challenge (owner-directed
 2026-12-19): such a connection would hand the relay the identity behind a
-group event signed by a one-time key, or behind an invitation. That answer is
-therefore the relay's final refusal of the event:
+group event signed by a one-time key, or behind an invitation. No event is
+therefore ever sent again as the identity. What the answer does:
 
 - **A commit** every relay refuses this way is undone at once. If it was a
   removal the user asked for, the circle's sends are held and the user is
@@ -672,8 +672,10 @@ therefore the relay's final refusal of the event:
   of the circle refuses for authentication. Such a relay is tried again 30
   seconds after its refusal, then at a wait that doubles to an hour; an
   acceptance or any other refusal ends it. The waits are in memory.
-- **A Welcome** is not acknowledged by such a relay and is offered to the
-  invitee's others.
+- **A Welcome** is not acknowledged by such a relay. It is offered to the
+  invitee's others, and is offered to that relay again, anonymously, on MDK's
+  schedule: the same wrap, 30 seconds after the refusal, doubling to an hour,
+  and never once 95 hours have passed since the wrap's `created_at`.
 - **A location** is lost at that relay, as at any that refuses it.
 
 A circle whose every relay refuses this way carries the recovery cause
@@ -681,7 +683,10 @@ A circle whose every relay refuses this way carries the recovery cause
 anonymous client: an address, a time, and an event signed by a key used once.
 The answer is read into a class and logged nowhere.
 
-Proof: `an_auth_required_answer_is_a_final_refusal_and_walls_the_relay`,
+Proof: `a_welcome_refused_for_authentication_is_offered_again_only_as_the_same_anonymous_wrap`,
+`a_welcome_refused_for_authentication_is_offered_until_95_hours_after_its_stamp`
+(`no_identity_resend_e2e.rs`);
+`an_auth_required_answer_is_a_final_refusal_and_walls_the_relay`,
 `a_removal_a_relay_refuses_for_authentication_is_refused_for_good`,
 `an_auth_required_answer_walls_the_relay_until_an_acceptance_or_another_refusal`,
 `an_engine_commit_to_a_walled_route_is_undone_with_no_frame_in_every_mode_until_the_wall_is_due`,
@@ -905,19 +910,20 @@ Proof: `a_location_is_not_sent_when_a_send_could_outlive_its_own_expiration`,
 in the create that founds the circle, and leaves only once that commit is
 applied. It goes to the invitee's kind-10050 relays that pass the foreign-relay
 filter and to nothing else; an invitee who lists none is not invited. It is
-sent as the same stored bytes, no sooner than the relay's wait allows, except
-that for a relay that asks for proof of work it is wrapped anew. That wrap is
-sent in the same call and to every relay still owed after it, and the work is
-bounded: at most three steps in a call (16, 20, then 22 bits), and never more
-than 22 bits. An invite counts as delivered at the first acknowledgement; the
-invitee's other inbox relays are still offered it for a day after it was
-recorded. A relay that acknowledged it is not sent it again. It is never sent
+sent as the same stored bytes, no sooner than the relay's wait allows, whatever
+that relay refused it for. Haven mines no proof of work: a relay that demands
+it, like one that demands authentication, is offered the same wrap again,
+anonymously, on MDK's schedule (30 seconds after the refusal, doubling to an
+hour), and only in a hold that may send. An invitee whose every inbox relay
+keeps refusing is not reached: the invitation is shown as not sent yet, and
+told of once when it ends. An invite counts as delivered at the first
+acknowledgement; the invitee's other inbox relays are still offered it for a
+day after it was recorded. A relay that acknowledged it is not sent it again. It is never sent
 once 95 hours have passed since the wrap's `created_at`, an hour inside the
 window a Haven invitee's inbox is read over; NIP-59 dates a wrap up to two days
-back, so a wrap's real life is between about 47 and 95 hours; one made anew for
-proof of work counts from its own `created_at`, and MDK ends the Welcome itself
-after seven days, or at its KeyPackage's end if sooner. It is not sent once
-the invitee is off the roster, and a Welcome of a circle no row names is
+back, so a wrap's real life is between about 47 and 95 hours. MDK ends the
+Welcome itself after seven days, or at its KeyPackage's end if sooner. It is not
+sent once the invitee is off the roster, and a Welcome of a circle no row names is
 withdrawn and never sent. An invitation no relay ever took is told of, once,
 when it ends. No Welcome is refused for its size here; a relay may refuse one.
 
@@ -937,10 +943,13 @@ Proof: `a_welcome_is_not_sent_once_95_hours_have_passed_since_its_wrap_was_made`
 `welcome_delivery_drops_an_inbox_relay_haven_may_not_dial`,
 `an_invitation_no_relay_took_is_told_once_when_it_is_no_longer_sent`,
 `an_invitation_reaches_the_inbox_relay_that_missed_it_after_a_restart`
-(`circle/manager.rs`). The proof of work is MDK's:
-`welcome_pow_reactive_retry_climbs_ladder_when_relay_omits_difficulty`,
-`welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap`
-(`marmot-session/tests/session/runtime/welcome_delivery_record.rs`).
+(`circle/manager.rs`). That none is mined:
+`only_a_welcomes_demand_for_proof_of_work_is_kept_from_the_runtime`
+(`relay/runtime_transport.rs`);
+`a_welcome_a_relay_wants_proof_of_work_for_is_offered_unchanged_once_a_pass`,
+`a_welcome_one_relay_took_reaches_no_other_as_a_second_wrap`,
+`a_stop_during_a_demand_for_proof_of_work_finds_nothing_being_mined`
+(`relay/fanout.rs`).
 
 **9. Size.** A commit above 128 KiB that was never sent to a relay is undone
 before any relay is dialled, and the user is told the circle cannot take the

@@ -2394,7 +2394,7 @@
     {
       "id": "INV-R-A-CHANGE-LEAVES-ONLY-FROM-ITS-STORED-RECORD",
       "title": "A commit, a proposal, a Welcome or a location leaves the device only from its stored record",
-      "statement": "Every commit, proposal, Welcome and location is recorded in the store before any byte of it can leave the device, and only Haven's transport under MDK's runtime sends one, from that record. Every other way out refuses it: each entry of the relay layer that publishes an event handed to it refuses a commit, a proposal or a location that has a record, before any relay is dialled, and the bridge's plain publish refuses every kind 445 and every kind 1059, which is what stands for a Welcome. What could not be recorded is not sent. A Welcome a relay refuses for want of proof of work is wrapped anew and sent in the same call; that wrap is kept on the Welcome's record afterwards. A commit whose process died between its staging and its record reached no relay: at the next open its circle is told the change was not made or, for a removal, its locations are held until the removal is asked for again or let go. Sending one of the four by any other way, or before its record is written, falsifies this; the new wrap of a Welcome already on record is the one exception.",
+      "statement": "Every commit, proposal, Welcome and location is recorded in the store before any byte of it can leave the device, and only Haven's transport under MDK's runtime sends one, from that record. Every other way out refuses it: each entry of the relay layer that publishes an event handed to it refuses a commit, a proposal, a location or a Welcome that has a record, before any relay is dialled, and the bridge's plain publish refuses every kind 445 and every kind 1059. What could not be recorded is not sent. A Welcome a relay refuses for want of proof of work is not wrapped anew: the recorded wrap is offered to that relay again at the pace of any refusal. A commit whose process died between its staging and its record reached no relay: at the next open its circle is told the change was not made or, for a removal, its locations are held until the removal is asked for again or let go. Sending one of the four by any other way, or before its record is written, falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -2411,7 +2411,7 @@
         {
           "kind": 1059,
           "token": "out_of_tree:transport-nostr-peeler",
-          "note": "A gift-wrapped Welcome, sent from its record, or wrapped anew from it for a relay that asks for proof of work."
+          "note": "A gift-wrapped Welcome, sent from its record."
         }
       ],
       "symbols": [
@@ -2429,6 +2429,18 @@
         }
       ],
       "tests": [
+        {
+          "file": "haven-core/src/nostr/mls/host.rs",
+          "name": "a_recorded_welcome_is_refused_to_every_other_sender_while_its_record_stands"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/host.rs",
+          "name": "a_store_that_cannot_read_its_welcomes_owns_every_gift_wrap_until_it_can"
+        },
+        {
+          "file": "haven-core/src/relay/fanout.rs",
+          "name": "a_welcome_a_relay_wants_proof_of_work_for_is_offered_unchanged_once_a_pass"
+        },
         {
           "file": "haven-core/tests/security_rule_gates.rs",
           "name": "a_fanout_is_the_only_way_a_commit_leaves_the_device"
@@ -2475,7 +2487,7 @@
         }
       ],
       "guards": [],
-      "residual": "The relay layer knows a recorded event from the stores of this process's open sessions and from the records a session of this process left when it ended: a process that opened no session cannot tell one by its id, and there the bridge's refusal by kind is what stands. That the stage and the record are two steps of MDK's, with a kill possible between them, is tracker T-KILL-WINDOW. That a Welcome is wrapped anew for a relay that asks for proof of work is read from MDK's source and not yet pinned by a Haven test."
+      "residual": "The relay layer knows a recorded event from the stores of this process's open sessions and from the records a session of this process left when it ended: a process that opened no session cannot tell one by its id, and there the bridge's refusal by kind is what stands. That the stage and the record are two steps of MDK's, with a kill possible between them, is tracker T-KILL-WINDOW."
     },
     {
       "id": "INV-E-JOINER-GETS-NO-HISTORY",
@@ -2894,7 +2906,7 @@
     {
       "id": "INV-W-WELCOME-UNSIGNED-GIFTWRAPPED",
       "title": "Invitations travel as unsigned rumors inside gift wraps with fresh authors",
-      "statement": "The kind-444 Welcome rumor carries no signature (so a recipient cannot republish it as the inviter), it is delivered inside a NIP-59 kind-1059 gift wrap authored by a freshly generated key, and neither the wrap nor its tags leak the MLS group ID, the circle name or the roster; signing the rumor, reusing a wrap author, or adding any tag other than p (and, on a wrap made anew for a relay that asks for proof of work, the NIP-13 nonce) falsifies this.",
+      "statement": "The kind-444 Welcome rumor carries no signature (so a recipient cannot republish it as the inviter), it is delivered inside a NIP-59 kind-1059 gift wrap authored by a freshly generated key, and neither the wrap nor its tags leak the MLS group ID, the circle name or the roster; signing the rumor, reusing a wrap author, or adding any tag other than p falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [
         "relaySettingsInboxInfoKeeps"
@@ -2910,7 +2922,7 @@
         {
           "kind": 1059,
           "token": "out_of_tree:transport-nostr-peeler",
-          "note": "MDK's peeler builds the wrap with the p tag (recipient) alone; one mined for a relay that asks for proof of work also has a NIP-13 nonce tag."
+          "note": "MDK's peeler builds the wrap with the p tag (recipient) alone; Haven has none mined, so none has a NIP-13 nonce tag."
         },
         {
           "kind": 13,
@@ -2950,6 +2962,10 @@
       ],
       "tests": [
         {
+          "file": "haven-core/src/relay/runtime_transport.rs",
+          "name": "only_a_welcomes_demand_for_proof_of_work_is_kept_from_the_runtime"
+        },
+        {
           "file": "haven-core/tests/mls_e2e_security_tests.rs",
           "name": "rm1_welcome_rumor_is_unsigned_kind_444"
         },
@@ -2972,8 +2988,7 @@
       ],
       "guards": [
         "tooling/e2e/ci/check-wire-journal.sh#workflow=e2e-android.yml"
-      ],
-      "residual": "That a Welcome is wrapped anew for a relay that asks for proof of work is read from MDK's source and not yet pinned by a Haven test: such a wrap has a freshly generated author and the p and nonce tags."
+      ]
     },
     {
       "id": "INV-U-CIRCLE-EXPIRY-SHOWN-IS-EXPIRY-SENT",
@@ -4189,7 +4204,7 @@
     {
       "id": "INV-R-COMMIT-RETRY-RATE-BOUNDED",
       "title": "A relay that does not take a stored event is called on one bounded schedule",
-      "statement": "A relay Haven still owes a recorded commit, proposal or Welcome is called on one wait per relay, across every record: 5 seconds after each of the first three calls that could not reach it, then 30 seconds doubling; 30 seconds doubling after no answer or a refusal; a minute doubling, plus up to a quarter, a share fixed by the event's id, after `rate-limited:`; an hour at most. An acknowledgement ends the wait, and the first send of a new event waits for nothing, a Welcome wrapped anew for a relay that asks for proof of work included. The waits are in memory, so a restart asks once more at once. When every relay of the pool was lost and the network is back, every relay a stored event is still owed to and may still take is made due at once, in the foreground or a burst only and at most once a minute. A live session in the foreground or a burst, and in no other state, wakes itself when a relay is next due for a change or an invitation, never sooner than five seconds and however old the change is; each such call shows that relay the device's address. A commit of the engine's own that every relay refused is made again only after a wait of its own (INV-R-REFUSED-CHANGES-ARE-PACED-AND-A-PRESS-IS-HONOURED-AT-ONCE). A leave's proposal is not sent again once its circle has left the epoch it was proposed for, or once this device is out of the circle. Sending one then, calling a relay again inside its wait for an event it was already sent, a wait longer than an hour, waking by itself in any other state, or scheduling a call sooner than five seconds falsifies this.",
+      "statement": "A relay Haven still owes a recorded commit, proposal or Welcome is called on one wait per relay, across every record: 5 seconds after each of the first three calls that could not reach it, then 30 seconds doubling; 30 seconds doubling after no answer or a refusal; a minute doubling, plus up to a quarter, a share fixed by the event's id, after `rate-limited:`; an hour at most. An acknowledgement ends the wait, and the first send of a new event waits for nothing. The waits are in memory, so a restart asks once more at once. When every relay of the pool was lost and the network is back, every relay a stored event is still owed to and may still take is made due at once, in the foreground or a burst only and at most once a minute. A live session in the foreground or a burst, and in no other state, wakes itself when a relay is next due for a change or an invitation, never sooner than five seconds and however old the change is; each such call shows that relay the device's address. A commit of the engine's own that every relay refused is made again only after a wait of its own (INV-R-REFUSED-CHANGES-ARE-PACED-AND-A-PRESS-IS-HONOURED-AT-ONCE). A leave's proposal is not sent again once its circle has left the epoch it was proposed for, or once this device is out of the circle. Sending one then, calling a relay again inside its wait for an event it was already sent, a wait longer than an hour, waking by itself in any other state, or scheduling a call sooner than five seconds falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -4622,7 +4637,7 @@
     {
       "id": "INV-R-WELCOME-RESENT-ONLY-TO-ITS-INBOX-AND-BOUNDED",
       "title": "An invitation is sent again only to its invitee's inbox relays, and for a bounded time",
-      "statement": "Every Welcome, an invite's and each a circle is founded with, is recorded before it can be sent: before the invite's commit is sent, or in the create itself. It leaves only once that commit is applied, and goes to the invitee's kind-10050 inbox relays that pass the foreign-relay filter and to nothing else, never their NIP-65 list and never the inviter's own inbox; an invitee who lists none is not invited. It is sent as the same stored bytes, except that for a relay that asks for proof of work it is wrapped anew, and the same bytes go to a relay again no sooner than its wait allows (INV-R-COMMIT-RETRY-RATE-BOUNDED). The invite counts as delivered at the first acknowledgement; the invitee's other inbox relays are still offered it for a day after it was recorded, and a relay that acknowledged it is not sent it again. It is never sent once 95 hours have passed since the wrap's `created_at`, an hour inside the window a Haven invitee's inbox is read over, nor once the invitee is off the roster, nor for a circle this device was removed from or that is over; and a Welcome of a circle no row names is withdrawn and never sent. An invitation no relay ever took is told of, once, when it ends. The bridge's plain publish entry refuses every gift wrap, so no Welcome leaves but from its record. Sending it to any other relay, before its commit is applied, again to a relay that acknowledged it, after its end or after it stopped being wanted falsifies this.",
+      "statement": "Every Welcome, an invite's and each a circle is founded with, is recorded before it can be sent: before the invite's commit is sent, or in the create itself. It leaves only once that commit is applied, and goes to the invitee's kind-10050 inbox relays that pass the foreign-relay filter and to nothing else, never their NIP-65 list and never the inviter's own inbox; an invitee who lists none is not invited. It is sent as the same stored bytes, whatever a relay refused it for, and they go to a relay again no sooner than its wait allows (INV-R-COMMIT-RETRY-RATE-BOUNDED): one that demands proof of work or authentication is offered the same wrap again, anonymously. The invite counts as delivered at the first acknowledgement; the invitee's other inbox relays are still offered it for a day after it was recorded, and a relay that acknowledged it is not sent it again. It is never sent once 95 hours have passed since the wrap's `created_at`, an hour inside the window a Haven invitee's inbox is read over, nor once the invitee is off the roster, nor for a circle this device was removed from or that is over; and a Welcome of a circle no row names is withdrawn and never sent. An invitation no relay ever took is told of, once, when it ends. The bridge's plain publish entry refuses every gift wrap, so no Welcome leaves but from its record. Sending it to any other relay, before its commit is applied, again to a relay that acknowledged it, after its end or after it stopped being wanted, or any wrap but the recorded one, falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -4638,6 +4653,22 @@
         }
       ],
       "tests": [
+        {
+          "file": "haven-core/src/relay/fanout.rs",
+          "name": "a_welcome_a_relay_wants_proof_of_work_for_is_offered_unchanged_once_a_pass"
+        },
+        {
+          "file": "haven-core/src/relay/fanout.rs",
+          "name": "a_welcome_one_relay_took_reaches_no_other_as_a_second_wrap"
+        },
+        {
+          "file": "haven-core/tests/no_identity_resend_e2e.rs",
+          "name": "a_welcome_refused_for_authentication_is_offered_again_only_as_the_same_anonymous_wrap"
+        },
+        {
+          "file": "haven-core/tests/no_identity_resend_e2e.rs",
+          "name": "a_welcome_refused_for_authentication_is_offered_until_95_hours_after_its_stamp"
+        },
         {
           "file": "haven-core/tests/fanout_change_e2e.rs",
           "name": "a_welcome_is_marked_delivered_only_on_an_inbox_relay_ok_for_that_event"
@@ -4720,7 +4751,7 @@
         }
       ],
       "guards": [],
-      "residual": "NIP-59 dates a wrap up to two days back, so what remains of the 95 hours when a Welcome is made is between about 47 and 95. MDK ends a Welcome seven days after it was made, or at the end of the invited KeyPackage's lifetime if that is sooner, whichever wrap carries it; Haven sets no bound of its own at the package's end. An invitation whose only acknowledgement was lost, taken by an invitee whose first message has not arrived yet, is told of as one no relay took. That a Welcome is wrapped anew for a relay that asks for proof of work is read from MDK's source and not yet pinned by a Haven test: the new wrap goes to that relay in the same call, at most three times in one, is what the invitee's other relays are sent from then on, and has a `created_at` of its own, from which its 95 hours count.",
+      "residual": "NIP-59 dates a wrap up to two days back, so what remains of the 95 hours when a Welcome is made is between about 47 and 95. MDK ends a Welcome seven days after it was made, or at the end of the invited KeyPackage's lifetime if that is sooner; Haven sets no bound of its own at the package's end. An invitation whose only acknowledgement was lost, taken by an invitee whose first message has not arrived yet, is told of as one no relay took. An invitee whose every inbox relay keeps refusing is not reached.",
       "doc_anchors": [
         "haven-core/SECURITY.md#circle-changes-and-locations-recorded-by-the-runtime-resolved-on-proof"
       ]

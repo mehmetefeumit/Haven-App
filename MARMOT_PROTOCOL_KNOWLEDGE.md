@@ -1233,16 +1233,15 @@ alone (filtered as any foreign list; no NIP-65 tier, never the sender's own inbo
 none cannot be invited). The peeler only does the crypto. Every Welcome is delivered from MDK's own
 `DurableTransportFanout` record, written before the invite's commit is sent, or before the create
 returns for a founding one, and leaves only once that commit is applied, from a hold that may send.
-The exact stored bytes go to each inbox relay, except that for a relay that asks for proof of work
-the Welcome is wrapped anew (at most three steps in a call, 22 bits at most) and that wrap also goes
-to every relay still owed after it; a relay is asked again no sooner than its wait allows (5 seconds
-after each of the first three calls that could not reach it, then 30 seconds doubling; 30 seconds
+The exact stored bytes go to each inbox relay, whatever a relay refused them for: Haven mines no
+proof of work, and a relay that demands it, or authentication, is offered the same wrap again,
+anonymously (tracker `T-WELCOME-POW`, `T-AUTH-TERMINAL`); a relay is asked again no sooner than its
+wait allows (5 seconds after each of the first three calls that could not reach it, then 30 seconds doubling; 30 seconds
 doubling after no answer or a refusal, a minute doubling after a rate limit; an hour at most); the
 first acknowledgement delivers the invitation, and the invitee's other inbox relays are still
 offered it for a day after it was recorded. A Welcome is never sent once 95 hours have passed since
 the wrap's `created_at`, which NIP-59 dates up to two days back, so a wrap's real life is between about
-47 and 95 hours; one made anew for proof of work counts from its own `created_at`, and MDK ends the
-Welcome itself after seven days, or at its KeyPackage's end if sooner (tracker `T-WELCOME-LIFE`). The app invites and creates only through the driven
+47 and 95 hours; MDK ends the Welcome itself after seven days, or at its KeyPackage's end if sooner (tracker `T-WELCOME-LIFE`). The app invites and creates only through the driven
 entries (`add_members_driven`, `create_circle_driven`), and the plain publish entry refuses every
 kind 1059.
 
