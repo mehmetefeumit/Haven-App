@@ -317,6 +317,8 @@ exist:
   repository, so a citation satisfied only by a self-test fails unless the
   manifest names the enforcing workflow with the `#workflow=` suffix — and one
   with no enforcing run anywhere is not proof of anything and must not be cited.
+  For an Android lane that workflow is the lanes' template, read as `lane.sh
+  render` fills it in for each row: at least one row must run the script.
   No count is written here: it was "four" for as long as it took to add two more.
 * **Native configuration is guard-pinned, not test-pinned.** The Swift and
   Kotlin that carry the background-location and presence promises —
@@ -344,7 +346,7 @@ exist:
   `onEngineCreate` wiring and every `acquire` becomes a swallowed
   `MissingPluginException` — and the answer was a guard pinning that wiring **by
   name**, with fixtures, not a test of the behaviour.) And the only runtime reads of these values anywhere are the
-  simulator/emulator lanes — `e2e-ios-background-publish`'s bounded poll of the
+  simulator/emulator lanes — the `ios-bg-publish-*` lanes' bounded poll of the
   live `manager.desiredAccuracy` from the backgrounded process, and the
   `dumpsys location` / `dumpsys power` samplers in the FGS lane — which observe
   what the OS was handed on a virtual device, and are not rules this gate

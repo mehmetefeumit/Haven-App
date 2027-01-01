@@ -9,12 +9,13 @@ unhealthy emulator/simulator routinely masquerades as a functional failure.**
 
 These are the lanes this guide has failure modes for — the core-flow pair, the
 two that share their harness, and the integration lane. They are **not** the
-full E2E fleet: the scenario lanes (`e2e-ios-background-publish`,
-`e2e-fgs-publish`, `e2e-profile`, `e2e-relay-management`, `e2e-kp-rotation`,
-`e2e-network-reconnect`, the real-GPS and auth-tier lanes, and the `clock-skew`
-row of `tooling/e2e/lanes.json`, which also runs twelve old workflows'
-Android lanes a second time until those go) are inventoried in CLAUDE.md's "CI Pipeline"
-section and each carries its own header, a manifest row's in its runner
+full E2E fleet, which CLAUDE.md's "CI Pipeline" section inventories. Every iOS
+E2E lane is a row of an `ios_batches` entry of `tooling/e2e/lanes.json`, run by
+its batch's job (failure mode 35), and every Android one a
+row of `tooling/e2e/lanes.json`, run as the job `E2E Android Lanes / lane
+(<row id>)` with the same steps for all: `Drive` is the test, `Finish the lane`
+its oracles and the log scan, `Judge the lane` prints the class word. A
+row's own header is in its runner
 (failure mode 28 is the relay-management lane's status target). A
 symptom below is worth reading against any of them; a lane-specific
 oracle is not. One thing is uniform across the whole fleet, these lanes and
@@ -25,27 +26,29 @@ what keeps that true).
 
 | Workflow | What it runs | How | Relay |
 |---|---|---|---|
-| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the step `App egress verdict` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
-| `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
-| `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
-| `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
+| rows `core-poll`, `core-live` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the oracle `app-egress-verdict` in `Finish the lane` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
+| `e2e-ios.yml` (`ios-core`) | in one job on one simulator, with a proven reset between them (failure mode 35): `e2e_combined.dart` on the poll path, `ios_bg_mirror_test.dart`, `e2e_combined.dart` on the live path; each lane's captures — the transcript, both unified-log exports, the relay, proxy and summary logs — are scanned on their own, a core lane's against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `ios-batch.sh`, which drives each lane with `run-ios-sim-scenario.sh` (`flutter test -d <udid>` on a booted simulator), the core ones behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777`, started and stopped per lane; none for the mirror |
+| `e2e-ios.yml` (`ios-location`) | the two location tiers (`b7_ios_auth_tier_test.dart`), then a real CoreLocation fix (`b4_ios_real_gps_test.dart`), in one job on one simulator, in that order (failure mode 35); each lane's captures are scanned on their own (failure mode 13) | `ios-batch.sh`, which drives them with `run-b7-ios-auth-tier.sh` and `run-b4-ios-real-gps.sh` | the host-native relay, started and stopped per lane |
+| `e2e-ios.yml` (`ios-profile`) | `e2e_profile_sharing.dart`, in a job of its own (failure mode 35), a release gate (failure mode 28), built for both simulator architectures | `ios-batch.sh`, which drives it with `run-ios-sim-scenario.sh` | host-native: the circle relay, the three profile relays (`:7778`–`:7780`) and both `local-blossom` servers, started and stopped by the lane |
+| `e2e-ios.yml` (`ios-bgp-when-in-use-live-sync`, `ios-bgp-always-live-sync`, `ios-bgp-when-in-use-poll`) | the three legs of `ios_bg_publish_test.dart`, one job each (failure modes 17 and 35); the system's own lines about the app are kept and scanned as well (`sim-lifecycle.log`) | `ios-batch.sh`, which drives them with `run-ios-bg-publish.sh` | the host-native relay, started and stopped by the lane |
+| row `background-catchup` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
+| `e2e-nightly.yml` | The rows marked `nightly`, every night; by hand, those or the one lane its `filter` names, on any branch: `gh workflow run e2e-nightly.yml --ref <branch> -f filter=core-live` (or `ios-core-live`, any id of `tooling/e2e/lanes.json`) | schedule and `workflow_dispatch` | as the lane |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
 | `soak-nightly.yml` | the same rig at the `nightly` profile on four matrix slots (`Soak Core (nightly, s1)` … `s4`), each with its own seed from `scripts/ci/soak_seed.sh` (the run's `created_at`, never the local clock); the three expected-red arms (C7/C8/C9) are deliberately NOT in the nightly — `verdict.log` keeps a run's first violation only, so they would mask every later defect — and are asserted red by `cargo test` instead, so a red night is a finding. A red night files one issue per key (`docs/SOAK_LANE.md`, "When a night goes red") | cron `23 0 * * 1-6`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
 | `soak-weekly.yml` | the same rig at the `weekly` profile on one slot (`Soak Core (weekly, s1)`), seeded the same way: the only lane running S03's `lost-commit-unnamed` and S17's `full-intake` (each waits out the 684-second delivery-silence window) and the arms held out of the nightly by price or by the owner (S05's `kill-receive-auto-commit`, S25, S27, S28, S29). A red week files one `soak(weekly): <key>` issue per key, as a night does | cron `47 9 * * 0`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
 | `launch-gate-android.yml` | the RELEASE APKs built by `scripts/build_release.sh apk` (R8, AOT, obfuscated) — or, in `release-build.yml`, the tag's exact signed artifacts — cold-launched from the launcher: fresh (with a photo picked through the real Photo Picker and uCrop on the create screen), after a cold relaunch, and installed over the previous non-yanked release and v0.1.13 with their data kept, the first MapShell turning background sharing on and saving a photo through Settings › Identity; `check_apk_loadable.sh` on all three APKs. Only the log-privacy-gated summaries are uploaded, never logcat or a UI dump (failure mode 26) | `run-launch-gate-android.sh` (+ `photo-picker-lib.sh`) under `run-with-deadline.sh` on an api-34 AOSP `default` x86_64 AVD without Google Play services AND an api-35 `google_apis` one (one job each) in airplane mode, behind the host egress guard | none — offline by design: a release build knows only production relays |
 | `launch-gate-ios.yml` | the production `main()` in the Release native configuration (debug Dart: the simulator runs nothing else) on a simulator: fresh, cold relaunch, and installed over the previous release's simulator build; `check_ios_app_loadable.sh` on the app (failure mode 27) | `run-launch-gate-ios.sh` driving a standalone XCUITest bundle (`tooling/e2e/ios-launch-gate`) | none — egress blocked by pf (or a hosts sinkhole) |
-| `e2e-profile.yml` `e2e_profile_android_ui` | `e2e_profile_ui_photo.dart`: the Identity-page photo trip through the REAL Photo Picker and uCrop with background sharing on (cancel, pick, rename, replace, remove, re-add), each edit asserted as one kind-0 on every profile relay, Bob downloading through the Primal mimic's 302; a release gate job (failure mode 28) | `run-photo-ui-scenario.sh`: seeds the gallery, runs the host sidecar beside `run-single-avd-scenario.sh` | strfry containers (circle + three profile relays), the Primal-mimicking `local-blossom` (primary, `:3000` + CDN `:3001`) and the hzrd149 container (fallback, `:3002`) |
-| `e2e-integration.yml` | nine component targets (`smoke_test`, `app_test`, `keyring_test`, …, `onboarding_online_test`), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777`; `onboarding_online_test` also gets five more, `:7778`–`:7782`: three for the profile pool, one each for discovery and location |
+| row `profile-android-ui` | `e2e_profile_ui_photo.dart`: the Identity-page photo trip through the REAL Photo Picker and uCrop with background sharing on (cancel, pick, rename, replace, remove, re-add), each edit asserted as one kind-0 on every profile relay, Bob downloading through the Primal mimic's 302; a release gate job (failure mode 28) | `run-photo-ui-scenario.sh`: seeds the gallery, runs the host sidecar beside `run-single-avd-scenario.sh` | strfry containers (circle + three profile relays), the Primal-mimicking `local-blossom` (primary, `:3000` + CDN `:3001`) and the hzrd149 container (fallback, `:3002`) |
+| row `integration` | nine component targets (`smoke_test`, `app_test`, `keyring_test`, …, `onboarding_online_test`), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777`; `onboarding_online_test` also gets five more, `:7778`–`:7782`: three for the profile pool, one each for discovery and location |
 
-`e2e-android.yml` / `e2e-ios.yml` take a `live_sync` boolean input (default
-**false**) and always pass `--dart-define=HAVEN_LIVE_SYNC=<input>`, so a lane
-forces its receive path rather than inheriting the compiled-in default.
+Every row names `HAVEN_LIVE_SYNC` in its `env`, so a lane forces its receive
+path rather than inheriting the compiled-in default.
 
-`ci.yml` runs **both paths on every commit**: `e2e-android` / `e2e-ios` on the
-poll path (flag-off) and `e2e-android-live-sync` / `e2e-ios-live-sync` on the
-live path (flag-on). All four gate. `e2e-live-sync.yml` is retained only as a
-convenience for re-running the flag-on pair on a branch without the full fleet;
-it calls the same reusable lanes, so it cannot drift from the gate.
+`ci.yml` runs **both paths on every commit**: `core-poll` / `ios-core-poll` on the
+poll path (flag-off) and `core-live` / `ios-core-live` on the live path (flag-on). All four gate. To re-run one
+lane on a branch without the full fleet, start `e2e-nightly.yml` by hand with
+its id as the `filter`: it calls the reusable workflows `ci.yml` calls, so it
+cannot drift from the gate.
 
 Note which way round the two paths sit today: `liveSyncEnabled` defaults to
 **true** (M11 Phase B), so the LIVE path is what production ships. The flag-off
@@ -56,7 +59,7 @@ rollback path, proven for as long as it stays in the tree.
 
 ```bash
 gh run view <run_id>                                   # find the failed job
-gh run download <run_id> -n e2e-android-<run_id> -D /tmp/x   # or e2e-ios-… / e2e-background-catchup-…
+gh run download <run_id> -n lane-<row id>-<attempt> -D /tmp/x   # Android; or e2e-ios-…
 ```
 
 Then read the **device/driver** logs before the app logs:
@@ -99,9 +102,9 @@ if (!const bool.fromEnvironment('HAVEN_E2E_NO_BACKGROUND')) {
 ```
 
 `HAVEN_E2E_NO_BACKGROUND=true` is set **only** on the `e2e_combined` builds
-(`e2e-android.yml` build `--dart-define`; `e2e-ios.yml` per-step `env` threaded
-through `run-ios-sim-scenario.sh`, mirroring the `HAVEN_LIVE_SYNC` "S1" pattern).
-It is **never** set on `e2e-background-catchup.yml` (which exists to test that system)
+(rows `core-poll`, `core-live`, `ios-core-poll` and `ios-core-live` in their `env`, the
+iOS ones threaded through `run-ios-sim-scenario.sh`, mirroring the `HAVEN_LIVE_SYNC` "S1" pattern).
+It is **never** set on the `background-catchup` row (which exists to test that system)
 or in production. `e2e_combined` does not exercise the foreground service, so
 opting it out is free.
 
@@ -117,7 +120,7 @@ driver, which is how the later-step failures below (modes 4 and 5) were exposed.
 **This message is usually a MISDIAGNOSIS.** It reads as a product regression;
 the real cause is almost always an unreachable emulator.
 
-**Confirm** by reading `diag.log` in the `e2e-background-catchup-<run_id>` artifact:
+**Confirm** by reading `diag.log` in the `lane-background-catchup-<attempt>` artifact:
 
 ```
 === adb devices -l ===
@@ -315,11 +318,10 @@ use `flutter drive` (Android) which leaves the app installed.
 
 ## Failure mode 6 — `Android Gradle Dependencies` is red, so every Android lane is skipped
 
-**Symptom.** In ci.yml (or e2e-nightly.yml, e2e-live-sync.yml,
+**Symptom.** In ci.yml (or e2e-nightly.yml,
 launch-gate-android-dispatch.yml) the job `Android Gradle Dependencies /
-Resolve and verify offline` is red; every Android lane, `Debug Builds`, the
-Android launch gate and the iOS jobs that share e2e-profile.yml and
-build-check.yml with them are SKIPPED; `verdict` (All jobs passed) is red and
+Resolve and verify offline` is red; every Android lane, `Debug Builds` and
+the Android launch gate are SKIPPED; `verdict` (All jobs passed) is red and
 lists each of them. No test ran anywhere on Android.
 
 **Why it is built this way.** Until 2026-11-26 every Android lane resolved its
@@ -532,10 +534,9 @@ the online annotation never reprints the coordinate itself (the offline one of
 ## Failure mode 6d — `Relay Image` is red, or a lane fails at "Load this run's relay image"
 
 **Symptom.** Either the job `Relay Image / Pull once and prove the copy` is
-red, every lane that starts a strfry relay is SKIPPED (and `e2e_profile_ios`,
-which shares `e2e-profile.yml` with two of them) and `verdict` is red; or one
+red, every lane that starts a strfry relay is SKIPPED and `verdict` is red; or one
 lane is red at its step "Fetch this run's relay image" or "Load this run's
-relay image", right after its disk cleanup and before its build. No test ran
+relay image", before its emulator boots. No test ran
 in a job that shows this.
 
 **Why it is built this way.** Every Android lane used to pull
@@ -567,7 +568,7 @@ local tag `haven-ci-run` in its own repository, which is what makes
 | `docker cannot create a container from the loaded image: the copy is damaged` | a layer of the copy did not survive the save, the upload or the download | in the Relay Image job, re-run it; in one lane, re-run the lane |
 | the same two lines in ONE lane | that lane's download is not the copy the job proved | re-run the lane |
 | a `download-artifact` failure on "Fetch this run's relay image" | the artifact service, or a lane re-run later than the 7 days the copy is kept | re-run the lane; past 7 days it cannot be re-run alone |
-| a lane's "Start strfry relay" prints `Pulling strfry image` | the lane names a digest other than the one the run carried | `check_relay_image_once.sh` R4 should have failed: every `strfry@sha256:` under `.github/workflows` and `tooling/e2e` must be one digest |
+| a lane's relay start prints `Pulling strfry image` | the lane names a digest other than the one the run carried | `check_relay_image_once.sh` R4 should have failed: every `strfry@sha256:` under `.github/workflows` and `tooling/e2e` must be one digest |
 
 **Changing the image.** `docker buildx imagetools inspect dockurr/strfry:<tag>`
 prints the digest to pin: its first `Digest:` line, the multi-arch index, not
@@ -782,6 +783,12 @@ A machine GitHub takes away in good order leaves another shape: a `failure` job
 whose log holds a runner-written shutdown-signal line, then `The operation was
 canceled.`, with every later step `cancelled` or `skipped` (run 32672237999).
 
+A job that never got a machine is a third shape: `cancelled`, no steps and no
+runner name, with the annotation "The job was not acquired by Runner of type
+hosted even after multiple attempts". Job 162477175302 waited two hours for a
+Mac and ended so (run 52517171038). Nothing of it ran: re-run it once the run is
+over.
+
 **Do not read it as a lane defect, and do not tune the lane for it.** In run
 32622119290 the lane that died builds ONE APK; `e2e_integration`, which builds
 SEVEN through the same `build-integration-apks.sh` on the same runner image,
@@ -905,7 +912,7 @@ status. That last one is what `timeout … adb` returned in eight of run
 so: *"nothing was asked of `<device>` … That is this runner's tooling."*
 
 Where each lane installs: `run-single-avd-scenario.sh` Phase 2 (and through it
-e2e-android, e2e-profile, e2e-integration and e2e-relay-management);
+the core, profile, integration and relay-management rows);
 Phase 1 of `run-b1-fgs-publish.sh`,
 `run-b3-real-gps.sh`, `run-b5-permission-revocation.sh`,
 `run-b6-location-provider-toggle.sh`, `run-b8-clock-skew.sh`,
@@ -921,19 +928,19 @@ drive's force-stop and replace broadcasts that reset LocationManagerService's
 registrations, and neither barrier covers the other's broadcast.
 
 Two repo-guards steps keep it that way. `app-install-lib.sh --self-test` runs
-80 fixtures (the count is pinned by equality) against a stub device: the order,
-the handler drain and the loopers flag, the bound, the check that a fresh
-install landed, the verdict line and every way it can be missing or wrong, the
-two unknown-command controls including the guest that answers 0 to everything,
-each fail-closed path, and the no-barrier-on-a-replace rule. Its first suite
-runs the stub `timeout` and coreutils' real one side by side on the same
-inputs, because `install_app` reads 124 (a queue that never drained), the
-command's own rc, and 125-127 (this runner) as three different verdicts that a
-fake could silently flatten into one. `app-install-lib.sh --check-installs`
-fails if any lane installs the app another way, redefines those functions, or
-talks to adb and launches the app with `flutter drive`, `flutter test` or
-`flutter run` without also installing through them — so a new lane written the
-ordinary way cannot miss the barrier.
+98 fixtures (the count is pinned by equality) against a stub device: the wait
+of failure mode 11b, the order, the handler drain and the loopers flag, the
+bound, the check that a fresh install landed, the verdict line and every way it
+can be missing or wrong, the two unknown-command controls including the guest
+that answers 0 to everything, each fail-closed path, and the
+no-barrier-on-a-replace rule. Its first suite runs the stub `timeout` and
+coreutils' real one side by side on the same inputs, because `install_app`
+reads 124 (a queue that never drained), the command's own rc, and 125-127 (this
+runner) as three different verdicts that a fake could silently flatten into
+one. `app-install-lib.sh --check-installs` fails if any lane installs the app
+another way, redefines those functions, or talks to adb and launches the app
+with `flutter drive`, `flutter test` or `flutter run` without also installing
+through them — so a new lane written the ordinary way cannot miss the barrier.
 
 **Not covered.**
 
@@ -949,6 +956,60 @@ ordinary way cannot miss the barrier.
   and is not a broadcast at all. Run 34511084722 switched the navigation-mode
   overlay at 18:23:44 and relaunched the launcher, 23 s before its first target
   launched; a faster first target would have been exposed.
+
+## Failure mode 11b — `am start -W` never answers the first launch after an uninstall and a fresh install
+
+**Symptom.** `launch-gate-android` on API 34: `am start -W gave no answer within
+60 s; its process: not running`, on the first launch of an app installed moments
+after the previous one was uninstalled, with no crash and no ANR. Jobs
+160567173976 and 162636170251, on commits that touched nothing of it.
+
+**Root cause.** Android 14 kills the new app for the old one's task. The parts,
+all in `android-14.0.0_r1`:
+
+1. `am force-stop` finishes the app's activity, but the activity stays attached
+   to its task until the closing transition has played (about 0.4 s).
+2. The uninstall's `PACKAGE_REMOVED` removes the package's recent task. When its
+   top activity is finishing but was never stopped,
+   `ActivityTaskSupervisor.cleanUpRemovedTask` posts the kill of the task's
+   processes for `KILL_TASK_PROCESSES_TIMEOUT_MS` (1 s) later instead of killing
+   at once.
+3. `killTaskProcessesIfPossible` then kills every process of that PACKAGE NAME,
+   whatever its install — or none, if one of them has an activity that is not
+   stopped or runs a foreground service.
+
+A reinstalled app whose process exists by then but has no activity yet is
+killed. An app that dies before it attaches leaves its activity record behind
+with no process, and `am start -W` waits on that for ever. The system log says
+`Destroy timeout of remove-task, attempt to kill Task{…}`, then either an exit
+record `REMOVE TASK` or `start not valid`.
+
+A drill that launched as soon as the install returned had 25 of 237 launches
+unanswered (run 52574482752); every one whose log it kept shows that line. The
+two jobs kept no system log, so for them it is an inference from their times: a
+launch about a second after the uninstall.
+
+Android 15 is not affected: `android-15.0.0_r1` posts the kill only for an
+activity that still has a process, and drops it when that process dies, which
+the force-stop has already done.
+
+**Fix.** `install_fresh` (`tooling/e2e/ci/app-install-lib.sh`) asks the device,
+between its force-stop and its uninstall, to wait until `dumpsys activity
+activities` shows no task and no activity of the package. A task leaves with its
+last activity, so the uninstall then finds nothing finishing and posts nothing.
+With that wait the same drill had 0 of 734 launches unanswered (run 52595299512;
+without it 45 of 684, runs 52574482752 and 52591063850), and the wait took 0.5 s
+at the median and 0.7 s at most.
+It fails closed, before the uninstall, in two ways: `30 s after its force-stop,
+… still holds a task of …` (`INSTALL_TASK_SECS`: something keeps the closing
+transition from ending), and `its activity dump was not read` (the dump ended
+before the line that follows the hierarchy: the activity manager is not
+answering). Do not answer either with a sleep or a second launch.
+
+**Not covered.** An app that something other than `install_fresh` uninstalled,
+such as `flutter drive`'s teardown before a retry's `install_app`. The kill comes
+at most 1 s after that uninstall, and the drive's exit, the install and its
+barrier come before the next launch.
 
 ## Failure mode 12 — red on `secret-leak guard tripped`, and the artifact has no drive log
 
@@ -1016,19 +1077,19 @@ proxy and unified-log exports, both against the same manifest.
 the manifest holds depends on the lane's profile (`HAVEN_LOGSCAN_PROFILE` on
 the iOS lanes, the runner's own choice elsewhere):
 
-* **`proxy`** — `e2e-android.yml` and `e2e-ios.yml`, the two recording lanes:
+* **`proxy`** — the `core-poll`, `core-live`, `ios-core-poll` and `ios-core-live`
+  rows, the recording lanes:
   sealed from the declaration sidecars the recording proxy wrote
   (`*.needles.decl`), with the host needles added. A sidecar the drive never
   wrote is rc 3 before the seal (`no needle declaration sidecar`: the drive
   never reached the proxy's declaration channel — the proxy not running, not
   the recording one, or started before the needle directory was rotated), and
   `check-proxy-sidecar-summary.sh` must have read a healthy recorder summary
-  first. On `e2e-ios.yml` the retry command rotates the directory per attempt
+  first. On the iOS lanes the retry command rotates the directory per attempt
   (`rotate-needle-dir.sh`), so a stalled attempt's sidecar never reaches the
   next attempt's seal.
-* **`host`** — every proxy-less device lane (`e2e-profile`, `e2e-integration`,
-  `e2e-relay-management`, `e2e-background-catchup`,
-  the seven Android scenario lanes, the three iOS scenario lanes): nothing was
+* **`host`** — every proxy-less device lane (the other fourteen
+  Android rows, and every other iOS lane): nothing was
   declared over a channel, so the seal declares what the host knows —
   `tooling/e2e/ci/host-needles.sh`: the four fixed harness seeds derived to
   pubkeys (`--host-seed`; the seed itself is never printed and never written
@@ -1038,9 +1099,9 @@ the iOS lanes, the runner's own choice elsewhere):
   `--declared-plants none`: no channel could hand the app a token to print, so
   no Dart plant is reconciled, while the `rust`/`kotlin`/`swift` shape plants
   still are. A multi-target lane seals its one manifest before the first
-  target (with its `--floor drive=…`) and every later gate reuses it (so does
-  `e2e-ios.yml`'s second drive, under `proxy`: the seal writes `create_new`,
-  and reuse is right only because the mirror drive declares nothing new). The
+  target (with its `--floor drive=…`) and every later gate reuses it (the
+  seal writes `create_new`; under `proxy`, reuse would be right only for a drive
+  that declares nothing new). The
   directory gate types each `*.log` by name — `*logcat*`, `*drive*`, the
   exact relay-producer names listed in `logscan-gate.sh`
   (`LOGSCAN_RELAY_LOG_NAMES`: `strfry*.log`, `relay.log`,
@@ -1436,7 +1497,7 @@ The step's own exit code separates the two ways it can end:
 
 **Why the step exists.** Without it the action installs the packages itself,
 with bare `sdkmanager --install` calls it tries exactly once. In CI run
-35524002720 (`e2e-relay-customization`, now `e2e-relay-management`) the emulator's download failed
+35524002720 (`e2e-relay-customization`, now the `relay-management` row) the emulator's download failed
 (`Warning: Failed to download package!`), `sdkmanager` exited non-zero and the
 action stopped at the install — no AVD was created and nothing was booted. The
 LAST thing the job printed, though, was the action's unconditional teardown:
@@ -1492,7 +1553,7 @@ build needs the version Flutter's Gradle plugin asks for (`flutter.ndkVersion`,
 28.2.13676358 on Flutter 3.47.9), so on CI `scripts/ci/build_apk_with_retry.sh`
 installs that version first and grades every attempt on disk. Before it did,
 Flutter's plugin made that install itself with one unretried `sdkmanager` call,
-and in CI run 41546262596 (`e2e-relay-customization`, now `e2e-relay-management`) a truncated download ended
+and in CI run 41546262596 (`e2e-relay-customization`, now the `relay-management` row) a truncated download ended
 the build as `Error reading Zip content from a SeekableByteChannel` with nothing
 compiled. A red here is therefore a download that did not land after the
 retries the build budget allowed (they share its 180 s with the Gradle retries).
@@ -1743,7 +1804,7 @@ before anything reaches the socket;
 scenario's `if (wireRecorderDeclared)` no longer covers EVERY emit; and the
 "recorder gate" group in `haven/test/e2e/test_relay_transport_test.dart` pins
 that an undeclared build writes no frame at all. On the WIRED lanes
-(`e2e-android.yml`, `e2e-ios.yml`) the same message means the app was pointed
+(`core-poll`, `core-live`, `ios-core-poll`, `ios-core-live`) the same message means the app was pointed
 past the proxy or the proxy stopped recording, and a missing sentinel there is
 a META-FLOOR at every host oracle, never a pass.
 
@@ -1916,7 +1977,7 @@ the attempt's build, and don't raise the attempt timeout.
 
 ## Failure mode 19 — B1 step 7: "not one publish in the window was delivery-driven"
 
-**Symptom.** Lane `E2E FGS Publish (Android)`, oracle step (7):
+**Symptom.** Lane `fgs-publish`, oracle step (7):
 
 ```
 FAIL: not one publish in the window was delivery-driven, so the spacing this step
@@ -1989,6 +2050,23 @@ session), and a recovery edge that re-subscribes first cancels it. In a capture:
 (check the allowance and whether the app paused); `re-armed (0 left)` followed by
 another error means the platform refused all three re-listens and the map waits for
 the next resume.
+
+**A foreground stream dropped without an error recovers at a one-shot.** Android 14+
+(`SystemPackageResetHelper`) drops every location registration of a package when it
+handles `PACKAGE_REMOVED` (an update's included) or `PACKAGE_RESTARTED`, which can be
+seconds after the updated app was opened again, and tells the client nothing: no
+`position stream error:` line, every probe `available`, the map's own dot frozen.
+Scheduled sends go on, from the one-shot `getCurrentLocation` makes once the last
+stream fix is older than `kStreamPositionMaxAge` (168 s). When the platform serves that
+one-shot and the registration is more than 30 s old with still no fresh fix,
+`GeolocatorLocationService` replaces the registration under the same stream. In a
+capture that is `Geolocator position updates stopped` then `started` with no pause
+around them; Haven prints no line of its own. It never happens while paused, after a
+loss of access seen during the one-shot, for a stream that errored (above), for the
+foreground service's registration (its watchdog owns it) or on iOS. Until that one-shot
+the dot stays frozen: up to 168 s plus one publish interval and the one-shot's own time
+(30 s at most), or until the next resume;
+with no circle to publish to, only the recenter button makes one.
 
 **Where a lane meets this now.** B1, B3 and B5 wait for Play services'
 start-up restart before their first GPS session (failure mode 15c), so the
@@ -2293,9 +2371,11 @@ a UI dump.
 | harness (2) | `no leg reached MapShell, so the photo save under background sharing … went untested` | no upgrade source onboarded to the map (the baseline leg skipped, or v0.1.13 unusable on this API level or image) | restore the baseline leg; the release is blocked until it runs |
 | harness (2) | `the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them: its system image is not the AOSP one` | the API 34 job booted a Google image, so it no longer proves the de-Googled launch it is named for; no leg ran | restore its `target: default` and the SDK step's `34 default x86_64`; never re-run to green |
 | harness (2) | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery` for that image; never re-run to green |
-| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted`, `pm list packages named no package, so whether Google Play services is installed is unknown` | nothing about the app is known | re-run the job |
+| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted`, `pm list packages named no package, so whether Google Play services is installed is unknown`, `no proof that the app came up: …` ending in `The device is struggling …`, `adb did not answer the read of the crash evidence at the end of the leg …` | nothing about the app is known | re-run the job |
 | infrastructure (no rc: the `Build release APKs` step is red) | Gradle: `Could not resolve all artifacts for configuration 'classpath'` / `Could not find …` / `Received status code 429` | dependency resolution failed on this runner's egress before anything compiled | a 429/403/5xx: re-run the job; an in-job retry has never cleared this class (`scripts/ci/build_apk_with_retry.sh` header), a warm Gradle cache removes it. A `Could not find` searched only on `plugins.gradle.org` is the 404 variant the Maven Central fallback init script exists for (failure mode 6): check that this step installed it |
-| upgrade source unusable (4) | any failure while the PREVIOUS release was running | the release users would upgrade from is itself broken | add `<tag> android <reason>` to `scripts/ci/launch_gate_yanked_releases.txt` |
+| product (1) | `no proof that the app came up: am start -W gave no answer within 60 s; its process: …; its furthest activity event: …; input focus …` (or `… answered 'Status: timeout'`, `… answered with an error`) | the candidate's launch never reported a drawn frame, and the reason says how far it got | product until shown otherwise; never re-run to green |
+| upgrade source unusable (4) | any failure while the PREVIOUS release was running, with crash evidence of it | the release users would upgrade from is itself broken | add `<tag> android <reason>` to `scripts/ci/launch_gate_yanked_releases.txt` |
+| upgrade source failed, cause unproven (4) | any failure while the PREVIOUS release was running, with no crash evidence | the release, the emulator or adb: this run cannot say which | do not yank it on this run alone; read how far it got in the reason line, and yank it only once the release itself is shown to be at fault |
 
 `check_apk_loadable.sh` red without a launch red is the v0.1.14 ML Kit shape: a
 class created by name only when a feature runs (then, a QR scan) — or `FAIL N1/N2/N3`: a native
@@ -2309,18 +2389,19 @@ that is not `<vMAJOR.MINOR.PATCH> <android|ios|all> <reason>`).
 
 ## Failure mode 28 — a public-profile photo job is red
 
-The three jobs of `e2e-profile.yml` — the API-level scenario on Android and
-iOS, and the Android photo UI trip — are release gate jobs
-(`scripts/ci/check_ci_verdict.sh`), with one re-run policy: re-run a job only
+Three release gate jobs (`scripts/ci/check_ci_verdict.sh`): the API-level
+scenario on Android (`E2E Android Lanes / lane (profile-android)`) and on iOS
+(`E2E iOS (profile batch) / batch`), and the Android photo UI trip (`lane
+(profile-android-ui)`). One re-run policy holds for all three: re-run a job only
 when its logs attribute the failure to infrastructure — the photo UI job's verdict rc 3;
 for the two API-level jobs, which print no verdict class, a red step outside
 the drive (an image pull, a host server that never started, Gradle
 resolution, the emulator or simulator boot) or a device lost mid-drive
-(`emulator-5554 went offline`, the iOS runner's infrastructure verdict). A
+(`emulator-5554 went offline`, the iOS batch's result `infra`, failure mode 35). A
 harness red (rc 2) is fixed in the harness, never re-run to green. Any other
 red is product and blocks the tag.
 
-**`e2e_profile_android` / `e2e_profile_ios`** (the API-level scenario). The
+**`profile-android` / `ios-profile-sharing`** (the API-level scenario). The
 primary is the Primal mimic (`tooling/e2e/local-blossom --profile primal`):
 its log (`blossom-primary.log`) holds fixed phrases only — `upload: ok` and
 `refused: <reason>` (`bad_b64` = a token not in padded standard base64,
@@ -2356,7 +2437,7 @@ failure line now names every pool member that did not serve the kind-0, with
 `TestRelay`'s own diagnostic of what that relay holds: a red here again is
 product.
 
-**`e2e_profile_android_ui`** (`run-photo-ui-scenario.sh`). Read the
+**`profile-android-ui`** (`run-photo-ui-scenario.sh`). Read the
 `::error::photo-ui rc <n>: …` line, then the echoed `--- photo sidecar ---`
 block (`photo-sidecar.log`, uploaded on failure): one line per round,
 `round=<n> act=<pick|cancel> picker=<selector> ucrop=<selector>
@@ -2473,12 +2554,15 @@ up"). The leg's notes say what happened to each read: `sample was still
 running after 25 s`, `sample exited <status>` or `sample wrote nothing`, and
 `the simulator's log was still being read after 25 s` or `the simulator's log
 read exited <status>`. Both reads still running at their bound point at the
-simulator host rather than the app, which is a hint and changes no class. No
-root cause is established.
+simulator host rather than the app, which is a hint and changes no class. The
+likely cause is a host still busy with the simulator's boot, so the legs start
+only after the RunnerTests build has given it time (docs/LAUNCH_GATE.md "A
+launch that never came up"); `leg <leg>: host load before <test>: …` says how
+busy it was. A failure at a load below about 100 speaks against that cause.
 
-## Failure mode 28 — `e2e-relay-management`'s status target is red
+## Failure mode 28 — the `relay-management` row's status target is red
 
-The last runner invocation of `Run relay-management tests on the emulator`
+The last runner invocation of the lane's `Drive` step
 drives `integration_test/relay_management_status_test.dart` alone (its own 27m
 drive bound, evidence under `relay-mgmt-logs/status/`). It runs whatever the
 four customization targets before it ended on, and the step is red if either
@@ -2557,23 +2641,29 @@ Reading a red:
   then for the session registry to read the database free, each at most two
   passes.
 
-## Failure mode 29 — `e2e-android`'s `App egress verdict` is red
+## Failure mode 29 — a core lane's `app-egress-verdict` is red
 
 `tooling/e2e/ci/app-egress-gate.sh` counts, inside the guest, every packet
 sent by an app UID that no package held when it armed (the app's, across
 `flutter drive`'s reinstalls), and allows only guest loopback and TCP to
 `10.0.2.2` on the ports of the lane's own `HAVEN_E2E_*` endpoints. It rejects
 nothing: the drive runs exactly as without it. The drive step's own result is
-the product's; this step is the egress verdict alone. It runs after `Wire
-privacy oracles`, and every step after it has its own `if:`, so a red verdict
-skips no proof or diagnostic (the gate's self-test pins that order). Read its
-line and the job summary:
+the product's; this oracle is the egress verdict alone. `Finish the lane` runs
+it with the wire oracles, each whatever the others said, and the diagnostics
+and the scan after them, so a red verdict skips no proof (the gate's self-test
+pins that order). Read its line and the job summary:
 
 | rc | Line starts | Means | Do |
 |---|---|---|---|
 | 1 | `app egress: the app sent N packet(s) to destinations outside the lane's own endpoints: v4 tcp/443 3, …` | the app (or code in its process) reached something other than the lane's relays and loopback — a product finding | no destination is recorded (Rule 15). Reproduce with the same build and read the guest's own logs for what dialled; the family and port class narrow it (`tcp/443` a wss or https dial, `udp/53` a lookup the app made itself, `udp/123` NTP) |
-| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
+| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, the guest's package list refused (the reason gives `pm`'s exit code and a fixed phrase or an exception's class, never the rest of what it said), no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
 | 2 | `[app-egress] ERROR: …` in the drive step | a lane endpoint (or any element of a comma-separated list of them) is not a URL on the host alias or loopback, has no port, or there is none; or `collect` ran without the drive's rc | a workflow edit broke the lane's config |
+
+**`the guest's package list could not be read`** was seen once (`core-live`, run
+52781931728, attempt 1, 2026-12-30): `pm list packages` refused eight seconds
+after the emulator reported its boot, and the app installed normally a second
+later. The cause is not known, because the gate then dropped what `pm` said. It
+keeps it since: `no package service` means Android's system server was away.
 
 What it cannot see is listed in the script's header: lookups netd makes on the
 app's behalf (the connection to the address they return is counted), UIDs the
@@ -2587,14 +2677,26 @@ died during that first build, before any app had run on it (jobs 148051403237
 and 141021681153): the install failed with CoreSimulator error 405, "current
 state: Shutdown", and both attempts were spent on a device that was gone.
 `tooling/e2e/ci/ios-sim-lib.sh`'s checkpoint now runs between each build and
-its install:
+its install. The iOS launch gate makes the same checkpoint between its
+RunnerTests build and its legs, since job 162649235472 (2026-12-29) found its
+simulator dead after that build and spent both attempts on "the simulator is not
+booted":
 
 | Line | Means | Do |
 |---|---|---|
-| `::warning::IOS-SIM-INFRA: the simulator was '<state>' at the job's first checkpoint … and was booted again` | the job's first checkpoint found it dead before any app ran, and the one re-boot a job gets succeeded (each step bounded, 300 s in all, priced into the lanes' overhead); the lane went on | nothing; the `service restarted since boot` and `host memory free` fields are the evidence if it recurs |
+| `::warning::IOS-SIM-INFRA: the simulator was '<state>' at the lane's first checkpoint … and was booted again` | the lane's first checkpoint found it dead before any app of the lane ran, and the one re-boot it gets succeeded (each step bounded, 300 s in all, priced into the lanes' overhead); the lane went on | nothing; the `service restarted since boot` and `host memory free` fields are the evidence if it recurs |
 | `::error::IOS-SIM-INFRA: … did not boot again within …` or `… one re-boot was already spent` or `… is no longer listed by CoreSimulator`, rc 3 | the re-boot failed, the one re-boot was already used, or the device is gone | infrastructure: a human re-runs the job, which gets a fresh runner. Attempt 2 is refused (the wrapper's exit trap records the failure) |
 | `::warning::IOS-SIM-UNREAD: the simulator's state could not be read …` | `simctl list` did not answer within 20 s, or answered in a shape that did not parse | nothing is judged and the lane goes on; if the device really is gone, the install fails on its own, as before this check existed |
 | `::error::IOS-SIM-LOST: the simulator is '<state>', not Booted …`, rc 1 | a later checkpoint (B7's second tier, or attempt 2) found it dead after an app may have run on it | treat it as a product failure first: an app that kills its own simulator is never re-booted into a green. Read the previous drive's transcript |
+
+In a batch (failure mode 35) a lane has its own first checkpoint, before its
+reset, and B7, B4 and the background-publish legs have another after it, for
+their own build. So the re-boot line can appear twice in one lane.
+`IOS-SIM-LOST` still means that an app may have run since a checkpoint handed
+the simulator over, but not always this lane's: if the state could not be read
+at the end of the lane before (`IOS-SIM-UNREAD`), a loss shows at this lane's
+first checkpoint, before its reset. This lane is then `infra`, and the lane
+before is the one to look at.
 
 A drive that fails also prints `iOS E2E — the simulator after the failed drive:
 <state>` (`run-ios-sim-scenario.sh`). It is evidence only and decides nothing.
@@ -2639,7 +2741,7 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 
 ## Failure mode 32 — B1 step 2b: the first background cycle was left to the watchdog
 
-**Symptom.** Lane `E2E FGS Publish (Android)`, oracle step (2b), one of:
+**Symptom.** Lane `fgs-publish`, oracle step (2b), one of:
 
 ```
 FAIL: the cycle the pause prompted declined to open the released session
@@ -2685,7 +2787,7 @@ that line first.
 
 ### Leg W
 
-**Symptom.** `E2E Android Resume / e2e_android_resume_stop`, leg W:
+**Symptom.** `E2E Android Lanes / lane (resume-stop)`, leg W:
 
 ```
 [W] reopened: the user's start, both latches clear.
@@ -2820,7 +2922,7 @@ with the work scheduled again (run 49546436401's watchdog, as `Job ID 4`),
 with no `jobFinished` involved.
 
 **From source.** Read from androidx `androidx-main` work-runtime; the app
-resolves 2.11.2 (`haven/android/app/build.gradle.kts`), whose own sources were
+then resolved 2.11.2, whose own sources were
 not read, so where the two could differ the job logs above are the evidence.
 JobScheduler from AOSP `android14-release`.
 
@@ -2964,7 +3066,8 @@ context lines, which select those tags (`LEG_CONTEXT_RE`); its artifact could
 not be fetched.
 
 **From source** (androidx `work-runtime` 2.11.2's own sources jar, the version
-`haven/android/app/gradle.lockfile` resolves). *S5, a kill in S1's gap can
+the app then resolved; 2.12.0's keeps this order for a work not yet
+scheduled again). *S5, a kill in S1's gap can
 orphan the work.* A finished run's end, `Schedulers.registerRescheduling`,
 first cancels the work in every scheduler — `SystemJobScheduler.cancel` drops
 its JobScheduler job and, when it found one, its `SystemIdInfo` — then calls
@@ -3027,7 +3130,7 @@ never dispatched by the forced rounds is something else.
 
 ## Failure mode 34 — B5 ACT 1: `APPOPS_ARMED streamAgeMs=-1`
 
-**Symptom.** Lane `E2E Permission Revocation (Android)` waits its whole arming
+**Symptom.** Lane `permission-revocation` waits its whole arming
 window and prints `[b5] APPOPS_ARMED streamAgeMs=-1 eligible=1 readMs=-1`; the
 app-op phase after it reports `APPOPS_GPS_REFUSED … streamAgeMs=-1`. `-1` means
 the position stream never delivered a fix in ACT 1, not that one went stale.
@@ -3066,6 +3169,170 @@ bootstrap is a margin, not a barrier; losing it can only redden the lane.
 the stream's registration; if they do not, the stream was lost some other way —
 start at `dumpsys location`.
 
+## Failure mode 35 — an iOS batch (`E2E iOS (core batch)`, `(location batch)`, `(profile batch)`, `(background publish batch, …)`) is red
+
+One job runs several lanes, one after another, and a red lane does not stop the
+next. The step `Batch verdict` says which lanes are red, as annotations and as a
+table in the run's summary. Read that first, then the lane's own three steps;
+the lane's logs are in the artifact `e2e-<batch>-…`, in a directory of its name.
+
+| Result | Means | Do |
+|---|---|---|
+| `product` | the drive failed on a test, or an oracle or the log scan found a violation, or the simulator was lost while the lane ran (`IOS-SIM-LOST`, failure mode 30) | as the failure mode of that lane says (28 for the profile lane, 17 for the background-publish legs); `LEAK_DETECTED.txt` alone in the directory is failure mode 12 |
+| `infra` | the runner itself recorded an `IOS-SIM-INFRA` verdict, or the simulator was gone before any app of the lane ran and did not boot again | re-run the job |
+| `harness` | the runner refused its arguments, its environment or a step of its own preparation, such as a grant (exit 2) | fix the row in `tooling/e2e/lanes.json` or the script |
+| `unproven`, "the reset before it was not proven done" | a `reset:` line in the lane's first step says `refused` or `could not tell`; nothing was driven | below |
+| `unproven`, otherwise | the app never started a test in two attempts (failure mode 18), an attempt was killed, an oracle or the scan could not see, or the simulator's log was not read whole (below): its code is in the line | the drive's transcript, or the oracle's own message |
+| `not-run` | an earlier setup step failed, the job was cancelled, or an earlier lane lost a simulator that did not boot again (`IOS-SIM-INFRA … no further lane`); "it left no result" is a third step that was killed, at its 20-minute cap or with the job | what stopped it; then re-run the job |
+
+**`NOT_SCANNED.txt` alone in a lane's directory**: the logs could not be
+searched for identifiers and are withheld, because the scanner did not finish (its
+exit code is in the lane's third step) or its needles could not be sealed. That no
+attempt sealed any is not enough: `finish` then seals what the test declared, or
+the constants, and keeps the logs if they are clean. The build and the drive
+print to the lane's step as they run, so read that; only the simulator's log and
+the servers' are missing.
+
+**A background-publish leg.** Its runner gives one of the four P3 verdicts
+(`holds`, `leak`, `relaunched`, `unproven`) only when iOS reclaimed the app
+inside P3's settle window; an ordinary pass prints none, and an event that
+reached the relay inside the window is red either way. They are in the leg's
+first step's log. The table says `product` for every red leg of these, also where
+nothing was shown about the app: `P3 has NO verdict` after a reclaim, and `could
+not read the relay` where the app survived and the probe failed. In
+`sim-lifecycle.log`, what comes after the runner's last line is `ios-batch.sh`
+ending and removing the app.
+
+**A `reset:` line.** Each step of the reset before a lane prints exactly one:
+`done`, `refused (exit N)`, or `could not tell (…)`. For `Haven ended`,
+`Settings ended` and `Haven removed` a refusal is normal: the app was not
+running or not installed. What proves the removal is the line `Haven and its
+container gone`. Any other step that is not `done` makes the lane red without a
+drive, and the retry step's second attempt refuses as well: a lane that may have
+met the last one's keychain or grants proves nothing about its own. Seen on
+every run after an Xcode change, it is that `simctl` command's behaviour that
+changed. The next lane resets for itself and can still pass.
+
+**Location permission.** `simctl` cannot say whether an app has it, so the reset
+reads the location daemon's store. `the canary granted location` and `the
+canary's location permission seen` are about Maps, which is granted location so
+that the store is known to show a grant; `the canary's location permission
+reset` takes it back by name, because a `simctl privacy … reset all` that names
+no app exits 0 and leaves every location answer; `location permission not
+determined` then means that the store shows none, for Maps or for Haven. If the
+canary's lines are red in every lane, the store moved or changed its form, or
+Maps can no longer be granted: fix the probe (`location_permission` in
+`ios-batch.sh`), no lane is at fault. If only the last is red, Maps' reset or
+Haven's uninstall left a grant.
+
+**`… was cut off: …` / `… failed (exit N)`**: reading the simulator's log
+did not finish. What was read is scanned and kept, but it may lack the lane's
+last lines, so a clean scan of it proves nothing and the lane is `unproven`. On
+every run after an Xcode change, `simctl spawn … log collect --start` is the
+first suspect.
+
+**`… is empty or holds entries from before this lane`**: the export of the
+simulator's log did not start at the lane's start. It would be judged by one
+lane's needles while holding another's lines, so it is not kept.
+
+**`the platform did not put the app in front within 60 s`** in a target's
+`(setUpAll)`: iOS started the app and gave its view a size, and `resumed` never
+came, so no test of the lane ran and the scan is red as well for want of the
+app's log lines. Seen once (`ios-bg-publish-when-in-use-poll`, run 52689278962,
+attempt 1, 2026-12-30); in every other run looked at, the state came within a
+second, so a longer wait would not have helped. The cause is not known. The
+line names the last lifecycle state: after `inactive` a scene was there and
+never became active, for instance because a system alert lay over it; `null`
+means that no scene ever reported. The simulator's log, in the job's artifact,
+has SpringBoard's side of it.
+
+## Failure mode 36 — an iOS job ends in `No Xcode build settings have been found`
+
+Before it builds for a simulator, Flutter asks Xcode several things:
+`xcodebuild -list`, then `-showBuildSettings` for a device, then
+`-showBuildSettings` for the simulator. Only the last one can end the build with
+this message: Flutter allows the answer 60 s, asks once more, and gives up; both
+numbers are fixed in the tool. On a Mac that has just booted a simulator the
+answer can take longer. B7 lost both tries this way (job 161464269967) before
+any test had started: the boot ended at 04:31:42, the build command started at
+04:33:37, `-list` and the device query were done by 04:35:02, and the simulator
+query's two tries ran out at 04:37:05. So an earlier, different query is not
+enough to make the host quick.
+
+Seconds a build spends outside Xcode's own build step, in the simulator jobs of
+2026-12-20 to 28. The simulator query is part of that, and can be at most 120 of
+them:
+
+| Build | Builds | Median | Over 60 s | Longest |
+|---|---|---|---|---|
+| before the boot | 259 | 6 | 0 | 22 |
+| first after the boot | 258 | 38 | 59 | 198 |
+| second after the boot | 220 | 17 | 0 | 48 |
+
+Waiting is not what helps: a first build that started 82 to 300 s after the boot
+took 36 to 40 s at the median in every minute of that span. A build before it
+does: of those that started 300 to 420 s after the boot, 14 first ones took 18
+to 44 s and 12 second ones 5 to 12 s. A whole build lies between the two, so
+these figures cannot say whether an earlier query alone, the same one, is enough.
+
+So `boot-ios-sim.sh` ended, until the old iOS lanes went (2026-12-29), by asking
+the simulator question itself, in a step no test ran in and which it never
+failed. Each question might take 120 s, and it asked again until an answer took
+at most 45 s or 415 s had passed. In a log of that time, each line `Xcode build
+settings: exit 0 after N s (host load …)`, or `… no answer in N s …`, is one
+question.
+
+The wait made the message rarer and did not rule it out. In four Mac runs with
+it (52233607283, 52411703706, 52456968957, 52458163552; the 45 jobs that had
+ended by 2026-12-29, two more were running) the first build after it spent these
+seconds outside Xcode's own step, counted from Flutter's notice about Swift
+Package Manager. `-list` and the device query come before that notice, so of the
+three only the simulator query is in these figures:
+
+| First build after the wait | Seconds |
+|---|---|
+| `flutter build ios --simulator`, 33 jobs | 10 to 37 in 27 of them; 56, 59, 73, 112, 170; and one that lost both tries |
+| `flutter test -d <udid>`, 12 jobs | 15, 15, 20, 21, 25, 50, 62, 76, 86, 95, 145; and one that lost both tries |
+| Any later build of these jobs, 69 | 29 at most |
+
+Two jobs of run 52458163552 lost both, on 2026-12-29, one with each command and
+before any test had started:
+
+- e2e_profile_ios (job 162287550220). In the boot step Xcode gave no answer in
+  120 s, then answered after 61 s and after 14 s, at a 1-minute host load of 626,
+  666 and 576. `flutter test` started at 07:27:38 and reached the notice at
+  07:29:28, so `-list` and the device query were in those 110 s. It gave up at
+  07:31:34, 126 s later: the simulator query's two tries and 6 s of other work.
+- The background-publish batch for while-using, live-sync (job 162287550172), in
+  its `Pre-build the iOS app` step. No answer in 135 s, then answers after 51 s
+  and 16 s, at a load of 483, 538 and 546. `flutter build` was at the notice at
+  10:34:43, 72 s after its step began, and gave up at 10:36:53, 130 s later.
+
+Nothing the wait could see would have told those two from the 43 that passed. The
+builds of 62 to 170 s that passed followed answers of 10 to 18 s too, and 25
+builds of at most 60 s followed answers no slower than 16 s; the load at the last
+answer was 375 to 753 in the jobs that passed; and the two reached the notice 300
+and 546 s after the boot, the others 137 to 544 s after it. So no longer wait or
+stricter answer is supported by what was measured. What Xcode does in the time,
+the logs do not say. `flutter test -d` names the simulator as the destination
+where the wait's question and `flutter build` name any, and it was over 60 s in
+six jobs of 12 against four of 33, but its later builds were as quick as any
+other's.
+
+**So the batches do not ask under Flutter's limit while the host is slow**
+(since 2026-12-29), and there is no wait any more. `e2e-ios.yml` configures the
+app before the boot, where that query took 22 s at most in 259 builds. After the
+boot it makes the cold build with `xcodebuild` itself (`prebuild-ios-app.sh
+--build-only`), which nothing cuts short but the step's cap. Flutter asks next
+in the first lane, with a whole build done since the boot: the row "second after
+the boot" above, and 20 s at most in the 14 such builds that these runs' batches
+made. The launch gate needs no wait either: what it builds after the boot it
+builds with its own `xcodebuild`.
+
+In a batch the message therefore means that a query after a whole build was too
+slow, or that a lane's simulator had to be booted again just before it: re-run
+the job, and record both steps' figures here.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in
@@ -3079,7 +3346,7 @@ keeps no location sealed after the removal, and the verdict Circle details
 shows for the circle is the removed card, read afresh from the core
 (`INV-removed`; on the live lanes the map's absence rests on the core's
 `removed_member_cannot_decrypt_post_removal_location`). In
-`e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
+`e2e_profile_sharing.dart` (row `profile-android` and `e2e_profile_ios`), a peer's name, then a
 new name with a photo, reach the app's member tile and member sheet through
 the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
 

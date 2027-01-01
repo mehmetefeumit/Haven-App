@@ -122,10 +122,10 @@
 # ## The budget
 #
 # Bounded by wall-clock, not just by a count, because the count alone multiplies:
-# `build-integration-apks.sh` builds up to seven APKs in ONE step, and a
-# per-invocation budget would let a throttled runner spend it seven times over.
+# `build-integration-apks.sh` builds a whole shard's APKs in ONE step, and a
+# per-invocation budget would let a throttled runner spend it once per APK.
 # The budget is therefore carried in a state file under `RUNNER_TEMP`, which is
-# per-JOB — and every E2E lane has exactly ONE Gradle build step, so job-scoped
+# per-JOB — and android-build.yml has exactly ONE Gradle build step, so job-scoped
 # and step-scoped coincide there. That is what makes the worst case below a
 # property of the STEP that `check_e2e_step_timeout_ordering.sh` grades. The
 # one job with two (build-check.yml's arm64 leg: its build, then its unit tests
@@ -178,26 +178,22 @@
 # part of B, as they were when Flutter and AGP made them inside Gradle (CMake's
 # took 1.2-2.8 s in the three jobs of run 45142774793 read for it). On
 # CI since the ubuntu-26.04 image the NDK install has MEASURED at most ~1 min,
-# which leaves every line of the table below inside its cap (e2e-android and
-# e2e-profile are the tightest: 15.8 + 1 + 3 = 19.8 < 25). What ENFORCES it is only
+# which leaves every line of the table below inside its cap (build-check is the
+# tightest: 17.9 + 1 + 3 = 21.9 < 45). What ENFORCES it is only
 # NDK_ATTEMPT_SECS (5 min): a download five times slower than any measured
-# would still land, and would put that lane over its cap — the exposure Flutter's
-# own uncapped call already had, not one this script adds.
+# would still land — the exposure Flutter's own uncapped call already had, not
+# one this script adds.
 #
 # On the path that ends RED the final attempt is a failure rather than a build,
 # so the same bound holds with that failure standing in for the last build. A
 # single Gradle invocation is bounded by the step's own `timeout-minutes` and by
 # nothing here — exactly as it would be with no retry machinery at all.
 #
-# Against the MEASURED build times of CI run 35622556197 and the step caps in
-# force:
+# Against the MEASURED build times and the caps in force:
 #
-#   e2e-integration       B = 15.9 min (7 APKs: 1 cold +   -> 18.9 < cap 35
-#                             6 warm)
-#   e2e-android, e2e-profile                               -> 18.8 < cap 25
-#   every other lane      B <= 15.8 min (the worst single  -> 18.8 < cap 30-40
-#                             cold `assembleDebug` in 182
-#                             samples, 945.7 s)
+#   the Android lanes     android-build.yml's shards, which `lane.sh plan` fills
+#                         only while their worst case, this budget included,
+#                         stays under the Build step's 30 min (BUILD_STEP_CAP_SECS)
 #   build-check           B <= 17.9 min (whole job, 12     -> 20.9 < job cap 45
 #                             runs 2026-09-19..21)
 #

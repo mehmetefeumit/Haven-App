@@ -99,7 +99,7 @@ void backgroundCallback() {
   // with `adb logcat`, a bug-report capture, or an OEM/MDM log collector.
   //
   // Safe for CI: the E2E oracles grep these markers, but every lane drives a
-  // debug APK — the same combination `e2e-background-catchup` relies on today.
+  // debug APK — the same combination `background-catchup` relies on today.
   if (kReleaseMode) {
     debugPrint = (String? message, {int? wrapWidth}) {};
   }
@@ -2133,7 +2133,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       //    Nothing else distinguishes a fix the one-shot answered from one
       //    `getLastKnownPosition()` produced after it ran out — which is the
       //    difference between background sharing surviving indoors and only
-      //    looking as if it does, and is what `e2e-fgs-publish` step 8 times
+      //    looking as if it does, and is what `fgs-publish` step 8 times
       //    between them. Debug-only: `backgroundCallback` silences
       //    `debugPrint` in release.
       var coldCache = !_locationService!.hasFreshStreamFix();

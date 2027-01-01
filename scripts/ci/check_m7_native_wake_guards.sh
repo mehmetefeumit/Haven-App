@@ -1541,7 +1541,7 @@ native_self_test() {
 #      the bridge (so a failed bring-up still re-arms), behind a catch. The arm
 #      only registers: the worker's one Workmanager().initialize is the UI
 #      enable path's, since one from the FGS isolate would replace the stored
-#      dispatcher (the e2e-background-catchup lane's own among them).
+#      dispatcher (the background-catchup lane's own among them).
 check_catchup_rearm() { # <background_location_task.dart> <background_catchup_worker.dart>
   local rc=0 onstart top gate arm bridge mentions guarded wview inits reg body flag android call
   onstart="$(fn_slice 'Future<void> onStart(DateTime timestamp, TaskStarter starter)' "$1")"

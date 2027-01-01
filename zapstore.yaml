@@ -9,7 +9,7 @@
 # `images:` (screenshots) and `changelog:` are intentionally omitted until those
 # files exist — pointing at a missing file makes `zsp publish` fail.
 
-repository: https://github.com/mehmetefeumit/Haven-App
+repository: https://github.com/efefe34/Haven-App
 
 # Whitelisting key. The relay fetches this file from the repo and only accepts
 # Haven's release events whose author matches this pubkey. The ZAPSTORE_SIGN_WITH
@@ -62,7 +62,7 @@ description: |
     For more information about Haven and the technologies/protocols related to
     it, see below:
 
-    - Haven Source Code: https://github.com/mehmetefeumit/Haven-App
+    - Haven Source Code: https://github.com/efefe34/Haven-App
     - Nostr Protocol: https://nostr.org/
     - Marmot Protocol: https://github.com/marmot-protocol/marmot
 

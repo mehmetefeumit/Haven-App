@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# In-guest egress gate for e2e-android.yml: on the AVD, the app reaches the
+# In-guest egress gate for the core lanes (the `core-poll` and `core-live` rows
+# of tooling/e2e/lanes.json): on the AVD, the app reaches the
 # lane's own relays and nothing else, and a run in which it did not is red.
 #
 # setup-network-guard.sh watches the runner from the HOST, where every guest
@@ -84,7 +85,7 @@
 # the counters must balance (judged = loopback + allowed + elsewhere, elsewhere
 # = the sum of its classes) in one snapshot, or they were misread (rc 3).
 #
-# ## Platform (e2e-android.yml boots api-34 google_apis x86_64)
+# ## Platform (the core rows boot api-34 google_apis x86_64)
 #
 #   * `adb root` works on google_apis (userdebug) images and not on
 #     google_play/user builds; run-b8-clock-skew.sh and run-android-resume.sh
@@ -240,6 +241,20 @@ app_uids() {
     }' <<<"$1" | sort -u
 }
 
+# pm_refusal <guest reply> — why pm's listing failed: its exit code and a fixed
+# phrase, or the class of the first platform exception it named. The rest of
+# pm's text is never printed (Rule 15).
+pm_refusal() {
+  local said why=""
+  said="$(section "$1" @pm @pm-rc)"
+  case "${said}" in
+    *"Can't find service"*) why="no package service" ;;
+    *"Failure calling service"*) why="the call to the package service failed" ;;
+    *) why="$(grep -m1 -oE '(java|android)(\.[a-z]+)+\.[A-Z][A-Za-z]*(Exception|Error)' <<<"${said}" | head -n 1 || true)" ;;
+  esac
+  echo "pm exit $(marker "$1" @pm-rc), ${why:-no known reason}"
+}
+
 # judged_ranges <held uids, one per line> — the app range minus them, as
 # iptables owner ranges ("a-b", or "a" alone).
 judged_ranges() {
@@ -318,7 +333,7 @@ for t in iptables ip6tables iptables-restore ip6tables-restore; do
   if command -v "$t" >/dev/null 2>&1; then echo "@have $t"; fi
 done
 echo "@pm"
-pm list packages -U -u 2>/dev/null
+pm list packages -U -u 2>&1
 echo "@pm-rc $?"
 echo "@end"
 EOF
@@ -355,7 +370,7 @@ guest_collect() {
 echo "@uid $(id -u)"
 for t in iptables ip6tables; do echo "@L $t"; $t -w -nvxL 2>/dev/null; echo "@L-rc $t $?"; done
 echo "@pm"
-pm list packages -U -u 2>/dev/null
+pm list packages -U -u 2>&1
 echo "@pm-rc $?"
 EOF
   guest_teardown
@@ -403,7 +418,7 @@ state_get() {
 
 arm_failed() {
   write_state "status=failed" "reason=$1"
-  err "ERROR: the app egress check could not be installed: $1. Infrastructure, not a verdict about the app: the drive still runs, and the App egress verdict step will be red (rc 3)."
+  err "ERROR: the app egress check could not be installed: $1. Infrastructure, not a verdict about the app: the drive still runs, and the app-egress-verdict oracle in \`Finish the lane\` will be red (rc 3)."
 }
 
 do_arm() {
@@ -422,7 +437,7 @@ do_arm() {
   for fam in iptables ip6tables iptables-restore ip6tables-restore; do
     grep -qxF "@have ${fam}" <<<"$(tr -d '\r' <<<"${out}")" || { arm_failed "the guest has no ${fam}"; return 0; }
   done
-  [[ "$(marker "${out}" @pm-rc)" == 0 ]] || { arm_failed "the guest's package list could not be read"; return 0; }
+  [[ "$(marker "${out}" @pm-rc)" == 0 ]] || { arm_failed "the guest's package list could not be read ($(pm_refusal "${out}"))"; return 0; }
   out="$(section "${out}" @pm @pm-rc)"
   held="$(app_uids "${out}" held)"
   app="$(app_uids "${out}" app)"
@@ -540,7 +555,7 @@ judge() {
   done
 
   if [[ "$(marker "${out}" @pm-rc)" != 0 ]]; then
-    write_verdict "${RC_UNOBSERVABLE}" "the package list could not be read, so the judged UIDs cannot be attributed to the app"
+    write_verdict "${RC_UNOBSERVABLE}" "the package list could not be read ($(pm_refusal "${out}")), so the judged UIDs cannot be attributed to the app"
     return 0
   fi
   held=" $(state_get held) "
@@ -644,6 +659,8 @@ if [ -f "${FAKE}/root-refused" ]; then echo 2000; else echo 0; fi
 EOF
   cat > "${gb}/pm" <<'EOF'
 #!/bin/sh
+[ -f "${FAKE}/pm-refuses" ] && { cat "${FAKE}/pm-refuses" >&2; exit 255; }
+[ -f "${FAKE}/pm-warns" ] && cat "${FAKE}/pm-warns" >&2
 cat "${FAKE}/pm.out"
 EOF
   # iptables: -N/-A probes, -S read-back from what restore installed, -nvxL
@@ -879,6 +896,24 @@ COMMIT'
   run_case "counters unbalanced" 3 "counters could not be read: iptables's do not balance" unbalanced
   no_uids() { printf 'package:android\npackage:com.google.android.gms\n' > "$1/pm.out"; }
   run_case "uid not resolvable" 3 'package UIDs could not be resolved' no_uids
+  # pm's own words carry a package and a UID here: only the exception's class
+  # may be printed (run_case refuses the rest).
+  pm_throws() { printf '%s\n' "Exception occurred while executing 'list':" 'java.lang.RuntimeException: android.os.DeadSystemException: com.example.planted.vendor 10121' > "$1/pm-refuses"; }
+  run_case "pm throws" 3 "package list could not be read \(pm exit 255, java\.lang\.RuntimeException\)\. Infra" pm_throws
+  pm_warns() { echo 'WARNING: com.example.planted.vendor uid:10199' > "$1/pm-warns"; }
+  run_case "pm warns and lists" 0 'clean: the app.s 40 packet' pm_warns
+  if [[ "$(cat "${LAST_DIR}/restored-iptables")" != "${judged_head}${allowed4}${classes_tail}" ]]; then
+    echo "SELF-TEST FAIL (pm warns and lists): a line that is no package row changed the judged UIDs" >&2
+    fail=1
+  fi
+  no_service() { echo "cmd: Can't find service: package" > "$1/pm-refuses"; }
+  run_case "no package service" 3 'could not be read \(pm exit 255, no package service\)' no_service
+  call_fails() { echo 'cmd: Failure calling service package: Failed transaction (2147483646)' > "$1/pm-refuses"; }
+  run_case "package service call fails" 3 'could not be read \(pm exit 255, the call to the package service failed\)' call_fails
+  pm_odd() { echo 'Error: com.example.planted.vendor' > "$1/pm-refuses"; }
+  run_case "pm refuses unexplained" 3 'could not be read \(pm exit 255, no known reason\)' pm_odd
+  late() { echo 'cp "${FAKE}/refuse-late" "${FAKE}/pm-refuses"' > "$1/after-arm"; echo "cmd: Can't find service: package" > "$1/refuse-late"; }
+  run_case "pm refuses at collect" 3 'could not be read \(pm exit 255, no package service\), so the judged UIDs' late
   # Installed at arm (its UID judged), reinstalled under another: both judged.
   reinstalled() {
     printf 'package:%s uid:10190\n' "${PKG}" >> "$1/pm.out"
@@ -934,30 +969,29 @@ COMMIT'
   rc=0; bash "${SELF_PATH}" nonsense >/dev/null 2>&1 || rc=$?
   [[ "${rc}" == 2 ]] || { echo "SELF-TEST FAIL (usage): wanted rc 2, got ${rc}" >&2; fail=1; }
 
-  # The lane's wiring: arm after the host guard and before the drive, collect
-  # after it with the drive's rc, in the drive step; the verdict a step of its own.
-  local wf
-  wf="$(cd "$(dirname "${SELF_PATH}")/../../.." && pwd)/.github/workflows/e2e-android.yml"
-  if ! grep -qE "setup-network-guard\.sh install && bash tooling/e2e/ci/app-egress-gate\.sh arm && .*bash tooling/e2e/ci/run-single-avd-scenario\.sh [^;']*; HAVEN_DRIVE_RC=\\\$\? bash tooling/e2e/ci/app-egress-gate\.sh collect'" "${wf}" \
-     || ! grep -qE '^ +run: bash tooling/e2e/ci/app-egress-gate\.sh verdict$' "${wf}"; then
-    echo "SELF-TEST FAIL (wiring): e2e-android.yml must arm before the drive, collect after it in the same step, and run the verdict as a step" >&2
-    fail=1
+  # The lanes' wiring, as `lane.sh render` writes each row: arm after the host
+  # guard and before the drive, collect after it with the drive's rc, in the
+  # drive step; the verdict after the wire oracles, in a step nothing before it
+  # can skip and whose red skips nothing after it.
+  local wf="${SELF_TMP}/lanes.yml" row order
+  if ! bash "$(dirname "${SELF_PATH}")/lane.sh" render "${wf}"; then
+    echo "SELF-TEST FAIL (wiring): the lanes do not render" >&2; fail=1
   fi
-  # A red verdict must skip nothing: it runs after the wire oracles (which run
-  # only on success()) and whatever failed before it, and every later step
-  # carries its own condition.
-  local order
-  order="$(steps_order "${wf}")"
-  if [[ "${order}" != ok ]]; then
-    echo "SELF-TEST FAIL (wiring order): ${order}" >&2
-    fail=1
-  fi
-  # The order check itself: the verdict ahead of the oracles, an
-  # unconditioned step after it, and a verdict on success() are each refused.
+  for row in core-poll core-live; do
+    sed -n "/^  lane-${row}:\$/,/^  [a-z]/p" "${wf}" > "${SELF_TMP}/row.yml"
+    order="$(steps_order "${SELF_TMP}/row.yml")"
+    if [[ "${order}" != ok ]]; then
+      echo "SELF-TEST FAIL (wiring order, ${row}): ${order}" >&2
+      fail=1
+    fi
+  done
+  # The check itself: a verdict ahead of the oracles, an unconditioned step
+  # after it, a verdict on success(), and a drive that never collects are each
+  # refused.
   local cond="        if: \${{ !cancelled() && steps.checkout.outcome == 'success' }}"
-  local drive='      - name: Run e2e_combined on the emulator'
-  local oracle='      - name: Wire privacy oracles'
-  local verdict='      - name: App egress verdict'
+  local drive=$'      - name: Drive\n          script: bash -c \'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && bash tooling/e2e/ci/run-single-avd-scenario.sh a.dart=a.apk; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect\''
+  local oracle=$'      - name: Oracles\n          bash tooling/e2e/ci/check-wire-journal.sh --journal j'
+  local verdict=$'      - name: Verdict\n          bash tooling/e2e/ci/app-egress-gate.sh verdict'
   local later='      - name: Upload failure artifacts'
   local wo="${SELF_TMP}/order.yml"
   printf '%s\n' "${drive}" "${oracle}" "${verdict}" "${cond}" "${later}" '        if: failure()' > "${wo}"
@@ -968,6 +1002,8 @@ COMMIT'
   [[ "$(steps_order "${wo}")" == *"has no if:"* ]] || { echo "SELF-TEST FAIL (order check): passed a later step a red verdict would skip" >&2; fail=1; }
   printf '%s\n' "${drive}" "${oracle}" "${verdict}" '        if: success()' > "${wo}"
   [[ "$(steps_order "${wo}")" == *"must run on !cancelled()"* ]] || { echo "SELF-TEST FAIL (order check): passed a verdict on success()" >&2; fail=1; }
+  printf '%s\n' "${drive%%; HAVEN*}'" "${oracle}" "${verdict}" "${cond}" > "${wo}"
+  [[ "$(steps_order "${wo}")" == *"is missing"* ]] || { echo "SELF-TEST FAIL (order check): passed a drive that never collects" >&2; fail=1; }
 
   if (( fail )); then
     echo "app-egress-gate: SELF-TEST FAILED" >&2
@@ -980,19 +1016,17 @@ COMMIT'
 # sits among the job's steps (one job; steps at six spaces, keys at eight).
 steps_order() {
   awk -v cond="if: \${{ !cancelled() && steps.checkout.outcome == 'success' }}" '
-    /^      - name: / { n++; name[n] = substr($0, 15); has_if[n] = 0; next }
-    n && /^        if: / { has_if[n] = 1; if (name[n] == "App egress verdict") vif = substr($0, 9) }
+    /^      - name: / { n++; name[n] = substr($0, 15); next }
+    n && /^        if: / { ifs[n] = substr($0, 9) }
+    /setup-network-guard\.sh install && bash tooling\/e2e\/ci\/app-egress-gate\.sh arm && .*bash tooling\/e2e\/ci\/run-single-avd-scenario\.sh [^;\047]*; HAVEN_DRIVE_RC=[$]\? bash tooling\/e2e\/ci\/app-egress-gate\.sh collect\047$/ { drive = NR }
+    /^ +bash tooling\/e2e\/ci\/check-wire-/ { oracle = NR }
+    /^ +bash tooling\/e2e\/ci\/app-egress-gate\.sh verdict$/ { verdict = NR; at = n }
     END {
-      for (i = 1; i <= n; i++) {
-        if (name[i] == "Run e2e_combined on the emulator") drive = i
-        if (name[i] == "Wire privacy oracles") oracle = i
-        if (name[i] == "App egress verdict") verdict = i
-      }
-      if (!drive || !oracle || !verdict) { print "the drive, oracle or verdict step is missing"; exit }
-      if (verdict < drive || verdict < oracle) { print "the verdict step must follow the drive and the wire oracles"; exit }
-      if (vif != cond) { print "the verdict step must run on !cancelled() after a checkout, whatever failed before it"; exit }
-      for (i = verdict + 1; i <= n; i++)
-        if (!has_if[i]) { print "step \"" name[i] "\" after the verdict has no if: and a red verdict would skip it"; exit }
+      if (!drive || !oracle || !verdict) { print "the drive that arms and collects, the wire oracles or the verdict is missing"; exit }
+      if (verdict < drive || verdict < oracle) { print "the verdict must follow the drive and the wire oracles"; exit }
+      if (ifs[at] != cond) { print "the verdict step must run on !cancelled() after a checkout, whatever failed before it"; exit }
+      for (i = at + 1; i <= n; i++)
+        if (!(i in ifs)) { print "step \"" name[i] "\" after the verdict has no if: and a red verdict would skip it"; exit }
       print "ok"
     }' "$1"
 }

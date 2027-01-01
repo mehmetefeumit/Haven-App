@@ -615,7 +615,7 @@ reviewer agents + `arb_parity_check.dart` + warning-free `flutter gen-l10n`.
   **structurally bound** inside the publish function bodies (function-span technique
   from `check_m7_native_wake_guards.sh`). Guard lands FIRST and fails exit-2
   (misconfiguration) until `profile/` exists — the correct RED state.
-- **New e2e lane** `e2e-profile.yml` (parallel with existing lanes): Android job =
+- **New e2e lane** `e2e-profile.yml` (deleted) (parallel with existing lanes): Android job =
   existing strfry script + new `tooling/e2e/ci/start-blossom.sh` running
   `ghcr.io/hzrd149/blossom-server` **sha256-pinned** (WN's digest; re-verify) with a
   checked-in config; emulator reaches `ws://10.0.2.2:7777` / `http://10.0.2.2:3000`
@@ -649,7 +649,7 @@ reviewer agents + `arb_parity_check.dart` + warning-free `flutter gen-l10n`.
 | M8 | R6 FFI block + regenerate_frb; F2 `NostrProfileService` + providers (flag-gated; refresh provider non-autoDispose) | M4–M7 |
 | M9 | F3/F4 Identity UI + consent flow (DisplayNameCard reseed relaxation; cache-first own-profile provider) + member tiles/markers (self-row dedicated path; marker names resolved cache-only in the locations provider) + refresh triggers | M8 |
 | M10 | F5 member detail sheet (petnames + copy-npub; tile semantics untouched) | M8 |
-| M11 | T8 e2e lane: blossom scripts + local-blossom binary + `e2e_profile_sharing.dart` + `e2e-profile.yml` | M9 |
+| M11 | T8 e2e lane: blossom scripts + local-blossom binary + `e2e_profile_sharing.dart` + `e2e-profile.yml` (deleted) | M9 |
 | M12 | F6 l10n: 13-locale translate + independent review agents; parity + gen-l10n clean | M9,M10 |
 | M13 | Wire-compat tests written GREEN against old paths (incl. seen-vs-retry routing), then **cutover commit**: flip/remove flag; delete old Rust modules + FFI + Flutter files + their tests; wire-compat stays GREEN; coverage checked before/after | M5,M6,M9–M12 |
 | M14 | Full sweep: cargo test/clippy/fmt, flutter test/analyze, coverage, all guards, all e2e lanes; **security-reviewer** pass (identity-signer FFI paths, SSRF filter, retraction gates) + **ui-ux-reviewer** pass (consent dialog, visibility notes, member detail sheet a11y) | M13 |

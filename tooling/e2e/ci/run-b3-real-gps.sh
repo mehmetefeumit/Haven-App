@@ -86,7 +86,8 @@
 # loss: there was no product to observe. Still a red.
 #
 # Required env (set by the calling job; MUST match what the APK was built
-# with — build-b3-real-gps-apk.sh bakes the same pair as --dart-defines):
+# with — `lane.sh build` bakes the row's env, this pair included, as
+# --dart-defines):
 #   HAVEN_B3_GEO_LAT   latitude injected with `adb emu geo fix`
 #   HAVEN_B3_GEO_LON   longitude injected with `adb emu geo fix`
 #
@@ -657,7 +658,7 @@ readonly TARGET="${2:-integration_test/b3_real_gps_test.dart}"
 
 # Bounds the drive only. The step's `run-with-deadline.sh` wrapper bounds
 # install (and its broadcast barrier) + grants + GPS seeding + the oracle on
-# top; the sum is derived at e2e-real-gps.yml's drive step, and see
+# top; the sum is scripts/ci/check_e2e_lane_budget.sh's, and see
 # scripts/ci/check_e2e_step_timeout_ordering.sh for the ordering invariant.
 #
 # Sizing: the target's own budget is arming (~60s under emulator mlock
@@ -669,7 +670,7 @@ readonly TARGET="${2:-integration_test/b3_real_gps_test.dart}"
 readonly DRIVE_TIMEOUT="${B3_DRIVE_TIMEOUT:-14m}"
 
 # How long SIGKILL follows the drive's SIGTERM at DRIVE_TIMEOUT: a term in
-# this lane's worst case, which its workflow derives at the drive step.
+# this lane's worst case, which check_e2e_lane_budget.sh derives.
 readonly DRIVE_KILL_AFTER_SECS=30
 
 # `adb emu geo fix` re-issue period (trap 1 in the header). The seeded
@@ -686,7 +687,7 @@ readonly GEO_LAT="${HAVEN_B3_GEO_LAT:-}"
 readonly GEO_LON="${HAVEN_B3_GEO_LON:-}"
 if [[ -z "${GEO_LAT}" || -z "${GEO_LON}" ]]; then
   echo "ERROR: HAVEN_B3_GEO_LAT / HAVEN_B3_GEO_LON must be set, and must" >&2
-  echo "       match the values build-b3-real-gps-apk.sh baked into the APK." >&2
+  echo "       match the values baked into the APK as --dart-defines." >&2
   exit 2
 fi
 # Validated because both values are interpolated into an `adb emu geo fix`

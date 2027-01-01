@@ -90,7 +90,7 @@ const String m7CiOneOffUniqueName = 'm7-ci-catchup-oneshot';
 /// Logged by [m7CiCallbackDispatcher] once the `ws://` loopback opt-in is
 /// installed in the cold worker process.
 ///
-/// The `e2e-background-catchup` lane greps this VERBATIM to distinguish
+/// The `background-catchup` lane greps this VERBATIM to distinguish
 /// "the worker could reach the relay and found nothing" from "the worker was
 /// never able to reach the relay". Those produce the same `locations=0`
 /// counter and mean opposite things, and conflating them is how a delivery

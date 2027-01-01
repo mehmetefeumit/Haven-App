@@ -16,7 +16,8 @@
 #
 # The three wrappers that build on the host before they install
 # (run-b7-ios-auth-tier.sh, run-b4-ios-real-gps.sh, run-ios-bg-publish.sh) call
-# `ios_sim_checkpoint` between that build and the install. At the JOB's first
+# `ios_sim_checkpoint` between that build and the install; launch-gate-ios.yml
+# calls it once, between its build and the launch gate. At the JOB's first
 # checkpoint nothing of ours has run on the simulator, so one that is not
 # Booted is infrastructure: it is booted again, once per job, with every step
 # bounded by wall clock and the sum priced into the lanes' overhead
@@ -35,6 +36,13 @@
 # Neither failure is retryable: the wrapper's exit trap records it
 # (ios-flake-lib.sh), and a failed re-boot is a human's re-run on a fresh
 # runner.
+#
+# In a batch, where one job drives several lanes on one simulator
+# (ios-batch.sh), "the job" above is the lane: `ios_sim_lane_boundary`, at each
+# lane's end, charges a loss to the lane if it ran an app, and then boots the
+# simulator again and gives the next lane a first checkpoint of its own. A lane
+# whose wrapper asks after a build of its own gets another once its reset is
+# done (`ios_sim_fresh_checkpoint`): no app of it has run by then.
 #
 # Nothing here prints the device's UDID (Security Rule 15); the self-test
 # asserts it.
@@ -57,12 +65,13 @@ _HAVEN_IOS_SIM_LIB_SOURCED=1
 # Wall-clock bounds on the re-boot path, in seconds. Not readonly only so the
 # self-test can shorten one inside a subshell.
 #
-# The boot and its wait: measured boots of the whole boot step are 136-215 s,
-# and that step also chooses a runtime and may create the device. A re-boot of
-# a device that has already booted once does neither, so the worst boot ever
-# seen bounds its wait. The boot step's own cap is ~4x that, for a cold first
-# boot; spending 4x here would cost every attempt of these lanes 10 more
-# minutes of priced overhead for a re-boot that has never been measured slower.
+# The boot and its wait: the wait is the slowest whole boot step (136-215 s) of
+# the 32 measured in 2026-07 and 08. Boot steps have grown since: 259 of
+# 2026-12 took 244 s at the median and 480 s at worst. That step also chooses a
+# runtime and may create the device, which a re-boot of a device that has
+# already booted once does not, and no re-boot has been timed; so a re-boot cut
+# short here (IOS-SIM-INFRA, "did not boot again") is the sign to raise the
+# wait, and with it the price below and every attempt's overhead.
 SIM_CKPT_BOOT_SECS=30
 SIM_CKPT_BOOTSTATUS_SECS=215
 # `simctl list` answers in about a second; after a CoreSimulatorService crash
@@ -77,7 +86,7 @@ SIM_CKPT_PROBE_SECS=5
 # one poll tick of overrun for each of the six bounded calls, inside it.
 SIM_CKPT_PRICE_SECS=300
 
-readonly SIM_CKPT_SELF_TEST_FIXTURES=17
+readonly SIM_CKPT_SELF_TEST_FIXTURES=24
 
 # Overridable ONLY so the self-test runs hermetically, as ios_retry_state_dir.
 ios_sim_state_dir() {
@@ -194,6 +203,21 @@ _ios_sim_unread() {
        "not judged here, and the install goes ahead."
 }
 
+# Boots the device again and waits for it, each step bounded; 1 when it did
+# not come back.
+_ios_sim_reboot() {
+  # `boot` refuses a device that is already booting; the wait below decides.
+  ios_sim_bounded "${SIM_CKPT_BOOT_SECS}" xcrun simctl boot "$1" >/dev/null 2>&1 || true
+  # Its output names the device, so none of it reaches the log.
+  ios_sim_bounded "${SIM_CKPT_BOOTSTATUS_SECS}" \
+    xcrun simctl bootstatus "$1" -b >/dev/null 2>&1 || return 1
+  if ! ios_sim_bounded "${SIM_CKPT_LOG_CONFIG_SECS}" \
+         ios_sim_persist_log_config "$1" >/dev/null 2>&1; then
+    echo "WARNING: could not mark the frb_user oslog subsystem persistent again" \
+         "after the re-boot; the runtime log scanner's Rust plant may be evicted." >&2
+  fi
+}
+
 # ios_sim_checkpoint <udid> — see the header.
 ios_sim_checkpoint() {
   local udid="$1" dir first state restarted free
@@ -213,12 +237,12 @@ ios_sim_checkpoint() {
     esac
     if [[ "$(cat "${first}")" == handed ]]; then
       echo "::error::IOS-SIM-LOST: the simulator is '${state}', not Booted, and" \
-           "an app has run on it since the job's first checkpoint, so its loss" \
+           "an app has run on it since a checkpoint could last boot it, so its loss" \
            "is not attributed to infrastructure and it is not booted again." >&2
       return 1
     fi
     echo "::error::IOS-SIM-INFRA: the simulator is '${state}', not Booted, and" \
-         "the job's one re-boot was already spent. Not retryable on this runner." >&2
+         "the one re-boot was already spent. Not retryable on this runner." >&2
     return 3
   fi
 
@@ -238,27 +262,65 @@ ios_sim_checkpoint() {
 
   restarted="$(ios_sim_service_restarted)"
   free="$(ios_sim_memory_free)"
-  # `boot` refuses a device that is already booting; the wait below decides.
-  ios_sim_bounded "${SIM_CKPT_BOOT_SECS}" xcrun simctl boot "${udid}" >/dev/null 2>&1 || true
-  # Its output names the device, so none of it reaches the log.
-  if ! ios_sim_bounded "${SIM_CKPT_BOOTSTATUS_SECS}" \
-         xcrun simctl bootstatus "${udid}" -b >/dev/null 2>&1; then
-    echo "::error::IOS-SIM-INFRA: the simulator was '${state}' at the job's first" \
-         "checkpoint, before any app ran on it, and did not boot again within" \
+  if ! _ios_sim_reboot "${udid}"; then
+    echo "::error::IOS-SIM-INFRA: the simulator was '${state}' at the lane's first" \
+         "checkpoint, before any app of the lane ran on it, and did not boot again within" \
          "${SIM_CKPT_BOOTSTATUS_SECS}s (service restarted since boot: ${restarted};" \
          "host memory free: ${free}). Not retryable on this runner: re-run the job." >&2
     return 3
   fi
-  if ! ios_sim_bounded "${SIM_CKPT_LOG_CONFIG_SECS}" \
-         ios_sim_persist_log_config "${udid}" >/dev/null 2>&1; then
-    echo "WARNING: could not mark the frb_user oslog subsystem persistent again" \
-         "after the re-boot; the runtime log scanner's Rust plant may be evicted." >&2
-  fi
-  echo "::warning::IOS-SIM-INFRA: the simulator was '${state}' at the job's first" \
-       "checkpoint, before any app ran on it, and was booted again (service" \
+  echo "::warning::IOS-SIM-INFRA: the simulator was '${state}' at the lane's first" \
+       "checkpoint, before any app of the lane ran on it, and was booted again (service" \
        "restarted since boot: ${restarted}; host memory free: ${free})."
   echo handed > "${first}"
   return 0
+}
+
+# ios_sim_fresh_checkpoint — the next checkpoint is a first one again. Only for a
+# caller that knows that no app has run since the last one.
+ios_sim_fresh_checkpoint() { rm -f "$(ios_sim_state_dir)/first-checkpoint"; }
+
+# ios_sim_handed_over — a checkpoint has passed the simulator to the lane, so an
+# app may have run on it.
+ios_sim_handed_over() { [[ "$(cat "$(ios_sim_state_dir)/first-checkpoint" 2>/dev/null)" == handed ]]; }
+
+# ios_sim_lane_boundary <udid> <driven|idle> — a batch's lane has ended. If it
+# drove an app on the simulator, one that is not Booted now is that lane's loss,
+# whatever its drive said; an idle lane's is nobody's. No app of the next lane
+# has run yet, so booting again re-rolls nothing.
+#
+#   0  Booted, or not read (the marker stays, so a loss found later is still
+#      IOS-SIM-LOST and never re-booted away); or gone in an idle lane, and
+#      booted again for the next one
+#   1  IOS-SIM-LOST: the lane lost it; booted again for the next one
+#   3  gone, and it cannot be booted again: no lane can follow
+ios_sim_lane_boundary() {
+  local udid="$1" driven="$2" state seen
+  state="$(ios_sim_state "${udid}")"
+  case "${state}" in
+    Booted) ios_sim_fresh_checkpoint; return 0 ;;
+    unknown)
+      echo "::warning::IOS-SIM-UNREAD: the simulator's state could not be read at" \
+           "the end of this lane; the next lane's reset decides whether it is there."
+      return 0
+      ;;
+  esac
+  seen="(service restarted since boot: $(ios_sim_service_restarted); host memory free: $(ios_sim_memory_free))"
+  if [[ "${driven}" == driven ]]; then
+    echo "::error::IOS-SIM-LOST: the simulator is '${state}', not Booted, at the end" \
+         "of a lane that ran an app on it, so its loss is this lane's ${seen}." >&2
+  else
+    echo "::warning::IOS-SIM-INFRA: the simulator is '${state}', not Booted, and" \
+         "this lane ran no app on it, so its loss is not this lane's ${seen}."
+  fi
+  if [[ "${state}" == absent ]] || ! _ios_sim_reboot "${udid}"; then
+    echo "::error::IOS-SIM-INFRA: the simulator could not be booted again; no" \
+         "further lane of this job can run. Re-run the job." >&2
+    return 3
+  fi
+  ios_sim_state_reset
+  echo "The simulator was booted again for the next lane."
+  [[ "${driven}" != driven ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -339,7 +401,7 @@ STUB
              bash -c 'source "$1"
                [[ -z "${TEST_BOOTSTATUS_SECS:-}" ]] || SIM_CKPT_BOOTSTATUS_SECS="${TEST_BOOTSTATUS_SECS}"
                [[ -z "${TEST_READ_SECS:-}" ]] || SIM_CKPT_READ_SECS="${TEST_READ_SECS}"
-               ios_sim_checkpoint "$2"' _ "${BASH_SOURCE[0]}" "${target}" 2>&1)" \
+               "${TEST_CALL:-ios_sim_checkpoint}" "$2" ${TEST_ARG:-}' _ "${BASH_SOURCE[0]}" "${target}" 2>&1)" \
       || rc=$?
     printf '%s\n' "${out}" >> "${out_all}"
     events="$(tr '\n' ';' < "${tmp}/sim/events")"
@@ -499,6 +561,43 @@ STUB
     fail=1
   else
     printf '  PASS the re-boot path (%ss) fits its price (%ss)\n' "${sum}" "${SIM_CKPT_PRICE_SECS}"
+  fi
+
+  # (B) The lane boundary of a batch. Booted: the next lane has a first
+  #     checkpoint of its own, so a simulator lost before its app is re-booted.
+  local reboot="boot;bootstatus;log-config log config --subsystem frb_user --mode level:debug,persist:debug;"
+  fixture "\"rt.27-2\":[$(dev "${target}" Booted)]"
+  echo handed > "${tmp}/state/first-checkpoint"
+  check "a lane that leaves the simulator Booted hands the next one a first checkpoint" 0 "" - \
+    TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven
+  sed -i.bak 's/"Booted"/"Shutdown"/' "${tmp}/sim/devices.json"
+  check "…so a loss before the next lane's app is re-booted, not LOST" 0 "${reboot}" \
+    '^::warning::IOS-SIM-INFRA'
+  # A loss at the lane's end is that lane's, and booted again for the next.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  echo handed > "${tmp}/state/first-checkpoint"
+  check "a simulator lost by a lane reds that lane and is booted for the next" 1 "${reboot}" \
+    "^::error::IOS-SIM-LOST: .*'Shutdown'.*this lane's" TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "one that cannot be booted again ends the batch" 3 "boot;bootstatus;" \
+    '^::error::IOS-SIM-INFRA: .*no further lane' TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven \
+    FAKE_BOOTSTATUS_RC=1
+  # A lane that ran no app on it is not charged with it.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "a loss in a lane that ran no app is not that lane's, and is booted for the next" 0 "${reboot}" \
+    '^::warning::IOS-SIM-INFRA: .*not this lane' TEST_CALL=ios_sim_lane_boundary TEST_ARG=idle
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "…and one that cannot be booted again still ends the batch" 3 "boot;bootstatus;" \
+    '^::error::IOS-SIM-INFRA: .*no further lane' TEST_CALL=ios_sim_lane_boundary TEST_ARG=idle \
+    FAKE_BOOTSTATUS_RC=1
+  # Not read: the marker stays, or a later re-boot would hide this lane's loss.
+  fixture "\"rt.27-2\":[$(dev "${target}" Booted)]"
+  echo handed > "${tmp}/state/first-checkpoint"
+  printf '{"devices":' > "${tmp}/sim/devices.json"
+  check "an unread boundary keeps the checkpoint spent" 0 "" '^::warning::IOS-SIM-UNREAD' \
+    TEST_CALL=ios_sim_lane_boundary TEST_ARG=driven
+  if [[ "$(cat "${tmp}/state/first-checkpoint" 2>/dev/null)" != handed ]]; then
+    echo "SELF-TEST FAIL: an unread boundary gave the next lane a re-boot" >&2; fail=1
   fi
 
   # (12) No line any checkpoint printed names a device (Security Rule 15).

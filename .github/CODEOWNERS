@@ -35,7 +35,7 @@
 # Default. A solo repo today; stated explicitly so adding a maintainer is a
 # deliberate edit here rather than an implicit grant.
 # ---------------------------------------------------------------------------
-*                                       @mehmetefeumit
+*                                       @efefe34
 
 # ---------------------------------------------------------------------------
 # The privacy manifest and its contract. The single highest-value target: the
@@ -43,7 +43,7 @@
 # Editing it can relabel an assertion as an accepted deviation, or drop a
 # disclosure, and the gate reading it would still be green.
 # ---------------------------------------------------------------------------
-/docs/privacy/                          @mehmetefeumit
+/docs/privacy/                          @efefe34
 
 # ---------------------------------------------------------------------------
 # The guards themselves, their pinned expectation files, and the workflows that
@@ -57,12 +57,12 @@
 # --split-debug-info` and runs the committed-secrets guard on a release build,
 # so it is enforcement machinery on the same footing as the guards it invokes.
 # ---------------------------------------------------------------------------
-/.github/workflows/                     @mehmetefeumit
-/.github/dependabot.yml                 @mehmetefeumit
-/scripts/                               @mehmetefeumit
+/.github/workflows/                     @efefe34
+/.github/dependabot.yml                 @efefe34
+/scripts/                               @efefe34
 
 # This file. Without a rule for itself, one PR can remove every rule above it.
-/.github/CODEOWNERS                     @mehmetefeumit
+/.github/CODEOWNERS                     @efefe34
 
 # ---------------------------------------------------------------------------
 # The E2E harness. The RUNTIME half of the guarantees the static guards only
@@ -72,9 +72,9 @@
 # `scripts/ci/expected_test_skips.txt`, is a different manifest reconciled by a
 # different reporter, and is covered by the `/scripts/` rule above.
 # ---------------------------------------------------------------------------
-/tooling/e2e/ci/                        @mehmetefeumit
-/tooling/e2e/expected_drive_skips.txt   @mehmetefeumit
-/tooling/e2e/wire_allowlist.json        @mehmetefeumit
+/tooling/e2e/ci/                        @efefe34
+/tooling/e2e/expected_drive_skips.txt   @efefe34
+/tooling/e2e/wire_allowlist.json        @efefe34
 
 # ---------------------------------------------------------------------------
 # The proofs. `docs/privacy/privacy_invariants.json` cites tests under both of
@@ -85,8 +85,8 @@
 # Rule 8 interpolation, Rule 9 scrubbing, Rule 14 handle release,
 # announcement-key and throw-time reachability.
 # ---------------------------------------------------------------------------
-/haven-core/tests/                      @mehmetefeumit
-/haven/test/                            @mehmetefeumit
+/haven-core/tests/                      @efefe34
+/haven/test/                            @efefe34
 
 # ---------------------------------------------------------------------------
 # Security-critical Rust: MLS and Nostr event handling, the profile plane, the
@@ -96,21 +96,21 @@
 # `session.sqlite`, is minted under `haven-core/src/nostr/`) and carries
 # `HavenCore::update_location`, the entry point MapPage calls on every GPS fix.
 # ---------------------------------------------------------------------------
-/haven-core/src/nostr/                  @mehmetefeumit
-/haven-core/src/circle/                 @mehmetefeumit
-/haven-core/src/profile/                @mehmetefeumit
-/haven-core/src/relay/                  @mehmetefeumit
-/haven-core/src/location/               @mehmetefeumit
-/haven-core/src/avatar/                 @mehmetefeumit
-/haven-core/src/tiles/                  @mehmetefeumit
-/haven-core/src/keyring_policy.rs       @mehmetefeumit
-/haven-core/src/api.rs                  @mehmetefeumit
-/haven-core/Cargo.toml                  @mehmetefeumit
-/haven-core/Cargo.lock                  @mehmetefeumit
-/haven-core/SECURITY.md                 @mehmetefeumit
-/haven/rust_builder/src/                @mehmetefeumit
-/haven/rust_builder/Cargo.toml          @mehmetefeumit
-/haven/rust_builder/Cargo.lock          @mehmetefeumit
+/haven-core/src/nostr/                  @efefe34
+/haven-core/src/circle/                 @efefe34
+/haven-core/src/profile/                @efefe34
+/haven-core/src/relay/                  @efefe34
+/haven-core/src/location/               @efefe34
+/haven-core/src/avatar/                 @efefe34
+/haven-core/src/tiles/                  @efefe34
+/haven-core/src/keyring_policy.rs       @efefe34
+/haven-core/src/api.rs                  @efefe34
+/haven-core/Cargo.toml                  @efefe34
+/haven-core/Cargo.lock                  @efefe34
+/haven-core/SECURITY.md                 @efefe34
+/haven/rust_builder/src/                @efefe34
+/haven/rust_builder/Cargo.toml          @efefe34
+/haven/rust_builder/Cargo.lock          @efefe34
 
 # ---------------------------------------------------------------------------
 # Security-critical Dart. The service layer is where raw secret bytes live in a
@@ -118,18 +118,18 @@
 # session openers — the ones `check_mls_session_single_owner.sh` pins by name
 # (Rule 14).
 # ---------------------------------------------------------------------------
-/haven/lib/src/services/                @mehmetefeumit
+/haven/lib/src/services/                @efefe34
 
 # ---------------------------------------------------------------------------
 # Platform manifests (permissions, background modes, INTERNET) and the
 # user-facing copy the privacy manifest binds its claims to.
 # ---------------------------------------------------------------------------
-/haven/android/app/src/main/AndroidManifest.xml  @mehmetefeumit
-/haven/ios/Runner/Info.plist                     @mehmetefeumit
-/haven/lib/l10n/                                 @mehmetefeumit
+/haven/android/app/src/main/AndroidManifest.xml  @efefe34
+/haven/ios/Runner/Info.plist                     @efefe34
+/haven/lib/l10n/                                 @efefe34
 
 # The instruction file every agent working in this repo reads first.
-/CLAUDE.md                              @mehmetefeumit
+/CLAUDE.md                              @efefe34
 
 # ===========================================================================
 # OWNER ACTION — required, and not doable from a commit

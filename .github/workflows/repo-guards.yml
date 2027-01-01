@@ -93,9 +93,11 @@ jobs:
     name: E2E harness self-tests
     if: ${{ inputs.group == 'all' || inputs.group == 'harness' }}
     runs-on: ubuntu-latest
-    # A hang guard sized from measurement: the rows took 17 min of work in run
-    # 50226643924 and the job 22.1 min in run 50370889887.
-    timeout-minutes: 30
+    # A hang guard sized from measurement: in five runs of 2026-12-28 and 29 the
+    # rows took 25 to 29 min one after another and the job up to 30, where a cap
+    # of 30 cancelled it with every row passed (job 162581483166). Each row has a
+    # cap of its own (scripts/ci/guards.manifest).
+    timeout-minutes: 45
     steps:
       - name: Checkout
         id: checkout

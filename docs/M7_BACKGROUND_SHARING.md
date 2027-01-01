@@ -547,9 +547,11 @@ xmllint checks:
 
 Not pinned: `maxDurationSecs: 25` (a tuning value). Existing checks 1–13 untouched.
 
-### D6 — Runtime-proof lane: NEW workflow `e2e-background-catchup.yml` + one orchestration script + three integration targets
+### D6 — Runtime-proof lane: NEW workflow `e2e-background-catchup.yml` (deleted) + one orchestration script + three integration targets
 
-**New workflow, not new `e2e-integration.yml` targets — because the existing lane's contract breaks
+*(Since 2026-12-27 the lane is the `background-catchup` row of `tooling/e2e/lanes.json`; its workflow is gone.)*
+
+**New workflow, not new `e2e-integration.yml` (deleted) targets — because the existing lane's contract breaks
 this test:** `run-single-avd-scenario.sh` **force-stops + uninstalls** the package before every drive;
 an uninstall clears JobScheduler + app data and `am force-stop` puts the app in stopped state, which
 **removes its JobScheduler jobs until the next explicit launch**. The M7 lane's whole point is
@@ -559,7 +561,7 @@ produced with `adb shell input keyevent HOME` + `adb shell am kill com.oblivious
 kill; does NOT enter stopped state; jobs survive).
 
 **Files:**
-- `.github/workflows/e2e-background-catchup.yml` (reusable, `workflow_call`) + a `ci.yml` fan-out entry
+- `.github/workflows/e2e-background-catchup.yml` (deleted) (reusable, `workflow_call`) + a `ci.yml` fan-out entry
   `needs: [rust-check]`.
 - `tooling/e2e/ci/run-m7-background-catchup.sh` — orchestrator (`set -euo pipefail`, trap cleanup,
   per-phase timeouts, evidence → `/tmp/m7-logs/`, ends with `scan-logs-for-secrets.sh /tmp/m7-logs/`).
@@ -603,15 +605,15 @@ kill; does NOT enter stopped state; jobs survive).
   `RebootReceiver` ABSENT from the installed package (`tools:node="remove"`, owner-directed
   2026-11-26, OD-R2) → `logcat -c` → force-run → assert `sweep complete` (post-boot cold wake works).
   *The FGS restart itself is not asserted here*: since 2026-11-26 it is the separate
-  `e2e-android-resume.yml` lane, two jobs since 2026-12-12, each on its own emulator. Job
-  `e2e_android_resume` (`tooling/e2e/ci/run-android-resume.sh`, legs U1 R U2 B1 B2 U3 WU F): the
+  resume lane, two jobs since 2026-12-12, each on its own emulator. Lane
+  `resume` (`tooling/e2e/ci/run-android-resume.sh`, legs U1 R U2 B1 B2 U3 WU F): the
   resume notice after an update without "Allow all the time", and no second one after a second
   update (once per cause); a SYSTEM start that publishes after an update and after a normal restart
   (`svc power shutdown`, whose `ACTION_SHUTDOWN` the shutdown proof needs) with it; the notice
   exactly once with it revoked — after the restart, or before it when the revoke's kill had its
   sticky restart refused, and then the boot posts nothing; publishing again once it is granted; and
   Task Manager's Stop (WU) or a force stop (F) followed by an update: nothing starts and no notice.
-  Job `e2e_android_resume_stop` (`tooling/e2e/ci/run-android-resume-stop.sh`, legs K S N W W2 C): a
+  Lane `resume-stop` (`tooling/e2e/ci/run-android-resume-stop.sh`, legs K S N W W2 C): a
   sticky restart after a SIGKILL with the battery-optimisation exemption; a Stop and then at once a
   normal restart (S) latches a stop verdict and starts nothing, with no notice after `user_stopped`
   and one after `stop_unproven`; a sudden power-off (N, `reboot -p`, no `ACTION_SHUTDOWN`) starts
@@ -632,7 +634,7 @@ kill; does NOT enter stopped state; jobs survive).
   grant **still exits 0** (verify with `dumpsys package`, never `$?`), and the permission→app-op sync
   is asynchronous on `FgThread`, so poll `cmd appops get` for `allow` rather than reading it once.
   Source-level finding, verified across the android11–android15 AOSP branches; the empirical
-  read-back is recorded on every run of the `e2e-fgs-publish` lane's probe. This does **not** by
+  read-back is recorded on every run of the `fgs-publish` lane's probe. This does **not** by
   itself unblock the on-boot assert — API 34+ additionally refuses to create a `location` foreground
   service from the background without that permission held, which is exactly why it is needed there.
 - **Phase C1 — pending-wipe no-op (runtime proof of the NEW gate):** `install -r` pending-wipe APK
@@ -673,7 +675,7 @@ kill; does NOT enter stopped state; jobs survive).
 ### D7 — iOS wiring proof in CI: one tiny extra sim target + a shell plist assert; the BGTask fire is owner-only
 
 `e2e_combined` pumps `HavenApp` directly — production `main()` never runs, so the mirror write is not
-exercisable there. Additions to `e2e-ios.yml` (both cheap, non-flaky):
+exercisable there. Additions to `e2e-ios.yml` (deleted) (both cheap, non-flaky):
 1. New target `integration_test/ios_bg_mirror_test.dart`, run as a SECOND `run-ios-sim-scenario.sh`
    invocation after `e2e_combined` (same booted sim + relay; pods/Rust cached). Asserts on a real iOS
    runtime: `writeCatchupEnabledMirror()` → SharedPreferences reads back `true`; the Swift teardown
@@ -794,8 +796,8 @@ the flag pin), new `m7_worker_setup_test.dart` / `m7_worker_pending_wipe_test.da
 `m7_worker_disable_test.dart` (D6), new `ios_bg_mirror_test.dart` (D7).
 
 **CI:** `scripts/ci/check_m7_native_wake_guards.sh` (checks 14a–14i + header, D5),
-`.github/workflows/e2e-background-catchup.yml` (new, D6), `ci.yml` (fan-out `needs: [rust-check]`),
-`e2e-ios.yml` (second scenario + plist assert, D7), `tooling/e2e/ci/run-m7-background-catchup.sh`
+`.github/workflows/e2e-background-catchup.yml` (deleted) (new, D6), `ci.yml` (fan-out `needs: [rust-check]`),
+`e2e-ios.yml` (deleted) (second scenario + plist assert, D7), `tooling/e2e/ci/run-m7-background-catchup.sh`
 (new orchestrator). `build-integration-apks.sh` needs NO change.
 
 **Docs:** this file + `docs/WN_RELAY_EPOCH_SYNC_MIGRATION.md` + `haven-core/SECURITY.md` per D9.
@@ -836,8 +838,8 @@ D6 Phase D (`write_lock.rs:128,149`; `manager.rs:6691,9765`).
 | Lane | New/changed | Proves |
 |---|---|---|
 | `repo-guards.yml` Background-wake invariants (existing, every push) | guard checks 14a–14i | released state pinned; silent regression to inert impossible |
-| `e2e-background-catchup.yml` (new, `needs: rust-check`) | Phases A/B/C1/C2 + secret scan | worker isolate boots Rust+SQLCipher+keyring cold; sweep decrypts real peer traffic; job survives reboot; RebootReceiver resolvable; consent + wipe gates hold at runtime with zero network |
-| `e2e-ios.yml` (extended) | second target + plist assert | mirror true on-device; Swift handlers registered/reachable |
+| `e2e-background-catchup.yml` (deleted) (new, `needs: rust-check`) | Phases A/B/C1/C2 + secret scan | worker isolate boots Rust+SQLCipher+keyring cold; sweep decrypts real peer traffic; job survives reboot; RebootReceiver resolvable; consent + wipe gates hold at runtime with zero network |
+| `e2e-ios.yml` (deleted) (extended) | second target + plist assert | mirror true on-device; Swift handlers registered/reachable |
 | `flutter test` / `cargo test` (existing) | §3 units | gate order, fail-modes, flag pins |
 
 All scripts checked-in under `tooling/e2e/ci/` with strict flags + trap cleanup + bounded polls +
@@ -893,7 +895,7 @@ adb logcat -v time | grep -m1 'sweep complete'                         # post-bo
 bash ../tooling/e2e/ci/scan-logs-for-secrets.sh /tmp/local-m7-logs/
 
 # 7. FGS resume after a reboot or an update (BootResumeReceiver, owner-directed 2026-11-26) —
-#    CI runs this as e2e-android-resume.yml; locally: install the plain app APK, onboard,
+#    CI runs this as the resume and resume-stop lanes; locally: install the plain app APK, onboard,
 #    Settings→Location→enable background sharing. The enable flow shows the background
 #    disclosure with the "Allow all the time" step and then, on Android 11+, requests
 #    ACCESS_BACKGROUND_LOCATION alone over haven.app/background_location (Android opens its
@@ -1338,7 +1340,7 @@ no device of that kind in CI; STILL AUTHORITATIVE** and needs a physical Android
   `LocationDisclosureDialog` with the all-time step, then the OS page.
 
 **Already covered — do NOT re-do here:** Android WorkManager wake / isolate bootstrap+decrypt / reboot
-re-arm / consent+pending-wipe no-ops / strfry silence → CI `e2e-background-catchup` lane + the local
+re-arm / consent+pending-wipe no-ops / strfry silence → CI `background-catchup` lane + the local
 pixel8a runbook (§5 / D6). iOS mirror write + handler registration → CI `e2e-ios`
 (`ios_bg_mirror_test.dart` + plist assert). Fork-safety / writer exclusion → deterministic Rust tests
 (`write_lock.rs`, `manager.rs`).
@@ -1354,8 +1356,8 @@ assume them, restoring the exact pre-M7-E posture (which shipped green):
 3. `background_location_manager.dart`: nothing (no boot option is set since 2026-11-26).
 4. `check_m7_native_wake_guards.sh`: revert checks 14a/14c/14e/14f/14g/14h/14i (14b/14d — the
    liveSync and RestartReceiver pins — stay; state-independent).
-5. `ci.yml`: remove the `e2e-background-catchup` fan-out entry (the lane's script self-guards on the flag
-   and fails loudly if forgotten). `e2e-ios.yml` mirror assert flips its expectation or is removed;
+5. `tooling/e2e/lanes.json`: remove the `background-catchup` row (the lane's script self-guards on the flag
+   and fails loudly if forgotten). The `ios-bg-mirror` row's mirror assert flips its expectation or is removed;
    `ios_bg_mirror_test.dart`'s internal `isTrue` assert flips too (A10).
 6. `ios_background_catchup_test.dart`: flag pin back to `isFalse`.
 
@@ -1394,9 +1396,9 @@ opt-out remains enforced even on stale builds.
 | Gate order flag→consent→wipe→fgs→foreground | single order unit test + guard 14g |
 | Job survives reboot (WorkManager persistence) | Phase B dumpsys-after-boot (bounded poll, A6) |
 | BootResumeReceiver resolvable for BOOT_COMPLETED + MY_PACKAGE_REPLACED, plugin RebootReceiver absent | Phase B query-receivers + guard 14c + `check_apk_resume_wiring.sh` (release APK) |
-| A reboot/update resumes the FGS only under the resume rule, else the notice, once for each cause | `e2e-android-resume.yml` job `e2e_android_resume`, legs U1 R U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` + guard 14s |
+| A reboot/update resumes the FGS only under the resume rule, else the notice, once for each cause | lane `resume`, legs U1 R U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` + guard 14s |
 | A sticky restart after a kill passes the same gate; a catch-up run while it shares (forced, unless one already has) reaches the Dart worker (the control that makes leg C's no-Dart check able to fail) and leaves both jobs enqueued | lane leg K (with the background grant + battery exemption only) + gate unit tests |
-| After the user's Stop nothing restarts sharing or connects until the user opens Haven — no reboot, update, watchdog run or catch-up run — and both jobs are cancelled; no notice is posted once Haven has read the Stop, and where it cannot tell, the one UNKNOWN notice of the next row (owner-directed 2026-12-11/12) | lane legs WU and F (job `e2e_android_resume`), S, W, W2 and C (job `e2e_android_resume_stop`) + `UserStopTest.kt` + `BootResumeTest.kt` + guards 14p, 14r, 14t |
+| After the user's Stop nothing restarts sharing or connects until the user opens Haven — no reboot, update, watchdog run or catch-up run — and both jobs are cancelled; no notice is posted once Haven has read the Stop, and where it cannot tell, the one UNKNOWN notice of the next row (owner-directed 2026-12-11/12) | lane legs WU and F (`resume`), S, W, W2 and C (`resume-stop`) + `UserStopTest.kt` + `BootResumeTest.kt` + guards 14p, 14r, 14t |
 | A reboot with no proof the task outlived its boot (no framework shutdown), or an Android 11–13 update, starts nothing and posts the notice once (cause UNKNOWN) | lane legs N and S + `UserStopTest.kt` (the verdict on every SDK, 11–13 included) + guards 14q, 14r (the real SDK reaches the verdict); no lane runs API 30–33 |
 | An iOS location launch (since 2026-11-28, D4: the first location event in a process no scene has brought to the front) resumes sharing only under Always + the current consent (v3 on iPhone) | host tests (incl. `foreground_start_up_gate_test.dart`'s `locationLaunch` re-read) + `check_ios_background_publish.sh` 4d/6d/9b/9c/20 + `RunnerTests` (the launch rule's truth table, and no launch after the foreground); device: §6 items 2–2l and 2m–2r (DEFERRED) |
 | FGS-vs-worker & authoring-vs-sweep exclusion | Rust tests `write_lock.rs:128` / `manager.rs:9765` + gates 3–4 |
@@ -1866,7 +1868,8 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   `decideResume`, starting the service or posting one resume notice; every system start of the
   service passes `SystemStartGate` first; "Allow all the time" is requested after the disclosure on
   Android 11+; a UI launch no longer stops a running service (the per-build stop removed, the
-  start/stop serialized). New lane `e2e-android-resume.yml`; the Android JVM unit tests run in
+  start/stop serialized). New lane `e2e-android-resume.yml` (deleted; since 2026-12-29 the `resume` and `resume-stop` rows of
+  `tooling/e2e/lanes.json`); the Android JVM unit tests run in
   `build-check.yml`. *Consent (OD-R3):* the background disclosure is versioned
   (`kBackgroundDisclosureVersion` = 2, `INV-L-RESUME-NEEDS-CURRENT-DISCLOSURE`); a user with an older
   acceptance sees the updated text once, at a foreground, and "Not now" keeps sharing while Haven
@@ -1991,7 +1994,7 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   it is running in the app's process its job is cancelled and registered again under the next
   generation. A cancelled work is enqueued afresh exactly as under `KEEP`, and no new call site
   arms either job, so the user's Stop holds as before. Proof: `ResumeWatchdogArmTest.kt` (Robolectric,
-  a real WorkManager 2.11.2: the orphan is registered again at the next arm, red under `KEEP`; a
+  the app's own WorkManager: the orphan is registered again at the next arm, red under `KEEP`; a
   healthy schedule's next run does not move, red under `REPLACE`), guard 14p (`UPDATE` required,
   any other policy refused), `background_catchup_rearm_test.dart`. Residuals: the repair is the next
   arm, so an orphan left by a kill of the whole process inside a run's own post-run reschedule

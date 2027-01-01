@@ -17,9 +17,10 @@
 # Emits `udid=<udid>` to $GITHUB_OUTPUT (for `${{ steps.<id>.outputs.udid }}`)
 # and to stdout. Once the device is Booted it resets ios-sim-lib.sh's state
 # dir, so the lanes' simulator checkpoint starts the job fresh and can tell
-# whether CoreSimulatorService was restarted since this boot. Uses python3 (preinstalled on GitHub macOS runners) to parse
-# `simctl ... --json`, which is far less brittle than scraping the text table.
-# Written for bash 3.2, macOS's /bin/bash.
+# whether CoreSimulatorService was restarted since this boot. Uses python3
+# (preinstalled on GitHub macOS runners) to parse `simctl ... --json`, which is
+# far less brittle than scraping the text table. Written for bash 3.2, macOS's
+# /bin/bash.
 #
 # Usage: boot-ios-sim.sh [preferred-device-name]   (default "iPhone 17")
 #        boot-ios-sim.sh --self-test               (stubbed xcrun; no Xcode)

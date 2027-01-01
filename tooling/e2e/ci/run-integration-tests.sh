@@ -7,8 +7,8 @@
 # hermetic strfry relay per target (backlog CI-4).
 #
 # These are distinct from the consolidated functional flow
-# (`integration_test/e2e/e2e_combined.dart`, driven by the e2e_android
-# job). They exercise the real Rust FFI directly:
+# (`integration_test/e2e/e2e_combined.dart`, driven by the core
+# lanes). They exercise the real Rust FFI directly:
 #
 #   integration_test/app_test.dart                       (AppRouter gate)
 #   integration_test/encryption_pipeline_test.dart       (enc→dec round-trip)
@@ -45,9 +45,9 @@
 # `flutter build apk` peaks at several GB (Rust-NDK + Gradle). Building
 # WHILE the emulator + strfry container are resident is the historical
 # cause of the silently-lost runner (see docs/E2E_TROUBLESHOOTING.md).
-# So — exactly like the e2e_android job — the workflow builds every
-# target's APK in a dedicated step BEFORE the emulator boots and passes
-# the staged path in here. This script then only stages each APK at the
+# So — like every Android lane — the workflow builds each target's APK
+# in a job of its own (android-build.yml, no emulator) and passes the
+# staged path in here. This script then only stages each APK at the
 # path `run-single-avd-scenario.sh` expects (/tmp/scenario.apk) and
 # drives it; no Gradle runs while the emulator is up.
 #

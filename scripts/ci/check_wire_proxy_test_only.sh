@@ -351,8 +351,8 @@ upload_forbidden_path_hits() { # upload_forbidden_path_hits <workflow-file>
       while (match(rest, /\/tmp\/haven-wire-[^[:space:]]*/)) {
         tok = substr(rest, RSTART, RLENGTH)
         rest = substr(rest, RSTART + RLENGTH)
-        # The .log exemption stays: e2e-android.yml legitimately uploads
-        # /tmp/haven-wire-proxy.log, and every write to that fd is a length, a
+        # The .log exemption stays: a workflow may upload
+        # /tmp/haven-wire-proxy.log, as the lanes stage it, and every write to that fd is a length, a
         # count, a fixed label or an ErrorKind — verified, never a value.
         if (tok !~ /\.log$/) return 1
       }
@@ -1036,9 +1036,9 @@ jobs:
 YAML
   _case "a wholesale /tmp upload fails" 1 check_raw_journal_not_uploaded "${tmp_sweep}"
 
-  # ...and the .log exemption must SURVIVE, or the guard reds the real repo:
-  # e2e-android.yml uploads /tmp/haven-wire-proxy.log, whose every line is a
-  # length, a count, a fixed label or an ErrorKind.
+  # ...and the .log exemption must SURVIVE, or the guard refuses an upload that
+  # is safe: every line of /tmp/haven-wire-proxy.log is a length, a count, a
+  # fixed label or an ErrorKind.
   local proxylog_ok="${tmp}/proxylogok"; _mk "${proxylog_ok}"
   cat > "${proxylog_ok}/.github/workflows/e2e.yml" <<'YAML'
 jobs:

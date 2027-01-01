@@ -83,9 +83,9 @@
 # by `flutter test` (geolocator_location_service_test.dart,
 # ios_location_source_test.dart, location_provider_test.dart,
 # map_shell_test.dart) and, across a REAL OS background transition, by the
-# e2e-ios-background-publish lane — three legs since OD4-d, so BOTH receive
-# planes are exercised there: the burst on the two live-sync legs and the 90 s
-# background catch-up timer on the poll one. The Simulator does suspend a
+# ios-bg-publish-* lanes of tooling/e2e/lanes.json — three since OD4-d, so BOTH
+# receive planes are exercised there: the burst on the two live-sync legs and the
+# 90 s background catch-up timer on the poll one. The Simulator does suspend a
 # backgrounded app that has no live location session (CI run 32646436116), which
 # is why check 11 exists. Jetsam, the SLC relaunch and BGTaskScheduler remain
 # physical-iPhone owner checks (docs/M7_BACKGROUND_SHARING.md §6).
@@ -114,7 +114,7 @@ SCENE_DELEGATE="${REPO_ROOT}/haven/ios/Runner/SceneDelegate.swift"
 RUNNER_DIR="${REPO_ROOT}/haven/ios/Runner"
 BG_PROVIDER="${REPO_ROOT}/haven/lib/src/providers/background_location_provider.dart"
 BG_PUBLISH_DRIVE="${REPO_ROOT}/haven/integration_test/ios_bg_publish_test.dart"
-BG_PUBLISH_WORKFLOW="${REPO_ROOT}/.github/workflows/e2e-ios-background-publish.yml"
+LANES_MANIFEST="${REPO_ROOT}/tooling/e2e/lanes.json"
 SLC_HANDLER="${REPO_ROOT}/haven/ios/Runner/HavenSLCHandler.swift"
 BGTASK_HANDLER="${REPO_ROOT}/haven/ios/Runner/HavenBGTaskHandler.swift"
 BURST_COORDINATOR="${REPO_ROOT}/haven/lib/src/services/background_burst_coordinator.dart"
@@ -140,7 +140,7 @@ lfail() {
   _lf=1
 }
 
-for f in "$SERVICE" "$PROVIDER" "$MAP_SHELL" "$PLIST" "$SESSION_HANDLER" "$APP_DELEGATE" "$SCENE_DELEGATE" "$BG_PROVIDER" "$BG_PUBLISH_DRIVE" "$BG_PUBLISH_WORKFLOW" "$STREAM_HANDLER" "$IOS_SOURCE" "$PBXPROJ"; do
+for f in "$SERVICE" "$PROVIDER" "$MAP_SHELL" "$PLIST" "$SESSION_HANDLER" "$APP_DELEGATE" "$SCENE_DELEGATE" "$BG_PROVIDER" "$BG_PUBLISH_DRIVE" "$LANES_MANIFEST" "$STREAM_HANDLER" "$IOS_SOURCE" "$PBXPROJ"; do
   [[ -f "$f" ]] || { echo "FAIL: expected file not found: $f" >&2; exit 1; }
 done
 command -v xmllint >/dev/null 2>&1 || { echo "FAIL: xmllint (libxml2-utils) is required by this guard" >&2; exit 1; }
@@ -1213,7 +1213,7 @@ check_relaunch_region() { # <HavenSLCHandler.swift>
     grep -qF 'triggerDartCatchup()' <<<"$visit_body" ||
       lfail "didVisit no longer routes through triggerDartCatchup() — the visit wake must reuse the receive-only runCatchup channel, never a new path"
   fi
-  if code_view "$slc" | grep -qE 'didVisit +([A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+) *:|\.(arrivalDate|departureDate)\b'; then
+  if grep -qE 'didVisit +([A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+) *:|\.(arrivalDate|departureDate)\b' <<<"$(code_view "$slc")"; then
     lfail "HavenSLCHandler names the visit or reads its arrival or departure — a visit is where and when the user stopped, and nothing here needs more than the fact that one arrived"
   fi
 
@@ -1638,13 +1638,13 @@ check_bg_publish_drive() { # <ios_bg_publish_test.dart>
   return "$_lf"
 }
 
-# check_bg_publish_timeout_ladder <ios_bg_publish_test.dart> <workflow yml> —
+# check_bg_publish_timeout_ladder <ios_bg_publish_test.dart> <lanes as a matrix> —
 # the drive's own `Timeout` must stay far enough inside the lane's per-attempt
 # retry deadline that it is the bound which FIRES, and the one that names the
 # failing test.
 #
-# Both files already say "raise one and re-derive the other in the same
-# commit"; until this check, nothing read either value. The failure it catches
+# The drive says "raise one and re-derive the other in the same commit"; until
+# this check, nothing read either value. The failure it catches
 # is silent and expensive: a drive Timeout raised to fit a new phase, with the
 # retry deadline left where it was, turns every overrun into `nick-fields/retry`
 # killing the attempt mid-phase — no test name, no assertion, and a second
@@ -1655,8 +1655,8 @@ check_bg_publish_drive() { # <ios_bg_publish_test.dart>
 # Since OD4-d the lane runs three legs over two receive planes, and the planes
 # do not cost the same — so BOTH ends of the ladder are per-leg expressions:
 # `Timeout(Duration(minutes: liveSyncEnabled ? 40 : 37))` in the drive,
-# `timeout_minutes: ${{ matrix.live_sync == 'true' && 70 || 67 }}` in the
-# workflow. This check reads every value each side declares, in source order,
+# `timeout_minutes: ${{ live_sync == 'true' && 70 || 67 }}` as
+# check_bg_publish_rows writes the lanes' `attempt_min`. This check reads every value each side declares, in source order,
 # and requires the SAME COUNT and the overhead clearance on each pair. Both
 # halves matter:
 #
@@ -1669,27 +1669,26 @@ check_bg_publish_drive() { # <ios_bg_publish_test.dart>
 #     happened to come first.
 #
 # It deliberately does NOT try to match a Dart `liveSyncEnabled ?` branch to a
-# YAML `matrix.live_sync ==` branch by name. Positional order is what both files
-# document and what a reader compares; a name-matching parser would be a second
+# `live_sync ==` branch by name. Positional order is what a
+# reader compares; a name-matching parser would be a second
 # expression language to maintain, and its failure mode (silently matching
 # nothing) is the one this repo keeps re-learning.
 #
 # What positional pairing DOES require is that both conditions select legs in
 # the same order, and that is checked — by one literal needle per side, not by a
-# parser. Without it an inversion on either end (`matrix.live_sync != 'true'`,
+# parser. Without it an inversion on either end (`live_sync != 'true'`,
 # or a negated Dart condition) leaves both lists the same length with every pair
 # still clearing the overhead, while each leg is bounded by the OTHER leg's
 # deadline: 70-37=33 and 67-40=27 both pass, and the live-sync leg ends up
 # holding the cheap leg's 37 m Timeout against its own ~38 m phase sum.
-check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
+check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <lanes as a matrix>
   local drive="$1" workflow="$2"
   _lf=0
   # Fixed per-attempt cost the drive's Timeout does NOT cover, in minutes, as
-  # derived in the workflow's own timeout arithmetic: the wrapper's Xcode + pods
-  # + aarch64-Rust build before the drive, priced cold (~15) though the job's
-  # pre-build step makes it incremental, `flutter
-  # test`'s incremental rebuild (~3), install/grant/seed + launch/attach (~2)
-  # and teardown (~2), plus the one simulator re-boot the wrapper's checkpoint
+  # measured per attempt: the wrapper's Xcode + pods + aarch64-Rust build before
+  # the drive, priced cold (~15) though the job's pre-build step makes it
+  # incremental, `flutter test`'s incremental rebuild (~3), install/grant/seed +
+  # launch/attach (~2) and teardown (~2), plus the one simulator re-boot the wrapper's checkpoint
   # may make, read from where its bounds are summed (tooling/e2e/ci/
   # ios-sim-lib.sh's SIM_CKPT_PRICE_SECS, rounded up to minutes) so a raised
   # bound cannot outgrow this ladder. Raising a drive Timeout by N minutes
@@ -1711,9 +1710,8 @@ check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
   #
   # Each side's DECLARING LINE is kept, not just its integers: the polarity
   # check below reads the condition, and reading it off the same line the
-  # arithmetic came from is what stops one of the workflow's other
-  # `matrix.live_sync == 'true'` expressions (the job cap, the step cap) from
-  # answering for the retry deadline's own.
+  # arithmetic came from is what stops another `live_sync == 'true'` expression
+  # of the file from answering for the retry deadline's own.
   local drive_line wf_line drive_mins attempt_mins
   drive_line="$(code_view "$drive" |
     grep -F 'Timeout(Duration(minutes:' | head -n1 || true)"
@@ -1731,7 +1729,7 @@ check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
     return "$_lf"
   fi
   if [[ -z "$attempt_mins" ]]; then
-    lfail "e2e-ios-background-publish.yml declares no parseable \`timeout_minutes:\` for its retry step — without a per-attempt deadline the retry cannot bound an attempt at all, and the drive's own Timeout has nothing to sit inside"
+    lfail "${workflow##*/} gives no parseable attempt deadline (\`attempt_min\`) for this drive's lanes — without a per-attempt deadline the retry cannot bound an attempt at all, and the drive's own Timeout has nothing to sit inside"
     return "$_lf"
   fi
   local -a DRIVE_MIN ATTEMPT_MIN
@@ -1750,14 +1748,14 @@ check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
   # is scalar on both ends has no legs to order.
   if (( ${#DRIVE_MIN[@]} > 1 )); then
     grep -qF 'Timeout(Duration(minutes: liveSyncEnabled ?' <<<"$drive_line" ||
-      lfail "ios_bg_publish_test.dart's per-leg drive Timeout does not key on \`liveSyncEnabled ?\` (it reads: ${drive_line#"${drive_line%%[![:space:]]*}"}). This check pairs the drive's values against the workflow's timeout_minutes values POSITIONALLY, so both ends must select legs in the same polarity — a negated or renamed condition here silently hands each leg the other leg's per-attempt deadline while every pair still clears the ${overhead}m overhead. Write it as \`liveSyncEnabled ? <live-sync leg> : <poll leg>\`, or teach this check the new condition in the same commit"
+      lfail "ios_bg_publish_test.dart's per-leg drive Timeout does not key on \`liveSyncEnabled ?\` (it reads: ${drive_line#"${drive_line%%[![:space:]]*}"}). This check pairs the drive's values against the lanes' attempt deadlines POSITIONALLY, so both ends must select legs in the same polarity — a negated or renamed condition here silently hands each leg the other leg's per-attempt deadline while every pair still clears the ${overhead}m overhead. Write it as \`liveSyncEnabled ? <live-sync leg> : <poll leg>\`, or teach this check the new condition in the same commit"
     grep -qF "live_sync == 'true' &&" <<<"$wf_line" ||
-      lfail "e2e-ios-background-publish.yml's per-leg \`timeout_minutes:\` does not key on \`matrix.live_sync == 'true' &&\` (it reads: ${wf_line}). This check pairs it against the drive's Timeout values POSITIONALLY, so both ends must select legs in the same polarity — flipping this one expression to \`!=\` (or reordering its arms) leaves the counts equal and every pair clearing the ${overhead}m overhead while the live-sync leg is bounded by the poll leg's deadline. Keep the true arm first, matching the drive"
+      lfail "${workflow##*/}'s per-leg \`timeout_minutes:\` does not key on \`live_sync == 'true' &&\` (it reads: ${wf_line}). This check pairs it against the drive's Timeout values POSITIONALLY, so both ends must select legs in the same polarity — flipping this one expression to \`!=\` (or reordering its arms) leaves the counts equal and every pair clearing the ${overhead}m overhead while the live-sync leg is bounded by the poll leg's deadline. Keep the true arm first, matching the drive"
   fi
   local i
   for i in "${!DRIVE_MIN[@]}"; do
     if (( ATTEMPT_MIN[i] - DRIVE_MIN[i] < overhead )); then
-      lfail "the iOS background-publish timeout ladder is inverted on leg #$(( i + 1 )): the drive's Timeout is ${DRIVE_MIN[i]}m and the retry's per-attempt deadline is ${ATTEMPT_MIN[i]}m, leaving ${ATTEMPT_MIN[i]}-${DRIVE_MIN[i]}=$(( ATTEMPT_MIN[i] - DRIVE_MIN[i] ))m for the cold build, the incremental rebuild, install/grant/launch/attach and teardown — ${overhead}m is what those cost. The attempt would be killed before the drive's own Timeout could fire, so the red would name no test. Raise that leg's timeout_minutes (and re-check its step cap against max_attempts x it), or lower its drive Timeout"
+      lfail "the iOS background-publish timeout ladder is inverted on leg #$(( i + 1 )): the drive's Timeout is ${DRIVE_MIN[i]}m and the retry's per-attempt deadline is ${ATTEMPT_MIN[i]}m, leaving ${ATTEMPT_MIN[i]}-${DRIVE_MIN[i]}=$(( ATTEMPT_MIN[i] - DRIVE_MIN[i] ))m for the cold build, the incremental rebuild, install/grant/launch/attach and teardown — ${overhead}m is what those cost. The attempt would be killed before the drive's own Timeout could fire, so the red would name no test. Raise that lane's attempt_min in tooling/e2e/lanes.json (its step cap follows it), or lower its drive Timeout"
     fi
   done
   return "$_lf"
@@ -1792,7 +1790,7 @@ check_poll_path_receive_cadence() { # <map_shell.dart> <ios_bg_publish_test.dart
   local body shell_secs drive_secs
   body="$(fn_slice 'void _startIosBackgroundReceiveTimer() {' "$shell")"
   if [[ -z "$body" ]]; then
-    lfail "map_shell.dart has no _startIosBackgroundReceiveTimer method — that timer IS the poll path's background receive plane, and the e2e-ios-background-publish poll leg (P2d) exists to prove it fires under a real OS backgrounding. If the poll receive path was deliberately removed, remove the leg and this check in the same commit"
+    lfail "map_shell.dart has no _startIosBackgroundReceiveTimer method — that timer IS the poll path's background receive plane, and the ios-bg-publish-when-in-use-poll lane (P2d) exists to prove it fires under a real OS backgrounding. If the poll receive path was deliberately removed, remove the leg and this check in the same commit"
     return "$_lf"
   fi
   shell_secs="$(sed -n \
@@ -1869,7 +1867,7 @@ check_poll_path_background_wake() { # <map_shell.dart>
   local body
   body="$(fn_slice 'Future<void> _runBackgroundCatchUp() async {' "$shell")"
   if [[ -z "$body" ]]; then
-    lfail "map_shell.dart has no _runBackgroundCatchUp method — that is the poll path's background sweep, the one MapShell._startIosBackgroundReceiveTimer's timer drives and the one P2d of the e2e-ios-background-publish poll leg asserts. If it was renamed, re-point this check and check 16's neighbour in the same commit"
+    lfail "map_shell.dart has no _runBackgroundCatchUp method — that is the poll path's background sweep, the one MapShell._startIosBackgroundReceiveTimer's timer drives and the one P2d of the ios-bg-publish-when-in-use-poll lane asserts. If it was renamed, re-point this check and check 16's neighbour in the same commit"
     return "$_lf"
   fi
   grep -qF 'backgroundReceiveTimerSweeps++' <<<"$body" ||
@@ -1885,7 +1883,28 @@ check_poll_path_background_wake() { # <map_shell.dart>
   return "$_lf"
 }
 
-# check_poll_leg_tier <workflow yml> — the poll leg's authorization tier keeps
+# check_bg_publish_rows <drive> <lanes.json> — checks 15 and 18 on the manifest's
+# lanes of this drive, written out as the matrix those two read. The shortest
+# attempt of each receive plane stands for it, so no row can hide behind
+# another; a plane with no row leaves its value out, which check 15 refuses.
+check_bg_publish_rows() { # <drive> <lanes.json>
+  local dir rc=0
+  dir="$(mktemp -d)"
+  jq -r '
+    [.ios_batches[].lanes[] | select(.scenario == "integration_test/ios_bg_publish_test.dart")] as $l
+    | def least(live): [$l[] | select(.env.HAVEN_LIVE_SYNC == live).attempt_min] | min;
+      "        include:",
+      ($l[] | "          - leg: \(.id)", "            tier: \(.env.HAVEN_BGP_AUTH_TIER)", "            live_sync: \"\(.env.HAVEN_LIVE_SYNC)\""),
+      "    steps:",
+      "          timeout_minutes: ${{ live_sync == \u0027true\u0027 && \(least("true")) || \(least("false")) }}"
+    ' "$2" >"${dir}/lanes.json" 2>/dev/null || true
+  check_bg_publish_timeout_ladder "$1" "${dir}/lanes.json" || rc=1
+  check_poll_leg_tier "${dir}/lanes.json" || rc=1
+  rm -rf "${dir:?}"
+  return "$rc"
+}
+
+# check_poll_leg_tier <lanes as a matrix> — the poll leg's authorization tier keeps
 # P2d's list of the row's writers exact; it is not a sampling choice.
 #
 # P2d reads the PERSISTED last-known store, which the 90 s receive timer and a
@@ -1896,14 +1915,14 @@ check_poll_path_background_wake() { # <map_shell.dart>
 # the same `runCatchup`, driven by the native SLC wake, and advances no count.
 # `HavenSLCHandler.startMonitoring` arms nothing without `.authorizedAlways` —
 # so `tier: when-in-use` is what keeps the row's writers to the timer and the
-# burst, the list the drive and the lane header state. Flip that leg to
+# burst, the list the drive and its wrapper's header state. Flip that leg to
 # `always`, or add an (always, poll) leg, and the phase passes with a third
 # writer those texts do not name. Nothing read this until here.
 #
 # (The other native wake, `HavenBGTaskHandler`, is not tier-gated and is
 # excluded only by the Simulator's `notPermitted` — a ceiling, not something a
 # guard can pin.)
-check_poll_leg_tier() { # <workflow yml>
+check_poll_leg_tier() { # <lanes as a matrix>
   local workflow="$1"
   _lf=0
   # Comments stripped first, so a `# … live_sync: "false"` in prose cannot read
@@ -1924,7 +1943,7 @@ check_poll_leg_tier() { # <workflow yml>
       END { if (n) print leg "\t" tier "\t" ls }
     ')"
   if [[ -z "$rows" ]]; then
-    lfail "e2e-ios-background-publish.yml declares no parseable matrix \`include:\` legs (leg/tier/live_sync) — the lane's three legs are what make it a matrix, and this check has nothing left to read. If the matrix shape changed, re-point this check in the same commit"
+    lfail "${workflow##*/} declares no parseable leg of this drive (leg/tier/live_sync) — this check has nothing left to read. If the manifest's shape changed, re-point this check in the same commit"
     return "$_lf"
   fi
   local poll_legs
@@ -1933,13 +1952,13 @@ check_poll_leg_tier() { # <workflow yml>
   n_poll="$(grep -c . <<<"${poll_legs}" || true)"
   [[ -n "$poll_legs" ]] || n_poll=0
   if (( n_poll == 0 )); then
-    lfail "e2e-ios-background-publish.yml has no leg with live_sync: \"false\" — the POLL configuration's background receive branch is then unmeasured under a real OS backgrounding anywhere in the repo, which is the gap OD4-d was closed by adding that leg. If the rollback path was retired, remove P2d and this check in the same commit"
+    lfail "${workflow##*/} has no leg with live_sync: \"false\" — the POLL configuration's background receive branch is then unmeasured under a real OS backgrounding anywhere in the repo, which is the gap OD4-d was closed by adding that leg. If the rollback path was retired, remove P2d and this check in the same commit"
   fi
   local leg tier ls
   while IFS=$'\t' read -r leg tier ls; do
     [[ -n "$leg" ]] || continue
     if [[ "$tier" != 'when-in-use' ]]; then
-      lfail "e2e-ios-background-publish.yml's poll leg '${leg}' runs tier '${tier}', not when-in-use. P2d's oracle is the PERSISTED last-known store, and under an Always grant the native SLC wake writes that same store through the same runCatchup without advancing the receive timer's sweep count — a third writer of the row that the drive's and the lane header's list (the timer and a burst's receive-before-seal) does not name. Keep the poll leg at when-in-use, or restate that list in both before changing it"
+      lfail "${workflow##*/}'s poll leg '${leg}' runs tier '${tier}', not when-in-use. P2d's oracle is the PERSISTED last-known store, and under an Always grant the native SLC wake writes that same store through the same runCatchup without advancing the receive timer's sweep count — a third writer of the row that the drive's and its wrapper's header's list (the timer and a burst's receive-before-seal) does not name. Keep the poll leg at when-in-use, or restate that list in both before changing it"
     fi
   done <<<"$poll_legs"
   return "$_lf"
@@ -2354,7 +2373,7 @@ check_appdelegate_relaunch() { # <Runner dir>
 
   # No second derivation.
   if grep -qE '\.location\]' <<<"$view" ||
-    sed -E 's/didFinishLaunchingWithOptions:? launchOptions//g' <<<"$view" | grep -qF 'launchOptions'; then
+    grep -qF 'launchOptions' <<<"$(sed -E 's/didFinishLaunchingWithOptions:? launchOptions//g' <<<"$view")"; then
     lfail "AppDelegate reads launchOptions — a location launch is noteLocationLaunch()'s rule alone, and a second derivation beside it decides the same fact twice"
   fi
 
@@ -3064,7 +3083,7 @@ code_has 'MethodChannelIosBackgroundSessionService().disarm()' "$CATCHUP_SVC" ||
   fail "cancelNativeSchedulers no longer disarms the background sessions — identity deletion (which keeps the toggle pref) would leave the OS keep-alive held and re-armed on every launch"
 
 # ---------------------------------------------------------------------------
-# 11 + 12. The e2e-ios-background-publish drive target.
+# 11 + 12. The ios-bg-publish-* lanes' drive target.
 #
 #     11 — it must never override the location service OR the iOS location
 #     source. Its P2 measures publishing from INSIDE the app it backgrounds,
@@ -3181,18 +3200,16 @@ check_pbxproj_scene_delegate "$PBXPROJ" || FAILED=1
 # 15. The lane's timeout LADDER, across the two files that own its ends, and
 #     PER LEG since OD4-d — both ends are now expressions with one value per
 #     receive plane, compared in source order, with a count mismatch treated as
-#     the defect it is.
+#     the defect it is. Run by check 20, on the lanes themselves.
 #
-#     `check_e2e_step_timeout_ordering.sh` reads the workflow's own rungs
+#     `check_e2e_step_timeout_ordering.sh` reads the rendered lanes' own rungs
 #     (inner deadline < step cap < job cap) and deliberately stops there: it
 #     never opens a harness file, so the innermost rung of all — the drive
-#     target's `Timeout` — is outside it. Both sides carry the same sentence
-#     ("raise one and re-derive the other in the same commit") and until this
-#     check nothing enforced it. An unpaired raise is silent: the retry kills
+#     target's `Timeout` — is outside it. The drive says "raise one
+#     and re-derive the other in the same commit", and until this check nothing enforced it. An unpaired raise is silent: the retry kills
 #     the attempt mid-phase, so the red names no test, and the second attempt
 #     spends the same wall clock reaching the same place.
 # ---------------------------------------------------------------------------
-check_bg_publish_timeout_ladder "$BG_PUBLISH_DRIVE" "$BG_PUBLISH_WORKFLOW" || FAILED=1
 
 # ---------------------------------------------------------------------------
 # 16. The POLL path's background receive cadence — across the two files that
@@ -3242,11 +3259,17 @@ check_poll_path_background_wake "$MAP_SHELL" || FAILED=1
 #     catch-up channel handler, registered from main.dart regardless of the
 #     flag, reaching the same `persist_locations`. Its SLC driver arms nothing
 #     without `.authorizedAlways`, so a `when-in-use` poll leg is what keeps
-#     P2d's row to the two writers the lane header and the drive name (the
+#     P2d's row to the two writers the wrapper's header and the drive name (the
 #     receive timer and a burst). That constraint is stated there; this is what
-#     reads it.
+#     reads it. Run by check 20, on the lanes themselves.
 # ---------------------------------------------------------------------------
-check_poll_leg_tier "$BG_PUBLISH_WORKFLOW" || FAILED=1
+
+# ---------------------------------------------------------------------------
+# 20. Checks 15 and 18, on every lane of tooling/e2e/lanes.json that runs this
+#     drive: the manifest is the one place a leg's tier, receive plane and
+#     attempt deadline are declared.
+# ---------------------------------------------------------------------------
+check_bg_publish_rows "$BG_PUBLISH_DRIVE" "$LANES_MANIFEST" || FAILED=1
 
 # ---------------------------------------------------------------------------
 # 19. P3's settle window must have an oracle that OUTLIVES the app.
@@ -3297,7 +3320,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=419
+  local -r SELF_TEST_FIXTURES=425
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -6339,6 +6362,26 @@ EOF
             live_sync: \"false\"/          # - leg: when-in-use-poll
           #   tier: when-in-use
           #   live_sync: \"false\"}"
+
+  # --- check_bg_publish_rows -------------------------------------------------
+  #
+  # The committed manifest and drive, and one edit to the manifest at a time.
+  _rows() { # <label> <want-rc> <jq edit>
+    local got=0
+    jq "(.ios_batches[].lanes[] | select(.scenario | endswith(\"/ios_bg_publish_test.dart\"))) |= ($3)" \
+      "${LANES_MANIFEST}" >"${tmp}/rows.json"
+    ( check_bg_publish_rows "${BG_PUBLISH_DRIVE}" "${tmp}/rows.json" ) >/dev/null 2>&1 || got=$?
+    _record "$1" "$2" "${got}"
+  }
+  _rows 'rows: the committed lanes pass' 0 .
+  _rows 'rows: one live lane with a shorter attempt than its drive needs' 1 \
+    'if .env.HAVEN_BGP_AUTH_TIER == "always" then .attempt_min = 60 else . end'
+  _rows 'rows: the poll lane with a shorter one' 1 \
+    'if .env.HAVEN_LIVE_SYNC == "false" then .attempt_min = 60 else . end'
+  _rows 'rows: the poll lane under Always' 1 \
+    'if .env.HAVEN_LIVE_SYNC == "false" then .env.HAVEN_BGP_AUTH_TIER = "always" else . end'
+  _rows 'rows: no poll lane' 1 '.env.HAVEN_LIVE_SYNC = "true"'
+  _rows 'rows: no lane of this drive at all' 1 '.scenario = "integration_test/other_test.dart"'
 
   # --- check_pbxproj_stream_handler -----------------------------------------
   #

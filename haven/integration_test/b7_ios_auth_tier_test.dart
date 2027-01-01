@@ -78,7 +78,7 @@
 ///
 /// The simulator never really suspends an app, and `flutter test` keeps the
 /// VM-service attached, so a genuine "iOS froze the process" regression cannot
-/// surface here (the same boundary `e2e-ios.yml` documents for its own lanes).
+/// surface here (the boundary of every iOS lane: `e2e-ios.yml`).
 /// What this proves is the app's own tier-dependent logic and copy: the
 /// production `MethodChannel` → `HavenLocationAuthHandler` → CoreLocation
 /// bridge answers correctly on a real iOS runtime, the provider the settings

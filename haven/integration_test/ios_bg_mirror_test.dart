@@ -35,6 +35,7 @@ import 'package:flutter/services.dart'
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/live_sync_provider.dart'
     show backgroundCatchupEnabled;
+import 'package:haven/src/rust/frb_generated.dart' show RustLib;
 import 'package:haven/src/services/ios_background_catchup.dart'
     show writeCatchupEnabledMirror;
 import 'package:integration_test/integration_test.dart';
@@ -66,6 +67,10 @@ void main() {
         markTestSkipped('iOS-only wiring proof; skipped on non-iOS runtime.');
         return;
       }
+
+      // Nothing below calls Rust. Its start prints the plant the log scan of a
+      // simulator capture requires, and in a batch this lane is scanned alone.
+      await RustLib.init();
 
       // --- (1) Mirror is true-by-default at launch ----------------------
       // Do NOT use SharedPreferences.setMockInitialValues here: this must hit

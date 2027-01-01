@@ -45,9 +45,9 @@
 ///
 /// The shell (`tooling/e2e/ci/run-b3-real-gps.sh`) chooses the coordinates,
 /// injects them with `adb emu geo fix`, and the SAME values are baked into
-/// this APK as `--dart-define`s by
-/// `tooling/e2e/ci/build-b3-real-gps-apk.sh` — both read one job-level env
-/// pair, so there is exactly one source of truth. The defines carry NO
+/// this APK as `--dart-define`s by `tooling/e2e/ci/lane.sh build` — both read
+/// the env of the `real-gps` row of `tooling/e2e/lanes.json`, so there is
+/// exactly one source of truth. The defines carry NO
 /// default: an absent value fails checkpoint A0 rather than silently
 /// asserting against a stale constant, which would be a lane that passes
 /// while measuring nothing.
@@ -239,8 +239,8 @@ void main() {
         isNotEmpty,
         reason: '[b3] --dart-define=HAVEN_B3_GEO_LAT was not baked into this '
             'APK. Without it this lane cannot know what the shell injected, '
-            'so it must not run. Build via '
-            'tooling/e2e/ci/build-b3-real-gps-apk.sh.',
+            'so it must not run. Build with '
+            'the env of the real-gps row of tooling/e2e/lanes.json.',
       );
       expect(
         _injectedLonRaw,

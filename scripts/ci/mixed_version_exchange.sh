@@ -141,7 +141,7 @@ build_peer() { # <fixture dir> <out dir>
     patch -p1 --forward --batch -d "${src}" <"${fixture}/${p}" >/dev/null \
       || { echo "ERROR: ${fixture##*/}/${p} does not apply to its tag's commit" >&2; return 1; }
   done
-  rustup toolchain list | grep -q "^${toolchain}-" \
+  grep -q "^${toolchain}-" <<<"$(rustup toolchain list)" \
     || rustup toolchain install "${toolchain}" --profile minimal --no-self-update
   (cd "${src}/haven-core" \
     && CARGO_TARGET_DIR="${target}" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \

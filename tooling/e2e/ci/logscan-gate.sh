@@ -25,11 +25,11 @@
 #     (check_logscan_wired_everywhere.sh (i)), so nothing older can be there
 #     — sealed by an earlier gate in the same lane, and is reused: a
 #     multi-target lane gates every target and then the aggregate, and
-#     e2e-ios.yml gates two drives in one proxy session (the seal writes the
-#     manifest `create_new`, so a second seal at the same run id would be rc
-#     2 on every run). Reuse is right ONLY because the later gate declares
-#     nothing the first did not: the mirror drive runs no TestRelay and the
-#     host needles are constants. A proxy lane whose later target declared
+#     a lane that gates two drives in one proxy session needs it too (the
+#     seal writes the manifest `create_new`, so a second seal at the same run
+#     id would be rc 2 on every run). Reuse is right ONLY where the later gate
+#     declares nothing the first did not: a drive that runs no TestRelay adds
+#     nothing, and the host needles are constants. A proxy lane whose later target declared
 #     NEW values over the channel would need a per-target run-id suffix, not
 #     this reuse — its sidecar would be sealed by nobody.
 #     <needle-dir>   where the sidecars are read and the manifest is written
@@ -322,7 +322,7 @@ logscan_android_seal_args() {
 # (`strfry.<tag>.log`, `strfry2.final.log` — run-m7-background-catchup.sh,
 # run-b5-permission-revocation.sh, run-relay-management.sh), the
 # host-native relay's own log and the workflows' copies of it (`relay.log`,
-# `relay-profile-<port>.log` — start-local-relay.sh, e2e-profile.yml), the
+# `relay-profile-<port>.log` — start-local-relay.sh, start-profile-relays.sh, lane.sh), the
 # relay-management lane's fault relays (`haven-fault-relay-<role>.<tag>.log` —
 # run-relay-management.sh, fixed text by construction), B5's
 # relay poll line and the relay exports it diffs (run-b5-permission-revocation.sh
@@ -745,9 +745,8 @@ logscan_gate_self_test() {
   fi
   argv_is "proxy: scan argv follows the run id" "${scan_argv}" scan \
     --manifest "${needles}/424242-2.needles.json" "${sinks[@]}"
-  # A proxy gate called twice in one run — e2e-ios.yml drives e2e_combined and
-  # then the background mirror in ONE proxy session, with no rotation between
-  # — seals once and scans twice: the second call finds this run's manifest
+  # A proxy gate called twice in one run — two drives in ONE proxy session,
+  # with no rotation between — seals once and scans twice: the second call finds this run's manifest
   # and hands it to the wrapper without re-sealing (the seal writes it
   # `create_new`; a second seal was rc 2 on every run).
   reset_logs; gate_case "proxy: two gates, the first seals"  proxy 0 kept 0 0
@@ -1270,8 +1269,8 @@ a plain line no threadtime header covers'
   # cannot be run here, so the guard is static: no bash-4-only construct
   # anywhere in this file (its own definition line excepted).
   ran=$(( ran + 1 ))
-  if grep -vF 'LOGSCAN_GATE_BASH4_ONLY_RE=' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#' \
-       | grep -qE "${LOGSCAN_GATE_BASH4_ONLY_RE}"; then
+  if grep -qE "${LOGSCAN_GATE_BASH4_ONLY_RE}" \
+       <<<"$(grep -vF 'LOGSCAN_GATE_BASH4_ONLY_RE=' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#')"; then
     echo "SELF-TEST FAIL (bash 3.2): a bash-4-only construct is in this file (the constructs are listed at the regex definition); macOS's /bin/bash cannot run it" >&2
     fail=1
   fi

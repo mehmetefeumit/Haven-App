@@ -470,7 +470,7 @@ class NostrSubscriptionService implements SubscriptionService {
   ///
   /// Not on [SubscriptionService]: no production caller decides anything from
   /// it, and the two that read [isPaused] must keep reading that. Its one
-  /// caller is the `e2e-ios-background-publish` drive, which already narrows to
+  /// caller is the `ios-bg-publish-*` lanes' drive, which already narrows to
   /// this type to prove the production path was not bypassed.
   ///
   /// Test-only, so annotated — but deliberately NOT renamed to the repo's
