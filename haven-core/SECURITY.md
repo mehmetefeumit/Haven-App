@@ -2625,6 +2625,39 @@ epoch moved, stably, to the front.
   `a_held_commit_is_read_as_stored_input_by_the_circles_recovery`,
   `no_location_is_sealed_while_a_live_req_holds_its_stored_replay`,
   `session::tests::a_relay_left_out_of_coverage_sends_no_stored_replay`).
+- **A parked convergence pass is tried again in front of the user.** A circle
+  whose convergence pass MDK parked after repeated failures stays held
+  (`SendHeld::StoredInput`) until the pass is tried again. Haven asks MDK for
+  one more attempt (`Receive::retry_parked_pass`) when the live session comes
+  to the foreground, once per entry, in that entry's first full drive; in
+  each foreground drive the health tick makes; and at the user's Repair of
+  that circle. Each circle is granted its attempt immediately before its own
+  advance, so a fault that has cleared no longer holds its locations, and a
+  circle whose turn never came, or whose advance is not made, stays parked.
+  An attempt that fails parks the pass again at once, its failure count kept,
+  and the circle stays held for the same cause; later drives of the same
+  entry ask nothing. No attempt is granted to a circle whose advance would
+  not be made: one that owes an unsent removal, or one being left with no
+  route of its own. No background plane asks for the attempt, and an entry
+  paused before or during its drive leaves none behind for the circles it
+  did not reach: a device that shares only in the background stays held
+  until Haven is next opened. With live sync compiled out there is no
+  attempt at the entry, only the health tick's and Repair's. Residual: MDK
+  keeps a granted attempt until it is made, so if MDK errors before it
+  reaches the pass, or the process dies between the grant and the attempt, a
+  background wake can make that one attempt; it settles only input already
+  stored, and a background hold not permitted to send still holds every
+  commit
+  (`a_foreground_entry_ends_the_hold_of_a_parked_pass_whose_fault_has_cleared`,
+  `a_repair_ends_the_hold_of_a_parked_pass_whose_fault_has_cleared`,
+  `a_parked_pass_that_still_fails_gets_one_attempt_and_parks_again`,
+  `each_foreground_entry_asks_for_one_attempt_at_a_parked_pass`,
+  `a_parked_pass_whose_turn_never_came_waits_for_the_next_entry`,
+  `a_parked_pass_whose_circle_is_not_advanced_stays_parked`,
+  `a_foreground_entry_leaves_an_unrouted_leaves_pass_parked`,
+  `a_repair_leaves_an_unrouted_leaves_pass_parked`,
+  `an_entry_paused_before_its_drive_leaves_no_retry_behind`,
+  `no_background_plane_retries_a_parked_pass`).
 - **Refetch by id.** It orders what each REQ brings back.
 - **Live plane.** It holds what each REQ's endpoints send ahead of their end
   of stored events, and takes the REQ's batch in, ordered, at any endpoint's
