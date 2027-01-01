@@ -1652,7 +1652,7 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 **Why the ceiling sits so far above the measured run (D4).** A healthy `pr` run
 measured about **seventy seconds** (the CI step, 71 s, 2026-11-29, before the
-v0.24 port; the ported run has no CI figure yet: TIMING); the budget above is **1 380**. The two are
+v0.24 port; the ported run has no CI figure yet: on a loaded 4-core development machine, 2027-01-01, 37 of 40 runs took 76 to 131 s and three that met a stalled machine 257, 258 and 431 s); the budget above is **1 380**. The two are
 not in tension, because a derived bound is only ever PAID when something fails
 to happen. The arms cost ~216 s of bound and the background schedule ~755 s —
 five graded probe rounds at the 100-second round trip over a re-dial
