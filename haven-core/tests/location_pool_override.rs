@@ -122,13 +122,14 @@ async fn installed_override_reaches_the_pick_and_stays_subject_to_exclusion_and_
                     "a non-public override entry was picked"
                 );
             }
-            assert_eq!(
-                device
-                    .host()
-                    .read_groups(|groups| groups.group_routing(&circle.mls_group_id))
-                    .expect("the routing component is read")
-                    .1,
-                circle.relays,
+            let routed = device
+                .host()
+                .read_groups(|groups| groups.group_routing(&circle.mls_group_id))
+                .expect("the routing component is read")
+                .1;
+            assert!(
+                routed == circle.relays,
+                "the routing component names other relays than the circle's row",
             );
             let before = watch.dials().len();
             device
@@ -151,7 +152,10 @@ async fn installed_override_reaches_the_pick_and_stays_subject_to_exclusion_and_
         let circle = create(&other, Vec::new())
             .await
             .expect("the circle is created");
-        assert_eq!(circle.relays, owned(&[LOC_D]));
+        assert!(
+            circle.relays == owned(&[LOC_D]),
+            "the pick is not the one relay the account does not use",
+        );
         add(&other, LOC_D, RelayType::KeyPackage);
         assert!(matches!(
             create(&other, vec![invitee(&[INVITEE_INBOX], &[]).await]).await,
