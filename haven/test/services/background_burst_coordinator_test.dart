@@ -861,7 +861,7 @@ void main() {
       },
     );
 
-    test('the burst opens with openBackgroundBurst, never the foreground '
+    test('the burst opens with openBackgroundBurstWithin, never the foreground '
         're-anchor', () async {
       // `resumeAfterBackground()` re-anchors and ALWAYS carries the inbox REQ,
       // so routing bursts through it would leave the k-th-burst inbox fold

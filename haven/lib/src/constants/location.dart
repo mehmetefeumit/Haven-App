@@ -150,7 +150,7 @@
 /// shortening the request interval on every device, GNSS duty cycle included.
 ///
 /// **The iOS background burst spends the same margin, and this file used to be
-/// silent about it.** A burst's HEAD — `openBackgroundBurst`
+/// silent about it.** A burst's HEAD — `openBackgroundBurstWithin`
 /// (`kBurstConnectBudget`, 5 s) + `waitBacklogSettled` (`kBurstBacklogBudget`,
 /// 5 s) + `openBurstPublishWindow` (up to `kOneShotLocationTimeout`, 30 s) —
 /// sits between the tick and the burst's first publish, and it VARIES between
