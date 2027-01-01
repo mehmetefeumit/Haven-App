@@ -252,6 +252,9 @@ cap on relays that speak NIP-77 (S08, C8).
 
 ### The first recorded expectation, and what makes it stale
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 S14's `race-anchor-exhausted` asserts a KNOWN-BAD outcome rather than grading
 it. Two devices commit from one epoch, each walks its own branch past
 `max_rewind_commits` (read from the policy the session installs, never
@@ -280,6 +283,9 @@ does not converge is a finding about the subject, reported as
 floor that went unmet.
 
 ### The second recorded expectation: a removal commit no relay will take
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 S22's `oversized-removal-wedges-the-circle` is the same shape for a different
 gap. A peer proposes its own removal, this device's engine stages the eviction
@@ -339,6 +345,9 @@ strfry's real `maxEventSize`. Neither subsumes the other.
 
 ### The third recorded expectation: a member stranded behind a lost commit
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 S03's two arms record the shape behind "sharing stops after hours" that needs
 no fork and no wedge: a member is paused across one confirmed commit, the
 relay's store is wiped before it resumes, and its resume re-subscribes from the
@@ -382,6 +391,9 @@ sweep, because an absence window may never be scaled or shortened.
 
 ### What S02 deliberately does not assert
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 S02's two arms grade what Tier 1 CAN: a receiver whose ENGINE endpoint drops
 classes of frame keeps the relay's store and acknowledgements intact, the
 unpartitioned witness keeps folding the publisher's fixes throughout, the
@@ -401,6 +413,9 @@ catch-up sweep while the partition stands: the sweep dials the plane's
 canonical endpoint for every circle and would heal it by the other path.
 
 ### What the crate's own tests run instead, and how much of it
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 `tests/oracles.rs` runs **every registered arm** as its own test — all
 seventy but the two excluded — rather
@@ -444,6 +459,9 @@ otherwise hand it.
 
 ### The ten-circle roster, and THE BOUND RULE
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 S10's `ten-circle-roster` grows the world to the whole roster —
 `kMaxCirclesPerAccount = 10`, the bound the app refuses an eleventh circle at —
 through the same create-and-join path every other circle took, adopts each one
@@ -469,6 +487,9 @@ for, and the bound is never widened to fit it. Measured 2026-09-25 at the PR
 shape (eight circles built by the arm): under 16 s including the world build.
 
 ### S23: promoted with C7's fix
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 S23's `chained-commit-backlog` grades C7 (`docs/BACKGROUND_SHARING_FAILURE_ANALYSIS.md`).
 A member is paused across TWO confirmed commits and served them newest-first
@@ -518,6 +539,9 @@ floor demands never forms, and the control reports rc 3 with
 
 ### S24: two circles on distinct relays share one routing id
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 S24's `collided-circles-leave-apart` builds two circles outside the world's
 table, each on a plane of its own (`build_extra_circle_on`), and makes the
 admin commit a routing update that moves one onto the other's routing id, its
@@ -549,6 +573,9 @@ whose targets the circle's routing names, so a collided circle — whose sends
 are all held — has no eviction to make (protocol F8a).
 
 ### S25: a relay that never answers and one that never ends its replay
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 S25's `dead-and-silent-relays` grades the owner's P2 decision over real relays:
 a dead or silent relay does not stall a circle, and Security Rule 12 is kept
@@ -597,6 +624,9 @@ which the nightly's slack does not hold.
 
 ### S27: a Welcome to an inbox whose first relay will not serve it
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 `relay.damus.io` takes a gift wrap from anybody and serves kind 1059 only to a
 reader that has authenticated (NIP-42) — strfry's default
 `restrictedReadKinds`. Haven's live inbox socket answers that challenge
@@ -644,6 +674,9 @@ nightly is the owner's call. O7 judges an invitee's inbox by the list the
 device holds, which an arm may widen (`oracle/planes.rs`).
 
 ### S28: an invite into a circle that already exists
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 Every circle a world builds is founded with its whole roster, so until S28
 every Welcome the rig delivered was a founding one. S28
@@ -695,6 +728,9 @@ minutes — a run started at 00:23 then ends by 03:02 or 03:05, before
 the owner's call, as S27's is. Swept on every push by `tests/oracles.rs`.
 
 ### S29: a circle of fifty
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 Every world is five members at most. S29 (`scenarios/s29_large_circle.rs`)
 founds a circle over the world's devices and has the admin invite one member
@@ -767,17 +803,25 @@ the product's own entry, and only then can a later tick heal anything. Ticks are
 counted, not slept through, so the first send can come milliseconds after the
 engines start, while a REQ's stored replay or a foreground entry's NIP-77 pass
 holds every seal for its circle (`SendHeld::StoredInput`, Security Rule 10);
-the driver then waits for that input to be taken in, bounded as a probe's
-own pre-seal wait is, and seals again — the product's own answer to that
-deferral. What the offer comes to (lost to a downed relay, its `OK`
+the driver then waits for that input to be taken in and seals again — the
+product's own answer to that deferral — for as long as the session is SEEN to
+hold such input while the seal is asked (`SimWorld::offer_fix_unheld`), as a
+probe's own seal does. The same deferral with nothing unread is the engine's
+own block, and no oracle waits for it: O1 and O2 are red at once, and a
+refusal is `send-refused`, rc 1. What the offer comes to (lost to a downed relay, its `OK`
 swallowed, acknowledged) is not graded: a location is superseded, never
 re-sent. What IS graded is the slot's probe after the heal, at the pool's
 reconnect bound, with the device that sent into the fault among its senders
 (the chain otherwise leaves its last device out as one) — a relay whose dial
-failed is passed over by that device's locations for the product's re-dial
-wait, so a probe coming back from an outage is sealed again once a second
-while no relay is reached, and its send and its arrival share the one
-bound — and the teardown
+failed is passed over by that device's locations for the product's first
+re-dial wait, so a probe coming back from an outage is sealed again once a
+second while no relay is reached. The send has a bound of its own,
+`bounds::send_after_outage` (the 10 s wait, one 5 s dial and one 5 s answer,
+plus 1 s between seals and the 5 s a stored replay may hold one, 26 s), not
+the live plane's 78 s re-dial; past it the finding is `send-past-redial-wait`,
+and a relay that was handed the location and never answered fails it at once.
+The arrival still has the round trip over a re-dial, counted from before the
+send — and the teardown
 round's O1/O2/O6/O7 over the whole walk — so a send into a fault that wedged
 its sender's send path, or left anything in flight, is red. The schedule's
 floor counts it: one canary per scheduled send, caught only by a send the
@@ -806,7 +850,9 @@ an `OK false` there; a relay that takes the connection and never answers is a
 connection left unanswered there, with the event published nowhere on the
 plane; a relay that is down refuses in the kernel, which no ledger sees, so it
 is the device's own pool holding that endpoint not connected, with the event
-published nowhere on the plane. `SendFault` holds the four, an arm that armed
+published nowhere on the plane, by a send that was due to dial it (a dial that
+failed less than the first re-dial wait before is not made again) and whose
+answer was that no relay was reached, or that another one took it. `SendFault` holds the four, an arm that armed
 one and did not meet it is rc 3, and
 `scenarios::tests::a_device_only_fault_meets_that_devices_sends` holds the
 helper over a location and a commit. Beside it every arm's measurement and
@@ -887,6 +933,9 @@ and the floor has no term that says a commit resolved; the scripted arms
 
 ### S05's receive-plane kill: swept since MDK v0.10.4 (C9)
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 S05's `kill-receive-auto-commit` subscribes ONE device's live engine to an
 extra circle and lets that engine take in a peer's published leave inside a
 background burst, which makes nothing of it: the eviction comes due and stays
@@ -907,8 +956,8 @@ for the circle (`SendHeld::StoredInput`), so a seal inside that window grades
 the hold, not the record. The arm is priced
 with `WithheldAcks::FanoutResends(1)`: its bound is derived, the driver's
 own thirty-second wait for a silent relay
-(`bounds::fanout_resend_after_silence`, haven-core's
-`AMBIGUOUS_RETRY_BASE_MS`) and one round trip, not tuned. Two things the arm
+(`bounds::resend_after_silence`, haven-core's
+`SILENT_RESEND_BASE`) and one round trip, not tuned. Two things the arm
 is NOT. Its label is historical: no receive path makes that commit any more
 — the foreground's drive does — and the label stays because the lane's
 guards, profiles and issue keys are written on it. And the burst it opens is
@@ -961,6 +1010,9 @@ about 38 s (79.75 s; release 20-21 ms, reopen 175-190 ms) — re-measured
 
 ### S05's wake-sweep kill: green since W9q (decision 27)
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 The wake sweep (`run_catchup_all_circles`, the sweep every app wake runs)
 makes no commit since W9q: nothing in it can tell a background wake from the
 foreground, so it drives in the mode that only finishes. S05's
@@ -981,6 +1033,9 @@ that window left it unmade and the committer's next send refused (measured
 2026-10-18); it returned to the nightly with the fix.
 
 ### S08's live-plane burial (C8), fixed by the NIP-77 pass
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 S08's `buried-past-the-cap` was REQUIRED to be red until R4. It
 (`scenarios/s08_live_plane_burial.rs`) grades C8
@@ -1076,6 +1131,9 @@ not run and Tier 2 owns. Neither half covers the other.
 
 ### Durable-storage growth: S16's four arms are four different stores
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 "The engine bounds its storage" is true of exactly ONE of the three stores an
 inbound kind-445 can land in at the pinned engine, and S16 measures each on its
 own terms (Rule 12; `scenarios/s16_storage_growth.rs`, one arm per store, all
@@ -1103,18 +1161,16 @@ and before anything convergence-related:
   so after a 2048-row flood the victim's next sends were deferred for about
   four publish cycles. Haven now gives every untried row its try before the
   send, as far as the wake has room — a background burst's end cuts the drain,
-  and the send is then held for the next wake (`CircleManager::seal_location_staging`;
-  `docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-PEEL;
+  and the send is then held for the next wake (`docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-PEEL;
   `haven-core/tests/resource_refused_e2e.rs`
   `a_full_deferred_peel_store_never_defers_the_next_location_send`), the
   closing round's sends go out, and the arm is `SWEPT` and back in the nightly.
 * **`member-future-header-flood` — the UNCAPPED convergence buffer (#757).**
   A co-member seals kind-445s whose OUTER layer peels at the receiver's epoch
   and whose cleartext inner header claims a far-future epoch, through
-  haven-core's `forge_future_header_445_for_test` (only a member holds the key
+  haven-core (only a member holds the key
   to mint one), publishes them, and the victim receives them over the wire like
-  any 445. `convergence_buffer_len_for_test` — the one instrument that sees this
-  store, because `gating_input_count` skips rows above the future horizon — is
+  any 445. The length of that buffer, which no count of gating rows shows, is
   read before the flood as the in-arm control and after every seal, and must
   grow with every one: a strictly increasing curve compared in process, never
   rendered. The stored row's state is read back to prove the flood entered
@@ -1294,6 +1350,9 @@ nemesis phase (`grade_settled`).
 
 ### The MDK v0.10.4 bump: what moved in the rig
 
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
+
 * **The classifier** (`oracle/undecryptable.rs`) maps v0.10.4's outcomes:
   `Ignored` by category (duplicate, own echo, routing, and a new `Invalid` for
   input the engine proves can never apply), `LocalState` (removed, quarantined,
@@ -1346,12 +1405,14 @@ nemesis phase (`grade_settled`).
 * **S19** `duplicate-replay` — went red at the bump because Haven never
   acknowledged MDK's durable application outputs, which re-emits every
   decrypted fix at each session open; fixed in `haven-core`
-  (`SessionManager::note_batch`, `tests/application_output_ack_e2e.rs`).
+  (`tests/application_output_ack_e2e.rs`).
 * Every rig seam that hands a peer commit to a device now serves the
-  convergence deadline MDK announces, the way a receive plane does
-  (`settle_receive_for_test`).
+  convergence deadline MDK announces, the way a receive plane does.
 
 ### The catch-up sweep under page faults: S20's five arms
+
+*Not ported to MDK v0.24.0 yet: this describes the arms as they were last
+run, and names haven-core as it then was.*
 
 RLY-05 was five ways for `run_catchup_all_circles` to call a window finished when
 it was not, or never finished at all. S20 (`scenarios/s20_catchup_sweep.rs`; these
@@ -1591,8 +1652,7 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 **Why the ceiling sits so far above the measured run (D4).** A healthy `pr` run
 measured about **seventy seconds** (the CI step, 71 s, 2026-11-29, before the
-v0.24 port; the ported run has no CI figure yet, and took 140-190 s on a busy
-4-core machine, 2027-01-01); the budget above is **1 380**. The two are
+v0.24 port; the ported run has no CI figure yet: TIMING); the budget above is **1 380**. The two are
 not in tension, because a derived bound is only ever PAID when something fails
 to happen. The arms cost ~216 s of bound and the background schedule ~755 s —
 five graded probe rounds at the 100-second round trip over a re-dial
@@ -1803,7 +1863,7 @@ than resolved silently (owner decision Q4).
 | `check_no_identifier_logging.sh`, `check_no_key_logging.sh` | `tooling/soak` as its own root with its own floor in each |
 | `check_logscan_policy.sh` | `DECLARED_PLANTS_OFF['soak']` — the rig has no Dart channel, so a declared Dart plant would be a control nothing could satisfy; its `rust` shape plant is what proves the sink was reached |
 | `check_logscan_wired_everywhere.sh` | `run-soak-core.sh` in `RUNNER_PINS`, paired with the fixture in its own `--self-test` that pins the gate |
-| `check_e2e_publish_before_apply.sh` | `tooling/soak` as a second root beside the Dart harnesses (check 2): no file resolves a staged commit itself — none calls `confirm_published(`, `finalize_relay_update(`, `publish_failed(` or `decrypt_location_collecting_commits(` — and the rig's publish path (`src/rig/circle.rs`) builds the product's driver (`Publishing { … }`). Comments do not count either way |
+| `check_e2e_publish_before_apply.sh` | `tooling/soak` as a second root beside the Dart harnesses (check 2): no file resolves a staged commit itself — none calls `confirm_published(`, `finalize_relay_update(`, `publish_failed(` or `decrypt_location_collecting_commits(` — and the rig builds no driver of its own: a circle is created, changed, left and sent to through the app's `*_driven` entries (`src/rig/circle.rs`, `src/rig/world.rs`). Comments do not count either way |
 
 ### Two decisions inside those guards, recorded
 

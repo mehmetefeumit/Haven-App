@@ -7,9 +7,9 @@
 #
 # `run_budget_secs` is the work — the ARMS and the background nemesis phase the
 # driver walks before them, both priced at the product's own worst-case
-# constants by `tests/budget.rs`. It is a CEILING, not an expectation: a healthy
-# run takes two to three minutes on a busy machine, because a bound is only
-# paid when something fails to happen. The four scenarios cost about 216 s of bound and
+# constants by `tests/budget.rs`. It is a CEILING, not an expectation (what a
+# healthy run took is in docs/SOAK_LANE.md): a bound is only paid when
+# something fails to happen. The four scenarios cost about 216 s of bound and
 # the background schedule about 755 s (one graded round per scheduled probe
 # at the session's re-dial, one location sent into a fault, the read its
 # one read slot may make into a `REQ` fault, plus the teardown sweep), so the
