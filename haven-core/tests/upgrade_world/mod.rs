@@ -14,37 +14,38 @@
 //! that release's code; `upgrade_from_release_e2e` runs it against HEAD, so it
 //! cannot rot between releases.
 //!
-//! The production opener takes no clock, and a fixture's events are long past,
-//! so a member takes events in on a copy of its stores keyed for the opener
-//! that does ([`Member`]). The circle names a relay that resolves nowhere: a
-//! location is sealed for it and no relay takes it, and a commit is
-//! acknowledged by a loopback relay put in that relay's place
-//! ([`Member::acknowledged`]).
+//! Every member is opened through the app's own open, with clocks and a relay
+//! map a test sets ([`Member::open`]): a fixture's events are long past, so a
+//! member takes each in at the instant it was made, and each relay the stores
+//! name is a loopback relay of this process ([`Relays`]), which takes what the
+//! product sends to that address and nothing else.
+//!
+//! The runtime's clock is paused and held still ([`hold_time`]), so no wait
+//! for a relay's answer depends on how fast the machine is.
 
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "../helpers/mod.rs"]
 pub mod helpers;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cgka_traits::maintenance::{SystemWallClock, WallClock};
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage, CIRCLES_DB_FILENAME};
+use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::storage::session_db_path;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
 use haven_core::relay::dial_witness::DialWatch;
 use haven_core::relay::fanout::{EvolutionStatus, LocationPublish, LocationSeal};
 use haven_core::relay::runtime_transport::DriveMode;
 use haven_core::relay::scripted_relay::ScriptedRelay;
-use haven_core::relay::RelayManager;
-use helpers::drive::{self, MemberClocks};
-use helpers::stranded::mls_db;
-use helpers::{create_key_package_event, joins, CircleMember};
-use nostr::prelude::{Event, Keys, RelayUrl};
+use haven_core::test_seams::RelayMap;
+use helpers::create_key_package_event;
+use helpers::drive::MemberClocks;
+use nostr::prelude::{Event, Keys, Kind, RelayUrl};
 use serde::{Deserialize, Serialize};
 
 /// The keyring entry the MLS store's key lives under, as the app names it.
@@ -127,9 +128,83 @@ pub fn install_keyring(mls_key_hex: &str) {
         .expect("plant the MLS store key");
 }
 
-/// Opens a member's stores the way the app does.
-pub fn open(dir: &Path, keys: &Keys, circles_key_hex: &str) -> CircleManager {
-    CircleManager::new(dir, keys, Some(circles_key_hex), Arc::default()).expect("the stores open")
+/// Holds the runtime's paused clock still until the answer is dropped. The
+/// sockets are real: a clock that ran ahead of them would end every wait for a
+/// relay at once. Tokio does not advance a paused clock while a blocking task
+/// is outstanding.
+#[must_use]
+pub fn hold_time() -> impl Sized {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    release
+}
+
+/// The relays a world names, each a loopback relay of its own that starts when
+/// it is first sent to.
+#[derive(Clone, Default)]
+pub struct Relays(Arc<Mutex<BTreeMap<String, Taken>>>);
+
+/// One of them, and how many of its events were asked about already.
+struct Taken {
+    relay: ScriptedRelay,
+    seen: usize,
+}
+
+impl Relays {
+    fn map(&self) -> RelayMap {
+        let relays = self.clone();
+        Arc::new(move |named| {
+            // A parsed relay URL is spelled with its root path.
+            let named = named.trim_end_matches('/').to_owned();
+            let mut held = relays.0.lock().expect("the relays");
+            let taken = held.entry(named).or_insert_with(|| Taken {
+                relay: ScriptedRelay::start(),
+                seen: 0,
+            });
+            let url = taken.relay.url().to_owned();
+            drop(held);
+            url
+        })
+    }
+
+    /// What was sent since this was last asked, with the address it was sent
+    /// to by.
+    fn sent(&self) -> Vec<(String, Event)> {
+        let mut sent = Vec::new();
+        for (named, taken) in self.0.lock().expect("the relays").iter_mut() {
+            let all = taken.relay.published();
+            sent.extend(
+                all[taken.seen..]
+                    .iter()
+                    .map(|event| (named.clone(), event.clone())),
+            );
+            taken.seen = all.len();
+        }
+        sent
+    }
+}
+
+/// The one event of `kind` in `sent`, which went once to each of `named` and
+/// to no other relay.
+fn the_one<'a>(sent: &'a [(String, Event)], kind: Kind, named: &[impl AsRef<str>]) -> &'a Event {
+    let sent: Vec<_> = sent
+        .iter()
+        .filter(|(_, event)| event.kind == kind)
+        .collect();
+    let mut named: Vec<&str> = named.iter().map(AsRef::as_ref).collect();
+    named.sort_unstable();
+    assert!(
+        sent.iter().map(|(at, _)| at.as_str()).eq(named),
+        "an event did not go once to each relay it is for, and to no other"
+    );
+    let (_, event) = sent.first().expect("a relay it is for");
+    assert!(
+        sent.iter().all(|(_, other)| other == event),
+        "its relays were sent different events"
+    );
+    event
 }
 
 /// A member's wall clock: its clocks', or an instant it is made to read.
@@ -152,25 +227,19 @@ impl WallClock for Wall {
     }
 }
 
-/// A member on clocks the caller sets, over a copy of the stores the app's
-/// opener left.
-///
-/// Only the keys differ from the app's stores: the opener that takes clocks
-/// takes the test keys.
+/// A member, its stores open as the app opens them.
 pub struct Member {
-    pub on_clocks: CircleMember,
+    circle: CircleManager,
+    keys: Keys,
+    clocks: Arc<MemberClocks>,
     wall: Arc<Wall>,
-    mls_key_hex: String,
-    circles_key_hex: String,
+    relays: Relays,
 }
 
 impl Member {
-    /// The member whose stores are closed in `dir`, which is left as it is.
-    pub fn over(dir: &Path, keys: &Keys, mls_key_hex: &str, circles_key_hex: &str) -> Self {
-        let own = tempfile::TempDir::new().expect("a member's directory");
-        copy_tree(dir, own.path());
-        rekey_session(own.path(), &passphrase(mls_key_hex), &test_key());
-        rekey_circles(own.path(), Some(&raw(circles_key_hex)), None);
+    /// Opens the stores in `dir` in place, on clocks of the member's own,
+    /// sending to `relays`.
+    pub async fn open(dir: &Path, keys: &Keys, circles_key_hex: &str, relays: &Relays) -> Self {
         let clocks = MemberClocks::held();
         let wall = Arc::new(Wall {
             clocks: Arc::clone(&clocks),
@@ -178,57 +247,49 @@ impl Member {
         });
         let mut options = clocks.options();
         options.wall = Arc::clone(&wall) as Arc<dyn WallClock>;
-        let circle = CircleManager::new_on_clocks_for_test(
-            own.path(),
+        options.relay_map = Some(relays.map());
+        let circle = CircleManager::new_as_shipped_for_test(
+            dir,
             keys,
-            Arc::new(RelayManager::new()),
+            Some(circles_key_hex),
             Arc::default(),
             options,
         )
-        .expect("the stores open on the member's clocks");
+        .expect("the stores open");
+        // A session whose first-open pass did not finish still opens, for
+        // reads: it would show every circle and receive and send nothing.
+        assert!(
+            circle.host().session_held().is_none()
+                && circle.host().receive(DriveMode::FinishOnly).await.is_ok(),
+            "the open left the session held"
+        );
         Self {
-            on_clocks: CircleMember {
-                circle: Arc::new(circle),
-                keys: keys.clone(),
-                dir: own,
-                clocks,
-            },
+            circle,
+            keys: keys.clone(),
+            clocks,
             wall,
-            mls_key_hex: mls_key_hex.to_owned(),
-            circles_key_hex: circles_key_hex.to_owned(),
+            relays: relays.clone(),
         }
     }
 
-    /// A new member, whose stores the app's opener made in `dir`.
-    fn new(dir: &Path, keys: &Keys) -> Self {
-        drop(open(dir, keys, CIRCLES_KEY_HEX));
-        Self::over(dir, keys, MLS_KEY_HEX, CIRCLES_KEY_HEX)
-    }
-
-    /// Closes the member and leaves its stores in `out`, in place of what was
-    /// there, as the app's opener reads them.
-    pub fn close_into(self, out: &Path) {
-        let closed = self.on_clocks.closed();
-        let own = closed.dir.path();
-        rekey_session(own, &test_key(), &passphrase(&self.mls_key_hex));
-        rekey_circles(own, None, Some(&raw(&self.circles_key_hex)));
-        if out.exists() {
-            std::fs::remove_dir_all(out).expect("the old stores go");
-        }
-        copy_tree(own, out);
-    }
-
-    pub fn circle(&self) -> &CircleManager {
-        &self.on_clocks.circle
+    pub const fn circle(&self) -> &CircleManager {
+        &self.circle
     }
 
     pub fn epoch(&self, group: &GroupId) -> u64 {
-        drive::epoch(&self.on_clocks, group)
+        self.circle
+            .host()
+            .read_groups(|groups| groups.epoch(group))
+            .expect("the epoch is read")
     }
 
     /// The circle's members, sorted.
     pub fn roster(&self, group: &GroupId) -> Vec<String> {
-        let mut members = drive::roster(&self.on_clocks, group);
+        let mut members = self
+            .circle
+            .host()
+            .read_groups(|groups| groups.member_pubkeys(group))
+            .expect("the roster is read");
         members.sort();
         members
     }
@@ -236,7 +297,7 @@ impl Member {
     /// The circle's relays, sorted.
     pub fn relays(&self, group: &GroupId) -> Vec<String> {
         let mut relays = self
-            .circle()
+            .circle
             .get_circles()
             .expect("the circles are read")
             .into_iter()
@@ -247,18 +308,21 @@ impl Member {
         relays
     }
 
-    /// Seals `fix` for `group` as the foreground does, and tries its relay
-    /// once. Dated now, whatever the member's clocks were stepped by: the
-    /// other side reads no clock of this one's.
-    ///
-    /// The circle's relay resolves nowhere, so the one answer a send of it
-    /// can have is that it was not reached.
-    pub async fn send_fix(&self, group: &GroupId, fix: Fix) -> Event {
-        let circle = self.circle();
+    /// Seals `fix` for `group` as the foreground does and returns it as the
+    /// relays `to` hold it: a relay acknowledged it, and it went once to each
+    /// of `to` and nowhere else. Dated now, whatever the member's clocks were
+    /// stepped by: the other side reads no clock of this one's.
+    pub async fn send_fix(
+        &self,
+        group: &GroupId,
+        fix: Fix,
+        to: &[impl AsRef<str> + Sync],
+    ) -> Event {
         self.wall
             .held_ms
             .store(SystemWallClock.now_ms(), Ordering::SeqCst);
-        let sealed = circle
+        let sealed = self
+            .circle
             .seal_location_driven(
                 group,
                 &LocationMessage::new(fix.latitude, fix.longitude),
@@ -279,10 +343,13 @@ impl Member {
             panic!("the location send was held");
         };
         assert!(
-            matches!(publish, LocationPublish::Unreachable),
-            "the location was not offered to the circle's relay"
+            matches!(publish, LocationPublish::Accepted),
+            "no relay of the circle acknowledged the location"
         );
-        *event
+        let sent = self.relays.sent();
+        let taken = the_one(&sent, Kind::MlsGroupMessage, to);
+        assert!(*taken == *event, "the relay was sent another event");
+        taken.clone()
     }
 
     /// Takes `event` in as the poll plane does, on a clock reading the instant
@@ -291,35 +358,30 @@ impl Member {
     /// A fixture's locations passed their NIP-40 `expiration` minutes after it
     /// was written; the member's clock, not the system's, is the "now" an
     /// ingest is handed, so the fixture never ages for it.
-    pub async fn receive(&self, group: &GroupId, event: &Event) -> Vec<LocationMessageResult> {
+    pub async fn receive(&self, event: &Event) -> Vec<LocationMessageResult> {
         self.wall
             .held_ms
             .store(event.created_at.as_secs() * 1000, Ordering::SeqCst);
-        let handed = drive::takes_in(&self.on_clocks, group, std::slice::from_ref(event)).await;
+        let settled = self
+            .circle
+            .ingest_and_settle_for_test(event, || self.clocks.pass_the_window())
+            .await
+            .expect("the event is taken in");
         self.wall.held_ms.store(0, Ordering::SeqCst);
-        handed
+        assert!(!settled.errored, "the circle's advance was refused");
+        settled.replayed
     }
 
-    /// Drives the member as the app in front does until a relay acknowledges
-    /// the commit it owes `group`, staged already or falling due as its clocks
-    /// are stepped, and returns that commit as the relay was sent it.
-    ///
-    /// The relay is a loopback one. The bytes, the record they are sent from
-    /// and the confirmation are the product's; only the address written in
-    /// that record is this test's.
-    pub async fn acknowledged(&self, group: &GroupId) -> Event {
-        let (member, relay) = (&self.on_clocks, ScriptedRelay::start());
+    /// Drives the member as the app in front does, its clocks stepped, until
+    /// the commit it owes `group` is made and confirmed, and returns that
+    /// commit as the relays `to` hold it.
+    pub async fn acknowledged(&self, group: &GroupId, to: &[impl AsRef<str> + Sync]) -> Event {
         let before = self.epoch(group);
-        // A drive also publishes the account's KeyPackage: to this relay,
-        // never to the lists the stores hold.
-        let own = [relay.url().to_owned()];
-        let _ = create_key_package_event(member.host(), &member.keys, &own).await;
-        member.host().mark_caught_up(group);
+        self.circle.host().mark_caught_up(group);
         // Each drive takes what is owed one phase further.
         for _ in 0..12 {
-            readdress_commit(member, relay.url());
-            member.clocks.advance(Duration::from_mins(5));
-            let _ = member
+            self.clocks.advance(Duration::from_mins(5));
+            let _ = self
                 .circle
                 .drive_foreground(self.wall.now_ms())
                 .await
@@ -328,105 +390,48 @@ impl Member {
                 break;
             }
         }
-        // One whose `OK` was not read in time is sent again, the same bytes.
-        let mut sent = drive::group_messages(&relay);
-        sent.dedup_by_key(|event| event.id);
-        let [commit] = <[Event; 1]>::try_from(sent)
-            .unwrap_or_else(|_| panic!("other than one commit was sent"));
         assert!(
-            self.epoch(group) == before + 1 && drive::staged(member, group).await.is_none(),
-            "the acknowledged commit was not confirmed"
+            self.epoch(group) == before + 1,
+            "one commit was not confirmed"
         );
-        commit
+        the_one(&self.relays.sent(), Kind::MlsGroupMessage, to).clone()
+    }
+
+    /// Moves the circle onto `onto`: whether a relay acknowledged the commit,
+    /// and the commit as the circle's relays were sent it.
+    pub async fn change_relays(&self, group: &GroupId, onto: &[String]) -> (bool, Event) {
+        let before = self.relays(group);
+        let made = self
+            .circle
+            .update_circle_relays_driven(group, onto)
+            .await
+            .expect("the relay change is made");
+        let commit = the_one(&self.relays.sent(), Kind::MlsGroupMessage, &before).clone();
+        (made.status == EvolutionStatus::Confirmed, commit)
+    }
+
+    /// Accepts the invitation `welcome` carries.
+    async fn joins(&self, welcome: &Event) {
+        self.circle
+            .process_gift_wrapped_invitation(&self.keys, welcome)
+            .await
+            .expect("the invitation is held");
+        self.circle
+            .accept_invitation(&welcome.id)
+            .await
+            .expect("the invitee joins");
     }
 }
 
-/// Puts `url` in place of the one relay each stored send of `member` names.
-/// MDK refuses a changed address through its own API, so the row is written.
-fn readdress_commit(member: &CircleMember, url: &str) {
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    let (path, _) = mls_db(member.dir.path());
-    let store = rusqlite::Connection::open(path).expect("the store opens");
-    let run = |sql: &str| {
-        store
-            .execute_batch(sql)
-            .unwrap_or_else(|_| panic!("the send is readdressed"));
-    };
-    run(&format!("PRAGMA key = {};", test_key()));
-    run(&format!(
-        "UPDATE cgka_outbound_fanout SET record = CAST(json_set(
-             CAST(record AS TEXT), '$.request.target.Group.endpoints[0]', '{url}') AS BLOB)
-         WHERE json_extract(CAST(record AS TEXT), '$.request.target.Group.endpoints[0]')
-             IS NOT NULL;"
-    ));
-}
-
-/// A raw `SQLCipher` key, as `PRAGMA key` takes one.
-fn raw(key_hex: &str) -> String {
-    format!("\"x'{key_hex}'\"")
-}
-
-/// The MLS store's key as the app gives it: the keyring's bytes as a hex
-/// passphrase.
-fn passphrase(key_hex: &str) -> String {
-    format!("'{key_hex}'")
-}
-
-fn test_key() -> String {
-    let key = haven_core::nostr::mls::StorageConfig::test_sqlcipher_key().expect("the test key");
-    format!("\"{}\"", key.as_secret_str())
-}
-
-/// Moves the MLS store in `dir` from one key to another.
-fn rekey_session(dir: &Path, from: &str, to: &str) {
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    rusqlite::Connection::open(session_db_path(dir))
-        .expect("the MLS store opens")
-        .execute_batch(&format!(
-            "PRAGMA key = {from}; PRAGMA journal_mode = DELETE; PRAGMA rekey = {to};"
-        ))
-        .unwrap_or_else(|_| panic!("the MLS store is rekeyed"));
-}
-
-/// Moves the circle store in `dir` from one key to another, `None` being
-/// plaintext, which `PRAGMA rekey` neither reads nor writes.
-fn rekey_circles(dir: &Path, from: Option<&str>, to: Option<&str>) {
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    let (path, moved) = (dir.join(CIRCLES_DB_FILENAME), dir.join("moved.db"));
-    let store = rusqlite::Connection::open(&path).expect("the circle store opens");
-    let keyed = from.map_or_else(String::new, |key| format!("PRAGMA key = {key};"));
-    let to = to.unwrap_or("''");
-    let failed = |_| panic!("the circle store is rekeyed");
-    store
-        .execute_batch(&format!(
-            "{keyed} PRAGMA journal_mode = DELETE; ATTACH '{}' AS moved KEY {to};
-             SELECT sqlcipher_export('moved');",
-            moved.display()
-        ))
-        .unwrap_or_else(failed);
-    let version: i64 = store
-        .query_row("PRAGMA main.user_version", [], |row| row.get(0))
-        .unwrap_or_else(|_| panic!("the circle store's version is read"));
-    store
-        .execute_batch(&format!(
-            "PRAGMA moved.user_version = {version}; DETACH moved;"
-        ))
-        .unwrap_or_else(failed);
-    drop(store);
-    std::fs::rename(moved, path).expect("the circle store is replaced");
-}
-
-/// Fails if anything dialled since `watch` was armed is neither loopback nor
-/// under the name reserved for examples.
-pub fn dialled_no_real_relay(watch: &DialWatch) {
+/// Fails if anything dialled since `watch` was armed is not loopback.
+pub fn dialled_only_loopback(watch: &DialWatch) {
     assert!(
         watch
             .dials()
             .iter()
-            .all(|url| RelayUrl::parse(url).is_ok_and(|url| {
-                let host = url.host().map(|host| host.to_string()).unwrap_or_default();
-                host == "127.0.0.1" || host.ends_with(".example.com")
-            })),
+            .all(|url| RelayUrl::parse(url).is_ok_and(|url| url
+                .host()
+                .is_some_and(|host| host.to_string() == "127.0.0.1"))),
         "a relay outside this test's world was dialled"
     );
 }
@@ -454,9 +459,9 @@ pub fn carries(results: &[LocationMessageResult], sender: &str, fix: Fix, epoch:
 
 async fn key_package(member: &Member) -> MemberKeyPackage {
     let inbox = vec![INBOX.to_string()];
-    let CircleMember { circle, keys, .. } = &member.on_clocks;
     MemberKeyPackage {
-        key_package_event: create_key_package_event(circle.host(), keys, &inbox).await,
+        key_package_event: create_key_package_event(member.circle.host(), &member.keys, &inbox)
+            .await,
         inbox_relays: inbox,
         nip65_relays: Vec::new(),
         nip65_write_relays: Vec::new(),
@@ -486,9 +491,10 @@ pub async fn build(out: &Path) -> World {
     let dir = |name: &str| scratch.path().join(name);
     let (peer_keys, member_keys, third_keys) =
         (Keys::generate(), Keys::generate(), Keys::generate());
-    let peer = Member::new(&dir(PEER_DIR), &peer_keys);
-    let member = Member::new(&dir(MEMBER_DIR), &member_keys);
-    let third = Member::new(&dir("third"), &third_keys);
+    let relays = Relays::default();
+    let peer = Member::open(&dir(PEER_DIR), &peer_keys, CIRCLES_KEY_HEX, &relays).await;
+    let member = Member::open(&dir(MEMBER_DIR), &member_keys, CIRCLES_KEY_HEX, &relays).await;
+    let third = Member::open(&dir("third"), &third_keys, CIRCLES_KEY_HEX, &relays).await;
     let (member_hex, peer_hex) = (
         member_keys.public_key().to_hex(),
         peer_keys.public_key().to_hex(),
@@ -497,36 +503,35 @@ pub async fn build(out: &Path) -> World {
     // The founding Welcome, accepted.
     let created = peer
         .circle()
-        .create_circle(
-            &peer_keys,
-            vec![key_package(&member).await],
+        .create_circle_driven(
+            &[key_package(&member).await],
             &CircleConfig::new("Upgrade fixture").with_relays(vec![RELAY.to_string()]),
         )
         .await
         .expect("the circle is created");
-    let [founding] = created.welcome_events.as_slice() else {
-        panic!("the founding Welcome was left owed");
-    };
+    assert!(
+        created.outcome.welcomes_sent == 1,
+        "the founding Welcome was left owed"
+    );
     let group = created.circle.mls_group_id;
-    joins(&member.on_clocks, &founding.event).await;
+    member
+        .joins(the_one(&relays.sent(), Kind::GiftWrap, &[INBOX]))
+        .await;
 
     // An Add commit of the third member, which the member takes in.
-    let founded_at = peer.epoch(&group);
-    let (add, welcomes) = peer
+    let added = peer
         .circle()
-        .add_members_for_test(&group, &[key_package(&third).await])
+        .add_members_driven(&group, &[key_package(&third).await])
         .await
         .expect("the invite is made");
-    let [welcome] = welcomes.as_slice() else {
-        panic!("the Add's Welcome was left owed");
-    };
-    joins(&third.on_clocks, welcome).await;
-    let _ = member.receive(&group, &add).await;
+    assert_eq!(added.status, EvolutionStatus::Confirmed);
+    assert!(added.welcomes_sent == 1, "the Add's Welcome was left owed");
+    let sent = relays.sent();
+    third.joins(the_one(&sent, Kind::GiftWrap, &[INBOX])).await;
+    let _ = member
+        .receive(the_one(&sent, Kind::MlsGroupMessage, &[RELAY]))
+        .await;
     let epoch_at_sync = member.epoch(&group);
-    assert!(
-        peer.epoch(&group) == founded_at + 1,
-        "the invite was not confirmed"
-    );
     assert!(
         epoch_at_sync == peer.epoch(&group),
         "the member did not follow the Add"
@@ -537,16 +542,16 @@ pub async fn build(out: &Path) -> World {
     );
 
     // A location each way.
-    let to_peer = member.send_fix(&group, MEMBER_FIX).await;
+    let to_peer = member.send_fix(&group, MEMBER_FIX, &[RELAY]).await;
     assert!(carries(
-        &peer.receive(&group, &to_peer).await,
+        &peer.receive(&to_peer).await,
         &member_hex,
         MEMBER_FIX,
         epoch_at_sync
     ));
-    let to_member = peer.send_fix(&group, PEER_FIX).await;
+    let to_member = peer.send_fix(&group, PEER_FIX, &[RELAY]).await;
     assert!(carries(
-        &member.receive(&group, &to_member).await,
+        &member.receive(&to_member).await,
         &peer_hex,
         PEER_FIX,
         epoch_at_sync
@@ -576,13 +581,14 @@ pub async fn build(out: &Path) -> World {
     .expect("inbox relay");
     let roster_at_sync = member.roster(&group);
     let nostr_group_id = created.circle.nostr_group_id;
-    member.close_into(&out.join(MEMBER_DIR));
+    drop(member);
+    copy_tree(&dir(MEMBER_DIR), &out.join(MEMBER_DIR));
 
     // What the member has not seen: a location in its epoch, a commit that
     // removes the third member, and a location in the epoch after it.
-    let old_epoch = third.send_fix(&group, THIRD_FIX).await;
+    let old_epoch = third.send_fix(&group, THIRD_FIX, &[RELAY]).await;
     assert!(carries(
-        &peer.receive(&group, &old_epoch).await,
+        &peer.receive(&old_epoch).await,
         &third_keys.public_key().to_hex(),
         THIRD_FIX,
         epoch_at_sync
@@ -592,18 +598,14 @@ pub async fn build(out: &Path) -> World {
         .remove_members_driven(&group, &[third_keys.public_key().to_hex()])
         .await
         .expect("the removal is made");
-    assert_eq!(
-        removed.status,
-        EvolutionStatus::Unresolved,
-        "no relay was there to answer"
-    );
-    let removal = peer.acknowledged(&group).await;
+    assert_eq!(removed.status, EvolutionStatus::Confirmed);
+    let removal = the_one(&relays.sent(), Kind::MlsGroupMessage, &[RELAY]).clone();
     let epoch_final = peer.epoch(&group);
     assert!(epoch_final > epoch_at_sync, "the removal advanced no epoch");
-    let new_epoch = peer.send_fix(&group, PEER_NEW_EPOCH_FIX).await;
+    let new_epoch = peer.send_fix(&group, PEER_NEW_EPOCH_FIX, &[RELAY]).await;
     let roster_final = peer.roster(&group);
-    drop(third);
-    peer.close_into(&out.join(PEER_DIR));
+    drop((peer, third));
+    copy_tree(&dir(PEER_DIR), &out.join(PEER_DIR));
 
     let transcript = serde_json::to_string_pretty(&[old_epoch, removal, new_epoch]).expect("json");
     std::fs::write(out.join(TRANSCRIPT_FILE), transcript).expect("write the transcript");

@@ -26,7 +26,7 @@ use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
 use nostr::prelude::{Event, Keys};
 use peer_protocol::{or_fail, Changed, Pinned, Point, Received, Taken};
-use upgrade_world::{install_keyring, open, Fix, Member, World};
+use upgrade_world::{hold_time, install_keyring, Fix, Member, Relays, World};
 
 const USAGE: &str = "usage: release_peer <world.json> <data dir> (receive <events.json> | seal <latitude> <longitude> | relays <url>...)";
 
@@ -58,8 +58,9 @@ fn print(value: &impl serde::Serialize) {
     println!("{}", or_fail(serde_json::to_string(value), "json"));
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn main() {
+    let _time = hold_time();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [world, dir, command, rest @ ..] = args.as_slice() else {
         panic!("{USAGE}");
@@ -75,9 +76,13 @@ async fn main() {
         "32 bytes",
     );
     install_keyring(&world.mls_key_hex);
-    let dir = std::path::Path::new(dir);
-    drop(open(dir, &keys, &world.circles_key_hex));
-    let founder = Member::over(dir, &keys, &world.mls_key_hex, &world.circles_key_hex);
+    let founder = Member::open(
+        std::path::Path::new(dir),
+        &keys,
+        &world.circles_key_hex,
+        &Relays::default(),
+    )
+    .await;
 
     match (command.as_str(), rest) {
         ("receive", [events]) => {
@@ -93,14 +98,7 @@ async fn main() {
                     each.push(vec![Taken::Unverified]);
                     continue;
                 }
-                each.push(
-                    founder
-                        .receive(&group, event)
-                        .await
-                        .iter()
-                        .map(taken)
-                        .collect(),
-                );
+                each.push(founder.receive(event).await.iter().map(taken).collect());
             }
             let at = events
                 .iter()
@@ -135,23 +133,16 @@ async fn main() {
                 latitude: or_fail(latitude.parse(), "a latitude"),
                 longitude: or_fail(longitude.parse(), "a longitude"),
             };
-            print(&founder.send_fix(&group, fix).await);
+            print(&founder.send_fix(&group, fix, &founder.relays(&group)).await);
         }
         ("relays", urls) if !urls.is_empty() => {
-            let before = founder.epoch(&group);
-            let commit = or_fail(
-                founder.circle().update_relays_for_test(&group, urls).await,
-                "the relay change is made",
-            );
-            let epoch = founder.epoch(&group);
+            let (confirmed, commit) = founder.change_relays(&group, urls).await;
             print(&Changed {
-                confirmed: epoch == before + 1,
+                confirmed,
                 commit: Some(commit),
-                epoch,
+                epoch: founder.epoch(&group),
             });
         }
         _ => panic!("{USAGE}"),
     }
-    // The next command is another process over the same stores.
-    founder.close_into(dir);
 }

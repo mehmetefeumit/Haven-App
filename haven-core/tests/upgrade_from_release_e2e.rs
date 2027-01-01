@@ -5,11 +5,13 @@
 //! through the keyring as the app keys them), its founder's stores, and the
 //! events the member had not yet seen; `tests/upgrade_world` built them, from
 //! that release's code (each directory's README says how). This build opens
-//! them through the production opener — every migration and first-open pass
-//! runs for real — and the member must still hold its circle, roster, epoch,
-//! last-known peer fix and local-only settings. Then, on clocks the test sets
-//! (`upgrade_world::Member`), it must follow a location, a commit and a
-//! location in the new epoch, and seal a fix its founder's store reads.
+//! them through the app's own open, on clocks and to relays the test sets
+//! (`upgrade_world::Member`) — every migration and first-open pass runs for
+//! real — and the member must still hold its circle, roster, epoch, relay,
+//! last-known peer fix and local-only settings, and no hold of the session may
+//! be left refused. The same session must then follow a location, a commit and
+//! a location in the new epoch, and send the circle's relay a fix, which the
+//! founder's store reads as that relay holds it.
 //!
 //! A store the update cannot open or reads as empty fails here, where the app
 //! would only show an empty circle list (`docs/LAUNCH_GATE.md`). The same
@@ -35,9 +37,9 @@ use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::dial_witness::DialWatch;
 use nostr::prelude::{Event, Keys};
 use upgrade_world::{
-    carries, copy_tree, dialled_no_real_relay, install_keyring, open, Fix, Member, World,
-    MEMBER_DIR, PEER_DIR, SENTINEL_INBOX, SENTINEL_NAME, SENTINEL_PETNAME, TRANSCRIPT_FILE,
-    WORLD_FILE,
+    carries, copy_tree, dialled_only_loopback, hold_time, install_keyring, Fix, Member, Relays,
+    World, MEMBER_DIR, PEER_DIR, RELAY, SENTINEL_INBOX, SENTINEL_NAME, SENTINEL_PETNAME,
+    TRANSCRIPT_FILE, WORLD_FILE,
 };
 
 /// The keyring is process-global, so every test here takes this for its body.
@@ -106,7 +108,9 @@ async fn carries_on_after_the_update(fixture: &Path) {
     install_keyring(&world.mls_key_hex);
 
     let salts_before = salts(&member_dir);
-    let member = open(&member_dir, &member_keys, &world.circles_key_hex);
+    let relays = Relays::default();
+    let updated = Member::open(&member_dir, &member_keys, &world.circles_key_hex, &relays).await;
+    let member = updated.circle();
     assert_eq!(
         salts(&member_dir),
         salts_before,
@@ -147,6 +151,10 @@ async fn carries_on_after_the_update(fixture: &Path) {
     let mut listed: Vec<String> = circle.members.iter().map(|m| m.pubkey.clone()).collect();
     listed.sort();
     assert!(listed == world.roster_at_sync, "the listed members changed");
+    assert!(
+        updated.relays(&group) == [RELAY],
+        "the circle's relay changed"
+    );
     assert!(
         member
             .host()
@@ -192,36 +200,29 @@ async fn carries_on_after_the_update(fixture: &Path) {
         "the added inbox relay is gone"
     );
 
-    drop(member);
-    let member = Member::over(
-        &member_dir,
-        &member_keys,
-        &world.mls_key_hex,
-        &world.circles_key_hex,
-    );
     let [old_epoch, commit, new_epoch] =
         <[Event; 3]>::try_from(transcript).unwrap_or_else(|_| panic!("a three-event transcript"));
     assert!(
         carries(
-            &member.receive(&group, &old_epoch).await,
+            &updated.receive(&old_epoch).await,
             &world.third_pubkey,
             world.old_epoch_fix,
             world.epoch_at_sync
         ),
         "the location in the release's epoch did not decrypt"
     );
-    let _ = member.receive(&group, &commit).await;
+    let _ = updated.receive(&commit).await;
     assert!(
-        member.epoch(&group) == world.epoch_final,
+        updated.epoch(&group) == world.epoch_final,
         "the commit was not applied"
     );
     assert!(
-        member.roster(&group) == world.roster_final,
+        updated.roster(&group) == world.roster_final,
         "the removal did not take effect"
     );
     assert!(
         carries(
-            &member.receive(&group, &new_epoch).await,
+            &updated.receive(&new_epoch).await,
             &peer_hex,
             world.new_epoch_fix,
             world.epoch_final
@@ -229,23 +230,17 @@ async fn carries_on_after_the_update(fixture: &Path) {
         "the location in the new epoch did not decrypt"
     );
 
-    let sealed = member.send_fix(&group, AFTER_UPDATE).await;
+    let sealed = updated.send_fix(&group, AFTER_UPDATE, &[RELAY]).await;
     let peer_salts = salts(&peer_dir);
-    drop(open(&peer_dir, &peer_keys, &world.circles_key_hex));
+    let peer = Member::open(&peer_dir, &peer_keys, &world.circles_key_hex, &relays).await;
     assert_eq!(
         salts(&peer_dir),
         peer_salts,
         "a store was re-created instead of opened"
     );
-    let peer = Member::over(
-        &peer_dir,
-        &peer_keys,
-        &world.mls_key_hex,
-        &world.circles_key_hex,
-    );
     assert!(
         carries(
-            &peer.receive(&group, &sealed).await,
+            &peer.receive(&sealed).await,
             &member_hex,
             AFTER_UPDATE,
             world.epoch_final
@@ -254,9 +249,10 @@ async fn carries_on_after_the_update(fixture: &Path) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn every_released_fixture_opens_and_carries_on() {
     let _keyring = KEYRING.lock().await;
+    let _time = hold_time();
     let watch = DialWatch::arm().unwrap_or_else(|_| panic!("one watch at a time"));
     let fixtures = fixtures();
     assert!(
@@ -266,16 +262,17 @@ async fn every_released_fixture_opens_and_carries_on() {
     for fixture in fixtures {
         carries_on_after_the_update(&fixture).await;
     }
-    dialled_no_real_relay(&watch);
+    dialled_only_loopback(&watch);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_world_this_build_makes_opens_and_carries_on() {
     let _keyring = KEYRING.lock().await;
+    let _time = hold_time();
     let watch = DialWatch::arm().unwrap_or_else(|_| panic!("one watch at a time"));
     let out = tempfile::TempDir::new().expect("scratch");
     let fixture = out.path().join("head");
     upgrade_world::build(&fixture).await;
     carries_on_after_the_update(&fixture).await;
-    dialled_no_real_relay(&watch);
+    dialled_only_loopback(&watch);
 }
