@@ -12904,6 +12904,7 @@ mod receive_tests {
     use crate::circle::relay_prefs::RelayType;
     use crate::circle::types::CircleType;
     use crate::nostr::mls::host_tests::{circle_request_at, HandUptime};
+    use crate::nostr::mls::types::IngestOutcome;
     use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
     use crate::relay::clock_skew::DeviceClockComplaint;
     use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
@@ -21504,9 +21505,13 @@ mod receive_tests {
     /// An event nobody in the circle could have sealed, large, so that few
     /// fill what the engine keeps of them.
     fn undecryptable() -> Event {
+        undecryptable_of(1 << 20)
+    }
+
+    fn undecryptable_of(size: usize) -> Event {
         use base64::Engine as _;
         use nostr::prelude::{EventBuilder, FinalizeEvent as _, Tag};
-        let mut bytes = vec![0u8; 1 << 20];
+        let mut bytes = vec![0u8; size];
         OsRng.fill_bytes(&mut bytes);
         EventBuilder::new(
             Kind::MlsGroupMessage,
@@ -21517,32 +21522,37 @@ mod receive_tests {
         .expect("signed")
     }
 
+    /// The engine's answer to `event`, handed in as a plane hands one in.
+    async fn handed_in(bob: &Device, event: Event) -> IngestOutcome {
+        let mut rx = bob
+            .manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let answer = ingest(
+            &mut rx,
+            bob.manager.host(),
+            bob.manager.receive_state(),
+            &VerifiedEvent::from_local(event),
+            TransportDeliveryPlane::Group,
+            false,
+        )
+        .await;
+        drop(rx);
+        let Ok(ScreenedIngest::Ingested(ingested)) = answer else {
+            panic!("the engine answers");
+        };
+        ingested.outcome
+    }
+
     /// Fills what the engine keeps of the circle's events it could not open, as
     /// anyone who knows the routing tag can.
     async fn fills(bob: &Device) {
-        use crate::nostr::mls::types::IngestOutcome;
         use cgka_engine::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
         for filled in 0.. {
-            let mut rx = bob
-                .manager
-                .host()
-                .receive(DriveMode::FinishOnly)
-                .await
-                .expect("a hold");
-            let answer = ingest(
-                &mut rx,
-                bob.manager.host(),
-                bob.manager.receive_state(),
-                &VerifiedEvent::from_local(undecryptable()),
-                TransportDeliveryPlane::Group,
-                false,
-            )
-            .await;
-            drop(rx);
-            let Ok(ScreenedIngest::Ingested(ingested)) = answer else {
-                panic!("the engine answers");
-            };
-            if matches!(ingested.outcome, IngestOutcome::ResourceRefused { .. }) {
+            let answer = handed_in(bob, undecryptable()).await;
+            if matches!(answer, IngestOutcome::ResourceRefused { .. }) {
                 break;
             }
             assert!(
@@ -21569,9 +21579,10 @@ mod receive_tests {
         }
     }
 
-    /// Whether `bob` seals for `group` with the kept row standing: nothing
-    /// Haven reads holds the sends while the engine's store is full, and once
-    /// that store is emptied a location is sealed.
+    /// Whether `bob` seals for `group` with the kept row standing:
+    /// `send_held` finds nothing that holds the sends while the engine's
+    /// store is full, and once that store holds one small event no member
+    /// could open, a location is sealed.
     ///
     /// Not sealed over the full store: MDK tries what it could not open, and
     /// reads all of it again before each send, in budgets of the system's
@@ -21585,16 +21596,27 @@ mod receive_tests {
             "the engine's answer to the kept row was not marked"
         );
         room_is_made(bob, group);
-        seals(bob, group).await
+        let small = handed_in(bob, undecryptable_of(1 << 10)).await;
+        assert!(
+            matches!(small, IngestOutcome::TransportDeferred { .. }),
+            "premise: the engine keeps the small event"
+        );
+        let sealed = seals(bob, group).await;
+        room_is_made(bob, group);
+        sealed
     }
 
     /// An event the engine has no room for keeps its row and is owed a
-    /// refetch by id (Security Rule 12), and the circle's locations go out
-    /// all the same: nobody outside it can stop them. Once there is room it
-    /// is taken in.
+    /// refetch by id (Security Rule 12), and by itself holds none of the
+    /// circle's sends. Once there is room it is taken in.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_kept_event_the_engine_has_no_room_for_stays_and_is_owed_a_refetch() {
         let (bob, group, kept) = kept_with_no_room().await;
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::StoredInput,
+            "premise: held until asked"
+        );
         assert!(!seals(&bob, &group).await, "premise: held until asked");
 
         plane_starts(&bob).await;
@@ -21639,6 +21661,11 @@ mod receive_tests {
     async fn a_kept_row_a_release_marked_asked_holds_the_sends_until_the_engine_answers() {
         let (bob, group, _kept) = kept_with_no_room().await;
         exec(&bob.manager, "UPDATE kept_input SET asked = 1;");
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::StoredInput,
+            "the release's mark was read as an answer"
+        );
         assert!(!seals(&bob, &group).await);
 
         plane_starts(&bob).await;
@@ -21670,6 +21697,11 @@ mod receive_tests {
         refuse(&bob.manager, "UPDATE", "kept_input");
 
         plane_starts(&bob).await;
+        assert_eq!(
+            seal_held(&bob, &group, DriveMode::Full).await,
+            SendHeld::StoredInput,
+            "an answer not written released the sends"
+        );
         assert!(!seals(&bob, &group).await);
 
         allow(&bob.manager, "UPDATE", "kept_input");
