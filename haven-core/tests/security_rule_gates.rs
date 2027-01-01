@@ -1651,20 +1651,23 @@ fn a_fanout_is_the_only_way_a_commit_leaves_the_device() {
             "`{sender}` is reached past the refusal of an event the runtime owns",
         );
     }
-    let owns = squash(
-        fn_body(
-            &production("haven-core/src/nostr/mls/host.rs"),
-            "pub fn owns_event(",
-        )
-        .expect("host.rs defines owns_event"),
-    );
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    let owns = squash(fn_body(&host, "pub fn owns_event(").expect("host.rs defines owns_event"));
     assert!(
         owns.starts_with("{ifkind!=Kind::MlsGroupMessage&&kind!=Kind::GiftWrap{returnfalse;}")
             && owns.ends_with(
-                "left||live.iter().any(|(_,store)|\
-             !matches!(store.outbound_fanout(&message),Ok(None)))}"
+                "left||live.iter().any(|(_,store)|recorded_sends(store)\
+                 .map_or(true,|sends|sends.contains(&message)))}"
             ),
         "a store that cannot say an event has no record no longer owns it",
+    );
+    assert_eq!(
+        squash(fn_body(&host, "fn recorded_sends(").expect("recorded_sends")),
+        "{letrows=store.list_outbound_fanouts()?;\
+         letwelcomes=store.list_transport_fanouts()?;\
+         Ok(rows.iter().map(|row|row.message_id().clone())\
+         .chain(welcomes.into_iter().map(|record|record.id)).collect())}",
+        "a group message's or a Welcome's record is no longer read, or a failed read passes",
     );
     let transport = production("haven-core/src/relay/runtime_transport.rs");
     assert!(
