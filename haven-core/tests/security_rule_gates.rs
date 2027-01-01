@@ -2058,7 +2058,8 @@ fn assert_the_open_asks_again_a_removal_only() {
     let ask_again = squash(fn_body(&host, "async fn ask_again(").expect("ask_again"));
     assert!(
         ask_again.starts_with("{letOk((asks,later))=self.0.removals_to_ask()else{returnfalse;};")
-            && ask_again.contains("foraskinasks{matchsuper::changes::ask(self,host,ask).await{")
+            && ask_again
+                .contains("foraskinasks{matchsuper::changes::ask(self,host,ask,true).await{")
             && ask_again.matches("ask(self").count() == 1,
         "the hold asks again something other than the removals left unsent",
     );
@@ -3970,7 +3971,7 @@ fn no_product_path_leaves_a_group_change_queued() {
             // A location's, which is no change of a group.
             "nostr/mls/changes.rs: sweep_location_rows",
             "nostr/mls/changes.rs: drop_queued_changes",
-            "nostr/mls/changes.rs: stop_removal_reissue",
+            "nostr/mls/changes.rs: take_back_reissued",
             "nostr/mls/changes.rs: settle_refused_drains",
             // The self-update an abandoned removal is undone with.
             "nostr/mls/host.rs: abandon_staged_removal",
@@ -4037,16 +4038,27 @@ fn no_product_path_leaves_a_group_change_queued() {
         ),
         "a queued change a relay refused is dropped untold",
     );
+    let taken_back =
+        squash(fn_body(&changes, "fn take_back_reissued(").expect("take_back_reissued"));
     let reissue =
         squash(fn_body(&changes, "fn stop_removal_reissue(").expect("stop_removal_reissue"));
     assert!(
-        reissue
-            .find("ifhold(rx,host,group,&named)==Hold::Unwritten{return;}")
-            .zip(reissue.find("store.delete_queued_outbound_intent("))
+        taken_back
+            .find("ifhold(rx,host,group,&named)==Hold::Unwritten{returnfalse;}")
+            .zip(taken_back.find("store.delete_queued_outbound_intent("))
             .is_some_and(|(held, deleted)| held < deleted)
+            && reissue.starts_with("{if!take_back_reissued(rx,host,group){return;}")
             && reissue.contains("notes.note(group,ChangeNote::ChangeWithdrawn);"),
         "a removal the engine queued again is taken back before its circle is held, or \
          with nobody told",
+    );
+    assert_callers(
+        "take_back_reissued(",
+        &[
+            "nostr/mls/changes.rs: stop_removal_reissue",
+            "nostr/mls/changes.rs: settle_owed_holds",
+        ],
+        "a removal the engine queued again is taken back from somewhere new",
     );
 }
 
