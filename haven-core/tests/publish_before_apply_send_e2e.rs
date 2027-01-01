@@ -21,6 +21,8 @@
 
 mod helpers;
 
+use std::collections::BTreeSet;
+
 use haven_core::circle::{CircleConfig, MemberKeyPackage};
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::fanout::EvolutionStatus;
@@ -155,12 +157,14 @@ fn expected(change: Change, wire: Wire) -> EvolutionStatus {
     }
 }
 
-fn group_relays(member: &CircleMember, group: &GroupId) -> Vec<String> {
+fn group_relays(member: &CircleMember, group: &GroupId) -> BTreeSet<String> {
     member
         .host()
         .read_groups(|groups| groups.group_routing(group))
         .expect("routing")
         .1
+        .into_iter()
+        .collect()
 }
 
 /// A circle of two whose one relay behaves as `wire`, and that relay.
@@ -275,10 +279,13 @@ async fn update_circle_relays_confirms_only_on_an_ack() {
 
         let cell = (Change::Relays, wire);
         assert_resolved(&fx, cell, made.status, before, relay.as_ref()).await;
-        let after = group_relays(fx.admin(), &fx.group);
-        assert_eq!(relays_before.len(), 1);
+        let expected = if wire.acks() {
+            BTreeSet::from(moved)
+        } else {
+            relays_before
+        };
         assert!(
-            after.len() == 1 + usize::from(wire.acks()),
+            group_relays(fx.admin(), &fx.group) == expected,
             "{wire:?}: the routing set"
         );
     }

@@ -26,6 +26,7 @@ use helpers::{
 };
 use nostr::prelude::{Event, Kind};
 
+const HOUR: Duration = Duration::from_millis(HOUR_MS);
 const CHALLENGE: &str = "scripted-challenge-5f0e";
 
 /// A relay that answers every event with a challenge and `auth-required:`,
@@ -60,17 +61,22 @@ fn sent_anonymously(front: &RecordingFront) -> Vec<Event> {
         .collect()
 }
 
+/// A drive that may send, `by` later.
+async fn drive_after(member: &CircleMember, by: Duration) {
+    member.clocks.advance(by);
+    let sends = BackgroundSends {
+        permitted: true,
+        window: None,
+        epoch: 0,
+    };
+    let resumed = member.circle.drive_background(sends).await.expect("a hold");
+    assert!(!resumed.errored, "a drive failed");
+}
+
 /// Three hourly drives that may send: what is still owed goes out again.
 async fn hours_of_drives(member: &CircleMember) {
     for _ in 0..3 {
-        member.clocks.advance(Duration::from_millis(HOUR_MS));
-        let sends = BackgroundSends {
-            permitted: true,
-            window: None,
-            epoch: 0,
-        };
-        let resumed = member.circle.drive_background(sends).await.expect("a hold");
-        assert!(!resumed.errored, "a drive failed");
+        drive_after(member, HOUR).await;
     }
 }
 
@@ -136,11 +142,13 @@ async fn a_change_refused_for_authentication_is_undone_and_never_sent_as_the_ide
     }
 }
 
-/// A Welcome every inbox relay of its invitee refuses so is not delivered.
-/// It stays owed, and what goes to such a relay again is the same wrap, signed
-/// by its one-time key, on a connection that signs in to nothing.
+/// A Welcome an inbox relay refuses with `auth-required:` is not delivered and
+/// stays owed. No `AUTH` is ever written, so no connection that answered a
+/// challenge carries it, and each later offer is the stored wrap, byte for
+/// byte. A relay is offered it once in a drive, and not before its wait is
+/// over: after eight refusals that is an hour.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_welcome_refused_for_authentication_is_never_sent_as_the_inviter() {
+async fn a_welcome_refused_for_authentication_is_offered_again_only_as_the_same_anonymous_wrap() {
     let circle = ScriptedRelay::start();
     let (first, second) = (demanding_auth(), demanding_auth());
     let (founder, carol) = (CircleMember::new(), CircleMember::new());
@@ -153,14 +161,19 @@ async fn a_welcome_refused_for_authentication_is_never_sent_as_the_inviter() {
         .await
         .expect("the circle is created");
     assert_eq!(created.outcome.welcomes_sent, 0, "a refusal was a delivery");
-    hours_of_drives(&founder).await;
+    let sent = || [&first.1, &second.1].map(sent_anonymously);
+    let offers = || sent().map(|sent| sent.len());
+    assert_eq!(offers(), [1, 1], "not offered to each relay once");
+    for drives in 1..8 {
+        drive_after(&founder, HOUR).await;
+        assert_eq!(offers(), [drives + 1; 2], "not once in a drive");
+    }
+    drive_after(&founder, HOUR / 2).await;
+    assert_eq!(offers(), [8, 8], "offered before the relay's wait was over");
+    drive_after(&founder, HOUR / 2).await;
+    assert_eq!(offers(), [9, 9], "no longer owed");
 
-    let sent = [sent_anonymously(&first.1), sent_anonymously(&second.1)];
-    assert!(
-        sent.iter().all(|sent| !sent.is_empty()),
-        "premise: each inbox relay was asked"
-    );
-    let sent = sent.concat();
+    let sent = sent().concat();
     assert!(
         sent[0].kind == Kind::GiftWrap && sent.iter().all(|wrap| *wrap == sent[0]),
         "something besides the one Welcome was sent"
