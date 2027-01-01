@@ -1407,7 +1407,7 @@ impl Receive<'_> {
     /// MDK keeps the grant until an attempt spends it, in whichever hold that
     /// is: called immediately before the circle's own advance, and only in
     /// front of the user, since a retry at every background wake would undo
-    /// the park.
+    /// the park (tracker T-PARKED-PASS-RETRY).
     pub(crate) fn retry_parked_pass(&mut self, group: &GroupId) -> bool {
         self.convergence_pass_parked(group).unwrap_or(false)
             && matches!(self.unsent_removal(group), Ok(None))
