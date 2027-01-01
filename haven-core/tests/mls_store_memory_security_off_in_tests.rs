@@ -11,7 +11,7 @@
 mod helpers;
 
 use haven_core::circle::CircleManager;
-use haven_core::nostr::mls::{SessionManager, StorageConfig};
+use haven_core::nostr::mls::StorageConfig;
 use nostr::prelude::Keys;
 
 #[tokio::test]
@@ -23,19 +23,21 @@ async fn no_test_fixture_turns_cipher_memory_security_on() {
             .query_row("PRAGMA cipher_memory_security", [], |row| row.get(0))
             .expect("the pragma reads back")
     };
-    let dirs: Vec<_> = (0..3)
+    let dirs: Vec<_> = (0..2)
         .map(|_| tempfile::TempDir::new().expect("temp dir"))
         .collect();
 
-    let session = SessionManager::new_unencrypted(dirs[0].path(), &Keys::generate())
-        .expect("the test session opens");
-    let manager = CircleManager::new_unencrypted(dirs[1].path(), &Keys::generate())
+    let closed = helpers::CircleMember::new().closed();
+    let session = closed
+        .session_over(&closed.balky_notes())
+        .unwrap_or_else(|_| panic!("the test session opens"));
+    let manager = CircleManager::new_unencrypted(dirs[0].path(), &Keys::generate())
         .expect("the test circle manager opens");
     let in_memory = StorageConfig::in_memory_storage().expect("the in-memory store opens");
     keyring_core::set_default_store(
         keyring_core::mock::Store::new().expect("mock store creation never fails"),
     );
-    let keyring_keyed = StorageConfig::new(dirs[2].path())
+    let keyring_keyed = StorageConfig::new(dirs[1].path())
         .open_encrypted_storage()
         .expect("the keyring-keyed test store opens");
     let mut fixture = helpers::setup_circle(2, &["wss://memory-security.example.com"]).await;
@@ -54,6 +56,7 @@ async fn no_test_fixture_turns_cipher_memory_security_on() {
     );
     drop((
         session,
+        closed,
         manager,
         in_memory,
         keyring_keyed,
