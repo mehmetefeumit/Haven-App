@@ -27,8 +27,8 @@
 
 mod helpers;
 
+use std::collections::HashSet;
 use std::sync::Arc;
-
 use std::time::Duration;
 
 use haven_core::circle::{
@@ -336,6 +336,24 @@ type Seen = (u32, Verb, Option<Row>, Class);
 const fn seen(finding: &Finding) -> Seen {
     (finding.relay.0, finding.verb, finding.row, finding.class)
 }
+
+/// Where plant 7's invitee steers its Welcome. A copy given up at another
+/// relay's acknowledgement may have been written, and is offered again: these
+/// crossings count, not how often each was made.
+const STEERED_WELCOME: [Seen; 2] = [
+    (
+        R::P0 as u32,
+        Verb::Event,
+        Some(Row::Ev1059),
+        Class::CrossedEvent,
+    ),
+    (
+        R::LocA as u32,
+        Verb::Event,
+        Some(Row::Ev1059),
+        Class::CrossedEvent,
+    ),
+];
 
 /// The findings, by role and row id: never a value (Security Rule 15).
 fn render(findings: &[Seen]) -> String {
@@ -1071,12 +1089,7 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
         let judgement = w.judge();
         let mut found: Vec<Seen> = judgement.findings.iter().map(seen).collect();
         found.sort();
-        if ordinal == 7 {
-            // A copy given up at another relay's acknowledgement may have been
-            // written, and is offered again: the crossing counts, not how
-            // often it was made.
-            found.dedup();
-        }
+        found.dedup_by(|a, b| a == b && STEERED_WELCOME.contains(a));
         assert!(
             found == expected,
             "plant {ordinal} ({what}): expected [{}], the judge reported [{}]",
@@ -1282,18 +1295,20 @@ async fn lifecycle_then_plants(watch: &DialWatch, needles: &mut Vec<String>) {
                 Some(Row::Req30443A),
                 Class::CrossedRequest,
             ),
-            (
-                R::LocA as u32,
-                Verb::Event,
-                Some(Row::Ev1059),
-                Class::CrossedEvent,
-            ),
-            (
-                R::P0 as u32,
-                Verb::Event,
-                Some(Row::Ev1059),
-                Class::CrossedEvent,
-            ),
+            STEERED_WELCOME[0],
+            STEERED_WELCOME[1],
         ],
+    );
+    let welcomes: HashSet<_> = w
+        .recorded()
+        .iter()
+        .filter(|(_, _, at, _, _)| *at == step)
+        .filter_map(|(_, _, _, _, recorded)| sent_event(recorded))
+        .filter(|event| event.kind == Kind::GiftWrap)
+        .map(|event| event.id)
+        .collect();
+    assert!(
+        welcomes.len() == 1,
+        "dave's Welcome is offered again as the same event, never wrapped afresh",
     );
 }
