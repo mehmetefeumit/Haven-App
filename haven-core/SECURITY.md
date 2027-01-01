@@ -2644,9 +2644,13 @@ epoch moved, stably, to the front.
     is in memory, and nothing fetched survives a restart); no time ends it.
   - *The live plane's*: whatever a REQ holds of its stored replay, counted
     under the lock its flush releases under, until it is taken in — at an
-    endpoint's `EOSE` or `CLOSED`, a pause, the release of a relay silent
-    past `EOSE_WAIT` (the foreground's own timer, a burst's wait, a health
-    tick), the worker's exit, or the count or byte cap. A relay left out of
+    endpoint's `EOSE` or `CLOSED`, when the plane itself closes the REQ (its
+    circle's subscription dropped, or moved to other relays) or its live
+    subscribe fails, when a REQ is issued with no relay left in its
+    coverage, a pause, the release of a relay silent past `EOSE_WAIT` (the
+    foreground's own timer, a burst's wait, a health tick), a narrowing that
+    completes the REQ's coverage, the worker's exit, or the count or byte
+    cap. A relay left out of
     its REQ's coverage — not connected, or refusing, when the REQ went out,
     its debt recorded — sends no stored replay at all: what it sends is
     taken in as it comes, and never holds a seal.
@@ -2699,8 +2703,15 @@ epoch moved, stably, to the front.
   `no_background_plane_retries_a_parked_pass`).
 - **Refetch by id.** It orders what each REQ brings back.
 - **Live plane.** It holds what each REQ's endpoints send ahead of their end
-  of stored events, and takes the REQ's batch in, ordered, at any endpoint's
-  `EOSE` or `CLOSED`. It takes in every REQ's batch at a pause, when a relay
+  of stored events, whether the session's open, a re-issue or a live
+  subscribe or move issued it, and takes the REQ's batch in, ordered, at any
+  endpoint's `EOSE` or `CLOSED`, at a narrowing that completes the REQ's
+  coverage, when it is issued with no relay left in its coverage, and when
+  the plane itself closes the REQ or its live subscribe fails, once the
+  REQ's route and delivery windows are forgotten, so nothing more is held
+  for it. With no relay left, at a close and at a failed subscribe it
+  redeems no end of stored events: no cursor moves and no relay's floor is
+  released. It takes in every REQ's batch at a pause, when a relay
   silent past `EOSE_WAIT` is released (and once more after the release, for
   what arrived while the first flush ran), at the worker's exit, and when
   `WORKER_QUEUE_CAP` events, or `STORED_REPLAY_BYTE_CAP` (8 MiB) of their
@@ -2717,16 +2728,21 @@ epoch moved, stably, to the front.
 - **Tests.** `haven-core/tests/commit_before_proposal_e2e.rs` covers every
   plane, the fail-open arms, and the four Rule 10 cases. The worker's pause,
   `CLOSED`, count and byte flushes are covered by
-  `relay::live_sync::supervisor::stored_replay_tests`. The second flush after
+  `relay::live_sync::supervisor::stored_replay_tests`.
+  `haven-core/tests/closed_req_stored_replay_e2e.rs` covers a REQ issued
+  while the session is live, a move, the close, and a REQ no relay is left
+  to answer; `relay::live_sync::session::tests` covers an event read during
+  a close and a live subscribe that fails. The second flush after
   a release has no deterministic test: it closes an interleaving of the
   worker's hold with the first flush's lock.
 
 **Residuals.**
 
 - A proposal that reaches the live plane only after its REQ's batch was taken
-  in, from a slower relay after another relay's `EOSE` — or from a relay that
-  chooses to serve the commit without the proposal before its own `EOSE` — is
-  not ordered with its commit.
+  in, from a slower relay after another relay's `EOSE`, or after the plane
+  closed the REQ or issued it with no relay left in its coverage — or from a
+  relay that chooses to serve the commit without the proposal before its own
+  `EOSE` — is not ordered with its commit.
 - A live REQ carries no `limit`, so a relay's own default clamp can cut its
   stored replay between a proposal and its commit; a member can engineer the
   cut with same-second junk. The commit is then taken in alone, as above.
