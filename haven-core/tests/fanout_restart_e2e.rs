@@ -1106,7 +1106,10 @@ async fn a_relay_is_called_on_one_schedule_however_many_rows_owe_it() {
         }
         assert_eq!(asked() - before, circles.len(), "one try each");
 
-        let mut calls = Vec::new();
+        // `calls` on the member's clock, which also runs in real time;
+        // `stepped` counts the steps alone, so how long a drive took moves no
+        // "no later than" bound.
+        let (mut calls, mut stepped, mut stepped_ms) = (Vec::new(), Vec::new(), 0);
         loop {
             let at = admin.clocks.now_ms() - started;
             if at >= 4 * HOUR_MS {
@@ -1120,8 +1123,10 @@ async fn a_relay_is_called_on_one_schedule_however_many_rows_owe_it() {
                 asked(),
             );
             later(&admin, step).await;
-            let at = admin.clocks.now_ms() - started;
-            calls.extend(std::iter::repeat_n(at, asked() - sent));
+            stepped_ms += step;
+            let (at, new) = (admin.clocks.now_ms() - started, asked() - sent);
+            calls.extend(std::iter::repeat_n(at, new));
+            stepped.extend(std::iter::repeat_n(stepped_ms, new));
         }
         assert!(calls[0] >= first_retry_ms, "{fails:?}: {} ms", calls[0]);
         for hours in 1..=4 {
@@ -1134,7 +1139,7 @@ async fn a_relay_is_called_on_one_schedule_however_many_rows_owe_it() {
         }
         for (nth, by) in latest.iter().enumerate() {
             assert!(
-                calls.get(nth).is_some_and(|at| *at <= by * SECOND_MS),
+                stepped.get(nth).is_some_and(|at| *at <= by * SECOND_MS),
                 "{fails:?}: retry {} had not come after {by} s",
                 nth + 1,
             );
