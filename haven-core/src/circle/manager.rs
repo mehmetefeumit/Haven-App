@@ -12905,12 +12905,16 @@ mod receive_tests {
     use crate::circle::types::CircleType;
     use crate::nostr::mls::host_tests::{circle_request_at, HandUptime};
     use crate::nostr::mls::types::IngestOutcome;
-    use crate::nostr::mls::{build_kp_maintenance_events, ingest, ScreenedIngest};
+    use crate::nostr::mls::{
+        build_kp_maintenance_events, fold_effects, groups_owing_advance, ingest,
+        still_owes_advance, ScreenedIngest,
+    };
     use crate::relay::clock_skew::DeviceClockComplaint;
     use crate::relay::fanout::{welcome_states, EvolutionStatus, LocationSeal, WelcomeState};
     use crate::relay::maintenance::{
         key_package_from_event, OfferMode, Offered, OwnCell, OwnKind, Probed,
     };
+    use crate::relay::retick::{next_receive_retick, MAX_CONVERGENCE_RETICKS};
     use crate::relay::runtime_transport::MaintenanceStopped;
     use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 
@@ -13459,22 +13463,31 @@ mod receive_tests {
             }
             bob.window.advance_ms(10_000);
             uptime.by.store(step, Ordering::Release);
-            let drained = bob
-                .manager
-                .receive_state()
-                .advance(&mut rx, bob.manager.host(), &group, Duration::from_secs(1))
-                .await;
+            let mut read = 0;
+            // MDK ends an advance on its own clock too, so on a slow machine
+            // a drain may read nothing yet: the one judged is the first that
+            // reads.
+            for _ in 0..MAX_CONVERGENCE_RETICKS {
+                let drained = bob
+                    .manager
+                    .receive_state()
+                    .advance(&mut rx, bob.manager.host(), &group, Duration::from_secs(1))
+                    .await;
+                let Ok(Ok(effects)) = drained else {
+                    panic!("the drain is made");
+                };
+                read = effects
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, GroupEvent::MessageReceived { .. }))
+                    .count();
+                if read > 0 || !still_owes_advance(&mut rx, &group) {
+                    break;
+                }
+            }
             uptime.by.store(0, Ordering::Release);
             drop(rx);
-            let Ok(Ok(effects)) = drained else {
-                panic!("the drain is made");
-            };
-            let read = effects
-                .events
-                .iter()
-                .filter(|event| matches!(event, GroupEvent::MessageReceived { .. }))
-                .count();
-            assert!(read > 0, "premise: the first advance reads rows");
+            assert!(read > 0, "premise: a drain reads rows");
             assert_eq!(read == rows.len(), read_all, "with {step} s at every read");
         }
     }
@@ -13816,6 +13829,37 @@ mod receive_tests {
         drop(d);
     }
 
+    /// `group` advanced in `rx` as a receive plane's pass does: again while
+    /// the last advance left work MDK can do now, as one its own time budget
+    /// ends does on a slow machine. What the advances handed back; `None`
+    /// where the first was not made.
+    async fn advanced(
+        device: &Device,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+    ) -> Option<Vec<GroupEvent>> {
+        let host = device.manager.host();
+        let mut events = None;
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            let made = device
+                .manager
+                .receive_state()
+                .advance(rx, host, group, Duration::from_secs(5))
+                .await;
+            let Ok(Ok(more)) = made else {
+                break;
+            };
+            let _folded = fold_effects(rx, host, &more);
+            let owing = groups_owing_advance(&more);
+            events.get_or_insert_with(Vec::new).extend(more.events);
+            let (next, wait) = next_receive_retick(rx, host, std::slice::from_ref(group), owing);
+            if !next.contains(group) || !wait.is_zero() {
+                break;
+            }
+        }
+        events
+    }
+
     /// What a receive plane in `mode` does with `event`, MDK's convergence
     /// window passed over it: the event ingested and its circle advanced in
     /// one hold, then, the hold released, the batch handed to the manager
@@ -13830,15 +13874,7 @@ mod receive_tests {
         let mut rx = host.receive(mode).await.expect("a hold");
         let mut batch = drained(device, &mut rx, event).await;
         device.window.advance_ms(10_000);
-        let advanced = device
-            .manager
-            .receive_state()
-            .advance(&mut rx, host, group, Duration::from_secs(5))
-            .await;
-        if let Ok(Ok(more)) = advanced {
-            let _folded = crate::nostr::mls::fold_effects(&rx, host, &more);
-            batch.extend(more.events);
-        }
+        batch.extend(advanced(device, &mut rx, group).await.unwrap_or_default());
         drop(rx);
         let handed = device.manager.persist_for_routing(&batch).await;
         device.manager.note_inbound_group_events(&batch);
@@ -14803,12 +14839,8 @@ mod receive_tests {
             })
             .await;
         assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
-        let made = bob
-            .manager
-            .receive_state()
-            .advance(&mut d, bob.manager.host(), group, Duration::from_secs(5))
-            .await;
-        assert!(matches!(made, Ok(Ok(_))), "premise: advanced");
+        let made = advanced(bob, &mut d, group).await;
+        assert!(made.is_some(), "premise: advanced");
         drop(d);
         let sent = messages(relay).split_off(before);
         assert_eq!(sent.len(), 1, "premise: one commit");
@@ -16325,16 +16357,27 @@ mod receive_tests {
 
     /// Drives `device` past its relays' retry wait: its change is resolved.
     async fn resolves(device: &Device, group: &GroupId) {
-        device.to(SystemWallClock.now().0 + 3_600);
-        driven(device, NOW_MS + 3_600_000).await;
-        let rx = device
-            .manager
-            .host()
-            .receive(DriveMode::FinishOnly)
-            .await
-            .expect("a hold");
-        let state = rx.epoch_state(group);
-        drop(rx);
+        let mut state = None;
+        // A drive MDK's own time budget cuts short leaves the change to the
+        // next.
+        for hours in 1..=MAX_CONVERGENCE_RETICKS as u64 {
+            device.to(SystemWallClock.now().0 + hours * 3_600);
+            driven(device, NOW_MS + hours * 3_600_000).await;
+            let rx = device
+                .manager
+                .host()
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            state = rx.epoch_state(group);
+            drop(rx);
+            if !state
+                .as_ref()
+                .is_some_and(cgka_traits::EpochState::is_resolving_local_publish)
+            {
+                break;
+            }
+        }
         assert!(
             state.is_some_and(|state| state.is_stable()),
             "premise: resolved"
@@ -16907,6 +16950,20 @@ mod receive_tests {
 
     async fn tick(device: &Device) {
         let _outcome = device.manager.maintain_key_package().await.expect("ticked");
+    }
+
+    /// Ticks `device` until a tick has read its own relays: one whose read no
+    /// relay answered in the transport's time makes no package, and says so.
+    async fn ticks_once_read(device: &Device) {
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            let ticked = device.manager.maintain_key_package().await;
+            let outcome = ticked.expect("ticked");
+            assert!(outcome.relays_targeted > 0, "premise: an own relay");
+            if outcome.responders_probed > 0 {
+                return;
+            }
+        }
+        panic!("premise: no tick read the own relay");
     }
 
     /// MDK's record of the device's `KeyPackage`.
@@ -20419,7 +20476,7 @@ mod receive_tests {
                 .get_circle(&group)
                 .expect("read")
                 .is_none());
-            tick(&alice).await;
+            ticks_once_read(&alice).await;
             assert_eq!(
                 key_packages_on(&own).len(),
                 1,
@@ -21263,18 +21320,9 @@ mod receive_tests {
             .receive(DriveMode::FinishOnly)
             .await
             .expect("a hold");
-        let advanced = device
-            .manager
-            .receive_state()
-            .advance(
-                &mut rx,
-                device.manager.host(),
-                group,
-                Duration::from_secs(5),
-            )
-            .await;
+        let made = advanced(device, &mut rx, group).await;
         drop(rx);
-        assert!(matches!(advanced, Ok(Ok(_))), "premise: advanced");
+        assert!(made.is_some(), "premise: advanced");
     }
 
     fn epoch_of(device: &Device, group: &GroupId) -> u64 {

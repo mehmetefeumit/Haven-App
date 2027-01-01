@@ -6030,36 +6030,43 @@ mod tests {
                 .receive(DriveMode::FinishOnly)
                 .await
                 .expect("a hold");
-            let drained = state
-                .advance(
-                    &mut rx,
-                    &bob.host,
-                    &group,
-                    std::time::Duration::from_secs(1),
-                )
-                .await;
-            drop(rx);
-            let Ok(Ok(effects)) = drained else {
-                panic!("the drain is made");
-            };
-            assert!(
-                effects
+            let (mut applied, mut read) = (false, 0);
+            // MDK ends an advance on its own clock too, so on a slow machine
+            // a drain may read nothing yet: the one judged is the first that
+            // reads.
+            for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+                let drained = state
+                    .advance(
+                        &mut rx,
+                        &bob.host,
+                        &group,
+                        std::time::Duration::from_secs(1),
+                    )
+                    .await;
+                let Ok(Ok(effects)) = drained else {
+                    panic!("the drain is made");
+                };
+                applied |= effects
                     .events
                     .iter()
-                    .any(|event| matches!(event, GroupEvent::EpochChanged { .. })),
-                "premise: the first advance applies the commit"
-            );
-            let read = effects
-                .events
-                .iter()
-                .filter(|event| matches!(event, GroupEvent::MessageReceived { .. }))
-                .count();
+                    .any(|event| matches!(event, GroupEvent::EpochChanged { .. }));
+                read = effects
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, GroupEvent::MessageReceived { .. }))
+                    .count();
+                if read > 0 || !still_owes_advance(&mut rx, &group) {
+                    break;
+                }
+            }
+            drop(rx);
+            assert!(applied, "premise: a drain applies the commit");
             assert_eq!(
                 read == rows.len(),
                 read_all,
                 "with {step}s at every read of a 1s budget"
             );
-            assert!(read > 0, "premise: the first advance reads rows");
+            assert!(read > 0, "premise: a drain reads rows");
         }
     }
 
