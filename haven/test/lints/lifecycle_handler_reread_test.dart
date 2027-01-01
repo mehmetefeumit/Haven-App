@@ -971,6 +971,62 @@ void main() {
       );
     });
 
+    test('every pause tells the session and the background sends before '
+        'anything else it does', () {
+      // What a departure does, and which dispatches are one, is proved in
+      // `front_departure_test.dart`; pinned here is that the shell makes it
+      // the first statement of every handler a pause runs, so no await, and no
+      // step that could throw, is ahead of it.
+      String first(String method) =>
+          (_bodyOf(source, method) as BlockFunctionBody)
+              .block
+              .statements
+              .first
+              .toSource();
+      expect(
+        first('didChangeAppLifecycleState'),
+        '_departure.onState(state);',
+      );
+      expect(
+        first('_onPaused'),
+        'final bgEnabled = _departure.leave();',
+        reason: 'the choice the whole pause acts on is the one read there',
+      );
+      expect(first('_onDetached'), '_departure.leave();');
+      final unit = parseString(content: source, throwIfDiagnostics: false).unit;
+      final uses = _UseCollector('_departure');
+      unit.accept(uses);
+      expect(
+        [for (final use in uses.found) '${use.$1}: ${use.$2}'],
+        unorderedEquals([
+          'didChangeAppLifecycleState: onState()',
+          '_onPaused: leave()',
+          '_onDetached: leave()',
+        ]),
+      );
+      expect(
+        source.replaceAll(RegExp(r'\s+'), ' '),
+        contains(
+          'FrontDeparture( leaveFront: () => '
+          '(mounted ? ref.read(subscriptionServiceProvider) : _liveSync) '
+          '?.leaveFront(), '
+          'backgroundSharing: () => ref.read(backgroundSharingProvider), '
+          'endBackgroundSends: () => '
+          '(mounted ? ref.read(relayServiceProvider) : _publishPool) '
+          '?.endBackgroundSends(), )',
+        ),
+      );
+    });
+
+    test('a resume ends the sends a background call is still waiting to '
+        'make, in its first synchronous run', () {
+      final resume = _bodyOf(source, '_onResumed').toSource();
+      expect(
+        resume.indexOf('ref.read(relayServiceProvider).endBackgroundSends();'),
+        allOf(isNonNegative, lessThan(resume.indexOf('await '))),
+      );
+    });
+
     test('the network re-dial never listens while the app is away', () {
       // What the reconnector does with each call is proved on a fake clock
       // (`network_change_reconnector_test.dart`); who calls which is pinned
@@ -1025,7 +1081,7 @@ void main() {
       expect(
         resume.replaceAll(RegExp(r'\s+'), ' '),
         contains(
-          '(engine.isPaused || burstInFlight != null || '
+          '(engine.needsForegroundOpen || burstInFlight != null || '
           'MapShell.liveReanchorDue(redialDue: _networkReconnector.redialDue, '
           'throttlePassed: MapShell.shouldReanchorOnResume(',
         ),

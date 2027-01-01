@@ -21,6 +21,7 @@ import 'dart:io';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/pages/map_shell.dart';
@@ -43,11 +44,13 @@ import 'package:haven/src/services/circle_service.dart'
     show Circle, CircleServiceException;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/relay_service.dart' show CatchupResult;
 import 'package:haven/src/services/subscription_service.dart';
 
 import '../helpers/fake_background_sends.dart';
+import '../helpers/fake_live_sync_engine.dart';
 import '../mocks/mock_circle_service.dart';
 import 'map_shell_burst_collaborators_test.dart' show methodSource;
 
@@ -55,6 +58,20 @@ const _selfPubkey =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const _peerPubkey =
     'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+/// A router that hands nothing on.
+LiveEventRouter _quietRouter() => LiveEventRouter(
+  circleService: MockCircleService.new,
+  circlesSnapshot: () async => const [],
+  secretBytes: () async => const [],
+  parseLocation: (_, _) async => null,
+  ingestLocation: (_, _) async {},
+  reconcileRoster: (_) async {},
+  onLocationsChanged: () {},
+  onGroupUpdated: (_) {},
+  onInvitationReceived: () {},
+  onStatus: (_) {},
+);
 
 /// Reads a `haven-core` source file, so the Dart mirrors below are pinned to
 /// the Rust they claim to mirror rather than to a comment saying they are.
@@ -125,6 +142,15 @@ class _StoredIdentity extends Fake implements IdentityService {
 /// Records the two teardown links the opt-out must always reach.
 class _RecordingEngine implements SubscriptionService {
   @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
+  @override
   LiveLifecycleFfi lifecycle() =>
       isRunning ? LiveLifecycleFfi.launched : LiveLifecycleFfi.noSession;
 
@@ -138,7 +164,7 @@ class _RecordingEngine implements SubscriptionService {
   Completer<void>? wedgePause;
 
   @override
-  Future<void> pauseSubscriptions() async {
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async {
     pauses++;
     log.add('pause');
     if (throwOnPause) throw const SubscriptionServiceException('no session');
@@ -170,6 +196,7 @@ class _RecordingEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async => throw UnimplementedError();
 
   @override
@@ -177,7 +204,8 @@ class _RecordingEngine implements SubscriptionService {
       throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() async => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async =>
+      throw UnimplementedError();
 
   @override
   Future<void> resumeAfterBackground() async => throw UnimplementedError();
@@ -214,6 +242,19 @@ class _RecordingEngine implements SubscriptionService {
 /// The engine as the RESUME edge sees it: it can be paused by something other
 /// than the caller (a burst's teardown), and it counts re-anchors.
 class _ResumeEngine implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => needsOpen ?? isPaused;
+
+  /// What [needsForegroundOpen] answers; when null, it follows [isPaused].
+  bool? needsOpen;
+
+  /// The settles and pauses asked for and not returned.
+  @override
+  Future<void>? endsInFlight;
+
   @override
   LiveLifecycleFfi lifecycle() =>
       isRunning ? LiveLifecycleFfi.launched : LiveLifecycleFfi.noSession;
@@ -253,7 +294,8 @@ class _ResumeEngine implements SubscriptionService {
   // The resume edge touches nothing else; a call would be the test silently
   // exercising a different path.
   @override
-  Future<void> pauseSubscriptions() async => throw UnimplementedError();
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async =>
+      throw UnimplementedError();
 
   @override
   Future<BurstOpenFfi> openBackgroundBurstWithin(
@@ -271,6 +313,7 @@ class _ResumeEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async => throw UnimplementedError();
 
   @override
@@ -278,7 +321,8 @@ class _ResumeEngine implements SubscriptionService {
       throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() async => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async =>
+      throw UnimplementedError();
 
   @override
   Future<void> start({
@@ -303,6 +347,15 @@ class _ResumeEngine implements SubscriptionService {
 /// a burst costs, so "N ticks cost one burst" is measured rather than asserted
 /// about a loop's shape.
 class _BurstEngine implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
   @override
   LiveLifecycleFfi lifecycle() =>
       isRunning ? LiveLifecycleFfi.launched : LiveLifecycleFfi.noSession;
@@ -330,6 +383,7 @@ class _BurstEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async => throw UnimplementedError();
 
   @override
@@ -337,10 +391,12 @@ class _BurstEngine implements SubscriptionService {
       BacklogOutcomeFfi.settled;
 
   @override
-  Future<void> settleBeforePause() async => settles++;
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async =>
+      settles++;
 
   @override
-  Future<void> pauseSubscriptions() async => pauses++;
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async =>
+      pauses++;
 
   @override
   bool get isPaused => pauses > opens;
@@ -590,7 +646,8 @@ void main() {
         start,
         contains(
           'engine.startIntoBurst(groups: groups, '
-          'inboxRelays: inboxRelays, budget: budget)',
+          'inboxRelays: inboxRelays, budget: budget, '
+          'sends: await sends())',
         ),
       );
     });
@@ -774,6 +831,27 @@ void main() {
         expect(shutdowns, 1);
       },
     );
+
+    test('a user who came back during the wait keeps the session and the '
+        'pool: both are the foreground again', () async {
+      final engine = _RecordingEngine();
+      final burst = Completer<void>();
+      var shutdowns = 0;
+      var inFront = false;
+      final released = MapShell.releaseBurstPlaneOnOptOut(
+        engine: engine,
+        shutdownPublishPool: () async => shutdowns++,
+        runningBurst: burst.future,
+        inFront: () => inFront,
+      );
+      await pumpEventQueue();
+      inFront = true;
+      burst.complete();
+      await released;
+
+      expect(engine.pauses, 0);
+      expect(shutdowns, 0);
+    });
 
     test('a wedged burst does not hold the opt-out open', () {
       // The failure this bound exists for: `settleBeforePause` ends in an
@@ -1169,6 +1247,74 @@ void main() {
         expect(engine.reanchors, 1);
       },
     );
+
+    test('a pause under way at the return, with no burst: open at once, and '
+        'again once it has landed', () async {
+      final pausing = Completer<void>();
+      final engine = _ResumeEngine()
+        ..needsOpen = true
+        ..endsInFlight = pausing.future;
+
+      final resume = MapShell.reanchorOnResume(engine: engine);
+      await pumpEventQueue();
+      expect(engine.reanchors, 1);
+
+      // It lands behind the open, as one queued on the engine's lock does.
+      engine.paused = true;
+      pausing.complete();
+      await resume;
+      expect(engine.reanchors, 2);
+    });
+
+    test('a burst whose teardown stopped at the return leaves a session in '
+        'its burst, which reads no pause: opened again', () async {
+      final engine = _ResumeEngine()..needsOpen = true;
+      await MapShell.reanchorOnResume(
+        engine: engine,
+        burstInFlight: Future<void>.value(),
+      );
+      expect(engine.isPaused, isFalse, reason: 'premise');
+      expect(engine.reanchors, 2);
+    });
+
+    group('over the real service', () {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      void enter(AppLifecycleState state) =>
+          binding.handleAppLifecycleStateChanged(state);
+      setUp(() => enter(AppLifecycleState.resumed));
+      tearDown(() => enter(AppLifecycleState.resumed));
+
+      test('a leave and a return faster than the first wait of the pause '
+          'still end with the session open', () async {
+        final engine = FakeLiveSyncEngine();
+        final service = NostrSubscriptionService(
+          router: _quietRouter(),
+          engineFactory: () async => engine,
+          background: fakeSendsGate().read,
+        );
+        addTearDown(service.stop);
+        await service.start(groups: const [], inboxRelays: const ['wss://i']);
+        expect(service.needsForegroundOpen, isFalse, reason: 'premise');
+
+        enter(AppLifecycleState.paused);
+        service.leaveFront();
+        final pausing = service.pauseSubscriptions();
+        enter(AppLifecycleState.resumed);
+        expect(engine.pauseCalls, 0, reason: 'premise: nothing waited yet');
+        expect(
+          service.needsForegroundOpen,
+          isTrue,
+          reason: 'the session reads live, and a pause is on its way to it',
+        );
+        await MapShell.reanchorOnResume(engine: service);
+        await pausing;
+
+        expect(engine.pauseCalls, 1);
+        expect(engine.resumeClaims, [true, true]);
+        expect(service.isPaused, isFalse);
+        expect(service.needsForegroundOpen, isFalse);
+      });
+    });
 
     test('a burst that FAILS still gets its engine checked', () async {
       // The coordinator's chain absorbs its own errors, so this is defence in
