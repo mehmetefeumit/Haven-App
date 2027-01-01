@@ -53,17 +53,18 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
+use futures::StreamExt as _;
 use haven_core::circle::production_location_relays;
 use haven_core::location::LOCATION_MESSAGE_RETENTION_SECS;
 use haven_core::relay::scripted_relay::ScriptedRelay;
 use haven_core::relay::{allow_ws_loopback_for_test, NegProbe, RelayManager};
 use nostr::nips::nip09::EventDeletionRequest;
 use nostr::prelude::{
-    Event, EventBuilder, EventId, Filter, Keys, Kind, SingleLetterTag, Tag, Timestamp,
+    Event, EventBuilder, EventId, Filter, FinalizeEvent as _, IntoEventBuilder as _, Keys, Kind,
+    SingleLetterTag, Tag, Timestamp,
 };
-use nostr::{Alphabet, TagKind};
-use nostr_sdk::local_relay::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_sdk::prelude::Client;
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
+use nostr_sdk::prelude::{Client, ReqTarget};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use vetting::{
@@ -124,7 +125,7 @@ fn random_h() -> [u8; 32] {
 fn h_filter(h: &[u8; 32]) -> Filter {
     Filter::new()
         .kind(GROUP_EVENT_KIND)
-        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), [hex::encode(h)])
+        .custom_tags(SingleLetterTag::LOWERCASE_H, [hex::encode(h)])
 }
 
 /// A kind-445 in the shape Haven sends: `h` only (a commit), or `h` and an
@@ -134,10 +135,7 @@ fn probe_event(keys: &Keys, h: &[u8; 32], location_shaped: bool) -> Event {
     let mut content = vec![0u8; SEALED_LOCATION_BYTES];
     OsRng.fill_bytes(&mut content);
     let created_at = Timestamp::now();
-    let mut tags = vec![Tag::custom(
-        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-        [hex::encode(h)],
-    )];
+    let mut tags = vec![Tag::custom("h", [hex::encode(h)])];
     if location_shaped {
         tags.push(Tag::expiration(Timestamp::from(
             created_at.as_secs() + LOCATION_MESSAGE_RETENTION_SECS,
@@ -149,7 +147,7 @@ fn probe_event(keys: &Keys, h: &[u8; 32], location_shaped: bool) -> Event {
     )
     .tags(tags)
     .custom_created_at(created_at)
-    .sign_with_keys(keys)
+    .finalize(keys)
     .expect("sign a probe event")
 }
 
@@ -184,17 +182,25 @@ async fn probe_retention(client: &Client, url: &str) -> Verdict {
             .saturating_sub(RETENTION_EVIDENCE_SECS),
     );
     let filter = Filter::new().kind(GROUP_EVENT_KIND).until(until).limit(1);
-    match client
-        .fetch_events_from([url], filter, READBACK_TIMEOUT)
+    let failed =
+        |why: String| Verdict::Unknown(format!("read failed: {}", vetting::relay_text(&why)));
+    let mut served = match client
+        .stream_events(ReqTarget::single(url, [filter]))
+        .timeout(READBACK_TIMEOUT)
         .await
     {
-        Ok(events) if events.iter().any(|event| event.created_at <= until) => Verdict::Pass,
-        Ok(_) => Verdict::Unknown("served no kind-445 older than 30 days".to_string()),
-        Err(e) => Verdict::Unknown(format!(
-            "read failed: {}",
-            vetting::relay_text(&e.to_string())
-        )),
+        Ok(served) => served,
+        Err(e) => return failed(e.to_string()),
+    };
+    let mut verdict = Verdict::Unknown("served no kind-445 older than 30 days".to_string());
+    while let Some((_, answer)) = served.next().await {
+        match answer {
+            Ok(event) if event.created_at <= until => return Verdict::Pass,
+            Ok(_) => {}
+            Err(e) => verdict = failed(e.to_string()),
+        }
     }
+    verdict
 }
 
 /// Runs L1–L5 against one relay.
@@ -233,10 +239,12 @@ async fn probe_location_relay(url: &str) -> Findings {
     // Best effort, after L4 needed the event: a relay may ignore NIP-09 and
     // keep the commit-shaped event for good, which the vetting doc discloses.
     if !matches!(commit_published, Err(Verdict::Fail(_))) {
-        if let Ok(deletion) = EventBuilder::delete(EventDeletionRequest::new().id(commit.id))
-            .sign_with_keys(&commit_keys)
+        if let Ok(deletion) = EventDeletionRequest::new()
+            .id(commit.id)
+            .into_event_builder()
+            .finalize(&commit_keys)
         {
-            let _ = client.send_event_to([url], &deletion).await;
+            let _ = client.send_event(&deletion).to([url]).await;
         }
     }
 
@@ -292,14 +300,14 @@ fn assert_fails_saying(verdict: &Verdict, reason: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn location_probe_passes_a_relay_that_serves_445_reads_and_keeps_both_shapes() {
     let _ = allow_ws_loopback_for_test();
-    let (_relay, url) = local_relay(RelayBuilder::default()).await;
+    let (_relay, url) = local_relay(LocalRelay::builder()).await;
     // An old kind-445 on the relay, so L5 can be seen to say yes.
     let seeder = connect(&url).await.expect("loopback relay connects");
     let old = EventBuilder::new(GROUP_EVENT_KIND, "b2xk")
         .custom_created_at(Timestamp::from(
             Timestamp::now().as_secs() - RETENTION_EVIDENCE_SECS - 86_400,
         ))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("sign");
     publish(&seeder, &url, &old)
         .await
@@ -319,7 +327,7 @@ async fn location_probe_passes_a_relay_that_serves_445_reads_and_keeps_both_shap
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn location_probe_fails_a_relay_that_refuses_445_writes() {
     let _ = allow_ws_loopback_for_test();
-    let (_relay, url) = local_relay(RelayBuilder::default().write_policy(RefuseEveryWrite)).await;
+    let (_relay, url) = local_relay(LocalRelay::builder().write_policy(RefuseEveryWrite)).await;
 
     let findings = probe_location_relay(&url).await;
 
@@ -365,10 +373,8 @@ async fn location_probe_fails_a_relay_that_acks_445_and_serves_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn location_probe_fails_a_relay_that_demands_nip42_auth_on_read() {
     let _ = allow_ws_loopback_for_test();
-    let (_relay, url) = local_relay(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Read,
-    }))
-    .await;
+    let (_relay, url) =
+        local_relay(LocalRelay::builder().nip42(LocalRelayBuilderNip42::read())).await;
 
     let findings = probe_location_relay(&url).await;
 
@@ -381,13 +387,13 @@ async fn location_probe_fails_a_relay_that_demands_nip42_auth_on_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn location_probe_reports_nip77_support_of_each_kind() {
     let _ = allow_ws_loopback_for_test();
-    let (_relay, url) = local_relay(RelayBuilder::default()).await;
+    let (_relay, url) = local_relay(LocalRelay::builder()).await;
     let client = connect(&url).await.expect("loopback relay connects");
     let h = random_h();
     let kept = probe_event(&Keys::generate(), &h, false);
     publish(&client, &url, &kept).await.expect("kept");
     client.shutdown().await;
-    let stranger = EventId::all_zeros().to_bytes();
+    let stranger = [0u8; EventId::LEN];
 
     assert_eq!(probe_nip77(&url, &h, &kept).await, Verdict::Pass);
 
