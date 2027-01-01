@@ -17,10 +17,8 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use cgka_traits::maintenance::{SystemWallClock, WallClock};
 use haven_core::circle::{
-    default_relays, set_default_relays_for_test, CircleConfig, CircleManager, CircleStorage,
-    CIRCLES_DB_FILENAME,
+    default_relays, set_default_relays_for_test, CircleConfig, CircleStorage, CIRCLES_DB_FILENAME,
 };
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::nostr::mls::{
@@ -38,7 +36,7 @@ use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind
 use tokio::sync::broadcast::error::TryRecvError;
 
 mod helpers;
-use helpers::drive::{epoch, is_at, ngid, sealed_by, stored_fix, MemberClocks};
+use helpers::drive::{epoch, is_at, ngid, sealed_by, stored_fix};
 use helpers::{
     assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines, invitable,
     joins, CircleMember,
@@ -77,11 +75,7 @@ async fn invite(alice: CircleMember, relays: &[String]) -> (Circle, Event) {
 }
 
 async fn circle_on(relays: &[String]) -> Circle {
-    circle_of(CircleMember::running(), relays).await
-}
-
-async fn circle_of(alice: CircleMember, relays: &[String]) -> Circle {
-    let (circle, gift_wrap) = invite(alice, relays).await;
+    let (circle, gift_wrap) = invite(CircleMember::running(), relays).await;
     joins(&circle.bob, &gift_wrap).await;
     circle
 }
@@ -579,38 +573,15 @@ async fn an_invitation_with_its_unsigned_welcome_still_arrives_and_is_accepted()
     assert_eq!(fx.epoch(&fx.bob), fx.epoch(&fx.alice));
 }
 
-/// A member whose device's clock is two seconds slow, so what it sends is dated
-/// before what a relay is given now.
-fn member_with_a_slow_clock() -> CircleMember {
-    struct Slow;
-    impl WallClock for Slow {
-        fn now(&self) -> cgka_traits::Timestamp {
-            cgka_traits::Timestamp(self.now_ms() / 1_000)
-        }
-
-        fn now_ms(&self) -> u64 {
-            SystemWallClock.now_ms() - 2_000
-        }
-    }
-    let keys = Keys::generate();
-    let dir = tempfile::TempDir::new().expect("temp dir");
-    let clocks = MemberClocks::held();
-    let mut options = clocks.options();
-    options.wall = Arc::new(Slow);
-    let circle = CircleManager::new_on_clocks_for_test(
-        dir.path(),
-        &keys,
-        Arc::new(RelayManager::new()),
-        Arc::default(),
-        options,
-    )
-    .expect("the member's stores open");
-    CircleMember {
-        circle: Arc::new(circle),
-        keys,
-        dir,
-        clocks,
-    }
+/// `event` as its sender would have sent it a second earlier: the same
+/// ciphertext and tags under a fresh key. MDK dates a commit by the system
+/// clock, which no test holds.
+fn a_second_earlier(event: &Event) -> Event {
+    EventBuilder::new(event.kind, event.content.clone())
+        .tags(event.tags.clone())
+        .custom_created_at(event.created_at - 1)
+        .finalize(&Keys::generate())
+        .expect("a locally built event signs")
 }
 
 /// The NIP-77 pass asks each relay by id for a commit the pager cannot reach.
@@ -638,10 +609,11 @@ async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine
         panic!("two relays were started")
     };
     let urls = [forger.url.clone(), honest.url.clone()];
-    let circle = circle_of(member_with_a_slow_clock(), &urls).await;
-    let commit = circle.alice_commits(&urls).await;
+    let circle = circle_on(&urls).await;
+    let commit = a_second_earlier(&circle.alice_commits(&urls).await);
     let routing = hex::encode(ngid(&circle.bob, &circle.group));
-    // A full page newer than the commit, in one second no pager can split.
+    // A full page newer than the commit, in one second no pager can split: the
+    // second Alice made it in, so the sweep's window, which ends now, holds it.
     let above = commit.created_at.as_secs() + 1;
     let pile: Vec<Event> = (0..500)
         .map(|i| {
