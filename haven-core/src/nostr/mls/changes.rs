@@ -1252,6 +1252,7 @@ pub fn removal_unmade(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> 
 /// held for whom its queued copies name, and told, and the copies are then
 /// deleted before any later call drains them (decision 233); a re-adoption
 /// of the withdrawn commit takes the hold back (`take_dropped_removal`).
+/// Tracker: `T-REISSUE`.
 fn stop_removal_reissue(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, commit: &MessageId) {
     if !take_back_reissued(rx, host, group) {
         return;
@@ -1265,7 +1266,7 @@ fn stop_removal_reissue(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, c
 /// Holds the circle for whom the removals MDK queued again name, and deletes
 /// them. `false` when that hold could not be written: the copies stay, since
 /// MDK making the removal asked for again is better than a hold a restart
-/// would lose (decision 250).
+/// would lose (decision 250). Tracker: `T-REISSUE`.
 fn take_back_reissued(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
     let store = host.store();
     let Ok(queue) = store.list_queued_outbound_intents(group) else {
