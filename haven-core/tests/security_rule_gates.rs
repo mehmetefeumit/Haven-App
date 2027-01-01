@@ -1003,6 +1003,7 @@ fn assert_every_live_relay_call_is_counted_before_it_can_begin(calls: &LiveCalls
         circles.contains(
             "letsending=self.in_flight.count();\
              if!leash.stands()||host.gate().cut_short(){break;}\
+             ifretry_parked{rx.retry_parked_pass(&group);}\
              ifletOk(Ok(effects))=state.advance("
         ) && circles
             .find(".advance(")
@@ -2111,6 +2112,9 @@ fn assert_every_hold_of_the_session_is_named() {
                     "leave_circle_driven",
                     "resume_leave_driven",
                     "sweep_orphaned_groups",
+                    // The parked pass it tries again first, whose outcome is
+                    // followed between the two, then the repair it judges.
+                    "repair_epoch_rotation",
                     "repair_epoch_rotation",
                     "drive_foreground",
                     "maintain_key_package",
@@ -2226,11 +2230,15 @@ fn assert_the_live_planes_drive_asks_its_leash_first() {
         drive.contains("letdeadline_ms=self.wake_deadline_ms(clock);")
             && drive.matches("deadline_ms=").count() == 1
             && drive
-                .matches("drive_circles(&mutdrive,&leash,clock,deadline_ms,&mutowed)")
+                .matches(
+                    "letretry=self.parked_retry_owed.swap(false,Ordering::SeqCst);\
+                     let(advanced,cut)=self\
+                     .drive_circles(&mutdrive,&leash,clock,deadline_ms,retry,&mutowed)",
+                )
                 .count()
                 == 1
             && drive
-                .matches("drive_circles(&mutrx,&leash,clock,deadline_ms,&mutowed)")
+                .matches("drive_circles(&mutrx,&leash,clock,deadline_ms,false,&mutowed)")
                 .count()
                 == 1
             && drive.matches("leash.mode()").count() == 2
@@ -2538,7 +2546,8 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
         // and a stop take first.
         (
             "fn serve_the_foreground(",
-            "{ self.processor.owe_negentropy(); self.processor.request_drive(); }",
+            "{ self.processor.owe_negentropy(); self.processor.owe_parked_retry();
+                self.processor.request_drive(); }",
             "a session that has become the foreground's is not served as one, or it \
              publishes under the lifecycle lock",
         ),
@@ -2606,6 +2615,7 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
             ]),
         ),
         (".owe_negentropy(", session(&["serve_the_foreground"])),
+        (".owe_parked_retry(", session(&["serve_the_foreground"])),
         (
             "BurstKind::claimed(",
             session(&[
@@ -3259,6 +3269,8 @@ fn the_drivers_public_surface_is_pinned() {
             "struct Publishing",
             "fn welcome_states",
             "impl Publishing<'_>",
+            // One circle's advance, in the full hold its caller took.
+            "fn(crate) settle",
             "fn send_held",
             "fn circle_recovery",
             "fn remove_members",
@@ -3317,7 +3329,7 @@ fn every_driver_is_given_its_mode_by_name() {
             "relay/fanout.rs: resume_leave",
             "relay/fanout.rs: ask_to_leave",
             "relay/fanout.rs: resume",
-            "relay/fanout.rs: resume",
+            "relay/fanout.rs: advance_due",
             "relay/fanout.rs: ingest_for_poll",
             "relay/live_sync/drive.rs: receives",
             "relay/live_sync/drive.rs: drives",
@@ -3424,6 +3436,7 @@ fn every_driver_is_given_its_mode_by_name() {
 /// Each takes the hold it records in, so what is listed is who asks, and
 /// `assert_every_hold_of_the_session_is_named` lists who may hold.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn every_caller_of_a_staging_entry_is_a_path_that_drives() {
     let why = "an entry that records a send has a caller this gate does not name: a record \
                nothing drives holds its circle's sends and its inbound traffic";
@@ -3448,6 +3461,7 @@ fn every_caller_of_a_staging_entry_is_a_path_that_drives() {
                 "relay/catchup.rs: drain_convergence",
                 "relay/catchup.rs: drive_circles",
                 "relay/fanout.rs: advance",
+                "relay/fanout.rs: settle",
                 "relay/fanout.rs: make_as",
                 "relay/fanout.rs: advance_leave",
                 "relay/fanout.rs: resume",
@@ -3458,6 +3472,7 @@ fn every_caller_of_a_staging_entry_is_a_path_that_drives() {
                 "relay/live_sync/processor.rs: drive_circles",
             ],
         ),
+        (".settle(", &["circle/manager.rs: repair_epoch_rotation"]),
         // What maintenance makes: the self-update a joiner owes, a key
         // package's replacement.
         (
@@ -3490,6 +3505,18 @@ fn every_caller_of_a_staging_entry_is_a_path_that_drives() {
     ] {
         assert_callers(entry, from, why);
     }
+    // What Repair's advance records is sent in its own full hold, and what a
+    // relay is still owed after it is the live session's drive to send.
+    let circle = production("haven-core/src/circle/manager.rs");
+    assert!(
+        squash(fn_body(&circle, "pub async fn repair_epoch_rotation(").expect("Repair")).contains(
+            "letmutd=self.full_hold().await?;ifd.retry_parked_pass(group){\
+             letreplayed=self.publishing().settle(&mutd,group).await;drop(d);\
+             self.wake_for_what_is_owed();"
+        ),
+        "Repair advances a circle outside its full hold, or leaves what that recorded to \
+         nobody",
+    );
     // An entry taken as a value, or called by its path (`Type::entry(…)`), is
     // a call the lists above cannot follow.
     for (name, source) in shipped_sources() {
@@ -3850,10 +3877,20 @@ fn no_product_path_leaves_a_group_change_queued() {
     // has one as due, and the live plane's drive starts from every circle.
     assert!(
         squash(fn_body(&fanout, "pub async fn resume(").expect("resume")).contains(
-            "||(gate.mode()==Some(DriveMode::Full)\
-             &&d.local(Some(group),|rt|rt.has_queued_outbound_intents(group)).unwrap_or(false));"
+            "letdue=was_owed||parked||self.advance_due(d,group);\
+             owed.retain(|other|other!=group);if!due{continue;}"
         ),
         "a full resume passes over a circle whose change is queued",
+    );
+    assert_body(
+        &fanout,
+        "fn advance_due(",
+        "{ Self::retry_after_ms(d, group) == Some(0)
+            || d.local(Some(group), |rt| rt.leave_redrive_owed(group)).unwrap_or(false)
+            || (self.host.gate().mode() == Some(DriveMode::Full)
+                && d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or(false)) }",
+        "a full resume does not count a circle whose change is queued as due",
     );
     let live = production("haven-core/src/relay/live_sync/processor.rs");
     let drive = squash(fn_body(&live, "async fn drive_circles(").expect("drive_circles"));
