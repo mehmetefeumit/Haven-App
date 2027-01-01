@@ -553,9 +553,11 @@ async fn founded(
 }
 
 /// What an inviter fetches of `member`: a `KeyPackage` it minted, and its
-/// inbox relay.
+/// inbox relay. That relay is on this machine and refuses at once, because
+/// the package leaves it on the member's own list, which its drives dial.
 pub async fn invitable(member: &CircleMember) -> MemberKeyPackage {
-    let inbox = vec!["wss://member-inbox.example.com".to_string()];
+    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let inbox = vec!["ws://127.0.0.1:1".to_string()];
     MemberKeyPackage {
         key_package_event: create_key_package_event(member.host(), &member.keys, &inbox).await,
         inbox_relays: inbox,
