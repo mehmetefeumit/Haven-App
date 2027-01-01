@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:haven/src/constants/feature_flags.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
@@ -17,6 +18,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/profile_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/utils/log_alias.dart';
@@ -317,6 +319,13 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
           '${magnitudeBucket(published)}/${magnitudeBucket(order.length)} '
           'circle(s)',
         );
+        break;
+      }
+      // Away from the user, only under the choice that lets this device
+      // share there, read after the token.
+      if (!appIsResumed() &&
+          (sendsEpoch == null || !ref.read(backgroundSharingProvider))) {
+        debugPrint('[LocationPublish] left behind — stopping');
         break;
       }
       final circle = order[i];

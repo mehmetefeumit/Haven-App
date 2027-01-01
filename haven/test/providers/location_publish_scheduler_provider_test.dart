@@ -21,9 +21,11 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -37,6 +39,7 @@ import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/relay_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/app_in_front.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_circle_service.dart';
 import '../mocks/mock_relay_service.dart';
@@ -72,6 +75,7 @@ String _hex(List<int> bytes) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  keepAppInFront();
 
   final identity = Identity(
     pubkeyHex: _selfPubkey,
@@ -100,18 +104,26 @@ void main() {
     _SpyHealthNotifier? health,
     PublishStagger? stagger,
     RelayService? latch,
+    bool sharing = false,
+    bool sharingUnreadable = false,
   }) {
     SharedPreferences.setMockInitialValues({
       if (disclosureAccepted) kLocationDisclosureAcceptedKey: true,
+      kBackgroundSharingKey: sharing,
+      kLocationDisclosureBackgroundAcceptedKey: true,
     });
     final mock = _FlakyCircleService(circles: circles);
-    final sharing = LocationSharingService(
+    final service = LocationSharingService(
       circleService: mock,
       relayService: MockRelayService(),
     );
     final container = ProviderContainer(
       overrides: [
         if (latch != null) relayServiceProvider.overrideWithValue(latch),
+        if (sharingUnreadable)
+          backgroundSharingProvider.overrideWith(
+            (_) => throw StateError('0xdeadbeefcafe'),
+          ),
         if (health != null) sharingHealthProvider.overrideWith(() => health),
         identityServiceProvider.overrideWithValue(
           _MockIdentityService(identity: identity),
@@ -120,7 +132,7 @@ void main() {
           locationService ?? _FixedLocationService(),
         ),
         circleServiceProvider.overrideWithValue(mock),
-        locationSharingServiceProvider.overrideWithValue(sharing),
+        locationSharingServiceProvider.overrideWithValue(service),
         locationPublishJitterSamplerProvider.overrideWithValue((_) => sample),
         locationPublishStaggerProvider.overrideWithValue(
           stagger ?? PublishStagger.none(),
@@ -143,6 +155,99 @@ void main() {
     await pumpEventQueue();
     return notifier;
   }
+
+  group('away from the user', () {
+    final circle = TestCircleFactory.createCircle(
+      mlsGroupId: const [1],
+      nostrGroupId: const [10],
+      members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+    );
+
+    /// A scheduler over [circle], its roster read, the user then gone.
+    Future<
+      ({
+        LocationPublishSchedulerNotifier notifier,
+        ProviderContainer container,
+        List<List<int>> sealed,
+      })
+    >
+    left({
+      required bool sharing,
+      MockRelayService? latch,
+      bool sharingUnreadable = false,
+    }) async {
+      final env = build(
+        [circle],
+        latch: latch ?? MockRelayService(),
+        sharing: sharing,
+        sharingUnreadable: sharingUnreadable,
+      );
+      if (!sharingUnreadable) {
+        await env.container.read(backgroundSharingLoadedProvider.future);
+      }
+      final notifier = await ready(env.container);
+      enterLifecycle(AppLifecycleState.inactive);
+      return (
+        notifier: notifier,
+        container: env.container,
+        sealed: env.mock.encryptedMlsGroupIds,
+      );
+    }
+
+    test('with background sharing off no location is sealed, at any tick, '
+        'until the user turns it on', () async {
+      final env = await left(sharing: false);
+      for (var tick = 0; tick < 3; tick++) {
+        await env.notifier.triggerTickForTest();
+      }
+      expect(env.sealed, isEmpty);
+
+      await env.container
+          .read(backgroundSharingProvider.notifier)
+          .setEnabled(enabled: true);
+      await env.notifier.triggerTickForTest();
+      expect(env.sealed, [
+        const [1],
+      ]);
+    });
+
+    test('a user who turns it off while the token is read is obeyed', () async {
+      final latch = MockRelayService();
+      final env = await left(sharing: true, latch: latch);
+      await env.notifier.triggerTickForTest();
+      expect(env.sealed, hasLength(1), reason: 'premise');
+      latch.onEpochRead = () => env.container
+          .read(backgroundSharingProvider.notifier)
+          .setEnabled(enabled: false);
+
+      await env.notifier.triggerTickForTest();
+
+      expect(env.sealed, hasLength(1));
+    });
+
+    test('with a token, or a choice, that cannot be read no location is '
+        'sealed', () async {
+      final logs = LogCapture.install();
+      final blind = MockRelayService()..latchThrows = StateError('latch');
+      for (final env in [
+        await left(sharing: true, latch: blind),
+        await left(sharing: true, sharingUnreadable: true),
+      ]) {
+        await env.notifier.triggerTickForTest();
+        expect(env.sealed, isEmpty);
+      }
+      logs.assertNoNeedles(['deadbeefcafe']);
+    });
+
+    test('a burst that read no token seals nothing', () async {
+      final env = await left(sharing: true);
+      final fix = await env.notifier.openBurstPublishWindow([circle]);
+      await env.notifier.publishInBurst(circle, fix!, sendsEpoch: null);
+      expect(env.sealed, isEmpty);
+      await env.notifier.publishInBurst(circle, fix, sendsEpoch: BigInt.one);
+      expect(env.sealed, hasLength(1), reason: 'control');
+    });
+  });
 
   group('LocationPublishSchedulerNotifier', () {
     test('one scheduler publishes every eligible circle per tick', () async {

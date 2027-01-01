@@ -14,9 +14,11 @@ library;
 
 import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -28,6 +30,7 @@ import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/profile_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/app_in_front.dart';
 import '../mocks/mock_circle_service.dart';
 import '../mocks/mock_profile_service.dart';
 import '../mocks/mock_relay_service.dart';
@@ -58,6 +61,7 @@ MemberLocation _makeLoc(String pubkey, {double latitude = 37}) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  keepAppInFront();
 
   // ---------------------------------------------------------------------------
   // Helper: build a ProviderContainer with controlled dependencies.
@@ -649,6 +653,57 @@ void main() {
       expect(mock.methodCalls, isNot(contains('publishSealedLocation')));
       expect(spy.records, isEmpty);
     });
+
+    for (final (how, sharing, latch, sealed) in [
+      ('with background sharing off', false, MockRelayService.new, 0),
+      (
+        'with a token that cannot be read',
+        true,
+        () => MockRelayService()..latchThrows = StateError('latch'),
+        0,
+      ),
+      ('with both read and sharing on', true, MockRelayService.new, 1),
+    ]) {
+      test('away from the user, $how, $sealed location is sealed', () async {
+        SharedPreferences.setMockInitialValues({
+          kLocationDisclosureAcceptedKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+          kBackgroundSharingKey: sharing,
+        });
+        final circle = TestCircleFactory.createCircle(
+          mlsGroupId: const [1],
+          nostrGroupId: const [10],
+          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        );
+        final mock = MockCircleService(circles: [circle]);
+        final container = ProviderContainer(
+          overrides: [
+            relayServiceProvider.overrideWithValue(latch()),
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(identity: _gateIdentity),
+            ),
+            locationServiceProvider.overrideWithValue(_FixedLocationService()),
+            circleServiceProvider.overrideWithValue(mock),
+            locationSharingServiceProvider.overrideWithValue(
+              LocationSharingService(
+                circleService: mock,
+                relayService: MockRelayService(),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        await container.read(backgroundSharingLoadedProvider.future);
+        enterLifecycle(AppLifecycleState.inactive);
+
+        await container.read(locationPublisherProvider.future);
+
+        expect(
+          mock.methodCalls.where((c) => c == 'sealLocation'),
+          hasLength(sealed),
+        );
+      });
+    }
 
     test(
       'returns 0 and never calls getCurrentLocation when disclosure flag is absent',

@@ -132,6 +132,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -141,6 +142,7 @@ import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/jittered_scheduler.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -615,6 +617,12 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
       // reads: a tick can fire while the app is on screen and not resumed.
       final epoch = await readSendsEpoch();
       if (!_isCurrent(generation) || !_active) return;
+      // Away from the user, only under the choice that lets this device
+      // share there, read after the token: an unreadable one is a no.
+      if (!appIsResumed() &&
+          (epoch == null || !ref.read(backgroundSharingProvider))) {
+        return;
+      }
       final service = ref.read(locationSharingServiceProvider);
       final outcome = await service.publishLocation(
         mlsGroupId: circle.mlsGroupId,
