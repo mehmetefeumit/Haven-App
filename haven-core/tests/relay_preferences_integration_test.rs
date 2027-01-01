@@ -393,8 +393,7 @@ proptest! {
         for t in &targets {
             prop_assert!(
                 expected_keys.contains(&dedup_key_oracle(t)),
-                "output relay not present in user input (injected): {}",
-                t
+                "an output relay is not in the user's input (injected)"
             );
         }
 
