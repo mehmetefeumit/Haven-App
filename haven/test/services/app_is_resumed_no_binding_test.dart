@@ -108,9 +108,9 @@ void main() {
 
     expect(
       engine.claims,
-      [false, false],
-      reason: 'the re-anchor and the network re-dial are refused their claim, '
-          'and neither the start nor the heal asks the engine for one',
+      [false, false, false],
+      reason: 'the start, the re-anchor and the network re-dial each name the '
+          'app away, and neither the start nor the heal asks for a claim',
     );
   });
 }

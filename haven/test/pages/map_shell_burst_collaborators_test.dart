@@ -1213,7 +1213,7 @@ class _S {
           className: '_BurstLane',
           method: '_closeBurst',
         ),
-        contains('pauseSubscriptions()'),
+        contains('pauseSubscriptions(burst: _openedWith)'),
         reason:
             'the ONE teardown, reached by a burst and by an idle close, '
             'with the per-link handback re-reads and the Rule-13 drain around '

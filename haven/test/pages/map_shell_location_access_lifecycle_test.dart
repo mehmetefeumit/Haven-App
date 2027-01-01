@@ -1357,9 +1357,12 @@ class _MapShellState {
       // one plane a foregrounded app must have live. Nothing behavioural can
       // see it (`MapShell` cannot be pumped), and both readings pass every
       // other test in this file.
+      //
+      // `needsForegroundOpen` is the read: it is true of a paused engine and
+      // of the others only an open brings back (`bridge_word_test.dart`).
       final guardAt = resumeBody.indexOf('shouldReanchorOnResume(');
       expect(guardAt, isNonNegative, reason: 'the throttle must still exist');
-      final pausedAt = resumeBody.indexOf('isPaused');
+      final pausedAt = resumeBody.indexOf('needsForegroundOpen');
       expect(
         pausedAt,
         isNonNegative,
@@ -1387,7 +1390,7 @@ class _MapShellState {
       // them on each side.
       final join = _joiningOperator(
         _conditionContaining(resumeBlock, 'shouldReanchorOnResume'),
-        left: 'isPaused',
+        left: 'needsForegroundOpen',
         right: 'shouldReanchorOnResume',
       );
       expect(

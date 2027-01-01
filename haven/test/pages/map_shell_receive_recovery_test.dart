@@ -1152,7 +1152,8 @@ void main() {
   });
 
   group('pause cancels the heal backstop before the handoff', () {
-    test('the cancel is the first statement of _onPaused', () {
+    test('the cancel is the first statement of _onPaused after the '
+        'departure, which waits for nothing', () {
       // Same reason `_onDetached` documents: a heal tick landing mid-pause
       // restarts the engine while the Android branch is stopping it to hand
       // the MLS session over, leaving a FRESH session holding the Rule-14
@@ -1164,13 +1165,22 @@ void main() {
       final body = source.substring(start, source.indexOf('\n  ///', start));
       final cancel = body.indexOf('_healBackstop.stop()');
       final handoff = body.indexOf('_handOffMlsSession(');
-      final readToggle = body.indexOf('ref.read(backgroundSharingProvider)');
+      final between = body
+          .substring(0, cancel < 0 ? 0 : cancel)
+          .split('\n')
+          .map((line) => line.trim())
+          .where((line) => line.isNotEmpty && !line.startsWith('//'));
       expect(cancel, isNonNegative, reason: 'the cancel must still be here');
       expect(handoff, greaterThan(cancel));
       expect(
-        readToggle,
-        greaterThan(cancel),
-        reason: 'nothing may run before it — it is the first statement',
+        between,
+        [
+          'Future<void> _onPaused() async {',
+          'final bgEnabled = _departure.leave();',
+        ],
+        reason:
+            'nothing else may run before it, and what does is one '
+            'synchronous call',
       );
     });
   });
