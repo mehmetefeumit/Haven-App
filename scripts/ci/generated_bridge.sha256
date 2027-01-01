@@ -3,9 +3,9 @@
 # scripts/ci/check_generated_bridge_pinned.sh. Never hand-edit: a pin
 # updated without a regeneration is the exact state this file exists to
 # make visible.
-5287aff5b8f042ed815ef8c3d0aa95f401d00b6e7fecd7cec28c0275555ec9d7  haven/lib/src/rust/api.dart
-29d8273eb5186a9476553828aa52723b85b229e622a09d3f4702894edb3c40a1  haven/lib/src/rust/frb_generated.dart
+07f97e8db0b95b1e3f99d725ad506c057363fd385e186cd34529327b869d6ec0  haven/lib/src/rust/api.dart
+23327fb4a405cc8a077c4b10c2bda96fe700a851e749f933903c76842d0bc45a  haven/lib/src/rust/frb_generated.dart
 86970857a85f37d00467432aa31bb51130738f2c2907b26121c9a7bd853d28b7  haven/lib/src/rust/frb_generated.io.dart
 41fae4883d898fe52d012f2993e55f8273003a8144a9dea4f23f2092f78f4352  haven/lib/src/rust/frb_generated.web.dart
 60fbb35399217c7346d173ff55689fb75d02e98ced37c254c9989d47158d06fe  haven/lib/src/rust/location/types.dart
-e924e313d324dee22b96dd568ce590d871659d19362b6ddbc215870f4cc6e4f2  haven/rust_builder/src/frb_generated.rs
+26c0cc80960eaa690871a08a867aa6055979aa2fbe09992c040d9e5f7c0e1936  haven/rust_builder/src/frb_generated.rs

@@ -1826,6 +1826,33 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// Whether a live session is currently running.
   bool isRunning();
 
+  /// Tells the session that the app has left its user, at once: for the first
+  /// synchronous run of every pause, whatever the pause does next. From here
+  /// no hold of the session begins as the foreground's, and none that begins
+  /// sends anything, not even again what a relay was already sent, until a
+  /// call gives a word of its own: a settle or a pause, outside a burst, whose
+  /// `background` permits it, a burst's open or its maintenance, or a
+  /// foreground entry asked since. A foreground entry the session heard before this call
+  /// enters nothing. A hold already under way ends as it began: a full one
+  /// may still make a first send in its current runtime call, and begins no
+  /// other circle.
+  ///
+  /// An asynchronous entry is heard when its task first runs, not when Dart
+  /// calls it: one asked just before this call may be heard after it, and is
+  /// then taken as the app's return. Until the pause's next call the session
+  /// may then make a foreground's first sends: a queued change, an eviction
+  /// or a self-update, a Welcome, a `KeyPackage`. Never a location: a session
+  /// sends none. A location's seal is a call of its own, which this one does
+  /// not reach: what stops one asked in front is an end of background sends
+  /// ([`RelayManagerFfi::end_background_sends`]).
+  ///
+  /// It cannot hold up the thread that calls it: it takes the lock of the
+  /// session slot and the one of this state, each held anywhere only to read
+  /// or write fields, never across a wait, the store or a relay. It sends
+  /// nothing. With no session it does nothing: a start under way is held to
+  /// the word it was given.
+  void leaveFront();
+
   /// Where the live session stands, typed: the read a caller decides a
   /// stop, a claim or a burst on, rather than inferring it from calls it
   /// made.
@@ -2009,11 +2036,16 @@ abstract class LiveSyncFfi implements RustOpaqueInterface {
   /// infallible; the `Result` is the session gate.
   ///
   /// `foreground` and `background` are
-  /// [`RelayManagerFfi::resume_driven`]'s, `background` read for this call.
-  /// Away from the foreground the session stops working as the
-  /// foreground's at the call, before it waits for anything, and from there
-  /// sends again only what a relay was already sent, only while
-  /// `background` permits it and its token stands.
+  /// [`RelayManagerFfi::resume_driven`]'s. Away from the foreground the
+  /// session stops working as the foreground's at the call, before it waits
+  /// for anything: a hold that begins after it sends only what a relay was
+  /// already sent, and only while `background` permits it and its token
+  /// stands. A full hold already under way may still make a first send in
+  /// its current runtime call.
+  ///
+  /// A burst keeps the token it was opened with through its settle and its
+  /// pause: told of another, read since, it sends nothing more, so an ended
+  /// burst is never revived by its own end.
   ///
   /// # Errors
   ///
@@ -2345,9 +2377,10 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// now", coming back to the app) and for the end of an operating system's
   /// window. It waits for nothing, and counts though no session is open.
   ///
-  /// Away from the foreground no change, `KeyPackage` or location is sent
-  /// without a token that stands, except for a press of Leave, which sends
-  /// wherever the app is by then.
+  /// No call made away from the foreground sends a change, a `KeyPackage` or
+  /// a location without a token that stands, except a press of Leave. A call
+  /// made in front ends as it began, and a live session in front is held to
+  /// no end until it is told the app has left ([`LiveSyncFfi::leave_front`]).
   void endBackgroundSends();
 
   /// Fetches the gift wraps (kind 1059) addressed to `circle`'s own
