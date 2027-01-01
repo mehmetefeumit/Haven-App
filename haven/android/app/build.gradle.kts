@@ -113,11 +113,10 @@ dependencies {
     implementation("io.github.zxing-cpp:android:3.2.2")
     // The resume watchdog (ResumeWatchdog.kt), a CoroutineWorker on the main
     // dispatcher, and WorkManager's configuration with CatchupStopGate.kt's
-    // worker factory (HavenApplication.kt). Both libraries at the versions
-    // the graph already resolves: workmanager_android 0.10.9 builds on
-    // work-runtime 2.11.2, and flutter_foreground_task 11.0.3 on
-    // kotlinx-coroutines-android 1.9.0.
-    implementation("androidx.work:work-runtime:2.11.2")
+    // worker factory (HavenApplication.kt). The workmanager_android and
+    // flutter_foreground_task plugins bring these two libraries as well;
+    // Gradle takes the higher version.
+    implementation("androidx.work:work-runtime:2.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Haven declares no guava; CameraX's camera-video and media3-common bring
     // it in at 33.3.1-android, inside GHSA-xxph-c9ww-hj94 (unbounded allocation
@@ -133,7 +132,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // ResumeWatchdogArmTest.kt drives a real WorkManager against Robolectric's
     // JobScheduler and SQLite. Test-only, like JUnit: no Robolectric class
-    // reaches the APK. Room at the version work-runtime 2.11.2 already brings
+    // reaches the APK. Room at the version work-runtime already brings
     // the APK: WorkDatabase extends RoomDatabase, which work-runtime keeps off
     // the compile classpath.
     testImplementation("org.robolectric:robolectric:4.18.1")

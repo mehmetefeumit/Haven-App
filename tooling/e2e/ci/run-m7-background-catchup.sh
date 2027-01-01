@@ -806,7 +806,7 @@ discover_job_ids() {
 }
 
 # Fallback discovery: WorkManager logs the OS JobScheduler id it scheduled
-# ("WM-SystemJobScheduler: Scheduling work ID <uuid>Job ID <n>"). When the
+# ("WM-SystemJobScheduler: Scheduling work ID <uuid> (<class>), Job ID <n>"). When the
 # dumpsys-based discover_job_ids comes up empty, parse those ids from the drive
 # log so a force-run can still target the job by id — covering the case where
 # `dumpsys jobscheduler` did not surface it grep-ably. The worker success marker
@@ -1159,7 +1159,7 @@ phase_a() {
   # plain `dumpsys jobscheduler | grep` in discover_job_ids CANNOT see (proven —
   # the job runs via `cmd jobscheduler run -f -n <namespace>` but never shows in
   # that grep). So the RELIABLE source is the id WorkManager logs verbatim in the
-  # drive ("Scheduling work ID <uuid>Job ID <n>"), which covers BOTH the
+  # drive ("Scheduling work ID <uuid> (<class>), Job ID <n>"), which covers BOTH the
   # production periodic task AND the CI one-off task — the periodic only
   # reschedules when force-run early (WM behavior), the ONE-OFF is what actually
   # boots the cold worker. Union with any dumpsys-visible ids for

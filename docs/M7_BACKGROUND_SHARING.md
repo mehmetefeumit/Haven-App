@@ -1994,7 +1994,7 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   it is running in the app's process its job is cancelled and registered again under the next
   generation. A cancelled work is enqueued afresh exactly as under `KEEP`, and no new call site
   arms either job, so the user's Stop holds as before. Proof: `ResumeWatchdogArmTest.kt` (Robolectric,
-  a real WorkManager 2.11.2: the orphan is registered again at the next arm, red under `KEEP`; a
+  the app's own WorkManager: the orphan is registered again at the next arm, red under `KEEP`; a
   healthy schedule's next run does not move, red under `REPLACE`), guard 14p (`UPDATE` required,
   any other policy refused), `background_catchup_rearm_test.dart`. Residuals: the repair is the next
   arm, so an orphan left by a kill of the whole process inside a run's own post-run reschedule

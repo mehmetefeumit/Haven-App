@@ -2922,7 +2922,7 @@ with the work scheduled again (run 49546436401's watchdog, as `Job ID 4`),
 with no `jobFinished` involved.
 
 **From source.** Read from androidx `androidx-main` work-runtime; the app
-resolves 2.11.2 (`haven/android/app/build.gradle.kts`), whose own sources were
+then resolved 2.11.2, whose own sources were
 not read, so where the two could differ the job logs above are the evidence.
 JobScheduler from AOSP `android14-release`.
 
@@ -3066,7 +3066,8 @@ context lines, which select those tags (`LEG_CONTEXT_RE`); its artifact could
 not be fetched.
 
 **From source** (androidx `work-runtime` 2.11.2's own sources jar, the version
-`haven/android/app/gradle.lockfile` resolves). *S5, a kill in S1's gap can
+the app then resolved; 2.12.0's keeps this order for a work not yet
+scheduled again). *S5, a kill in S1's gap can
 orphan the work.* A finished run's end, `Schedulers.registerRescheduling`,
 first cancels the work in every scheduler — `SystemJobScheduler.cancel` drops
 its JobScheduler job and, when it found one, its `SystemIdInfo` — then calls

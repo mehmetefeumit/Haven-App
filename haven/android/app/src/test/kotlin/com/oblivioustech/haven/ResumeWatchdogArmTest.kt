@@ -39,7 +39,7 @@ import org.robolectric.annotation.Config
  * must leave it with a JobScheduler job even when a kill took the last one,
  * and must not push a healthy one's next run back.
  *
- * A real WorkManager 2.11.2 on Robolectric's JobScheduler: the kill this
+ * The app's own WorkManager on Robolectric's JobScheduler: the kill this
  * guards against lands between two of its transactions (CI run 51654857302),
  * which no fake of WorkManager would reproduce. GreedyScheduler is left out:
  * it only runs work inside a live process, and what the kill loses is the
