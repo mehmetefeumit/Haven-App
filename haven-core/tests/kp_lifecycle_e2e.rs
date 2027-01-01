@@ -1,182 +1,277 @@
 //! The `KeyPackage` lifecycle on MDK's durable record: one signed event per
-//! package, republished byte for byte; a superseded package's private material
-//! kept for the replacement grace after a relay acknowledges its replacement
-//! (at once when a Welcome consumed it), and deleted at `Lifetime.not_after`
-//! whether or not anything can be published
-//! (`foundation/key-packages.md:86-106`).
+//! package, sent again byte for byte; a replaced package's private material
+//! kept for the 24 hours after a relay acknowledged its replacement, so that
+//! a Welcome already on its way still opens; and deleted then, or at the
+//! package's `not_after` if that comes first, whether or not anything can be
+//! published (Security Rule 5).
 //!
-//! Every test drives a real `AccountDeviceSession` over a real `SQLCipher`
-//! file. "Is the private material still there?" is read off the store itself
-//! (`key_package_bundle_count_for_test`), because MDK stops reporting a bundle
-//! the moment its lifetime ends and the bound under test is about exactly
-//! those.
+//! Every test drives the app's own [`CircleManager`] over a real `SQLCipher`
+//! file, on a clock that stands where the test put it: each bound is checked
+//! one second before it and at it. "Is the private material still there?" is
+//! read off the store itself, never off the record that says so.
 
 mod helpers;
 
-use cgka_traits::maintenance::KeyPackageLifecycleState;
-use cgka_traits::storage::StorageProvider as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cgka_engine::key_package::key_package_metadata;
+use cgka_traits::maintenance::{
+    KeyPackageLifecycleState, MonotonicClock, WallClock, KEY_PACKAGE_REPLACEMENT_GRACE_SECS,
+};
+use cgka_traits::storage::{KeyPackageBundleStorage as _, StorageProvider as _};
 use cgka_traits::transport::Timestamp as MdkTimestamp;
-use haven_core::nostr::mls::types::{
-    KeyPackage, LocationGroupConfig, MessageId, ProtocolProfile, WelcomeAcceptance,
-};
-use haven_core::nostr::mls::{
-    SessionManager, StorageConfig, TrackedKeyPackage, KEY_PACKAGE_REPLACEMENT_GRACE_SECS,
-};
+use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+use haven_core::circle::{CircleConfig, CircleError, CircleManager, MemberKeyPackage, RelayType};
+use haven_core::nostr::mls::types::{KeyPackage, ProtocolProfile};
+use haven_core::nostr::mls::{StorageConfig, TestOpenOptions};
 use haven_core::relay::maintenance::{
-    build_kp_maintenance_events, decide_kp_maintenance, now_secs, read_kp_lifetime,
-    KpMaintenanceDecision, KpMaintenanceEvents, RelayKpEntry, RelayKpPerRelay, RelayKpSnapshot,
-    TrackedKpLifetime, TrackedKpSlot,
+    key_package_from_event, kp_event_d_tag, now_secs, KpMaintenanceAction, KpMaintenanceOutcome,
 };
-use helpers::twin_key_packages::{expired_lifetime, mint_like, pre_migration, Minted, Twin};
-use nostr::prelude::Keys;
-use openmls::prelude::{Lifetime, OpenMlsProvider};
+use haven_core::relay::runtime_transport::BackgroundSends;
+use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
+use haven_core::relay::RelayManager;
+use helpers::twin_key_packages::{expired_lifetime, mint_like, pre_migration, Twin};
+use helpers::CircleMember;
+use nostr::prelude::{Event, Keys, Kind};
+use openmls::prelude::OpenMlsProvider;
 use openmls_rust_crypto::RustCrypto;
 use storage_sqlite::SqliteAccountStorage;
 use tempfile::TempDir;
 
-const RELAY: &str = "wss://own.example.com";
+const KEY_PACKAGE: Kind = Kind::Custom(30443);
+const HOUR: u64 = 3_600;
+const GRACE: u64 = KEY_PACKAGE_REPLACEMENT_GRACE_SECS;
+/// Past the latest instant at which MDK replaces a package a Welcome used up.
+const REPLACES_A_CONSUMED_ONE: u64 = 60;
 
+/// A device's clocks, standing still between two calls of [`Self::to`].
+struct HandClock {
+    wall_ms: AtomicU64,
+    uptime_ms: AtomicU64,
+}
+
+impl HandClock {
+    /// The wall reads `secs`, before or after what it read; an hour of uptime
+    /// has passed, which never goes back.
+    fn to(&self, secs: u64) {
+        self.wall_ms.store(secs * 1_000, Ordering::SeqCst);
+        self.uptime_ms.fetch_add(HOUR * 1_000, Ordering::SeqCst);
+    }
+}
+
+impl WallClock for HandClock {
+    fn now(&self) -> MdkTimestamp {
+        MdkTimestamp(self.now_ms() / 1_000)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.wall_ms.load(Ordering::SeqCst)
+    }
+}
+
+impl MonotonicClock for HandClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.uptime_ms.load(Ordering::SeqCst))
+    }
+}
+
+/// An account with one own relay, which keeps and serves what it is sent.
 struct Device {
-    session: SessionManager,
+    circle: CircleManager,
     keys: Keys,
     dir: TempDir,
+    clock: Arc<HandClock>,
+    relay: ScriptedRelay,
 }
 
 impl Device {
     fn new() -> Self {
-        let dir = TempDir::new().expect("temp dir");
-        let keys = Keys::generate();
-        let session = SessionManager::new_unencrypted(dir.path(), &keys).expect("session");
-        Self { session, keys, dir }
-    }
-
-    /// Mints and freezes a replacement in `slot`, as a maintenance tick does.
-    async fn stage(&self, slot: Option<&str>) -> KpMaintenanceEvents {
-        build_kp_maintenance_events(&self.session, &self.keys, &[RELAY.to_owned()], slot, None)
-            .await
-            .expect("stage a key package")
-    }
-
-    /// A staged package a relay acknowledged.
-    async fn publish(&self, slot: Option<&str>) -> KpMaintenanceEvents {
-        self.publish_acked_at(slot, now_secs()).await
-    }
-
-    /// A staged package a relay acknowledged at `acked_at`.
-    async fn publish_acked_at(&self, slot: Option<&str>, acked_at: u64) -> KpMaintenanceEvents {
-        let staged = self.stage(slot).await;
-        assert!(self
-            .session
-            .promote_key_package(&staged.event.id, acked_at)
-            .await
-            .expect("promote"));
-        staged
-    }
-
-    async fn groups(&self) -> usize {
-        self.session
-            .live_group_ids()
-            .await
-            .expect("list the groups")
-            .len()
-    }
-
-    /// The same device after a kill: its session dropped and reopened.
-    fn reopen(self) -> Self {
-        let Self { session, keys, dir } = self;
-        drop(session);
+        let clock = Arc::new(HandClock {
+            wall_ms: AtomicU64::new(now_secs() * 1_000),
+            uptime_ms: AtomicU64::new(0),
+        });
+        let relay = ScriptedRelay::start();
+        relay.serve_kept();
+        let (keys, dir) = (Keys::generate(), TempDir::new().expect("temp dir"));
+        let circle = Self::open(&dir, &keys, &clock);
+        circle
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("an own relay");
         Self {
-            session: SessionManager::new_unencrypted(dir.path(), &keys).expect("reopen"),
+            circle,
             keys,
             dir,
+            clock,
+            relay,
         }
     }
 
-    /// Accepts the Welcome `inviter` builds on `package` for a circle of its
-    /// own.
-    async fn join_on(&self, inviter: &Self, package: &KpMaintenanceEvents) {
-        let config = LocationGroupConfig::new("Joined")
-            .with_relay(RELAY)
-            .with_admin(inviter.keys.public_key().to_hex());
-        let created = inviter
-            .session
-            .create_group(
-                vec![SessionManager::key_package_from_event(&package.event).expect("parse")],
-                config,
-            )
-            .await
-            .expect("create");
-        assert!(matches!(
-            self.session
-                .accept_welcome(&helpers::first_welcome_event(&created.effects))
-                .await
-                .expect("accept"),
-            WelcomeAcceptance::Ingested(_)
-        ));
+    fn open(dir: &TempDir, keys: &Keys, clock: &Arc<HandClock>) -> CircleManager {
+        let mut options = TestOpenOptions::default();
+        options.wall = Arc::clone(clock) as Arc<dyn WallClock>;
+        options.uptime = Arc::clone(clock) as Arc<dyn MonotonicClock>;
+        CircleManager::new_on_clocks_for_test(
+            dir.path(),
+            keys,
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+            options,
+        )
+        .expect("the stores open")
     }
 
-    /// The device's consumption record, read off the store.
-    fn last_consumed(&self) -> Option<Vec<u8>> {
-        self.store()
-            .maintenance_storage()
-            .expect("the store keeps maintenance records")
-            .key_package_lifecycle()
-            .expect("read the record")
-            .and_then(|state| state.last_consumed_key_package_ref)
+    /// The same device after a kill: its session dropped and opened again.
+    fn reopen(self) -> Self {
+        let Self {
+            circle,
+            keys,
+            dir,
+            clock,
+            relay,
+        } = self;
+        drop(circle);
+        Self {
+            circle: Self::open(&dir, &keys, &clock),
+            keys,
+            dir,
+            clock,
+            relay,
+        }
     }
 
-    async fn tracked(&self) -> TrackedKeyPackage {
-        self.session
-            .tracked_key_package()
+    fn now(&self) -> u64 {
+        WallClock::now(&*self.clock).0
+    }
+
+    async fn tick_at(&self, secs: u64) -> KpMaintenanceOutcome {
+        self.clock.to(secs);
+        self.circle
+            .maintain_key_package()
             .await
-            .expect("read the record")
+            .expect("the tick runs")
+    }
+
+    /// The hold of a wake that may send nothing, at `secs`.
+    async fn hold_at(&self, secs: u64) {
+        self.clock.to(secs);
+        let _ = self
+            .circle
+            .drive_background(BackgroundSends {
+                permitted: false,
+                window: None,
+                epoch: 0,
+            })
+            .await
+            .expect("a hold");
+    }
+
+    /// The `KeyPackage` events the relay kept, in the order it was sent them.
+    fn published(&self) -> Vec<Event> {
+        self.relay
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == KEY_PACKAGE)
+            .collect()
+    }
+
+    /// The device's first package, acknowledged.
+    async fn publish(&self) -> Event {
+        self.tick_at(self.now()).await;
+        let [first] = self.published().try_into().expect("one package");
+        first
+    }
+
+    /// The package the tick at `secs` published in place of the current one.
+    async fn replaced_at(&self, secs: u64) -> Event {
+        let before = self.published().len();
+        let outcome = self.tick_at(secs).await;
+        assert_eq!(outcome.action, KpMaintenanceAction::RotatedExpiringMaterial);
+        let published = self.published();
+        assert_eq!(published.len(), before + 1, "one replacement");
+        published.last().expect("the replacement").clone()
+    }
+
+    async fn refresh_due(&self) -> u64 {
+        self.record().await.refresh_at.expect("a refresh time").0
+    }
+
+    /// MDK's record of the package. It holds private material: compared,
+    /// never printed.
+    async fn record(&self) -> KeyPackageLifecycleState {
+        self.circle
+            .host()
+            .reading()
+            .await
+            .expect("the session reads")
+            .key_package_maintenance_status()
+            .unwrap_or_else(|_| panic!("the record is read"))
             .expect("a slot is tracked")
     }
 
-    async fn sweep(&self, now: u64) -> bool {
-        self.session
-            .sweep_expired_key_packages(now)
-            .await
-            .expect("sweep")
+    /// Whether the current package is recorded as used up by a Welcome, and
+    /// so owes a replacement.
+    async fn owes_a_replacement(&self) -> bool {
+        let record = self.record().await;
+        record.current_key_package_ref.is_some()
+            && record.last_consumed_key_package_ref == record.current_key_package_ref
     }
 
-    async fn bundles(&self) -> usize {
-        self.session
-            .key_package_bundle_count_for_test()
-            .await
-            .expect("count the stored bundles")
+    fn groups(&self) -> usize {
+        self.circle
+            .get_circles()
+            .expect("the circles are read")
+            .len()
     }
 
-    /// A second storage handle on the session's database, as the session's
-    /// own is: nothing hydrated, only the tables a test plants into.
+    /// A second storage handle on the session's database.
     fn store(&self) -> SqliteAccountStorage {
         haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
         SqliteAccountStorage::open_encrypted_with_options(
             StorageConfig::new(self.dir.path()).database_path(),
-            &StorageConfig::test_sqlcipher_key().expect("the test key"),
+            &StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("the test key is read")),
             StorageConfig::test_storage_options(),
         )
         .expect("open a second handle")
     }
 
-    /// Makes a genuinely expired package of this account the tracked current
-    /// one in `slot`, with its private bundle in the store — the state a
-    /// device is in when it comes back after its package's `not_after`. The
-    /// replacement already staged in the slot stays staged. Returns the
-    /// package and its `not_after`.
-    fn plant_expired_current(&self, template: &[u8], slot: &str) -> (Minted, u64) {
-        self.plant_current(template, slot, expired_lifetime())
+    /// How many packages' private material the store holds.
+    fn bundles(&self) -> usize {
+        self.store()
+            .stored_key_package_bundles()
+            .expect("the bundles are listed")
+            .len()
     }
 
-    /// [`Self::plant_expired_current`] for any `lifetime`.
-    fn plant_current(&self, template: &[u8], slot: &str, lifetime: Lifetime) -> (Minted, u64) {
+    /// Edits the record as the store keeps it.
+    fn plant(&self, edit: impl FnOnce(&mut KeyPackageLifecycleState)) {
         let store = self.store();
+        let records = store
+            .maintenance_storage()
+            .expect("the store keeps maintenance records");
+        let mut state = records
+            .key_package_lifecycle(DEFAULT_CIPHERSUITE_ID)
+            .expect("read the record")
+            .expect("a slot is tracked");
+        edit(&mut state);
+        records
+            .put_key_package_lifecycle(DEFAULT_CIPHERSUITE_ID, &state)
+            .expect("plant the record");
+    }
+
+    /// Makes a package whose own lifetime is over the current one, its
+    /// private material in the store: a device back after its package's
+    /// `not_after`. Returns that `not_after`.
+    fn plant_expired_current(&self, template: &Event) -> u64 {
+        let store = self.store();
+        let lifetime = expired_lifetime();
         let expired = mint_like(
             &Planting {
                 crypto: RustCrypto::default(),
                 store: &store,
             },
-            template,
+            key_package_from_event(template).expect("a package").bytes(),
             &self.keys,
             Twin {
                 lifetime: Some(lifetime),
@@ -184,26 +279,55 @@ impl Device {
                 without_component: None,
             },
         );
-        let records = store
-            .maintenance_storage()
-            .expect("the store keeps maintenance records");
-        let mut state: KeyPackageLifecycleState = records
-            .key_package_lifecycle()
-            .expect("read the record")
-            .expect("a replacement is staged in the slot");
-        assert_eq!(state.stable_slot_id, slot);
-        state.authored_event_id = Some(MessageId::new(vec![7; 32]));
-        state.current_key_package = Some(
-            KeyPackage::new(expired.bytes.clone()).with_protocol_profile(ProtocolProfile::Current),
-        );
-        state.current_key_package_ref = Some(expired.key_package_ref.clone());
-        state.current_not_before = Some(MdkTimestamp(lifetime.not_before()));
-        state.current_not_after = Some(MdkTimestamp(lifetime.not_after()));
-        records
-            .put_key_package_lifecycle(&state)
-            .expect("plant the record");
-        (expired, lifetime.not_after())
+        drop(store);
+        self.plant(|state| {
+            state.current_key_package = Some(
+                KeyPackage::new(expired.bytes).with_protocol_profile(ProtocolProfile::Current),
+            );
+            state.current_key_package_ref = Some(expired.key_package_ref);
+            state.current_not_before = Some(MdkTimestamp(lifetime.not_before()));
+            state.current_not_after = Some(MdkTimestamp(lifetime.not_after()));
+        });
+        lifetime.not_after()
     }
+
+    /// What an accept answers of a Welcome `inviter` builds on `package` for
+    /// a circle of its own.
+    async fn join_on(&self, inviter: &CircleMember, package: &Event) -> Result<(), CircleError> {
+        let welcome = invitation(inviter, package, &self.relay).await;
+        self.accept(&welcome).await
+    }
+
+    async fn accept(&self, welcome: &Event) -> Result<(), CircleError> {
+        self.circle
+            .process_gift_wrapped_invitation(&self.keys, welcome)
+            .await?;
+        self.circle.accept_invitation(&welcome.id).await.map(|_| ())
+    }
+}
+
+/// The Welcome of a circle `inviter` founds with the owner of `package`.
+async fn invitation(inviter: &CircleMember, package: &Event, relay: &ScriptedRelay) -> Event {
+    let member = MemberKeyPackage {
+        key_package_event: package.clone(),
+        inbox_relays: vec![relay.url().to_owned()],
+        nip65_relays: Vec::new(),
+        nip65_write_relays: Vec::new(),
+    };
+    let config = CircleConfig::new("Joined").with_relays([relay.url().to_owned()]);
+    inviter
+        .circle
+        .create_circle(&inviter.keys, vec![member], &config)
+        .await
+        .expect("the circle is created")
+        .welcome_events
+        .pop()
+        .expect("a welcome")
+        .event
+}
+
+fn needs_a_new_invitation(answer: &Result<(), CircleError>) -> bool {
+    matches!(answer, Err(CircleError::NeedsNewInvite))
 }
 
 /// An `OpenMLS` provider whose storage is the session's own database, so a
@@ -216,7 +340,6 @@ struct Planting<'a> {
 
 impl OpenMlsProvider for Planting<'_> {
     type CryptoProvider = RustCrypto;
-    type RandProvider = RustCrypto;
     type StorageProvider = <SqliteAccountStorage as cgka_traits::storage::StorageProvider>::Mls;
 
     fn storage(&self) -> &Self::StorageProvider {
@@ -226,893 +349,626 @@ impl OpenMlsProvider for Planting<'_> {
     fn crypto(&self) -> &Self::CryptoProvider {
         &self.crypto
     }
-
-    fn rand(&self) -> &Self::RandProvider {
-        &self.crypto
-    }
 }
 
-fn slot(seed: u8) -> String {
-    hex::encode([seed; 32])
+/// A package replaced at its refresh, the one that replaced it, and when.
+async fn retained_and_current(device: &Device) -> (Event, Event, u64) {
+    let retained = device.publish().await;
+    let at = device.refresh_due().await;
+    let current = device.replaced_at(at).await;
+    let kept = device.record().await.retained_private_material;
+    assert!(
+        kept.len() == 1 && kept[0].replaced_at.0 == at,
+        "premise: the grace starts when a relay acknowledged the replacement"
+    );
+    assert_eq!(device.bundles(), 2, "premise");
+    (retained, current, at)
 }
 
-/// V2-10: a package's kind-30443 is signed once. What is staged, what a retry
-/// republishes, what is tracked after the acknowledgement and what a reopened
-/// session reads back are the same bytes.
-#[tokio::test]
+// ── Signed once, and no work lost ────────────────────────────────────────────
+
+/// A package's kind-30443 event is signed once. What a relay refused, what it
+/// is sent again after a restart, and what the record keeps once it is
+/// acknowledged are the same bytes.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_kp_republish_is_byte_identical_to_the_frozen_signed_event() {
     let device = Device::new();
-    let staged = device.stage(None).await;
-    let signed = staged.event.as_json();
-
-    let pending = device.tracked().await;
-    assert_eq!(pending.pending.map(|e| e.as_json()), Some(signed.clone()));
+    let offered: Arc<Mutex<Vec<Event>>> = Arc::default();
+    device.relay.on_publish({
+        let offered = Arc::clone(&offered);
+        move |event| {
+            offered.lock().expect("the offers").push(event.clone());
+            Verdict::Refuse("blocked: not now".to_owned())
+        }
+    });
+    let at = device.now();
+    device.tick_at(at).await;
+    let [signed] = offered
+        .lock()
+        .expect("the offers")
+        .clone()
+        .try_into()
+        .expect("premise: offered once");
+    let pending = device.record().await;
     assert!(
-        pending.published.is_none() && pending.package.is_empty(),
+        pending.current_key_package.is_none()
+            && pending
+                .pending_replacement
+                .is_some_and(|pending| pending.signed_event.is_some()),
         "nothing is current until a relay acknowledged it"
     );
 
-    assert!(device
-        .session
-        .promote_key_package(&staged.event.id, now_secs())
-        .await
-        .expect("promote"));
-    let current = device.tracked().await;
-    assert_eq!(current.published.map(|e| e.as_json()), Some(signed.clone()));
-    assert_eq!(current.package, staged.key_package.bytes());
-    assert_eq!(current.slot, staged.d_tag);
-    assert!(current.pending.is_none() && !current.adopted && !current.replacement_owed);
+    let device = device.reopen();
+    device.relay.on_publish(|_| Verdict::Keep);
+    device.tick_at(at + HOUR).await;
 
-    let Device { session, keys, dir } = device;
-    drop(session);
-    let reopened = SessionManager::new_unencrypted(dir.path(), &keys).expect("reopen");
-    let after = reopened
-        .tracked_key_package()
-        .await
-        .expect("read the record")
-        .expect("the record is durable");
-    assert_eq!(after.published.map(|e| e.as_json()), Some(signed));
+    let kept = device.published();
+    assert!(
+        kept.len() == 1 && kept[0].as_json() == signed.as_json(),
+        "the package was signed again instead of sent again"
+    );
+    let record = device.record().await;
+    assert!(
+        record.pending_replacement.is_none()
+            && record.current_key_package.as_ref()
+                == Some(&key_package_from_event(&signed).expect("a package"))
+            && record.authored_signed_event.is_some_and(|artifact| {
+                serde_json::from_slice::<Event>(&artifact.bytes)
+                    .is_ok_and(|stored| stored == signed)
+            }),
+        "the record does not hold what the relay acknowledged"
+    );
 }
 
-/// A kill between staging a replacement and its acknowledgement loses
-/// nothing: the reopened session holds the same signed event, promotes it when
-/// the acknowledgement arrives, and has minted nothing more.
-#[tokio::test]
+/// A kill between making a replacement and its acknowledgement loses nothing:
+/// the acknowledged package stays current until then, and the reopened
+/// session sends the same signed event and makes no other.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_staged_before_a_kill_is_promoted_after_the_reopen() {
     let device = Device::new();
-    let first = device.publish(None).await;
-    let staged = device.stage(Some(&first.d_tag)).await;
-    let signed = staged.event.as_json();
+    device.publish().await;
+    let first = device.record().await;
+    device.relay.refuse(|_| true);
+    let due = device.refresh_due().await;
+    device.tick_at(due).await;
+    let staged = device
+        .record()
+        .await
+        .pending_replacement
+        .expect("premise: a replacement no relay took");
+    assert_eq!(device.bundles(), 2, "premise");
 
-    let Device { session, keys, dir } = device;
-    drop(session);
-    let reopened = Device {
-        session: SessionManager::new_unencrypted(dir.path(), &keys).expect("reopen"),
-        keys,
-        dir,
-    };
-    let pending = reopened.tracked().await;
-    assert_eq!(pending.pending.map(|e| e.as_json()), Some(signed.clone()));
-    assert_eq!(
-        pending.package,
-        first.key_package.bytes(),
+    let device = device.reopen();
+    assert!(
+        device.record().await.current_key_package == first.current_key_package,
         "the acknowledged package stays current until the replacement is"
     );
-    assert_eq!(reopened.bundles().await, 2);
+    device.relay.on_publish(|_| Verdict::Keep);
+    device.replaced_at(due + HOUR).await;
 
-    let acked_at = now_secs();
-    assert!(reopened
-        .session
-        .promote_key_package(&staged.event.id, acked_at)
-        .await
-        .expect("promote"));
-    let current = reopened.tracked().await;
-    assert_eq!(current.published.map(|e| e.as_json()), Some(signed));
-    assert_eq!(current.package, staged.key_package.bytes());
-    assert_eq!(current.slot, first.d_tag);
-    assert_eq!(
-        reopened.bundles().await,
-        2,
-        "the superseded key is kept for its replacement grace"
+    let after = device.record().await;
+    assert!(
+        after.current_key_package.as_ref() == Some(&staged.key_package)
+            && after.authored_signed_event == staged.signed_event,
+        "another replacement than the one staged was promoted"
     );
-    reopened
-        .sweep(acked_at + KEY_PACKAGE_REPLACEMENT_GRACE_SECS)
-        .await;
-    assert_eq!(reopened.bundles().await, 1, "and goes when it ends");
+    assert_eq!(device.bundles(), 2, "and nothing more was minted");
 }
 
-/// A replacement whose signing never completed (a kill between MDK's stage
-/// and the signature) is signed on the next attempt: the same package, no
-/// second private bundle.
-#[tokio::test]
+/// A replacement whose signing a kill cut off is signed by the next tick: the
+/// same package, and no second private bundle.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_a_kill_left_unsigned_is_signed_not_reminted() {
     let device = Device::new();
-    let slot = slot(1);
-    let unsigned = device
-        .session
-        .stage_key_package(&slot, now_secs(), &[RELAY.to_owned()], |_, _| None)
-        .await;
-    assert!(unsigned.is_err(), "the signature did not happen");
-    assert_eq!(device.bundles().await, 1, "MDK minted and kept the bundle");
-    assert!(device.tracked().await.pending.is_none());
+    device.publish().await;
+    device.relay.refuse(|_| true);
+    let due = device.refresh_due().await;
+    device.tick_at(due).await;
+    let mut staged = None;
+    device.plant(|state| {
+        let pending = state
+            .pending_replacement
+            .as_mut()
+            .expect("premise: a replacement no relay took");
+        pending.signed_event = None;
+        staged = Some(pending.key_package.clone());
+    });
 
-    let resumed = device.stage(Some(&slot)).await;
-    assert_eq!(device.bundles().await, 1, "the same package was signed");
-    assert_eq!(
-        device.tracked().await.pending.map(|e| e.id),
-        Some(resumed.event.id)
+    let device = device.reopen();
+    device.relay.on_publish(|_| Verdict::Keep);
+    let replacement = device.replaced_at(due + HOUR).await;
+
+    assert!(
+        Some(key_package_from_event(&replacement).expect("a package")) == staged,
+        "the package was minted again"
     );
+    assert_eq!(device.bundles(), 2);
 }
 
-/// `foundation/key-packages.md`: a superseded package no Welcome consumed keeps
-/// its private material for the replacement grace after a relay acknowledges
-/// its replacement — an inviter that fetched it just before still reaches this
-/// device — up to the second, and not one second more. A replacement that was
-/// staged and then re-staged keeps the grace MDK's stage gave it, from its
-/// re-staging; the promotion does not extend it.
-#[tokio::test]
+// ── A replaced package's 24 hours ────────────────────────────────────────────
+
+/// A replaced package's private material is kept until 24 hours after a relay
+/// acknowledged its replacement, and no second longer. The current package's
+/// is not touched.
+#[tokio::test(flavor = "multi_thread")]
 async fn superseded_kp_material_is_kept_for_the_grace_after_its_confirmed_replacement_and_no_longer(
 ) {
     let device = Device::new();
-    let first = device.publish(None).await;
-    assert_eq!(device.bundles().await, 1);
+    let (_, current, replaced) = retained_and_current(&device).await;
 
-    // A replacement no relay has acknowledged supersedes nothing yet.
-    let unacked = device.stage(Some(&first.d_tag)).await;
-    assert_eq!(device.bundles().await, 2);
-    assert_eq!(device.tracked().await.package, first.key_package.bytes());
+    device.hold_at(replaced + GRACE - 1).await;
+    assert_eq!(device.bundles(), 2, "inside the grace it is kept");
 
-    // Re-staged before any acknowledgement: MDK retains the earlier one from
-    // the re-staging.
-    let replacement = device.stage(Some(&first.d_tag)).await;
-    let restaged_at = replacement.event.created_at.as_secs();
-    assert_eq!(device.bundles().await, 3);
+    device.hold_at(replaced + GRACE).await;
+    assert_eq!(device.bundles(), 1, "at its end it is deleted");
+    let record = device.record().await;
+    assert!(record.retained_private_material.is_empty());
+    let alice = CircleMember::new();
     assert!(
-        !device
-            .session
-            .promote_key_package(&unacked.event.id, now_secs())
-            .await
-            .expect("promote"),
-        "an event that is no longer the staged one promotes nothing"
-    );
-    assert_eq!(device.bundles().await, 3);
-
-    let acked_at = restaged_at + 100;
-    assert!(device
-        .session
-        .promote_key_package(&replacement.event.id, acked_at)
-        .await
-        .expect("promote"));
-    let tracked = device.tracked().await;
-    assert_eq!(tracked.package, replacement.key_package.bytes());
-    assert_eq!(tracked.slot, first.d_tag, "the slot is reused");
-    assert_eq!(
-        device.bundles().await,
-        3,
-        "both superseded packages are kept through the acknowledgement"
-    );
-
-    let grace = KEY_PACKAGE_REPLACEMENT_GRACE_SECS;
-    assert!(!device.sweep(restaged_at + grace - 1).await);
-    assert_eq!(device.bundles().await, 3);
-    assert!(!device.sweep(restaged_at + grace).await);
-    assert_eq!(
-        device.bundles().await,
-        2,
-        "the re-staged package's grace ran from its re-staging, unextended"
-    );
-    assert!(!device.sweep(acked_at + grace - 1).await);
-    assert_eq!(
-        device.bundles().await,
-        2,
-        "the superseded package is still held one second short of the grace"
-    );
-    assert!(!device.sweep(acked_at + grace).await);
-    assert_eq!(
-        device.bundles().await,
-        1,
-        "only the acknowledged replacement's material is left"
-    );
-    let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(first.key_package.bytes()) else {
-        panic!("a freshly minted package has a readable lifetime");
-    };
-    assert!(
-        acked_at + grace < lifetime.not_after,
-        "and that happened long before the superseded package's `not_after`"
-    );
-    assert_eq!(
-        device.tracked().await.package,
-        replacement.key_package.bytes(),
-        "the current package is untouched by the grace"
+        device.join_on(&alice, &current).await.is_ok(),
+        "the key left is not the current package's"
     );
 }
 
-/// The grace never outlives the package: a superseded package whose
-/// `not_after` comes first goes at its `not_after`.
-#[tokio::test]
+/// No relay acknowledges the replacement: no grace has begun, and a package
+/// relays may still serve is kept past the 24 hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_whose_replacement_no_relay_took_is_kept_past_the_grace() {
+    let device = Device::new();
+    let first = device.publish().await;
+    device.relay.refuse(|_| true);
+    let due = device.refresh_due().await;
+    device.tick_at(due).await;
+    assert_eq!(device.bundles(), 2, "premise: a replacement was made");
+
+    device.hold_at(due + 2 * GRACE).await;
+
+    assert_eq!(device.bundles(), 2);
+    let alice = CircleMember::new();
+    assert!(
+        device.join_on(&alice, &first).await.is_ok(),
+        "the package relays still serve no longer opens a Welcome"
+    );
+}
+
+/// The grace never outlives the package: one whose `not_after` comes first
+/// goes at its `not_after`.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_superseded_package_goes_at_its_not_after_when_that_ends_the_grace_first() {
     let device = Device::new();
-    let template = device.stage(None).await;
-    let slot = template.d_tag.clone();
-    let now = now_secs();
-    let (_, not_after) = device.plant_current(
-        template.key_package.bytes(),
-        &slot,
-        Lifetime::init(now - 3_600, now + 3_600),
-    );
-    let replacement = device.stage(Some(&slot)).await;
-    assert_eq!(
-        device.bundles().await,
-        3,
-        "the re-staged template, the short-lived package and the replacement"
-    );
-    assert!(device
-        .session
-        .promote_key_package(&replacement.event.id, now)
-        .await
-        .expect("promote"));
-    assert_eq!(
-        device.bundles().await,
-        3,
-        "the short-lived package is retained"
-    );
-    assert!(not_after < now + KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
+    device.publish().await;
+    let due = device.refresh_due().await;
+    let not_after = due + 2 * HOUR;
+    device.plant(|state| state.current_not_after = Some(MdkTimestamp(not_after)));
+    device.replaced_at(due).await;
+    assert_eq!(device.bundles(), 2, "premise: retained");
 
-    assert!(!device.sweep(not_after - 1).await);
-    assert_eq!(device.bundles().await, 3);
-    assert!(
-        !device.sweep(not_after).await,
-        "a retained package is not the current one"
-    );
-    assert_eq!(
-        device.bundles().await,
-        2,
-        "the short-lived package went at its `not_after`, inside the grace"
-    );
-    assert_eq!(
-        device.tracked().await.package,
-        replacement.key_package.bytes()
-    );
+    device.hold_at(not_after - 1).await;
+    assert_eq!(device.bundles(), 2);
+    device.hold_at(not_after).await;
+    assert_eq!(device.bundles(), 1, "kept past the package's own lifetime");
 }
 
-/// "Local retention policy MUST NOT extend" the grace: a later promotion
-/// leaves an earlier superseded package's grace where it was.
-#[tokio::test]
+/// A later replacement leaves an earlier package's grace where it was.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_promotion_never_extends_a_retained_packages_grace() {
-    let device = Device::new();
-    let first = device.publish(None).await;
-    // The first package is superseded at the second acknowledgement, the
-    // second at the third.
-    let second_acked = now_secs();
-    let third_acked = second_acked + 1_000;
-    device
-        .publish_acked_at(Some(&first.d_tag), second_acked)
-        .await;
-    device
-        .publish_acked_at(Some(&first.d_tag), third_acked)
-        .await;
-    assert_eq!(
-        device.bundles().await,
-        3,
-        "two superseded packages retained"
-    );
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let (_, second, replaced) = retained_and_current(&device).await;
+    device.join_on(&alice, &second).await.expect("joins");
+    let again = replaced + 2 * HOUR;
+    device.replaced_at(again).await;
+    assert_eq!(device.bundles(), 3, "premise: two are retained");
 
-    let grace = KEY_PACKAGE_REPLACEMENT_GRACE_SECS;
-    assert!(!device.sweep(second_acked + grace - 1).await);
-    assert_eq!(device.bundles().await, 3);
-    assert!(!device.sweep(second_acked + grace).await);
-    assert_eq!(
-        device.bundles().await,
-        2,
-        "the first package's grace ran from its own replacement's \
-         acknowledgement, not the later one"
-    );
-    assert!(!device.sweep(third_acked + grace).await);
-    assert_eq!(device.bundles().await, 1);
-    assert!(
-        device.sweep(u64::MAX).await,
-        "control: the current package is the one left"
-    );
-    assert_eq!(device.bundles().await, 0);
+    device.hold_at(replaced + GRACE - 1).await;
+    assert_eq!(device.bundles(), 3);
+    device.hold_at(replaced + GRACE).await;
+    assert_eq!(device.bundles(), 2, "the first goes at its own end");
+    device.hold_at(again + GRACE - 1).await;
+    assert_eq!(device.bundles(), 2);
+    device.hold_at(again + GRACE).await;
+    assert_eq!(device.bundles(), 1, "and the second at its own");
 }
 
-/// A clock set back below a retained package's grace start ends the grace: a
-/// clock read earlier than the moment it began cannot be trusted to measure
-/// it, and holding the key on such a clock would extend it by the regression.
-#[tokio::test]
+/// A clock set back below the start of a grace ends it: read earlier than the
+/// moment it began, the clock cannot measure it, and would hold the key for
+/// as long as it was set back.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_clock_set_back_below_a_retained_packages_grace_start_ends_it() {
     let device = Device::new();
-    let acked_at = now_secs() + 3_600;
-    let first = device.publish(None).await;
-    device.publish_acked_at(Some(&first.d_tag), acked_at).await;
-    assert_eq!(device.bundles().await, 2);
+    let (retained, _, replaced) = retained_and_current(&device).await;
+    device.hold_at(replaced).await;
+    assert_eq!(device.bundles(), 2, "at its start the grace runs");
 
-    assert!(!device.sweep(acked_at).await);
-    assert_eq!(device.bundles().await, 2, "kept at the grace start itself");
-    assert!(!device.sweep(acked_at - 1).await);
-    assert_eq!(
-        device.bundles().await,
-        1,
-        "a clock reading earlier than the acknowledgement ends the grace"
+    device.hold_at(replaced - 1).await;
+
+    assert_eq!(device.bundles(), 1);
+    let alice = CircleMember::new();
+    assert!(
+        needs_a_new_invitation(&device.join_on(&alice, &retained).await),
+        "the key deleted is not the replaced package's"
     );
 }
 
-/// A Welcome built on the superseded package joins within the grace, and the
-/// package it consumed has nothing left to wait for: the next sweep deletes it
-/// and its consumption record, which named it.
-#[tokio::test]
-async fn a_welcome_built_on_the_superseded_package_joins_within_the_grace_and_the_next_sweep_deletes_it(
+/// A Welcome built on the replaced package joins within its grace. Having
+/// been used ends the grace no sooner: another Welcome may be on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_built_on_the_superseded_package_joins_within_the_grace_and_its_key_goes_at_its_end(
 ) {
-    let alice = Device::new();
-    let bob = Device::new();
-    let superseded = bob.publish(None).await;
-    let acked_at = now_secs();
-    let current = bob
-        .publish_acked_at(Some(&superseded.d_tag), acked_at)
-        .await;
-    assert_eq!(bob.bundles().await, 2);
-
-    let config = LocationGroupConfig::new("WithinGrace")
-        .with_relay(RELAY)
-        .with_admin(alice.keys.public_key().to_hex());
-    let created = alice
-        .session
-        .create_group(
-            vec![SessionManager::key_package_from_event(&superseded.event).expect("parse")],
-            config,
-        )
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let (retained, _, replaced) = retained_and_current(&device).await;
+    device.clock.to(replaced + GRACE - 1);
+    device
+        .join_on(&alice, &retained)
         .await
-        .expect("create");
-    let joined = bob
-        .session
-        .accept_welcome(&helpers::first_welcome_event(&created.effects))
-        .await
-        .expect("accept");
-    assert!(
-        matches!(joined, WelcomeAcceptance::Ingested(_)),
-        "a Welcome to the superseded package opens within the grace"
-    );
-    assert_eq!(bob.groups().await, 1, "and joined");
-    assert!(
-        !bob.tracked().await.replacement_owed,
-        "the current package was not the one consumed"
-    );
+        .expect("a Welcome within the grace joins");
+    assert_eq!(device.groups(), 1);
 
-    assert!(!bob.sweep(acked_at).await, "the current package stays");
-    assert_eq!(
-        bob.bundles().await,
-        1,
-        "the consumed superseded package went at the next sweep"
-    );
-    assert!(
-        bob.last_consumed().is_none(),
-        "with the record that named it"
-    );
-    assert_eq!(bob.tracked().await.package, current.key_package.bytes());
+    device.hold_at(replaced + GRACE - 1).await;
+    assert_eq!(device.bundles(), 2);
+    device.hold_at(replaced + GRACE).await;
+    assert_eq!(device.bundles(), 1, "the used key is deleted");
+    assert!(device.record().await.retained_private_material.is_empty());
 }
 
-/// After the grace, a Welcome built on the superseded package can no longer be
-/// opened: only a new invitation reaches this device.
-#[tokio::test]
+/// After the grace a Welcome built on the replaced package opens nothing:
+/// only a new invitation reaches this device.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_welcome_built_on_the_superseded_package_needs_a_new_invite_after_the_grace() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let superseded = bob.publish(None).await;
-    let config = LocationGroupConfig::new("AfterGrace")
-        .with_relay(RELAY)
-        .with_admin(alice.keys.public_key().to_hex());
-    let created = alice
-        .session
-        .create_group(
-            vec![SessionManager::key_package_from_event(&superseded.event).expect("parse")],
-            config,
-        )
-        .await
-        .expect("create");
-    let welcome = helpers::first_welcome_event(&created.effects);
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let (retained, current, replaced) = retained_and_current(&device).await;
+    let on_its_way = invitation(&alice, &retained, &device.relay).await;
 
-    let acked_at = now_secs();
-    bob.publish_acked_at(Some(&superseded.d_tag), acked_at)
-        .await;
-    bob.sweep(acked_at + KEY_PACKAGE_REPLACEMENT_GRACE_SECS)
-        .await;
-    assert_eq!(bob.bundles().await, 1);
-    assert!(matches!(
-        bob.session.accept_welcome(&welcome).await.expect("accept"),
-        WelcomeAcceptance::NeedsNewInvite
-    ));
-    assert_eq!(bob.groups().await, 0);
-}
+    device.hold_at(replaced + GRACE).await;
 
-/// A sweep that deletes a retained package leaves the consumption record of
-/// the current package alone: that replacement is still owed.
-#[tokio::test]
-async fn a_grace_sweep_keeps_the_current_packages_consumption_record() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let superseded = bob.publish(None).await;
-    let acked_at = now_secs();
-    let current = bob
-        .publish_acked_at(Some(&superseded.d_tag), acked_at)
-        .await;
-    let config = LocationGroupConfig::new("CurrentConsumed")
-        .with_relay(RELAY)
-        .with_admin(alice.keys.public_key().to_hex());
-    let created = alice
-        .session
-        .create_group(
-            vec![SessionManager::key_package_from_event(&current.event).expect("parse")],
-            config,
-        )
-        .await
-        .expect("create");
-    bob.session
-        .accept_welcome(&helpers::first_welcome_event(&created.effects))
-        .await
-        .expect("join");
-    assert!(bob.tracked().await.replacement_owed);
-
-    bob.sweep(acked_at + KEY_PACKAGE_REPLACEMENT_GRACE_SECS)
-        .await;
-    assert_eq!(
-        bob.bundles().await,
-        1,
-        "the superseded package's grace ended"
-    );
-    assert!(
-        bob.tracked().await.replacement_owed,
-        "the consumed current package still owes its replacement"
-    );
-}
-
-/// A retained package and the current one, both acknowledged, the second at
-/// the returned instant.
-async fn retained_and_current(device: &Device) -> (KpMaintenanceEvents, KpMaintenanceEvents, u64) {
-    let retained = device.publish(None).await;
-    let acked_at = now_secs();
-    let current = device
-        .publish_acked_at(Some(&retained.d_tag), acked_at)
-        .await;
-    (retained, current, acked_at)
-}
-
-/// MDK keeps one consumption record, which every join overwrites
-/// (T-KP-CONSUMED-SLOT): a retained package consumed before a join on the
-/// current package still goes at the next sweep, and the current package
-/// still owes its replacement.
-#[tokio::test]
-async fn a_retained_packages_consumption_survives_a_later_join_on_the_current_package() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let (retained, current, acked_at) = retained_and_current(&bob).await;
-    bob.join_on(&alice, &retained).await;
-    bob.join_on(&alice, &current).await;
-    assert!(bob.tracked().await.replacement_owed);
-
-    assert!(!bob.sweep(acked_at).await);
-    assert_eq!(
-        bob.bundles().await,
-        1,
-        "the consumed retained package went at the next sweep, in its grace"
-    );
-    assert_eq!(bob.tracked().await.package, current.key_package.bytes());
-    assert!(
-        bob.tracked().await.replacement_owed,
-        "and the current package still owes its replacement"
-    );
-}
-
-/// The same two joins, then a kill before the next sweep: nothing is lost.
-#[tokio::test]
-async fn a_retained_packages_consumption_survives_a_later_join_and_a_restart() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let (retained, current, acked_at) = retained_and_current(&bob).await;
-    bob.join_on(&alice, &retained).await;
-    bob.join_on(&alice, &current).await;
-
-    let bob = bob.reopen();
-    bob.sweep(acked_at).await;
-    assert_eq!(bob.bundles().await, 1, "the consumed retained package went");
-    assert!(bob.tracked().await.replacement_owed);
-}
-
-/// The other order: a join on a retained package leaves the record of the
-/// current package's consumption standing, across a restart.
-#[tokio::test]
-async fn a_join_on_a_retained_package_keeps_the_current_packages_consumption() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let (retained, current, acked_at) = retained_and_current(&bob).await;
-    bob.join_on(&alice, &current).await;
-    bob.join_on(&alice, &retained).await;
-    assert!(
-        bob.tracked().await.replacement_owed,
-        "the consumed current package still owes its replacement"
-    );
-
-    let bob = bob.reopen();
-    assert!(bob.tracked().await.replacement_owed);
-    bob.sweep(acked_at).await;
-    assert_eq!(bob.bundles().await, 1, "the consumed retained package went");
-    assert!(bob.tracked().await.replacement_owed);
-}
-
-/// A consumed retained package stays until the next sweep, so a second
-/// invitation built on it still opens until then.
-#[tokio::test]
-async fn a_second_invitation_on_a_consumed_retained_package_opens_until_the_next_sweep() {
-    let alice = Device::new();
-    let carol = Device::new();
-    let bob = Device::new();
-    let (retained, _, acked_at) = retained_and_current(&bob).await;
-    bob.join_on(&alice, &retained).await;
-    bob.join_on(&carol, &retained).await;
-    assert_eq!(bob.groups().await, 2);
-
-    bob.sweep(acked_at).await;
-    assert_eq!(bob.bundles().await, 1, "and goes at the sweep");
-    assert!(bob.last_consumed().is_none());
-}
-
-/// A kill between MDK's join and Haven's move of its record leaves the record
-/// naming the retained package; the next join moves it onto the package
-/// before overwriting it.
-#[tokio::test]
-async fn a_consumption_a_kill_left_in_the_record_is_kept_through_the_next_join() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let (retained, current, acked_at) = retained_and_current(&bob).await;
-    bob.join_on(&alice, &retained).await;
-    let store = bob.store();
-    let records = store
-        .maintenance_storage()
-        .expect("the store keeps maintenance records");
-    let mut state = records
-        .key_package_lifecycle()
-        .expect("read the record")
-        .expect("a slot is tracked");
-    let [kept] = state.retained_private_material.as_mut_slice() else {
-        panic!("one package is retained");
-    };
-    kept.replaced_at = MdkTimestamp(acked_at);
-    state.last_consumed_key_package_ref = Some(kept.key_package_ref.clone());
-    records
-        .put_key_package_lifecycle(&state)
-        .expect("plant the record as MDK's join left it");
-    drop(store);
-
-    let bob = bob.reopen();
-    bob.join_on(&alice, &current).await;
-    bob.sweep(acked_at).await;
-    assert_eq!(bob.bundles().await, 1, "the consumed retained package went");
-    assert!(bob.tracked().await.replacement_owed);
-}
-
-/// V16, as predicted from source: MDK's own delete validates the lifetime
-/// first and so refuses the one package the `not_after` bound exists to
-/// delete (`cgka-engine/src/key_package.rs:412-435,516-525`). Haven's sweep
-/// deletes it all the same, and keeps the slot.
-#[tokio::test]
-async fn an_expired_key_package_bundle_is_still_deleted() {
-    let device = Device::new();
-    let template = device.stage(None).await;
-    let slot = template.d_tag.clone();
-    let (expired, not_after) = device.plant_expired_current(template.key_package.bytes(), &slot);
-    assert_eq!(
-        device.bundles().await,
-        2,
-        "the staged template and the expired package"
-    );
-
-    let through_mdk = device
-        .session
-        .delete_key_package(
-            &KeyPackage::new(expired.bytes.clone()).with_protocol_profile(ProtocolProfile::Current),
-        )
-        .await;
-    assert!(through_mdk.is_err(), "MDK refuses an expired package");
-    assert_eq!(device.bundles().await, 2, "and leaves its bundle in place");
-
-    assert!(
-        !device
-            .session
-            .sweep_expired_key_packages(not_after - 1)
-            .await
-            .expect("sweep"),
-        "the bound does not fire before `not_after`"
-    );
-    assert_eq!(device.bundles().await, 2);
-
-    assert!(
-        device
-            .session
-            .sweep_expired_key_packages(not_after)
-            .await
-            .expect("sweep"),
-        "at `not_after` the current package's material is deleted"
-    );
-    assert_eq!(device.bundles().await, 1, "only the expired bundle went");
-    let tracked = device.tracked().await;
-    assert!(tracked.package.is_empty() && tracked.published.is_none());
-    assert_eq!(tracked.slot, slot, "the slot survives for the replacement");
-    assert!(!tracked.adopted, "it is still this device's own slot");
-
-    assert!(
-        !device
-            .session
-            .sweep_expired_key_packages(now_secs())
-            .await
-            .expect("sweep again"),
-        "the sweep does not repeat"
-    );
-}
-
-/// The `not_after` bound deletes nothing it should not. A package inside its
-/// lifetime — even past its rotation point — is kept until the exact second
-/// of `not_after`, and a record with no lifetime to read (nothing tracked, or
-/// bytes that do not parse) is never swept.
-#[tokio::test]
-async fn the_expiry_sweep_spares_everything_short_of_not_after() {
-    let device = Device::new();
-    assert!(!device.sweep(u64::MAX).await, "nothing is tracked");
-
-    let published = device.publish(None).await;
-    let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(published.key_package.bytes()) else {
-        panic!("a freshly minted package has a readable lifetime");
-    };
-    for live in [lifetime.rotate_at(), lifetime.not_after - 1] {
-        assert!(!device.sweep(live).await, "a live package is kept");
-    }
-    assert_eq!(device.bundles().await, 1);
-    assert_eq!(
-        device.tracked().await.package,
-        published.key_package.bytes()
-    );
-
-    assert!(
-        device.sweep(lifetime.not_after).await,
-        "the bound is inclusive"
-    );
-    assert_eq!(device.bundles().await, 0);
-
-    let unreadable = b"not a key package";
+    assert!(needs_a_new_invitation(&device.accept(&on_its_way).await));
+    assert_eq!(device.groups(), 0);
     device
-        .session
-        .track_key_package_for_test(&published.d_tag, unreadable, None, now_secs())
+        .join_on(&alice, &current)
         .await
-        .expect("plant bytes that do not parse");
-    assert!(
-        !device.sweep(u64::MAX).await,
-        "an unreadable package has no bound"
-    );
-    assert_eq!(device.tracked().await.package, unreadable);
+        .expect("a new invitation joins");
 }
 
-/// V2-11: MDK's promotion validates every package it retires and aborts on an
-/// expired one (`cgka-engine/src/maintenance.rs:99-135`), which would leave a
-/// device that came back after `not_after` unable ever to promote its
-/// replacement.
-#[tokio::test]
-async fn an_acked_replacement_is_promoted_even_when_a_retired_bundle_has_expired() {
-    let device = Device::new();
-    let template = device.stage(None).await;
-    let slot = template.d_tag.clone();
-    device.plant_expired_current(template.key_package.bytes(), &slot);
+// ── What a Welcome used up ───────────────────────────────────────────────────
 
-    let replacement = device.stage(Some(&slot)).await;
-    assert_eq!(
-        device.bundles().await,
-        3,
-        "the template, the expired package and the replacement"
-    );
-    assert!(device
-        .session
-        .promote_key_package(&replacement.event.id, now_secs())
-        .await
-        .expect("the promotion must not abort on the expired package"));
-
-    assert_eq!(
-        device.bundles().await,
-        2,
-        "the expired package is gone; the re-staged template keeps its grace"
-    );
-    assert_eq!(
-        device.tracked().await.package,
-        replacement.key_package.bytes()
-    );
-    device
-        .sweep(replacement.event.created_at.as_secs() + KEY_PACKAGE_REPLACEMENT_GRACE_SECS)
-        .await;
-    assert_eq!(
-        device.bundles().await,
-        1,
-        "and the template goes at its end"
-    );
-}
-
-/// `foundation/key-packages.md:86-87`: after a Welcome consumed the published
-/// package a replacement is owed, and its acknowledgement deletes the consumed
-/// package's material.
-#[tokio::test]
+/// Once a Welcome used the published package up, a replacement is published
+/// in its slot, and the used one's key goes 24 hours after that.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_welcome_that_consumed_our_package_owes_a_replacement() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let published = bob.publish(None).await;
-    assert!(!bob.tracked().await.replacement_owed);
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let published = device.publish().await;
+    assert!(!device.owes_a_replacement().await);
+    device.join_on(&alice, &published).await.expect("joins");
+    assert!(device.owes_a_replacement().await);
 
-    let config = LocationGroupConfig::new("Consumed")
-        .with_relay(RELAY)
-        .with_admin(alice.keys.public_key().to_hex());
-    let created = alice
-        .session
-        .create_group(
-            vec![SessionManager::key_package_from_event(&published.event).expect("parse")],
-            config,
-        )
-        .await
-        .expect("create");
-    let welcome = helpers::first_welcome_event(&created.effects);
-    bob.session.accept_welcome(&welcome).await.expect("join");
+    let at = device.now() + REPLACES_A_CONSUMED_ONE;
+    let replacement = device.replaced_at(at).await;
 
-    let consumed = bob.tracked().await;
     assert!(
-        consumed.replacement_owed && consumed.consumed_but_held,
-        "the join consumed the tracked package, whose key is still held"
+        kp_event_d_tag(&replacement) == kp_event_d_tag(&published),
+        "the replacement is in another slot"
     );
-    let replacement = bob.publish(Some(&published.d_tag)).await;
-    let tracked = bob.tracked().await;
-    assert!(!tracked.replacement_owed);
-    assert_eq!(tracked.package, replacement.key_package.bytes());
-    assert_eq!(bob.bundles().await, 1, "the consumed package's key is gone");
+    assert!(!device.owes_a_replacement().await);
+    device.hold_at(at + GRACE - 1).await;
+    assert_eq!(device.bundles(), 2);
+    device.hold_at(at + GRACE).await;
+    assert_eq!(device.bundles(), 1, "the used key is deleted");
 }
 
 /// A relay may hold a package whose acknowledgement never arrived, and an
-/// inviter may use it. When the acknowledgement does arrive, the package is
-/// current and already consumed: the replacement is still owed.
-#[tokio::test]
+/// inviter may use it. When it is acknowledged at last it is current and
+/// already used up: its replacement is still owed, and made.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_package_consumed_before_its_acknowledgement_still_owes_a_replacement() {
-    let alice = Device::new();
-    let bob = Device::new();
-    let staged = bob.stage(None).await;
-
-    let config = LocationGroupConfig::new("ConsumedEarly")
-        .with_relay(RELAY)
-        .with_admin(alice.keys.public_key().to_hex());
-    let created = alice
-        .session
-        .create_group(
-            vec![SessionManager::key_package_from_event(&staged.event).expect("parse")],
-            config,
-        )
-        .await
-        .expect("create");
-    bob.session
-        .accept_welcome(&helpers::first_welcome_event(&created.effects))
-        .await
-        .expect("join");
-
-    assert!(bob
-        .session
-        .promote_key_package(&staged.event.id, now_secs())
-        .await
-        .expect("promote"));
-    assert!(bob.tracked().await.replacement_owed);
-}
-
-/// A heal re-advertises a package only while this device can still open a
-/// Welcome to it. One whose private bundle is gone, and one that is not a
-/// Current-profile package at all, are replaced instead — even though every
-/// relay already serves the tracked event.
-#[tokio::test]
-async fn heal_rotates_when_cached_kp_is_legacy_or_not_owned() {
-    let device = Device::new();
-    let published = device.publish(None).await;
-    let served = RelayKpSnapshot {
-        responders: vec![RelayKpPerRelay {
-            relay_url: RELAY.to_owned(),
-            canonical: vec![RelayKpEntry {
-                d_tag: published.d_tag.clone(),
-                event_id: published.event.id.to_hex(),
-                created_at: published.event.created_at.as_secs(),
-                pre_migration: false,
-            }],
-        }],
-    };
-    let decide = |tracked: &TrackedKeyPackage, package: &[u8]| {
-        decide_kp_maintenance(
-            &served,
-            Some(TrackedKpSlot {
-                d_tag: &tracked.slot,
-                event_id: &published.event.id.to_hex(),
-                created_at: published.event.created_at.as_secs(),
-                adopted: tracked.adopted,
-                replacement_owed: tracked.replacement_owed,
-            }),
-            read_kp_lifetime(package),
-            now_secs(),
-        )
-    };
-
-    let tracked = device.tracked().await;
-    assert_eq!(
-        decide(&tracked, &tracked.package),
-        KpMaintenanceDecision::NoOp,
-        "control: an owned, current package every relay serves is left alone"
-    );
-
-    device
-        .session
-        .delete_key_package(&published.key_package)
-        .await
-        .expect("lose the private bundle");
-    let tracked = device.tracked().await;
-    assert!(
-        tracked.replacement_owed && !tracked.consumed_but_held,
-        "the bundle is no longer held, which no held invitation can wait for"
-    );
-    assert_eq!(
-        decide(&tracked, &tracked.package),
-        KpMaintenanceDecision::Replace {
-            existing_d: published.d_tag.clone(),
-            targets: vec![RELAY.to_owned()],
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let sent: Arc<Mutex<Option<Event>>> = Arc::default();
+    device.relay.on_publish({
+        let sent = Arc::clone(&sent);
+        move |event| {
+            *sent.lock().expect("the event") = Some(event.clone());
+            Verdict::HangUp
         }
-    );
+    });
+    let at = device.now();
+    device.tick_at(at).await;
+    let early = sent
+        .lock()
+        .expect("the event")
+        .take()
+        .expect("premise: sent and never acknowledged");
+    device.join_on(&alice, &early).await.expect("joins");
 
-    let healthy = TrackedKeyPackage {
-        replacement_owed: false,
-        ..tracked
+    device.relay.on_publish(|_| Verdict::Keep);
+    device.tick_at(at + HOUR).await;
+    device.tick_at(at + 2 * HOUR).await;
+
+    let published = device.published();
+    assert!(
+        published.len() == 2 && published[0].id == early.id,
+        "the used package, acknowledged, and its replacement"
+    );
+    assert!(!device.owes_a_replacement().await);
+}
+
+/// The end of a replaced package's grace leaves the record that the current
+/// one was used up alone: that replacement is still owed, and made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grace_sweep_keeps_the_current_packages_consumption_record() {
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let (_, current, replaced) = retained_and_current(&device).await;
+    device.join_on(&alice, &current).await.expect("joins");
+    assert!(device.owes_a_replacement().await, "premise");
+
+    device.hold_at(replaced + GRACE).await;
+
+    assert_eq!(device.bundles(), 1, "premise: the grace ended");
+    assert!(device.owes_a_replacement().await);
+    device.replaced_at(replaced + GRACE + HOUR).await;
+}
+
+/// Joins on the replaced package and on the current one, `retained_first` or
+/// last, with a kill after them if `killed`: the current one's replacement is
+/// owed, the replaced one's use is on its record, its grace is what it was,
+/// and the owed replacement is made.
+async fn both_used(retained_first: bool, killed: bool) {
+    let (alice, mut device) = (CircleMember::new(), Device::new());
+    let (retained, current, replaced) = retained_and_current(&device).await;
+    let order = if retained_first {
+        [&retained, &current]
+    } else {
+        [&current, &retained]
     };
-    assert_eq!(
-        decide(&healthy, &pre_migration(&device.keys)),
-        KpMaintenanceDecision::Rotate {
-            existing_d: published.d_tag.clone(),
-            targets: vec![RELAY.to_owned()],
-            lifetime_unreadable: true,
-        },
-        "a pre-migration package is never re-advertised"
+    for package in order {
+        device.join_on(&alice, package).await.expect("joins");
+    }
+    if killed {
+        device = device.reopen();
+    }
+
+    assert!(device.owes_a_replacement().await);
+    let kept = device.record().await.retained_private_material;
+    assert!(kept.len() == 1 && kept[0].consumed && kept[0].replaced_at.0 == replaced);
+    device.hold_at(replaced + GRACE - 1).await;
+    assert_eq!(device.bundles(), 2);
+    device.hold_at(replaced + GRACE).await;
+    assert_eq!(device.bundles(), 1, "the replaced package's key is deleted");
+    assert!(device.owes_a_replacement().await);
+    device.replaced_at(replaced + GRACE + HOUR).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retained_packages_consumption_survives_a_later_join_on_the_current_package() {
+    both_used(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retained_packages_consumption_survives_a_later_join_and_a_restart() {
+    both_used(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_on_a_retained_package_keeps_the_current_packages_consumption() {
+    both_used(false, true).await;
+}
+
+/// A replaced package a Welcome already used opens a second invitation built
+/// on it until its grace ends, and none after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_invitation_on_a_consumed_retained_package_opens_until_the_grace_ends() {
+    let (alice, carol, device) = (CircleMember::new(), CircleMember::new(), Device::new());
+    let (retained, _, replaced) = retained_and_current(&device).await;
+    let third = invitation(&carol, &retained, &device.relay).await;
+    device.join_on(&alice, &retained).await.expect("joins");
+    device.hold_at(replaced + GRACE - 1).await;
+    device
+        .join_on(&carol, &retained)
+        .await
+        .expect("the second joins too");
+    assert_eq!(device.groups(), 2);
+
+    device.hold_at(replaced + GRACE).await;
+
+    assert!(needs_a_new_invitation(&device.accept(&third).await));
+    assert_eq!(device.groups(), 2);
+}
+
+/// A record that names the replaced package as the last one used — as a store
+/// written before each package carried its own mark has it — keeps that
+/// through the next join, which moves it onto the package it names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consumption_a_kill_left_in_the_record_is_kept_through_the_next_join() {
+    let (alice, device) = (CircleMember::new(), Device::new());
+    let (_, current, _) = retained_and_current(&device).await;
+    device.plant(|state| {
+        let kept = &state.retained_private_material[0];
+        assert!(!kept.consumed, "premise: its own mark is not set");
+        state.last_consumed_key_package_ref = Some(kept.key_package_ref.clone());
+    });
+
+    let device = device.reopen();
+    device.join_on(&alice, &current).await.expect("joins");
+
+    assert!(device.owes_a_replacement().await);
+    assert!(
+        device.record().await.retained_private_material[0].consumed,
+        "the next join overwrote what the record said of the replaced package"
     );
 }
 
-/// The record names a slot, two events and a package: none of them renders.
-#[tokio::test]
-async fn tracked_key_package_debug_redacts_the_slot_and_both_events() {
+// ── The end of a package's own lifetime ──────────────────────────────────────
+
+/// A current package whose own lifetime is over, as its bytes say it and not
+/// only its record, is deleted like any other; the slot stays this device's,
+/// and the next tick fills it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_key_package_bundle_is_still_deleted() {
     let device = Device::new();
-    let published = device.publish(None).await;
-    let staged = device.stage(Some(&published.d_tag)).await;
-    let tracked = device.tracked().await;
+    let template = device.publish().await;
+    let not_after = device.plant_expired_current(&template);
+    assert!(not_after <= device.now(), "premise: it has expired");
+    assert_eq!(
+        device.bundles(),
+        2,
+        "the first package, and the expired one"
+    );
+
+    device.hold_at(device.now()).await;
+
+    assert_eq!(device.bundles(), 1, "only the expired one went");
+    let record = device.record().await;
+    assert!(record.current_key_package.is_none());
+    let at = device.now() + HOUR;
+    device.tick_at(at).await;
+    let published = device.published();
+    assert!(
+        published.len() == 2 && kp_event_d_tag(&published[1]) == kp_event_d_tag(&template),
+        "the slot does not survive for the replacement"
+    );
+}
+
+/// The `not_after` bound deletes nothing it should not: a package is kept to
+/// the last second of its lifetime, past its refresh included, and goes at
+/// `not_after` itself. A device with nothing tracked has nothing to delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_expiry_sweep_spares_everything_short_of_not_after() {
+    let device = Device::new();
+    let start = device.now();
+    device.hold_at(start).await;
+    assert_eq!(device.bundles(), 0);
+
+    let published = device.publish().await;
+    let package = key_package_from_event(&published).expect("a package");
+    let not_after = key_package_metadata(&package)
+        .unwrap_or_else(|_| panic!("the package is read"))
+        .not_after;
+    for live in [device.refresh_due().await, not_after - 1] {
+        device.hold_at(live).await;
+        assert_eq!(device.bundles(), 1, "a live package is kept");
+        assert!(
+            device.record().await.current_key_package.as_ref() == Some(&package),
+            "another package is current"
+        );
+    }
+
+    device.hold_at(not_after).await;
+    assert_eq!(device.bundles(), 0, "the bound is inclusive");
+    assert!(device.record().await.current_key_package.is_none());
+}
+
+/// An acknowledged replacement becomes current although the package it
+/// replaces has expired by its own bytes: an expired one holds no replacement
+/// up, and its key goes at its bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acked_replacement_is_promoted_even_when_a_retired_bundle_has_expired() {
+    let device = Device::new();
+    let template = device.publish().await;
+    device.plant_expired_current(&template);
+    let due = device.refresh_due().await;
+    let not_after = due + 2 * HOUR;
+    device.plant(|state| state.current_not_after = Some(MdkTimestamp(not_after)));
+
+    let replacement = device.replaced_at(due).await;
+
+    assert!(
+        device.record().await.current_key_package.as_ref()
+            == Some(&key_package_from_event(&replacement).expect("a package")),
+        "the acknowledged replacement is not current"
+    );
+    let held = device.bundles();
+    device.hold_at(not_after).await;
+    assert_eq!(device.bundles(), held - 1, "the expired one's key stays");
+}
+
+// ── What is never advertised, shown or readable ──────────────────────────────
+
+/// A heal re-advertises a package only while it is the one to invite with.
+/// Its own relay fell back to an older publication, which is what a heal is
+/// for: a package a Welcome used up, and one no inviter accepts any more, are
+/// replaced instead of sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_or_outdated_package_is_replaced_and_never_healed() {
+    for used in [true, false] {
+        let (alice, device) = (CircleMember::new(), Device::new());
+        let (first, current, replaced) = retained_and_current(&device).await;
+        device
+            .relay
+            .answer(|_| true, vec![Frame::Event(first), Frame::Eose]);
+        if used {
+            device.join_on(&alice, &current).await.expect("joins");
+        } else {
+            let outdated = pre_migration(&device.keys);
+            device.plant(|state| {
+                state.current_key_package = Some(KeyPackage::new(outdated));
+            });
+        }
+
+        device.tick_at(replaced + HOUR).await;
+
+        let sent = device.published();
+        assert_eq!(sent.len(), 3, "used: {used}");
+        assert!(
+            sent[2].id != current.id && sent[2].content != current.content,
+            "a package nobody can be invited with was sent again, used: {used}"
+        );
+    }
+}
+
+/// The record names a slot, its events, its relays and its packages: none of
+/// them renders.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_package_state_debug_redacts_the_slot_the_events_and_the_relays() {
+    let device = Device::new();
+    let (retained, current, _) = retained_and_current(&device).await;
+    let state = device
+        .circle
+        .host()
+        .key_package_state()
+        .await
+        .expect("the record is read");
+    assert!(
+        state
+            .current
+            .as_ref()
+            .is_some_and(|held| held.0 == current.id),
+        "premise: the state names the current event"
+    );
+    let slot = kp_event_d_tag(&current).expect("a slot");
     haven_core::assert_debug_redacted!(
-        &tracked,
-        "TrackedKeyPackage",
+        &state,
+        "KeyPackageState",
         &[
-            published.d_tag.as_str(),
-            &published.event.id.to_hex(),
-            &staged.event.id.to_hex(),
+            slot.as_str(),
+            &retained.id.to_hex(),
+            &current.id.to_hex(),
             &device.keys.public_key().to_hex(),
-            &hex::encode(published.key_package.bytes()),
+            device.relay.url(),
+            &current.content,
         ]
     );
 }
 
 /// The record — slot, signed event, package — sits in the MLS database, and
 /// none of it is readable in the file or its sidecars.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_tracked_key_package_is_encrypted_at_rest() {
     let device = Device::new();
-    let published = device.publish(None).await;
-    let tracked = device.tracked().await;
-    assert_eq!(
-        tracked.slot, published.d_tag,
-        "anti-vacuity: the record really holds what is scanned for"
+    let published = device.publish().await;
+    let slot = kp_event_d_tag(&published).expect("a slot");
+    let record = device.record().await;
+    assert!(
+        record.stable_slot_id == slot && record.authored_signed_event.is_some(),
+        "premise: the record holds what is scanned for"
     );
+    let package = key_package_from_event(&published).expect("a package");
     let needles: [Vec<u8>; 4] = [
-        published.d_tag.clone().into_bytes(),
-        published.event.id.to_hex().into_bytes(),
-        published.event.sig.to_string().into_bytes(),
-        published.key_package.bytes().to_vec(),
+        slot.into_bytes(),
+        published.id.to_hex().into_bytes(),
+        published.sig.to_string().into_bytes(),
+        package.bytes().to_vec(),
     ];
 
-    let Device { session, dir, .. } = device;
+    let Device {
+        circle, dir, relay, ..
+    } = device;
     let db = StorageConfig::new(dir.path()).database_path();
     let scan = |phase: &str| {
         let mut scanned = false;
@@ -1133,6 +989,7 @@ async fn the_tracked_key_package_is_encrypted_at_rest() {
         assert!(scanned, "the scan must have read the database ({phase})");
     };
     scan("session open");
-    drop(session);
+    drop(circle);
     scan("session closed");
+    drop(relay);
 }
