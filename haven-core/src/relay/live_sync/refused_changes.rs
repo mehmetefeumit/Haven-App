@@ -1850,18 +1850,24 @@ async fn a_live_drive_says_when_a_relay_takes_the_change_it_owed() {
         assert!(device.changes() != before, "premise: it was offered");
         assert_eq!(heard(), said);
     }
-    // A relay whose answer was late is offered the change again, for a day at
-    // most, and its acknowledgement is one more to tell.
-    loop {
-        device.time.pass(Duration::from_hours(2));
+    // A relay whose answer was late is offered the change again, and its
+    // acknowledgement is one more to tell. MDK offers a confirmed change for a
+    // day (`TRANSPORT_FANOUT_RETENTION_SECS`, private to it).
+    let turn = Duration::from_hours(2);
+    let turns = Duration::from_hours(24).as_secs() / turn.as_secs() + 1;
+    let mut offered = true;
+    for _ in 0..turns {
+        device.time.pass(turn);
         let before = device.changes();
         device.processor.drive_due().await;
+        offered = device.changes() != before;
         let told = heard();
-        if device.changes() == before {
+        if !offered {
             assert!(told.is_empty(), "told again with nothing owed");
             break;
         }
     }
+    assert!(!offered, "a change was still offered after its day");
 }
 
 /// An acknowledgement ends the wait whatever length it had: the next refusal
