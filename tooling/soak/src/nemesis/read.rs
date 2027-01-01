@@ -295,11 +295,22 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
         if sender.entry_pass_ended(left()).await?
             && sender.unread_input_taken_in(group, left()).await?
         {
-            if let LocationSeal::Sealed {
-                event: Some(event), ..
-            } = world.send_fix(device, group, location).await?.seal
+            let before: Vec<EventId> = refused(world, device)
+                .iter()
+                .map(|event| event.id)
+                .collect();
+            if let LocationSeal::Sealed { event, .. } =
+                world.send_fix(device, group, location).await?.seal
             {
-                return Ok(Some(*event));
+                return event
+                    .map(|event| *event)
+                    .or_else(|| {
+                        refused(world, device)
+                            .into_iter()
+                            .find(|event| !before.contains(&event.id))
+                    })
+                    .map(Some)
+                    .ok_or(RigError::Core(Step::Publish));
             }
         }
         if left().is_zero() {
@@ -307,6 +318,19 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
         }
         ticker.tick().await;
     }
+}
+
+/// What the location relays refused of `device`: MDK drops the record of a
+/// location every relay refused, and the event with it.
+fn refused<T: TimelineSink, L: LogDrain>(
+    world: &ScenarioWorld<T, L>,
+    device: DeviceTag,
+) -> Vec<Event> {
+    world
+        .relays()
+        .iter()
+        .flat_map(|plane| plane.ledger().oversized_from(device))
+        .collect()
 }
 
 /// Whether `ledger` shows `fault` met on `reader`'s own endpoint: a `CLOSED`

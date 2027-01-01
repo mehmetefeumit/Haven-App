@@ -694,7 +694,11 @@ pub(crate) async fn await_connected<R: RelayPlane, T: TimelineSink, L: LogDrain>
 }
 
 /// Waits, bounded, for `condition` to hold, and answers whether it did.
-pub(crate) async fn await_condition<F, Fut>(bound: Duration, condition: F) -> Result<bool, RigError>
+///
+/// # Errors
+///
+/// As `condition`.
+pub async fn await_condition<F, Fut>(bound: Duration, condition: F) -> Result<bool, RigError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, RigError>>,
@@ -713,7 +717,11 @@ where
 /// that does not pays exactly the declared window. `HAVEN_TEST_WAIT_SCALE`
 /// never reaches here — stretching "nothing happened for N seconds" would
 /// weaken the claim rather than the schedule.
-pub(crate) async fn stayed_absent<F, Fut>(window: Duration, condition: F) -> Result<bool, RigError>
+///
+/// # Errors
+///
+/// As `condition`.
+pub async fn stayed_absent<F, Fut>(window: Duration, condition: F) -> Result<bool, RigError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, RigError>>,
@@ -1137,17 +1145,12 @@ mod tests {
     /// A circle over the world's FIRST TWO devices only.
     ///
     /// Every circle a world builds holds every device, so this is the only
-    /// shape in which "add somebody" is a thing that can happen at all. It is
-    /// deliberately outside `world.circles()` — nothing world-wide grades it —
-    /// which is exactly the disposition `build_extra_circle` documents.
+    /// shape in which "add somebody" is a thing that can happen at all.
     async fn circle_without_the_third_device(world: &MembershipWorld) -> SimCircle {
-        build_circle(
-            CircleTag::new(9),
-            &world.devices()[..2],
-            &world.relay_urls(),
-        )
-        .await
-        .expect("a two-member circle is created")
+        world
+            .build_extra_circle_among(2)
+            .await
+            .expect("a two-member circle is created")
     }
 
     /// `device`'s own view of who is in `circle`.
@@ -1388,6 +1391,8 @@ mod tests {
                     .apply_for(faulted, Fault::Heal)
                     .await
                     .expect("the plane heals");
+                // A relay whose dial failed is left alone for a re-dial wait.
+                world.step_clocks(bounds::pool_reconnect());
             }
         }
 

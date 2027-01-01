@@ -796,6 +796,7 @@ async fn forward_from_client(
                     ledger.note_published(endpoint, event.id, event.kind.as_u16());
                     ledger.note_carried(device, &event);
                     if oversize(&event, faults) {
+                        ledger.note_oversized(device, &event);
                         // Refused on the way OUT, so the relay never sees it:
                         // a plane that both stored the event and told the
                         // client it was too large would let an arm pass on the

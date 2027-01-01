@@ -454,8 +454,7 @@ fn every_original_arm_is_registered_or_named_unported_and_keeps_its_profiles() {
                 .is_some_and(|labels| labels.iter().any(|label| label == arm));
             assert!(
                 runs == (registered.contains(&(scenario, arm)) && profiles.contains(&name)),
-                "{scenario}/{arm} moved in or out of {}",
-                name.as_str()
+                "{scenario}/{arm} runs in a profile it did not, or not in one it did"
             );
         }
     }

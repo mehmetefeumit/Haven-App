@@ -448,7 +448,7 @@ pub(crate) fn step_clocks(devices: &[SimDevice], by: Duration) {
 }
 
 /// Has `joiner` make the one post-join self-update MDK owes it for `group`,
-/// through the product's own foreground drive, and every other device take it
+/// through the product's own maintenance pass, and every other device take it
 /// in. MDK's windows — a grace after the end of stored events, a quiet, a
 /// jitter — are served by stepping the clocks of every device together, by
 /// what the joiner's own schedule says is left. A live plane the joiner runs
@@ -490,7 +490,7 @@ async fn make_post_join(
     // of the circle, and the joiner has just joined at its current epoch.
     manager.host().mark_caught_up(group);
     for _ in 0..POST_JOIN_DRIVES {
-        drive(joiner).await?;
+        maintain(joiner).await?;
         if joiner.epoch(group)? > joined_at {
             break;
         }
@@ -543,6 +543,21 @@ async fn make_post_join(
         }
     }
     Ok(())
+}
+
+/// One maintenance pass as the live plane and the catch-up sweep make it in
+/// front of the user: the pass that starts a caught-up joiner's grace, and
+/// makes the self-update once its waits are over.
+async fn maintain(device: &SimDevice) -> Result<(), RigError> {
+    let manager = device.manager()?;
+    let mut drive = manager
+        .host()
+        .drive()
+        .await
+        .map_err(|_| RigError::Core(Step::PostJoin))?;
+    let ran = drive.run_maintenance(manager.receive_state()).await;
+    drop(drive);
+    ran.map(|_| ()).map_err(|_| RigError::Core(Step::PostJoin))
 }
 
 /// One drive as the app in front makes it, for a step that only asks what the

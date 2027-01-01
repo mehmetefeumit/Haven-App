@@ -1713,6 +1713,64 @@ mod tests {
         drop(dir);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_that_did_not_meet_its_fault_turns_the_walk_unusable_and_one_that_did_does_not()
+    {
+        // The same send into the same fault, which stands for it in one walk
+        // and is healed on its own tick, before the send, in the other: what
+        // tells them apart is the send's own proof, never that it was made.
+        let shape = WorldShape {
+            members: 2,
+            circles: 1,
+            relays: 1,
+            account_relays: 1,
+            profile_relays: 0,
+        };
+        for (heal_at, wanted) in [(2, Rc::Clean), (1, Rc::Unusable)] {
+            let ops = vec![
+                ScheduledOp {
+                    tick: 1,
+                    op: Op::Fault {
+                        relay: RelayTag::new(0),
+                        fault: Fault::SwallowOk,
+                    },
+                    heal_at: Some(heal_at),
+                },
+                ScheduledOp {
+                    tick: 1,
+                    op: Op::Send {
+                        device: crate::rig::DeviceTag::new(1),
+                        circle: crate::rig::CircleTag::new(0),
+                    },
+                    heal_at: None,
+                },
+                ScheduledOp {
+                    tick: 3,
+                    op: Op::Probe,
+                    heal_at: None,
+                },
+            ];
+            let dir = tempfile::TempDir::new().expect("an artifact directory");
+            let mut walked = bare_run(
+                SoakLogs::acquire(lease_bound())
+                    .await
+                    .expect("the capture lease"),
+                dir.path().to_path_buf(),
+                None,
+            );
+            walked
+                .nemesis_phase(&shape, Schedule::new(ops), &Timeline::in_memory())
+                .await
+                .expect("the walk returns");
+            assert!(
+                walked.verdicts.invariant() == wanted,
+                "a send is counted by what it met, or the walk proves nothing about it"
+            );
+            drop(walked);
+            drop(dir);
+        }
+    }
+
     #[test]
     fn a_run_id_names_the_two_things_that_reproduce_a_run() {
         let id = run_id(ProfileName::Pr, 42);

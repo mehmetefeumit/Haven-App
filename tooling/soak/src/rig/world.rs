@@ -2059,31 +2059,32 @@ mod tests {
         let group = world.circles()[0].mls_group_id().clone();
 
         world.tick(5).await.expect("tick 5");
-        let mut widened = world.relay_urls();
         // A port nothing listens on: the double gives a device no alias
-        // endpoint, so the address is dialled as written.
-        widened.push("ws://127.0.0.1:1".to_owned());
+        // endpoint, so the address is dialled as written. The move itself is
+        // acknowledged by the relay the circle leaves.
+        let nowhere = ["ws://127.0.0.1:1".to_owned()];
         let changed = world
             .change(
                 alice,
                 Change::Relays {
                     group: &group,
-                    relays: &widened,
+                    relays: &nowhere,
                 },
             )
             .await
             .expect("the device makes the change");
+        // Its commit is read where a plane recorded it, and the double records
+        // nothing: the scenario library's own tests hold that half.
         assert!(
-            changed.verdict == PublishVerdict::Confirmed && changed.commit.is_some(),
-            "an acknowledged relay update is confirmed, and its commit is read off its record"
+            changed.verdict == PublishVerdict::Confirmed,
+            "an acknowledged relay update is confirmed"
         );
 
-        // Handing the admin bit to the admin is already so: nothing is sent,
-        // so there is no acknowledgement to measure and the record carries no
-        // witness.
+        // The circle's one relay now answers nobody, so there is no
+        // acknowledgement to measure and the record carries no witness.
         world.tick(7).await.expect("tick 7");
         let admin = world.device(alice).expect("alice").keys.public_key();
-        let repeated = world
+        let unheard = world
             .change(
                 alice,
                 Change::AdminHandoff {
@@ -2094,9 +2095,9 @@ mod tests {
             .await
             .expect("the device answers the second change");
         assert!(
-            repeated.verdict == PublishVerdict::AlreadySo && repeated.commit.is_none(),
-            "a change the circle already holds sends no commit ({})",
-            repeated.verdict.label()
+            unheard.verdict == PublishVerdict::Unresolved,
+            "a change no relay acknowledged is left open ({})",
+            unheard.verdict.label()
         );
 
         let published: Vec<(u64, Option<u64>)> = world

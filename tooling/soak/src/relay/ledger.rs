@@ -363,6 +363,10 @@ struct Inner {
     /// Every distinct kind-445 handshake and gift wrap the client sent, with
     /// the endpoint it came through, first arrival first.
     carried: Vec<(Option<DeviceTag>, Event)>,
+    /// Every event the plane refused for its size, whole, with the endpoint
+    /// it came through: MDK keeps no record of a location every relay refused,
+    /// so what was refused is read where it was refused.
+    oversized: Vec<(Option<DeviceTag>, Event)>,
     /// Events this plane forged onto a subscription, in injection order.
     injected: Vec<EventId>,
     /// `REQ`s the client sent, per subscription. Counted where they ARRIVE,
@@ -562,6 +566,19 @@ impl Ledger {
     #[must_use]
     pub fn published_ids(&self) -> Vec<EventId> {
         self.with(|inner| inner.published.keys().copied().collect())
+    }
+
+    /// Every event refused for its size at `device`'s endpoints, in order.
+    #[must_use]
+    pub fn oversized_from(&self, device: DeviceTag) -> Vec<Event> {
+        self.with(|inner| {
+            inner
+                .oversized
+                .iter()
+                .filter(|(from, _)| *from == Some(device))
+                .map(|(_, event)| event.clone())
+                .collect()
+        })
     }
 
     /// Every distinct kind-445 handshake and gift wrap `device`'s OWN
@@ -919,6 +936,11 @@ impl Ledger {
         });
     }
 
+    /// Keeps `event`, which `device`'s endpoint refused for its size.
+    pub(crate) fn note_oversized(&self, device: Option<DeviceTag>, event: &Event) {
+        self.with(|inner| inner.oversized.push((device, event.clone())));
+    }
+
     /// Keeps `event`, published through `device`'s endpoint, when it is a
     /// kind-445 handshake or a gift wrap.
     pub(crate) fn note_carried(&self, device: Option<DeviceTag>, event: &Event) {
@@ -1031,6 +1053,7 @@ impl fmt::Debug for Ledger {
                 .field("dropped", &sim_magnitude(inner.dropped.len()))
                 .field("published", &sim_magnitude(inner.published.len()))
                 .field("carried", &sim_magnitude(inner.carried.len()))
+                .field("oversized", &sim_magnitude(inner.oversized.len()))
                 .field("injected", &sim_magnitude(inner.injected.len()))
                 .field("reqs", &sim_magnitude(inner.reqs.len()))
                 .field("closed", &sim_magnitude(inner.closed.len()))
@@ -1377,6 +1400,7 @@ mod tests {
         ledger.note_carried(Some(sender), &application);
         ledger.note_carried(Some(sender), &wrap);
         ledger.note_carried(None, &an_injected_event());
+        ledger.note_oversized(Some(sender), &application);
 
         let kept: Vec<EventId> = ledger
             .carried_from(sender)
@@ -1389,7 +1413,7 @@ mod tests {
             "a re-send is kept once, and an application message is not kept"
         );
         assert!(
-            ledger.carried_from(other).is_empty(),
+            ledger.carried_from(other).is_empty() && ledger.oversized_from(other).is_empty(),
             "another device's endpoint carried nothing"
         );
     }

@@ -233,8 +233,7 @@ pub enum Forgery {
         group_id: [u8; 32],
     },
     /// A kind-445 whose envelope is well formed and whose content no decoder
-    /// accepts, so the pre-engine parse succeeds and the ENGINE judges it (MDK
-    /// v0.10.4: `Ignored { InvalidEncoding }`, a terminal verdict).
+    /// accepts, so the pre-engine parse succeeds and the ENGINE judges it.
     Unprocessable {
         /// The circle's public routing id.
         group_id: [u8; 32],
