@@ -26,19 +26,23 @@ use haven_core::relay::runtime_transport::{DriveMode, SendsLatch};
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
 use haven_core::relay::DeviceClockComplaint;
 use helpers::drive::{
-    eviction_due_in, leave_of, make_a_departure_due, records_of, roster, staged, MINUTE_MS,
+    epoch, eviction_due_in, leave_of, make_a_departure_due, records_of, roster, staged, MINUTE_MS,
 };
 use helpers::stranded::split;
 use helpers::{setup_circle, CircleMember};
 
-/// What a relay answers an event dated too far from its own clock.
-const RELAY_TEXT: &str = "invalid: event creation date is too far off from the current time";
+/// What a relay answers an event dated too far from its own clock, either way.
+const TOO_FAR_OFF: &str = "invalid: event creation date is too far off from the current time";
 
-/// A relay that refuses every event as one whose timestamp is wrong, and how
-/// many locations it was offered: of a circle's events only they expire.
-fn a_relay_that_blames_the_clock() -> (ScriptedRelay, Arc<AtomicUsize>) {
+/// What a relay answers an event dated ahead of its own clock: about this
+/// device's clock however old the event is.
+const AHEAD: &str = "invalid: event creation date is in the future";
+
+/// A relay that refuses every event with `text`, and how many locations it was
+/// offered: of a circle's events only they expire.
+fn a_relay_that_blames_the_clock(text: &'static str) -> (ScriptedRelay, Arc<AtomicUsize>) {
     assert!(
-        haven_core::relay::classify_relay_rejection(RELAY_TEXT).is_some(),
+        haven_core::relay::classify_relay_rejection(text).is_some(),
         "premise: the relay's text is one Haven's clock classifier knows",
     );
     let relay = ScriptedRelay::start();
@@ -48,7 +52,7 @@ fn a_relay_that_blames_the_clock() -> (ScriptedRelay, Arc<AtomicUsize>) {
         if event.tags.expiration().is_some() {
             offered.fetch_add(1, Ordering::SeqCst);
         }
-        Verdict::Refuse(RELAY_TEXT.to_string())
+        Verdict::Refuse(text.to_string())
     });
     (relay, locations)
 }
@@ -75,7 +79,7 @@ async fn locate(member: &CircleMember, group: &GroupId) -> SealOutcome {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_skewed_clock_still_raises_the_device_clock_verdict_through_the_location_send_when_commits_are_rejected(
 ) {
-    let (relay, locations) = a_relay_that_blames_the_clock();
+    let (relay, locations) = a_relay_that_blames_the_clock(TOO_FAR_OFF);
     let fx = setup_circle(3, &[relay.url()]).await;
     let (admin, others, group) = split(fx);
     let admins = || {
@@ -121,6 +125,50 @@ async fn a_skewed_clock_still_raises_the_device_clock_verdict_through_the_locati
     );
 }
 
+/// With the device's clock wrong, a removal the user asked for is refused by
+/// its relay, and its outcome names the clock: that is how the user learns why
+/// it did not go through. A refusal for the timestamp does not undo it (Security
+/// Rule 13.3), so the commit stays pending, the circle stays at its epoch, and
+/// no location is sealed until a relay answers for the removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_refused_under_a_skewed_clock_names_the_clock_and_stays_pending() {
+    let (relay, locations) = a_relay_that_blames_the_clock(TOO_FAR_OFF);
+    let fx = setup_circle(3, &[relay.url()]).await;
+    let (admin, others, group) = split(fx);
+    let removed = others[0].pubkey_hex();
+    let before = epoch(&admin, &group);
+
+    let removal = admin
+        .circle
+        .remove_members_driven(&group, std::slice::from_ref(&removed))
+        .await
+        .expect("the removal is accepted");
+    assert!(relay.offers() > 0, "premise: the removal reached the relay");
+    assert_eq!(
+        removal.clock_rejected,
+        Some(DeviceClockComplaint::Unspecified),
+        "the refused removal does not name the clock: the user is never told why it did \
+         not go through",
+    );
+    assert!(
+        removal.status == EvolutionStatus::Unresolved && staged(&admin, &group).await.is_some(),
+        "a refusal for the timestamp settled the removal",
+    );
+    // Not the roster: the engine lists a pending commit's as if it had merged.
+    assert_eq!(
+        epoch(&admin, &group),
+        before,
+        "the circle moved past a removal no relay took",
+    );
+
+    let sent = locate(&admin, &group).await;
+    assert!(
+        matches!(sent.seal, LocationSeal::Deferred(SendHeld::AwaitingRelays))
+            && locations.load(Ordering::SeqCst) == 0,
+        "a location was sealed, or left the device, beside a removal no relay took",
+    );
+}
+
 /// The corner `D-Q17` asked about, measured: a member has left and the
 /// device owes the circle their removal, with its clock wrong.
 ///
@@ -130,12 +178,16 @@ async fn a_skewed_clock_still_raises_the_device_clock_verdict_through_the_locati
 /// could read. So no location is offered to a relay — inside the wait the
 /// refusal earned, and after it, when the removal is made again and refused
 /// again. While every relay refuses the removal, the circle sends nothing
-/// (tracker T-OQA, T-CLOCK-SKEW); only the send that had the removal refused
-/// names the clock.
+/// (tracker T-OQA, T-CLOCK-SKEW); each send that has the removal refused
+/// names the clock, and one inside the wait, which asks no relay, names none.
+///
+/// The relay's text is [`AHEAD`]: MDK dates the removal by the system's clock,
+/// behind the one the test steps, and any other complaint about an event that
+/// reads so old is not taken for one about this device's clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_that_owes_a_removal_under_a_skewed_clock_seals_nothing_while_every_relay_refuses_it(
 ) {
-    let (relay, locations) = a_relay_that_blames_the_clock();
+    let (relay, locations) = a_relay_that_blames_the_clock(AHEAD);
     let fx = setup_circle(3, &[relay.url()]).await;
     let leave = leave_of(&fx, 1).await;
     let (admin, others, group) = split(fx);
@@ -168,8 +220,11 @@ async fn a_circle_that_owes_a_removal_under_a_skewed_clock_seals_nothing_while_e
     };
 
     // The first send makes the removal; the relay refuses it; it is undone.
-    let named = removal_refused().await;
-    assert_eq!(named, Some(DeviceClockComplaint::Unspecified));
+    assert_eq!(
+        removal_refused().await,
+        Some(DeviceClockComplaint::Ahead),
+        "the send that had the removal refused does not name the clock",
+    );
     assert!(
         still_owed().await,
         "after the refusal the removal is not undone and owed, or a location left the device",
@@ -184,6 +239,10 @@ async fn a_circle_that_owes_a_removal_under_a_skewed_clock_seals_nothing_while_e
         held(&inside) && relay.offers() == offered && still_owed().await,
         "inside the wait a refused removal earned, a location was sealed, or a relay asked",
     );
+    assert_eq!(
+        inside.clock_rejected, None,
+        "a send that asked no relay names the clock",
+    );
 
     // After it, the removal is made again; the relay refuses it for the
     // clock, it is undone, and still nothing is sealed.
@@ -193,9 +252,11 @@ async fn a_circle_that_owes_a_removal_under_a_skewed_clock_seals_nothing_while_e
         Some(0),
         "premise: the removal is due again",
     );
-    // Whether this one names the clock is not asked: MDK dates it by the
-    // system's clock, behind the one the test stepped.
-    let _ = removal_refused().await;
+    assert_eq!(
+        removal_refused().await,
+        Some(DeviceClockComplaint::Ahead),
+        "the send that had the removal refused again does not name the clock",
+    );
     assert!(
         still_owed().await,
         "a location left the device beside a removal every relay refuses",
