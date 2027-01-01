@@ -407,6 +407,10 @@ struct Inner {
     withheld_eose: usize,
     /// NIP-77 frames, per endpoint and kind.
     neg: HashMap<(Option<DeviceTag>, NegFrame), usize>,
+    /// Whether every endpoint keeps the relay's `NEG-MSG`s from the client, so
+    /// a session stands open until the client ends it.
+    #[cfg(test)]
+    neg_unanswered: bool,
     /// Reads a plane under `AuthGatedReads` refused, per endpoint: the gate's
     /// firing, which arming it is not.
     gated_refusals: HashMap<Option<DeviceTag>, usize>,
@@ -798,6 +802,18 @@ impl Ledger {
 
     pub(crate) fn note_neg(&self, device: Option<DeviceTag>, frame: NegFrame) {
         self.with(|inner| *inner.neg.entry((device, frame)).or_default() += 1);
+    }
+
+    /// Keeps every `NEG-MSG` the plane's relay sends from now on from the
+    /// client, on every endpoint, those still to be provisioned included.
+    #[cfg(test)]
+    pub(crate) fn leave_negentropy_unanswered(&self) {
+        self.with(|inner| inner.neg_unanswered = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn negentropy_unanswered(&self) -> bool {
+        self.with(|inner| inner.neg_unanswered)
     }
 
     pub(crate) fn note_ok(

@@ -1118,8 +1118,8 @@ pub(crate) fn deliveries_for(device: &SimDevice, circle: CircleTag) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_member, grade_round, hand_off_admin, registry, remove_member, round, Absence, Arm,
-        PublishVerdict, Scenario, SendFault, SimCircle, WithheldAcks, MINIMAL_SHAPE,
+        add_member, await_condition, grade_round, hand_off_admin, registry, remove_member, round,
+        Absence, Arm, PublishVerdict, Scenario, SendFault, SimCircle, WithheldAcks, MINIMAL_SHAPE,
         NO_GATING_ROWS, WITNESS_BOUND,
     };
     use crate::nemesis::types::{ByteCap, Fault, Schedule};
@@ -1130,7 +1130,7 @@ mod tests {
     use crate::profiles::{ProfileName, ProfileSpec};
     use crate::rc::Rc;
 
-    use crate::relay::{EndpointId, NegFrame};
+    use crate::relay::{EndpointId, NegFrame, SimRelay};
     use crate::rig::circle::{take_in, PAST_THE_WINDOW};
     use crate::rig::doubles::{RecordingTimeline, StubDrain};
     use crate::rig::{DeviceTag, RelayPlane, Roster, SimWorld};
@@ -1144,23 +1144,32 @@ mod tests {
     type MembershipWorld = super::ScenarioWorld<RecordingTimeline, StubDrain>;
 
     async fn membership_world() -> MembershipWorld {
-        world_of(1).await
+        world_after(|_| {}).await
     }
 
-    async fn world_of(circles: usize) -> MembershipWorld {
+    /// A world whose location relay answers no NIP-77 session, so each stands
+    /// open until the product gives it up or is cut.
+    async fn world_with_sessions_left_open() -> MembershipWorld {
+        world_after(|plane| plane.ledger().leave_negentropy_unanswered()).await
+    }
+
+    /// A world whose location relay met `arm` before any device dialled it.
+    async fn world_after(arm: fn(&SimRelay)) -> MembershipWorld {
         let shape = WorldShape {
             members: 3,
-            circles,
+            circles: 1,
             relays: 1,
             account_relays: 1,
             profile_relays: 0,
         };
+        let planes = crate::relay::planes_for(&shape)
+            .await
+            .expect("the relay planes start");
+        arm(&planes.location[0]);
         SimWorld::build(
             &shape,
             Schedule::new(Vec::new()),
-            crate::relay::planes_for(&shape)
-                .await
-                .expect("the relay planes start"),
+            planes,
             RecordingTimeline::default(),
             StubDrain::default(),
         )
@@ -1379,23 +1388,92 @@ mod tests {
         .expect("the peer comes to the epoch");
     }
 
-    /// A rig that stops an engine as soon as it runs cuts no NIP-77 pass: a
-    /// cut one ends in a `CLOSE` the relay-plane judge has no row for.
+    /// The `CLOSE`s `device` sent `plane` for an id it never asked that plane
+    /// for.
+    fn stray_closes(plane: &SimRelay, device: DeviceTag) -> usize {
+        let frames: Vec<(String, String)> = plane
+            .ledger()
+            .plane_record()
+            .frames
+            .iter()
+            .filter(|frame| frame.endpoint.device() == Some(device))
+            .filter_map(|frame| {
+                let frame: serde_json::Value = serde_json::from_str(&frame.text).ok()?;
+                Some((
+                    frame.get(0)?.as_str()?.to_owned(),
+                    frame.get(1)?.as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        frames
+            .iter()
+            .filter(|(verb, id)| {
+                verb == "CLOSE"
+                    && !frames
+                        .iter()
+                        .any(|(other, asked)| other == "REQ" && asked == id)
+            })
+            .count()
+    }
+
+    /// Closing the app in mid-pass is ordinary use: the SDK closes a session
+    /// that failed or was cut with a `CLOSE` for an id no `REQ` opened, and the
+    /// planes stay contained.
+    ///
+    /// A pause and a stop also close the pool the session ran on, which may
+    /// take that `CLOSE` with it; a device left running always writes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_engine_stopped_at_once_has_ended_its_entry_pass() {
-        let mut world = world_of(2).await;
-        for tag in [0, 1, 2].map(DeviceTag::new) {
-            let device = world.device_mut(tag).expect("a device");
-            device.stop_engine().await.expect("the engine stops");
+    async fn an_engine_paused_or_stopped_in_mid_pass_leaves_the_planes_contained() {
+        let mut world = world_with_sessions_left_open().await;
+        let [running, stopped, paused] = [0, 1, 2].map(DeviceTag::new);
+        let sessions = |world: &MembershipWorld, device, frame| {
+            world.relays()[0].ledger().neg(Some(device), frame)
+        };
+        let bound = bounds::round_trip(Recovery::Undisturbed);
+        for device in [paused, stopped] {
+            assert!(
+                await_condition(bound, || async {
+                    Ok(sessions(&world, device, NegFrame::Open) > 0)
+                })
+                .await
+                .expect("the ledger reads"),
+                "premise: the entry's pass opened a session"
+            );
+            let engine = world.device_mut(device).expect("a device");
+            if device == paused {
+                engine.pause_engine().await.expect("the engine pauses");
+            } else {
+                engine.stop_engine().await.expect("the engine stops");
+            }
         }
-        assert_eq!(
-            world.relays()[0].ledger().neg_total(NegFrame::Open),
-            6,
-            "one session for each device's two circles, every one of them begun"
+        assert!(
+            await_condition(bound, || async {
+                Ok(sessions(&world, running, NegFrame::Close) > 0
+                    && stray_closes(&world.relays()[0], running) > 0)
+            })
+            .await
+            .expect("the ledger reads"),
+            "premise: a session that failed was closed for an id no REQ opened"
         );
+        assert!(
+            crate::oracle::planes::plane_containment(&world).expect("the frames are judged")
+                == Verdict::Holds,
+            "a cut session was graded as a crossing"
+        );
+    }
+
+    /// A device whose replay is taken in has run the pass its entry was owed:
+    /// what the pass fetches holds every seal until it is ingested.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replay_is_taken_in_only_once_the_entry_pass_has_ended() {
+        let world = world_with_sessions_left_open().await;
+        let device = world.device(DeviceTag::new(2)).expect("a device");
+        assert!(device.take_in_replay().await.expect("an engine runs"));
+        let engine = device.engine().expect("an engine runs");
         assert_eq!(
-            crate::oracle::planes::plane_containment(&world).expect("the frames are judged"),
-            Verdict::Holds
+            engine.processor().for_test().negentropy_steps(),
+            (1, 1),
+            "one pass begun, and ended"
         );
     }
 

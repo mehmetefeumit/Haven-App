@@ -1042,6 +1042,8 @@ async fn deliver(
                     ledger.note_notice(text.into_owned());
                     return true;
                 }
+                #[cfg(test)]
+                RelayMessage::NegMsg { .. } if ledger.negentropy_unanswered() => return true,
                 RelayMessage::NegMsg { .. } | RelayMessage::NegErr { .. } => {
                     if !write(to_client, frame.bytes()).await {
                         return false;
