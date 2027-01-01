@@ -324,11 +324,14 @@ impl Member {
                 .drive_foreground(self.wall.now_ms())
                 .await
                 .expect("the drive runs");
-            if !drive::group_messages(&relay).is_empty() {
+            if self.epoch(group) > before {
                 break;
             }
         }
-        let [commit] = <[Event; 1]>::try_from(drive::group_messages(&relay))
+        // One whose `OK` was not read in time is sent again, the same bytes.
+        let mut sent = drive::group_messages(&relay);
+        sent.dedup_by_key(|event| event.id);
+        let [commit] = <[Event; 1]>::try_from(sent)
             .unwrap_or_else(|_| panic!("other than one commit was sent"));
         assert!(
             self.epoch(group) == before + 1 && drive::staged(member, group).await.is_none(),
