@@ -1066,12 +1066,40 @@ once confirmed. The hold ends when nobody it named is listed, or at that
 acknowledgement, and the names are deleted with it. Any applied commit that
 adds a member it names is the circle's own choice, and that member is not asked
 for again. A withdrawn change of any other kind is made again by MDK; one MDK
-gives up on is told.
+gives up on is told. A removal this device asks for again by itself and cannot
+record is held and told in the same way, and one whose end the store cannot say
+stays kept and holds the circle. While a hold cannot be written it is owed in
+memory and holds the circle all the same. Where this device cannot read whom an
+unmade removal named, the circle is held until it can: in memory while the
+session lasts, and after a restart because the removal is also recorded as not
+made and stays kept until its hold is written or nobody it names is listed. A
+removal that was made carries no such record, so nobody invited again after it
+is held for.
+
+Residuals. An owed hold is lost if the session ends before it is written,
+unless the removal's own call had not been settled yet, the removal is still
+kept and recorded as not made, or MDK kept its record of the change. While a
+hold is owed, and after a restart that finds only the kept removal, the sharing
+card shows that the circle is paused for a removal not made, but the note with
+its answers appears only once a later call has written the hold. The hold for a
+removal whose names could not be read does not outlive the session if recording
+it as not made, a write to the same store, failed too: the member then keeps
+receiving locations until they are removed, though the note that the removal,
+or a change, was not made stands if it could be written. It can also end early
+if, while the names stay unreadable, a queued removal is both confirmed and
+dropped, or a dropped one is re-adopted and dropped again. If a dropped removal
+is re-adopted while neither its names can be read nor that record be taken
+away, a member invited again afterwards is held for until the user answers. No
+relay or peer can cause the failed read or write.
 
 Proof: `a_removal_refused_again_keeps_its_circle_held`,
 `removing_again_ends_the_hold_once_whom_it_named_is_gone` (`relay/fanout.rs`);
 `a_withdrawn_removal_mdk_queued_again_is_taken_back_held_and_told`,
-`no_location_is_sealed_while_a_removal_set_aside_names_a_listed_member`
+`no_location_is_sealed_while_a_removal_set_aside_names_a_listed_member`,
+`a_removal_not_made_holds_while_whom_it_named_cannot_be_read`,
+`a_dropped_removal_not_made_holds_after_a_restart`,
+`a_refused_removal_not_made_holds_after_a_restart`,
+`a_made_removal_holds_nobody_invited_again_after_a_restart`
 (`nostr/mls/changes.rs`);
 `a_withdrawal_brings_back_every_target_and_spends_the_asks_of_those_it_cannot_key`,
 `a_target_any_applied_commit_adds_is_never_asked_for_again`
