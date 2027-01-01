@@ -80,7 +80,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
     let circle_tag = world.circles().first().ok_or(RigError::ShapeMismatch)?.tag;
     let group = world.circle(circle_tag)?.mls_group_id().clone();
 
-    let row = stage_stuck_row(world, sender, stuck, circle_tag, &group).await?;
+    let (row, sealed_at) = stage_stuck_row(world, sender, stuck, circle_tag, &group).await?;
 
     let mut canaries = 0_usize;
 
@@ -102,7 +102,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
 
     // 3. A sweep BELOW the horizon must decline the row. Without this the age
     //    rule could be deleted and the arm would stay green.
-    let now = world.device(stuck)?.policy_now(WallNow::now())?;
+    let now = world.device(stuck)?.policy_now(sealed_at)?;
     let early = world
         .device(stuck)?
         .manager()?
@@ -119,7 +119,7 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
     let horizon = i64::try_from(bounds::unresolvable_input_max_age().as_secs())
         .map_err(|_| RigError::Clock(crate::clock::ClockError::BeforeEpoch))?;
     world.device_mut(stuck)?.step_policy_offset(horizon + 1);
-    let aged = world.device(stuck)?.policy_now(WallNow::now())?;
+    let aged = world.device(stuck)?.policy_now(sealed_at)?;
     let swept = world
         .device(stuck)?
         .manager()?
@@ -162,7 +162,8 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
 }
 
 /// Puts one unresolvable row into `stuck`'s store and returns the id a
-/// receiver keeps it under.
+/// receiver keeps it under, with the row's own stamp: what its age is counted
+/// from, so neither sweep depends on how long the arm took to reach it.
 ///
 /// The row is a REAL record `sender` really stored, at an epoch `stuck` will
 /// never reach, copied in as `stuck`'s own ingest would have written it. A hand-built row would
@@ -174,7 +175,7 @@ async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
     stuck: DeviceTag,
     circle_tag: crate::rig::CircleTag,
     group: &GroupId,
-) -> Result<[u8; 32], RigError> {
+) -> Result<([u8; 32], WallNow), RigError> {
     // The gated device stops receiving first, so the commit below leaves it a
     // genuine epoch behind rather than one it would immediately catch up on.
     world.device_mut(stuck)?.go_offline().await?;
@@ -198,9 +199,14 @@ async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
     let sealed = world
         .send_fix(sender, group, &LocationMessage::new(1.0, 2.0))
         .await?;
-    if !matches!(sealed.seal, LocationSeal::Sealed { event: Some(_), .. }) {
+    let LocationSeal::Sealed {
+        event: Some(event), ..
+    } = sealed.seal
+    else {
         return Err(RigError::Core(Step::Publish));
-    }
+    };
+    let sealed_at = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| RigError::Clock(crate::clock::ClockError::BeforeEpoch))?;
     let source = world
         .device(sender)?
         .manager()?
@@ -214,7 +220,7 @@ async fn stage_stuck_row<T: TimelineSink, L: LogDrain>(
         .stage_stored_input_for_test(&source, MessageState::Retryable, 0)
         .await
         .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
-    Ok(source.received_id())
+    Ok((source.received_id(), WallNow::from_secs(sealed_at)))
 }
 
 /// The first two devices: the one that commits and the one that gets stuck.
