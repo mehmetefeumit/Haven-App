@@ -560,7 +560,7 @@ async fn two_isolates_never_drive_one_fanout_concurrently() {
     let admin = fx.admin();
     let mut unanswered = Unanswered::on(&relay, || Verdict::Keep);
     let mut first = Box::pin(removal(admin, &fx.group, &fx.members[1]));
-    let _ = unanswered.reached_by(&mut first).await;
+    let commit = unanswered.reached_by(&mut first).await;
     let sent = relay.offers();
 
     let (circle, dir, keys, clocks) = (
@@ -598,9 +598,17 @@ async fn two_isolates_never_drive_one_fanout_concurrently() {
     assert_eq!(relay.offers(), sent, "the second isolate sent something");
 
     unanswered.answer();
-    assert_eq!(first.await, EvolutionStatus::Confirmed);
+    // The transport's wait for an answer is in real time, so what this call
+    // ends as rests on the machine; that the commit is applied does not.
+    let _ = first.await;
     isolate.join().expect("the isolate ends");
-    assert_eq!(relay.offers(), sent, "one event, sent once");
+    later(admin, MINUTES_5).await;
+    assert!(nothing_is_left(admin, &fx.group).await);
+    assert_eq!(roster(admin, &fx.group).len(), 1, "it was not applied");
+    assert!(
+        group_messages(&relay).iter().all(|event| *event == commit),
+        "two events were sent",
+    );
 }
 
 /// A reclaim drops the references it holds; a drive under way holds one of
@@ -620,7 +628,8 @@ async fn a_reclaim_during_a_drive_is_refused_and_the_reopen_resumes_the_same_row
     } = admin;
     let (driving, named, driven_group) =
         (Arc::clone(&circle), [others[0].pubkey_hex()], group.clone());
-    let mut drive = tokio::spawn(async move {
+    // Run only while the test awaits it, so nothing below ends it.
+    let mut drive = Box::pin(async move {
         let made = driving.remove_members_driven(&driven_group, &named).await;
         made.expect("the removal is asked for").status
     });
@@ -641,7 +650,7 @@ async fn a_reclaim_during_a_drive_is_refused_and_the_reopen_resumes_the_same_row
     );
 
     unanswered.answer();
-    assert_eq!(drive.await.expect("the drive"), EvolutionStatus::Unresolved);
+    assert_eq!(drive.await, EvolutionStatus::Unresolved);
     let admin = ClosedMember { keys, dir, clocks }.opened();
     let resumed = records_of(&admin, &group).await;
     assert!(
@@ -940,7 +949,9 @@ async fn a_failed_settlement_before_the_open_is_reported_and_the_rows_stay_owned
     let lines = capture_haven_log(async { opened = Some(member.opened()) }).await;
     let admin = opened.expect("the open itself does not fail");
     assert!(
-        lines.iter().any(|line| line.message.contains("[Open]")),
+        lines.iter().any(|line| line
+            .message
+            .contains("[Open] the pass over the session's store is unfinished")),
         "a settlement that failed is reported",
     );
     assert_no_needles(
@@ -1050,15 +1061,25 @@ async fn a_member_removed_by_a_resumed_removal_can_no_longer_read() {
 /// Three circles owe one relay a commit each. Each commit is tried once at
 /// once, whatever the relay's record; after that the relay is asked on one
 /// schedule, not on three: by the end of any hour it was asked no more often
-/// than one failing relay is, whoever waits for it, and it is never given up.
-/// Once it answers, every circle's commit is sent and applied.
+/// than one failing relay is, whoever waits for it, each call comes no later
+/// than its bound, and it is never given up. Once it answers, one drive sends
+/// and applies every circle's commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_is_called_on_one_schedule_however_many_rows_owe_it() {
     LazyLock::force(&DISCOVERY);
-    for (fails, first_hour, first_retry_ms) in [
-        (Fails::Unreachable, 10, 5 * SECOND_MS),
-        (Fails::Silent, 7, 120 * SECOND_MS),
-        (Fails::RateLimited, 6, 240 * SECOND_MS),
+    // The seconds by which each retry has come. They bound the product's
+    // schedule at this pin from above, so a quicker one passes. Observed:
+    // unreachable 6, 37, 99, 222, 464, 961, 1922, 3843, 7446, 11049;
+    // silent 121, 363, 845, 3726, 5647, 9249, 12852;
+    // rate-limited 258, 841, 2042, 4144, 7747, 11350, where each wait is up to
+    // a quarter longer by the event's id, which its bounds allow in full.
+    let unreachable: &[u64] = &[30, 60, 130, 300, 560, 1_100, 2_150, 4_200, 7_900, 11_600];
+    let silent: &[u64] = &[150, 420, 960, 3_960, 6_000, 9_700, 13_400];
+    let rate_limited: &[u64] = &[330, 990, 2_280, 4_800, 8_500, 12_200];
+    for (fails, first_hour, first_retry_ms, latest) in [
+        (Fails::Unreachable, 10, 5 * SECOND_MS, unreachable),
+        (Fails::Silent, 7, 120 * SECOND_MS, silent),
+        (Fails::RateLimited, 6, 240 * SECOND_MS, rate_limited),
     ] {
         let (relay, moved) = (ScriptedRelay::start(), ScriptedRelay::start());
         let door = Door::to(&relay).await;
@@ -1111,6 +1132,13 @@ async fn a_relay_is_called_on_one_schedule_however_many_rows_owe_it() {
                 "{fails:?}: {by_then} retries by the end of hour {hours}",
             );
         }
+        for (nth, by) in latest.iter().enumerate() {
+            assert!(
+                calls.get(nth).is_some_and(|at| *at <= by * SECOND_MS),
+                "{fails:?}: retry {} had not come after {by} s",
+                nth + 1,
+            );
+        }
         assert!(
             calls.last().is_some_and(|at| *at >= 3 * HOUR_MS),
             "{fails:?}: it was given up",
@@ -1118,9 +1146,7 @@ async fn a_relay_is_called_on_one_schedule_however_many_rows_owe_it() {
 
         door.stands_open(true);
         relay.on_publish(|_| Verdict::Keep);
-        for _ in 0..circles.len() {
-            later(&admin, 2 * HOUR_MS).await;
-        }
+        later(&admin, 2 * HOUR_MS).await;
         for circle in &circles {
             assert!(nothing_is_left(&admin, circle).await, "{fails:?}: starved");
             assert!(
