@@ -4992,6 +4992,10 @@ pub mod tests {
             self.notes.take_dropped_removal(group, commit)
         }
 
+        fn removal_dropped(&self, group: &GroupId, commit: &MessageId) -> Option<bool> {
+            self.notes.removal_dropped(group, commit)
+        }
+
         fn keep_asked_change(
             &self,
             group: &GroupId,

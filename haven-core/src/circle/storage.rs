@@ -1179,8 +1179,11 @@ impl CircleStorage {
 
             -- A removal the user asked for that branch selection withdrew and
             -- that was dropped with its members held, by its commit's id:
-            -- what a later re-adoption of that commit takes back. Dropped
-            -- with the circle and when the re-adoption is told.
+            -- what a later re-adoption of that commit takes back; or one the
+            -- engine refused from its queue while whom it named could not be
+            -- read, by the queued change's id. While such a removal is still
+            -- in asked_changes, it was not made. Dropped with the circle and
+            -- when the re-adoption is told.
             CREATE TABLE IF NOT EXISTS dropped_removals (
                 mls_group_id BLOB NOT NULL,
                 commit_id BLOB NOT NULL,

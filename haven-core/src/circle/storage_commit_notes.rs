@@ -91,6 +91,21 @@ impl CircleStorage {
         )? > 0)
     }
 
+    fn read_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> Result<bool> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM dropped_removals WHERE mls_group_id = ?1 AND commit_id = ?2",
+                params![group_id.as_slice(), commit.as_slice()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     fn read_repair_mark(&self, group_id: &GroupId) -> Result<bool> {
         let conn = self
             .conn()
@@ -807,6 +822,12 @@ impl CommitNotes for CircleStorage {
             .ok()
     }
 
+    fn removal_dropped(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool> {
+        self.read_dropped_removal(group_id, commit)
+            .inspect_err(|e| log::warn!("a dropped removal was not read: {}", e.code()))
+            .ok()
+    }
+
     fn note(&self, group_id: &GroupId, note: ChangeNote) -> bool {
         self.add_change_note(group_id, note)
             .inspect_err(|e| log::warn!("a change's outcome was not recorded: {}", e.code()))
@@ -1467,6 +1488,28 @@ mod spine_tests {
             reopened.welcome_told(&circle, &MessageId::new(vec![9; 32])),
             Some(true)
         );
+    }
+
+    /// A removal recorded as not made reads so after a reopen, for its own
+    /// circle and id alone, until it is taken away; a store that cannot say
+    /// says nothing.
+    #[test]
+    fn a_removal_recorded_as_not_made_reads_so_until_it_is_taken_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (circle, other) = (GroupId::from_slice(&[7; 32]), GroupId::from_slice(&[8; 32]));
+        let (removal, another) = (MessageId::new(vec![1; 32]), MessageId::new(vec![2; 32]));
+        assert!(stored(&dir).keep_dropped_removal(&circle, &removal));
+
+        let storage = stored(&dir);
+        for _ in 0..2 {
+            assert_eq!(storage.removal_dropped(&circle, &removal), Some(true));
+        }
+        assert_eq!(storage.removal_dropped(&circle, &another), Some(false));
+        assert_eq!(storage.removal_dropped(&other, &removal), Some(false));
+        assert_eq!(storage.take_dropped_removal(&circle, &removal), Some(true));
+        assert_eq!(storage.removal_dropped(&circle, &removal), Some(false));
+        drop_table(&storage, "dropped_removals");
+        assert_eq!(storage.removal_dropped(&circle, &removal), None);
     }
 
     #[test]

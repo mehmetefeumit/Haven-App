@@ -804,6 +804,11 @@ impl CommitNotes for BalkyNotes {
             .flatten()
     }
 
+    fn removal_dropped(&self, group: &GroupId, commit: &MessageId) -> Option<bool> {
+        self.read(|kept| kept.removal_dropped(group, commit))
+            .flatten()
+    }
+
     fn keep_asked_change(&self, group: &GroupId, asked: &MessageId, removes: &[MemberId]) -> bool {
         self.write(|kept| kept.keep_asked_change(group, asked, removes))
             .unwrap_or(false)

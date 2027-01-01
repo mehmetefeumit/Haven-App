@@ -483,15 +483,19 @@ pub trait CommitNotes: Send + Sync {
     /// Whether a repair's mark stands; `None` when that cannot be read.
     fn repair_marked(&self, group_id: &GroupId) -> Option<bool>;
 
-    /// Records that the circle's removal by `commit`, withdrawn by branch
-    /// selection, was dropped with its members held: what a later
-    /// re-adoption of that commit takes back. Returns whether the write
-    /// landed.
+    /// Records that the circle's removal kept by `commit` was not made:
+    /// withdrawn by branch selection and dropped, which a later re-adoption
+    /// of that commit takes back, or refused from the queue while whom it
+    /// named could not be read. Returns whether the write landed.
     fn keep_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> bool;
 
     /// Takes the record of the dropped removal by `commit` away, answering
     /// whether there was one; `None` when that cannot be read.
     fn take_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool>;
+
+    /// Whether [`Self::keep_dropped_removal`] recorded `commit`, leaving the
+    /// record; `None` when that cannot be read.
+    fn removal_dropped(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool>;
 
     /// Keeps a change the user asked for that is not yet made, by `asked` —
     /// the commit that carries it (its event's id, the one MDK's
@@ -624,6 +628,14 @@ impl CommitNotes for InMemoryCommitNotes {
         }
         drop(held);
         true
+    }
+
+    fn removal_dropped(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool> {
+        Some(
+            self.held()
+                .get(group_id)
+                .is_some_and(|kept| kept.dropped_removals.contains(commit)),
+        )
     }
 
     fn keep_asked_change(
