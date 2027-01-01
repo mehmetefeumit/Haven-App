@@ -988,8 +988,8 @@ events served under the circle's public routing id can use up a hold's time
 before the step is made, and the leave then waits for a later hold, with nothing
 shared meanwhile; the engine keeps at most 8192 of them for a circle
 (`MAX_PEEL_DEFERRED_ROWS_PER_GROUP`) and tries each once for each set of keys
-the circle's members bring about. A change queued ahead of the leave that no
-relay will take counts as the leave's try, so the leave can end without its own
+the circle's members bring about. A commit made ahead of the leave that no relay
+will take counts as the leave's try, so the leave can end without its own
 hand-over or step-down having been offered.
 
 Its end forgets the circle's MLS group (`forget_group_local`): state, epoch
@@ -998,11 +998,16 @@ again at every foreground drive and every open from a durable list: a disbanded
 circle, whose tombstone the forget would delete; a group the engine cannot
 read; and an invitation from a member of its last roster held unanswered.
 Invitations held before a restart count until as many are held again, or a
-replaced key package ends the wait for them. Until then the old epochs' keys
-stay on the device, nothing of the circle is followed or received, no location
-of it is sent, and no change still queued for it is made; only what the leave
-itself had under way — its own step, or a commit a relay may already hold — may
-yet be offered to the circle's relays.
+replaced key package ends the wait for them. The wait has no other limit: it
+lasts for as long as the user leaves the invitation unanswered. Until the forget
+the old epochs' keys stay on the device and nothing of the circle is followed or
+received. Nothing is made for it either, and nothing is sent to its relays: no
+location, no proposal and no commit, one that was still pending when the leave
+ended included. No hold advances it, maintenance authors nothing for it, and the
+transport refuses what the engine resumes by itself; a list of left circles that
+cannot be read counts every circle as left. The one send left is the copy of an
+invitation that one of the invitee's inbox relays took before the leave ended,
+which their other inbox relays are still offered for at most 24 hours.
 The first receive plane of each session also forgets every group held at its
 open that no circle row names and no consented join is owed for — except one
 whose Welcome a relay was asked to take, which is given its row.
@@ -1025,6 +1030,8 @@ Proof: `a_leave_holds_every_seal_and_ends_only_at_its_bound`,
 `an_admins_leave_past_its_bound_waits_for_a_step_down_not_made`,
 `an_admins_leave_past_its_bound_waits_for_no_acknowledgement`,
 `a_queued_hand_over_no_relay_takes_ends_the_leave_past_its_bound`,
+`nothing_is_made_or_sent_for_a_left_circle_kept_for_a_held_invitation`,
+`a_commit_under_way_when_a_leave_ends_is_offered_to_no_relay_again`,
 `a_leave_past_its_bound_behind_a_queued_change_asks_and_ends`,
 `the_last_admins_blocked_leave_ends_at_its_bound`,
 `a_press_that_never_had_the_session_is_carried_on_by_the_next_process`,
