@@ -92,8 +92,9 @@ pub const fn pool_reconnect() -> Duration {
 }
 
 /// What ONE `RelayManager::publish_event` costs when the relay is reachable and
-/// its `OK` never arrives: a relay list or the self-test's profile. No commit,
-/// Welcome, location or key package is sent this way, so none is priced here.
+/// its `OK` never arrives: a relay list or the self-test's profile.
+///
+/// No commit, Welcome, location or key package is sent this way, so none is priced here.
 ///
 /// `MAX_PUBLISH_ATTEMPTS × DEFAULT_TIMEOUT + (MAX_PUBLISH_ATTEMPTS − 1) ×
 /// PUBLISH_RETRY_BACKOFF` = 3 × 10 s + 2 × 2 s = **34 s**

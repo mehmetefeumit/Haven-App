@@ -1114,7 +1114,7 @@ async fn location_round_trip<R: RelayPlane, T: TimelineSink, L: LogDrain>(
             }
         }
     }
-    row_envelope(world, round.row_envelope).await
+    row_envelope(world, round.row_envelope)
 }
 
 /// One ordered pair, one circle, one freshly minted probe.
@@ -1293,7 +1293,7 @@ async fn await_probe(
 /// or 1, the product's own read. It is the right ceiling for what the envelope
 /// is for (a probing round that leaves the send path more blocked than it found
 /// it), and it is emphatically not a measure of total storage.
-async fn row_envelope<R: RelayPlane, T: TimelineSink, L: LogDrain>(
+fn row_envelope<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
     envelope: usize,
 ) -> Result<Verdict, RigError> {

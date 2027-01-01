@@ -149,13 +149,17 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
 
     // 2. That group, and only that group, is frozen for the life of the
     //    session.
-    let quarantined = world
+    let sibling_group = world.circle(sibling)?.mls_group_id().clone();
+    let scoped = world
         .device(victim)?
         .manager()?
         .host()
-        .read_groups(|groups| groups.quarantined_group_ids());
-    let sibling_group = world.circle(sibling)?.mls_group_id().clone();
-    if quarantined.contains(victim_circle.mls_group_id()) && !quarantined.contains(&sibling_group) {
+        .read_groups(|groups| {
+            let quarantined = groups.quarantined_group_ids();
+            quarantined.contains(victim_circle.mls_group_id())
+                && !quarantined.contains(&sibling_group)
+        });
+    if scoped {
         canaries += 1;
     }
 

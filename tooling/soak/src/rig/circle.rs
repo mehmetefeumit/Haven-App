@@ -197,10 +197,10 @@ impl fmt::Debug for SimCircle {
     }
 }
 
-/// Publishes each of `events` — a relay list, a key package, a profile: what
-/// no circle sends — from `device`'s own endpoint on the planes `targets`
-/// names for it, and waits, bounded, for one of those planes to witness an
-/// `OK` for at least one of them.
+/// Publishes each of `events` from `device`'s own endpoint on the planes
+/// `targets` names for it, and waits, bounded, for an `OK` for one of them.
+///
+/// The events are what no circle sends: a relay list, a key package, a profile.
 ///
 /// A publish that errors is NOT an error here: an unreachable relay is the
 /// commonest thing a schedule asks for, and the caller's question is only ever
@@ -233,8 +233,10 @@ pub async fn publish_witnessed<'r, R: RelayPlane + 'r>(
     .await
 }
 
-/// Creates one circle: the admin device invites every other device through the
-/// app's own create, which writes each founding Welcome's record before it
+/// Creates one circle, which every member then joins.
+///
+/// The admin device invites every other device through the app's own create,
+/// which writes each founding Welcome's record before it
 /// returns, and each member joins from the Welcome its inbox relays hold.
 ///
 /// A founding create is canonical the moment it returns: it stages no commit,
