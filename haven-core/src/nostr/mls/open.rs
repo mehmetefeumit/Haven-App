@@ -884,6 +884,17 @@ impl SessionHost {
         Self::open_with_passes(opening, Passes::production())
     }
 
+    /// [`Self::open_for_test`] on MDK's own storage options, as
+    /// [`Self::open`] opens a store.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn open_as_shipped_for_test(opening: TestOpening<'_>) -> Result<Self, OpenError> {
+        Self::open_on(opening, Passes::production(), None)
+    }
+
     /// Opens a session over a fixed-key store in `data_dir`, keeping what is
     /// noted per circle, and the upgrade marker, only as long as the session
     /// lasts. Tests only: no platform keyring is needed.
@@ -956,10 +967,19 @@ impl SessionHost {
         opening: TestOpening<'_>,
         passes: Passes,
     ) -> Result<Self, OpenError> {
+        Self::open_on(opening, passes, Some(StorageConfig::test_storage_options()))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn open_on(
+        opening: TestOpening<'_>,
+        passes: Passes,
+        options: Option<SqliteStorageOptions>,
+    ) -> Result<Self, OpenError> {
         open_host(Opening {
             db_path: opening.db_path,
             key: opening.key,
-            options: Some(StorageConfig::test_storage_options()),
+            options,
             keys: opening.keys,
             client: opening.client,
             latch: opening.latch,
@@ -2675,6 +2695,8 @@ mod tests {
             "let config = match o.convergence {",
             "pub fn open_for_test(",
             "pub fn open_unencrypted(",
+            "pub(crate) fn open_as_shipped_for_test(",
+            "fn open_on(",
             "pub fn open_keyed_for_test(",
             "pub fn open_keyed_reporting_for_test(",
             "pub(super) fn open_with_passes(",

@@ -422,6 +422,30 @@ impl CircleManager {
         circle_db_hex_key: Option<&str>,
         latch: Arc<SendsLatch>,
     ) -> Result<Self> {
+        Self::as_shipped(data_dir, keys, circle_db_hex_key, |relays, storage| {
+            SessionHost::open(
+                data_dir,
+                keys,
+                relays.publish_client().clone(),
+                latch,
+                storage.clone(),
+                storage,
+                &|_| {},
+            )
+        })
+    }
+
+    /// [`Self::new`], whose session `open` opens on the publish client of
+    /// the manager it is given, its notes in the circle store.
+    fn as_shipped(
+        data_dir: &Path,
+        keys: &Keys,
+        circle_db_hex_key: Option<&str>,
+        open: impl FnOnce(
+            &RelayManager,
+            Arc<CircleStorage>,
+        ) -> std::result::Result<SessionHost, OpenError>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| CircleError::Storage(format!("Failed to create data directory: {e}")))?;
         // Before either store opens, in every isolate: whichever process opens
@@ -433,18 +457,42 @@ impl CircleManager {
         let db_path = data_dir.join(CIRCLES_DB_FILENAME);
         let storage = open_circle_store(&db_path, circle_db_hex_key)?;
         let relays = Arc::new(RelayManager::new());
-        let host = SessionHost::open(
-            data_dir,
-            keys,
-            relays.publish_client().clone(),
-            latch,
-            storage.clone(),
-            storage.clone(),
-            &|_| {},
-        )
-        .map_err(open_refused)?;
+        let host = open(&relays, storage.clone()).map_err(open_refused)?;
         crate::relay::send_pool::list_open(host.send_pool());
         Ok(Self::over(data_dir, keys, storage, relays, Arc::new(host)))
+    }
+
+    /// [`Self::new`] — the same stores, keys and storage options — whose
+    /// session is opened with the caller's `options`: how a test takes stores
+    /// a release wrote through the app's own open, on clocks it sets and to
+    /// relays of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_as_shipped_for_test(
+        data_dir: &Path,
+        keys: &Keys,
+        circle_db_hex_key: Option<&str>,
+        latch: Arc<SendsLatch>,
+        options: TestOpenOptions,
+    ) -> Result<Self> {
+        use crate::nostr::mls::{StorageConfig, TestOpening};
+        Self::as_shipped(data_dir, keys, circle_db_hex_key, |relays, storage| {
+            let config = StorageConfig::new(data_dir);
+            SessionHost::open_as_shipped_for_test(TestOpening {
+                db_path: config.database_path(),
+                key: config.sqlcipher_key().map_err(|_| OpenError::Keyring)?,
+                keys,
+                client: relays.publish_client().clone(),
+                latch,
+                notes: storage.clone(),
+                marker: storage,
+                entropy: Arc::new(marmot_session::OsEntropy),
+                options,
+            })
+        })
     }
 
     /// The manager over an opened store and session: what every constructor
