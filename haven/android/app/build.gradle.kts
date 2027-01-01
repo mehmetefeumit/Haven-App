@@ -11,13 +11,12 @@ plugins {
 
 android {
     namespace = "com.oblivioustech.haven"
-    // compileSdk = which API surface is visible at compile time. Newer
-    // androidx libraries pulled in by Flutter plugins (e.g. androidx.datastore
-    // via shared_preferences_android) require compileSdk 36, and the Android
+    // compileSdk = which API surface is visible at compile time. Libraries set
+    // its floor (zxing-cpp 3.2 requires 37), and the Android
     // toolchain treats this as backward-compatible. Runtime behaviour is
     // governed by targetSdk below, not by this value — do NOT pin this lower
     // to control FGS-type or background-start behaviour.
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -111,7 +110,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:1.7.0")
     implementation("androidx.camera:camera-lifecycle:1.7.0")
     implementation("androidx.camera:camera-view:1.7.0")
-    implementation("io.github.zxing-cpp:android:3.1.1")
+    implementation("io.github.zxing-cpp:android:3.2.2")
     // The resume watchdog (ResumeWatchdog.kt), a CoroutineWorker on the main
     // dispatcher, and WorkManager's configuration with CatchupStopGate.kt's
     // worker factory (HavenApplication.kt). Both libraries at the versions
