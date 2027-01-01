@@ -13,11 +13,9 @@
 //!
 //! [`helpers::LogSink`] captures EVERY target, because a dependency's line lands
 //! in the same logcat / oslog as ours. But the WebSocket stack logs its frames on
-//! its own targets, and no change inside `haven-core` can
-//! silence them: the only lever is the log filter installed in
-//! `rust_builder::api::init_app`. So this test asserts what this crate controls,
-//! and the third-party residual is an `init_app` filter change (reported to the
-//! agent owning that file), not something a source fix here could close.
+//! its own targets, which no change inside `haven-core` can silence: in the app
+//! `rust_builder`'s `HavenTargetFilter` drops every target but Haven's own. So
+//! this test asserts what this crate controls.
 //!
 //! The two anti-vacuity anchors matter as much as the absences: a capture that
 //! recorded nothing, or a receive path that never ran, would pass every
