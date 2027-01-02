@@ -297,7 +297,7 @@ impl SimDevice {
     ///
     /// [`RigError::Core`] with [`Step::OpenStore`] if the store cannot be
     /// opened — which includes a live session still holding it (Rule 14).
-    pub(crate) fn reopen_manager(&mut self) -> Result<(), RigError> {
+    pub fn reopen_manager(&mut self) -> Result<(), RigError> {
         let mut options = TestOpenOptions::default();
         options.wall = Arc::clone(&self.clocks) as _;
         options.uptime = Arc::clone(&self.clocks) as _;

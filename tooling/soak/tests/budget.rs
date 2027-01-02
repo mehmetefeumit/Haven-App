@@ -1010,6 +1010,45 @@ fn every_original_arm_keeps_its_row_and_every_change_to_one_names_its_reason() {
     );
 }
 
+/// A test the build leaves out belongs to an arm still to port: a scenario's
+/// test file is named by a `mod` line exactly when the scenario is registered,
+/// and `tests/unported` is empty once no arm is unported.
+#[test]
+fn a_test_file_out_of_the_build_belongs_to_an_arm_still_to_port() {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let files = |dir: &str| -> Vec<String> {
+        std::fs::read_dir(tests.join(dir)).map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .map(|entry| entry.expect("an entry").file_name())
+                    .map(|name| name.into_string().expect("a file name"))
+                    .collect()
+            },
+        )
+    };
+    for dir in ["declarations", "oracles"] {
+        let main = std::fs::read_to_string(tests.join(dir).join("main.rs")).expect("a main.rs");
+        let scenarios: Vec<String> = files(dir)
+            .into_iter()
+            .filter(|name| name != "main.rs")
+            .map(|name| name.trim_end_matches(".rs").to_owned())
+            .collect();
+        assert!(!scenarios.is_empty(), "no scenario's tests were read");
+        for module in scenarios {
+            let named = main.lines().any(|line| line == format!("mod {module};"));
+            assert!(
+                named == Scenario::with_id(&module.to_uppercase()).is_some(),
+                "tests/{dir}/{module}.rs is built and its scenario is not registered, or the reverse"
+            );
+        }
+    }
+    assert!(
+        files("unported").is_empty() || table().iter().any(|row| !row.ported),
+        "every arm is ported and tests/unported still holds a file nothing builds"
+    );
+}
+
 #[test]
 fn the_profiles_escalate_rather_than_diverge() {
     // pr ⊆ nightly ⊆ weekly: a nightly red must never be something the PR lane

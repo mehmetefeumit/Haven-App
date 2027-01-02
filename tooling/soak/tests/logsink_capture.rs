@@ -76,7 +76,7 @@ async fn only_havens_own_records_are_captured() {
     // The exact shape A3 found: the MLS group context, contiguous hex, at
     // debug level, from a dependency.
     log::debug!(target: "openmls::ciphersuite", "kdf_label {NEEDLE_HEX}"); // log-scan-ok: the planted control this test exists to prove is DROPPED — the allowlist refuses the record before the capture, so it reaches neither the buffer nor a file
-    log::debug!(target: "nostr_relay_pool::relay", "connecting to ws://127.0.0.1:7777");
+    log::debug!(target: "nostr_sdk::relay::inner", "connecting to ws://127.0.0.1:7777");
     log::warn!(target: "haven_core::relay", "circle#a91f3c settled");
 
     let captured = logs.drain_since(from);

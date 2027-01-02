@@ -8,6 +8,9 @@
 //!
 //! Counts per class, never values: a test that spelled a declared value would
 //! put it in a source file, which is the one place it must not be.
+//!
+//! The cases over the arms of a scenario still to port (`s10.rs`, `s26.rs`) are
+//! named by no `mod` line until it is; `tests/budget.rs` holds the two together.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;

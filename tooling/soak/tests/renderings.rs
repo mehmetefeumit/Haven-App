@@ -230,7 +230,7 @@ fn add(into: &mut BTreeMap<String, Vec<String>>, key: &str, rendered: String) {
 #[allow(clippy::too_many_lines)]
 fn static_samples() -> BTreeMap<String, Vec<String>> {
     use haven_soak::banner::{Banner, Measured, Provenance};
-    use haven_soak::clock::{ClockError, PolicyNow, WallNow};
+    use haven_soak::clock::{ClockError, DeviceClocks, PolicyNow, WallNow};
     use haven_soak::coverage::Coverage;
     use haven_soak::driver::Refusal;
     use haven_soak::logsink::{ScanReport, SinkError};
@@ -286,6 +286,11 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
     );
     let wall = WallNow::from_secs(1_764_500_000);
     add(&mut out, "clock.rs::WallNow", format!("{wall:?}"));
+    add(
+        &mut out,
+        "clock.rs::DeviceClocks",
+        format!("{:?}", DeviceClocks::new()),
+    );
     add(
         &mut out,
         "clock.rs::PolicyNow",
@@ -554,6 +559,7 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
     // oracle/mod.rs
     for finding in [
         Finding::ProbeNotPublished { device, circle },
+        Finding::SendPastRedialWait { device, circle },
         Finding::ProbeNotDelivered {
             from: device,
             to: DeviceTag::new(1),
@@ -761,10 +767,11 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
         undecryptable::Verdict::OwnEcho,
         undecryptable::Verdict::SelfEvicted,
         undecryptable::Verdict::PeelDeferredCapped,
+        undecryptable::Verdict::Invalid,
+        undecryptable::Verdict::RejoinPending,
         undecryptable::Verdict::Quarantined,
         undecryptable::Verdict::Routing,
         undecryptable::Verdict::PeelFailed,
-        undecryptable::Verdict::Fork,
         undecryptable::Verdict::SendDeferred,
         undecryptable::Verdict::EpochNotStable,
         undecryptable::Verdict::EpochUnrecoverable,
@@ -782,17 +789,17 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
             format!("{probe:?}"),
         );
     }
-    // The row the classifier was handed, named by the engine's own content id —
-    // which is 64 hex, i.e. the one shape this whole file is about.
-    let message_id = haven_core::nostr::mls::types::MessageId::new(
-        hex::decode(NEEDLE_HEX).expect("the needle is hex"),
-    );
+    // The row the classifier was handed: a circle's id and a transport's
+    // message id — 64 hex each, i.e. the one shape this whole file is about.
+    let needle = hex::decode(NEEDLE_HEX).expect("the needle is hex");
+    let group = haven_core::nostr::mls::types::GroupId::new(needle.clone());
+    let message_id = needle.try_into().expect("the needle is 32 bytes");
     add(
         &mut out,
         "oracle/undecryptable.rs::StoredRow",
         format!(
             "{:?} {:?}",
-            StoredRow::Named(&message_id),
+            StoredRow::Named(&group, message_id),
             StoredRow::Unknown
         ),
     );
@@ -1015,8 +1022,6 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
         Step::DeleteKeyPackage,
         Step::CreateCircle,
         Step::Publish,
-        Step::ConfirmPublished,
-        Step::RollBackPublish,
         Step::ProcessInvitation,
         Step::AcceptInvitation,
         Step::StageCommit,
@@ -1033,6 +1038,7 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
         Step::ReadSessionStoreSize,
         Step::SessionStoreCeiling,
         Step::ApplyFault,
+        Step::PostJoin,
     ] {
         add(&mut out, "rig/mod.rs::Step", format!("{step:?}"));
         add(
@@ -1056,6 +1062,7 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
         RigError::StopTimedOut,
         RigError::WelcomeNeverAcked,
         RigError::PublishNeverAcked,
+        RigError::SentPastItsEndpoint,
         RigError::UnknownTarget,
         RigError::ShapeMismatch,
         RigError::Unhealable,
