@@ -5835,6 +5835,8 @@ fn nothing_is_made_or_sent_for_a_circle_the_user_left() {
         ".driven_group_ids(",
         &[
             "relay/catchup.rs: drive_circles",
+            // Reads a delay for each and advances none.
+            "relay/catchup.rs: put_off_departure",
             "relay/fanout.rs: resume",
             "relay/live_sync/processor.rs: drive_circles",
         ],
