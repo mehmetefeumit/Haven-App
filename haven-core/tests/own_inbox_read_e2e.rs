@@ -22,10 +22,11 @@ use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{InboxRead, RelayManager};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
-use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, RelayUrl, Tag};
-use nostr_sdk::local_relay::{LocalRelay, MockRelay, RelayBuilder};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42, MockRelay};
 use nostr_sdk::prelude::Client;
 use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
 
 /// The identity, and the signer its circle manager hands out.
 struct Identity {
@@ -48,7 +49,7 @@ fn identity() -> Identity {
 fn wrap_for(to: &Keys) -> Event {
     EventBuilder::new(Kind::GiftWrap, "sealed")
         .tag(Tag::public_key(to.public_key()))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a wrap signs")
 }
 
@@ -58,10 +59,45 @@ async fn store(url: &str, event: &Event) {
     sender.add_relay(url).await.expect("add the relay");
     sender.connect().await;
     sender
-        .send_event_to([url], event)
+        .send_event(event)
+        .to([url])
         .await
         .expect("the relay takes the event");
     sender.shutdown().await;
+}
+
+/// A front before nostr-sdk's own relay, which serves a gift wrap only to the
+/// key it names, once that key authenticated (`auth_dm`), and takes an answer
+/// to its challenge only if it names the address the client dialled: the
+/// front's. Returns the relay, its own address and the front.
+async fn owner_only_relay() -> (LocalRelay, String, RecordingFront) {
+    // The front is given its upstream before the relay can be told the
+    // front's address, so a listener stands between the two.
+    let door = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let front = RecordingFront::start(&format!(
+        "ws://{}",
+        door.local_addr().expect("the door's address")
+    ));
+    let relay = LocalRelay::builder()
+        .auth_dm(true)
+        .nip42(
+            LocalRelayBuilderNip42::read()
+                .relay_url(RelayUrl::parse(front.url()).expect("the front's address")),
+        )
+        .build();
+    relay.run().await.expect("the relay runs");
+    let relay_url = relay.url().await.to_string();
+    let behind = relay_url.trim_start_matches("ws://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut caller, _)) = door.accept().await {
+            let behind = behind.clone();
+            tokio::spawn(async move {
+                let mut relay = TcpStream::connect(behind).await.expect("the relay is up");
+                let _ = tokio::io::copy_bidirectional(&mut caller, &mut relay).await;
+            });
+        }
+    });
+    (relay, relay_url, front)
 }
 
 /// Each recorded text frame on `conn`, parsed.
@@ -98,16 +134,20 @@ fn the_one_answer(front: &RecordingFront, conn: usize, identity: &Keys) -> Strin
     let answer = &answers[0];
     assert!(answer.verify().is_ok(), "the answer does not verify");
     assert_eq!(answer.kind, Kind::Authentication);
-    assert_eq!(answer.pubkey, identity.public_key());
+    assert!(
+        answer.pubkey == identity.public_key(),
+        "the answer is not signed by the identity"
+    );
     let tags: Vec<Vec<String>> = answer.tags.iter().map(|t| t.as_slice().to_vec()).collect();
     assert_eq!(tags.len(), 2);
     assert_eq!(tags[0][0], "challenge");
-    assert_eq!(
-        tags[1],
-        [
-            "relay".to_owned(),
-            RelayUrl::parse(front.url()).expect("url").to_string()
-        ]
+    assert!(
+        tags[1]
+            == [
+                "relay".to_owned(),
+                RelayUrl::parse(front.url()).expect("url").to_string()
+            ],
+        "the answer does not name the relay that was dialled"
     );
     tags[0][1].clone()
 }
@@ -120,7 +160,7 @@ fn no_answer_on(front: &RecordingFront, conn: usize) -> bool {
 }
 
 /// A relay that refuses an inbox read with `auth-required:` exactly
-/// (`nostr-relay-builder`'s `auth_dm`, which also serves an inbox only to the
+/// (nostr-sdk's local relay's `auth_dm`, which also serves an inbox only to the
 /// key that authenticated): the own read answers, the pool resends the REQ
 /// under the same id, and the stored Welcome is served. The settings probe
 /// reads it `Served` too, on a connection of its own; the anonymous client is
@@ -128,12 +168,9 @@ fn no_answer_on(front: &RecordingFront, conn: usize) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_serving_an_inbox_only_to_its_owner_serves_the_own_read() {
     let me = identity();
-    let relay = LocalRelay::new(RelayBuilder::default().auth_dm(true));
-    relay.run().await.expect("the relay runs");
-    let relay_url = relay.url().await.to_string();
+    let (_relay, relay_url, front) = owner_only_relay().await;
     let wrap = wrap_for(&me.keys);
     store(&relay_url, &wrap).await;
-    let front = RecordingFront::start(&relay_url);
     let inbox = vec![front.url().to_owned()];
 
     let read = RelayManager::read_own_inbox_per_relay(&me.signer, None, 10, &inbox).await;
@@ -151,7 +188,7 @@ async fn a_relay_serving_an_inbox_only_to_its_owner_serves_the_own_read() {
         .collect();
     assert!(
         reqs.len() == 2 && reqs[0] == reqs[1],
-        "the pool's resend under the same id is not what was read: {reqs:?}"
+        "the pool's resend under the same id is not what was read"
     );
     tokio::time::timeout(helpers_budget(), front.wait_closed(1))
         .await
@@ -242,11 +279,10 @@ async fn a_strfry_gated_inbox_is_read_after_its_wrapped_refusal() {
             .iter()
             .map(|(verb, _)| verb.as_str())
             .collect::<Vec<_>>(),
-        ["REQ", "AUTH", "REQ"],
-        "{verbs:?}"
+        ["REQ", "AUTH", "REQ"]
     );
-    assert_ne!(
-        verbs[0].1, verbs[2].1,
+    assert!(
+        verbs[0].1 != verbs[2].1,
         "the REQ was not sent under a new id"
     );
     let challenge = the_one_answer(&front, 0, &me.keys);
