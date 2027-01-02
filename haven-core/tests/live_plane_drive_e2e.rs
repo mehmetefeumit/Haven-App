@@ -1,176 +1,341 @@
-//! The live plane on the durable fanout driver, in the foreground (Security
-//! Rule 13).
+//! The live plane over MDK's runtime, through a session's whole life
+//! (Security Rule 13).
 //!
 //! While a session is in the foreground — a caller has claimed that the
-//! app's lifecycle reads `resumed` — its receive engine records every commit
-//! and proposal it surfaces as a durable fanout, in the hold that
-//! staged it, and a drive sends each through the fanout transport — never on
-//! the engine's own client. A session that has only been started and a
-//! background burst make no commit of their own: they only finish what is
-//! already recorded. A pause touches no stored record.
+//! app's lifecycle reads `resumed` — its receive plane takes events in, and
+//! its drive makes what the circles owe: each commit is recorded before a
+//! byte of it can leave, sent through the session's own transport and applied
+//! on a relay's acknowledgement. A session that has only been started and a
+//! background burst make no commit of their own: they only finish what was
+//! sent before. A pause touches no stored record.
 //!
-//! Real MDK engines over `SQLCipher` stores; "a kill" is the manager dropped
-//! and the same stores opened again. The fanout transport is scripted
-//! ([`ScriptedFanout`]) and sends nothing, and the driver's clock is the
-//! test's. The only real time paid is the engine's own announced deadlines:
-//! an eviction falls due on the engine's clock, which nothing can set
-//! (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK).
+//! Real MDK engines over `SQLCipher` stores and loopback relays whose answers
+//! each test scripts; "a kill" is the manager dropped and the same stores
+//! opened again. Time passes on the members' injected clocks.
 
 mod helpers;
 
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use haven_core::circle::{CircleError, CircleManager};
-use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::storage::{set_engine_write_fault_for_test, EngineWrite};
-use haven_core::nostr::mls::types::{
-    EpochState, FanoutMls, FanoutProbe, FanoutTargetStatus, GroupId, MessageState,
-    OpenMlsContentKind, PendingStateRef,
+use cgka_traits::maintenance::WallClock;
+use cgka_traits::{
+    FanoutMlsState, FanoutTargetStatus, MessageState, OutboundFanout, OutboundFanoutStorage,
+    OutboundIntentStorage,
 };
-use haven_core::nostr::mls::{ChangeNote, StorageConfig};
-use haven_core::relay::catchup::run_catchup_all_circles;
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::UnrecordedPublisher;
+use futures::FutureExt as _;
+use haven_core::circle::{CircleConfig, MemberKeyPackage};
+use haven_core::location::LocationMessage;
+use haven_core::nostr::mls::storage::{
+    set_engine_write_fault_for_test, set_fanout_read_fault_for_test,
+    set_new_stored_message_fault_for_test, EngineWrite, LiveSessionGuard,
+};
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::nostr::mls::{ChangeNote, HoldGate};
+use haven_core::relay::catchup::run_catchup_in_background;
+use haven_core::relay::clock_skew::DeviceClockComplaint;
 use haven_core::relay::fanout::{
-    DriveMode, FanoutClock, FanoutSend, LocationSeal, ModeSource, Publishing, SendHeld,
+    EvolutionStatus, FanoutClock, LeaveStatus, LocationSeal, PollOutcome, SendHeld,
+    RESUME_BUDGET_MS,
 };
 use haven_core::relay::live_sync::{
-    CircleSpec, Claim, EngineProcessor, EventBus, GroupProcessOutcome, HealthAction, Lifecycle,
-    LiveDriver, LiveSyncCore, LiveSyncEvent,
+    group_cursor_stream, CircleSpec, Claim, EngineProcessor, EventBus, GroupProcessOutcome,
+    HealthAction, Lifecycle, LiveDriver, LiveSyncCore, LiveSyncEvent, StopOutcome,
+    NETWORK_BACK_FLOOR_MS,
 };
 use haven_core::relay::retick::MAX_CONVERGENCE_RETICKS;
-use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use helpers::{
-    assert_no_needles, capture_haven_log, capture_haven_log_here, setup_circle, CircleFixture,
-    CircleMember,
+use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, FIRST_SEND_ROOM};
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::{set_discovery_relays_for_test, RelayError, RelayManager, VerifiedEvent};
+use helpers::drive::{
+    arrived_at, epoch, eviction_due_in, gift_wraps, is_at, lands_while_waiting, leave_of,
+    make_a_departure_due, ngid, reads, records_of, roster, sealed_by, settle, staged, stored_fix,
+    takes_in, MemberClocks, HOUR_MS, MINUTE_MS, SECOND_MS,
 };
-use nostr::prelude::{Event, Kind};
-use nostr_sdk::local_relay::MockRelay;
+use helpers::removals::{held, store};
+use helpers::signals::within;
+use helpers::stranded::{co_admin, mls_db, split, state_of};
+use helpers::{
+    assert_no_needles, capture_haven_log, create_key_package_event, haven_core_lines, joins,
+    setup_circle_of, CircleFixture, CircleMember, ClosedMember, LogLine,
+};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind};
+use storage_sqlite::SqliteAccountStorage;
+use tokio::sync::watch;
 
-const RELAY: &str = "wss://one.live-canary7d2f.example.com";
-const OTHER: &str = "wss://two.live-canary7d2f.example.com";
+// ── The relays ───────────────────────────────────────────────────────────────
 
-const SECOND_MS: u64 = 1_000;
-
-/// The driver's clock, set by the test.
-struct Clock(AtomicU64);
-
-impl Clock {
-    const ORIGIN: u64 = 1_700_000_000_000;
-
-    fn at(offset_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(Self::ORIGIN + offset_ms)))
-    }
-
-    fn set(&self, offset_ms: u64) {
-        self.0.store(Self::ORIGIN + offset_ms, Ordering::SeqCst);
-    }
+/// What a relay does with a commit or a proposal; a location it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// `OK true`.
+    Accepted,
+    /// `OK false`, final, and before the relay looked at the event.
+    AuthRequired,
+    /// Read, and never answered: the connection ends.
+    Silent,
+    /// No connection comes about.
+    Unreachable,
 }
 
-impl FanoutClock for Clock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
+/// A loopback relay behind a door: shut, every dial meets a closed socket.
+/// It tells every group message it was handed, whatever it answered.
+struct Relay {
+    behind: ScriptedRelay,
+    way: String,
+    open: watch::Sender<bool>,
+    handed: Arc<Mutex<Vec<Event>>>,
+    /// The dials that met the door shut.
+    shut_out: Arc<AtomicUsize>,
 }
 
-/// A publisher that keeps what it was handed and answers as scripted: the
-/// publisher of what has no record, standing in for the drive pool's.
-struct Recording {
-    acks: bool,
-    handed: Mutex<Vec<Event>>,
-}
-
-impl Recording {
-    fn acking(acks: bool) -> Arc<Self> {
-        Arc::new(Self {
-            acks,
-            handed: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn handed(&self) -> Vec<Event> {
-        self.handed.lock().expect("recording").clone()
-    }
-}
-
-impl UnrecordedPublisher for Recording {
-    fn publish_unrecorded<'a>(
-        &'a self,
-        event: &'a Event,
-        relays: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Vec<haven_core::relay::fanout::UnrecordedAnswer>> + Send + 'a>>
-    {
-        let acked: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> = {
-            Box::pin(async move {
-                self.handed.lock().expect("recording").push(event.clone());
-                self.acks
-            })
+impl Relay {
+    async fn start(answer: Answer) -> Self {
+        let relay = ScriptedRelay::start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("its address").port();
+        let behind = relay.url().trim_start_matches("ws://").to_owned();
+        let (open, opened) = watch::channel(true);
+        let shut_out = Arc::new(AtomicUsize::new(0));
+        let met_shut = Arc::clone(&shut_out);
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = listener.accept().await {
+                if !*opened.borrow() {
+                    met_shut.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                let (behind, mut opened) = (behind.clone(), opened.clone());
+                tokio::spawn(async move {
+                    let Ok(mut relay) = tokio::net::TcpStream::connect(behind).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut caller, &mut relay) => {}
+                        _ = opened.wait_for(|open| !open) => {}
+                    }
+                });
+            }
+        });
+        let relay = Self {
+            behind: relay,
+            way: format!("ws://127.0.0.1:{port}"),
+            open,
+            handed: Arc::default(),
+            shut_out,
         };
-        Box::pin(
-            async move { haven_core::relay::fanout::UnrecordedAnswer::all(relays, acked.await) },
-        )
+        relay.answers(answer);
+        relay
     }
 
-    fn publish_authenticated<'a>(
-        &'a self,
-        _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::prelude::Event,
-        _relay: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = haven_core::relay::identity::AuthSendOutcome>
-                + Send
-                + 'a,
-        >,
-    > {
-        haven_core::relay::fanout::scripted::not_resent()
+    fn answers(&self, answer: Answer) {
+        let _ = self.open.send(answer != Answer::Unreachable);
+        self.decides(move |_| match answer {
+            Answer::Accepted => Verdict::Keep,
+            Answer::AuthRequired => Verdict::Refuse("auth-required: who is this".to_owned()),
+            Answer::Silent | Answer::Unreachable => Verdict::HangUp,
+        });
+    }
+
+    /// Answers every commit and every proposal with `verdict`.
+    fn decides(&self, verdict: impl Fn(&Event) -> Verdict + Send + Sync + 'static) {
+        let handed = Arc::clone(&self.handed);
+        self.behind.on_publish(move |event| {
+            if event.kind != Kind::MlsGroupMessage {
+                return Verdict::Keep;
+            }
+            handed.lock().expect("the record").push(event.clone());
+            if is_a_change(event) {
+                verdict(event)
+            } else {
+                Verdict::Keep
+            }
+        });
+    }
+
+    /// The commits and proposals it was handed since this was last asked.
+    fn changes(&self) -> Vec<Event> {
+        let mut taken = std::mem::take(&mut *self.handed.lock().expect("the record"));
+        taken.retain(is_a_change);
+        taken
+    }
+
+    /// The group messages it was handed since this was last asked.
+    fn taken(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.handed.lock().expect("the record"))
+    }
+
+    /// How often it was dialled in vain.
+    fn shut_out(&self) -> usize {
+        self.shut_out.load(Ordering::SeqCst)
     }
 }
 
-/// One device's live plane: a processor over its circle manager, with the
-/// scripted fanout transport, the publisher of what has no record, the
-/// driver's clock and the bus, each kept for the test to read.
+/// Whether `event` is a commit or a proposal: `h` and no other tag.
+fn is_a_change(event: &Event) -> bool {
+    event
+        .tags
+        .iter()
+        .map(|tag| tag.kind().to_string())
+        .eq(["h".to_owned()])
+}
+
+/// A relay that withholds its answer to every change until told, and says
+/// when it was handed one.
+struct Unanswered {
+    answer: watch::Sender<bool>,
+    arrivals: tokio::sync::mpsc::UnboundedReceiver<Event>,
+}
+
+impl Unanswered {
+    fn on(relay: &Relay, then: fn() -> Verdict) -> Self {
+        let _ = relay.open.send(true);
+        let (answer, waiting) = watch::channel(false);
+        let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+        relay.decides(move |event| {
+            let _ = arrived.send(event.clone());
+            Verdict::HoldThen(waiting.clone(), Box::new(then()))
+        });
+        Self { answer, arrivals }
+    }
+
+    /// Runs `call` until the relay holds what it sent, unanswered.
+    async fn reached_by<T>(&mut self, call: &mut (impl Future<Output = T> + Unpin)) -> Event {
+        tokio::select! {
+            biased;
+            _ = call => panic!("the call ended before its relay answered"),
+            event = self.arrivals.recv() => event.expect("the relay runs"),
+        }
+    }
+
+    /// The change a call running elsewhere handed the relay.
+    async fn handed(&mut self) -> Event {
+        within("a change at its relay", self.arrivals.recv())
+            .await
+            .expect("the relay runs")
+    }
+
+    fn answers(&self) {
+        let _ = self.answer.send(true);
+    }
+}
+
+/// The process's discovery plane, a loopback relay: whatever a drive looks up,
+/// it asks nobody else.
+static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
+    relay
+});
+
+/// A circle of `members`, the first its admin, on `relays`.
+async fn circle_of(members: Vec<CircleMember>, relays: &[&Relay]) -> CircleFixture {
+    LazyLock::force(&DISCOVERY);
+    let ways: Vec<&str> = relays.iter().map(|relay| relay.way.as_str()).collect();
+    let fx = setup_circle_of(members, &ways).await;
+    for relay in relays {
+        let _ = relay.taken();
+    }
+    fx
+}
+
+/// A circle of `size` on `relays`.
+async fn circle_on(size: usize, relays: &[&Relay]) -> CircleFixture {
+    circle_of((0..size).map(|_| CircleMember::new()).collect(), relays).await
+}
+
+// ── The plane ────────────────────────────────────────────────────────────────
+
+/// A member's wall clock as the live plane's drive reads it.
+struct Wall(Arc<MemberClocks>);
+
+impl FanoutClock for Wall {
+    fn now_ms(&self) -> u64 {
+        WallClock::now_ms(&*self.0)
+    }
+}
+
+/// The time on `member`'s own wall clock.
+fn now_ms(member: &CircleMember) -> u64 {
+    WallClock::now_ms(&*member.clocks)
+}
+
+/// One device's live plane: a processor over its circle manager, its drive
+/// on the member's clocks, and the bus for the test to read.
 struct Plane {
     processor: EngineProcessor,
-    transport: Arc<ScriptedFanout>,
-    unrecorded: Arc<Recording>,
-    clock: Arc<Clock>,
     bus: tokio::sync::broadcast::Receiver<LiveSyncEvent>,
 }
 
 impl Plane {
-    fn over(circle: &Arc<CircleManager>) -> Self {
-        Self::with(circle, Arc::new(ScriptedFanout::default()), Clock::at(0))
+    fn over(member: &CircleMember) -> Self {
+        Self::on_clock(member, Arc::new(Wall(Arc::clone(&member.clocks))))
     }
 
-    fn with(
-        circle: &Arc<CircleManager>,
-        transport: Arc<ScriptedFanout>,
-        clock: Arc<Clock>,
-    ) -> Self {
-        let unrecorded = Recording::acking(true);
+    fn on_clock(member: &CircleMember, clock: Arc<dyn FanoutClock>) -> Self {
         let bus = EventBus::new();
         let rx = bus.subscribe();
-        let processor = EngineProcessor::with_driver(
-            Arc::clone(circle),
-            bus,
-            LiveDriver {
-                fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-                publisher: Arc::clone(&unrecorded) as Arc<dyn UnrecordedPublisher>,
-                clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-            },
-        );
-        Self {
-            processor,
-            transport,
-            unrecorded,
-            clock,
-            bus: rx,
+        let processor =
+            EngineProcessor::with_driver(Arc::clone(&member.circle), bus, LiveDriver { clock });
+        Self { processor, bus: rx }
+    }
+
+    /// As [`Self::over`], in the foreground.
+    fn in_front(member: &CircleMember) -> Self {
+        let plane = Self::over(member);
+        plane.processor.for_test().set_background_burst(false);
+        plane
+    }
+
+    /// Puts the session where `lifecycle` says.
+    fn enters(&self, lifecycle: Lifecycle) {
+        let sessions = self.processor.for_test();
+        match lifecycle {
+            Lifecycle::Launched => sessions.note_launched(),
+            Lifecycle::Burst => sessions.set_background_burst(true),
+            Lifecycle::Foreground => sessions.set_background_burst(false),
+            Lifecycle::Background => sessions.leave_foreground(),
         }
+        assert_eq!(self.processor.lifecycle(), lifecycle);
+    }
+
+    async fn drives(&self) {
+        self.processor.for_test().drive_due().await;
+    }
+
+    /// `by_ms` passes on `member`'s clocks, and the plane drives.
+    async fn drives_after(&self, member: &CircleMember, by_ms: u64) {
+        member.clocks.advance(Duration::from_millis(by_ms));
+        self.drives().await;
+    }
+
+    /// Takes `event` in, and drains the advance each pass hands back unfinished
+    /// until `done`: the engine settles in slices of real time, so one pass may
+    /// not see the end of it on a slow machine.
+    ///
+    /// # Panics
+    ///
+    /// When `done` is not so once the plane has nothing left to drain.
+    async fn takes_until(
+        &self,
+        member: &CircleMember,
+        group: &GroupId,
+        event: &Event,
+        done: impl Fn() -> bool + Sync,
+    ) {
+        let id = ngid(member, group);
+        let _ = self.processor.process_group_event(event, &id).await;
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            if done() {
+                return;
+            }
+            self.processor.drain_open_advance().await;
+        }
+        assert!(done(), "the plane never settled what it took in");
     }
 
     /// The locations the bus has carried since it was last read, as
@@ -191,473 +356,428 @@ impl Plane {
     }
 }
 
-async fn ngid(member: &CircleMember, group: &GroupId) -> [u8; 32] {
-    member
-        .circle
-        .get_circle(group)
-        .await
-        .expect("the circle store is read")
-        .expect("the circle exists")
-        .circle
-        .nostr_group_id
+/// How many of `seen` are the fix `sender` sealed at `latitude`.
+fn fixes_of(seen: &[(String, String)], sender: &CircleMember, latitude: f64) -> usize {
+    seen.iter()
+        .filter(|(who, content)| *who == sender.pubkey_hex() && is_at(content, latitude))
+        .count()
 }
 
-async fn roster(member: &CircleMember, group: &GroupId) -> Vec<String> {
-    member
-        .session()
-        .member_pubkeys(group)
-        .await
-        .expect("roster")
+// ── What a member's store holds ──────────────────────────────────────────────
+
+/// `member`'s MLS store on a connection of its own: what it holds while a
+/// call has the session.
+fn beside(member: &CircleMember) -> SqliteAccountStorage {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (db, key) = mls_db(member.dir.path());
+    SqliteAccountStorage::open_encrypted(&db, &key).expect("the MLS store opens")
 }
 
-async fn records_of(member: &CircleMember, group: &GroupId) -> Vec<FanoutProbe> {
-    let mut records = Vec::new();
-    for id in member
-        .session()
-        .fanout_ids_for_test(group)
+/// The records `member`'s store holds, whoever has the session.
+fn stored_records(member: &CircleMember) -> Vec<OutboundFanout> {
+    beside(member)
+        .list_outbound_fanouts()
+        .expect("the records are read")
+}
+
+/// How many changes `member`'s engine holds queued for `group`.
+fn queued(member: &CircleMember, group: &GroupId) -> usize {
+    beside(member)
+        .list_queued_outbound_intents(group)
+        .expect("the queue is read")
+        .len()
+}
+
+/// Whether `record` is `event`'s.
+fn is_of(record: &OutboundFanout, event: &Event) -> bool {
+    record.message_id().as_slice() == event.id.as_bytes()
+}
+
+/// Whether `record`'s commit is staged, neither applied nor undone.
+fn is_pending(record: &OutboundFanout) -> bool {
+    matches!(record.mls_state(), FanoutMlsState::Pending(_))
+}
+
+/// Whether the one commit `member` has staged for `group`, and its one
+/// record, are `event`'s: pending, neither applied nor undone.
+async fn awaits(member: &CircleMember, group: &GroupId, event: &Event) -> bool {
+    let records = records_of(member, group).await;
+    records.len() == 1
+        && is_of(&records[0], event)
+        && is_pending(&records[0])
+        && staged(member, group)
+            .await
+            .is_some_and(|commit| commit.message_id.as_slice() == event.id.as_bytes())
+}
+
+/// Nothing of a commit is left: none is staged, and no record holds one.
+async fn nothing_is_left(member: &CircleMember, group: &GroupId) -> bool {
+    staged(member, group).await.is_none() && records_of(member, group).await.is_empty()
+}
+
+fn told(member: &CircleMember, group: &GroupId) -> Vec<ChangeNote> {
+    member.circle.change_notice(group).notes
+}
+
+/// What holds the location `member` asks to send now, or `None` when it was
+/// sealed and sent.
+async fn seal_held(member: &CircleMember, group: &GroupId, mode: DriveMode) -> Option<SendHeld> {
+    let sealed = member
+        .circle
+        .seal_location_driven(group, &LocationMessage::new(51.5, -0.12), mode, 0)
         .await
-        .expect("the store is read")
-    {
-        records.extend(
-            member
-                .session()
-                .fanout_probe_for_test(&id)
-                .await
-                .expect("the store is read"),
-        );
+        .expect("the send runs");
+    match sealed.seal {
+        LocationSeal::Sealed { .. } => None,
+        LocationSeal::Deferred(held) => Some(held),
+        LocationSeal::Stopped => panic!("nothing stopped the send"),
     }
-    records
 }
 
-/// What a record is, for "nothing touched it": its event's id and bytes,
-/// where its commit stands, and each relay's status and attempt count.
-type Standing = (
-    nostr::prelude::EventId,
-    Vec<u8>,
-    FanoutMls,
-    Vec<FanoutTargetStatus>,
-    Vec<u32>,
-);
-
-async fn standing_of(member: &CircleMember, group: &GroupId) -> Vec<Standing> {
-    records_of(member, group)
-        .await
-        .into_iter()
-        .map(|record| {
-            (
-                record.event_id,
-                record.payload,
-                record.mls,
-                record.statuses,
-                record.attempts,
-            )
-        })
-        .collect()
-}
-
-async fn staged_ref(member: &CircleMember, group: &GroupId) -> Option<PendingStateRef> {
-    match member.session().epoch_state(group).await {
-        Some(EpochState::PendingPublish(staged)) => Some(staged.pending_ref()),
-        _ => None,
-    }
-}
-
-async fn sealed_by(sender: &CircleMember, group: &GroupId, latitude: f64) -> Event {
-    sender
-        .circle
-        .seal_location_for_test(group, &LocationMessage::new(latitude, 2.0))
-        .await
-        .expect("the member seals a location")
-        .0
-}
-
-/// Feeds `leaver`'s leave through `plane` and re-ticks it with fresh peer
-/// locations until the eviction is no longer merely due: it is staged (the
-/// projected roster drops the leaver).
-async fn feed_leave(plane: &Plane, fx: &CircleFixture, leaver: usize, witness: usize) -> Event {
-    feed_leave_to(&plane.processor, fx, leaver, witness).await
-}
-
-/// [`feed_leave`], through any processor: a plane's, or a session's own.
-async fn feed_leave_to(
-    processor: &EngineProcessor,
-    fx: &CircleFixture,
-    leaver: usize,
-    witness: usize,
-) -> Event {
-    let admin = fx.admin();
-    let id = ngid(admin, &fx.group).await;
-    let proposal = fx.members[leaver]
-        .circle
-        .propose_leave(&fx.group)
-        .await
-        .expect("the member proposes its leave")
-        .expect("a first leave in this epoch proposes");
-    processor.process_group_event(&proposal, &id).await;
-    let leaver_hex = fx.members[leaver].pubkey_hex();
-    feed_leave_ticks_to(processor, fx, witness, || async {
-        !roster(admin, &fx.group).await.contains(&leaver_hex)
-    })
-    .await;
-    proposal
-}
-
-/// Re-ticks `plane` with fresh locations from `witness` until `done`. The
-/// engine's deadlines for a leave run on its own clock, so each tick waits
-/// out the one the engine announces — never a time of this test's choosing,
-/// which a loaded machine would outrun — and the ingest that follows serves
-/// it.
-async fn feed_leave_ticks<F, Fut>(plane: &Plane, fx: &CircleFixture, witness: usize, done: F)
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    feed_leave_ticks_to(&plane.processor, fx, witness, done).await;
-}
-
-/// [`feed_leave_ticks`], through any processor.
-async fn feed_leave_ticks_to<F, Fut>(
-    processor: &EngineProcessor,
-    fx: &CircleFixture,
-    witness: usize,
-    done: F,
-) where
-    F: Fn() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let admin = fx.admin();
-    let id = ngid(admin, &fx.group).await;
-    for tick in 0..12 {
-        if done().await {
-            return;
-        }
-        let announced = match admin.session().eviction_due_after_for_test(&fx.group).await {
-            Some(wait) => Some(wait),
-            None => admin.session().receive_retick_after(&fx.group).await,
-        };
-        tokio::time::sleep(announced.unwrap_or_default() + Duration::from_millis(5)).await;
-        let location = sealed_by(
-            &fx.members[witness],
-            &fx.group,
-            f64::from(tick).mul_add(0.01, 1.0),
+/// Whether `member` has stamped `group` as one a peer's message was opened
+/// in: what the rotation repair reads to leave a live circle alone. When a
+/// peer's position last arrived is stamped apart from it: for a fix the bus
+/// carries, by the bus's reader; for one a call of the device's own replayed,
+/// by that call ([`arrived_at`]).
+fn heard_from_a_peer(member: &CircleMember, group: &GroupId) -> bool {
+    store(member)
+        .query_row(
+            "SELECT COUNT(*) FROM circle_health
+             WHERE nostr_group_id = ?1 AND last_inbound_event_at_ms IS NOT NULL",
+            [ngid(member, group).as_slice()],
+            |row| row.get::<_, i64>(0),
         )
-        .await;
-        processor.process_group_event(&location, &id).await;
-    }
-    assert!(done().await, "what the ticks were fed for never happened");
+        .expect("the stamp is read")
+        > 0
 }
 
-/// A three-member circle whose admin's live plane is in the foreground and
-/// has just recorded the eviction of a member who left: nothing sent yet.
-async fn an_eviction_recorded_in_the_foreground(relays: &[&str]) -> (CircleFixture, Plane) {
-    let (fx, plane, _leave) = an_eviction_recorded_with_its_leave(relays).await;
-    (fx, plane)
-}
+// ── A member who left ────────────────────────────────────────────────────────
 
-/// [`an_eviction_recorded_in_the_foreground`], with the leave it commits —
-/// and the control every "removal removes" assertion needs: before it left,
-/// the member read what the circle sealed.
-async fn an_eviction_recorded_with_its_leave(relays: &[&str]) -> (CircleFixture, Plane, Event) {
-    let fx = setup_circle(3, relays).await;
+/// What a member seals, for a test of what becomes of it.
+const LATITUDE: f64 = 48.25;
+
+/// A three-member circle on `relays` whose second member has left, the
+/// admin's plane in the foreground: the eviction is due and not made. With
+/// the leave it will commit — and the control every "the removal removes"
+/// assertion needs: the member who asked to leave still reads the circle.
+async fn a_departure_due(relays: &[&Relay]) -> (CircleFixture, Plane, Event) {
+    // The plane waits the engine's own deadlines out in place.
+    let members = vec![
+        CircleMember::running(),
+        CircleMember::new(),
+        CircleMember::new(),
+    ];
+    let fx = circle_of(members, relays).await;
     let before = sealed_by(&fx.members[2], &fx.group, 0.5).await;
+    let leave = leave_of(&fx, 1).await;
     assert!(
-        helpers::drive::reads(&fx.members[1], &before).await,
-        "control: the member reads the circle before it leaves",
+        reads(&fx.members[1], &before).await,
+        "control: the member who leaves reads the circle until it is out",
     );
-    let plane = Plane::over(&fx.admin().circle);
-    plane.processor.for_test().set_background_burst(false);
-    let leave = feed_leave(&plane, &fx, 1, 2).await;
+    make_a_departure_due(fx.admin(), &fx.group, &leave).await;
+    let plane = Plane::in_front(fx.admin());
+    assert_eq!(
+        plane.processor.drive_retry_after_ms(),
+        None,
+        "premise: nothing is owed a relay",
+    );
+    for relay in relays {
+        let _ = relay.taken();
+    }
     (fx, plane, leave)
 }
 
-/// The removal removes: the remaining member applies the driven eviction and
-/// reads what the admin seals afterwards; the member who left does not.
-async fn assert_the_eviction_removed(
-    admin: &CircleMember,
-    witness: &CircleMember,
-    leaver: &CircleMember,
-    group: &GroupId,
-    leave: &Event,
-    eviction: &Event,
-) {
-    helpers::drive::follows_the_eviction(witness, leave, eviction).await;
-    let after = sealed_by(admin, group, 9.5).await;
+/// A circle whose admin owes its relays the eviction of a member who left.
+struct Awaiting {
+    fx: CircleFixture,
+    plane: Plane,
+    /// The leave the eviction commits.
+    leave: Event,
+    /// The eviction, as its relays were sent it.
+    eviction: Event,
+    /// The admin's clock before the drive that sent it.
+    sent_from: u64,
+}
+
+/// [`a_departure_due`], and the foreground's drive has recorded the eviction
+/// and sent it once to each of `relays`, which read it and never answered.
+/// Each goes on so until the test has it answer.
+async fn an_eviction_awaiting(relays: &[&Relay]) -> Awaiting {
+    let (fx, plane, leave) = a_departure_due(relays).await;
+    for relay in relays {
+        relay.answers(Answer::Silent);
+    }
+    let sent_from = now_ms(fx.admin());
+    plane.drives().await;
+    let mut eviction = None;
+    for relay in relays {
+        let [sent] = <[Event; 1]>::try_from(relay.taken())
+            .unwrap_or_else(|_| panic!("premise: each relay was sent the eviction once"));
+        let first = eviction.get_or_insert_with(|| sent.clone());
+        assert!(*first == sent, "premise: one commit was made");
+    }
+    let eviction = eviction.expect("a relay");
     assert!(
-        helpers::drive::reads(witness, &after).await,
-        "the remaining member does not read what is sealed after the eviction",
+        awaits(fx.admin(), &fx.group, &eviction).await,
+        "premise: the eviction is recorded and no relay has answered for it",
+    );
+    Awaiting {
+        fx,
+        plane,
+        leave,
+        eviction,
+        sent_from,
+    }
+}
+
+impl Awaiting {
+    fn admin(&self) -> &CircleMember {
+        self.fx.admin()
+    }
+
+    /// The eviction stands: recorded and staged, neither applied nor undone.
+    async fn stands(&self) -> bool {
+        awaits(self.admin(), &self.fx.group, &self.eviction).await
+    }
+
+    /// The eviction was applied. The circle's roster leaves the member out
+    /// while its eviction is only staged, and lists it again once it is undone.
+    async fn is_applied(&self) -> bool {
+        staged(self.admin(), &self.fx.group).await.is_none()
+            && !roster(self.admin(), &self.fx.group).contains(&self.fx.members[1].pubkey_hex())
+    }
+}
+
+/// The removal removes: the remaining member applies `eviction` and reads
+/// what the admin seals afterwards; the member who left does not.
+async fn assert_the_eviction_removed(fx: &CircleFixture, leave: &Event, eviction: &Event) {
+    let (witness, leaver) = (&fx.members[2], &fx.members[1]);
+    let _ = takes_in(witness, &fx.group, &[leave.clone(), eviction.clone()]).await;
+    let after = sealed_by(fx.admin(), &fx.group, 9.5).await;
+    assert!(
+        !reads(leaver, &after).await,
+        "the member who left reads what is sealed after its eviction",
     );
     assert!(
-        !helpers::drive::reads(leaver, &after).await,
-        "the member who left reads what is sealed after its eviction",
+        reads(witness, &after).await,
+        "the remaining member does not read what is sealed after the eviction",
     );
 }
 
 // ── Staging and driving ──────────────────────────────────────────────────────
 
-/// In the foreground the eviction of a member who left is recorded as a
-/// durable fanout in the hold that staged it, handed to nobody, and sent by
-/// the drive through the fanout transport, and applied on the relay's acknowledgement. The ingest itself sends nothing:
-/// no relay call is made until the drive runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// In the foreground the eviction of a member who left is made by the drive:
+/// its durable record stands before a relay holds a byte of it, it is sent
+/// once, and applied on the relay's acknowledgement and not before. Taking
+/// the leave in sends nothing.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removal_owed_after_a_departure_is_recorded_in_the_foreground_and_sent_by_the_drive() {
-    let (fx, plane, leave) = an_eviction_recorded_with_its_leave(&[RELAY]).await;
-    let admin = fx.admin();
-    let leaver = fx.members[1].pubkey_hex();
-
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the eviction has exactly one record"));
-    assert_eq!(
-        (record.mls, record.targets.as_slice()),
-        (FanoutMls::Pending, &[RELAY.to_owned()][..]),
-    );
-    assert_eq!(
-        plane.transport.call_count(),
-        0,
-        "the ingest worker called a relay: a drive must run off it",
-    );
-    assert!(staged_ref(admin, &fx.group).await.is_some());
-
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    plane.processor.for_test().drive_due().await;
-
-    let calls = plane.transport.calls();
-    assert_eq!(
-        calls.len(),
-        1,
-        "the eviction was not sent once to its relay"
-    );
-    let eviction = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert!(eviction.kind == Kind::Custom(445) && eviction.id == record.event_id);
-    assert!(!roster(admin, &fx.group).await.contains(&leaver));
-    assert!(staged_ref(admin, &fx.group).await.is_none());
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
+    let (admin, leaver) = (fx.admin(), fx.members[1].pubkey_hex());
+    let leave = leave_of(&fx, 1).await;
+    let _ = relay.taken();
+    let plane = Plane::in_front(admin);
+    let _ = plane
+        .processor
+        .process_group_event(&leave, &ngid(admin, &fx.group))
+        .await;
+    let wait = eviction_due_in(admin, &fx.group).await.expect("owed");
+    admin.clocks.step_the_window(Duration::from_millis(wait));
     assert!(
-        records_of(admin, &fx.group).await.is_empty(),
+        relay.taken().is_empty() && stored_records(admin).is_empty(),
+        "taking a leave in made or sent something",
+    );
+
+    let mut unanswered = Unanswered::on(&relay, || Verdict::Keep);
+    let mut drive = Box::pin(plane.drives());
+    let eviction = unanswered.reached_by(&mut drive).await;
+    let records = stored_records(admin);
+    assert!(
+        records.len() == 1 && is_of(&records[0], &eviction) && is_pending(&records[0]),
+        "a relay holds the eviction with no record of it, or it was applied unanswered",
+    );
+    unanswered.answers();
+    drive.await;
+
+    assert!(
+        relay.taken() == [eviction.clone()],
+        "the eviction was not sent once to its relay",
+    );
+    assert!(
+        !roster(admin, &fx.group).contains(&leaver),
+        "an acknowledged eviction was not applied",
+    );
+    assert!(
+        nothing_is_left(admin, &fx.group).await,
         "one relay, one acknowledgement: the record has ended",
     );
-    assert!(plane.unrecorded.handed().is_empty());
-    assert_the_eviction_removed(
-        admin,
-        &fx.members[2],
-        &fx.members[1],
-        &fx.group,
-        &leave,
-        &eviction,
-    )
-    .await;
+    assert_the_eviction_removed(&fx, &leave, &eviction).await;
 }
 
-/// A processor with no transport still records what it stages in the
-/// foreground, hands it to nobody, and leaves the record for a plane that has
-/// a transport — which then sends exactly those bytes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A processor with no driver of its own makes the eviction its circle owes
+/// at the advance its open drains, under a record like any other. It calls no
+/// relay again for it, however long it has been due, and the next plane that
+/// drives sends exactly those bytes.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_live_plane_with_no_transport_stages_and_leaves_the_row_for_the_next_plane() {
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Silent).await;
+    let (fx, plane, leave) = a_departure_due(&[&relay]).await;
+    drop(plane);
     let admin = fx.admin();
-    let processor = EngineProcessor::new(Arc::clone(&admin.circle), EventBus::new());
-    processor.for_test().set_background_burst(false);
-    let plane = Plane {
-        processor,
-        transport: Arc::new(ScriptedFanout::default()),
-        unrecorded: Recording::acking(true),
-        clock: Clock::at(0),
-        bus: EventBus::new().subscribe(),
-    };
-    feed_leave(&plane, &fx, 1, 2).await;
+    let undriven = EngineProcessor::new(Arc::clone(&admin.circle), EventBus::new());
+    undriven.for_test().set_background_burst(false);
+    admin
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(&fx.group));
+    undriven.drain_open_advance().await;
+    let [eviction] = <[Event; 1]>::try_from(relay.taken())
+        .unwrap_or_else(|_| panic!("the eviction was not made once"));
+    assert!(awaits(admin, &fx.group, &eviction).await, "nor recorded");
 
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the eviction has exactly one record"));
-    assert_eq!(record.mls, FanoutMls::Pending);
-    plane.processor.for_test().drive_due().await;
-    let [left] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the record was not left as it was"));
-    assert!(left.event_id == record.event_id && left.mls == FanoutMls::Pending);
-    assert!(left.attempts.iter().all(|attempts| *attempts == 0));
+    let before = records_of(admin, &fx.group).await;
+    relay.answers(Answer::Accepted);
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    undriven.for_test().drive_due().await;
+    assert!(
+        relay.taken().is_empty() && records_of(admin, &fx.group).await == before,
+        "a processor with no driver drove a stored record",
+    );
 
-    // A plane that has a transport.
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    let publishing: Publishing<'_, dyn FanoutSend> = Publishing {
-        fanout: plane.transport.as_ref(),
-        publisher: plane.unrecorded.as_ref(),
-        clock: plane.clock.as_ref(),
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    };
-    let _ = publishing.resume(&admin.circle).await;
-    let calls = plane.transport.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].event_id, record.event_id);
-    assert!(!roster(admin, &fx.group)
-        .await
-        .contains(&fx.members[1].pubkey_hex()));
+    Plane::in_front(admin).drives().await;
+    assert!(
+        relay.taken() == [eviction.clone()],
+        "the next plane did not send the recorded bytes once",
+    );
+    assert!(nothing_is_left(admin, &fx.group).await);
+    assert_the_eviction_removed(&fx, &leave, &eviction).await;
 }
 
 /// What a session that has only been started and a background burst make
-/// of a departure: nothing at all. The eviction comes due and stays due —
-/// nothing staged, nothing recorded, nothing handed to any publisher, and no
-/// relay taken — and the session goes on receiving. The foreground that
-/// follows makes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// of a departure: nothing at all. The eviction comes due and stays owed —
+/// nothing left staged, nothing recorded and no relay asked — and the session
+/// goes on receiving. The foreground that follows makes it, with nothing
+/// arriving.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_started_session_and_a_burst_make_nothing_of_a_departure() {
     for lifecycle in [Lifecycle::Launched, Lifecycle::Burst] {
-        let fx = setup_circle(3, &[RELAY]).await;
-        let admin = fx.admin();
-        // Caught up, as a sweep or the live plane's end of stored events makes it.
-        admin.session().mark_caught_up_for_test(&fx.group);
-        let plane = Plane::over(&admin.circle);
-        if lifecycle == Lifecycle::Burst {
-            plane.processor.for_test().set_background_burst(true);
-        }
-        assert_eq!(plane.processor.lifecycle(), lifecycle);
-        let id = ngid(admin, &fx.group).await;
-        let leave = fx.members[1]
-            .circle
-            .propose_leave(&fx.group)
-            .await
-            .expect("the member proposes its leave")
-            .expect("a first leave in this epoch proposes");
-        plane.processor.process_group_event(&leave, &id).await;
-        let due = || async {
-            admin
-                .session()
-                .eviction_due_after_for_test(&fx.group)
-                .await
-                .is_some_and(|wait| wait.is_zero())
-        };
-        feed_leave_ticks(&plane, &fx, 2, &due).await;
-        for tick in 0..3_u32 {
-            let fix = sealed_by(
-                &fx.members[2],
-                &fx.group,
-                f64::from(tick).mul_add(0.01, 3.0),
-            )
-            .await;
+        let relay = Relay::start(Answer::Accepted).await;
+        let (fx, plane, leave) = a_departure_due(&[&relay]).await;
+        let (admin, witness) = (fx.admin(), &fx.members[2]);
+        let id = ngid(admin, &fx.group);
+        plane.enters(lifecycle);
+        for latitude in [3.0, 3.01, 3.02] {
+            let fix = sealed_by(witness, &fx.group, latitude).await;
             assert_eq!(
                 plane.processor.process_group_event(&fix, &id).await,
                 GroupProcessOutcome::Applied,
                 "{lifecycle:?}: the session stopped receiving while an eviction was due",
             );
-            plane.processor.for_test().drive_due().await;
+            plane.drives().await;
         }
+        let owed = eviction_due_in(admin, &fx.group).await;
         assert!(
-            due().await
-                && staged_ref(admin, &fx.group).await.is_none()
-                && records_of(admin, &fx.group).await.is_empty()
-                && roster(admin, &fx.group).await.len() == 3,
+            owed.is_some()
+                && nothing_is_left(admin, &fx.group).await
+                && roster(admin, &fx.group).len() == 3,
             "{lifecycle:?}: the eviction of a member who left was staged or recorded",
         );
         assert!(
-            plane.unrecorded.handed().is_empty() && plane.transport.call_count() == 0,
-            "{lifecycle:?}: something was published for a departure, or a relay taken",
+            relay.changes().is_empty(),
+            "{lifecycle:?}: something was sent for a departure",
         );
 
-        // The foreground that follows makes it, with nothing arriving: its
-        // drive gives the circle the full advance, under a record.
-        plane.processor.for_test().set_background_burst(false);
-        plane.transport.answer(RELAY, [Answer::Accepted]);
-        plane.processor.for_test().drive_due().await;
+        plane.enters(Lifecycle::Foreground);
+        admin
+            .clocks
+            .step_the_window(Duration::from_millis(owed.unwrap_or_default()));
+        plane.drives().await;
+        let sent = relay.changes();
         assert!(
-            staged_ref(admin, &fx.group).await.is_none()
-                && plane.transport.calls().len() == 1
-                && !roster(admin, &fx.group)
-                    .await
-                    .contains(&fx.members[1].pubkey_hex()),
+            sent.len() == 1
+                && nothing_is_left(admin, &fx.group).await
+                && !roster(admin, &fx.group).contains(&fx.members[1].pubkey_hex()),
             "{lifecycle:?}: the next foreground's drive did not make the eviction left due",
         );
+        assert_the_eviction_removed(&fx, &leave, &sent[0]).await;
     }
 }
 
 /// A record stored, sent before and due, met by each lifecycle that is not
-/// the foreground. A session only started and a background burst drive it
-/// in the mode that only finishes: the same bytes go to the relay that is
-/// due and the commit it acknowledges is confirmed — and what is left of the
-/// record is the foreground's. A session that has left the foreground and
-/// is in no burst drives nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// the foreground. A session only started and a background burst finish it:
+/// the same bytes go to each relay that is due, and the commit one of them
+/// acknowledges is applied. A session that has left the foreground and is in
+/// no burst drives nothing.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_record_sent_before_and_due_is_finished_by_a_started_session_and_by_a_burst() {
     for lifecycle in [Lifecycle::Launched, Lifecycle::Burst, Lifecycle::Background] {
-        let (fx, mut plane) = an_eviction_recorded_in_the_foreground(&[RELAY, OTHER]).await;
-        let admin = fx.admin();
-        let leaver = fx.members[1].pubkey_hex();
-        // Its first send, in the foreground: unanswered by both.
-        for relay in [RELAY, OTHER] {
-            plane.transport.answer(relay, [Answer::Silent]);
-        }
-        plane.processor.for_test().drive_due().await;
-        let first = plane.transport.calls();
-        assert_eq!(first.len(), 2, "premise: sent once to each relay");
+        let (one, two) = (
+            Relay::start(Answer::Silent).await,
+            Relay::start(Answer::Silent).await,
+        );
+        let mut owed = an_eviction_awaiting(&[&one, &two]).await;
+        let group = owed.fx.group.clone();
         // A peer's fix arrives behind the pending eviction and waits unread.
-        let waiting = sealed_by(&fx.members[2], &fx.group, 9.5).await;
-        let id = ngid(admin, &fx.group).await;
+        let waiting = sealed_by(&owed.fx.members[2], &group, LATITUDE).await;
+        let id = ngid(owed.admin(), &group);
         assert_eq!(
-            plane.processor.process_group_event(&waiting, &id).await,
+            owed.plane
+                .processor
+                .process_group_event(&waiting, &id)
+                .await,
             GroupProcessOutcome::Buffered,
             "premise: held unread behind the pending commit",
         );
-        let _ = plane.locations();
-        let before = standing_of(admin, &fx.group).await;
+        let _ = owed.plane.locations();
+        let before = records_of(owed.admin(), &group).await;
+        assert!(!heard_from_a_peer(owed.admin(), &group), "premise");
+        let _ = (one.taken(), two.taken());
 
-        match lifecycle {
-            Lifecycle::Launched => plane.processor.for_test().note_launched(),
-            Lifecycle::Burst => plane.processor.for_test().set_background_burst(true),
-            _ => plane.processor.for_test().leave_foreground(),
-        }
-        assert_eq!(plane.processor.lifecycle(), lifecycle);
-        plane.clock.set(3_600 * SECOND_MS);
-        plane.transport.answer(RELAY, [Answer::Accepted]);
-        plane.processor.for_test().drive_due().await;
-
-        let calls = plane.transport.calls();
+        owed.plane.enters(lifecycle);
+        one.answers(Answer::Accepted);
+        owed.plane.drives_after(owed.admin(), HOUR_MS).await;
+        let (first, second) = (one.taken(), two.taken());
         if lifecycle == Lifecycle::Background {
             assert!(
-                calls.is_empty()
-                    && standing_of(admin, &fx.group).await == before
-                    && staged_ref(admin, &fx.group).await.is_some(),
+                first.is_empty()
+                    && second.is_empty()
+                    && records_of(owed.admin(), &group).await == before
+                    && owed.stands().await,
                 "a session in no burst and out of the foreground drove a stored record",
             );
             continue;
         }
         assert!(
-            calls.len() == 2
-                && calls
-                    .iter()
-                    .all(|call| call.event_id == first[0].event_id
-                        && call.payload == first[0].payload),
+            first == [owed.eviction.clone()]
+                && second.iter().all(|event| *event == owed.eviction)
+                && second.len() <= 1,
             "the relays that were due were not each sent the same bytes once",
         );
-        let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-            .unwrap_or_else(|_| panic!("a drive that only finishes ended or replaced a record"));
         assert!(
-            record.mls == FanoutMls::Confirmed
-                && staged_ref(admin, &fx.group).await.is_none()
-                && !roster(admin, &fx.group).await.contains(&leaver),
-            "an acknowledged eviction was not confirmed by a drive that only finishes",
-        );
-        assert!(
-            plane.unrecorded.handed().is_empty(),
-            "a drive that only finishes handed something to a publisher, or parked it",
+            owed.is_applied().await,
+            "an acknowledged eviction was not applied by a drive that only finishes",
         );
         // What waited behind the commit is replayed by that confirm and
-        // reaches the store, the circle's arrival stamp and the bus.
+        // reaches the store, the circle's stamp and the bus.
+        let seen = owed.plane.locations();
+        let witness = &owed.fx.members[2];
         assert!(
-            plane
-                .locations()
-                .iter()
-                .any(|(sender, content)| *sender == fx.members[2].pubkey_hex()
-                    && content.contains("9.5"))
-                && helpers::drive::stored_fix(admin, &fx.group, &fx.members[2], 9.5).await
-                && helpers::drive::arrived_at(admin, &fx.group).await.is_some(),
-            "a fix replayed by a finish-only confirm did not reach the store, the arrival \
+            fixes_of(&seen, witness, LATITUDE) == 1
+                && stored_fix(owed.admin(), &group, witness, LATITUDE)
+                && heard_from_a_peer(owed.admin(), &group),
+            "a fix replayed by a finish-only confirm did not reach the store, its circle's \
              stamp and the bus",
         );
-        // The relay still owed is the foreground's: asked again in the same
-        // lifecycle, the record makes no call.
-        plane.clock.set(2 * 3_600 * SECOND_MS);
-        plane.processor.for_test().drive_due().await;
-        assert_eq!(
-            plane.transport.call_count(),
-            0,
-            "a drive that only finishes went on with an applied commit's record",
+        // The relay still owed is offered the applied commit's own bytes and
+        // nothing else, until it takes them.
+        two.answers(Answer::Accepted);
+        owed.plane.drives_after(owed.admin(), 2 * HOUR_MS).await;
+        assert!(
+            two.taken() == [owed.eviction.clone()] && one.taken().is_empty(),
+            "the relay still owed the applied commit was not offered it once more",
         );
+        assert!(nothing_is_left(owed.admin(), &group).await);
     }
 }
 
@@ -665,1311 +785,1318 @@ async fn a_record_sent_before_and_due_is_finished_by_a_started_session_and_by_a_
 
 /// A peer's fix that waited behind the pending eviction is replayed by the
 /// confirm and reaches the same three places an ingested fix does: the
-/// last-known store, the circle's "a peer's fix arrived" stamp, and the bus.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// last-known store, the circle's stamp of when a peer was last heard, and
+/// the bus.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fix_replayed_inside_a_live_plane_confirm_reaches_store_liveness_and_the_bus() {
-    let (fx, mut plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
-    let admin = fx.admin();
-    let id = ngid(admin, &fx.group).await;
-    let witness = &fx.members[2];
-    let _ = plane.locations();
-    let arrived = || {
-        admin
-            .circle
-            .circle_health(&id)
-            .expect("the stamp is read")
-            .last_peer_event_at_ms
-    };
-    let arrived_before = arrived();
+    let relay = Relay::start(Answer::Silent).await;
+    let mut owed = an_eviction_awaiting(&[&relay]).await;
+    let group = owed.fx.group.clone();
+    let _ = owed.plane.locations();
+    assert!(!heard_from_a_peer(owed.admin(), &group), "premise");
 
     // Sealed at the epoch the eviction leaves, while the eviction is pending:
     // the engine holds it unread.
-    let waiting = sealed_by(witness, &fx.group, 48.25).await;
-    let outcome = plane.processor.process_group_event(&waiting, &id).await;
+    let waiting = sealed_by(&owed.fx.members[2], &group, LATITUDE).await;
+    let id = ngid(owed.admin(), &group);
+    let outcome = owed
+        .plane
+        .processor
+        .process_group_event(&waiting, &id)
+        .await;
     assert_eq!(outcome, GroupProcessOutcome::Buffered);
-    assert!(plane.locations().is_empty(), "a held fix reached the bus");
-
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    plane.processor.for_test().drive_due().await;
-
-    let seen = plane.locations();
-    assert_eq!(seen.len(), 1, "the replayed fix did not reach the bus once");
-    assert_eq!(seen[0].0, witness.pubkey_hex());
-    assert!(seen[0].1.contains("48.25"));
-    let stored = admin
-        .circle
-        .snapshot_last_known_for_circle(&id, haven_core::util::unix_now_secs())
-        .expect("the store is read");
     assert!(
-        stored
-            .iter()
-            .any(|row| row.sender_pubkey == witness.pubkey_hex()
-                && (row.latitude - 48.25).abs() < 1e-9),
+        owed.plane.locations().is_empty()
+            && !stored_fix(owed.admin(), &group, &owed.fx.members[2], LATITUDE),
+        "a held fix reached the bus or the store",
+    );
+
+    relay.answers(Answer::Accepted);
+    owed.plane.drives_after(owed.admin(), HOUR_MS).await;
+    assert!(owed.is_applied().await, "premise: the eviction confirmed");
+    let seen = owed.plane.locations();
+    let witness = &owed.fx.members[2];
+    assert!(
+        seen.len() == 1 && fixes_of(&seen, witness, LATITUDE) == 1,
+        "the replayed fix did not reach the bus once",
+    );
+    assert!(
+        stored_fix(owed.admin(), &group, witness, LATITUDE),
         "the replayed fix is not in the last-known store",
     );
     assert!(
-        arrived() > arrived_before,
-        "the replayed fix did not stamp its circle as one a fix arrived in",
+        heard_from_a_peer(owed.admin(), &group),
+        "the replayed fix did not stamp its circle as one a peer was heard in",
+    );
+}
+
+/// The same fix, replayed by the confirm of a call the app makes of the
+/// circle itself: no plane hands it on, so that call stores it and stamps when
+/// a peer's position last arrived in the circle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fix_replayed_inside_a_calls_own_confirm_is_stored_and_stamps_its_arrival() {
+    let relay = Relay::start(Answer::Silent).await;
+    let owed = an_eviction_awaiting(&[&relay]).await;
+    let (admin, group) = (owed.admin(), &owed.fx.group);
+    let witness = &owed.fx.members[2];
+    let waiting = sealed_by(witness, group, LATITUDE).await;
+    assert_eq!(
+        owed.plane
+            .processor
+            .process_group_event(&waiting, &ngid(admin, group))
+            .await,
+        GroupProcessOutcome::Buffered,
+        "premise: held unread behind the pending commit",
+    );
+    assert!(
+        arrived_at(admin, group).is_none() && !stored_fix(admin, group, witness, LATITUDE),
+        "premise: nothing of a peer's has arrived",
+    );
+
+    relay.answers(Answer::Accepted);
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    let driven = admin.circle.drive_foreground(now_ms(admin)).await;
+    assert!(
+        driven.is_ok() && owed.is_applied().await,
+        "premise: the eviction confirmed",
+    );
+    assert!(
+        stored_fix(admin, group, witness, LATITUDE),
+        "the replayed fix is not in the last-known store",
+    );
+    assert!(
+        arrived_at(admin, group).is_some(),
+        "the replayed fix did not stamp when a peer's position last arrived",
     );
 }
 
 /// A relay that never answers leaves the eviction recorded and awaiting:
-/// never applied and never rolled back. The drive
-/// says when the relay is next due and keeps that for whoever schedules, and
-/// a drive before then calls nobody.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// never applied and never rolled back. The drive says when the relay is next
+/// due and keeps that for whoever schedules; a drive before then calls
+/// nobody, and the one at it sends the same bytes.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unanswered_drive_leaves_the_record_awaiting_and_says_when_it_is_next_due() {
-    let (fx, plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
-    let admin = fx.admin();
-    let pending = staged_ref(admin, &fx.group).await.expect("staged");
-    assert_eq!(plane.processor.drive_retry_after_ms(), None);
+    let relay = Relay::start(Answer::Accepted).await;
+    let owed = an_eviction_awaiting(&[&relay]).await;
+    let due = owed
+        .plane
+        .processor
+        .drive_retry_after_ms()
+        .expect("an unanswered relay is due again");
+    assert!(due > 20 * SECOND_MS, "premise: a wait to fit two drives in");
 
-    plane.transport.answer(RELAY, [Answer::Silent]);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(plane.transport.calls().len(), 1);
-    assert_eq!(staged_ref(admin, &fx.group).await, Some(pending));
-    assert_eq!(
-        plane.processor.drive_retry_after_ms(),
-        Some(30 * SECOND_MS),
-        "an unanswered relay is due again after MDK's first wait",
-    );
-
-    // Asked again at once, and again a second before the relay is due.
-    for offset in [0, 29 * SECOND_MS] {
-        plane.clock.set(offset);
-        plane.processor.for_test().drive_due().await;
-        assert_eq!(
-            plane.transport.call_count(),
-            0,
+    // Asked again at once, and again half the wait before the relay is due.
+    for passes in [0, due / 2] {
+        owed.plane.drives_after(owed.admin(), passes).await;
+        assert!(
+            relay.taken().is_empty(),
             "a relay that is not due was called",
         );
+        assert!(owed.stands().await);
     }
-    assert_eq!(staged_ref(admin, &fx.group).await, Some(pending));
+    let left = owed
+        .plane
+        .processor
+        .drive_retry_after_ms()
+        .expect("still owed");
+    assert!(
+        left <= due - due / 2,
+        "the hint was put off by a drive that called nobody",
+    );
+    owed.plane.drives_after(owed.admin(), left).await;
+    assert!(
+        relay.taken() == [owed.eviction.clone()] && owed.stands().await,
+        "the relay was not sent the same bytes when it was due",
+    );
 }
 
-// ── A change the user queued (the one-attempt reservation) ───────────────────
+// ── A change the user queued ─────────────────────────────────────────────────
 
-/// A circle of three whose second member is an admin too, has asked for the
-/// third to be removed while its sends were gated, and has since caught up
-/// on a plane that does not drive: the removal is still queued, the circle's
-/// convergence pass has closed, and nothing has given the removal its one
-/// attempt. Until something does, this device applies no commit it receives.
-struct Reserved {
+/// What Bob asks for while his circle settles a peer's commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// Everybody but Alice and himself removed.
+    Removal,
+    /// The circle moved off its second relay, which removes nobody.
+    Relays,
+}
+
+/// A circle of Alice, Bob, a bystander and others, Alice and Bob its admins.
+/// Bob asked for a change while a commit of Alice's was settling, so the
+/// engine queued it, and has since applied that commit in a hold that may
+/// send nothing of its own: caught up, and his change still queued.
+struct Queued {
     alice: CircleMember,
     bob: CircleMember,
-    carol: CircleMember,
+    /// The member Alice's commit made an admin: no change here names them.
+    bystander: CircleMember,
+    others: Vec<CircleMember>,
     group: GroupId,
+    /// The circle's relays.
+    relay: Relay,
+    spare: Relay,
 }
 
-async fn a_removal_left_queued_behind_a_closed_pass() -> Reserved {
-    a_change_left_queued_behind_a_closed_pass(true).await
+/// The one commit `relays` were handed since they were last asked.
+fn the_commit(relays: [&Relay; 2]) -> Event {
+    let mut sent = relays[0].changes();
+    sent.extend(relays[1].changes());
+    assert!(
+        !sent.is_empty() && sent.iter().all(|event| *event == sent[0]),
+        "premise: one commit was sent",
+    );
+    sent.remove(0)
 }
 
-/// As above; with `removal` false what is queued is a relay change, which
-/// removes nobody.
-async fn a_change_left_queued_behind_a_closed_pass(removal: bool) -> Reserved {
-    left_queued_behind_a_closed_pass(3, removal).await.0
+/// `by` moves `group` onto `relays`.
+async fn moves(by: &CircleMember, group: &GroupId, relays: &[&Relay]) {
+    let ways: Vec<String> = relays.iter().map(|relay| relay.way.clone()).collect();
+    let made = by.circle.update_circle_relays_driven(group, &ways).await;
+    assert!(
+        made.is_ok_and(|made| made.status == EvolutionStatus::Confirmed),
+        "premise: the circle was moved",
+    );
 }
 
-/// A circle of `size` in which Bob has queued one change behind a pass he
-/// cannot close: a removal of everybody but Alice and himself — Carol, and
-/// whoever comes back beside the circle — or a relay change.
-async fn left_queued_behind_a_closed_pass(
-    size: usize,
-    removal: bool,
-) -> (Reserved, Vec<CircleMember>) {
-    let fx = setup_circle(size, &[RELAY]).await;
-    let group = fx.group.clone();
-    let mut members = fx.members;
-    let also = members.split_off(3);
-    let carol = members.remove(2);
-    let bob = members.remove(1);
-    let alice = members.remove(0);
-    let promote = alice
-        .circle
-        .admin_handoff_for_test(&group, &bob.keys.public_key())
-        .await
-        .expect("promote");
-    for member in [&bob, &carol].into_iter().chain(&also) {
-        member
-            .session()
-            .process_event_settled_for_test(&promote)
-            .await
-            .expect("applies the promotion");
+/// `named` other members beside Alice, Bob and the bystander.
+async fn a_change_left_queued(named: usize, asked: Asked) -> Queued {
+    let (relay, spare) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(3 + named, &[&relay]).await;
+    co_admin(&fx, &relay.behind).await;
+    let (alice, mut others, group) = split(fx);
+    let bob = others.remove(0);
+    let bystander = others.remove(0);
+    let peers = || others.iter().chain([&bystander]);
+    let _ = (relay.taken(), spare.taken());
+
+    // The circle is moved onto both relays, and Bob's foreground has seen it.
+    moves(&alice, &group, &[&relay, &spare]).await;
+    let moved = the_commit([&relay, &spare]);
+    for peer in peers().chain([&bob]) {
+        let _ = takes_in(peer, &group, std::slice::from_ref(&moved)).await;
     }
-    // Alice commits twice; Bob holds only the second, which he cannot chain,
-    // so what he asks for is queued until the first reaches him.
-    let mut commits = Vec::new();
-    let tip_before_second = {
-        let first = alice
-            .circle
-            .update_relays_for_test(&group, &[RELAY.to_string(), OTHER.to_string()])
-            .await
-            .expect("a relay change");
-        commits.push(first);
-        alice.circle.group_epoch(&group).await.expect("epoch")
-    };
-    alice
+    let driven = bob.circle.drive_foreground(now_ms(&bob)).await;
+    assert!(driven.is_ok(), "premise: Bob's app drove in front");
+    assert_eq!(
+        seal_held(&bob, &group, DriveMode::FinishOnly).await,
+        None,
+        "premise: nothing holds the circle yet",
+    );
+    let _ = (relay.taken(), spare.taken());
+
+    let heir = bystander.keys.public_key();
+    let raised = alice.circle.admin_handoff_driven(&group, &heir).await;
+    assert!(raised.is_ok_and(|raised| raised.status == EvolutionStatus::Confirmed));
+    let raised = the_commit([&relay, &spare]);
+    for peer in peers() {
+        let _ = takes_in(peer, &group, std::slice::from_ref(&raised)).await;
+    }
+    let _ = bob
         .circle
-        .update_relays_for_test(&group, &[RELAY.to_string()])
+        .ingest_for_test(&raised)
         .await
-        .expect("a second relay change");
-    let row = alice
-        .session()
-        .stored_convergence_input_for_test(&group, OpenMlsContentKind::Commit, tip_before_second)
-        .await
-        .expect("alice's second commit");
-    bob.session()
-        .stage_convergence_input_for_test(&row, MessageState::Retryable, 0)
-        .await
-        .expect("bob holds the commit he cannot chain");
-    let asked = if removal {
-        let named: Vec<String> = std::iter::once(&carol)
-            .chain(&also)
-            .map(CircleMember::pubkey_hex)
-            .collect();
-        bob.session().remove_members(&group, &named).await
-    } else {
-        bob.session()
-            .update_relays(&group, vec![RELAY.to_string(), OTHER.to_string()])
-            .await
+        .expect("the commit is taken in");
+    let made = match asked {
+        Asked::Removal => {
+            let named: Vec<String> = others.iter().map(CircleMember::pubkey_hex).collect();
+            bob.circle.remove_members_driven(&group, &named).await
+        }
+        Asked::Relays => {
+            let ways = [relay.way.clone()];
+            bob.circle.update_circle_relays_driven(&group, &ways).await
+        }
     };
     assert!(
-        asked.is_ok_and(|effects| !effects.queued.is_empty()),
+        made.is_ok_and(|made| made.status == EvolutionStatus::Queued),
         "premise: the change is queued",
     );
-    // Caught up on a plane with no driver.
-    let undriven = EngineProcessor::new(Arc::clone(&bob.circle), EventBus::new());
-    let id = ngid(&bob, &group).await;
-    let _ = undriven.process_group_event(&commits[0], &id).await;
-    assert_eq!(
-        (
-            bob.circle.group_epoch(&group).await.expect("epoch"),
-            queue_len(&bob, &group).await
-        ),
-        (alice.circle.group_epoch(&group).await.expect("epoch"), 1),
-        "premise: caught up, and the removal still queued",
+    let _ = settle(&bob, &group).await;
+    assert!(
+        epoch(&bob, &group) == epoch(&alice, &group)
+            && queued(&bob, &group) == 1
+            && nothing_is_left(&bob, &group).await,
+        "premise: caught up, and the change still queued",
     );
-    let reserved = Reserved {
+    let _ = (relay.taken(), spare.taken());
+    Queued {
         alice,
         bob,
-        carol,
+        bystander,
+        others,
         group,
-    };
-    (reserved, also)
+        relay,
+        spare,
+    }
 }
 
-async fn queue_len(member: &CircleMember, group: &GroupId) -> usize {
-    member
-        .session()
-        .queued_intent_count_for_test(group)
-        .await
-        .expect("the queue")
+impl Queued {
+    /// Bob's process starts again on clocks whose convergence window ends by
+    /// itself: his live plane waits the engine's own deadlines out in place.
+    fn on_a_running_window(self) -> Self {
+        let ClosedMember { keys, dir, .. } = self.bob.closed();
+        let bob = ClosedMember {
+            keys,
+            dir,
+            clocks: MemberClocks::running(),
+        }
+        .opened();
+        assert!(queued(&bob, &self.group) == 1, "premise: still queued");
+        Self { bob, ..self }
+    }
+
+    /// A peer's commit that removes nobody, which everybody but Bob takes in:
+    /// the bystander is an admin no longer.
+    async fn another_commit(&self) -> Event {
+        self.forget();
+        let made = self.bystander.circle.self_demote_driven(&self.group).await;
+        assert!(made.is_ok_and(|made| made.status == EvolutionStatus::Confirmed));
+        let commit = the_commit([&self.relay, &self.spare]);
+        for peer in self.others.iter().chain([&self.alice]) {
+            let _ = takes_in(peer, &self.group, std::slice::from_ref(&commit)).await;
+        }
+        self.forget();
+        commit
+    }
+
+    /// Alice removes `member`; the commit, as the relay was sent it.
+    async fn alice_removes(&self, member: &CircleMember) -> Event {
+        self.forget();
+        let made = self
+            .alice
+            .circle
+            .remove_members_driven(&self.group, &[member.pubkey_hex()])
+            .await
+            .expect("the removal is asked for");
+        assert!(
+            made.status == EvolutionStatus::Confirmed,
+            "premise: the other admin removed the member"
+        );
+        let commit = the_commit([&self.relay, &self.spare]);
+        self.forget();
+        commit
+    }
+
+    /// Both relays answer every change so from here on.
+    fn relays_answer(&self, answer: Answer) {
+        self.relay.answers(answer);
+        self.spare.answers(answer);
+    }
+
+    fn forget(&self) {
+        let _ = (self.relay.taken(), self.spare.taken());
+    }
+
+    /// The commits and proposals the circle's relays were handed.
+    fn sent(&self) -> Vec<Event> {
+        let mut sent = self.relay.changes();
+        sent.extend(self.spare.changes());
+        sent
+    }
+
+    /// Whether Bob still lists every one of the others.
+    fn lists_the_others(&self) -> bool {
+        let roster = roster(&self.bob, &self.group);
+        self.others
+            .iter()
+            .all(|other| roster.contains(&other.pubkey_hex()))
+    }
+
+    fn named(&self) -> Vec<String> {
+        let mut named: Vec<String> = self.others.iter().map(CircleMember::pubkey_hex).collect();
+        named.sort();
+        named
+    }
+
+    /// What a log line of this circle may not hold.
+    fn needles(&self) -> Vec<String> {
+        let mut needles = self.named();
+        needles.extend([
+            self.bob.pubkey_hex(),
+            self.alice.pubkey_hex(),
+            self.bystander.pubkey_hex(),
+            hex::encode(self.group.as_slice()),
+            hex::encode(ngid(&self.bob, &self.group)),
+            self.relay.way.trim_start_matches("ws://").to_owned(),
+            self.spare.way.trim_start_matches("ws://").to_owned(),
+        ]);
+        needles
+    }
+
+    fn names_nobody(&self, lines: &[LogLine]) {
+        let lines = haven_core_lines(lines);
+        assert!(!lines.is_empty(), "premise: the capture is not vacuous");
+        let needles = self.needles();
+        let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+        assert_no_needles(&lines, &needles);
+    }
+
+    /// Bob's removal is set aside: made by his foreground, and refused by
+    /// every relay before it was looked at. His circle is told, and held for
+    /// whom it named.
+    async fn set_aside(&self, plane: &Plane) {
+        self.relays_answer(Answer::AuthRequired);
+        self.forget();
+        plane.enters(Lifecycle::Foreground);
+        plane.drives().await;
+        assert!(
+            !self.sent().is_empty()
+                && queued(&self.bob, &self.group) == 0
+                && nothing_is_left(&self.bob, &self.group).await
+                && self.lists_the_others(),
+            "premise: every relay's refusal undid the removal",
+        );
+        self.relays_answer(Answer::Accepted);
+        self.assert_held_for(&self.named()).await;
+    }
+
+    /// Whether Bob's circle is told that his removal was not made, and shares
+    /// nothing in any mode while `named` are in it.
+    async fn assert_held_for(&self, named: &[String]) {
+        assert!(
+            held(&self.bob) == named,
+            "who the removal named is not kept with its note",
+        );
+        assert!(
+            told(&self.bob, &self.group).contains(&ChangeNote::QueuedRemovalDropped),
+            "the user is not told that the removal was not made",
+        );
+        for mode in [DriveMode::FinishOnly, DriveMode::Full] {
+            assert_eq!(
+                seal_held(&self.bob, &self.group, mode).await,
+                Some(SendHeld::RemovalUnmade),
+                "{mode:?}: a location was sealed for a member the user asked to remove",
+            );
+        }
+    }
+
+    /// Whether Bob shares with the circle again and is told nothing more.
+    async fn assert_let_go(&self) {
+        assert!(
+            held(&self.bob).is_empty()
+                && !told(&self.bob, &self.group).contains(&ChangeNote::QueuedRemovalDropped),
+            "a member no longer in the circle still holds it, or the user is still to be \
+             told to ask again",
+        );
+        assert_eq!(
+            seal_held(&self.bob, &self.group, DriveMode::FinishOnly).await,
+            None,
+            "the hold outlived whom the removal named",
+        );
+    }
 }
 
 /// A change the user queued is given its attempt by the foreground's own
-/// drive, with no event arriving in its circle: the drive a foreground open
-/// and each health tick ask for advances every circle that holds a queued
-/// change, the engine releases the removal, it is recorded in that hold and
-/// sent in the same pass. No reservation is left standing in the foreground.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// drive, with no event arriving in its circle: the engine releases the
+/// removal, it is recorded and sent in the same pass. A session that is not
+/// known to be in the foreground, and a burst, leave it queued.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_change_queued_in_a_quiet_circle_is_given_its_attempt_by_a_foreground_drive() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let plane = Plane::over(&fx.bob.circle);
-    plane.transport.answer(RELAY, [Answer::Accepted]);
+    let fx = a_change_left_queued(1, Asked::Removal).await;
+    let plane = Plane::over(&fx.bob);
+    for lifecycle in [Lifecycle::Launched, Lifecycle::Burst] {
+        plane.enters(lifecycle);
+        plane.drives().await;
+        assert!(
+            queued(&fx.bob, &fx.group) == 1 && fx.sent().is_empty() && fx.lists_the_others(),
+            "{lifecycle:?}: drained the user's queue",
+        );
+    }
 
-    // Not in a session that has only been started.
-    plane.processor.for_test().drive_due().await;
+    plane.enters(Lifecycle::Foreground);
+    plane.drives().await;
     assert_eq!(
-        (
-            queue_len(&fx.bob, &fx.group).await,
-            plane.transport.call_count()
-        ),
-        (1, 0),
-        "a session not known to be in the foreground drained the user's queue",
-    );
-    // Nor in a background burst.
-    plane.processor.for_test().set_background_burst(true);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(
-        (
-            queue_len(&fx.bob, &fx.group).await,
-            plane.transport.call_count()
-        ),
-        (1, 0),
-        "a background burst drained the user's queue",
-    );
-
-    plane.processor.for_test().set_background_burst(false);
-    plane.processor.for_test().drive_due().await;
-
-    assert_eq!(
-        queue_len(&fx.bob, &fx.group).await,
+        queued(&fx.bob, &fx.group),
         0,
         "the queued removal was left standing in the foreground",
     );
-    let calls = plane.transport.calls();
-    assert_eq!(
-        calls.len(),
-        1,
-        "the released removal was not sent in the same pass"
+    let sent = fx.sent();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|event| *event == sent[0]),
+        "the released removal was not sent in the same pass, as one commit",
     );
     assert!(
-        !roster(&fx.bob, &fx.group)
-            .await
-            .contains(&fx.carol.pubkey_hex()),
+        staged(&fx.bob, &fx.group).await.is_none() && !fx.lists_the_others(),
         "the removal the user asked for was not made",
     );
 }
 
-/// A commit the engine RELEASED from its queue is never marked as removing
-/// nobody, though this one removes nobody: what it took in by reference on
-/// its way out of the queue is not what the roster read before the call can
-/// show. So it is never undone for want of a relay, at its bound included.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_released_from_the_queue_is_never_marked_as_removing_nobody() {
-    const DAY_MS: u64 = 24 * 3_600 * SECOND_MS;
-    let fx = a_change_left_queued_behind_a_closed_pass(false).await;
-    let transport = Arc::new(ScriptedFanout::default());
-    transport.answer(RELAY, [Answer::Unreachable]);
-    let clock = Clock::at(0);
-    let plane = Plane::with(&fx.bob.circle, Arc::clone(&transport), Arc::clone(&clock));
-    plane.processor.for_test().set_background_burst(false);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(
-        (queue_len(&fx.bob, &fx.group).await, transport.calls().len()),
-        (0, 1),
-        "premise: the relay change was released, recorded and sent once",
-    );
-    assert!(
-        !fx.bob.session().commit_removes_nobody_for_test(&fx.group),
-        "a commit released from the queue was marked as removing nobody",
-    );
+/// A commit the engine released from its queue is a pending commit like any
+/// other: while no relay can be reached it stands, however long, a removal
+/// and a change that removes nobody alike. The same bytes are then sent, and
+/// an acknowledgement applies them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_released_from_the_queue_is_never_undone_for_want_of_a_relay() {
+    for asked in [Asked::Relays, Asked::Removal] {
+        let fx = a_change_left_queued(1, asked).await;
+        fx.relays_answer(Answer::Unreachable);
+        let plane = Plane::in_front(&fx.bob);
+        plane.drives().await;
+        let released = staged(&fx.bob, &fx.group).await.expect("released");
+        assert!(
+            fx.relay.shut_out() + fx.spare.shut_out() > 0 && fx.sent().is_empty(),
+            "{asked:?}: premise: released, and no relay reached",
+        );
+        for wait in [HOUR_MS, 25 * HOUR_MS, 48 * HOUR_MS] {
+            plane.drives_after(&fx.bob, wait).await;
+            assert!(
+                staged(&fx.bob, &fx.group)
+                    .await
+                    .is_some_and(|commit| commit.message_id == released.message_id)
+                    && records_of(&fx.bob, &fx.group).await.len() == 1
+                    && told(&fx.bob, &fx.group).is_empty(),
+                "{asked:?}: a commit released from the queue was undone for want of a relay",
+            );
+        }
 
-    // Past its bound with no relay ever reached: a commit so marked is
-    // undone here.
-    clock.set(DAY_MS + 3_600 * SECOND_MS);
-    transport.answer(RELAY, [Answer::Unreachable]);
-    plane.processor.for_test().drive_due().await;
-    assert!(
-        staged_ref(&fx.bob, &fx.group).await.is_some()
-            && fx.bob.session().peek_change_notes(&fx.group).is_empty(),
-        "a commit released from the queue was undone at its bound",
-    );
+        fx.relays_answer(Answer::Accepted);
+        plane.drives_after(&fx.bob, 2 * HOUR_MS).await;
+        let sent = fx.sent();
+        assert!(
+            !sent.is_empty()
+                && sent
+                    .iter()
+                    .all(|event| event.id.as_bytes() == released.message_id.as_slice()),
+            "{asked:?}: what was sent is not the commit that was released",
+        );
+        assert!(staged(&fx.bob, &fx.group).await.is_none() && queued(&fx.bob, &fx.group) == 0);
+        assert_eq!(fx.lists_the_others(), asked == Asked::Relays);
+    }
 }
 
 /// An event that arrives behind a queued change is itself answered with the
-/// attempt, in the foreground: the peer's commit is held, its circle owes an
-/// advance, and the advance of a plane that drives makes the engine's one
-/// attempt and records the removal it releases — in the ingest, with no
-/// relay called from it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// attempt, in the foreground: the peer's commit settles, the advance that
+/// settles it releases the removal, and the removal is recorded and sent with
+/// no drive having run.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_event_arriving_behind_a_queued_change_is_answered_with_its_attempt_in_the_foreground() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let next = fx
-        .alice
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
+    let fx = a_change_left_queued(1, Asked::Removal)
         .await
-        .expect("alice's next commit");
+        .on_a_running_window();
+    let next = fx.another_commit().await;
+    let plane = Plane::in_front(&fx.bob);
 
-    let id = ngid(&fx.bob, &fx.group).await;
-    let _ = plane.processor.process_group_event(&next, &id).await;
-
-    assert_eq!(
-        queue_len(&fx.bob, &fx.group).await,
-        0,
-        "an event arrived behind the reservation and the reservation still stands",
+    plane
+        .takes_until(&fx.bob, &fx.group, &next, || {
+            queued(&fx.bob, &fx.group) == 0
+        })
+        .await;
+    assert!(
+        staged(&fx.bob, &fx.group).await.is_none() && !fx.lists_the_others(),
+        "an event arrived behind the queued removal and it was not made",
     );
-    let records = records_of(&fx.bob, &fx.group).await;
-    assert_eq!(records.len(), 1, "the released removal has no record");
-    assert_eq!(records[0].mls, FanoutMls::Pending);
-    assert_eq!(
-        plane.transport.call_count(),
-        0,
-        "the ingest worker called a relay",
+    let sent = fx.sent();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|event| *event == sent[0]),
+        "the released removal is not one commit",
     );
-}
-
-/// A location asked of `member` for `group` by a plane that makes no commit:
-/// whether it was sealed, or what it was answered with instead.
-async fn seal_finishing(member: &CircleMember, group: &GroupId) -> Result<(), CircleError> {
-    member
-        .circle
-        .seal_location_for_test(group, &LocationMessage::new(51.5, -0.12))
-        .await
-        .map(|_| ())
+    assert!(
+        epoch(&fx.bob, &fx.group) == epoch(&fx.alice, &fx.group) + 1,
+        "the peer's commit was not applied ahead of it",
+    );
 }
 
 /// In a background burst an event that arrives behind a queued change does
-/// not have the change made — a burst makes no commit — and is not left held
-/// behind it for good either: once the queued change is what holds the
-/// circle at its epoch it is retired, its circle told, and the peer's commit
-/// is applied. Nothing is staged, recorded or sent.
+/// not have the change made — a burst makes no commit — and is not held
+/// behind it either: the peer's commit is applied, and the change waits,
+/// queued, for a foreground. Nothing is left staged, recorded or sent, and
+/// nothing is told.
 ///
-/// The change here is a REMOVAL, and the member it names can still read. So
-/// it is said as one, durably and without naming anybody in a log, and from
-/// then on nothing is sealed for the circle by any call: a location asked
-/// for in the burst is deferred, and so is the claimed foreground's own
-/// (decision 238). A foreground drive does not end that — the member still
-/// reads. It ends when the user has been shown what happened, and the
-/// names kept for it — in the circle store, and nowhere else — end with it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
-async fn an_event_arriving_behind_a_queued_change_in_a_burst_is_applied_and_the_change_retired() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(true);
-    let next = fx
-        .alice
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
+/// The change here is a REMOVAL, and the member it names can still read: no
+/// location is sealed for the circle while it waits. The foreground then
+/// makes it, and here every relay refuses it unread. That is told as a
+/// removal not made, durably and without naming anybody in a log, and from
+/// then on nothing is sealed for the circle by any call, in any lifecycle,
+/// with a live plane or without. It ends when the user has been shown what
+/// happened, and the names kept for it — in the circle store, and nowhere
+/// else — end with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_arriving_behind_a_queued_change_in_a_burst_is_applied_and_the_change_waits() {
+    let fx = a_change_left_queued(1, Asked::Removal)
         .await
-        .expect("alice's next commit");
+        .on_a_running_window();
+    let next = fx.another_commit().await;
+    let plane = Plane::over(&fx.bob);
+    plane.enters(Lifecycle::Burst);
+    let peers = epoch(&fx.alice, &fx.group);
 
-    let id = ngid(&fx.bob, &fx.group).await;
     let lines = capture_haven_log(async {
-        let _ = plane.processor.process_group_event(&next, &id).await;
+        plane
+            .takes_until(&fx.bob, &fx.group, &next, || {
+                epoch(&fx.bob, &fx.group) == peers
+            })
+            .await;
+        plane.drives().await;
     })
     .await;
-    let lines = helpers::haven_core_lines(&lines);
     assert!(
-        !lines.is_empty(),
-        "premise: retiring a queued change is logged, so the capture is not vacuous",
-    );
-    assert_no_needles(
-        &lines,
-        &[
-            &fx.carol.pubkey_hex(),
-            &fx.bob.pubkey_hex(),
-            &hex::encode(fx.group.as_slice()),
-            &hex::encode(id),
-        ],
-    );
-
-    assert_eq!(
-        (
-            fx.bob.circle.group_epoch(&fx.group).await.expect("epoch"),
-            queue_len(&fx.bob, &fx.group).await,
-            fx.bob.session().peek_change_notes(&fx.group),
-        ),
-        (
-            fx.alice.circle.group_epoch(&fx.group).await.expect("epoch"),
-            0,
-            vec![ChangeNote::QueuedRemovalDropped],
-        ),
-        "a burst left its circle at its epoch behind a change it cannot make, retired the \
-         removal with nothing said, or did not say it as a removal",
-    );
-    assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ),
-        "a location was sealed from the background for a circle whose removal a burst had \
-         set aside: the member it named still reads",
-    );
-    let driven = a_driver(&plane, &DriveMode::FinishOnly)
-        .seal_location(
-            &fx.bob.circle,
-            &fx.group,
-            &LocationMessage::new(51.5, -0.12),
-        )
-        .await
-        .expect("the send is answered");
-    assert!(
-        matches!(driven.seal, LocationSeal::Deferred(SendHeld::RemovalUnmade)),
-        "the driver's own send for that circle was sealed, or was not answered with what \
-         holds it",
+        queued(&fx.bob, &fx.group) == 1
+            && fx.lists_the_others()
+            && nothing_is_left(&fx.bob, &fx.group).await
+            && fx.sent().is_empty()
+            && told(&fx.bob, &fx.group).is_empty(),
+        "a burst made the queued change, dropped it, left something of it, or sent something",
     );
     assert_eq!(
-        removal_targets(&fx.bob),
-        [fx.carol.pubkey_hex()],
-        "who the removal named was not kept with its note",
-    );
-    assert!(
-        roster(&fx.bob, &fx.group)
-            .await
-            .contains(&fx.carol.pubkey_hex())
-            && records_of(&fx.bob, &fx.group).await.is_empty()
-            && staged_ref(&fx.bob, &fx.group).await.is_none()
-            && plane.transport.call_count() == 0
-            && plane.unrecorded.handed().is_empty(),
-        "a burst made the queued change, recorded something, or sent something",
+        seal_held(&fx.bob, &fx.group, DriveMode::FinishOnly).await,
+        Some(SendHeld::StoredInput),
+        "a location was sealed from the background for the member a queued removal names",
     );
 
-    // The foreground: its own sends are held too (decision 238), and its
-    // drive ends nothing — the member the removal named still reads. Back
-    // in a burst, the hold stands.
-    plane.processor.for_test().set_background_burst(false);
-    assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ),
-        "a claimed foreground sealed for a circle whose removal was set aside: the member \
-         it named still reads",
-    );
-    plane.processor.for_test().drive_due().await;
-    plane.processor.for_test().set_background_burst(true);
-    assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ) && fx.bob.session().peek_change_notes(&fx.group) == [ChangeNote::QueuedRemovalDropped],
-        "the hold on background sends ended at a foreground drive, with the member the \
-         removal named still in the circle — or the word that it was dropped was lost",
-    );
-    // With no live plane at all the process says nothing about whether it is
-    // in front of its user — on Android the one that shares in the
-    // background is such a process — and the hold stands there too.
+    // The foreground makes it, and every relay refuses it unread.
+    let mut lines = lines;
+    lines.extend(capture_haven_log(async { fx.set_aside(&plane).await }).await);
+    fx.names_nobody(&lines);
+
+    // A later foreground drive ends nothing, nor does a burst: the member
+    // still reads. Nor the absence of any live plane, as in the process that
+    // shares in the background on Android.
+    plane.drives_after(&fx.bob, HOUR_MS).await;
+    fx.assert_held_for(&fx.named()).await;
+    plane.enters(Lifecycle::Burst);
+    plane.drives_after(&fx.bob, HOUR_MS).await;
+    fx.assert_held_for(&fx.named()).await;
     drop(plane);
-    assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ),
-        "a process with no live plane sealed for a circle whose removal was set aside: the \
-         member it named still reads",
-    );
-    let plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(true);
+    fx.assert_held_for(&fx.named()).await;
+    assert!(fx.sent().is_empty(), "the removal was sent again unasked");
 
     // The user is shown what happened: the note ends, and with it the hold
-    // and the names kept for it. None of that names anybody in a log.
-    let lines = Box::pin(capture_haven_log(async {
-        let _ = seal_finishing(&fx.bob, &fx.group).await;
-        let shown = fx.bob.session().change_notice(&fx.group);
+    // and the names kept for it.
+    let lines = capture_haven_log(async {
+        let _ = seal_held(&fx.bob, &fx.group, DriveMode::FinishOnly).await;
+        let shown = fx.bob.circle.change_notice(&fx.group);
         assert!(shown.notes.contains(&ChangeNote::QueuedRemovalDropped));
-        assert!(fx
-            .bob
-            .session()
-            .acknowledge_change_notice(&fx.group, &shown));
-    }))
+        let kept = fx.bob.circle.acknowledge_change_notice(&fx.group, &shown);
+        assert!(kept.await.expect("the notice is answered"));
+    })
     .await;
-    assert_no_needles(
-        &helpers::haven_core_lines(&lines),
-        &[
-            &fx.carol.pubkey_hex(),
-            &fx.bob.pubkey_hex(),
-            &hex::encode(fx.group.as_slice()),
-            &hex::encode(id),
-        ],
-    );
-    assert!(
-        fx.bob.session().peek_change_notes(&fx.group).is_empty()
-            && removal_targets(&fx.bob).is_empty(),
-        "the names a removal's note kept outlived the note",
-    );
-    assert!(
-        seal_finishing(&fx.bob, &fx.group).await.is_ok(),
-        "the hold on background sends outlived the note it was raised with",
-    );
-    drop(plane);
-    assert!(
-        seal_finishing(&fx.bob, &fx.group).await.is_ok(),
-        "a process with no live plane was still held after the note had ended",
-    );
+    let needles = fx.needles();
+    let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+    assert_no_needles(&haven_core_lines(&lines), &needles);
+    fx.assert_let_go().await;
 }
 
 /// The same hold ends, by itself, when nobody the removal named is in the
 /// circle any more: another admin removes the member, this device applies
-/// that — still in the burst — and its next background send is sealed. The
-/// user is then told nothing more: what they asked for is so, and no removal
-/// has to be asked for again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// that — in a burst — and its next background send is sealed. The user is
+/// then told nothing more: what they asked for is so, and no removal has to
+/// be asked for again.
+#[tokio::test(flavor = "multi_thread")]
 async fn the_hold_a_removal_set_aside_raised_ends_when_its_member_is_no_longer_listed() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(true);
-    let next = fx
-        .alice
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
+    let fx = a_change_left_queued(1, Asked::Removal)
         .await
-        .expect("alice's next commit");
-    let id = ngid(&fx.bob, &fx.group).await;
-    let _ = plane.processor.process_group_event(&next, &id).await;
-    assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ) && removal_targets(&fx.bob) == [fx.carol.pubkey_hex()],
-        "premise: the removal was set aside, and holds the circle's background sends",
-    );
+        .on_a_running_window();
+    let plane = Plane::over(&fx.bob);
+    fx.set_aside(&plane).await;
+    plane.enters(Lifecycle::Burst);
 
-    let removal = fx
-        .alice
-        .circle
-        .remove_members_for_test(&fx.group, &[fx.carol.pubkey_hex()])
-        .await
-        .expect("the other admin removes the member");
-    let _ = plane.processor.process_group_event(&removal, &id).await;
-    assert!(
-        !roster(&fx.bob, &fx.group)
-            .await
-            .contains(&fx.carol.pubkey_hex()),
-        "premise: this device applied the other admin's removal in the burst",
-    );
-
-    assert!(
-        seal_finishing(&fx.bob, &fx.group).await.is_ok(),
-        "a removal set aside went on holding the circle's background sends after the member \
-         it named had left the circle",
-    );
-    assert!(
-        removal_targets(&fx.bob).is_empty()
-            && fx.bob.session().peek_change_notes(&fx.group).is_empty(),
-        "a member no longer in the circle still holds it, or the user is still to be told to \
-         ask again for a removal that has been made",
-    );
+    let removal = fx.alice_removes(&fx.others[0]).await;
+    plane
+        .takes_until(&fx.bob, &fx.group, &removal, || !fx.lists_the_others())
+        .await;
+    fx.assert_let_go().await;
 }
 
 /// A removal that named two members holds while either is still listed: the
 /// one who has left stops holding, and the other goes on holding the circle's
-/// background sends until they are gone too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// sends until they are gone too.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removal_that_named_two_holds_until_both_are_gone() {
-    let (fx, also) = left_queued_behind_a_closed_pass(4, true).await;
-    let dave = &also[0];
-    let plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(true);
-    let next = fx
-        .alice
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
+    let fx = a_change_left_queued(2, Asked::Removal)
         .await
-        .expect("alice's next commit");
-    let id = ngid(&fx.bob, &fx.group).await;
-    let _ = plane.processor.process_group_event(&next, &id).await;
-    let mut named = removal_targets(&fx.bob);
-    named.sort();
-    let mut both = vec![fx.carol.pubkey_hex(), dave.pubkey_hex()];
-    both.sort();
-    assert!(
-        named == both
-            && matches!(
-                seal_finishing(&fx.bob, &fx.group).await,
-                Err(CircleError::EngineHeld)
-            ),
-        "premise: the removal of two was set aside, both are kept, and it holds",
-    );
+        .on_a_running_window();
+    let plane = Plane::over(&fx.bob);
+    fx.set_aside(&plane).await;
+    plane.enters(Lifecycle::Burst);
 
-    for (leaver, left) in [(&fx.carol, vec![dave.pubkey_hex()]), (dave, Vec::new())] {
-        let removal = fx
-            .alice
-            .circle
-            .remove_members_for_test(&fx.group, &[leaver.pubkey_hex()])
-            .await
-            .expect("the other admin removes one of them");
-        let _ = plane.processor.process_group_event(&removal, &id).await;
-        assert!(
-            !roster(&fx.bob, &fx.group)
-                .await
-                .contains(&leaver.pubkey_hex()),
-            "premise: this device applied the removal in the burst",
-        );
-        let sealed = seal_finishing(&fx.bob, &fx.group).await;
-        if left.is_empty() {
-            assert!(
-                sealed.is_ok()
-                    && removal_targets(&fx.bob).is_empty()
-                    && fx.bob.session().peek_change_notes(&fx.group).is_empty(),
-                "the hold outlived the last member the removal named",
-            );
-        } else {
-            assert!(
-                matches!(sealed, Err(CircleError::EngineHeld))
-                    && removal_targets(&fx.bob) == left
-                    && fx.bob.session().peek_change_notes(&fx.group)
-                        == [ChangeNote::QueuedRemovalDropped],
-                "with one of two named members gone the hold ended, or the one who left is \
-                 still kept, or the one who stays was forgotten",
-            );
+    for (gone, stays) in [(0, Some(1)), (1, None)] {
+        let member = &fx.others[gone];
+        let removal = fx.alice_removes(member).await;
+        plane
+            .takes_until(&fx.bob, &fx.group, &removal, || {
+                !roster(&fx.bob, &fx.group).contains(&member.pubkey_hex())
+            })
+            .await;
+        match stays {
+            Some(stays) => {
+                let stays = fx.others[stays].pubkey_hex();
+                assert!(
+                    roster(&fx.bob, &fx.group).contains(&stays),
+                    "premise: the other member is still listed",
+                );
+                fx.assert_held_for(&[stays]).await;
+            }
+            None => fx.assert_let_go().await,
         }
     }
 }
 
-/// A member this device's own UNAPPLIED removal no longer lists is still in
-/// the circle: the engine reports the roster a staged commit would leave,
-/// and a commit that every relay then refuses is undone. The hold stands
-/// through both, and nobody it named is forgotten.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A member this device's own UNAPPLIED removal names is still in the circle:
+/// a commit that every relay then refuses is undone. The hold stands through
+/// both, and nobody it named is forgotten.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removal_staged_and_not_applied_ends_no_hold_and_forgets_nobody() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(true);
-    let next = fx
-        .alice
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
-        .await
-        .expect("alice's next commit");
-    let id = ngid(&fx.bob, &fx.group).await;
-    let _ = plane.processor.process_group_event(&next, &id).await;
-    assert!(
-        removal_targets(&fx.bob) == [fx.carol.pubkey_hex()],
-        "premise: the removal was set aside"
-    );
+    let fx = a_change_left_queued(1, Asked::Removal).await;
+    let plane = Plane::over(&fx.bob);
+    fx.set_aside(&plane).await;
 
     // The admin asks again from the foreground, and no relay can be reached.
-    plane.processor.for_test().set_background_burst(false);
-    for relay in [RELAY, OTHER] {
-        plane.transport.answer(relay, [Answer::Unreachable]);
-    }
-    let _ = a_driver(&plane, &DriveMode::Full)
-        .remove_members(&fx.bob.circle, &fx.group, &[fx.carol.pubkey_hex()])
-        .await;
-    plane.processor.for_test().set_background_burst(true);
+    fx.relays_answer(Answer::Unreachable);
+    let again = fx
+        .bob
+        .circle
+        .remove_members_driven(&fx.group, &fx.named())
+        .await
+        .expect("the removal is asked for again");
     assert!(
-        staged_ref(&fx.bob, &fx.group).await.is_some()
-            && !roster(&fx.bob, &fx.group)
-                .await
-                .contains(&fx.carol.pubkey_hex()),
-        "premise: the removal is staged, and the engine reports the roster it would leave",
+        again.status == EvolutionStatus::Unresolved
+            && staged(&fx.bob, &fx.group).await.is_some()
+            && fx.sent().is_empty(),
+        "premise: the removal is staged, and no relay has it",
     );
+    plane.enters(Lifecycle::Burst);
+    for mode in [DriveMode::FinishOnly, DriveMode::Full] {
+        assert_eq!(
+            seal_held(&fx.bob, &fx.group, mode).await,
+            Some(SendHeld::AwaitingRelays),
+        );
+    }
     assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ) && removal_targets(&fx.bob) == [fx.carol.pubkey_hex()],
-        "a member a staged, unapplied removal no longer lists was forgotten: the hold would \
-         not come back if the removal were undone",
+        held(&fx.bob) == fx.named()
+            && told(&fx.bob, &fx.group).contains(&ChangeNote::QueuedRemovalDropped),
+        "a member a staged, unapplied removal names was forgotten: the hold would not come \
+         back if the removal were undone",
     );
 
-    // Every relay then refuses it: undone, and the member is listed again.
-    for relay in [RELAY, OTHER] {
-        plane.transport.answer(relay, [Answer::Refused]);
-    }
-    plane.clock.set(60 * SECOND_MS);
-    plane.processor.for_test().set_background_burst(false);
-    plane.processor.for_test().drive_due().await;
-    plane.processor.for_test().set_background_burst(true);
+    // Every relay then refuses it: undone, and the member is still there.
+    fx.relays_answer(Answer::AuthRequired);
+    plane.enters(Lifecycle::Foreground);
+    plane.drives_after(&fx.bob, HOUR_MS).await;
     assert!(
-        staged_ref(&fx.bob, &fx.group).await.is_none()
-            && roster(&fx.bob, &fx.group)
-                .await
-                .contains(&fx.carol.pubkey_hex()),
+        !fx.sent().is_empty() && nothing_is_left(&fx.bob, &fx.group).await && fx.lists_the_others(),
         "premise: every relay's refusal undid the removal",
     );
-    assert!(
-        matches!(
-            seal_finishing(&fx.bob, &fx.group).await,
-            Err(CircleError::EngineHeld)
-        ) && removal_targets(&fx.bob) == [fx.carol.pubkey_hex()]
-            && fx
-                .bob
-                .session()
-                .peek_change_notes(&fx.group)
-                .contains(&ChangeNote::QueuedRemovalDropped),
-        "after its second attempt was undone the removal no longer holds the circle's \
-         background sends, with the member it named back in the circle",
-    );
-}
-
-/// The driver over `plane`'s transport, publisher and clock, in `mode`.
-fn a_driver<'a>(plane: &'a Plane, mode: &'a dyn ModeSource) -> Publishing<'a, ScriptedFanout> {
-    Publishing {
-        fanout: &*plane.transport,
-        publisher: &*plane.unrecorded,
-        clock: &*plane.clock,
-        deadline_ms: None,
-        mode,
-    }
-}
-
-/// The member ids `member`'s circle store keeps for removals set aside
-/// unmade that no applied commit has taken out — the ones that hold — as
-/// hex.
-fn removal_targets(member: &CircleMember) -> Vec<String> {
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    let store = rusqlite::Connection::open(
-        member
-            .dir
-            .path()
-            .join(haven_core::circle::CIRCLES_DB_FILENAME),
-    )
-    .expect("the circle store opens");
-    let mut statement = store
-        .prepare("SELECT member FROM removal_targets WHERE gone_epoch IS NULL")
-        .expect("the table exists");
-    let targets = statement
-        .query_map([], |row| row.get::<_, Vec<u8>>(0).map(hex::encode))
-        .expect("the targets are read")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("each target is read");
-    targets
+    fx.relays_answer(Answer::Accepted);
+    plane.enters(Lifecycle::Burst);
+    fx.assert_held_for(&fx.named()).await;
 }
 
 /// The same when a peer's location is waiting behind that commit as well.
-/// The engine then answers "a deadline is due now" for the circle while its
-/// reservation still holds it — which read as "a pass is about to open" kept
-/// the queued change, and the circle behind it, for good. The reservation is
-/// read from the engine's stored pass instead: the change is retired, and
-/// the commit and the location behind it are both applied in the burst.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Neither hides the other from a burst: the commit is applied, and the
+/// location sealed at the epoch it leads to is read, with the change still
+/// queued and nothing of it made.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_location_waiting_behind_a_held_commit_does_not_hide_the_reservation_from_a_burst() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let next = fx
-        .alice
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
-        .await
-        .expect("alice's next commit");
+    let fx = a_change_left_queued(1, Asked::Removal).await;
+    let next = fx.another_commit().await;
     let behind = sealed_by(&fx.alice, &fx.group, 7.125).await;
-    // Taken in with no advance: the commit is held behind the reservation,
-    // and the location sealed at the epoch it leads to waits behind both.
+    let before = epoch(&fx.bob, &fx.group);
+    // Taken in with the window held open: the commit is a candidate, and the
+    // location sealed at the epoch it leads to waits behind it.
     for event in [&next, &behind] {
-        fx.bob
-            .session()
-            .process_event(event)
-            .await
-            .expect("the event is ingested");
+        let handed = fx.bob.circle.ingest_for_test(event).await;
+        assert!(handed.expect("the event is ingested").is_empty());
     }
-    assert_eq!(
-        (
-            fx.bob.session().receive_retick_after(&fx.group).await,
-            queue_len(&fx.bob, &fx.group).await,
-        ),
-        (Some(Duration::ZERO), 1),
-        "premise: the engine announces a deadline as due now for a circle its reservation \
-         still holds",
+    assert!(
+        epoch(&fx.bob, &fx.group) == before && queued(&fx.bob, &fx.group) == 1,
+        "premise: both wait, behind a change that is still queued",
     );
+    let fx = fx.on_a_running_window();
 
-    let mut plane = Plane::over(&fx.bob.circle);
-    plane.processor.for_test().set_background_burst(true);
-    let id = ngid(&fx.bob, &fx.group).await;
+    let mut plane = Plane::over(&fx.bob);
+    plane.enters(Lifecycle::Burst);
     let later = sealed_by(&fx.alice, &fx.group, 8.125).await;
-    let _ = plane.processor.process_group_event(&later, &id).await;
-
-    assert_eq!(
-        (
-            fx.bob.circle.group_epoch(&fx.group).await.expect("epoch"),
-            queue_len(&fx.bob, &fx.group).await,
-        ),
-        (
-            fx.alice.circle.group_epoch(&fx.group).await.expect("epoch"),
-            0,
-        ),
-        "a location waiting behind a held commit hid the reservation: the circle stayed at \
-         its epoch behind a change a burst cannot make",
-    );
+    fx.forget();
+    let peers = epoch(&fx.alice, &fx.group);
+    // Heard on the bus: fixes dated in one second share the last-known row.
+    let heard = Mutex::new((plane.bus.resubscribe(), 0));
+    plane
+        .takes_until(&fx.bob, &fx.group, &later, || {
+            let mut heard = heard.lock().expect("no test panicked with it");
+            while let Ok(event) = heard.0.try_recv() {
+                heard.1 += usize::from(matches!(event, LiveSyncEvent::Location { .. }));
+            }
+            epoch(&fx.bob, &fx.group) == peers && heard.1 >= 2
+        })
+        .await;
+    plane.drives().await;
     let carried = plane.locations();
     assert!(
-        carried.iter().any(|(_, content)| content.contains("7.125"))
-            && carried.iter().any(|(_, content)| content.contains("8.125")),
-        "what waited behind the reservation was not delivered once it was retired",
+        fixes_of(&carried, &fx.alice, 7.125) == 1 && fixes_of(&carried, &fx.alice, 8.125) == 1,
+        "what waited behind the commit was not delivered once it was applied",
     );
     assert!(
-        records_of(&fx.bob, &fx.group).await.is_empty()
-            && staged_ref(&fx.bob, &fx.group).await.is_none()
-            && plane.transport.call_count() == 0,
+        queued(&fx.bob, &fx.group) == 1
+            && nothing_is_left(&fx.bob, &fx.group).await
+            && fx.sent().is_empty(),
+        "a burst made the queued change, or dropped it",
     );
 }
 
 // ── The re-staging wait ──────────────────────────────────────────────────────
 
 /// The wait a refused eviction earned holds on every hold of the claimed
-/// plane that can stage it again. After the driver rolled the eviction back,
-/// the engine arms it again; inside the wait neither the plane's receive —
-/// which advances in full under its staging hold — nor the drive that receive
-/// asks for stages it: nothing staged, nothing recorded, no relay called.
-/// When the wait is over the next drive makes it.
+/// plane that can stage it again. After every relay's refusal undid the
+/// eviction, the engine arms it again; inside the wait neither the plane's
+/// receive nor a drive makes it: nothing left staged, nothing recorded, no
+/// relay called. When the wait is over the next drive makes it.
 ///
 /// The price, said where it is paid: while the wait runs this device shares
 /// nothing to that circle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_eviction_every_relay_refused_is_not_staged_again_inside_its_wait() {
-    let (fx, plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
-    let admin = fx.admin();
+    let relay = Relay::start(Answer::AuthRequired).await;
+    let (fx, plane, leave) = a_departure_due(&[&relay]).await;
+    let (admin, witness) = (fx.admin(), &fx.members[2]);
     let leaver = fx.members[1].pubkey_hex();
-    plane.transport.answer(RELAY, [Answer::Refused]);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(
-        plane.transport.calls().len(),
-        1,
-        "premise: sent once and refused"
-    );
+    plane.drives().await;
+    assert_eq!(relay.changes().len(), 1, "premise: sent once and refused");
     assert!(
-        staged_ref(admin, &fx.group).await.is_none()
-            && roster(admin, &fx.group).await.contains(&leaver),
+        nothing_is_left(admin, &fx.group).await && roster(admin, &fx.group).contains(&leaver),
         "premise: every relay's refusal undid the eviction",
     );
+    relay.answers(Answer::Accepted);
 
-    // The engine arms the rolled-back eviction again a few tens of
-    // milliseconds out, on its own clock: waited out, so the receive meets it.
-    if let Some(due) = admin.session().eviction_due_after_for_test(&fx.group).await {
-        tokio::time::sleep(due + Duration::from_millis(5)).await;
-    }
-    let id = ngid(admin, &fx.group).await;
-    plane.clock.set(30 * SECOND_MS);
+    let id = ngid(admin, &fx.group);
     for latitude in [7.5, 8.5] {
-        let location = sealed_by(&fx.members[2], &fx.group, latitude).await;
+        let owed = eviction_due_in(admin, &fx.group).await.expect("armed");
+        admin.clocks.step_the_window(Duration::from_millis(owed));
+        let location = sealed_by(witness, &fx.group, latitude).await;
         assert_eq!(
             plane.processor.process_group_event(&location, &id).await,
             GroupProcessOutcome::Applied,
             "premise: the claimed plane took the receive in",
         );
+        plane.drives_after(admin, 15 * SECOND_MS).await;
+        assert!(
+            nothing_is_left(admin, &fx.group).await && relay.changes().is_empty(),
+            "a receive or a drive inside the wait staged, recorded or sent the eviction",
+        );
+        assert_eq!(
+            seal_held(admin, &fx.group, DriveMode::Full).await,
+            Some(SendHeld::DepartureDue),
+            "a location was sealed for a member who left",
+        );
     }
-    admin.session().mark_caught_up_for_test(&fx.group);
-    plane.clock.set(59 * SECOND_MS);
-    plane.processor.for_test().drive_due().await;
-    assert!(
-        staged_ref(admin, &fx.group).await.is_none()
-            && records_of(admin, &fx.group).await.is_empty()
-            && plane.transport.call_count() == 0,
-        "a receive or a drive inside the wait staged, recorded or sent the eviction",
-    );
 
     // The wait is over.
-    plane.clock.set(60 * SECOND_MS);
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    plane.processor.for_test().drive_due().await;
+    plane.drives_after(admin, 90 * SECOND_MS).await;
+    let sent = relay.changes();
     assert!(
-        plane.transport.calls().len() == 1 && !roster(admin, &fx.group).await.contains(&leaver),
+        sent.len() == 1 && !roster(admin, &fx.group).contains(&leaver),
         "the eviction was held past its wait",
     );
+    assert_the_eviction_removed(&fx, &leave, &sent[0]).await;
 }
 
 // ── A commit a hold could neither record nor roll back ───────────────────────
 
-fn db_of(member: &CircleMember) -> (std::path::PathBuf, storage_sqlite::SqlCipherKey) {
-    (
-        StorageConfig::new(member.dir.path()).database_path(),
-        StorageConfig::test_sqlcipher_key().expect("test key"),
-    )
+/// `member`'s MLS store on a raw connection, to make one of its writes fail.
+fn raw_store(member: &CircleMember) -> rusqlite::Connection {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (db, key) = mls_db(member.dir.path());
+    let store = rusqlite::Connection::open(db).expect("the MLS store opens");
+    store
+        .pragma_update(None, "cipher_compatibility", 4_i64)
+        .and_then(|()| store.pragma_update(None, "key", key.as_secret_str()))
+        .expect("the store's key is given");
+    store
+}
+
+/// Makes, or ends making, every rollback of an eviction fail with nothing
+/// rewound: the engine empties the proposals an eviction was staged from in
+/// the transaction that undoes it, and that delete aborts.
+fn undoing_an_eviction_fails(member: &CircleMember, fails: bool) {
+    let sql = if fails {
+        "CREATE TRIGGER test_proposals_stay BEFORE DELETE ON openmls_values
+         WHEN hex(OLD.label) = hex('ProposalQueueRefs')
+         BEGIN SELECT RAISE(ABORT, 'injected write fault'); END;"
+    } else {
+        "DROP TRIGGER test_proposals_stay;"
+    };
+    raw_store(member)
+        .execute_batch(sql)
+        .expect("the fault is set");
+}
+
+/// Makes, or ends making, every write of `member`'s of `what` fail.
+fn fails_to_write(member: &CircleMember, what: EngineWrite, fails: bool) {
+    let (db, key) = mls_db(member.dir.path());
+    set_engine_write_fault_for_test(&db, &key, what, fails).expect("the fault is set");
+}
+
+/// What of `fx` no log line may hold, with `more`.
+fn needles_of(fx: &CircleFixture, relays: &[&Relay], more: &[&Event]) -> Vec<String> {
+    let mut needles: Vec<String> = fx.members.iter().map(CircleMember::pubkey_hex).collect();
+    needles.extend([
+        hex::encode(fx.group.as_slice()),
+        hex::encode(ngid(fx.admin(), &fx.group)),
+    ]);
+    needles.extend(
+        relays
+            .iter()
+            .map(|relay| relay.way.trim_start_matches("ws://").to_owned()),
+    );
+    needles.extend(more.iter().map(|event| event.id.to_hex()));
+    needles
+}
+
+fn says_nobody(lines: &[LogLine], needles: &[String]) {
+    let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+    assert_no_needles(&haven_core_lines(lines), &needles);
+}
+
+/// A circle whose admin's engine staged the eviction of a member who left and
+/// could neither record it nor undo it.
+async fn an_eviction_neither_recorded_nor_undone(relay: &Relay) -> (CircleFixture, Plane, Event) {
+    let (fx, plane, leave) = a_departure_due(&[relay]).await;
+    let admin = fx.admin();
+    fails_to_write(admin, EngineWrite::FanoutPut, true);
+    undoing_an_eviction_fails(admin, true);
+    plane.drives().await;
+    fails_to_write(admin, EngineWrite::FanoutPut, false);
+    assert!(
+        records_of(admin, &fx.group).await.is_empty() && relay.changes().is_empty(),
+        "a commit with no record was sent",
+    );
+    assert!(
+        !roster(admin, &fx.group).contains(&fx.members[1].pubkey_hex()),
+        "premise: staged, with no record, and its rollback refused",
+    );
+    (fx, plane, leave)
 }
 
 /// An eviction the live plane staged whose record could not be written and
-/// whose rollback failed too is staged, unsent, and owed to NOBODY: nothing
-/// sends a commit without a record, so a drive has nothing to publish. Its
-/// circle is told, and the next hold that stages rolls it back — nothing ever
-/// left the device.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_eviction_neither_recorded_nor_undone_is_owed_to_nobody_and_undone_at_the_next_hold() {
-    let fx = setup_circle(3, &[RELAY]).await;
+/// whose rollback failed too is owed to NOBODY: nothing sends a commit without
+/// a record (Security Rule 13.1), so no relay is handed it however often the
+/// plane drives.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_eviction_neither_recorded_nor_undone_is_owed_to_nobody() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, plane, _leave) = an_eviction_neither_recorded_nor_undone(&relay).await;
     let admin = fx.admin();
-    let plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let (db, key) = db_of(admin);
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
-    // Refused more times than one ingest can ask: an ingest serves the
-    // engine's deadlines in place, and each of those holds tries the rollback
-    // again, so a single refusal could be spent and the commit undone before
-    // this test looks.
-    for _ in 0..MAX_CONVERGENCE_RETICKS + 2 {
-        admin.session().fail_next_rollback_for_test(false);
+    for _ in 0..2 {
+        plane.drives_after(admin, HOUR_MS).await;
+        assert!(
+            relay.changes().is_empty() && records_of(admin, &fx.group).await.is_empty(),
+            "a commit with no record was published",
+        );
     }
-    let armed = admin.session().rollback_faults_left_for_test();
-    let id = ngid(admin, &fx.group).await;
-    let leave = fx.members[1]
-        .circle
-        .propose_leave(&fx.group)
-        .await
-        .expect("the member proposes its leave")
-        .expect("a first leave in this epoch proposes");
-    plane.processor.process_group_event(&leave, &id).await;
-    feed_leave_ticks(&plane, &fx, 2, || async {
-        admin.session().rollback_faults_left_for_test() < armed
-    })
-    .await;
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
+}
 
+/// The eviction the other remaining member of `fx` makes of `leave`.
+async fn the_peers_eviction(fx: &CircleFixture, leave: &Event, relay: &Relay) -> Event {
+    let stayer = &fx.members[2];
+    make_a_departure_due(stayer, &fx.group, leave).await;
+    Plane::in_front(stayer).drives().await;
+    let [theirs] = <[Event; 1]>::try_from(relay.changes())
+        .unwrap_or_else(|_| panic!("premise: the peer makes its eviction once"));
+    assert!(nothing_is_left(stayer, &fx.group).await, "premise: applied");
+    theirs
+}
+
+/// The admin of `fx` takes `theirs` in through `plane` and stands where the
+/// peer does: on one epoch, sharing again, with nothing of its own sent.
+async fn is_healed_by(fx: &CircleFixture, plane: &Plane, theirs: &Event, relay: &Relay) {
+    let (admin, stayer) = (fx.admin(), &fx.members[2]);
+    plane
+        .takes_until(admin, &fx.group, theirs, || {
+            epoch(admin, &fx.group) == epoch(stayer, &fx.group)
+        })
+        .await;
     assert!(
-        staged_ref(admin, &fx.group).await.is_some()
-            && records_of(admin, &fx.group).await.is_empty()
-            && admin.session().rollback_faults_left_for_test() > 0,
-        "premise: staged, with no record, and its rollback still refused",
+        !roster(admin, &fx.group).contains(&fx.members[1].pubkey_hex())
+            && relay.changes().is_empty(),
+        "the member who left is still there, or a second eviction was sent",
     );
     assert_eq!(
-        admin.session().peek_change_notes(&fx.group),
-        [ChangeNote::ChangeUnrecorded]
+        seal_held(admin, &fx.group, DriveMode::FinishOnly).await,
+        None,
+        "the peer's eviction did not heal the circle",
     );
-    plane.processor.for_test().drive_due().await;
+    let after = sealed_by(admin, &fx.group, 9.5).await;
     assert!(
-        plane.transport.call_count() == 0,
-        "a commit with no record was published",
+        !reads(&fx.members[1], &after).await && reads(stayer, &after).await,
+        "the circle does not read as its two remaining members' alone",
     );
-
-    // The first hold whose rollback is not refused undoes it. Nothing ever
-    // left the device, and the engine has the eviction armed again.
-    feed_leave_ticks(&plane, &fx, 2, || async {
-        staged_ref(admin, &fx.group).await.is_none()
-    })
-    .await;
-    assert!(
-        records_of(admin, &fx.group).await.is_empty() && plane.transport.call_count() == 0,
-        "undoing a commit that was never recorded sent or owed something",
-    );
-    // A receive pass does not stage again, inside itself, what it has just
-    // rolled back: the circle's next advance does, and with the store taking
-    // writes the eviction is recorded.
-    let due = admin
-        .session()
-        .eviction_due_after_for_test(&fx.group)
-        .await
-        .expect("the engine armed the eviction again");
-    tokio::time::sleep(due + Duration::from_millis(5)).await;
-    let staged = admin
-        .session()
-        .advance_for_drive(&fx.group, plane.clock.now_ms())
-        .await
-        .expect("the circle's next advance");
-    assert_eq!(
-        staged.fanouts.len(),
-        1,
-        "the eviction, staged again, has no record"
-    );
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the eviction, staged again, has exactly one record"));
-    assert_eq!(record.mls, FanoutMls::Pending);
 }
 
 /// A rollback that errors AFTER its rewind landed is read from the state,
 /// not from the call: the commit is gone, so nothing is kept as "still
-/// staged", no dead ref is remembered, and its circle is not told a change
-/// could not be recorded. What the failed call had emitted is taken in.
-#[tokio::test]
+/// staged", nothing is left to send, and its circle is not told a change
+/// could not be recorded. What the failed call had not taken in yet is not
+/// lost: a later hold does.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_that_errors_after_its_rewind_landed_is_read_as_rolled_back() {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let admin = fx.admin();
-    let plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let (db, key) = db_of(admin);
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
-    admin.session().fail_next_rollback_for_test(true);
-    let said = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let lines = Box::pin(capture_haven_log_here(async {
-        let id = ngid(admin, &fx.group).await;
-        let proposal = fx.members[1]
-            .circle
-            .propose_leave(&fx.group)
-            .await
-            .expect("the member proposes its leave")
-            .expect("a first leave in this epoch proposes");
-        plane.processor.process_group_event(&proposal, &id).await;
-        feed_leave_ticks(&plane, &fx, 2, || async {
-            admin.session().rollback_faults_left_for_test() == 0
-        })
-        .await;
-        said.store(true, Ordering::SeqCst);
-    }))
-    .await;
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
-    assert!(said.load(Ordering::SeqCst));
+    let relay = Relay::start(Answer::Unreachable).await;
+    let (fx, mut plane, leave) = a_departure_due(&[&relay]).await;
+    let (admin, witness) = (fx.admin(), &fx.members[2]);
+    relay.answers(Answer::Unreachable);
+    plane.drives().await;
+    assert!(
+        staged(admin, &fx.group).await.is_some() && relay.taken().is_empty(),
+        "premise: recorded, and no relay was sent it",
+    );
+    let waiting = sealed_by(witness, &fx.group, LATITUDE).await;
+    let id = ngid(admin, &fx.group);
+    assert_eq!(
+        plane.processor.process_group_event(&waiting, &id).await,
+        GroupProcessOutcome::Buffered,
+        "premise: held unread behind the pending commit",
+    );
+    let _ = plane.locations();
 
-    let line: Vec<_> = lines
-        .iter()
-        .filter(|line| {
-            line.message
-                .contains("a rollback that failed after it had rewound its commit is read as done")
-        })
-        .cloned()
-        .collect();
-    assert_eq!(line.len(), 1, "the rewind that errored was not said once");
-    assert_no_needles(
-        &line,
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &admin.pubkey_hex(),
-            &fx.members[1].pubkey_hex(),
-            "live-canary7d2f",
-        ],
+    // Every relay refuses it, and the replay that follows the rewind fails.
+    relay.answers(Answer::AuthRequired);
+    let (db, key) = mls_db(admin.dir.path());
+    set_new_stored_message_fault_for_test(&db, &key, true).expect("arm");
+    let lines = capture_haven_log(Box::pin(plane.drives_after(admin, HOUR_MS))).await;
+    set_new_stored_message_fault_for_test(&db, &key, false).expect("disarm");
+    assert_eq!(relay.changes().len(), 1, "premise: sent once and refused");
+    assert!(
+        fixes_of(&plane.locations(), witness, LATITUDE) == 0
+            && !stored_fix(admin, &fx.group, witness, LATITUDE),
+        "premise: the replay failed",
     );
     assert!(
-        !admin
-            .session()
-            .peek_change_notes(&fx.group)
-            .contains(&ChangeNote::ChangeUnrecorded),
+        !haven_core_lines(&lines).is_empty(),
+        "premise: the capture is not vacuous",
+    );
+    says_nobody(&lines, &needles_of(&fx, &[&relay], &[&waiting, &leave]));
+
+    assert!(
+        staged(admin, &fx.group).await.is_none()
+            && !records_of(admin, &fx.group).await.iter().any(is_pending)
+            && roster(admin, &fx.group).contains(&fx.members[1].pubkey_hex()),
+        "a commit that was rolled back was kept as staged, or as one to send",
+    );
+    plane.drives_after(admin, SECOND_MS).await;
+    assert!(
+        stored_fix(admin, &fx.group, witness, LATITUDE)
+            && fixes_of(&plane.locations(), witness, LATITUDE) == 1,
+        "what waited behind the commit was lost with the call that failed",
+    );
+    assert_eq!(
+        seal_held(admin, &fx.group, DriveMode::FinishOnly).await,
+        Some(SendHeld::DepartureDue),
         "a commit that was rolled back was said to be staged with no record",
     );
-    assert!(records_of(admin, &fx.group).await.is_empty());
 }
 
 // ── A proposal no record could be written for ────────────────────────────────
 
 /// The engine proposes this device's leave again when its circle's epoch
-/// moves. In the foreground that proposal is recorded like any other; when
-/// its record cannot be written it must still leave the device, once. It is
-/// kept for the drive, which publishes it through the drive pool's
-/// publisher: never from the ingest worker, never on the engine's client,
-/// and never in a lifecycle that does not drive. A further
-/// drive sends nothing more.
-///
-/// It is kept for the foreground it was minted in and no longer: when that
-/// foreground ends first — here a background burst opens — it is let go, and
-/// no later foreground publishes it, by then a leave for an epoch that may be
-/// long past. What the departing member loses is that epoch's proposal: the
-/// engine proposes the leave again when the circle's epoch next moves.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_leave_proposed_again_with_no_record_is_published_once_and_only_by_a_foreground_drive() {
-    for foreground_ends_first in [false, true] {
-        a_kept_proposal_is_published_by_its_own_foreground_only(foreground_ends_first).await;
-    }
-}
-
-async fn a_kept_proposal_is_published_by_its_own_foreground_only(foreground_ends_first: bool) {
-    let fx = setup_circle(3, &[RELAY]).await;
+/// moves. A proposal leaves the device under a record or not at all: when its
+/// record cannot be written, nothing of it is sent, by the ingest, by any
+/// later drive or by a background burst, and the circle goes on being left —
+/// nothing is sealed for it. The leave is proposed again when the epoch next
+/// moves, once and for the epoch the circle then stands at: a proposal for an
+/// epoch that has passed is never what is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_proposed_again_with_no_record_never_leaves_and_is_proposed_at_the_next_epoch() {
+    let (relay, spare) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let members = vec![
+        CircleMember::new(),
+        CircleMember::running(),
+        CircleMember::new(),
+    ];
+    let fx = circle_of(members, &[&relay]).await;
     let (admin, leaver) = (fx.admin(), &fx.members[1]);
-    let _superseded = leaver
+    let asked = leaver
         .circle
-        .propose_leave(&fx.group)
+        .leave_circle_driven(&fx.group, now_ms(leaver))
         .await
-        .expect("the member proposes its leave")
-        .expect("a first leave in this epoch proposes");
+        .expect("the member asks to leave");
+    assert_eq!(asked.status, LeaveStatus::Proposed, "premise");
+    let superseded = the_commit([&relay, &spare]);
     // The admin commits without having seen that proposal, which supersedes
     // it: the leaver's engine proposes the leave again for the new epoch.
-    let moved = admin
-        .circle
-        .update_relays_for_test(&fx.group, &[RELAY.to_string(), OTHER.to_string()])
-        .await
-        .expect("the admin stages a relay change");
+    moves(admin, &fx.group, &[&relay, &spare]).await;
+    let moved = the_commit([&relay, &spare]);
 
-    let plane = Plane::over(&leaver.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let (db, key) = db_of(leaver);
-    let id = ngid(leaver, &fx.group).await;
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
-    plane.processor.process_group_event(&moved, &id).await;
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
-    assert!(
-        records_of(leaver, &fx.group).await.is_empty(),
-        "premise: the leave proposed again has no record",
-    );
-    assert!(
-        plane.unrecorded.handed().is_empty(),
-        "the ingest worker published a proposal itself",
-    );
-
-    if foreground_ends_first {
-        plane.processor.for_test().set_background_burst(true);
-        plane.processor.for_test().drive_due().await;
+    let plane = Plane::in_front(leaver);
+    fails_to_write(leaver, EngineWrite::FanoutPut, true);
+    plane
+        .takes_until(leaver, &fx.group, &moved, || {
+            epoch(leaver, &fx.group) == epoch(admin, &fx.group)
+        })
+        .await;
+    plane.drives().await;
+    fails_to_write(leaver, EngineWrite::FanoutPut, false);
+    let sent = || {
+        let mut sent = relay.changes();
+        sent.extend(spare.changes());
+        sent.retain(|event| *event != superseded);
+        sent
+    };
+    for lifecycle in [Lifecycle::Foreground, Lifecycle::Burst] {
+        plane.enters(lifecycle);
+        plane.drives_after(leaver, MINUTE_MS).await;
         assert!(
-            plane.unrecorded.handed().is_empty(),
-            "a background burst published what the foreground kept for its drive",
+            sent().is_empty() && records_of(leaver, &fx.group).await.is_empty(),
+            "{lifecycle:?}: a proposal with no record left the device",
         );
-        plane.processor.for_test().set_background_burst(false);
-        plane.processor.for_test().drive_due().await;
-        assert!(
-            plane.unrecorded.handed().is_empty() && plane.transport.call_count() == 0,
-            "a proposal kept for a foreground that ended was published by a later one",
+        assert_eq!(
+            seal_held(leaver, &fx.group, DriveMode::Full).await,
+            Some(SendHeld::Leaving),
+            "{lifecycle:?}: a location was sealed for a circle being left",
         );
-        return;
     }
 
-    plane.processor.for_test().drive_due().await;
-    let [proposal] = <[Event; 1]>::try_from(plane.unrecorded.handed()).unwrap_or_else(|sent| {
-        panic!(
-            "the leave must be published exactly once, got {}",
-            sent.len()
-        )
-    });
+    plane.enters(Lifecycle::Foreground);
+    moves(admin, &fx.group, &[&relay]).await;
+    let moved = the_commit([&relay, &spare]);
+    plane
+        .takes_until(leaver, &fx.group, &moved, || {
+            epoch(leaver, &fx.group) == epoch(admin, &fx.group)
+        })
+        .await;
+    let mut proposed = sent();
+    proposed.retain(|event| *event != moved);
     assert!(
-        plane.transport.call_count() == 0,
-        "a proposal with no record went through the fanout transport",
+        !proposed.is_empty() && proposed.iter().all(|event| *event == proposed[0]),
+        "the leave was not proposed once at the next epoch",
     );
     // It is the leave itself: the admin's engine makes the eviction from it.
-    let (_, evicted) = admin
-        .circle
-        .ingest_landing_for_test(&proposal)
-        .await
-        .expect("the admin ingests it");
-    assert_eq!(evicted.len(), 1);
+    assert_eq!(eviction_due_in(admin, &fx.group).await, None, "premise");
+    let _ = admin.circle.ingest_for_test(&proposed[0]).await;
+    assert!(
+        eviction_due_in(admin, &fx.group).await.is_some(),
+        "what was proposed is not a leave the circle can commit",
+    );
 
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(
-        plane.unrecorded.handed().len(),
-        1,
-        "a proposal already published once was published again",
+    plane.drives_after(leaver, MINUTE_MS).await;
+    assert!(
+        sent().iter().all(|event| *event == proposed[0]),
+        "a leave already proposed was proposed again",
     );
 }
 
 // ── The engine's own refusal ─────────────────────────────────────────────────
 
-/// An event arrives on the live plane while the engine is held: a commit an
-/// earlier rollback rewound cannot be retired, and no engine call is made
+/// A three-member circle on `relay` whose admin's engine is held: a record
+/// its open must retire first cannot be deleted, until
+/// [`EngineWrite::FanoutDelete`] is let succeed again.
+async fn a_held_engine(relay: &Relay) -> CircleFixture {
+    let mut fx = circle_on(3, &[relay]).await;
+    // A location's send ends with its process, its record left behind: the
+    // next open takes that record out first.
+    let (reached, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (_never, silent) = watch::channel(false);
+    relay.behind.on_publish(move |_| {
+        let _ = reached.send(());
+        Verdict::HoldThen(silent.clone(), Box::new(Verdict::HangUp))
+    });
+    let left = {
+        let at = LocationMessage::new(1.5, 2.5);
+        let admin = fx.admin();
+        let mut call = Box::pin(admin.circle.seal_location_driven(
+            &fx.group,
+            &at,
+            DriveMode::Full,
+            0,
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("premise: the send ended unanswered"),
+            reached = arrivals.recv() => reached.expect("the relay runs"),
+        }
+        stored_records(admin)
+    };
+    relay.answers(Answer::Accepted);
+    let admin = fx.members.remove(0);
+    assert!(
+        left.len() == 1 && left[0].application_message().is_some(),
+        "premise: the location's record",
+    );
+    // A call that is only dropped takes its record with it; a kill does not.
+    beside(&admin)
+        .put_outbound_fanout(&left[0])
+        .expect("the record is put back");
+    fails_to_write(&admin, EngineWrite::FanoutDelete, true);
+    let admin = admin.reopen();
+    assert!(
+        admin.host().session_held().is_some(),
+        "premise: the engine is held",
+    );
+    fx.members.insert(0, admin);
+    fx
+}
+
+/// An event arrives on the live plane while the engine is held: what the open
+/// does over the store could not be finished, and no engine call is made
 /// until it is. Nothing about the event was decided, so it is not reported
 /// as one the engine could not take, nothing is published or failed for it,
 /// and what is logged names nothing: it is held, and the same event is
 /// applied once the engine is handed over again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_event_arriving_while_the_engine_is_held_is_held_and_applied_once_it_is_not() {
-    use haven_core::nostr::mls::storage::set_commit_retirement_fault_for_test;
-
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = a_held_engine(&relay).await;
     let admin = fx.admin();
-    let mut plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let staged = admin
-        .session()
-        .update_relays(&fx.group, vec![RELAY.to_string(), OTHER.to_string()])
-        .await
-        .expect("a relay change is staged, and no row written");
-    let commit = staged
-        .publish
-        .iter()
-        .find_map(|work| match work {
-            haven_core::nostr::mls::types::PublishWork::GroupEvolution { msg, .. } => {
-                nostr::prelude::EventId::from_slice(msg.id.as_slice()).ok()
-            }
-            _ => None,
-        })
-        .expect("the call staged a commit");
-    let pending = staged_ref(admin, &fx.group).await.expect("staged");
-    let (db, key) = db_of(admin);
-    set_commit_retirement_fault_for_test(&db, &key, commit.as_bytes(), true).expect("arm");
-    let _ = admin.circle.session().publish_failed(pending).await;
 
-    let id = ngid(admin, &fx.group).await;
-    let inbound = sealed_by(&fx.members[2], &fx.group, 7.5).await;
+    let mut plane = Plane::in_front(admin);
+    let id = ngid(&fx.members[2], &fx.group);
+    let inbound = sealed_by(&fx.members[2], &fx.group, LATITUDE).await;
+    let _ = relay.taken();
     let lines = capture_haven_log(Box::pin(async {
         assert_eq!(
             plane.processor.process_group_event(&inbound, &id).await,
             GroupProcessOutcome::Held,
         );
-        plane.processor.for_test().drive_due().await;
+        plane.drives().await;
     }))
     .await;
-    let mut reported = Vec::new();
-    while let Ok(event) = plane.bus.try_recv() {
-        reported.push(event);
-    }
     assert!(
-        reported.is_empty(),
+        plane.bus.try_recv().is_err(),
         "an event the engine was never asked about was reported on the bus",
     );
     assert!(
-        plane.unrecorded.handed().is_empty() && plane.transport.call_count() == 0,
+        relay.taken().is_empty(),
         "something was sent while the engine was held",
     );
-    assert_no_needles(
-        &helpers::haven_core_lines(&lines),
-        &[
-            &hex::encode(fx.group.as_slice()),
-            &hex::encode(id),
-            &inbound.id.to_hex(),
-            &commit.to_hex(),
-            &fx.members[2].pubkey_hex(),
-        ],
-    );
 
-    set_commit_retirement_fault_for_test(&db, &key, commit.as_bytes(), false).expect("disarm");
+    fails_to_write(admin, EngineWrite::FanoutDelete, false);
+    assert!(
+        !haven_core_lines(&lines).is_empty(),
+        "premise: the capture is not vacuous",
+    );
+    says_nobody(&lines, &needles_of(&fx, &[&relay], &[&inbound]));
     assert_eq!(
         plane.processor.process_group_event(&inbound, &id).await,
         GroupProcessOutcome::Applied,
         "the held event was not applied once the engine could be called",
     );
-    assert_eq!(
-        plane.locations().len(),
-        1,
+    let seen = plane.locations();
+    assert!(
+        seen.len() == 1 && fixes_of(&seen, &fx.members[2], LATITUDE) == 1,
         "the held location did not reach the bus once it was applied",
+    );
+}
+
+/// `event` as its sender would have sent it a minute earlier: the same
+/// ciphertext and tags under a fresh key.
+fn a_minute_earlier(event: &Event) -> Event {
+    EventBuilder::new(event.kind, event.content.clone())
+        .tags(event.tags.clone())
+        .custom_created_at(event.created_at - 60)
+        .finalize(&Keys::generate())
+        .expect("a locally built event signs")
+}
+
+/// An event the held engine was never asked about is not recorded as seen
+/// (Security Rule 12): the end of its REQ's stored events moves the circle's
+/// cursor no further than that event, so the next REQ asks for it again, and
+/// the copy that brings is applied. With nothing held back, that REQ's end
+/// then moves the cursor on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_that_met_a_held_engine_holds_its_circles_cursor_until_it_is_fetched_again() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = a_held_engine(&relay).await;
+    let admin = fx.admin();
+    let plane = Plane::in_front(admin);
+    let id = ngid(admin, &fx.group);
+    let circle = hex::encode(id);
+    let stream = group_cursor_stream(&circle);
+    let cursor_secs = || {
+        admin
+            .circle
+            .read_sync_cursor(&stream)
+            .expect("the cursor is read")
+            .map(|ms| ms / 1_000)
+    };
+    let inbound = a_minute_earlier(&sealed_by(&fx.members[2], &fx.group, LATITUDE).await);
+    let sent = i64::try_from(inbound.created_at.as_secs()).expect("a date");
+    let opened = haven_core::util::unix_now_secs();
+    assert!(sent < opened, "premise: sent before the REQ was opened");
+
+    plane.processor.note_subscription_opened(&circle, opened);
+    assert_eq!(
+        plane.processor.process_group_event(&inbound, &id).await,
+        GroupProcessOutcome::Held,
+        "premise: the engine is held",
+    );
+    assert!(plane.processor.note_end_of_stored_events(&circle));
+    assert!(
+        cursor_secs() == Some(sent),
+        "the cursor passed an event the engine was never asked about",
+    );
+
+    fails_to_write(admin, EngineWrite::FanoutDelete, false);
+    plane.processor.note_subscription_opened(&circle, opened);
+    let refetched = plane.processor.process_group_event(&inbound, &id).await;
+    assert_eq!(
+        refetched,
+        GroupProcessOutcome::Applied,
+        "the event fetched again was not applied",
+    );
+    assert!(plane.processor.note_end_of_stored_events(&circle));
+    assert!(
+        cursor_secs() == Some(opened),
+        "the cursor still waits for an event that has been applied",
     );
 }
 
 // ── Every path that can meet a circle holding a pending record ──────────────
 //
-// After this change a circle can hold a driver's record while every other
-// path of the app is still the legacy one. Each of those paths is run here
-// against a circle whose eviction is recorded, sent once and unanswered — a
-// commit a relay may hold — and must leave it exactly as it found it: not
-// rolled back, not confirmed, not sent again, not staged again.
+// A circle can hold a recorded commit a relay may hold, and each path that
+// can meet one is run here against it. None may roll it back, apply it with
+// no acknowledgement, or stage another beside it; one that may not begin a
+// send may still send its relay the same bytes again when it is due.
 
-/// A three-member circle on an in-process relay whose admin's live plane has
-/// recorded an eviction and sent it once to a relay that did not answer.
-struct Awaiting {
-    fx: CircleFixture,
-    plane: Plane,
-    relay: MockRelay,
-    url: String,
-    pending: PendingStateRef,
-    standing: Vec<Standing>,
-}
-
-async fn an_eviction_awaiting_its_relay() -> Awaiting {
-    let _ = allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
-    let fx = setup_circle(3, &[&url]).await;
-    let plane = Plane::over(&fx.admin().circle);
-    plane.processor.for_test().set_background_burst(false);
-    feed_leave(&plane, &fx, 1, 2).await;
-    plane.transport.answer(&url, [Answer::Silent]);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(plane.transport.calls().len(), 1, "premise: sent once");
-    let pending = staged_ref(fx.admin(), &fx.group)
-        .await
-        .expect("premise: still staged");
-    let standing = standing_of(fx.admin(), &fx.group).await;
-    assert_eq!(standing.len(), 1, "premise: one record");
-    Awaiting {
-        fx,
-        plane,
-        relay,
-        url,
-        pending,
-        standing,
-    }
-}
-
-impl Awaiting {
-    /// The record and its commit are as they were, and nothing was sent for
-    /// it by anybody.
-    async fn assert_untouched_by(&self, path: &str) {
-        let admin = self.fx.admin();
-        assert_eq!(
-            standing_of(admin, &self.fx.group).await,
-            self.standing,
-            "{path}: the record was changed — sent again, confirmed, rolled back or replaced",
-        );
-        assert_eq!(
-            staged_ref(admin, &self.fx.group).await,
-            Some(self.pending),
-            "{path}: the recorded commit is no longer the one staged",
-        );
-        assert!(
-            self.plane.unrecorded.handed().is_empty() && self.plane.transport.call_count() == 0,
-            "{path}: something was sent for a recorded commit",
-        );
-        assert!(
-            roster(admin, &self.fx.group).await.len() == 2,
-            "{path}: the staged roster moved",
-        );
-    }
-}
-
-/// The sweep every wake runs — in either lifecycle; nothing in it can tell
-/// which — over a circle awaiting its relay: it fetches, the engine holds
-/// what it fetched behind the pending commit, and the sweep publishes
-/// nothing, resolves nothing and drives nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The sweep every background wake runs, allowed no first send, over a circle
+/// awaiting its relay: it fetches, the engine holds what it fetched behind
+/// the pending commit, and the sweep resolves nothing and stages nothing. A
+/// relay that is not due is not called; one that is is sent the same bytes.
+#[tokio::test(flavor = "multi_thread")]
 async fn the_legacy_sweep_leaves_a_recorded_commit_as_it_found_it() {
-    let fx = an_eviction_awaiting_its_relay().await;
-    let relay_mgr = RelayManager::new();
-    let waiting = sealed_by(&fx.fx.members[2], &fx.fx.group, 9.5).await;
-    relay_mgr
-        .publish_event(&waiting, std::slice::from_ref(&fx.url))
-        .await
-        .expect("a peer's location is on the relay");
-
-    let out = run_catchup_all_circles(&fx.fx.admin().circle, &relay_mgr, 20).await;
-
-    assert_eq!(out.circles_swept, 1, "premise: the circle was swept");
-    fx.assert_untouched_by("the legacy sweep").await;
-    let on_relay = relay_mgr
-        .fetch_events(
-            nostr::prelude::Filter::new().kind(Kind::Custom(445)),
-            std::slice::from_ref(&fx.url),
-            None,
-        )
-        .await
-        .expect("read the relay back");
+    let relay = Relay::start(Answer::Silent).await;
+    let owed = an_eviction_awaiting(&[&relay]).await;
+    let (admin, group) = (owed.admin(), &owed.fx.group);
+    relay.behind.serve_kept();
+    let waiting = sealed_by(&owed.fx.members[2], group, LATITUDE).await;
     assert!(
-        on_relay.iter().all(|event| event.id == waiting.id),
-        "the sweep published something of this device's to the relay",
+        relay.behind.published().contains(&waiting),
+        "premise: a peer's location is on the relay",
     );
-    drop(fx.relay);
+    let before = records_of(admin, group).await;
+    let _ = relay.taken();
+    let relay_mgr = RelayManager::new();
+
+    for (wait, calls) in [(0, 0), (HOUR_MS, 1)] {
+        admin.clocks.advance(Duration::from_millis(wait));
+        let sends = BackgroundSends::receive_only(0);
+        let out = run_catchup_in_background(&admin.circle, &relay_mgr, 60, sends).await;
+        assert!(
+            out.circles_swept == 1 && !out.deadline_hit && out.relay_errors == 0,
+            "premise: the circle was swept",
+        );
+        assert!(
+            state_of(admin, &waiting) == Some(MessageState::Retryable)
+                && !stored_fix(admin, group, &owed.fx.members[2], LATITUDE),
+            "premise: fetched, and held unread behind the pending commit",
+        );
+        let sent = relay.taken();
+        assert!(
+            sent.len() == calls && sent.iter().all(|event| *event == owed.eviction),
+            "the sweep sent something but the same bytes to a relay that was due",
+        );
+        assert!(
+            owed.stands().await && told(admin, group).is_empty(),
+            "the sweep resolved or replaced a commit no relay has acknowledged",
+        );
+        if calls == 0 {
+            assert!(
+                records_of(admin, group).await == before,
+                "the sweep changed a record nothing was due for",
+            );
+        }
+    }
 }
 
 /// A background burst of the live plane over a circle awaiting its relay.
@@ -1977,37 +2104,40 @@ async fn the_legacy_sweep_leaves_a_recorded_commit_as_it_found_it() {
 /// nothing is staged again; a drive asked for in the burst before the relay
 /// is due makes no call, and one asked for when it is due sends that relay
 /// the same bytes once and — unanswered again — resolves nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_burst_leaves_a_recorded_commit_as_it_found_it() {
-    let fx = an_eviction_awaiting_its_relay().await;
-    let admin = fx.fx.admin();
-    let id = ngid(admin, &fx.fx.group).await;
+    let relay = Relay::start(Answer::Silent).await;
+    let owed = an_eviction_awaiting(&[&relay]).await;
+    let (admin, group) = (owed.admin(), &owed.fx.group);
+    let before = records_of(admin, group).await;
 
-    fx.plane.processor.for_test().set_background_burst(true);
-    let waiting = sealed_by(&fx.fx.members[2], &fx.fx.group, 9.5).await;
+    owed.plane.enters(Lifecycle::Burst);
+    let waiting = sealed_by(&owed.fx.members[2], group, LATITUDE).await;
+    let id = ngid(admin, group);
     assert_eq!(
-        fx.plane.processor.process_group_event(&waiting, &id).await,
+        owed.plane
+            .processor
+            .process_group_event(&waiting, &id)
+            .await,
         GroupProcessOutcome::Buffered,
     );
-    fx.plane.processor.for_test().drive_due().await;
-    fx.assert_untouched_by("a background burst before the relay is due")
-        .await;
-
-    fx.plane.clock.set(3_600 * SECOND_MS);
-    fx.plane.processor.for_test().drive_due().await;
-    let again = fx.plane.transport.calls();
-    let sent = records_of(admin, &fx.fx.group).await.remove(0);
     assert!(
-        again.len() == 1 && again[0].event_id == sent.event_id && again[0].payload == sent.payload,
+        relay.changes().is_empty(),
+        "a burst that took an event in called for its record",
+    );
+    owed.plane.drives().await;
+    assert!(
+        relay.taken().is_empty() && records_of(admin, group).await == before && owed.stands().await,
+        "a burst changed a record, or called for it, before its relay was due",
+    );
+
+    owed.plane.drives_after(admin, HOUR_MS).await;
+    assert!(
+        relay.taken() == [owed.eviction.clone()],
         "a burst did not send the relay that was due the same bytes once",
     );
     assert!(
-        sent.mls == FanoutMls::Pending
-            && sent.attempts == [2]
-            && staged_ref(admin, &fx.fx.group).await == Some(fx.pending)
-            && admin.session().peek_change_notes(&fx.fx.group).is_empty()
-            && fx.plane.unrecorded.handed().is_empty()
-            && roster(admin, &fx.fx.group).await.len() == 2,
+        owed.stands().await && told(admin, group).is_empty(),
         "a burst resolved or replaced a commit no relay has acknowledged",
     );
 }
@@ -2017,58 +2147,64 @@ async fn a_burst_leaves_a_recorded_commit_as_it_found_it() {
 /// `resumed`. Each attempt is answered with the typed deferral, awaiting
 /// relays. Nothing is sealed or queued, so nothing stale is banked; the
 /// record is untouched; no relay is called; and what is logged names nothing.
-/// The circle does not share until a drive resolves its record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The circle does not share until a drive resolves its record: then the next
+/// send is sealed.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_location_send_for_a_circle_awaiting_its_relay_is_deferred_typed_and_touches_nothing() {
-    let fx = an_eviction_awaiting_its_relay().await;
-    let admin = fx.fx.admin();
-    let group = &fx.fx.group;
-    fx.plane.processor.for_test().set_background_burst(true);
+    let relay = Relay::start(Answer::Silent).await;
+    let owed = an_eviction_awaiting(&[&relay]).await;
+    let (admin, group) = (owed.admin(), &owed.fx.group);
+    let before = records_of(admin, group).await;
+    owed.plane.enters(Lifecycle::Burst);
 
-    let driver: Publishing<'_, dyn FanoutSend> = Publishing {
-        fanout: fx.plane.transport.as_ref(),
-        publisher: fx.plane.unrecorded.as_ref(),
-        clock: fx.plane.clock.as_ref(),
-        deadline_ms: None,
-        mode: &DriveMode::FinishOnly,
-    };
-    let lines = Box::pin(capture_haven_log(async {
-        for _ in 0..3 {
-            let sent = driver
-                .seal_location(&admin.circle, group, &LocationMessage::new(1.0, 2.0))
-                .await
-                .expect("the send is answered");
-            assert!(
-                matches!(sent.seal, LocationSeal::Deferred(SendHeld::AwaitingRelays)),
-                "a send for a circle awaiting its relay was not the typed deferral",
+    let lines = capture_haven_log(Box::pin(async {
+        for mode in [
+            DriveMode::FinishOnly,
+            DriveMode::FinishOnly,
+            DriveMode::Full,
+        ] {
+            assert_eq!(
+                seal_held(admin, group, mode).await,
+                Some(SendHeld::AwaitingRelays),
+                "{mode:?}: a send for a circle awaiting its relay was not the typed deferral",
             );
         }
     }))
     .await;
-    fx.assert_untouched_by("a location send").await;
+    assert!(
+        relay.taken().is_empty() && records_of(admin, group).await == before,
+        "a location send called a relay, or changed the record",
+    );
+    assert!(owed.stands().await);
     assert_eq!(
-        admin
-            .session()
-            .queued_intent_count_for_test(group)
-            .await
-            .expect("the queue"),
+        queued(admin, group),
         0,
         "the deferred fix was left queued, to be sealed stale later",
     );
-    let id = ngid(admin, group).await;
-    assert_no_needles(
-        &helpers::haven_core_lines(&lines),
-        &[
-            &hex::encode(group.as_slice()),
-            &hex::encode(id),
-            &admin.pubkey_hex(),
-            &fx.fx.members[1].pubkey_hex(),
-            &fx.url,
-        ],
-    );
+    says_nobody(&lines, &needles_of(&owed.fx, &[&relay], &[&owed.eviction]));
+
+    relay.answers(Answer::Accepted);
+    owed.plane.drives_after(admin, HOUR_MS).await;
+    assert!(owed.is_applied().await, "premise: acknowledged");
+    assert_eq!(seal_held(admin, group, DriveMode::FinishOnly).await, None);
 }
 
 // ── The foreground ends without notice ───────────────────────────────────────
+
+/// A second circle of `admin`'s own, alone in it, on `relay`.
+async fn solo_circle(admin: &CircleMember, relay: &Relay) -> GroupId {
+    admin
+        .circle
+        .create_circle(
+            &admin.keys,
+            Vec::new(),
+            &CircleConfig::new("Solo").with_relays(vec![relay.way.clone()]),
+        )
+        .await
+        .expect("the circle is created")
+        .circle
+        .mls_group_id
+}
 
 /// The foreground ends while a drive's call is on its way. The call is not
 /// cut and nothing is rolled back because of the transition: the pause that
@@ -2076,567 +2212,562 @@ async fn a_location_send_for_a_circle_awaiting_its_relay_is_deferred_typed_and_t
 /// and the pass takes no further relay — a second record that was due is not
 /// begun, and nothing is stored for it. The answer that was on its way is
 /// recorded as what it was.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_drive_under_way_when_the_foreground_ends_is_waited_for_and_begins_no_further_call() {
-    let (fx, plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
+    let (one, two) = (
+        Relay::start(Answer::Unreachable).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let (fx, plane, _leave) = a_departure_due(&[&one]).await;
     let admin = fx.admin();
-    // A second circle of the admin's, with a commit of its own that is due.
-    let relays = vec![OTHER.to_string()];
-    let solo = admin
-        .circle
-        .create_circle(
-            &admin.keys,
-            Vec::new(),
-            &haven_core::circle::CircleConfig::new("Solo").with_relays(relays.clone()),
-        )
-        .await
-        .expect("a second circle")
-        .circle
-        .mls_group_id;
-    let second = admin
-        .session()
-        .update_relays_staging(
-            &solo,
-            vec![OTHER.to_string(), RELAY.to_string()],
-            plane.clock.now_ms(),
-        )
-        .await
-        .expect("a relay change is staged")
-        .fanouts;
-    assert_eq!(second.len(), 1, "premise: a second record");
-    let evicting = staged_ref(admin, &fx.group).await.expect("staged");
-
-    plane.transport.park();
-    let pass = plane.processor.for_test().drive_due();
-    tokio::pin!(pass);
-    tokio::select! {
-        biased;
-        () = &mut pass => panic!("the drive finished while its call was parked"),
-        () = plane.transport.parked() => {}
+    // A second circle of the admin's, with a commit of its own.
+    let solo = solo_circle(admin, &two).await;
+    one.answers(Answer::Unreachable);
+    two.answers(Answer::Unreachable);
+    plane.drives().await;
+    let ways = [one.way.clone(), two.way.clone()];
+    let moved = admin.circle.update_circle_relays_driven(&solo, &ways).await;
+    assert!(moved.is_ok_and(|moved| moved.status == EvolutionStatus::Unresolved));
+    let _ = (one.taken(), two.taken());
+    let circles = [&fx.group, &solo];
+    let mut before = Vec::new();
+    for circle in circles {
+        let record = <[OutboundFanout; 1]>::try_from(records_of(admin, circle).await);
+        before.extend(record.unwrap_or_else(|_| panic!("premise: a record for each circle")));
     }
-    assert_eq!(plane.processor.in_flight_publishes(), 1);
+
+    let (mut first, mut second) = (
+        Unanswered::on(&one, || Verdict::HangUp),
+        Unanswered::on(&two, || Verdict::HangUp),
+    );
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    let mut pass = Box::pin(plane.drives());
+    // Whichever circle the pass takes first.
+    let on_its_way = tokio::select! {
+        biased;
+        () = &mut pass => panic!("the drive finished while its call was unanswered"),
+        sent = first.arrivals.recv() => sent,
+        sent = second.arrivals.recv() => sent,
+    }
+    .expect("the relays run");
+    assert!(plane.processor.in_flight_publishes() > 0);
 
     // The app goes to the background: a pause begins.
     plane.processor.for_test().leave_foreground();
-    let drained = plane.processor.wait_publishes_drained();
-    tokio::pin!(drained);
+    let mut drained = Box::pin(plane.processor.wait_publishes_drained());
     assert!(
         futures::poll!(&mut drained).is_pending(),
         "a pause did not wait for the drive under way",
     );
 
     // The relay never answers this call; the pass ends at its own pace.
-    plane.transport.unpark();
-    tokio::join!(&mut pass, &mut drained);
+    first.answers();
+    second.answers();
+    tokio::join!(pass, drained);
 
-    let calls = plane.transport.calls();
-    assert_eq!(
-        calls.len(),
-        1,
+    let sent: Vec<Event> = one.changes().into_iter().chain(two.changes()).collect();
+    assert!(
+        sent == [on_its_way.clone()],
         "a pass that outlived the foreground began another call",
     );
-    assert_eq!(
-        staged_ref(admin, &fx.group).await,
-        Some(evicting),
-        "the commit whose call was under way was rolled back or applied with no answer",
-    );
-    let untouched = admin
-        .session()
-        .fanout_probe_for_test(&second[0])
-        .await
-        .expect("the store is read")
-        .expect("the second record is still there");
-    assert!(
-        untouched.attempts.iter().all(|attempts| *attempts == 0)
-            && untouched
-                .statuses
-                .iter()
-                .all(|status| *status == FanoutTargetStatus::NotAttempted),
-        "a record that was not begun before the foreground ended has an attempt stored",
-    );
+    for (circle, before) in circles.into_iter().zip(before) {
+        let after = records_of(admin, circle).await;
+        assert!(
+            after.len() == 1
+                && is_pending(&after[0])
+                && after[0].message_id() == before.message_id()
+                && staged(admin, circle).await.is_some(),
+            "a commit was rolled back or applied with no answer",
+        );
+        if is_of(&before, &on_its_way) {
+            assert!(after[0].possible_exposure(), "the call was not kept");
+        } else {
+            assert!(
+                after[0] == before,
+                "a record that was not begun before the foreground ended has an attempt stored",
+            );
+        }
+    }
 }
 
 /// A session stopped while a drive's call is on its way: the call is given
 /// up at once rather than waited out, and recorded as what it is — an attempt
 /// that never returned, possibly exposed. Nothing is rolled back, and the
 /// next process sends the same bytes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_drive_under_way_at_a_stop_gives_its_relay_up_and_keeps_the_attempt_as_possibly_exposed()
 {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let (halt, halted) = tokio::sync::watch::channel(false);
-    let mut plane = Plane::over(&fx.admin().circle);
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, plane, _leave) = a_departure_due(&[&relay]).await;
+    drop(plane);
+    let (admin, _others, group) = split(fx);
+    let (halt, halted) = watch::channel(false);
+    let mut plane = Plane::over(&admin);
     plane.processor.set_halt_signal(halted);
-    plane.processor.for_test().set_background_burst(false);
-    feed_leave(&plane, &fx, 1, 2).await;
-    let admin = fx.admin();
-    let evicting = staged_ref(admin, &fx.group).await.expect("staged");
+    plane.enters(Lifecycle::Foreground);
 
-    plane.transport.park();
-    {
-        let pass = plane.processor.for_test().drive_due();
-        tokio::pin!(pass);
-        tokio::select! {
-            biased;
-            () = &mut pass => panic!("the drive finished while its call was parked"),
-            () = plane.transport.parked() => {}
-        }
-        // The stop: the foreground ends and the session's cancel is raised.
-        plane.processor.for_test().leave_foreground();
-        halt.send_replace(true);
-        pass.await;
-    }
+    // The relay never answers, and the test never has it do so.
+    let mut held = Unanswered::on(&relay, || Verdict::HangUp);
+    let mut pass = Box::pin(plane.drives());
+    let eviction = held.reached_by(&mut pass).await;
+    // The stop: the foreground ends and the session's cancel is raised.
+    plane.processor.for_test().leave_foreground();
+    halt.send_replace(true);
+    within("the pass of a stopped session", pass).await;
 
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the record is still there"));
-    assert_eq!(
-        (record.statuses.as_slice(), record.attempts.as_slice()),
-        (&[FanoutTargetStatus::PossiblyExposed][..], &[1][..]),
+    let record = records_of(&admin, &group).await;
+    assert!(
+        record.len() == 1
+            && record[0].target_statuses() == [FanoutTargetStatus::PossiblyExposed]
+            && record[0].target_attempt_count(0) == 1
+            && awaits(&admin, &group, &eviction).await,
         "a call given up at a stop was not kept as possibly exposed",
     );
-    assert_eq!(staged_ref(admin, &fx.group).await, Some(evicting));
-    assert_eq!(plane.transport.calls().len(), 1);
+    assert!(relay.taken() == [eviction.clone()], "it was called again");
+
+    drop(plane);
+    let admin = admin.reopen();
+    relay.answers(Answer::Accepted);
+    Plane::in_front(&admin).drives_after(&admin, HOUR_MS).await;
+    assert!(
+        relay.taken() == [eviction] && nothing_is_left(&admin, &group).await,
+        "the next process did not finish it with the same bytes",
+    );
 }
 
 // ── Kills, at each durable write of the live plane ───────────────────────────
 
-/// A kill after the record was written and before any call: the next process
-/// finds the commit restored under its record. A session that has only been
-/// started leaves it alone; the first foreground drive sends the same bytes,
-/// and the relay's acknowledgement applies it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A kill after the record was written and before any relay was reached: the
+/// next process finds the commit restored under its record. The first
+/// foreground drive sends the same bytes, and the relay's acknowledgement
+/// applies it. A session that has only been started begins nothing: it undoes
+/// the commit no relay was ever sent, with the departure still owed, and the
+/// foreground makes the eviction.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_kill_after_staging_an_owed_removal_publishes_it_from_the_next_foreground_drive() {
-    let (fx, plane, leave) = an_eviction_recorded_with_its_leave(&[RELAY]).await;
-    let before = standing_of(fx.admin(), &fx.group).await;
-    assert_eq!(plane.transport.call_count(), 0, "premise: never sent");
-    drop(plane);
-    let group = fx.group.clone();
-    let mut members = fx.members;
-    let departed = members.remove(1);
-    let leaver = departed.pubkey_hex();
-    let admin = members.remove(0).reopen();
-    let witness = members.remove(0);
+    for started_first in [false, true] {
+        let relay = Relay::start(Answer::Unreachable).await;
+        let (mut fx, plane, leave) = a_departure_due(&[&relay]).await;
+        relay.answers(Answer::Unreachable);
+        plane.drives().await;
+        let before = staged(fx.admin(), &fx.group).await.expect("staged");
+        assert!(
+            records_of(fx.admin(), &fx.group).await.len() == 1 && relay.taken().is_empty(),
+            "premise: recorded, and never sent",
+        );
+        drop(plane);
+        let admin = fx.members.remove(0).reopen();
+        fx.members.insert(0, admin);
+        let admin = fx.admin();
+        let leaver = fx.members[1].pubkey_hex();
 
-    assert_eq!(standing_of(&admin, &group).await, before);
-    assert!(staged_ref(&admin, &group).await.is_some());
-    let plane = Plane::over(&admin.circle);
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(
-        plane.transport.call_count(),
-        0,
-        "a session that was only started drove a stored record",
-    );
+        let records = records_of(admin, &fx.group).await;
+        assert!(
+            records.len() == 1
+                && is_pending(&records[0])
+                && records[0].message_id() == &before.message_id
+                && staged(admin, &fx.group)
+                    .await
+                    .is_some_and(|found| found.message_id == before.message_id),
+            "the commit was not restored under its record",
+        );
+        relay.answers(Answer::Accepted);
+        let plane = Plane::over(admin);
+        if started_first {
+            plane.enters(Lifecycle::Launched);
+            plane.drives_after(admin, HOUR_MS).await;
+            assert!(
+                relay.taken().is_empty(),
+                "a session that was only started made a stored commit's first send",
+            );
+            assert!(
+                nothing_is_left(admin, &fx.group).await
+                    && roster(admin, &fx.group).contains(&leaver),
+                "a commit no relay was sent was kept, or applied, by a session only started",
+            );
+        }
 
-    plane.processor.for_test().set_background_burst(false);
-    plane.processor.for_test().drive_due().await;
-    let calls = plane.transport.calls();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].event_id == before[0].0 && calls[0].payload == before[0].1);
-    assert!(!roster(&admin, &group).await.contains(&leaver));
-    let eviction = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert_the_eviction_removed(&admin, &witness, &departed, &group, &leave, &eviction).await;
+        plane.enters(Lifecycle::Foreground);
+        plane.drives_after(admin, HOUR_MS).await;
+        if let Some(owed) = eviction_due_in(admin, &fx.group).await {
+            admin.clocks.step_the_window(Duration::from_millis(owed));
+            plane.drives().await;
+        }
+        let sent = relay.taken();
+        assert!(
+            sent.len() == 1
+                && nothing_is_left(admin, &fx.group).await
+                && !roster(admin, &fx.group).contains(&leaver),
+            "the foreground did not finish the eviction, once",
+        );
+        assert!(
+            started_first || sent[0].id.as_bytes() == before.message_id.as_slice(),
+            "the foreground finished a recorded commit with other bytes",
+        );
+        assert_the_eviction_removed(&fx, &leave, &sent[0]).await;
+    }
 }
 
 /// A kill while the call was on its way, the attempt stored as begun: the
-/// next foreground drive records it as possibly exposed BEFORE it sends
-/// again, sends the same bytes on the relay's schedule, and the commit is
-/// applied on the acknowledgement. Nothing rolls it back in between.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// next process keeps it as possibly exposed, asks the relay once more at once
+/// with the same bytes — the waits are this process's own — and from then on
+/// keeps to the relay's wait. A relay that now refuses
+/// every attempt does not have it rolled back: a commit a relay may hold
+/// stands until one acknowledges it.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_kill_during_the_first_call_is_recorded_possibly_exposed_and_sent_again_on_schedule() {
-    let (fx, plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
-    let sent = standing_of(fx.admin(), &fx.group).await;
-    plane.transport.park();
-    {
-        let pass = plane.processor.for_test().drive_due();
-        tokio::pin!(pass);
-        tokio::select! {
-            biased;
-            () = &mut pass => panic!("the drive finished while its call was parked"),
-            () = plane.transport.parked() => {}
-        }
+    let relay = Relay::start(Answer::Accepted).await;
+    let (mut fx, plane, _leave) = a_departure_due(&[&relay]).await;
+    let mut held = Unanswered::on(&relay, || Verdict::HangUp);
+    let (eviction, begun) = {
+        let mut pass = Box::pin(plane.drives());
+        let eviction = held.reached_by(&mut pass).await;
+        (eviction, stored_records(fx.admin()))
         // The process dies here: the pass is dropped where it stands.
-    }
-    drop(plane);
-    let group = fx.group.clone();
-    let mut members = fx.members;
-    let leaver = members.remove(1).pubkey_hex();
-    let admin = members.remove(0).reopen();
-    let [found] = <[FanoutProbe; 1]>::try_from(records_of(&admin, &group).await)
-        .unwrap_or_else(|_| panic!("the record survived"));
-    assert_eq!(found.statuses, [FanoutTargetStatus::Attempting]);
-
-    let plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    plane.transport.answer(RELAY, [Answer::Refused]);
-    // Inside the relay's wait: recorded as possibly exposed, not sent.
-    plane.clock.set(SECOND_MS);
-    plane.processor.for_test().drive_due().await;
-    assert_eq!(plane.transport.call_count(), 0);
-    let [recorded] = <[FanoutProbe; 1]>::try_from(records_of(&admin, &group).await)
-        .unwrap_or_else(|_| panic!("the record is still there"));
-    assert_eq!(recorded.statuses, [FanoutTargetStatus::PossiblyExposed]);
-
-    // When the wait is over the same bytes go again; this relay now refuses
-    // every attempt, and a commit a relay may hold is still not rolled back.
-    plane.clock.set(31 * SECOND_MS);
-    plane.processor.for_test().drive_due().await;
-    let calls = plane.transport.calls();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].event_id == sent[0].0 && calls[0].payload == sent[0].1);
+    };
     assert!(
-        staged_ref(&admin, &group).await.is_some()
-            && roster(&admin, &group).await.len() == 2
-            && !roster(&admin, &group).await.contains(&leaver),
-        "a commit a relay may hold was rolled back on a later refusal",
+        begun.len() == 1
+            && is_of(&begun[0], &eviction)
+            && begun[0].target_statuses() == [FanoutTargetStatus::Attempting],
+        "the attempt was not stored as begun before its bytes left",
     );
-    assert!(admin.session().peek_change_notes(&group).is_empty());
+    drop(plane);
+    // What a kill leaves: nothing of the dropped call ran after its send.
+    let admin = fx.members.remove(0);
+    beside(&admin)
+        .put_outbound_fanout(&begun[0])
+        .expect("the record as the kill left it");
+    fx.members.insert(0, admin.reopen());
+    let admin = fx.admin();
+
+    let plane = Plane::in_front(admin);
+    assert!(
+        relay.taken() == [eviction.clone()],
+        "the killed pass called its relay more than once, or the open called it",
+    );
+    relay.answers(Answer::AuthRequired);
+    for (asked_again, at) in [(1, "at once"), (0, "inside the relay's wait")] {
+        plane.drives_after(admin, SECOND_MS).await;
+        assert!(
+            relay.taken() == vec![eviction.clone(); asked_again],
+            "a call that never returned was not made again {at} as it should be",
+        );
+        let recorded = records_of(admin, &fx.group).await;
+        assert!(
+            recorded.len() == 1
+                && is_of(&recorded[0], &eviction)
+                && is_pending(&recorded[0])
+                && recorded[0].target_statuses() == [FanoutTargetStatus::PossiblyExposed],
+            "a call that never returned was not kept as possibly exposed {at}",
+        );
+    }
+
+    for _ in 0..2 {
+        plane.drives_after(admin, HOUR_MS).await;
+        assert!(
+            relay.taken() == [eviction.clone()],
+            "the relay was not sent the same bytes once when it was due",
+        );
+        assert!(
+            awaits(admin, &fx.group, &eviction).await && told(admin, &fx.group).is_empty(),
+            "a commit a relay may hold was rolled back on a later refusal",
+        );
+    }
+    relay.answers(Answer::Accepted);
+    plane.drives_after(admin, 2 * HOUR_MS).await;
+    assert!(
+        relay.taken() == [eviction] && nothing_is_left(admin, &fx.group).await,
+        "an acknowledgement did not apply it",
+    );
 }
 
-/// A kill between the engine's staging of an eviction and its record — the
-/// record's write failed, the rollback failed, and the process died with the
-/// commit staged. The next open gives an eviction no record, the circle
-/// reads stable, and the live plane in the foreground heals it the one way
-/// it can be healed: the other remaining member's eviction for the same
-/// departure, ingested like any event, is applied.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The id of the event of the newest commit `member`'s engine staged for
+/// `group`, which it stores whether or not the commit has a record.
+fn newest_commit_id(member: &CircleMember, group: &GroupId) -> Vec<u8> {
+    // `OPENMLS_CONTENT_COMMIT` in `storage-sqlite`
+    // (`protocol/storage/messages.rs`).
+    const COMMIT: i64 = 1;
+    raw_store(member)
+        .query_row(
+            "SELECT id FROM cgka_messages WHERE group_id = ?1 AND openmls_content = ?2
+             ORDER BY insert_order DESC LIMIT 1",
+            rusqlite::params![group.as_slice(), COMMIT],
+            |row| row.get(0),
+        )
+        .expect("a commit is stored")
+}
+
+/// A kill between the engine's staging of an eviction and its record. The
+/// next open gives the staged commit no record. Nothing leaves the next
+/// process without its durable record, and the killed commit, which never had
+/// one, is never sent, however long the foreground drives (Security Rule
+/// 13.1). The other remaining member's eviction for the same departure, taken
+/// in by the live plane like any event, heals the circle.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_eviction_killed_between_its_staging_and_its_record_is_healed_through_the_live_plane() {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let plane = Plane::over(&fx.admin().circle);
-    plane.processor.for_test().set_background_burst(false);
-    let (db, key) = db_of(fx.admin());
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
-    fx.admin().session().fail_next_rollback_for_test(false);
-    let leave = feed_leave(&plane, &fx, 1, 2).await;
-    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
-    assert!(
-        staged_ref(fx.admin(), &fx.group).await.is_some()
-            && records_of(fx.admin(), &fx.group).await.is_empty(),
-        "premise: staged with no record",
-    );
-    drop(plane);
-    let group = fx.group.clone();
-    let mut members = fx.members;
-    let stayer = members.remove(2);
-    let leaver = members.remove(1);
-    let admin = members.remove(0).reopen();
-    assert!(
-        records_of(&admin, &group).await.is_empty() && staged_ref(&admin, &group).await.is_none(),
-        "the open gave a record to an eviction, or restored it as pending with none",
-    );
+    for the_peer_evicts in [true, false] {
+        let relay = Relay::start(Answer::Accepted).await;
+        let (mut fx, plane, leave) = an_eviction_neither_recorded_nor_undone(&relay).await;
+        drop(plane);
+        undoing_an_eviction_fails(fx.admin(), false);
+        let killed = newest_commit_id(fx.admin(), &fx.group);
+        let admin = fx.members.remove(0).reopen();
+        fx.members.insert(0, admin);
+        let admin = fx.admin();
+        assert!(
+            nothing_is_left(admin, &fx.group).await,
+            "the open gave a record to an eviction, or restored it as pending with none",
+        );
+        let plane = Plane::in_front(admin);
+        if the_peer_evicts {
+            let theirs = the_peers_eviction(&fx, &leave, &relay).await;
+            is_healed_by(&fx, &plane, &theirs, &relay).await;
+            continue;
+        }
 
-    // The other remaining member commits the departure.
-    stayer
-        .session()
-        .process_event(&leave)
-        .await
-        .expect("the leave is ingested");
-    let mut theirs = None;
-    for _ in 0..8 {
-        if let Some(wait) = stayer.session().receive_retick_after(&group).await {
-            tokio::time::sleep(wait).await;
-        }
-        let effects = stayer
-            .session()
-            .stage_unrecorded_for_test(&group)
-            .await
-            .expect("advance");
-        if let Some((msg, pending)) = effects.publish.iter().find_map(|work| match work {
-            haven_core::nostr::mls::types::PublishWork::AutoPublish { msg, pending } => {
-                Some((msg.clone(), *pending))
-            }
-            _ => None,
-        }) {
-            stayer
-                .circle
-                .session()
-                .confirm_published(pending)
-                .await
-                .expect("the eviction is applied");
-            theirs = Some(
-                haven_core::nostr::mls::SessionManager::transport_message_to_event(&msg)
-                    .expect("the commit"),
-            );
-            break;
-        }
+        // Unanswered, a commit keeps the record it was sent under.
+        relay.answers(Answer::Silent);
+        plane.drives_after(admin, HOUR_MS).await;
+        let records = stored_records(admin);
+        assert!(
+            relay.changes().iter().all(|sent| {
+                sent.id.as_bytes().as_slice() != killed
+                    && records.iter().any(|record| is_of(record, sent))
+            }),
+            "the killed eviction was sent, or a commit with no record was",
+        );
     }
-    let theirs = theirs.expect("the peer staged its eviction");
-
-    let plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let id = ngid(&admin, &group).await;
-    plane.processor.process_group_event(&theirs, &id).await;
-    for _ in 0..8 {
-        if staged_ref(&admin, &group).await.is_none()
-            && !roster(&admin, &group).await.contains(&leaver.pubkey_hex())
-            && admin
-                .circle
-                .seal_location_for_test(&group, &LocationMessage::new(1.0, 2.0))
-                .await
-                .is_ok()
-        {
-            assert_eq!(plane.transport.call_count(), 0);
-            return;
-        }
-        // The engine's own deadline for what it holds, never this test's.
-        if let Some(wait) = admin.session().receive_retick_after(&group).await {
-            tokio::time::sleep(wait + Duration::from_millis(5)).await;
-        }
-        let tick = sealed_by(&stayer, &group, 3.25).await;
-        plane.processor.process_group_event(&tick, &id).await;
-    }
-    panic!("the peer's eviction did not heal the circle through the live plane");
 }
 
 /// A kill between the record's write and the retirement of the queue's copy,
 /// for a change the user queued and the live plane released: the next drive
 /// sends the recorded commit — the foreground's, or a background burst's,
-/// which only finishes — its confirm retires the queue's copy from what is
-/// stored, and the change is not released a second time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// which only finishes — and the change is not released a second time.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_released_change_killed_before_its_queued_copy_is_retired_is_made_once() {
-    for burst in [false, true] {
-        let fx = a_removal_left_queued_behind_a_closed_pass().await;
-        let plane = Plane::over(&fx.bob.circle);
-        plane.processor.for_test().set_background_burst(false);
-        let (db, key) = db_of(&fx.bob);
-        set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, true)
-            .expect("arm");
+    for lifecycle in [Lifecycle::Foreground, Lifecycle::Burst] {
+        let mut fx = a_change_left_queued(1, Asked::Removal).await;
+        let plane = Plane::in_front(&fx.bob);
+        fails_to_write(&fx.bob, EngineWrite::QueuedIntentDelete, true);
         // Released and recorded; the queue's copy could not be retired.
-        plane.transport.answer(RELAY, [Answer::Silent]);
-        plane.processor.for_test().drive_due().await;
-        set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, false)
-            .expect("disarm");
-        assert_eq!(
-            (
-                records_of(&fx.bob, &fx.group).await.len(),
-                queue_len(&fx.bob, &fx.group).await,
-                plane.transport.calls().len(),
-            ),
-            (1, 1, 1),
+        fx.relays_answer(Answer::Silent);
+        plane.drives().await;
+        fails_to_write(&fx.bob, EngineWrite::QueuedIntentDelete, false);
+        let released = fx.sent();
+        assert!(
+            !released.is_empty()
+                && released.iter().all(|event| *event == released[0])
+                && awaits(&fx.bob, &fx.group, &released[0]).await
+                && queued(&fx.bob, &fx.group) == 1,
             "premise: recorded and sent, with the queue's copy left behind",
         );
         drop(plane);
-        let Reserved {
-            bob, carol, group, ..
-        } = fx;
-        let bob = bob.reopen();
+        fx.bob = fx.bob.reopen();
 
-        let plane = Plane::over(&bob.circle);
-        plane.processor.for_test().set_background_burst(burst);
-        plane.transport.answer(RELAY, [Answer::Accepted]);
-        plane.clock.set(31 * SECOND_MS);
-        plane.processor.for_test().drive_due().await;
-        assert_eq!(plane.transport.calls().len(), 1);
-        assert!(!roster(&bob, &group).await.contains(&carol.pubkey_hex()));
-        // Further drives and advances make nothing more of it.
+        fx.relays_answer(Answer::Accepted);
+        let plane = Plane::over(&fx.bob);
+        plane.enters(lifecycle);
+        plane.drives_after(&fx.bob, HOUR_MS).await;
+        assert!(
+            staged(&fx.bob, &fx.group).await.is_none() && !fx.lists_the_others(),
+            "{lifecycle:?}: the recorded change was not finished",
+        );
+        // Further drives make nothing more of it, the foreground's included.
+        plane.enters(Lifecycle::Foreground);
         for _ in 0..2 {
-            plane.clock.set(3_600 * SECOND_MS);
-            plane.processor.for_test().drive_due().await;
+            plane.drives_after(&fx.bob, HOUR_MS).await;
         }
-        assert_eq!(
-            (
-                queue_len(&bob, &group).await,
-                plane.transport.call_count(),
-                staged_ref(&bob, &group).await,
-            ),
-            (0, 0, None),
-            "a change that was recorded, killed and confirmed was released a second time",
+        assert!(
+            fx.sent().iter().all(|event| *event == released[0])
+                && queued(&fx.bob, &fx.group) == 0
+                && nothing_is_left(&fx.bob, &fx.group).await
+                && epoch(&fx.bob, &fx.group) == epoch(&fx.alice, &fx.group) + 1,
+            "{lifecycle:?}: a change that was recorded, killed and confirmed was released again",
         );
         assert!(
-            !bob.session()
-                .peek_change_notes(&group)
-                .iter()
-                .any(|note| matches!(
-                    note,
-                    ChangeNote::QueuedChangeDropped | ChangeNote::QueuedRemovalDropped
-                )),
-            "a change that was made was told to its circle as dropped unmade",
+            !told(&fx.bob, &fx.group).iter().any(|note| matches!(
+                note,
+                ChangeNote::QueuedChangeDropped | ChangeNote::QueuedRemovalDropped
+            )),
+            "{lifecycle:?}: a change that was made was told to its circle as dropped unmade",
         );
     }
 }
 
-// ── Relay respect ────────────────────────────────────────────────────────────
+// ── A relay's schedule, whatever wakes the live plane ────────────────────────
 
-/// A transport that counts every relay it is asked to take and every call.
-struct Counting {
-    inner: Arc<ScriptedFanout>,
-    takes: AtomicU64,
-}
+/// The calls a relay that answers nothing was given, each with the member's
+/// clock before the drive that made it and after, and the minutes stepped by
+/// then: the clock also runs in real time, which no "no later than" may count.
+#[derive(Default)]
+struct Calls(Vec<(u64, u64, u64)>);
 
-#[async_trait::async_trait]
-impl FanoutSend for Counting {
-    async fn take(&self, target: &str) -> Option<haven_core::relay::fanout::Taken> {
-        self.takes.fetch_add(1, Ordering::SeqCst);
-        self.inner.take(target).await
+impl Calls {
+    /// The first call, made by the drive that began at `before`.
+    fn since(member: &CircleMember, before: u64) -> Self {
+        Self(vec![(before, now_ms(member), 0)])
     }
 
-    async fn publish(
-        &self,
-        target: &str,
-        message: &haven_core::nostr::mls::types::TransportMessage,
-        taken: haven_core::relay::fanout::Taken,
-    ) -> haven_core::relay::fanout::FanoutTargetOutcome {
-        self.inner.publish(target, message, taken).await
+    /// One more, made by the drive that began at `before`.
+    fn note(&mut self, member: &CircleMember, before: u64, minute: u64) {
+        self.0.push((before, now_ms(member), minute));
     }
 
-    async fn publish_location(
-        &self,
-        event: &nostr::prelude::Event,
-        targets: &[String],
-    ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
-        self.inner.publish_location(event, targets).await
+    /// The relay was called on its own schedule and no other: once at first,
+    /// then after 30 seconds, doubling, an hour at most — none of its calls
+    /// sooner, and each by the first drive of the minute it was due in, up to
+    /// the `last` minute stepped to.
+    fn are_a_silent_relays(&self, last: u64) {
+        let waits = || (0..).map(|nth| ((30 * SECOND_MS) << nth).min(HOUR_MS));
+        for (nth, (calls, wait)) in self.0.windows(2).zip(waits()).enumerate() {
+            assert!(
+                calls[1].1 - calls[0].0 >= wait,
+                "call {} after the first was made inside the relay's wait",
+                nth + 1,
+            );
+        }
+        let mut due = 0;
+        for (nth, wait) in (1..).zip(waits()) {
+            due += wait.div_ceil(MINUTE_MS);
+            if due > last {
+                break;
+            }
+            assert!(
+                self.0.get(nth).is_some_and(|call| call.2 <= due),
+                "call {nth} after the first had not come by minute {due}",
+            );
+        }
     }
 }
 
 /// The most a relay that answers nothing is called by the live plane, hour
 /// by hour, whatever wakes a drive and whichever lifecycle's drive finds the
-/// relay due: an inbound storm, a drive after every event, and every minute
-/// a foreground, a background burst and a session only started, each with a
-/// drive of its own, in an order that changes from minute to minute. The
-/// calls are the relay's own schedule and nothing else — seven in the first
-/// hour, one in the second — and no event and no transition is answered
-/// with a call of its own. A drive in which nothing is due takes no relay at
-/// all, so it dials nothing. After its first send, which only the foreground
-/// makes, the calls that fall due are made by bursts and by started
-/// sessions as well: the schedule is the record's, not the caller's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// relay due: an inbound storm, a drive after every event, and every minute a
+/// background burst, a session only started and a foreground, each with a
+/// drive of its own. The calls are the relay's own schedule and nothing else,
+/// and no event and no transition is answered with a call of its own. A drive
+/// in which nothing is due dials nothing at all. After its first send, which
+/// only the foreground makes, the calls that fall due are made by bursts and
+/// by started sessions as well: the schedule is the relay's, not the
+/// caller's.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_silent_relay_is_called_on_its_schedule_whatever_wakes_the_live_plane() {
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let Awaiting {
+        fx,
+        plane,
+        eviction,
+        sent_from,
+        ..
+    } = an_eviction_awaiting(&[&relay]).await;
     let admin = fx.admin();
-    let transport = Arc::new(ScriptedFanout::default());
-    let counting = Arc::new(Counting {
-        inner: Arc::clone(&transport),
-        takes: AtomicU64::new(0),
-    });
-    let clock = Clock::at(0);
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&counting) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true),
-            clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-        },
-    );
-    let plane = Plane {
-        processor,
-        transport: Arc::clone(&transport),
-        unrecorded: Recording::acking(true),
-        clock: Arc::clone(&clock),
-        bus: EventBus::new().subscribe(),
-    };
-    plane.processor.for_test().set_background_burst(false);
-    feed_leave(&plane, &fx, 1, 2).await;
-    transport.answer(RELAY, [Answer::Silent]);
-    let id = ngid(admin, &fx.group).await;
+    let id = ngid(admin, &fx.group);
+    let dials = relay.behind.connections() - 1;
 
-    let enter = |lifecycle: Lifecycle| match lifecycle {
-        Lifecycle::Foreground => plane.processor.for_test().set_background_burst(false),
-        Lifecycle::Burst => plane.processor.for_test().set_background_burst(true),
-        _ => plane.processor.for_test().note_launched(),
-    };
-    let mut called_at = Vec::new();
-    for minute in 0..120_u64 {
-        clock.set(minute * 60 * SECOND_MS);
-        let mut order = [Lifecycle::Foreground, Lifecycle::Burst, Lifecycle::Launched];
-        order.rotate_left(usize::try_from(minute % 3).expect("small"));
-        for lifecycle in order {
-            enter(lifecycle);
-            plane.processor.for_test().drive_due().await;
-            for _ in transport.calls() {
-                called_at.push((minute, lifecycle));
+    let mut calls = Calls::since(admin, sent_from);
+    for minute in 1..=120_u64 {
+        for member in &fx.members {
+            member.clocks.advance(Duration::from_millis(MINUTE_MS));
+        }
+        // Each call is the burst's or the started session's in turn: whichever
+        // drives first in its minute finds the relay due.
+        let order = if calls.0.len() % 2 == 0 {
+            [Lifecycle::Burst, Lifecycle::Launched, Lifecycle::Foreground]
+        } else {
+            [Lifecycle::Launched, Lifecycle::Burst, Lifecycle::Foreground]
+        };
+        for (turn, lifecycle) in order.into_iter().enumerate() {
+            plane.enters(lifecycle);
+            let before = now_ms(admin);
+            plane.drives().await;
+            for sent in relay.changes() {
+                assert!(sent == eviction, "the relay was sent something else");
+                assert_eq!(turn, 0, "a second drive of one minute called the relay");
+                calls.note(admin, before, minute);
             }
         }
         if minute % 10 == 0 {
-            enter(Lifecycle::Foreground);
             for _ in 0..3 {
                 let inbound = sealed_by(&fx.members[2], &fx.group, 5.5).await;
-                let takes_before = counting.takes.load(Ordering::SeqCst);
-                plane.processor.process_group_event(&inbound, &id).await;
+                let _ = plane.processor.process_group_event(&inbound, &id).await;
                 assert_eq!(
-                    counting.takes.load(Ordering::SeqCst),
-                    takes_before,
-                    "an inbound event took a relay by itself",
+                    relay.behind.connections() - dials,
+                    calls.0.len(),
+                    "an inbound event dialled a relay by itself",
                 );
-                plane.processor.for_test().drive_due().await;
+                plane.drives().await;
             }
             assert!(
-                transport.calls().is_empty(),
+                relay.changes().is_empty(),
                 "a drive after an event called a relay that was not due",
             );
         }
     }
-
-    assert_eq!(
-        called_at,
-        [
-            (0, Lifecycle::Foreground),
-            (1, Lifecycle::Burst),
-            (2, Lifecycle::Launched),
-            (4, Lifecycle::Burst),
-            (8, Lifecycle::Launched),
-            (16, Lifecycle::Burst),
-            (32, Lifecycle::Launched),
-            (64, Lifecycle::Burst),
-        ],
-        "the minutes a silent relay was called in over two hours, and by which lifecycle",
+    calls.are_a_silent_relays(120);
+    assert!(
+        calls.0.len() > 2,
+        "premise: a burst and a started session each called it"
     );
     assert_eq!(
-        counting.takes.load(Ordering::SeqCst),
-        8,
-        "a relay was taken for a drive in which it was not due",
+        relay.behind.connections() - dials,
+        calls.0.len(),
+        "a relay was dialled for a drive in which it was not due",
+    );
+    assert!(
+        awaits(admin, &fx.group, &eviction).await,
+        "a commit a relay may hold was resolved without an answer",
     );
 }
 
-/// A clock that moves on a millisecond at every read, as a real one does
-/// between two steps of a pass.
-struct Ticking(AtomicU64);
+/// A clock of the driver's that moves on a millisecond more at every read, as
+/// a slow device's does between two steps of a pass.
+struct Ticking {
+    wall: Wall,
+    reads: AtomicU64,
+}
 
 impl FanoutClock for Ticking {
     fn now_ms(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::SeqCst)
+        self.wall.now_ms() + self.reads.fetch_add(1, Ordering::SeqCst)
     }
 }
 
-/// A burst's drive calls a relay that is due on a clock that moves. A pass
-/// is begun with more than one row's budget, so that a whole row's worth is
-/// still left at the moment a call is begun — on a real clock time has passed
-/// between the two reads, and a pass given exactly one row's budget would
-/// never call a relay at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A burst's drive calls a relay that is due on a clock that moves: a burst
+/// measured with the room of a whole resume still has it when the call is
+/// begun, though time has passed between the two reads.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bursts_drive_calls_a_due_relay_on_a_clock_that_moves() {
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let Awaiting {
+        fx,
+        plane,
+        eviction,
+        ..
+    } = an_eviction_awaiting(&[&relay]).await;
+    drop(plane);
     let admin = fx.admin();
-    let transport = Arc::new(ScriptedFanout::default());
-    let clock = Arc::new(Ticking(AtomicU64::new(Clock::ORIGIN)));
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true),
-            clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-        },
-    );
-    processor.for_test().set_background_burst(false);
-    feed_leave_to(&processor, &fx, 1, 2).await;
-    transport.answer(RELAY, [Answer::Silent]);
-    processor.for_test().drive_due().await;
-    assert_eq!(transport.calls().len(), 1, "premise: sent once, unanswered");
+    let clock = Arc::new(Ticking {
+        wall: Wall(Arc::clone(&admin.clocks)),
+        reads: AtomicU64::new(0),
+    });
+    let plane = Plane::on_clock(admin, Arc::clone(&clock) as Arc<dyn FanoutClock>);
 
-    clock
-        .0
-        .store(Clock::ORIGIN + 3_600 * SECOND_MS, Ordering::SeqCst);
-    processor.for_test().set_background_burst(true);
-    transport.answer(RELAY, [Answer::Accepted]);
-    processor.for_test().drive_due().await;
+    relay.answers(Answer::Accepted);
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    plane.enters(Lifecycle::Burst);
+    plane
+        .processor
+        .for_test()
+        .set_burst_budget(Some(RESUME_BUDGET_MS));
+    plane.drives().await;
     assert!(
-        transport.calls().len() == 1
-            && staged_ref(admin, &fx.group).await.is_none()
-            && !roster(admin, &fx.group)
-                .await
-                .contains(&fx.members[1].pubkey_hex()),
+        clock.reads.load(Ordering::SeqCst) > 1,
+        "premise: the clock moved under the pass",
+    );
+    assert!(
+        relay.changes() == [eviction]
+            && nothing_is_left(admin, &fx.group).await
+            && !roster(admin, &fx.group).contains(&fx.members[1].pubkey_hex()),
         "on a clock that moves a burst's drive did not call the relay that was due, or did \
          not confirm the commit it acknowledged",
     );
@@ -2646,950 +2777,837 @@ async fn a_bursts_drive_calls_a_due_relay_on_a_clock_that_moves() {
 
 /// A record staged by the live plane is one row of the session's store, and
 /// whichever driver of the process finds it first has it: while the live
-/// plane's call is on its way, a second driver over another transport — the
-/// sweep that drives, a send-side entry — finds the row busy and sends
-/// nothing, and no publish pool of the process will send its event.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// plane's call is on its way, the app's own drive of the same session waits
+/// for it and sends nothing of its own, and no publish pool of the process
+/// will send its event.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_record_the_live_plane_is_driving_is_sent_by_no_other_driver_or_pool() {
-    let (fx, plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, plane, leave) = a_departure_due(&[&relay]).await;
     let admin = fx.admin();
-    let event_id = records_of(admin, &fx.group).await[0].event_id;
-    plane.transport.park();
-    let pass = plane.processor.for_test().drive_due();
-    tokio::pin!(pass);
-    tokio::select! {
-        biased;
-        () = &mut pass => panic!("the drive finished while its call was parked"),
-        () = plane.transport.parked() => {}
-    }
+    let mut held = Unanswered::on(&relay, || Verdict::Keep);
+    let mut pass = Box::pin(plane.drives());
+    let eviction = held.reached_by(&mut pass).await;
 
-    let elsewhere = ScriptedFanout::default();
-    elsewhere.answer(RELAY, [Answer::Accepted]);
-    let other_clock = Clock::at(0);
-    let other_publisher = Recording::acking(true);
-    let second: Publishing<'_, dyn FanoutSend> = Publishing {
-        fanout: &elsewhere,
-        publisher: other_publisher.as_ref(),
-        clock: other_clock.as_ref(),
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    };
-    let begun = standing_of(admin, &fx.group).await;
-    let _ = second.resume(&admin.circle).await;
-    assert_eq!(
-        elsewhere.call_count(),
-        0,
-        "a second driver sent a record another drive of this process had",
+    let begun = stored_records(admin);
+    let mut second = Box::pin(admin.circle.drive_foreground(now_ms(admin)));
+    assert!(
+        futures::poll!(&mut second).is_pending(),
+        "a second driver had the session under a call of the first",
     );
-    assert_eq!(
-        standing_of(admin, &fx.group).await,
-        begun,
+    let pool = RelayManager::new();
+    assert!(
+        matches!(
+            pool.publish_event(&eviction, std::slice::from_ref(&relay.way))
+                .await,
+            Err(RelayError::FanoutOwned)
+        ),
+        "a publish pool sent an event a drive of this process had",
+    );
+    assert!(
+        pool.get_relay_status().await.is_empty(),
+        "a publish pool dialled for an event a drive of this process had",
+    );
+    assert!(
+        stored_records(admin) == begun,
         "a second driver wrote over an attempt another drive of this process had begun",
     );
-    assert!(haven_core::relay::fanout::is_owned(&event_id));
-    assert!(other_publisher.handed().is_empty());
 
-    plane.transport.unpark();
-    pass.await;
-    assert_eq!(plane.transport.most_at_once(), 1);
+    held.answers();
+    let ((), second) = tokio::join!(pass, second);
+    assert!(second.is_ok(), "the second drive had its turn");
+    assert!(
+        relay.changes() == [eviction.clone()] && nothing_is_left(admin, &fx.group).await,
+        "one record was sent by two drivers, or not resolved by the one that had it",
+    );
+    assert_the_eviction_removed(&fx, &leave, &eviction).await;
 }
 
 // ── The foreground ends under a pass ─────────────────────────────────────────
 
-/// A member's invite recorded for `RELAY` and never sent, on the admin's
-/// device: the relay could not be had when it was made.
+/// What an inviter fetches of `member`, whose inbox relay is `inbox`.
+async fn invitable_at(member: &CircleMember, inbox: &ScriptedRelay) -> MemberKeyPackage {
+    let inbox = vec![inbox.url().to_owned()];
+    MemberKeyPackage {
+        key_package_event: create_key_package_event(member.host(), &member.keys, &inbox).await,
+        inbox_relays: inbox,
+        nip65_relays: Vec::new(),
+        nip65_write_relays: Vec::new(),
+    }
+}
+
+/// An invite of `joiner` recorded on the admin's device and never sent: the
+/// circle's relay could not be reached when it was made.
 async fn an_invite_recorded_and_unsent(
     fx: &CircleFixture,
+    relay: &Relay,
     joiner: &CircleMember,
-) -> haven_core::relay::fanout::EvolutionStatus {
-    let inbox = vec!["wss://inbox.live-canary7d2f.example.com".to_string()];
-    let invited = haven_core::circle::MemberKeyPackage {
-        key_package_event: helpers::create_key_package_event(
-            joiner.session(),
-            &joiner.keys,
-            &inbox,
-        )
-        .await,
-        inbox_relays: inbox,
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let busy = ScriptedFanout::default();
-    busy.answer(RELAY, [Answer::Busy]);
-    let nobody = Recording::acking(true);
-    let clock = Clock::at(0);
-    Publishing {
-        fanout: &busy,
-        publisher: nobody.as_ref(),
-        clock: clock.as_ref(),
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    }
-    .add_members(&fx.admin().circle, &fx.group, &[invited])
-    .await
-    .expect("the invite is accepted")
-    .status
-}
-
-/// The foreground ends while a drive has its call out, and the relay's
-/// acknowledgement arrives after it. The pass is finish-only from the flip: it
-/// stores the acknowledgement and does nothing else — the commit is not
-/// applied, and no Welcome is released, not even when the foreground has
-/// come back before the answer: what the pass may do was decided when the
-/// foreground ended. The next foreground drive confirms it without calling a
-/// relay, and delivers the Welcome then.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_acknowledgement_that_arrives_after_the_foreground_ended_releases_no_welcome_until_the_next(
+    inbox: &ScriptedRelay,
 ) {
-    for returns in [false, true] {
-        let fx = setup_circle(2, &[RELAY]).await;
-        let admin = fx.admin();
-        let joiner = CircleMember::new();
-        assert_eq!(
-            an_invite_recorded_and_unsent(&fx, &joiner).await,
-            haven_core::relay::fanout::EvolutionStatus::Unresolved,
-            "premise",
-        );
-        let plane = Plane::over(&admin.circle);
-        plane.processor.for_test().set_background_burst(false);
-        plane.transport.answer(RELAY, [Answer::Accepted]);
-        plane.transport.park();
-        {
-            let pass = plane.processor.for_test().drive_due();
-            tokio::pin!(pass);
-            tokio::select! {
-                biased;
-                () = &mut pass => panic!("the drive finished while its call was parked"),
-                () = plane.transport.parked() => {}
-            }
-            // The pause flips the lifecycle; then the relay answers — in the
-            // second run, after the foreground has come back.
-            plane.processor.for_test().leave_foreground();
-            if returns {
-                plane.processor.for_test().set_background_burst(false);
-            }
-            plane.transport.unpark();
-            pass.await;
-        }
-        let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-            .unwrap_or_else(|_| panic!("the invite has one record"));
-        assert_eq!(
-            (record.mls, record.statuses.as_slice(), record.held_welcomes),
-            (FanoutMls::Pending, &[FanoutTargetStatus::Accepted][..], 1),
-            "a pass that outlived the foreground confirmed, or lost the relay's answer \
-             (returns={returns})",
-        );
-        assert!(
-            plane.unrecorded.handed().is_empty(),
-            "a Welcome was released after the foreground ended",
-        );
-        plane.transport.calls();
-
-        plane.processor.for_test().set_background_burst(false);
-        plane.processor.for_test().drive_due().await;
-        assert_eq!(
-            plane.transport.call_count(),
-            0,
-            "confirming a stored acknowledgement called a relay again",
-        );
-        assert!(
-            records_of(admin, &fx.group)
-                .await
-                .iter()
-                .all(|record| record.mls == FanoutMls::Confirmed),
-            "the next foreground drive did not confirm the stored acknowledgement",
-        );
-        assert!(roster(admin, &fx.group)
-            .await
-            .contains(&joiner.pubkey_hex()));
-        assert!(
-            plane
-                .unrecorded
-                .handed()
-                .iter()
-                .any(|event| event.kind == Kind::GiftWrap),
-            "the next foreground drive did not deliver the Welcome",
-        );
-    }
-}
-
-/// A Welcome released by a pass that then outlives the foreground keeps its
-/// route. An invite is applied with its Welcome still held, and a second
-/// change of the circle awaits its relay. The next foreground pass releases
-/// the Welcome, then calls the relay for the second change, and the
-/// foreground ends under that call. Nothing is published after it, and the
-/// next foreground drive delivers the Welcome: a route spent on a send that
-/// was never made would lock the invitee out.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_welcome_released_before_the_foreground_ended_keeps_its_route_for_the_next() {
-    use haven_core::relay::fanout::{EvolutionStatus, ROW_BUDGET_MS};
-
-    let fx = setup_circle(2, &[RELAY]).await;
-    let admin = fx.admin();
-    let joiner = CircleMember::new();
-    let inbox = vec!["wss://inbox.live-canary7d2f.example.com".to_string()];
-    let invited = haven_core::circle::MemberKeyPackage {
-        key_package_event: helpers::create_key_package_event(
-            joiner.session(),
-            &joiner.keys,
-            &inbox,
-        )
-        .await,
-        inbox_relays: inbox,
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let transport = Arc::new(ScriptedFanout::default());
-    transport.answer(RELAY, [Answer::Accepted, Answer::Unreachable]);
-    let nobody = Recording::acking(true);
-    let clock = Clock::at(0);
-    // Wakes with room for a commit's row and none for a Welcome.
-    let staging = Publishing {
-        fanout: transport.as_ref(),
-        publisher: nobody.as_ref(),
-        clock: clock.as_ref(),
-        deadline_ms: Some(clock.now_ms() + ROW_BUDGET_MS),
-        mode: &DriveMode::Full,
-    };
-    let invite = staging
-        .add_members(&admin.circle, &fx.group, &[invited])
+    relay.answers(Answer::Unreachable);
+    let invited = fx
+        .admin()
+        .circle
+        .add_members_driven(&fx.group, &[invitable_at(joiner, inbox).await])
         .await
         .expect("the invite is accepted");
-    let second = staging
-        .update_relays(
-            &admin.circle,
-            &fx.group,
-            &[RELAY.to_string(), OTHER.to_string()],
-        )
+    assert!(
+        invited.status == EvolutionStatus::Unresolved
+            && relay.taken().is_empty()
+            && gift_wraps(inbox).is_empty(),
+        "premise: recorded, and no relay was sent any of it",
+    );
+}
+
+/// The foreground ends while a drive has its call out. That call is let end,
+/// and the acknowledgement it brings is kept: the next foreground stands on
+/// it without calling the relay again, the invited member is on the roster,
+/// and their Welcome reaches them once — also when the foreground has come
+/// back before the answer. Until it has, no hold begun after it ended sends
+/// anything: not a drive of the session, nor a background hold that was not
+/// permitted to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_out_when_the_foreground_ends_is_let_end_and_no_later_hold_sends_until_it_is_back() {
+    for returns in [false, true] {
+        let relay = Relay::start(Answer::Accepted).await;
+        let fx = circle_on(2, &[&relay]).await;
+        let (admin, joiner, inbox) = (fx.admin(), CircleMember::new(), ScriptedRelay::start());
+        an_invite_recorded_and_unsent(&fx, &relay, &joiner, &inbox).await;
+        // No Welcome is delivered while away, so one stays owed throughout.
+        inbox.on_publish(|_| Verdict::HangUp);
+        let plane = Plane::in_front(admin);
+        let mut held = Unanswered::on(&relay, || Verdict::Keep);
+        admin.clocks.advance(Duration::from_millis(MINUTE_MS));
+        let mut pass = Box::pin(plane.drives());
+        let commit = held.reached_by(&mut pass).await;
+        assert!(
+            inbox.offers() == 0,
+            "a Welcome was sent before its commit was acknowledged",
+        );
+        // The pause flips the lifecycle; then the relay answers — in the
+        // second run, after the foreground has come back.
+        plane.processor.for_test().leave_foreground();
+        if returns {
+            plane.enters(Lifecycle::Foreground);
+        }
+        held.answers();
+        pass.await;
+        assert!(
+            relay.changes() == [commit] && roster(admin, &fx.group).contains(&joiner.pubkey_hex()),
+            "an acknowledgement that came after the foreground had ended was lost \
+             (returns={returns})",
+        );
+
+        if !returns {
+            let offered = inbox.offers();
+            plane.drives_after(admin, HOUR_MS).await;
+            admin.clocks.advance(Duration::from_millis(HOUR_MS));
+            let driven = admin
+                .circle
+                .drive_background(BackgroundSends::receive_only(0))
+                .await;
+            assert!(driven.is_ok(), "premise: the background hold was had");
+            assert!(
+                inbox.offers() == offered && relay.changes().is_empty(),
+                "a hold begun after the foreground ended sent something",
+            );
+        }
+
+        inbox.on_publish(|_| Verdict::Keep);
+        plane.enters(Lifecycle::Foreground);
+        plane.drives_after(admin, HOUR_MS).await;
+        assert!(
+            relay.changes().is_empty() && nothing_is_left(admin, &fx.group).await,
+            "the next foreground called a relay again for what it had acknowledged \
+             (returns={returns})",
+        );
+        let [welcome] = <[Event; 1]>::try_from(gift_wraps(&inbox))
+            .unwrap_or_else(|_| panic!("the invitee was not sent their Welcome, once"));
+        joins(&joiner, &welcome).await;
+        let after = sealed_by(admin, &fx.group, LATITUDE).await;
+        assert!(
+            reads(&joiner, &after).await,
+            "the member who joined does not read the circle",
+        );
+    }
+}
+
+/// A Welcome no relay has taken keeps its route across a foreground that
+/// ends. An invite is applied and its Welcome not delivered, and a second
+/// change of the circle awaits its relay. The next foreground pass calls the
+/// relay for that change, and the foreground ends under the call. Nothing is
+/// published after it, and the next foreground drive delivers the Welcome: a
+/// route spent on a send that was never made would lock the invitee out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_released_before_the_foreground_ended_keeps_its_route_for_the_next() {
+    let (relay, other) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(2, &[&relay]).await;
+    let (admin, joiner, inbox) = (fx.admin(), CircleMember::new(), ScriptedRelay::start());
+    inbox.on_publish(|_| Verdict::HangUp);
+    let invite = admin
+        .circle
+        .add_members_driven(&fx.group, &[invitable_at(&joiner, &inbox).await])
+        .await
+        .expect("the invite is accepted");
+    relay.answers(Answer::Unreachable);
+    other.answers(Answer::Unreachable);
+    let second = admin
+        .circle
+        .update_circle_relays_driven(&fx.group, &[relay.way.clone(), other.way.clone()])
         .await
         .expect("the relay change is accepted");
     assert_eq!(
-        (
-            invite.status,
-            second.status,
-            invite.welcomes_sent + second.welcomes_sent,
-            nobody.handed().len()
-        ),
-        (
-            EvolutionStatus::Confirmed,
-            EvolutionStatus::Unresolved,
-            0,
-            0
-        ),
-        "premise: the invite applied with its Welcome held, a second change awaiting",
+        (invite.status, invite.welcomes_sent, second.status),
+        (EvolutionStatus::Confirmed, 0, EvolutionStatus::Unresolved),
+        "premise: the invite applied with its Welcome owed, a second change awaiting",
     );
-    transport.calls();
+    let _ = (relay.taken(), other.taken());
 
-    clock.set(3_600 * SECOND_MS);
-    transport.answer(RELAY, [Answer::Accepted]);
-    transport.park();
-    let plane = Plane::with(&admin.circle, Arc::clone(&transport), Arc::clone(&clock));
-    plane.processor.for_test().set_background_burst(false);
-    {
-        let pass = plane.processor.for_test().drive_due();
-        tokio::pin!(pass);
-        tokio::select! {
-            biased;
-            () = &mut pass => panic!("the drive finished while its call was parked"),
-            () = transport.parked() => {}
-        }
-        plane.processor.for_test().leave_foreground();
-        transport.unpark();
-        pass.await;
-    }
-    assert!(
-        plane.unrecorded.handed().is_empty(),
+    inbox.on_publish(|_| Verdict::Keep);
+    let plane = Plane::in_front(admin);
+    let mut held = Unanswered::on(&relay, || Verdict::HangUp);
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    let mut pass = Box::pin(plane.drives());
+    let _ = held.reached_by(&mut pass).await;
+    let offered = inbox.offers();
+    plane.processor.for_test().leave_foreground();
+    held.answers();
+    pass.await;
+    assert_eq!(
+        inbox.offers(),
+        offered,
         "a Welcome was published after the foreground ended",
     );
 
-    plane.processor.for_test().set_background_burst(false);
-    plane.processor.for_test().drive_due().await;
-    assert!(
-        plane
-            .unrecorded
-            .handed()
-            .iter()
-            .any(|event| event.kind == Kind::GiftWrap),
-        "the Welcome's route was spent by the pass that outlived the foreground",
-    );
+    plane.enters(Lifecycle::Foreground);
+    plane.drives_after(admin, HOUR_MS).await;
+    let [welcome] = <[Event; 1]>::try_from(gift_wraps(&inbox)).unwrap_or_else(|_| {
+        panic!(
+            "the Welcome's route was spent by the pass that outlived \
+                                    the foreground, or it was delivered twice"
+        )
+    });
+    joins(&joiner, &welcome).await;
 }
 
-/// A background burst opens over a pass that has its call out. Whatever the
-/// relay then proves, the pass rolls nothing back, applies no bound and
-/// records nothing: it is finish-only from the flip, so the burst meets a pass
-/// that can no longer do what a burst must not. The next foreground drive
-/// does what the stored answers allow.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pass_in_flight_when_a_burst_opens_rolls_nothing_back_and_applies_no_bound() {
-    const DAY_MS: u64 = 24 * 3_600 * SECOND_MS;
-    for (later_ms, answer) in [
-        (6 * SECOND_MS, Answer::Refused),
-        (DAY_MS + 3_600 * SECOND_MS, Answer::Unreachable),
+/// A background burst opens over a pass that has its call out. The pass rolls
+/// nothing back while a relay may hold the commit, however old the change is
+/// (Security Rule 13.3): left unanswered, the commit stands under its one
+/// record, possibly exposed, its circle is told nothing, and the next
+/// foreground drive sends the same bytes again and applies it on an
+/// acknowledgement. Once the circle's every relay has given its final
+/// refusal, none can hold it: it is rolled back, its circle is told, and
+/// nothing of it is sent after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_in_flight_when_a_burst_opens_rolls_nothing_back_while_a_relay_may_hold_it() {
+    for (later_ms, refused) in [
+        (6 * SECOND_MS, false),
+        (25 * HOUR_MS, false),
+        (6 * SECOND_MS, true),
     ] {
-        let fx = setup_circle(3, &[RELAY]).await;
+        let relay = Relay::start(Answer::Accepted).await;
+        let (fx, before) = a_change_recorded_and_unsent(&relay).await;
         let admin = fx.admin();
-        // A change that removes nobody, its first call unreachable: nothing
-        // is exposed, so a full drive may undo it on proof or at its bound.
-        let first = ScriptedFanout::default();
-        first.answer(RELAY, [Answer::Unreachable]);
-        let nobody = Recording::acking(true);
-        let clock = Clock::at(0);
-        let staged = Publishing {
-            fanout: &first,
-            publisher: nobody.as_ref(),
-            clock: clock.as_ref(),
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-        .admin_handoff(&admin.circle, &fx.group, &fx.members[2].keys.public_key())
-        .await
-        .expect("the hand-over is accepted");
-        assert_eq!(
-            staged.status,
-            haven_core::relay::fanout::EvolutionStatus::Unresolved,
-            "premise",
+        let plane = Plane::in_front(admin);
+        let mut held = Unanswered::on(
+            &relay,
+            if refused {
+                || Verdict::Refuse("auth-required: who is this".to_owned())
+            } else {
+                || Verdict::HangUp
+            },
         );
-
-        let transport = Arc::new(ScriptedFanout::default());
-        transport.answer(RELAY, [answer]);
-        transport.park();
-        clock.set(later_ms);
-        let plane = Plane::with(&admin.circle, Arc::clone(&transport), Arc::clone(&clock));
-        plane.processor.for_test().set_background_burst(false);
-        {
-            let pass = plane.processor.for_test().drive_due();
-            tokio::pin!(pass);
-            tokio::select! {
-                biased;
-                () = &mut pass => panic!("the drive finished while its call was parked"),
-                () = transport.parked() => {}
-            }
-            // The burst opens over the pass; then the relay answers.
-            plane.processor.for_test().set_background_burst(true);
-            transport.unpark();
-            pass.await;
-        }
-        let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-            .unwrap_or_else(|_| panic!("the pass wrote a record, or removed the one it drove"));
-        assert_eq!(record.mls, FanoutMls::Pending);
+        admin.clocks.advance(Duration::from_millis(later_ms));
+        let mut pass = Box::pin(plane.drives());
+        let commit = held.reached_by(&mut pass).await;
+        assert!(is_of(&before, &commit), "premise: the change's own call");
+        plane.enters(Lifecycle::Burst);
+        let standing = stored_records(admin);
         assert!(
-            staged_ref(admin, &fx.group).await.is_some()
-                && admin.session().peek_change_notes(&fx.group).is_empty()
-                && plane.unrecorded.handed().is_empty(),
-            "a pass in flight when a burst opened rolled back, applied the bound or published",
+            standing.len() == 1 && is_of(&standing[0], &commit) && is_pending(&standing[0]),
+            "a burst's open rolled back a commit its relay had not answered for",
         );
+        held.answers();
+        pass.await;
 
-        // The full mode's, at the next foreground.
-        transport.calls();
-        plane.processor.for_test().set_background_burst(false);
-        plane.processor.for_test().drive_due().await;
+        if refused {
+            assert!(
+                nothing_is_left(admin, &fx.group).await && !told(admin, &fx.group).is_empty(),
+                "a commit no relay can hold was kept, or its circle was not told",
+            );
+            assert!(
+                relay.taken() == [commit],
+                "the pass asked its relay again after the final refusal",
+            );
+            relay.answers(Answer::Accepted);
+            plane.drives_after(admin, HOUR_MS).await;
+            plane.enters(Lifecycle::Foreground);
+            plane.drives_after(admin, HOUR_MS).await;
+            assert!(
+                relay.changes().is_empty(),
+                "something of a rolled-back commit was sent",
+            );
+            continue;
+        }
+        let after = records_of(admin, &fx.group).await;
         assert!(
-            staged_ref(admin, &fx.group).await.is_none()
-                && admin.session().peek_change_notes(&fx.group) == [ChangeNote::ChangeUndone],
-            "premise: a full drive undoes what the stored answers allow",
+            awaits(admin, &fx.group, &commit).await
+                && after[0].target_statuses() == [FanoutTargetStatus::PossiblyExposed]
+                && told(admin, &fx.group).is_empty(),
+            "a pass in flight when a burst opened rolled back a commit its relay may hold",
+        );
+        assert!(
+            relay.taken() == [commit.clone()],
+            "the pass asked a relay that did not answer it twice",
+        );
+        relay.answers(Answer::Accepted);
+        plane.enters(Lifecycle::Foreground);
+        plane.drives_after(admin, HOUR_MS).await;
+        assert!(
+            relay.changes() == [commit] && nothing_is_left(admin, &fx.group).await,
+            "the next foreground did not finish the change with the same bytes",
         );
     }
+}
+
+/// A change its admin asked for, which removes nobody: recorded, and never
+/// sent, because the circle's relay could not be reached. With its record.
+async fn a_change_recorded_and_unsent(relay: &Relay) -> (CircleFixture, OutboundFanout) {
+    let fx = circle_on(3, &[relay]).await;
+    let admin = fx.admin();
+    relay.answers(Answer::Unreachable);
+    let asked = admin
+        .circle
+        .admin_handoff_driven(&fx.group, &fx.members[2].keys.public_key())
+        .await
+        .expect("the hand-over is accepted");
+    let [record] = <[OutboundFanout; 1]>::try_from(records_of(admin, &fx.group).await)
+        .unwrap_or_else(|_| panic!("premise: one record"));
+    assert!(
+        asked.status == EvolutionStatus::Unresolved
+            && is_pending(&record)
+            && relay.taken().is_empty(),
+        "premise: recorded, and never sent",
+    );
+    (fx, record)
 }
 
 /// A change applied on one relay's word with two relays still owed, the
-/// clock past their schedule and both scripted to take the event: what the
-/// next foreground pass calls, as retries.
-async fn a_change_owed_two_relays() -> (CircleFixture, Arc<ScriptedFanout>, Arc<Clock>) {
-    const THIRD: &str = "wss://three.live-canary7d2f.example.com";
-    let fx = setup_circle(3, &[RELAY, OTHER, THIRD]).await;
+/// clock past their schedule: what the next foreground pass calls, as
+/// retries. The two relays owed are the last two.
+async fn a_change_owed_two_relays() -> (CircleFixture, [Relay; 3]) {
+    let relays = [
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    ];
+    let fx = circle_on(3, &relays.each_ref()).await;
     let admin = fx.admin();
-    let transport = Arc::new(ScriptedFanout::default());
-    transport.answer(RELAY, [Answer::Accepted]);
-    for relay in [OTHER, THIRD] {
-        transport.answer(relay, [Answer::Unreachable]);
-    }
-    let nobody = Recording::acking(true);
-    let clock = Clock::at(0);
-    let applied = Publishing {
-        fanout: transport.as_ref(),
-        publisher: nobody.as_ref(),
-        clock: clock.as_ref(),
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    }
-    .admin_handoff(&admin.circle, &fx.group, &fx.members[2].keys.public_key())
-    .await
-    .expect("the hand-over is accepted");
+    relays[1].answers(Answer::Unreachable);
+    relays[2].answers(Answer::Unreachable);
+    let applied = admin
+        .circle
+        .admin_handoff_driven(&fx.group, &fx.members[2].keys.public_key())
+        .await
+        .expect("the hand-over is accepted");
     assert_eq!(
         applied.status,
-        haven_core::relay::fanout::EvolutionStatus::Confirmed,
+        EvolutionStatus::Confirmed,
         "premise: applied on one relay's word",
     );
-    assert_eq!(
-        records_of(admin, &fx.group).await.len(),
-        1,
+    let recorded = records_of(admin, &fx.group).await;
+    assert!(
+        recorded.len() == 1 && recorded[0].outstanding_target_indexes().len() == 2,
         "premise: its record stays for the two relays still owed",
     );
-    transport.calls();
-
-    clock.set(3_600 * SECOND_MS);
-    for relay in [OTHER, THIRD] {
-        transport.answer(relay, [Answer::Accepted]);
+    for relay in &relays {
+        let _ = relay.taken();
     }
-    (fx, transport, clock)
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    (fx, relays)
 }
 
-/// A pass that outlives the foreground ends no record. A change is applied
-/// on one relay's word with two still owed; the next foreground pass calls
-/// them, the foreground ends under those calls, and both then take the
-/// event. The answers are stored and the record is left for a full drive,
-/// which ends it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pass_that_outlived_the_foreground_ends_no_record() {
-    let (fx, transport, clock) = a_change_owed_two_relays().await;
-    let admin = fx.admin();
-    transport.park();
-    let plane = Plane::with(&admin.circle, Arc::clone(&transport), Arc::clone(&clock));
-    plane.processor.for_test().set_background_burst(false);
-    {
-        let pass = plane.processor.for_test().drive_due();
-        tokio::pin!(pass);
-        tokio::select! {
-            biased;
-            () = &mut pass => panic!("the drive finished while its call was parked"),
-            () = transport.parked() => {}
-        }
-        plane.processor.for_test().leave_foreground();
-        transport.unpark();
-        pass.await;
-    }
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("a pass that outlived the foreground ended a record"));
+/// What a drive's two relays are asked for a change already applied, both
+/// calls out and unanswered, and the change.
+async fn both_called(
+    pass: &mut (impl Future<Output = ()> + Unpin),
+    [two, three]: [&Relay; 2],
+) -> ([Unanswered; 2], Event) {
+    let mut held = [two, three].map(|relay| Unanswered::on(relay, || Verdict::Keep));
+    let commit = held[0].reached_by(pass).await;
     assert!(
-        record
-            .statuses
-            .iter()
-            .all(|status| *status == FanoutTargetStatus::Accepted),
-        "the answers of the calls that were out were not stored",
+        held[1].reached_by(pass).await == commit,
+        "premise: both are asked for the one change",
     );
+    (held, commit)
+}
 
-    plane.processor.for_test().set_background_burst(false);
-    plane.processor.for_test().drive_due().await;
+/// A pass that outlives the foreground keeps what its relays answered. A
+/// change is applied on one relay's word with two still owed; the next
+/// foreground pass calls them, the foreground ends under those calls, and
+/// both then take the event. Neither is asked for it again by any later
+/// drive, and nothing of it is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_outlived_the_foreground_keeps_what_its_relays_answered() {
+    let (fx, relays) = a_change_owed_two_relays().await;
+    let [one, two, three] = &relays;
+    let admin = fx.admin();
+    let plane = Plane::in_front(admin);
+    let mut pass = Box::pin(plane.drives());
+    let (held, commit) = both_called(&mut pass, [two, three]).await;
+    plane.processor.for_test().leave_foreground();
+    held.iter().for_each(Unanswered::answers);
+    pass.await;
+    for relay in [two, three] {
+        assert!(relay.taken() == [commit.clone()], "premise: each took it");
+    }
+
+    plane.enters(Lifecycle::Foreground);
+    plane.drives_after(admin, 2 * HOUR_MS).await;
     assert!(
-        records_of(admin, &fx.group).await.is_empty(),
-        "premise: a full drive ends a record every relay has taken",
+        relays.iter().all(|relay| relay.changes().is_empty()) && one.shut_out() == 0,
+        "a relay that had taken the change was asked again: its answer was not kept",
+    );
+    assert!(
+        nothing_is_left(admin, &fx.group).await,
+        "a change every relay has taken still has its record",
     );
 }
 
 /// The pause waits for a relay call between SEND and OK, and for nothing
-/// after its answer: the call is counted from its mark until the relay
+/// after its pass: the call is counted from before it is made until the relay
 /// answers, so a pause that lands under it keeps its socket, and the answer
-/// is stored as what it was — taken, by both relays.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// is kept as what it was — taken, by both relays.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pause_waits_for_a_relay_call_between_send_and_ok() {
-    let (fx, transport, clock) = a_change_owed_two_relays().await;
+    let (fx, [_one, two, three]) = a_change_owed_two_relays().await;
     let admin = fx.admin();
-    transport.park();
-    let plane = Plane::with(&admin.circle, Arc::clone(&transport), clock);
-    plane.processor.for_test().set_background_burst(false);
-    let pass = plane.processor.for_test().drive_due();
-    tokio::pin!(pass);
-    tokio::select! {
-        biased;
-        () = &mut pass => panic!("the drive finished while its call was parked"),
-        () = transport.parked() => {}
-    }
+    let plane = Plane::in_front(admin);
+    let mut pass = Box::pin(plane.drives());
+    let (held, commit) = both_called(&mut pass, [&two, &three]).await;
     assert_eq!(
         plane.processor.in_flight_publishes(),
         1,
         "a pass with its calls between SEND and OK was not counted",
     );
     plane.processor.for_test().leave_foreground();
-    let drained = plane.processor.wait_publishes_drained();
-    tokio::pin!(drained);
+    let mut drained = Box::pin(plane.processor.wait_publishes_drained());
     assert!(
         futures::poll!(&mut drained).is_pending(),
         "a pause would have closed the socket of a call between SEND and OK",
     );
-    transport.unpark();
+    held.iter().for_each(Unanswered::answers);
     pass.await;
     assert!(futures::poll!(&mut drained).is_ready());
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the record was ended by a pass the pause overtook"));
+    for relay in [&two, &three] {
+        assert!(relay.taken() == [commit.clone()], "premise: each took it");
+    }
     assert!(
-        record
-            .statuses
+        records_of(admin, &fx.group)
+            .await
             .iter()
-            .all(|status| *status == FanoutTargetStatus::Accepted),
-        "a call the pause waited for was not stored as taken",
+            .all(|record| record.outstanding_target_indexes().is_empty()),
+        "a call the pause waited for was not kept as taken",
     );
 }
 
-/// The scripted transport with every take held until the test frees them,
-/// counting the takes begun and returned: a pass stopped after its reads and
-/// before its mark.
-struct HeldAtTake {
-    inner: Arc<ScriptedFanout>,
-    free: tokio::sync::watch::Sender<bool>,
-    begun: AtomicU64,
-    returned: AtomicU64,
-}
-
-/// Polls `pass` until `reached` holds, asserting it stays pending: counted
-/// polls, never a clock. Nothing but these polls moves the pass, so one that
-/// has not reached the point in a thousand never will.
-async fn poll_until<F: Future + Unpin>(pass: &mut F, reached: impl Fn() -> bool) {
-    for _ in 0..1_000 {
-        if reached() {
-            return;
-        }
-        assert!(
-            futures::poll!(&mut *pass).is_pending(),
-            "the pass ended early"
-        );
-        tokio::task::yield_now().await;
-    }
-    panic!("the pass never reached the point the test waits for");
-}
-
-#[async_trait::async_trait]
-impl FanoutSend for HeldAtTake {
-    async fn take(&self, target: &str) -> Option<haven_core::relay::fanout::Taken> {
-        self.begun.fetch_add(1, Ordering::SeqCst);
-        let _ = self.free.subscribe().wait_for(|free| *free).await;
-        let taken = self.inner.take(target).await;
-        self.returned.fetch_add(1, Ordering::SeqCst);
-        taken
-    }
-
-    async fn publish(
-        &self,
-        target: &str,
-        message: &haven_core::nostr::mls::types::TransportMessage,
-        taken: haven_core::relay::fanout::Taken,
-    ) -> haven_core::relay::fanout::FanoutTargetOutcome {
-        self.inner.publish(target, message, taken).await
-    }
-
-    async fn publish_location(
-        &self,
-        event: &nostr::prelude::Event,
-        targets: &[String],
-    ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
-        self.inner.publish_location(event, targets).await
-    }
-}
-
-/// A pause that lands while a pass waits at its mark — its relays taken,
-/// the store not yet its own — waits for nothing, and the pass then marks
-/// and calls nothing: the call is counted under the store, and the
-/// lifecycle read after the count refuses it. The record is a retry, which a
+/// A pause that lands while a pass waits for the store waits for nothing, and
+/// the pass then marks and calls nothing: a pass reads the lifecycle again once
+/// it has the store, and before each circle. The record is a retry, which a
 /// pass that outlived its foreground would otherwise send in the mode it
-/// narrowed to; so this fails if the admission at the mark is deleted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// narrowed to; so this fails if neither admission is made.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_call_a_pause_overtakes_at_its_mark_is_never_begun() {
-    let (fx, transport, clock) = a_change_owed_two_relays().await;
+    let (fx, relays) = a_change_owed_two_relays().await;
     let admin = fx.admin();
-    let [before] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("premise: one record"));
-    let (free, _) = tokio::sync::watch::channel(false);
-    let held = Arc::new(HeldAtTake {
-        inner: Arc::clone(&transport),
-        free,
-        begun: AtomicU64::new(0),
-        returned: AtomicU64::new(0),
-    });
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&held) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true) as Arc<dyn UnrecordedPublisher>,
-            clock: clock as Arc<dyn FanoutClock>,
-        },
-    );
-    processor.for_test().set_background_burst(false);
-    let pass = processor.for_test().drive_due();
-    tokio::pin!(pass);
-    poll_until(&mut pass, || held.begun.load(Ordering::SeqCst) == 2).await;
-    // The store is the test's from here: the pass's reads are behind it, its
-    // mark ahead of it.
-    let session = admin.session().hold_session_for_test().await;
-    held.free.send_replace(true);
-    // Both relays taken while the foreground stood; the pass waits for the
-    // store to mark them.
-    poll_until(&mut pass, || held.returned.load(Ordering::SeqCst) == 2).await;
-    assert!(futures::poll!(&mut pass).is_pending());
-
-    processor.for_test().leave_foreground();
+    for relay in &relays {
+        relay.answers(Answer::Accepted);
+    }
+    let before = records_of(admin, &fx.group).await;
+    let dials = || -> Vec<usize> { relays.iter().map(|r| r.behind.connections()).collect() };
+    let dialled = dials();
+    let plane = Plane::in_front(admin);
+    lands_while_waiting(admin.host(), plane.drives(), || {
+        plane.processor.for_test().leave_foreground();
+        assert!(
+            plane
+                .processor
+                .wait_publishes_drained()
+                .now_or_never()
+                .is_some(),
+            "a pause waited for a pass with no call begun",
+        );
+    })
+    .await;
     assert!(
-        futures::poll!(std::pin::pin!(processor.wait_publishes_drained())).is_ready(),
-        "a pause waited for a pass with no call begun",
-    );
-    drop(session);
-    pass.await;
-
-    assert_eq!(
-        transport.call_count(),
-        0,
+        dials() == dialled && relays.iter().all(|relay| relay.changes().is_empty()),
         "a pass the pause overtook at its mark called a relay",
     );
-    let [after] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the record was ended"));
-    assert_eq!(
-        (after.statuses, after.attempts),
-        (before.statuses, before.attempts),
-        "a pass the pause overtook at its mark marked an attempt",
+    assert!(
+        records_of(admin, &fx.group).await == before,
+        "a pass the pause overtook at its mark marked an attempt, or ended the record",
     );
-    assert_eq!(processor.in_flight_publishes(), 0);
+    assert_eq!(plane.processor.in_flight_publishes(), 0);
+
+    // The calls were due all along.
+    plane.enters(Lifecycle::Foreground);
+    plane.drives().await;
+    assert!(
+        relays[1].changes().len() == 1 && relays[2].changes().len() == 1,
+        "control: the next foreground makes them",
+    );
 }
 
 /// A settle waits for the pass a call belongs to, not only for the call: a
-/// pass whose calls have answered and whose fold is still to come — held on
-/// the session — keeps the settle waiting, and the record its answers end is
-/// ended before the settle returns, so the pause after it cannot end the
-/// pass's lifecycle under its fold.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// pass that has no call out, held on the store, keeps the settle waiting,
+/// and the record its answers end is ended before the settle returns, so the
+/// pause after it cannot end the pass's lifecycle under it.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_settle_waits_for_the_fold_after_the_last_answer() {
-    let (fx, transport, clock) = a_change_owed_two_relays().await;
+    let (fx, [_one, two, three]) = a_change_owed_two_relays().await;
     let admin = fx.admin();
-    transport.park();
-    let core = LiveSyncCore::new_local_with_driver_for_test(
-        Arc::clone(&admin.circle),
-        LiveDriver {
-            fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true) as Arc<dyn UnrecordedPublisher>,
-            clock: clock as Arc<dyn FanoutClock>,
-        },
-    );
+    let core = LiveSyncCore::new_local(Arc::clone(&admin.circle));
     core.processor().for_test().set_background_burst(false);
-    let pass = core.processor().for_test().drive_due();
-    tokio::pin!(pass);
-    tokio::select! {
-        biased;
-        () = &mut pass => panic!("the drive finished while its call was parked"),
-        () = transport.parked() => {}
-    }
-    let session = admin.session().hold_session_for_test().await;
-    let settle = core.settle_before_pause();
-    tokio::pin!(settle);
-    transport.unpark();
-    // The calls answer; the pass then waits on the store to keep the answers.
-    poll_until(&mut pass, || core.in_flight_publishes() == 0).await;
+    let store = admin.host().locked().await;
+    let mut pass = Box::pin(core.processor().for_test().drive_due());
+    assert!(futures::poll!(&mut pass).is_pending());
+    let mut settle = Box::pin(core.settle_before_pause());
     assert!(
-        futures::poll!(&mut settle).is_pending(),
-        "the settle returned with the fold of an answer still to come",
+        futures::poll!(&mut settle).is_pending()
+            && core.in_flight_publishes() == 0
+            && core.processor().passes_under_way() == 1,
+        "a settle did not wait for a pass with no call out",
     );
-    drop(session);
-    tokio::join!(&mut pass, &mut settle);
+    drop(store);
+
+    let (held, _) = both_called(&mut pass, [&two, &three]).await;
+    assert!(futures::poll!(&mut settle).is_pending());
+    held.iter().for_each(Unanswered::answers);
+    within("the end of the pass and of the settle", async {
+        tokio::select! {
+            biased;
+            () = &mut settle => panic!("the settle returned before the pass it waits for"),
+            () = &mut pass => {}
+        }
+        settle.await;
+    })
+    .await;
     assert!(
         records_of(admin, &fx.group).await.is_empty(),
         "the record every relay took was not ended before the settle returned",
     );
 }
 
-/// The poll entry gives a queued change its attempt, whatever it was called
-/// for: a fix polled in a quiet circle that holds a queued removal releases
-/// the removal, which is recorded and sent in the same call. A finish-only
-/// call makes no such attempt.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_change_queued_in_a_quiet_circle_is_given_its_attempt_by_a_full_poll() {
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let transport = ScriptedFanout::default();
-    transport.answer(RELAY, [Answer::Accepted]);
-    let nobody = Recording::acking(true);
-    let clock = Clock::at(0);
-    let polled = |mode: &'static DriveMode, latitude: f64| {
-        let (transport, nobody, clock, fx) = (&transport, &nobody, &clock, &fx);
-        async move {
-            let fix = helpers::drive::sealed_by(&fx.alice, &fx.group, latitude).await;
-            Publishing {
-                fanout: transport,
-                publisher: nobody.as_ref(),
-                clock: clock.as_ref(),
-                deadline_ms: Some(clock.now_ms() + 2 * haven_core::relay::fanout::ROW_BUDGET_MS),
-                mode,
-            }
-            .ingest_for_poll(&fx.bob.circle, &fix)
-            .await
-            .expect("the polled fix is ingested")
-        }
-    };
+// ── What a poll makes of a queued change ─────────────────────────────────────
 
-    let _ = polled(&DriveMode::FinishOnly, 10.0).await;
-    assert_eq!(
-        (queue_len(&fx.bob, &fx.group).await, transport.call_count()),
-        (1, 0),
-        "a finish-only poll made a queued change",
-    );
-
-    let _ = polled(&DriveMode::Full, 11.0).await;
-    assert_eq!(
-        (queue_len(&fx.bob, &fx.group).await, transport.calls().len()),
-        (0, 1),
-        "a full poll left a queued change standing, or did not send what it released",
-    );
-    assert!(
-        !roster(&fx.bob, &fx.group)
-            .await
-            .contains(&fx.carol.pubkey_hex()),
-        "the removal the user asked for was not made",
-    );
+/// A fix of Alice's, as Bob's poll brings it in, in a hold through `gate`.
+async fn polls(fx: &Queued, gate: impl Into<HoldGate> + Send, latitude: f64) -> PollOutcome {
+    let fix = sealed_by(&fx.alice, &fx.group, latitude).await;
+    fx.bob
+        .circle
+        .ingest_polled(gate, &VerifiedEvent::verify(fix).expect("its own event"))
+        .await
+        .expect("the polled fix is taken in")
 }
 
-/// A poll whose wake has less than a fold's budget left ingests its event
-/// and advances nothing: an advance waits out the engine's own deadlines,
-/// and a wake that could not see it through must not begin it. The queued
-/// change keeps waiting, no relay is called, and the answer says the wake
-/// ran out. The next poll with the budget gives the change its attempt.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_poll_with_no_room_for_an_advance_makes_none_and_says_the_wake_ran_out() {
-    use haven_core::relay::fanout::{FOLD_BUDGET_MS, ROW_BUDGET_MS};
-
-    let fx = a_removal_left_queued_behind_a_closed_pass().await;
-    let transport = ScriptedFanout::default();
-    transport.answer(RELAY, [Answer::Accepted]);
-    let nobody = Recording::acking(true);
-    let clock = Clock::at(0);
-    let polled = |room_ms: u64, latitude: f64| {
-        let (transport, nobody, clock, fx) = (&transport, &nobody, &clock, &fx);
-        async move {
-            let fix = helpers::drive::sealed_by(&fx.alice, &fx.group, latitude).await;
-            Publishing {
-                fanout: transport,
-                publisher: nobody.as_ref(),
-                clock: clock.as_ref(),
-                deadline_ms: Some(clock.now_ms() + room_ms),
-                mode: &DriveMode::Full,
-            }
-            .ingest_for_poll(&fx.bob.circle, &fix)
-            .await
-            .expect("the polled fix is ingested")
-        }
+/// A poll takes its event in and makes nothing of a queued change where it
+/// may not: in a hold that only finishes, and in a permitted wake with less
+/// than one attempt's room left. No relay is called, nothing is staged, and
+/// the change keeps waiting. A wake with the room gives it its attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_that_may_not_send_or_has_no_room_to_makes_nothing_of_a_queued_change() {
+    let fx = a_change_left_queued(1, Asked::Removal).await;
+    fx.forget();
+    let wake = |room| BackgroundSends {
+        permitted: true,
+        window: Some(room),
+        epoch: 0,
     };
-
-    let short = polled(FOLD_BUDGET_MS - 1, 10.0).await;
-    assert_eq!(
-        (
-            queue_len(&fx.bob, &fx.group).await,
-            transport.call_count(),
-            short.retry_after_ms,
-        ),
-        (1, 0, Some(0)),
-        "a poll with no room for an advance made one, or did not say the wake ran out",
+    let _ = polls(
+        &fx,
+        wake(FIRST_SEND_ROOM.saturating_sub(Duration::from_millis(1))),
+        10.0,
+    )
+    .await;
+    assert!(
+        stored_fix(&fx.bob, &fx.group, &fx.alice, 10.0),
+        "a poll with no room to send lost its event",
     );
-    assert!(staged_ref(&fx.bob, &fx.group).await.is_none());
-
-    let roomy = polled(2 * ROW_BUDGET_MS, 11.0).await;
-    assert_eq!(
-        (queue_len(&fx.bob, &fx.group).await, transport.calls().len()),
-        (0, 1),
-        "control: a poll with the budget gives the queued change its attempt",
+    let _ = polls(&fx, DriveMode::FinishOnly, 11.0).await;
+    let driven = fx
+        .bob
+        .circle
+        .drive_background(wake(
+            FIRST_SEND_ROOM.saturating_sub(Duration::from_millis(1)),
+        ))
+        .await;
+    assert!(driven.is_ok(), "the wake had its hold");
+    assert!(
+        queued(&fx.bob, &fx.group) == 1
+            && fx.sent().is_empty()
+            && fx.lists_the_others()
+            && nothing_is_left(&fx.bob, &fx.group).await,
+        "a poll that may not send, or a wake with no room to, made a queued change",
     );
-    assert_ne!(roomy.retry_after_ms, Some(0));
+
+    let driven = fx
+        .bob
+        .circle
+        .drive_background(wake(4 * FIRST_SEND_ROOM))
+        .await;
+    assert!(driven.is_ok(), "the wake had its hold");
+    assert!(
+        queued(&fx.bob, &fx.group) == 0 && !fx.sent().is_empty() && !fx.lists_the_others(),
+        "control: a wake with the room gives the queued change its attempt",
+    );
 }
 
 // ── The burst's end ──────────────────────────────────────────────────────────
 
-/// A background burst's end bounds every wake begun inside it — the plane's
-/// own drive and every call the bridge makes — and nothing else: a
-/// foreground has its whole budget again, a plane let go in a burst leaves
-/// no end behind, and an older plane's word does not clear a newer one's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_burst_bounds_every_drive_the_bridge_begins_inside_it() {
-    use haven_core::relay::fanout::{wake_deadline, RESUME_BUDGET_MS};
+/// A background burst's measured end is that burst's alone: a burst's open
+/// that measured one has it, and a foreground, a pause and a burst whose
+/// opener measured nothing have none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bursts_measured_end_ends_with_its_burst() {
+    LazyLock::force(&DISCOVERY);
     let member = CircleMember::new();
-    let clock = Clock::at(0);
-    let plane = Plane::with(
-        &member.circle,
-        Arc::new(ScriptedFanout::default()),
-        Arc::clone(&clock),
-    );
-    let now = clock.now_ms();
-    let whole = now + RESUME_BUDGET_MS;
-    let deadline = || wake_deadline(&member.circle, &*clock, RESUME_BUDGET_MS);
-    assert_eq!(deadline(), whole, "premise: no burst, the whole budget");
+    let plane = Plane::over(&member);
+    let sessions = || plane.processor.for_test();
+    for ends_it in [
+        Lifecycle::Foreground,
+        Lifecycle::Background,
+        Lifecycle::Launched,
+    ] {
+        plane.enters(Lifecycle::Burst);
+        assert!(
+            !sessions().burst_is_bounded(),
+            "a burst measured by nobody has an end"
+        );
+        sessions().set_burst_budget(Some(10 * SECOND_MS));
+        assert!(sessions().burst_is_bounded());
+        plane.enters(ends_it);
+        assert!(
+            !sessions().burst_is_bounded(),
+            "{ends_it:?}: the burst's end outlived the burst",
+        );
+    }
+}
 
-    plane.processor.for_test().set_background_burst(true);
-    plane
-        .processor
-        .for_test()
-        .set_burst_budget(Some(10 * SECOND_MS));
-    let cut = deadline();
+/// An eviction its silent relay was sent once, due again now, with the relay
+/// taking what it is sent from here on.
+async fn an_eviction_due_again(relay: &Relay) -> Awaiting {
+    let awaiting = an_eviction_awaiting(&[relay]).await;
+    relay.answers(Answer::Accepted);
+    awaiting
+        .admin()
+        .clocks
+        .advance(Duration::from_millis(HOUR_MS));
+    awaiting
+}
+
+/// A burst whose measured OS budget is spent begins no relay call: the due
+/// relay is not called and the record stands as it was. The measured end goes
+/// with its burst: the foreground after it calls the relay and confirms what
+/// it acknowledges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bursts_drive_begins_no_call_once_its_measured_budget_is_spent() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let due = an_eviction_due_again(&relay).await;
+    let (admin, plane, group) = (due.admin(), &due.plane, &due.fx.group);
+    let before = records_of(admin, group).await;
+    plane.enters(Lifecycle::Burst);
+    plane.processor.for_test().set_burst_budget(Some(0));
+    plane.drives().await;
     assert!(
-        cut > now && cut <= now + 10 * SECOND_MS,
-        "a wake begun inside the burst is not cut at the burst's end",
+        relay.changes().is_empty()
+            && due.stands().await
+            && records_of(admin, group).await == before,
+        "a burst began a relay call with its measured budget spent",
     );
 
-    plane.processor.for_test().set_background_burst(false);
-    assert_eq!(deadline(), whole, "the burst's end outlived the burst");
-
-    plane.processor.for_test().set_background_burst(true);
-    plane
-        .processor
-        .for_test()
-        .set_burst_budget(Some(10 * SECOND_MS));
-    drop(plane);
-    assert_eq!(
-        deadline(),
-        whole,
-        "a plane let go in a burst left its end behind"
-    );
-
-    let older = Plane::with(
-        &member.circle,
-        Arc::new(ScriptedFanout::default()),
-        Arc::clone(&clock),
-    );
-    let newer = Plane::with(
-        &member.circle,
-        Arc::new(ScriptedFanout::default()),
-        Arc::clone(&clock),
-    );
-    newer.processor.for_test().set_background_burst(true);
-    newer
-        .processor
-        .for_test()
-        .set_burst_budget(Some(10 * SECOND_MS));
-    older.processor.for_test().set_background_burst(false);
-    drop(older);
+    plane.enters(Lifecycle::Foreground);
+    plane.drives().await;
     assert!(
-        deadline() <= now + 10 * SECOND_MS,
-        "an older plane's word cleared the burst a newer plane is in",
+        relay.changes() == [due.eviction.clone()] && due.is_applied().await,
+        "a burst's measured end held the foreground that followed it, or the due relay's \
+         acknowledgement was not confirmed",
     );
-    drop(newer);
+}
+
+/// A driver's wall clock a test sets back.
+struct SetBack {
+    wall: Wall,
+    by_ms: AtomicU64,
+}
+
+impl FanoutClock for SetBack {
+    fn now_ms(&self) -> u64 {
+        self.wall.now_ms() - self.by_ms.load(Ordering::SeqCst)
+    }
+}
+
+/// A burst's measured end is kept on the monotonic clock as well: a wall
+/// clock set back during the burst — an NTP step on wake — gives its drive
+/// no more room than the budget it was opened with. With that budget spent,
+/// the due relay is not called though the clock now reads an hour earlier;
+/// with room left, it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bursts_measured_end_is_not_stretched_by_a_clock_set_back() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let due = an_eviction_due_again(&relay).await;
+    let admin = due.admin();
+    let clock = Arc::new(SetBack {
+        wall: Wall(Arc::clone(&admin.clocks)),
+        by_ms: AtomicU64::new(0),
+    });
+    let plane = Plane::on_clock(admin, Arc::clone(&clock) as Arc<dyn FanoutClock>);
+    plane.enters(Lifecycle::Burst);
+    for (budget_ms, calls) in [(0, 0), (RESUME_BUDGET_MS, 1)] {
+        plane.processor.for_test().set_burst_budget(Some(budget_ms));
+        clock.by_ms.fetch_add(HOUR_MS, Ordering::SeqCst);
+        plane.drives().await;
+        assert_eq!(
+            relay.changes().len(),
+            calls,
+            "a burst measured at {budget_ms} ms was stretched by a clock set back, or did \
+             not call a relay it had the room for",
+        );
+    }
 }
 
 /// A network return — the live pool lost every relay and has one back —
-/// makes a relay a pending record could not reach due at once, and asks for
-/// the drive that calls it. At most once a minute on the driver's clock, so
-/// a flapping network calls such a relay no more often than that; and never
-/// in a lifecycle that does not drive on a timer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_network_return_makes_unreachable_relays_due_at_once_and_at_most_once_a_minute() {
-    use haven_core::relay::live_sync::NETWORK_BACK_FLOOR_MS;
-    let (_fx, plane) = an_eviction_recorded_in_the_foreground(&[RELAY]).await;
-    plane.transport.answer(RELAY, [Answer::Unreachable; 12]);
-    let drive_at = |at_ms: u64| {
-        plane.clock.set(at_ms);
-        plane.processor.for_test().drive_due()
+/// asks for a drive of what a stored record still owes, at most once a minute
+/// on the driver's clock, so a flapping network drives no more often than
+/// that; and never in a lifecycle that does not drive on a timer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_return_asks_for_a_drive_at_once_and_at_most_once_a_minute() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, record) = a_change_recorded_and_unsent(&relay).await;
+    let admin = fx.admin();
+    let plane = Plane::in_front(admin);
+    let sessions = || plane.processor.for_test();
+    let _ = sessions().drive_was_requested();
+    let asks_after = |step_ms: u64| {
+        admin.clocks.advance(Duration::from_millis(step_ms));
+        let plane = &plane;
+        async move {
+            plane.processor.for_test().network_back().await;
+            plane.processor.for_test().drive_was_requested()
+        }
     };
-    // Unreachable six times in a row: the relay now waits two minutes.
-    for at_ms in [0, 5, 10, 15, 45, 105] {
-        drive_at(at_ms * SECOND_MS).await;
-    }
-    assert_eq!(plane.transport.calls().len(), 6, "premise: six calls");
+    assert!(asks_after(0).await, "a network return asked for no drive");
     assert!(
-        plane
-            .processor
-            .drive_retry_after_ms()
-            .is_some_and(|wait| wait > NETWORK_BACK_FLOOR_MS),
-        "premise: the relay waits longer than the floor",
+        !asks_after(0).await,
+        "a second network return at once asked for a drive"
     );
-    let _ = plane.processor.for_test().drive_was_requested();
-    let back = 105 * SECOND_MS;
-
-    plane.processor.for_test().network_back().await;
     assert!(
-        plane.processor.for_test().drive_was_requested(),
-        "a network return asked for no drive"
+        !asks_after(NETWORK_BACK_FLOOR_MS / 2).await,
+        "a network return within the floor asked for a drive",
     );
-    drive_at(back).await;
-    assert_eq!(
-        plane.transport.calls().len(),
-        1,
-        "the relay that could not be reached was not called at once",
-    );
-
-    plane.processor.for_test().network_back().await;
-    plane.clock.set(back + NETWORK_BACK_FLOOR_MS - 1);
-    plane.processor.for_test().network_back().await;
     assert!(
-        !plane.processor.for_test().drive_was_requested(),
-        "a second network return within the floor asked for a drive",
+        asks_after(NETWORK_BACK_FLOOR_MS / 2).await,
+        "a network return a floor later asked for no drive",
     );
-    drive_at(back + NETWORK_BACK_FLOOR_MS - 1).await;
-    assert_eq!(
-        plane.transport.calls().len(),
-        0,
-        "a second network return within the floor called the relay again",
-    );
-
-    plane.clock.set(back + NETWORK_BACK_FLOOR_MS);
-    plane.processor.for_test().network_back().await;
+    sessions().leave_foreground();
     assert!(
-        plane.processor.for_test().drive_was_requested(),
-        "a network return a floor later asked for no drive"
-    );
-    drive_at(back + NETWORK_BACK_FLOOR_MS).await;
-    assert_eq!(
-        plane.transport.calls().len(),
-        1,
-        "a network return a floor later did not call the relay",
-    );
-
-    plane.processor.for_test().leave_foreground();
-    plane.clock.set(back + 10 * NETWORK_BACK_FLOOR_MS);
-    plane.processor.for_test().network_back().await;
-    assert!(
-        !plane.processor.for_test().drive_was_requested(),
+        !asks_after(10 * NETWORK_BACK_FLOOR_MS).await,
         "a network return asked for a drive while paused",
+    );
+
+    // What it was for: the change, once its relay can be reached.
+    relay.answers(Answer::Accepted);
+    plane.enters(Lifecycle::Foreground);
+    plane.drives().await;
+    let sent = relay.changes();
+    assert!(
+        sent.len() == 1 && is_of(&record, &sent[0]) && nothing_is_left(admin, &fx.group).await,
+        "the drive did not send the record it was for",
     );
 }
 
 // ── The drive's own timer ────────────────────────────────────────────────────
+
+/// Whether the drive's own timer ends by itself `within` from now, on a
+/// runtime of its own whose clock jumps to the next timer: none of the wait
+/// is real, and one that ends nothing is seen to end nothing.
+fn fires(plane: &Plane, within: Duration) -> bool {
+    std::thread::scope(|threads| {
+        let waited = threads.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("a runtime")
+                .block_on(async {
+                    tokio::time::timeout(within, plane.processor.drive_due_again())
+                        .await
+                        .is_ok()
+                })
+        });
+        waited.join().expect("the timer is waited for")
+    })
+}
+
+/// Whether the drive of `plane` wakes itself once `after_ms` has passed on
+/// its member's clocks: at once then, or not in a day.
+fn wakes_itself(plane: &Plane, member: &CircleMember, after_ms: u64) -> bool {
+    member.clocks.advance(Duration::from_millis(after_ms));
+    let armed = plane.processor.for_test().drive_due_in().is_some();
+    let bound = if armed { SECOND_MS } else { 24 * HOUR_MS };
+    let woke = fires(plane, Duration::from_millis(bound));
+    assert!(woke == armed, "the timer and what it was armed for differ");
+    woke
+}
 
 /// After a call a relay never answered, nothing else wakes the plane — no
 /// event, no tick. The drive task's own timer falls due when the relay's
 /// schedule does, on the driver's clock, and the drive it wakes makes the
 /// second call then and not before. It arms nothing with no hint, and
 /// nothing once the foreground has ended.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_drive_left_waiting_on_a_silent_relay_wakes_itself_when_that_relay_is_due() {
-    use helpers::drive::ManualClock;
-
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, plane, _leave) = a_departure_due(&[&relay]).await;
     let admin = fx.admin();
-    // Staged on the plane's usual fixture clock, then driven on one whose
-    // waits end only when the test moves it.
-    let staging = Plane::over(&admin.circle);
-    staging.processor.for_test().set_background_burst(false);
-    feed_leave(&staging, &fx, 1, 2).await;
-    drop(staging);
-
-    let transport = Arc::new(ScriptedFanout::default());
-    let clock = ManualClock::at(0);
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true) as Arc<dyn UnrecordedPublisher>,
-            clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-        },
-    );
+    relay.answers(Answer::Silent);
     // No hint yet: nothing to wake for.
-    processor.for_test().set_background_burst(false);
-    assert!(futures::poll!(std::pin::pin!(processor.drive_due_again())).is_pending());
+    assert!(!wakes_itself(&plane, admin, 0));
 
-    processor.for_test().drive_due().await;
-    assert_eq!(transport.calls().len(), 1, "premise: the first call");
-    assert_eq!(processor.drive_retry_after_ms(), Some(30 * SECOND_MS));
-    {
-        let timer = processor.drive_due_again();
-        tokio::pin!(timer);
-        assert!(futures::poll!(&mut timer).is_pending());
-        clock.set(29 * SECOND_MS);
-        tokio::task::yield_now().await;
-        assert!(
-            futures::poll!(&mut timer).is_pending(),
-            "the drive woke itself before the relay was due",
-        );
-        clock.set(30 * SECOND_MS);
-        tokio::task::yield_now().await;
-        assert!(
-            futures::poll!(&mut timer).is_ready(),
-            "the drive did not wake itself when the relay fell due",
-        );
-    }
-    processor.for_test().drive_due().await;
+    plane.drives().await;
+    assert_eq!(relay.changes().len(), 1, "premise: the first call");
+    let wait = plane
+        .processor
+        .drive_retry_after_ms()
+        .expect("the relay is due again");
+    assert!(
+        wait > 25 * SECOND_MS && wait <= 30 * SECOND_MS,
+        "the relay's first wait is half a minute",
+    );
+    let due_in = plane
+        .processor
+        .for_test()
+        .drive_due_in()
+        .expect("the timer is armed");
+    assert!(
+        due_in <= Duration::from_millis(wait) && !due_in.is_zero(),
+        "the timer is not the relay's own wait",
+    );
+    plane.drives().await;
+    assert!(
+        relay.changes().is_empty(),
+        "a relay was called before it was due"
+    );
+    assert!(
+        !fires(&plane, Duration::from_millis(SECOND_MS)),
+        "the drive woke itself before the relay was due",
+    );
+    assert!(wakes_itself(&plane, admin, wait));
+    plane.drives().await;
     assert_eq!(
-        transport.calls().len(),
+        relay.changes().len(),
         1,
         "the drive its own timer woke did not make the relay's second call",
     );
@@ -3597,53 +3615,50 @@ async fn a_drive_left_waiting_on_a_silent_relay_wakes_itself_when_that_relay_is_
     // The foreground ends: the timer arms nothing, wherever the clock goes,
     // and nothing is left of it when the foreground returns — the open asks
     // for its own drive.
-    assert!(processor.drive_retry_after_ms().is_some(), "premise");
-    processor.for_test().leave_foreground();
-    clock.set(3_600 * SECOND_MS);
+    assert!(plane.processor.drive_retry_after_ms().is_some(), "premise");
+    plane.processor.for_test().leave_foreground();
     assert!(
-        futures::poll!(std::pin::pin!(processor.drive_due_again())).is_pending(),
+        !wakes_itself(&plane, admin, HOUR_MS),
         "the drive timer fell due outside the foreground",
     );
-    processor.for_test().set_background_burst(false);
+    plane.enters(Lifecycle::Foreground);
     assert!(
-        futures::poll!(std::pin::pin!(processor.drive_due_again())).is_pending(),
+        !wakes_itself(&plane, admin, 0),
         "a time left over from an earlier foreground woke the drive",
     );
 
     // Inside a background burst the timer is armed as in the foreground: a
     // burst's drive that left a relay waiting wakes itself for it.
-    processor.for_test().set_background_burst(true);
-    processor.for_test().drive_due().await;
-    assert_eq!(transport.calls().len(), 1, "premise: a burst's call");
-    let wait = processor
+    plane.enters(Lifecycle::Burst);
+    plane.drives().await;
+    assert_eq!(relay.changes().len(), 1, "premise: a burst's call");
+    let wait = plane
+        .processor
         .drive_retry_after_ms()
         .expect("premise: a burst's drive says when its relay is next due");
-    {
-        let timer = processor.drive_due_again();
-        tokio::pin!(timer);
-        assert!(futures::poll!(&mut timer).is_pending());
-        clock.set(3_600 * SECOND_MS + wait);
-        tokio::task::yield_now().await;
-        assert!(
-            futures::poll!(&mut timer).is_ready(),
-            "a burst's drive did not wake itself when its relay fell due",
-        );
-    }
-
-    // A session only started runs the one drive its start asks for and arms
-    // nothing: it is in a process nobody may be looking at, with no burst
-    // to end it, and a timer there is a standing contact with a relay.
-    processor.for_test().note_launched();
-    processor.for_test().drive_due().await;
     assert!(
-        transport.calls().len() == 1 && processor.drive_retry_after_ms().is_some(),
+        wakes_itself(&plane, admin, wait),
+        "a burst's drive did not wake itself when its relay fell due",
+    );
+
+    // A session only started runs the one drive its start asks for and wakes
+    // itself for nothing: it is in a process nobody may be looking at, with no
+    // burst to end it, and a timer there is a standing contact with a relay.
+    plane.enters(Lifecycle::Launched);
+    plane.drives_after(admin, HOUR_MS).await;
+    assert!(
+        relay.changes().len() == 1 && plane.processor.drive_retry_after_ms().is_some(),
         "premise: a started session's one drive called the relay that was due",
     );
-    clock.set(100_000 * SECOND_MS);
-    tokio::task::yield_now().await;
+    admin.clocks.advance(Duration::from_millis(24 * HOUR_MS));
+    assert_eq!(
+        plane.processor.for_test().drive_due_in(),
+        Some(Duration::ZERO),
+        "premise: what the drive was owed is past",
+    );
     assert!(
-        futures::poll!(std::pin::pin!(processor.drive_due_again())).is_pending(),
-        "a session only started armed a drive timer",
+        !fires(&plane, Duration::from_millis(24 * HOUR_MS)),
+        "a session only started woke its own drive",
     );
 }
 
@@ -3653,442 +3668,396 @@ async fn a_drive_left_waiting_on_a_silent_relay_wakes_itself_when_that_relay_is_
 /// timer falls due when the relay's schedule does, and that drive's
 /// acknowledgement applies the commit and releases the circle's sends (Rule
 /// 13.4).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_swallowed_ok_evolution_confirms_in_a_live_sync_foreground_without_a_resume() {
-    use haven_core::relay::fanout::scripted::Inert;
-    use helpers::drive::ManualClock;
-
-    let fx = setup_circle(3, &[RELAY]).await;
-    let admin = fx.admin();
-    let staging = Plane::over(&admin.circle);
-    staging.processor.for_test().set_background_burst(false);
-    feed_leave(&staging, &fx, 1, 2).await;
-    drop(staging);
-    let leaver = fx.members[1].pubkey_hex();
-    // The epoch the staged removal takes the circle to.
-    let epoch = admin.session().epoch(&fx.group).await.expect("epoch");
-
-    let transport = Arc::new(ScriptedFanout::default());
-    transport.answer(RELAY, [Answer::Silent, Answer::Accepted]);
-    let clock = ManualClock::at(0);
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true) as Arc<dyn UnrecordedPublisher>,
-            clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-        },
-    );
-    processor.for_test().set_background_burst(false);
-    let seal = || async {
-        Publishing::<'_, Inert> {
-            fanout: &Inert,
-            publisher: &Inert,
-            clock: &*clock,
-            deadline_ms: None,
-            mode: &DriveMode::FinishOnly,
-        }
-        .seal_location(&admin.circle, &fx.group, &LocationMessage::new(1.0, 2.0))
-        .await
-        .expect("the send is answered")
-        .seal
-    };
-
-    processor.for_test().drive_due().await;
-    assert_eq!(transport.calls().len(), 1, "premise: the first call");
-    assert!(
-        staged_ref(admin, &fx.group).await.is_some(),
-        "premise: a swallowed OK leaves the removal unresolved",
-    );
-    assert!(
-        matches!(
-            seal().await,
-            LocationSeal::Deferred(SendHeld::AwaitingRelays)
-        ),
+    let relay = Relay::start(Answer::Accepted).await;
+    let awaiting = an_eviction_awaiting(&[&relay]).await;
+    let (admin, plane, group) = (awaiting.admin(), &awaiting.plane, &awaiting.fx.group);
+    assert_eq!(
+        seal_held(admin, group, DriveMode::FinishOnly).await,
+        Some(SendHeld::AwaitingRelays),
         "premise: the circle's sends wait for the commit",
     );
-    let wait = processor
+    relay.answers(Answer::Accepted);
+    let wait = plane
+        .processor
         .drive_retry_after_ms()
         .expect("the drive says when the relay is next due");
-    {
-        let timer = processor.drive_due_again();
-        tokio::pin!(timer);
-        clock.set(wait - 1);
-        tokio::task::yield_now().await;
-        assert!(
-            futures::poll!(&mut timer).is_pending(),
-            "the drive woke itself before the relay was due",
-        );
-        clock.set(wait);
-        tokio::task::yield_now().await;
-        assert!(
-            futures::poll!(&mut timer).is_ready(),
-            "nothing woke the live foreground when the relay fell due",
-        );
-    }
-    processor.for_test().drive_due().await;
-
+    assert!(
+        wakes_itself(plane, admin, wait),
+        "nothing woke the live foreground when the relay fell due",
+    );
+    plane.drives().await;
+    assert!(
+        relay.changes() == [awaiting.eviction.clone()],
+        "the due drive did not call the relay with the same bytes",
+    );
+    assert!(
+        awaiting.is_applied().await,
+        "the acknowledged removal was not applied"
+    );
     assert_eq!(
-        transport.calls().len(),
-        1,
-        "the due drive did not call the relay"
-    );
-    assert!(
-        staged_ref(admin, &fx.group).await.is_none()
-            && !roster(admin, &fx.group).await.contains(&leaver),
-        "the acknowledged removal was not applied",
-    );
-    assert!(
-        matches!(
-            admin.session().epoch_state(&fx.group).await,
-            Some(EpochState::Stable { epoch: now }) if now.0 == epoch
-        ),
-        "the circle did not move to the epoch its removal staged",
-    );
-    assert!(
-        matches!(seal().await, LocationSeal::Sealed { .. }),
+        seal_held(admin, group, DriveMode::FinishOnly).await,
+        None,
         "the circle's sends are still held after the commit was applied",
     );
+    assert_the_eviction_removed(&awaiting.fx, &awaiting.leave, &awaiting.eviction).await;
+}
+
+/// The eviction `member`'s engine owes `group` falls due.
+async fn falls_due(member: &CircleMember, group: &GroupId) {
+    let owed = eviction_due_in(member, group)
+        .await
+        .expect("premise: the leave was taken in, and its eviction is owed");
+    member.clocks.step_the_window(Duration::from_millis(owed));
 }
 
 /// A session only started stages nothing at its open. An eviction a
-/// background plane left due is re-armed by the engine when the process
-/// starts again and is due long before the open's connect wait is over; the
-/// open-time advance runs before any REQ, in a process a start cannot tell
-/// from a background cold launch, and made in full it would stage that
-/// eviction from an epoch the circle may have left. It settles what is
-/// stored and stages nothing. The claim's drive then makes the eviction, under a record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// background plane left due is still due when the process starts again, and
+/// the open-time advance runs before any REQ, in a process a start cannot tell
+/// from a background cold launch. It settles what is stored and stages
+/// nothing. The claim's drive then makes the eviction, under a record.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_only_started_stages_nothing_at_its_open_and_the_claims_drive_makes_what_is_due()
 {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let leave = helpers::drive::leave_of(&fx, 1).await;
-    helpers::drive::make_a_departure_due(fx.admin(), &fx.members[2], &fx.group, &leave).await;
-    let CircleFixture { mut members, group } = fx;
-    let leaver = members[1].pubkey_hex();
+    let relay = Relay::start(Answer::Accepted).await;
+    let (mut fx, plane, leave) = a_departure_due(&[&relay]).await;
+    drop(plane);
     // The process ends, with the eviction due and unmade.
-    let admin = members.remove(0).reopen();
-    // Caught up, as a sweep or the live plane's end of stored events makes it.
-    admin.session().mark_caught_up_for_test(&group);
+    let admin = fx.members.remove(0).reopen();
+    fx.members.insert(0, admin);
+    let admin = fx.admin();
+    falls_due(admin, &fx.group).await;
 
-    let plane = Plane::over(&admin.circle);
+    let plane = Plane::over(admin);
     assert_eq!(plane.processor.lifecycle(), Lifecycle::Launched);
     plane.processor.drain_open_advance().await;
-    helpers::drive::wait_out_the_engine(&admin, &group).await;
+    plane.drives().await;
     assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && plane.transport.call_count() == 0
-            && roster(&admin, &group).await.contains(&leaver),
+        nothing_is_left(admin, &fx.group).await
+            && relay.taken().is_empty()
+            && roster(admin, &fx.group).contains(&fx.members[1].pubkey_hex()),
         "a session only started staged, published or owed an eviction at its open",
     );
 
     assert!(plane.processor.for_test().prove_foreground(), "the claim");
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    plane.processor.for_test().drive_due().await;
-    assert!(
-        plane.transport.call_count() == 1 && !roster(&admin, &group).await.contains(&leaver),
-        "the claim's drive did not make the eviction that was due, under a record",
-    );
+    falls_due(admin, &fx.group).await;
+    plane.drives().await;
+    let [eviction] = <[Event; 1]>::try_from(relay.changes())
+        .unwrap_or_else(|_| panic!("the claim's drive did not make the eviction, once"));
+    assert!(nothing_is_left(admin, &fx.group).await);
+    assert_the_eviction_removed(&fx, &leave, &eviction).await;
 }
 
 /// A pause that lands while an event waits for the engine: the plane read
 /// its lifecycle as the foreground's when the event arrived, and by the time
 /// it has the engine the foreground has ended. What the event leaves owing
-/// is then settled as a plane that makes no commit settles it — the full
-/// advance, which would stage the eviction of the member who left and
-/// record it behind the pause, is not made. The foreground that follows
-/// makes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// is then settled as a plane that makes no commit settles it: the eviction
+/// that is due is not staged behind the pause. The foreground that
+/// follows makes it.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pause_that_lands_while_an_event_waits_for_the_engine_stages_nothing() {
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(4, &[&relay]).await;
     let admin = fx.admin();
-    // Caught up, as a sweep or the live plane's end of stored events makes it.
-    admin.session().mark_caught_up_for_test(&fx.group);
-    let plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let id = ngid(admin, &fx.group).await;
-    let leave = helpers::drive::leave_of(&fx, 1).await;
-    let leaver = fx.members[1].pubkey_hex();
-
-    {
-        let engine = admin.session().hold_session_for_test().await;
-        let arriving = plane.processor.process_group_event(&leave, &id);
-        tokio::pin!(arriving);
-        assert!(
-            futures::poll!(&mut arriving).is_pending(),
-            "premise: the event waits for the engine",
-        );
-        plane.processor.for_test().leave_foreground();
-        drop(engine);
-        let _ = arriving.await;
-    }
-    helpers::drive::wait_out_the_engine(admin, &fx.group).await;
+    let plane = Plane::in_front(admin);
+    let leave = leave_of(&fx, 1).await;
+    let arriving = leave_of(&fx, 2).await;
+    let id = ngid(admin, &fx.group);
+    // Taken in away: the eviction falls due, and the next event a foreground
+    // takes in would make it.
+    plane.enters(Lifecycle::Burst);
+    let _ = plane.processor.process_group_event(&leave, &id).await;
+    falls_due(admin, &fx.group).await;
+    plane.enters(Lifecycle::Foreground);
+    let _ = relay.taken();
+    let _ = lands_while_waiting(
+        admin.host(),
+        plane.processor.process_group_event(&arriving, &id),
+        || plane.processor.for_test().leave_foreground(),
+    )
+    .await;
+    plane.processor.drain_open_advance().await;
+    plane.drives().await;
+    let leavers = [fx.members[1].pubkey_hex(), fx.members[2].pubkey_hex()];
+    let listed = roster(admin, &fx.group);
     assert!(
-        staged_ref(admin, &fx.group).await.is_none()
-            && records_of(admin, &fx.group).await.is_empty()
-            && plane.transport.call_count() == 0
-            && roster(admin, &fx.group).await.contains(&leaver),
+        nothing_is_left(admin, &fx.group).await
+            && relay.taken().is_empty()
+            && leavers.iter().all(|leaver| listed.contains(leaver)),
         "an eviction was staged behind a pause, by a plane that read the foreground before \
          it had the engine",
     );
-    assert!(
-        admin
-            .session()
-            .eviction_due_after_for_test(&fx.group)
-            .await
-            .is_some(),
-        "premise: the leave was taken in, and its eviction is the next foreground's",
-    );
 
-    plane.processor.for_test().set_background_burst(false);
-    plane.transport.answer(RELAY, [Answer::Accepted]);
-    plane.processor.for_test().drive_due().await;
+    plane.enters(Lifecycle::Foreground);
+    falls_due(admin, &fx.group).await;
+    plane.drives().await;
+    let listed = roster(admin, &fx.group);
     assert!(
-        plane.transport.call_count() == 1 && !roster(admin, &fx.group).await.contains(&leaver),
+        relay.changes().len() == 1 && !leavers.iter().any(|leaver| listed.contains(leaver)),
         "control: the foreground that follows makes the eviction",
     );
 }
 
-// ── The foreground is a claim ────────────────────────────────────────────────
+/// A full drive of a claimed foreground that could not list the stored rows —
+/// an error no circle can be named for — ends no circle's wait for a
+/// foreground: any of them may own a row the drive never saw. The next drive
+/// that lists them ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_drive_that_could_not_list_its_rows_ends_no_circles_wait_for_a_foreground() {
+    let (relay, spare) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
+    );
+    let fx = circle_on(2, &[&relay]).await;
+    let (admin, member) = (fx.admin(), &fx.members[1]);
+    moves(admin, &fx.group, &[&relay, &spare]).await;
+    let moved = the_commit([&relay, &spare]);
+    // Taken in away: the device may not yet be listening where the circle is.
+    let _ = takes_in(member, &fx.group, &[moved]).await;
+    let held_in_back = || seal_held(member, &fx.group, DriveMode::FinishOnly);
+    assert_eq!(
+        held_in_back().await,
+        Some(SendHeld::AwaitsForeground),
+        "premise: a change of relays finished away holds the circle",
+    );
 
-/// A clock that counts how often it is read. A drive reads it once its
-/// lifecycle has answered yes, and nothing else in an idle session does.
-struct ReadCounted {
-    inner: Arc<helpers::drive::ManualClock>,
-    reads: AtomicU64,
+    let (db, key) = mls_db(member.dir.path());
+    set_fanout_read_fault_for_test(&db, &key, true).expect("arm");
+    let failed = member.circle.drive_foreground(now_ms(member)).await;
+    Plane::in_front(member).drives().await;
+    set_fanout_read_fault_for_test(&db, &key, false).expect("disarm");
+    assert!(
+        failed.is_ok_and(|driven| driven.resumed.errored),
+        "premise: the drive ran, and could not list its rows",
+    );
+    assert_eq!(
+        held_in_back().await,
+        Some(SendHeld::AwaitsForeground),
+        "a full drive that could not list its rows ended a circle's wait for a foreground",
+    );
+    assert!(member.circle.drive_foreground(now_ms(member)).await.is_ok());
+    assert_eq!(
+        held_in_back().await,
+        None,
+        "premise: a full drive of the claimed foreground ends the wait",
+    );
 }
 
-impl ReadCounted {
-    fn over(inner: &Arc<helpers::drive::ManualClock>) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Arc::clone(inner),
-            reads: AtomicU64::new(0),
-        })
-    }
-
-    fn reads(&self) -> u64 {
-        self.reads.load(Ordering::SeqCst)
-    }
-}
-
-impl FanoutClock for ReadCounted {
-    fn now_ms(&self) -> u64 {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.now_ms()
-    }
-
-    fn until<'a>(&'a self, at_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        self.inner.until(at_ms)
-    }
-}
-
-/// What a real session's drives go through in these tests: the scripted
-/// transport behind a count of every relay taken, a publisher that only
-/// records, and a clock the test sets and can see being read.
-struct Scripted {
-    transport: Arc<ScriptedFanout>,
-    counting: Arc<Counting>,
-    outbox: Arc<Recording>,
-    clock: Arc<helpers::drive::ManualClock>,
-    read: Arc<ReadCounted>,
-}
-
-impl Scripted {
-    fn new() -> Self {
-        let transport = Arc::new(ScriptedFanout::default());
-        let clock = helpers::drive::ManualClock::at(0);
-        Self {
-            counting: Arc::new(Counting {
-                inner: Arc::clone(&transport),
-                takes: AtomicU64::new(0),
-            }),
-            transport,
-            outbox: Recording::acking(true),
-            read: ReadCounted::over(&clock),
-            clock,
+/// A drive of the live plane's own whose every relay refuses the commit for
+/// its timestamp puts the clock verdict on the bus: the plane has no caller
+/// to answer, and the clock check reads the bus.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_drive_refused_for_the_clock_puts_the_verdict_on_the_bus() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (_fx, mut plane, _leave) = a_departure_due(&[&relay]).await;
+    relay.decides(|_| Verdict::Refuse("invalid: event creation date is in the future".to_owned()));
+    plane.drives().await;
+    assert!(
+        !relay.changes().is_empty(),
+        "premise: the commit was offered and refused",
+    );
+    let mut verdicts = Vec::new();
+    while let Ok(event) = plane.bus.try_recv() {
+        if let LiveSyncEvent::ClockRejected { complaint } = event {
+            verdicts.push(complaint);
         }
     }
+    assert!(
+        !verdicts.is_empty()
+            && verdicts
+                .iter()
+                .all(|said| *said == DeviceClockComplaint::Ahead),
+        "a live drive's clock refusal did not reach the bus",
+    );
+}
+// ── Real sessions ────────────────────────────────────────────────────────────
 
-    fn driver(&self) -> LiveDriver {
+/// The longest a session's own drive task is waited for.
+const DRIVE_BOUND: Duration = Duration::from_secs(60);
+
+/// What `member`'s session subscribes to: `group`, at the circle's `relay`.
+fn spec_of(member: &CircleMember, group: &GroupId, relay: &Relay) -> CircleSpec {
+    relay.behind.serve_kept();
+    CircleSpec {
+        group_id_hex: hex::encode(ngid(member, group)),
+        relays: vec![relay.way.clone()],
+    }
+}
+
+/// A real session over `member`, not started, its drives on the member's own
+/// clocks.
+fn a_session(member: &CircleMember) -> LiveSyncCore {
+    LazyLock::force(&DISCOVERY);
+    LiveSyncCore::new_local_with_driver_for_test(
+        Arc::clone(&member.circle),
         LiveDriver {
-            fanout: Arc::clone(&self.counting) as Arc<dyn FanoutSend>,
-            publisher: Arc::clone(&self.outbox) as Arc<dyn UnrecordedPublisher>,
-            clock: Arc::clone(&self.read) as Arc<dyn FanoutClock>,
-        }
-    }
+            clock: Arc::new(Wall(Arc::clone(&member.clocks))),
+        },
+    )
+}
 
-    /// Starts a real session for `member` over `scripted`, its engine
-    /// subscribed at `relay`, and makes the caller's `claim` for it once it
-    /// has started, as the app does.
-    async fn session(
-        &self,
-        member: &CircleMember,
-        group: &GroupId,
-        relay: &str,
-        claim: Claim,
-    ) -> LiveSyncCore {
-        let core =
-            LiveSyncCore::new_local_with_driver_for_test(Arc::clone(&member.circle), self.driver());
-        let spec = CircleSpec {
-            group_id_hex: hex::encode(ngid(member, group).await),
-            relays: vec![relay.to_owned()],
-        };
-        core.start(&[spec], &[]).await.expect("the session starts");
-        core.claim_foreground(claim).await;
-        core
-    }
-
-    /// Waits until a drive of `core` that got as far as reading the clock
-    /// after `reads_before` has ended, and answers whether one did.
-    async fn a_drive_ran(&self, core: &LiveSyncCore, reads_before: u64) -> bool {
-        held(|| async {
-            self.read.reads() > reads_before && core.processor().passes_under_way() == 0
-        })
+/// As [`a_session`], started at `relay`, with the caller's `claim` made for
+/// it once it has started, as the app does.
+async fn session(
+    member: &CircleMember,
+    group: &GroupId,
+    relay: &Relay,
+    claim: Claim,
+) -> LiveSyncCore {
+    let core = a_session(member);
+    core.start(&[spec_of(member, group, relay)], &[])
         .await
-    }
+        .expect("the session starts");
+    core.claim_foreground(claim).await;
+    core
 }
 
-/// Asks `question` until it answers yes, for at most ten seconds, and
-/// answers whether it did. The answer decides; the interval only spaces the
-/// asking, so a slow machine waits longer and cannot change the verdict.
-async fn held<F, Fut>(question: F) -> bool
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    for _ in 0..400 {
-        if question().await {
-            return true;
+/// Waits until `done`, asked before the first drive of `core`'s own task
+/// ends and after each that does.
+async fn until<Fut: Future<Output = bool>>(core: &LiveSyncCore, done: impl Fn() -> Fut) {
+    for ended in 1..=16 {
+        if done().await {
+            return;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        if !core
+            .processor()
+            .for_test()
+            .drives_ended(ended, DRIVE_BOUND)
+            .await
+        {
+            break;
+        }
     }
-    false
+    assert!(
+        done().await,
+        "what the session's drives were waited for never came"
+    );
 }
 
-/// A circle whose routing names an in-process relay, with that relay: the
-/// address a session's engine subscribes at and the one its records target.
-async fn a_circle_on_a_local_relay() -> (CircleFixture, MockRelay, String) {
-    let _ = allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
-    (setup_circle(3, &[&url]).await, relay, url)
+/// `core` is stopped, and every task of it has joined.
+async fn stops(core: LiveSyncCore) {
+    assert_eq!(core.stop().await, StopOutcome::Drained);
 }
 
 /// A session its caller claims the foreground for once it has started is in
 /// it from that claim, and the claim asks for the one drive that begins
 /// there: a record stored and due — recorded by an earlier process, never
-/// sent — is sent at once, through the fanout transport, with nothing else
-/// arriving.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// sent — is sent at once, with nothing else arriving.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_claim_behind_a_start_drives_a_stored_due_record_at_once() {
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (mut fx, record) = a_change_recorded_and_unsent(&relay).await;
+    let admin = fx.members.remove(0).reopen();
+    fx.members.insert(0, admin);
     let admin = fx.admin();
-    let earlier = Plane::over(&admin.circle);
-    earlier.processor.for_test().set_background_burst(false);
-    let leave = feed_leave(&earlier, &fx, 1, 2).await;
-    drop(earlier);
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("premise: one stored record"));
-    assert!(record.attempts.iter().all(|attempts| *attempts == 0));
+    // Past the wait its first process's dial left: the record is due.
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    relay.answers(Answer::Accepted);
 
-    let scripted = Scripted::new();
-    scripted.transport.answer(&url, [Answer::Accepted]);
-    let core = scripted
-        .session(admin, &fx.group, &url, Claim::Foreground)
-        .await;
+    let core = session(admin, &fx.group, &relay, Claim::Foreground).await;
     assert_eq!(core.processor().lifecycle(), Lifecycle::Foreground);
+    until(&core, || nothing_is_left(admin, &fx.group)).await;
+    let sent = relay.changes();
     assert!(
-        held(|| async { records_of(admin, &fx.group).await.is_empty() }).await,
-        "a claim made behind a start left a stored, due record unsent",
+        sent.len() == 1 && is_of(&record, &sent[0]),
+        "the stored record was not sent once",
     );
-
-    let calls = scripted.transport.calls();
-    assert_eq!(calls.len(), 1, "the stored record was not sent once");
-    assert_eq!(calls[0].event_id, record.event_id);
-    assert!(scripted.outbox.handed().is_empty());
-    let eviction = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert_the_eviction_removed(
-        admin,
-        &fx.members[2],
-        &fx.members[1],
-        &fx.group,
-        &leave,
-        &eviction,
-    )
-    .await;
-    let _ = core.stop().await;
+    let _ = takes_in(&fx.members[1], &fx.group, &sent).await;
+    // What its REQs replay is taken in, or dropped, before anything is sealed.
+    stops(core).await;
+    let _ = settle(admin, &fx.group).await;
+    let after = sealed_by(admin, &fx.group, LATITUDE).await;
+    assert!(
+        reads(&fx.members[1], &after).await,
+        "what was sent is not the change its admin applied",
+    );
 }
 
-/// What such a session surfaces is recorded as a durable fanout in the hold
-/// that staged it and sent by its own drive task — never on the engine's own
-/// client, which holds no relay of the circle's under any other name.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// What a claimed session surfaces is recorded as a durable fanout in the
+/// hold that staged it and sent by its own drive task: the eviction of a
+/// member who left is sent once and stands under one pending record while its
+/// relay has not answered; once it is due again the same bytes are sent, and
+/// it is applied on the acknowledgement.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_claimed_behind_its_start_records_what_it_stages_and_drives_it() {
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
     let admin = fx.admin();
-    let scripted = Scripted::new();
-    scripted.transport.park();
-    let core = scripted
-        .session(admin, &fx.group, &url, Claim::Foreground)
+    let core = session(admin, &fx.group, &relay, Claim::Foreground).await;
+    until(&core, || async { admin.host().is_caught_up(&fx.group) }).await;
+    relay.answers(Answer::Silent);
+    let leave = leave_of(&fx, 1).await;
+    let _ = core
+        .processor()
+        .process_group_event(&leave, &ngid(admin, &fx.group))
         .await;
-
-    let leave = feed_leave_to(core.processor(), &fx, 1, 2).await;
-    // Bounded: a session that recorded nothing never parks a call, and a
-    // wait with no end would hang where it should fail.
-    tokio::time::timeout(Duration::from_secs(10), scripted.transport.parked())
+    falls_due(admin, &fx.group).await;
+    core.resume_after_background(Claim::Foreground)
         .await
-        .expect("a session in the foreground sent nothing through its own drive");
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the eviction has exactly one record"));
-    assert_eq!(record.mls, FanoutMls::Pending);
-
-    scripted.transport.answer(&url, [Answer::Accepted]);
-    scripted.transport.unpark();
-    assert!(
-        held(|| async { records_of(admin, &fx.group).await.is_empty() }).await,
-        "the session's own drive did not send what it recorded",
-    );
-    let calls = scripted.transport.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].event_id, record.event_id);
-    let eviction = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert_the_eviction_removed(
-        admin,
-        &fx.members[2],
-        &fx.members[1],
-        &fx.group,
-        &leave,
-        &eviction,
-    )
+        .expect("the re-anchor answers");
+    until(&core, || async {
+        !records_of(admin, &fx.group).await.is_empty()
+    })
     .await;
-    let _ = core.stop().await;
+    let [eviction] = <[Event; 1]>::try_from(relay.changes())
+        .unwrap_or_else(|_| panic!("the session did not send what it recorded, once"));
+    assert!(
+        awaits(admin, &fx.group, &eviction).await,
+        "the session sent an eviction that has no pending record",
+    );
+
+    relay.answers(Answer::Accepted);
+    admin.clocks.advance(Duration::from_millis(MINUTE_MS));
+    core.resume_after_background(Claim::Foreground)
+        .await
+        .expect("the re-anchor answers");
+    until(&core, || nothing_is_left(admin, &fx.group)).await;
+    assert!(
+        relay.changes() == [eviction.clone()],
+        "the eviction was not sent again once, as it was recorded",
+    );
+    // What its REQs replay is taken in, or dropped, before anything is sealed.
+    stops(core).await;
+    let _ = settle(admin, &fx.group).await;
+    assert_the_eviction_removed(&fx, &leave, &eviction).await;
 }
 
 /// A session started by a caller that claims nothing is only started, and
 /// no number of health ticks that claim nothing makes it more: a record
 /// stored and never sent is sent by none of them, nor by a drive asked of
-/// it directly — a first send is the foreground's, and no relay is taken
+/// it directly — a first send is the foreground's, and no relay is dialled
 /// for one. The first tick that carries the claim puts the session in the
 /// foreground, and its drive sends the record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_nobody_claimed_makes_no_first_send_however_many_ticks_arrive() {
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (mut fx, record) = a_change_recorded_and_unsent(&relay).await;
+    let admin = fx.members.remove(0).reopen();
+    fx.members.insert(0, admin);
     let admin = fx.admin();
-    let earlier = Plane::over(&admin.circle);
-    earlier.processor.for_test().set_background_burst(false);
-    feed_leave(&earlier, &fx, 1, 2).await;
-    drop(earlier);
-    let before = standing_of(admin, &fx.group).await;
-    assert_eq!(before.len(), 1, "premise: one stored record, never sent");
+    // Past the wait its first process's dial left: the record is due.
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    relay.answers(Answer::Accepted);
+    let dials = relay.behind.connections();
+    let only_started = Plane::over(admin);
+    only_started.processor.for_test().note_launched();
+    only_started.drives().await;
+    assert!(
+        relay.behind.connections() == dials,
+        "a started session's drive dialled the relay of a first send",
+    );
+    drop(only_started);
 
-    let scripted = Scripted::new();
-    scripted.transport.answer(&url, [Answer::Accepted]);
-    let core = scripted
-        .session(admin, &fx.group, &url, Claim::Nothing)
-        .await;
-    assert_eq!(core.processor().lifecycle(), Lifecycle::Launched);
+    // The session's own REQ dials the circle's relay, so from here on what
+    // tells is what the relay is handed.
+    let core = session(admin, &fx.group, &relay, Claim::Nothing).await;
+    assert!(
+        core.processor()
+            .for_test()
+            .drives_ended(1, DRIVE_BOUND)
+            .await
+    );
     for _ in 0..5 {
         let tick = core
             .maintain_subscription_health(Claim::Nothing)
@@ -4102,360 +4071,216 @@ async fn a_session_nobody_claimed_makes_no_first_send_however_many_ticks_arrive(
         );
         core.processor().for_test().drive_due().await;
     }
-    assert_eq!(
-        (
-            scripted.counting.takes.load(Ordering::SeqCst),
-            scripted.transport.call_count(),
-            scripted.outbox.handed().len(),
-        ),
-        (0, 0, 0),
-        "a session nobody claimed took a relay, or published",
+    assert!(
+        relay.taken().is_empty(),
+        "a session nobody claimed published",
     );
-    assert_eq!(standing_of(admin, &fx.group).await, before);
-    assert!(staged_ref(admin, &fx.group).await.is_some());
+    let [kept] = <[OutboundFanout; 1]>::try_from(records_of(admin, &fx.group).await)
+        .unwrap_or_else(|_| panic!("a session nobody claimed dropped the record or added one"));
+    assert!(
+        kept.message_id() == record.message_id()
+            && is_pending(&kept)
+            && kept.target_statuses() == record.target_statuses(),
+        "a session nobody claimed resolved the record, or says a relay may have it",
+    );
 
     core.maintain_subscription_health(Claim::Foreground)
         .await
         .expect("the tick answers");
     assert_eq!(core.processor().lifecycle(), Lifecycle::Foreground);
+    until(&core, || nothing_is_left(admin, &fx.group)).await;
+    let sent = relay.changes();
     assert!(
-        held(|| async { records_of(admin, &fx.group).await.is_empty() }).await,
+        sent.len() == 1 && is_of(&record, &sent[0]),
         "control: the record was the claimed session's to send all along",
     );
-    assert_eq!(scripted.transport.calls().len(), 1);
-    let _ = core.stop().await;
-}
-
-/// A network change says the network is back once the session has opened
-/// again: a relay a stored record could not reach is called at once, on a
-/// driver clock that has not moved, instead of waiting out its backoff — as
-/// the pool's own loss and return of every relay would. A foreground
-/// re-anchor alone leaves it waiting.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_network_change_calls_a_relay_left_unreachable_at_once() {
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
-    let admin = fx.admin();
-    let earlier = Plane::over(&admin.circle);
-    earlier.processor.for_test().set_background_burst(false);
-    feed_leave(&earlier, &fx, 1, 2).await;
-    drop(earlier);
-
-    let scripted = Scripted::new();
-    scripted.transport.answer(&url, [Answer::Unreachable; 3]);
-    let core = scripted
-        .session(admin, &fx.group, &url, Claim::Foreground)
-        .await;
-    assert!(
-        held(|| async {
-            scripted.transport.call_count() == 1 && core.processor().passes_under_way() == 0
-        })
-        .await,
-        "premise: the claim's drive called the relay, which could not be reached",
-    );
-
-    let reads = scripted.read.reads();
-    core.resume_after_background(Claim::Foreground)
-        .await
-        .expect("the re-anchor answers");
-    assert!(scripted.a_drive_ran(&core, reads).await);
-    assert_eq!(
-        scripted.transport.call_count(),
-        1,
-        "control: the relay is not due on the clock as it stands",
-    );
-
-    core.reconnect_after_network_change(Claim::Foreground)
-        .await
-        .expect("the change re-opens the session");
-    assert!(
-        held(|| async { scripted.transport.call_count() == 2 }).await,
-        "a relay left unreachable across the change waited out its backoff",
-    );
-    let _ = core.stop().await;
+    stops(core).await;
 }
 
 /// What a launch costs when nothing is due, whatever it claims: the start
-/// asks for one drive, that drive runs, and it takes no relay — so nothing
-/// is called and nothing is dialled — and publishes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// asks for one drive, that drive runs, and the circle's relay is not dialled,
+/// nothing is published and nothing is left to wake for.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_launch_with_nothing_due_runs_one_drive_that_takes_no_relay() {
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let fx = circle_on(3, &[&relay]).await;
     let admin = fx.admin();
+    let dials = relay.behind.connections();
+    for claimed in [false, true] {
+        let plane = Plane::over(admin);
+        plane.processor.for_test().note_launched();
+        assert!(!claimed || plane.processor.for_test().prove_foreground());
+        plane.drives().await;
+        assert!(
+            relay.behind.connections() == dials && nothing_is_left(admin, &fx.group).await,
+            "a drive with nothing due dialled a relay, or left a record",
+        );
+    }
 
-    let unclaimed = Scripted::new();
-    let core = unclaimed
-        .session(admin, &fx.group, &url, Claim::Nothing)
-        .await;
-    assert!(
-        unclaimed.a_drive_ran(&core, 0).await,
-        "a start asked for no drive of what is stored",
-    );
-    core.processor().for_test().drive_due().await;
-    assert_eq!(
-        (
-            unclaimed.counting.takes.load(Ordering::SeqCst),
-            unclaimed.transport.call_count(),
-            unclaimed.outbox.handed().len(),
-        ),
-        (0, 0, 0),
-        "a launch that claimed nothing took a relay or published, with nothing due",
-    );
-    let _ = core.stop().await;
-
-    let scripted = Scripted::new();
-    let core = scripted
-        .session(admin, &fx.group, &url, Claim::Foreground)
-        .await;
-    assert!(
-        scripted.a_drive_ran(&core, 0).await,
-        "a claim made behind a start asked for no drive",
-    );
-    assert_eq!(
-        (
-            scripted.counting.takes.load(Ordering::SeqCst),
-            scripted.transport.call_count(),
-            scripted.outbox.handed().len(),
-            records_of(admin, &fx.group).await.len(),
-        ),
-        (0, 0, 0, 0),
-        "a drive with nothing due took a relay, published, or left a record",
-    );
-    assert_eq!(
-        core.processor().drive_retry_after_ms(),
-        None,
-        "a drive with nothing due left a time to wake for",
-    );
-    let _ = core.stop().await;
+    // The sessions' own REQs dial the circle's relay, so from here on what
+    // tells is what the relay is handed.
+    for claim in [Claim::Nothing, Claim::Foreground] {
+        let core = session(admin, &fx.group, &relay, claim).await;
+        assert!(
+            core.processor()
+                .for_test()
+                .drives_ended(1, DRIVE_BOUND)
+                .await,
+            "{claim:?}: a launch asked for no drive of what is stored",
+        );
+        core.processor().for_test().drive_due().await;
+        assert!(
+            relay.taken().is_empty() && records_of(admin, &fx.group).await.is_empty(),
+            "{claim:?}: a launch with nothing due published, or left a record",
+        );
+        assert_eq!(
+            core.processor().drive_retry_after_ms(),
+            None,
+            "{claim:?}: a drive with nothing due left a time to wake for",
+        );
+        stops(core).await;
+    }
 }
 
 /// The most a relay that answers nothing is called when every visit to the
 /// app is a session of its own — started, claimed for, driven once by that
-/// claim, and ended — three visits a minute for two hours and five
-/// minutes. The schedule is the stored record's, so it is carried from one
-/// session to the next: the calls are the relay's own schedule and nothing
-/// else, exactly those one unbroken session makes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// claim, and ended — three visits a minute for two hours and five minutes.
+/// The wait is the relay's, carried from one session to the next: the calls
+/// are the relay's own schedule and nothing else, exactly those one unbroken
+/// session makes, and the relay is dialled for none but those.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_silent_relay_is_called_on_its_schedule_however_often_the_app_is_opened() {
-    let fx = setup_circle(3, &[RELAY]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let Awaiting {
+        fx,
+        plane,
+        eviction,
+        sent_from,
+        ..
+    } = an_eviction_awaiting(&[&relay]).await;
+    drop(plane);
     let admin = fx.admin();
-    let transport = Arc::new(ScriptedFanout::default());
-    let counting = Arc::new(Counting {
-        inner: Arc::clone(&transport),
-        takes: AtomicU64::new(0),
-    });
-    let clock = Clock::at(0);
-    // One visit's session, as a start and the claim behind it leave it.
-    let visit = || {
-        let processor = EngineProcessor::with_driver(
-            Arc::clone(&admin.circle),
-            EventBus::new(),
-            LiveDriver {
-                fanout: Arc::clone(&counting) as Arc<dyn FanoutSend>,
-                publisher: Recording::acking(true),
-                clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-            },
-        );
-        processor.for_test().note_launched();
-        assert!(processor.for_test().prove_foreground());
-        processor
-    };
-    let first = visit();
-    feed_leave_to(&first, &fx, 1, 2).await;
-    first.for_test().leave_foreground();
-    drop(first);
-    transport.answer(RELAY, [Answer::Silent]);
-
-    let mut called_at = Vec::new();
-    for minute in 0..125_u64 {
-        clock.set(minute * 60 * SECOND_MS);
+    let dials = relay.behind.connections() - 1;
+    let mut calls = Calls::since(admin, sent_from);
+    for minute in 1..125_u64 {
+        admin.clocks.advance(Duration::from_millis(MINUTE_MS));
         for _ in 0..3 {
-            let session = visit();
+            // One visit's session, as a start and the claim behind it leave it.
+            let visit = Plane::over(admin);
+            visit.processor.for_test().note_launched();
+            assert!(visit.processor.for_test().prove_foreground());
+            let before = now_ms(admin);
             // The one drive a foreground start asks for.
-            session.for_test().drive_due().await;
+            visit.drives().await;
             // The visit ends — a pause, or a stop — and nothing follows it.
-            session.for_test().leave_foreground();
-            session.for_test().drive_due().await;
-        }
-        for _ in transport.calls() {
-            called_at.push(minute);
+            visit.processor.for_test().leave_foreground();
+            visit.drives().await;
+            for sent in relay.changes() {
+                assert!(sent == eviction, "a retry was not the recorded commit");
+                calls.note(admin, before, minute);
+            }
         }
     }
-
+    calls.are_a_silent_relays(124);
     assert_eq!(
-        called_at,
-        [0, 1, 2, 4, 8, 16, 32, 64, 124],
-        "the minutes a silent relay was called in, over 375 visits",
+        relay.behind.connections() - dials,
+        calls.0.len(),
+        "a relay was dialled for a visit in which it was not due",
     );
-    assert_eq!(
-        counting.takes.load(Ordering::SeqCst),
-        9,
-        "a relay was taken for a visit in which it was not due",
-    );
+    assert!(awaits(admin, &fx.group, &eviction).await);
 }
 
-/// The same, with real sessions: each visit is a session started on a
-/// foreground claim over the same stores, driven by that claim and once
-/// more in that foreground, and stopped. Two visits in one minute make one
-/// call, and a visit in a minute the relay is not due makes none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The same, with real sessions: each visit is a session started and claimed
+/// for over the same stores, driven by that claim and once more in that
+/// foreground, and stopped. Two visits in one minute make one call at most,
+/// and a visit in a minute the relay is not due makes none.
+#[tokio::test(flavor = "multi_thread")]
 async fn real_sessions_started_one_after_another_keep_a_stored_records_schedule() {
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let Awaiting {
+        fx,
+        plane,
+        eviction,
+        sent_from,
+        ..
+    } = an_eviction_awaiting(&[&relay]).await;
+    drop(plane);
     let admin = fx.admin();
-    let earlier = Plane::over(&admin.circle);
-    earlier.processor.for_test().set_background_burst(false);
-    feed_leave(&earlier, &fx, 1, 2).await;
-    drop(earlier);
-
-    let scripted = Scripted::new();
-    scripted.transport.answer(&url, [Answer::Silent]);
-    let mut called_at = Vec::new();
-    for minute in [0_u64, 0, 1, 1, 2, 3, 4, 5] {
-        scripted.clock.set(minute * 60 * SECOND_MS);
-        let core = LiveSyncCore::new_local_with_driver_for_test(
-            Arc::clone(&admin.circle),
-            scripted.driver(),
-        );
-        // No REQ, so the start and the claim are all that ask for a drive. A
-        // claim that overtook the start's drive between its take and its
-        // call would take the relay twice for that one call: the start's
-        // drive ends first, as on a device that claims a moment later.
-        core.start(&[], &[]).await.expect("the session starts");
-        let drives = core.processor().for_test();
-        assert!(
-            drives.drives_ended(1, Duration::from_secs(10)).await,
-            "the start's drive never ended",
-        );
-        core.claim_foreground(Claim::Foreground).await;
-        assert!(
-            drives.drives_ended(2, Duration::from_secs(10)).await,
-            "the claim's drive never ended",
-        );
-        core.processor().for_test().drive_due().await;
-        let _ = core.stop().await;
-        for _ in scripted.transport.calls() {
-            called_at.push(minute);
+    let mut calls = Calls::since(admin, sent_from);
+    for minute in 0..=8_u64 {
+        for _ in 0..2 {
+            let before = now_ms(admin);
+            let core = a_session(admin);
+            // No REQ, so the start and the claim are all that ask for a drive.
+            core.start(&[], &[]).await.expect("the session starts");
+            core.claim_foreground(Claim::Foreground).await;
+            assert!(
+                core.processor()
+                    .for_test()
+                    .drives_ended(1, DRIVE_BOUND)
+                    .await,
+                "a session started and claimed for drove nothing",
+            );
+            core.processor().for_test().drive_due().await;
+            stops(core).await;
+            for sent in relay.changes() {
+                assert!(sent == eviction, "a retry was not the recorded commit");
+                calls.note(admin, before, minute);
+            }
         }
+        admin.clocks.advance(Duration::from_millis(MINUTE_MS));
     }
-    assert_eq!(
-        called_at,
-        [0, 1, 2, 4],
-        "the minutes a silent relay was called in, over eight sessions",
-    );
-    assert_eq!(scripted.counting.takes.load(Ordering::SeqCst), 4);
+    calls.are_a_silent_relays(8);
+    assert!(awaits(admin, &fx.group, &eviction).await);
 }
 
-/// A full drive of the live plane in its claimed foreground that could not
-/// list the stored rows — an error no circle can be named for — ends no
-/// circle's wait for a foreground: any of them may own a row the drive never
-/// saw. The next drive that lists them ends it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_drive_that_could_not_list_its_rows_ends_no_circles_wait_for_a_foreground() {
-    use haven_core::nostr::mls::storage::set_fanout_read_fault_for_test;
-
-    let fx = setup_circle(2, &[RELAY]).await;
-    let admin = &fx.members[0];
-    let group = &fx.group;
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    rusqlite::Connection::open(
-        admin
-            .dir
-            .path()
-            .join(haven_core::circle::CIRCLES_DB_FILENAME),
-    )
-    .expect("the circle store opens")
-    .execute(
-        "INSERT INTO commit_notes (mls_group_id, untold) VALUES (?1, ?2)
-         ON CONFLICT(mls_group_id) DO UPDATE SET untold = untold | ?2",
-        rusqlite::params![group.as_slice(), ChangeNote::AwaitsForeground.bit()],
-    )
-    .expect("a change of relays finished away is planted");
-    let awaits = || {
-        admin
-            .session()
-            .peek_change_notes(group)
-            .contains(&ChangeNote::AwaitsForeground)
-    };
-    let plane = Plane::over(&admin.circle);
-    plane.processor.for_test().set_background_burst(false);
-    let db = StorageConfig::new(admin.dir.path()).database_path();
-    let key = StorageConfig::test_sqlcipher_key().expect("test key");
-
-    set_fanout_read_fault_for_test(&db, &key, true).expect("arm");
-    plane.processor.for_test().drive_due().await;
-    set_fanout_read_fault_for_test(&db, &key, false).expect("disarm");
-    assert!(
-        awaits(),
-        "a full drive that could not list its rows ended a circle's wait for a foreground",
-    );
-    plane.processor.for_test().drive_due().await;
-    assert!(
-        !awaits(),
-        "premise: a full drive of the claimed foreground ends the wait"
-    );
-}
-
-/// A stop whose lifecycle lock a wedged holder keeps tears down beside it,
-/// and what that leaves is safe though the holder lives on: the call the
-/// session's drive had under way is given up and kept as possibly exposed,
-/// never confirmed; the stop answers `Drained`, which says every task of the
-/// session joined and nothing about the holder; a new session over the same
-/// circle starts; and while the old core lives it keeps the circle's manager,
-/// so a second MLS session over the same database is refused (Security Rule
-/// 14).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A stop is bounded, whoever will not let go: another caller holds the
+/// session's lifecycle and never returns it, and a drive has its relay call
+/// out. The call is given up and its attempt kept as possibly exposed, the
+/// commit pending and never confirmed; the stop answers `Drained`, which says
+/// every task of the session joined and nothing about the holder; a new
+/// session over the same circle starts; and while the old core lives it keeps
+/// the circle's manager, so a second MLS session over the same database is
+/// refused (Security Rule 14).
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bounded_stop_beside_a_wedged_holder_leaves_no_second_session_and_no_confirm() {
-    use haven_core::nostr::mls::storage::LiveSessionGuard;
-    use haven_core::relay::live_sync::StopOutcome;
-
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, _) = a_change_recorded_and_unsent(&relay).await;
     let admin = fx.admin();
-    let scripted = Scripted::new();
-    scripted.transport.park();
-    let old = scripted
-        .session(admin, &fx.group, &url, Claim::Foreground)
-        .await;
-    feed_leave_to(old.processor(), &fx, 1, 2).await;
-    tokio::time::timeout(Duration::from_secs(10), scripted.transport.parked())
-        .await
-        .expect("premise: the session's drive has its call under way");
-    let evicting = staged_ref(admin, &fx.group).await.expect("staged");
+    let mut held = Unanswered::on(&relay, || Verdict::Keep);
+    admin.clocks.advance(Duration::from_millis(MINUTE_MS));
+    let old = session(admin, &fx.group, &relay, Claim::Foreground).await;
+    let commit = held.handed().await;
 
     let wedged = old.hold_lifecycle_for_test().await;
-    let stopped = tokio::time::timeout(
-        Duration::from_secs(30),
+    let stopped = within(
+        "a stop beside a holder that would not give its lock up",
         old.stop_within_for_test(Duration::from_millis(200)),
     )
-    .await
-    .expect("a stop waited on a holder that would not give its lock up");
-    assert_eq!(stopped, StopOutcome::Drained, "premise: every task joined");
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(admin, &fx.group).await)
-        .unwrap_or_else(|_| panic!("the record is still there"));
+    .await;
+    assert_eq!(stopped, StopOutcome::Drained, "every task joined");
     assert!(
-        record.statuses == [FanoutTargetStatus::PossiblyExposed]
-            && record.attempts == [1]
-            && staged_ref(admin, &fx.group).await == Some(evicting),
+        awaits(admin, &fx.group, &commit).await && relay.changes() == [commit.clone()],
         "the call under way at the stop was not given up and kept, or its commit moved",
     );
-    scripted.transport.answer(&url, [Answer::Accepted]);
-    scripted.transport.unpark();
+    held.answers();
+    relay.answers(Answer::Accepted);
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
     old.processor().for_test().drive_due().await;
     assert!(
-        staged_ref(admin, &fx.group).await == Some(evicting)
-            && scripted.transport.calls().len() == 1,
+        awaits(admin, &fx.group, &commit).await && relay.taken().is_empty(),
         "the stopped session's holder called a relay or confirmed a commit",
     );
 
-    let next = Scripted::new();
-    let new = next.session(admin, &fx.group, &url, Claim::Nothing).await;
+    let new = session(admin, &fx.group, &relay, Claim::Nothing).await;
     assert_eq!(
         new.processor().lifecycle(),
         Lifecycle::Launched,
         "a new session did not start beside the wedged holder",
     );
-    let _ = new.stop().await;
-    drop(new);
+    stops(new).await;
 
-    let db = StorageConfig::new(admin.dir.path()).database_path();
+    let (db, _) = mls_db(admin.dir.path());
     assert!(
         LiveSessionGuard::acquire(&db).is_err(),
         "a second MLS session opened over a database a live manager holds",
@@ -4469,287 +4294,107 @@ async fn a_bounded_stop_beside_a_wedged_holder_leaves_no_second_session_and_no_c
     );
 }
 
-/// A burst whose opener measured its OS budget begins no relay call that
-/// budget cannot finish — a call the OS cut would be stored possibly exposed
-/// for good: with less than a row's budget left the due relay is not called
-/// and the record stands as it was. The measured end goes with its burst: the
-/// foreground after it calls the relay and confirms what it acknowledges.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bursts_drive_begins_no_call_its_measured_budget_cannot_finish() {
-    use haven_core::relay::fanout::ROW_BUDGET_MS;
-
-    let fx = setup_circle(3, &[RELAY]).await;
-    let admin = fx.admin();
-    let transport = Arc::new(ScriptedFanout::default());
-    let clock = Arc::new(Ticking(AtomicU64::new(Clock::ORIGIN)));
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true),
-            clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-        },
-    );
-    processor.for_test().set_background_burst(false);
-    feed_leave_to(&processor, &fx, 1, 2).await;
-    transport.answer(RELAY, [Answer::Silent]);
-    processor.for_test().drive_due().await;
-    assert_eq!(transport.calls().len(), 1, "premise: sent once, unanswered");
-    let before = records_of(admin, &fx.group).await;
-
-    clock
-        .0
-        .store(Clock::ORIGIN + 3_600 * SECOND_MS, Ordering::SeqCst);
-    processor.for_test().set_background_burst(true);
-    transport.answer(RELAY, [Answer::Accepted]);
-    processor
-        .for_test()
-        .set_burst_budget(Some(ROW_BUDGET_MS - 1));
-    processor.for_test().drive_due().await;
-    let after = records_of(admin, &fx.group).await;
-    assert!(
-        transport.calls().is_empty()
-            && staged_ref(admin, &fx.group).await.is_some()
-            && after.len() == 1
-            && after[0].attempts == before[0].attempts,
-        "a burst began a relay call its measured budget could not finish",
-    );
-
-    // The burst's measured end is that burst's alone: the foreground that
-    // follows it drives on its own budget.
-    processor.for_test().set_background_burst(false);
-    processor.for_test().drive_due().await;
-    assert!(
-        transport.calls().len() == 1
-            && staged_ref(admin, &fx.group).await.is_none()
-            && !roster(admin, &fx.group)
-                .await
-                .contains(&fx.members[1].pubkey_hex()),
-        "a burst's measured end held the foreground that followed it, or the due relay's \
-         acknowledgement was not confirmed",
-    );
-}
-
-/// A drive of the live plane's own whose every relay refuses the commit for
-/// its timestamp puts the clock verdict on the bus: the plane has no caller
-/// to answer, and the clock check reads the bus.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_live_drive_refused_for_the_clock_puts_the_verdict_on_the_bus() {
-    use haven_core::relay::clock_skew::DeviceClockComplaint;
-    use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
-    let relay = ScriptedRelay::start();
-    relay.on_publish(|_| {
-        Verdict::Refuse("invalid: event creation date is in the future".to_string())
-    });
-    let fx = setup_circle(3, &[relay.url()]).await;
-    let admin = fx.admin();
-    let relay_mgr = RelayManager::new();
-    let bus = EventBus::new();
-    let mut heard = bus.subscribe();
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        bus,
-        LiveDriver {
-            fanout: Arc::new(relay_mgr.fanout_transport()) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true),
-            clock: Arc::new(Ticking(AtomicU64::new(Clock::ORIGIN))) as Arc<dyn FanoutClock>,
-        },
-    );
-    processor.for_test().set_background_burst(false);
-    feed_leave_to(&processor, &fx, 1, 2).await;
-    processor.for_test().drive_due().await;
-    let mut verdict = None;
-    while let Ok(event) = heard.try_recv() {
-        if let LiveSyncEvent::ClockRejected { complaint } = event {
-            verdict = Some(complaint);
-        }
-    }
-    assert!(
-        relay.offers() > 0,
-        "premise: the commit was offered and refused"
-    );
-    assert_eq!(
-        verdict,
-        Some(DeviceClockComplaint::Ahead),
-        "a live drive's clock refusal did not reach the bus",
-    );
-}
-
-/// A burst's measured end is kept on the monotonic clock as well: a wall
-/// clock set back during the burst — an NTP step on wake — gives its drive
-/// no more room than the budget it was opened with. With less than a row's
-/// budget measured, the due relay is not called though the clock now reads
-/// an hour earlier; measured with room for a row, it is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bursts_measured_end_is_not_stretched_by_a_clock_set_back() {
-    use haven_core::relay::fanout::{RESUME_BUDGET_MS, ROW_BUDGET_MS};
-
-    let fx = setup_circle(3, &[RELAY]).await;
-    let admin = fx.admin();
-    let transport = Arc::new(ScriptedFanout::default());
-    let clock = Arc::new(Ticking(AtomicU64::new(Clock::ORIGIN)));
-    let processor = EngineProcessor::with_driver(
-        Arc::clone(&admin.circle),
-        EventBus::new(),
-        LiveDriver {
-            fanout: Arc::clone(&transport) as Arc<dyn FanoutSend>,
-            publisher: Recording::acking(true),
-            clock: Arc::clone(&clock) as Arc<dyn FanoutClock>,
-        },
-    );
-    processor.for_test().set_background_burst(false);
-    feed_leave_to(&processor, &fx, 1, 2).await;
-    transport.answer(RELAY, [Answer::Silent]);
-    processor.for_test().drive_due().await;
-    assert_eq!(transport.calls().len(), 1, "premise: sent once, unanswered");
-
-    processor.for_test().set_background_burst(true);
-    transport.answer(RELAY, [Answer::Accepted]);
-    for (budget_ms, calls) in [(ROW_BUDGET_MS - 1, 0), (RESUME_BUDGET_MS, 1)] {
-        clock
-            .0
-            .store(Clock::ORIGIN + 7_200 * SECOND_MS, Ordering::SeqCst);
-        processor.for_test().set_burst_budget(Some(budget_ms));
-        clock
-            .0
-            .store(Clock::ORIGIN + 3_600 * SECOND_MS, Ordering::SeqCst);
-        processor.for_test().drive_due().await;
-        assert_eq!(
-            transport.calls().len(),
-            calls,
-            "a burst measured at {budget_ms} ms called a relay its budget could not finish \
-             once the clock was set back, or did not call one it could",
-        );
-    }
-}
-
 /// The session's burst open that carries its caller's measured OS budget
-/// hands it to the burst's own drive: opened with less than a row's budget,
-/// the drive it asks for calls no relay; opened again with room for a row,
-/// the due relay is called and the commit it acknowledges confirmed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// hands it to the burst's own drive: opened with nothing left of it, the
+/// drive it asks for calls no relay; opened again with room, the due relay is
+/// called and the commit it acknowledges confirmed.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_burst_opened_within_a_measured_budget_hands_it_to_its_drive() {
-    use haven_core::relay::fanout::{RESUME_BUDGET_MS, ROW_BUDGET_MS};
-
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
-    let admin = fx.admin();
-    let scripted = Scripted::new();
-    scripted.transport.answer(&url, [Answer::Silent]);
-    let core = scripted
-        .session(admin, &fx.group, &url, Claim::Foreground)
-        .await;
-    feed_leave_to(core.processor(), &fx, 1, 2).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let due = an_eviction_awaiting(&[&relay]).await;
+    let (admin, group) = (due.admin(), &due.fx.group);
+    relay.answers(Answer::Accepted);
+    let core = a_session(admin);
+    core.start(&[spec_of(admin, group, &relay)], &[])
+        .await
+        .expect("the session starts");
     assert!(
-        held(|| async {
-            records_of(admin, &fx.group)
-                .await
-                .first()
-                .is_some_and(|record| record.attempts == [1])
-        })
-        .await,
-        "premise: the eviction was sent once, unanswered",
+        core.processor()
+            .for_test()
+            .drives_ended(1, DRIVE_BOUND)
+            .await
+            && relay.changes().is_empty(),
+        "premise: the start's drive, inside the relay's wait, called nothing",
     );
-    assert!(
-        held(|| async { core.processor().passes_under_way() == 0 }).await,
-        "premise: the foreground's drive has ended",
-    );
-    let _ = scripted.transport.calls();
     core.pause_subscriptions()
         .await
         .expect("the session pauses");
-    scripted.clock.set(3_600 * SECOND_MS);
-    scripted.transport.answer(&url, [Answer::Accepted]);
-
-    core.open_background_burst_within(ROW_BUDGET_MS - 1)
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    core.open_background_burst_within(0, false, 0)
         .await
         .expect("the burst opens");
-    // A pass that left a due row for want of room says so: come back at once.
     assert!(
-        held(|| async {
-            core.processor().drive_retry_after_ms() == Some(0)
-                && core.processor().passes_under_way() == 0
-        })
-        .await,
-        "premise: the burst drove and left the row for want of room",
+        core.processor()
+            .for_test()
+            .drives_ended(2, DRIVE_BOUND)
+            .await,
+        "premise: the burst drove",
     );
+    core.processor().for_test().drive_due().await;
     assert!(
-        scripted.transport.calls().is_empty() && staged_ref(admin, &fx.group).await.is_some(),
-        "a burst opened within less than a row's budget called a relay",
+        relay.changes().is_empty() && due.stands().await,
+        "a burst opened with nothing left of its budget called a relay",
     );
     core.pause_subscriptions()
         .await
         .expect("the session pauses");
 
-    core.open_background_burst_within(RESUME_BUDGET_MS)
+    core.open_background_burst_within(RESUME_BUDGET_MS, false, 0)
         .await
         .expect("the burst opens");
+    until(&core, || due.is_applied()).await;
     assert!(
-        held(|| async { staged_ref(admin, &fx.group).await.is_none() }).await
-            && scripted.transport.calls().len() == 1,
-        "a burst opened with room for a row did not call the due relay, or did not confirm \
-         the commit it acknowledged",
+        relay.changes() == [due.eviction.clone()],
+        "a burst opened with room did not call the due relay, once",
     );
-    let _ = core.stop().await;
+    stops(core).await;
 }
 
-/// A session started into a burst with its caller's measured OS budget hands
-/// that budget to its drive: started with less than a row's budget, it calls
-/// no relay for a record sent before and due; started with room for a row,
-/// it calls the due relay and confirms the commit it acknowledges.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_started_into_a_burst_within_a_measured_budget_hands_it_to_its_drive() {
-    use haven_core::relay::fanout::{RESUME_BUDGET_MS, ROW_BUDGET_MS};
-
-    let (fx, _relay, url) = a_circle_on_a_local_relay().await;
+/// A background wake that launched the process starts its session into a burst
+/// with the OS budget its caller measured, and the session hands that budget
+/// to its drive. Of a record an earlier process sent and left due: started
+/// with nothing left of the budget, the new process calls no relay; started
+/// with room, it calls the due relay and confirms the commit it acknowledges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_processes_session_started_into_a_burst_hands_its_measured_budget_to_its_drive() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let Awaiting {
+        mut fx,
+        plane,
+        eviction,
+        ..
+    } = an_eviction_due_again(&relay).await;
+    drop(plane);
+    let admin = fx.members.remove(0).reopen();
+    fx.members.insert(0, admin);
     let admin = fx.admin();
-    let earlier = Plane::over(&admin.circle);
-    earlier.processor.for_test().set_background_burst(false);
-    feed_leave(&earlier, &fx, 1, 2).await;
-    earlier.transport.answer(&url, [Answer::Silent]);
-    earlier.processor.for_test().drive_due().await;
-    assert_eq!(
-        earlier.transport.calls().len(),
-        1,
-        "premise: sent once, unanswered"
-    );
-    drop(earlier);
-
-    let spec = CircleSpec {
-        group_id_hex: hex::encode(ngid(admin, &fx.group).await),
-        relays: vec![url.clone()],
-    };
-    for (budget_ms, calls) in [(ROW_BUDGET_MS - 1, 0), (RESUME_BUDGET_MS, 1)] {
-        let scripted = Scripted::new();
-        scripted.clock.set(3_600 * SECOND_MS);
-        scripted.transport.answer(&url, [Answer::Accepted]);
-        let core = LiveSyncCore::new_local_with_driver_for_test(
-            Arc::clone(&admin.circle),
-            scripted.driver(),
-        );
-        core.start_into_burst(std::slice::from_ref(&spec), &[], Some(budget_ms))
-            .await
-            .expect("the session starts into a burst");
-        // Each pass ends one of two ways: the commit confirmed, or the row
-        // left for want of room, which it says by asking to come back at once.
-        assert!(
-            held(|| async {
-                core.processor().passes_under_way() == 0
-                    && (staged_ref(admin, &fx.group).await.is_none()
-                        || core.processor().drive_retry_after_ms() == Some(0))
-            })
+    let spec = [spec_of(admin, &fx.group, &relay)];
+    let core = a_session(admin);
+    core.start_into_burst(&spec, &[], Some(0))
+        .await
+        .expect("the session starts into a burst");
+    assert!(
+        core.processor()
+            .for_test()
+            .drives_ended(1, DRIVE_BOUND)
             .await,
-            "premise: the burst drove",
-        );
-        assert_eq!(
-            (
-                scripted.transport.calls().len(),
-                staged_ref(admin, &fx.group).await.is_none()
-            ),
-            (calls, calls == 1),
-            "a start into a burst with {budget_ms} ms called a relay it could not finish, or \
-             did not call one it could",
-        );
-        let _ = core.stop().await;
-    }
+        "premise: the burst drove",
+    );
+    core.processor().for_test().drive_due().await;
+    assert!(
+        relay.changes().is_empty() && awaits(admin, &fx.group, &eviction).await,
+        "a session started into a burst with nothing left of its budget called a relay",
+    );
+    stops(core).await;
+
+    let core = a_session(admin);
+    core.start_into_burst(&spec, &[], Some(RESUME_BUDGET_MS))
+        .await
+        .expect("the session starts into a burst");
+    until(&core, || nothing_is_left(admin, &fx.group)).await;
+    assert!(
+        relay.changes() == [eviction],
+        "a session started into a burst with room did not call the due relay, once",
+    );
+    stops(core).await;
 }
