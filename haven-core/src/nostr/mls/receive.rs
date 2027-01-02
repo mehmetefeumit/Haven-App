@@ -25,11 +25,11 @@ use cgka_traits::ingest::{
     InboundResourceLimit, IngestOutcome, InputRejectionCategory, LocalIngestState, PeeledContent,
 };
 use cgka_traits::maintenance::DurableTransportFanout;
-use cgka_traits::message::{MessageState, StoredMessagePayload};
+use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
 use cgka_traits::storage::{
     LeaveRequestStorage, MaintenanceStorage, MessageStorage, OutboundFanoutStorage,
-    OutboundIntentStorage,
+    OutboundIntentStorage, StorageResult,
 };
 use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::{
@@ -744,17 +744,29 @@ impl SessionHost {
     /// is one.
     pub(crate) fn sent_proposal(&self, id: &MessageId) -> Option<(GroupId, EpochId)> {
         let record = self.store().get_message(id).ok()?;
-        if record.state != MessageState::Sent {
-            return None;
-        }
-        let payload = StoredMessagePayload::decode(&record.payload).ok()?;
-        let wire = payload.as_openmls_wire()?;
-        matches!(
-            project_mls_message(&wire.payload),
-            Ok(projection) if matches!(projection.kind, OpenMlsContentKind::Proposal)
-        )
-        .then_some((record.group_id, record.epoch))
+        (record.state == MessageState::Sent)
+            .then(|| proposal_of(record))
+            .flatten()
     }
+
+    /// The circle and epoch of the proposal stored as `id`, whatever
+    /// convergence has made of it since; `None` for any other message.
+    pub(super) fn stored_proposal(
+        &self,
+        id: &MessageId,
+    ) -> StorageResult<Option<(GroupId, EpochId)>> {
+        self.store().get_message(id).map(proposal_of)
+    }
+}
+
+fn proposal_of(record: MessageRecord) -> Option<(GroupId, EpochId)> {
+    let payload = StoredMessagePayload::decode(&record.payload).ok()?;
+    let wire = payload.as_openmls_wire()?;
+    matches!(
+        project_mls_message(&wire.payload),
+        Ok(projection) if matches!(projection.kind, OpenMlsContentKind::Proposal)
+    )
+    .then_some((record.group_id, record.epoch))
 }
 
 /// The circle the routing sends `message`'s transport group to, if any.

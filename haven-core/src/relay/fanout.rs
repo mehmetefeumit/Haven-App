@@ -2305,9 +2305,11 @@ impl Publishing<'_> {
         })
     }
 
-    /// Whether no relay can hold the request to leave `group`: MDK has not
-    /// proposed it, or every record of its proposal says so of each relay. A
-    /// read that cannot say counts as sent.
+    /// Whether no relay can hold the request to leave `group` as it stands at
+    /// the circle's epoch: MDK has not proposed it, or every record of its
+    /// proposal says so of each relay. A read that cannot say counts as sent.
+    /// A proposal made for an epoch the circle has left has no record, and is
+    /// not counted (tracker T-STALE-LEAVE).
     pub(crate) fn leave_unsent(&self, rx: &mut Receive<'_>, group: &GroupId) -> bool {
         match self.host.store().leave_request(group) {
             Ok(Some(request)) if request.last_proposed_epoch.is_some() => {}
@@ -5394,6 +5396,104 @@ mod tests {
         );
         drop(d);
         assert_eq!(carried.status, LeaveStatus::Pending);
+    }
+
+    /// A leave MDK made from its queue: once the circle has left the epoch it
+    /// was proposed for, its record goes and the queued leave with it, so the
+    /// leave is proposed for the circle's epoch once, not once more from the
+    /// queue.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_made_from_the_queue_is_proposed_once_for_a_later_epoch() {
+        use cgka_traits::storage::OutboundIntentStorage;
+
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open();
+        let (bob, relay, group) = a_circle_bob_joined(
+            &alice,
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+        )
+        .await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &bob.host,
+            state: &state,
+            circles: &rows,
+        };
+        let queued = || {
+            bob.host
+                .store()
+                .list_queued_outbound_intents(&group)
+                .expect("the queue")
+        };
+        let records = || {
+            bob.host
+                .store()
+                .list_outbound_fanouts_for_group(&group)
+                .expect("the records")
+        };
+
+        // Asked while a commit of Alice's settles, the leave is queued, and a
+        // drive makes it.
+        settling(&p, &alice, &relay, &group).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let mut d = bob.host.drive().await.expect("a hold");
+        let _asked = p
+            .leave(&mut d, &group, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        let [waiting] =
+            <[_; 1]>::try_from(queued()).unwrap_or_else(|_| panic!("premise: the leave is queued"));
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+            if !records().is_empty() {
+                break;
+            }
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let _ = p.resume(&mut d).await;
+        }
+        let earlier = records();
+        assert!(
+            earlier.len() == 1
+                && earlier[0].queued_intent_id() == Some(&waiting.id)
+                && queued() == [waiting],
+            "premise: the leave's record names the queued leave, which stays"
+        );
+        let first = leave_proposed_at(&bob, &group).expect("premise: proposed");
+        drop(d);
+
+        // Alice's next commit, and the drives that take it in.
+        relay.on_publish(|_| Verdict::Keep);
+        settling(&p, &alice, &relay, &group).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let offered = relay.offers();
+        let mut d = bob.host.drive().await.expect("a hold");
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+            if leave_proposed_at(&bob, &group) > Some(first) {
+                break;
+            }
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let _ = p.resume(&mut d).await;
+        }
+        assert_eq!(leave_proposed_at(&bob, &group), Some(epoch(&d, &group)));
+        assert!(epoch(&d, &group) > first, "premise: the circle moved on");
+        for _ in 0..2 {
+            let now = records();
+            assert!(
+                queued().is_empty()
+                    && now.len() == 1
+                    && now[0].message_id() != earlier[0].message_id(),
+                "the earlier leave is kept, or the leave was prepared twice"
+            );
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(5));
+            let _ = p.resume(&mut d).await;
+        }
+        drop(d);
+        assert!(relay.offers() > offered, "the leave was not sent");
     }
 
     /// The epoch MDK last proposed `group`'s leave at, if it holds one.
