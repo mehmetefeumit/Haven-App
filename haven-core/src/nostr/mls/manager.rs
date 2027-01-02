@@ -755,6 +755,10 @@ pub struct SessionManager {
     /// leaves.
     #[cfg(any(test, feature = "test-utils"))]
     advance_faults: std::sync::Mutex<VecDeque<SessionError>>,
+    /// Whether a drive's later advances run with no wall-clock budget, so that
+    /// how many it makes does not turn on the machine's speed.
+    #[cfg(test)]
+    drive_drain_unbudgeted: AtomicBool,
     /// How the next plain rollbacks go wrong ([`RollbackFault`]).
     #[cfg(any(test, feature = "test-utils"))]
     rollback_faults: std::sync::Mutex<VecDeque<RollbackFault>>,
@@ -1611,6 +1615,8 @@ impl SessionManager {
             welcome_cap: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-utils"))]
             advance_faults: std::sync::Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            drive_drain_unbudgeted: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
             rollback_faults: std::sync::Mutex::new(VecDeque::new()),
             #[cfg(any(test, feature = "test-utils"))]
@@ -5067,7 +5073,7 @@ impl SessionManager {
         now_ms: u64,
         still: Still<'_>,
     ) -> Result<Staged> {
-        let deadline = std::time::Instant::now() + DEFERRED_PEEL_DRAIN_BUDGET;
+        let deadline = self.drive_drain_deadline();
         let mut session = self.engine().await?;
         if !still.holds() {
             drop(session);
@@ -5078,7 +5084,7 @@ impl SessionManager {
             .await?;
         drop(session);
         for _ in 1..DEFERRED_PEEL_DRAIN_ADVANCES {
-            if std::time::Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 break;
             }
             let Ok(mut session) = self.engine().await else {
@@ -5331,6 +5337,23 @@ impl SessionManager {
             Some(EpochState::PendingPublish(staged)) => Some(staged.pending_ref()),
             _ => None,
         }
+    }
+
+    /// When a drive that begins now makes no later advance
+    /// ([`DEFERRED_PEEL_DRAIN_BUDGET`]); `None` once a test lifted the budget.
+    #[cfg_attr(not(test), allow(clippy::unused_self, clippy::unnecessary_wraps))]
+    fn drive_drain_deadline(&self) -> Option<std::time::Instant> {
+        #[cfg(test)]
+        if self.drive_drain_unbudgeted.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(std::time::Instant::now() + DEFERRED_PEEL_DRAIN_BUDGET)
+    }
+
+    /// Lifts the wall-clock budget of every later drive's drain.
+    #[cfg(test)]
+    pub(crate) fn lift_drive_drain_budget_for_test(&self) {
+        self.drive_drain_unbudgeted.store(true, Ordering::SeqCst);
     }
 
     /// The error the next full advance of a driving plane is to fail with
