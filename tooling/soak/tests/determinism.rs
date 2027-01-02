@@ -24,7 +24,9 @@
 //! production's by design: both land in the same evidence file, and a reader
 //! must never have to guess which minted which.
 
+use haven_core::relay::fanout::{LocationPublish, LocationSeal};
 use haven_soak::nemesis::generator::Generator;
+use haven_soak::oracle::{bounds, Recovery};
 use haven_soak::profiles::{ProfileName, ProfileSpec, WorldShape};
 use haven_soak::relay::{planes_for, SimRelay};
 use haven_soak::rig::{install_process_globals, CapturedLine, LogDrain, SimWorld, TimelineSink};
@@ -204,24 +206,26 @@ async fn event_handles_are_bijective_and_never_reused() {
     let group = world.circles()[0].mls_group_id().clone();
     let mut ids: Vec<EventId> = Vec::new();
     for step in 0..3_u8 {
-        let device = world.device(sender).expect("the sending device");
-        let (event, _, _) = device
-            .manager()
-            .expect("a manager")
-            .seal_location_for_test(
+        let sent = world
+            .send_fix_unheld(
+                sender,
                 &group,
                 &haven_core::location::LocationMessage::new(
                     f64::from(step) / 8.0,
                     f64::from(step) / 4.0,
                 ),
+                bounds::round_trip(Recovery::Undisturbed),
             )
             .await
-            .expect("a location encrypts");
-        world
-            .publish_witnessed(sender, std::slice::from_ref(&event))
-            .await
-            .expect("the witness reads")
-            .expect("a relay acknowledged the location");
+            .expect("the send answers");
+        let LocationSeal::Sealed {
+            event: Some(event),
+            publish: LocationPublish::Accepted,
+            ..
+        } = sent.seal
+        else {
+            panic!("a relay acknowledged the location");
+        };
         ids.push(event.id);
     }
 
