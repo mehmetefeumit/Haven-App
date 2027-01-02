@@ -5430,8 +5430,9 @@ async fn release_silent_relays(
 /// wherever a caller claims the foreground: a start, an open, the heal's
 /// claim, a health tick — and each time the last drive's own
 /// hint falls due ([`EngineProcessor::drive_due_again`]): a relay that did
-/// not answer is called again when its schedule allows, not at the plane's
-/// next periodic wake. It exits on `cancel`.
+/// not answer is called again when its schedule allows, and a member who left
+/// is removed once MDK's delay has passed, not at the plane's next periodic
+/// wake. It exits on `cancel`.
 ///
 /// A drive in a lifecycle that does not drive does nothing, so a request
 /// made as the foreground ends is simply dropped — the next claim of the

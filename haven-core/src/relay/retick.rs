@@ -1,13 +1,14 @@
 //! How long a receive pass waits for the engine's own deadlines in place,
-//! and how a receive plane takes each of its holds.
+//! what it leaves to a drive, and how a receive plane takes each of its holds.
 //!
-//! Under MDK's pinned convergence policy v1 a received commit or proposal is
-//! `Buffered` until its convergence pass closes, `V1_SETTLEMENT_QUIESCENCE_MS`
-//! after the last convergence-relevant input, and a peer's `SelfRemove`
-//! eviction falls due a small jitter after that. Neither is signalled in the
-//! ingest's own effects: the runtime reports them only as cutoffs
-//! ([`receive_retick_after`]). A pass that advanced once would strand them
-//! until an unrelated later event.
+//! Under MDK's pinned convergence policy v1 a received commit is `Buffered`
+//! until its convergence pass closes, `V1_SETTLEMENT_QUIESCENCE_MS` after the
+//! last convergence-relevant input, and a peer's `SelfRemove` is committed
+//! only once a delay MDK draws per device and proposal has passed. Neither is
+//! signalled in the ingest's own effects: the runtime reports them only as
+//! cutoffs. The first is waited for in place ([`receive_retick_after`]), the
+//! second by the live session's drive timer ([`departure_wait_ms`]): held in
+//! place, it would keep a second leave, and everything else, unread.
 //!
 //! # Rule 15
 //!
@@ -17,6 +18,8 @@
 //! exactly what a handle is supposed to make unsayable.
 
 use std::time::Duration;
+
+use cgka_traits::storage::ConvergencePassStorage as _;
 
 use crate::nostr::mls::types::{AccountDeviceEffects, GroupId};
 use crate::nostr::mls::{
@@ -29,18 +32,17 @@ use crate::relay::runtime_transport::DriveMode;
 /// deadline before yielding for this pass.
 ///
 /// The bound on how long one membership change holds a receive pass: a
-/// permanent bound, not a stop-gap. It caps the in-place waits for a deadline the engine announces
-/// for good — a kill-cut eviction falls due 10–50 ms on (T-KILL-WINDOW) —
-/// and, times the pinned quiescence, is the fold's budget
-/// (`relay::fanout::FOLD_BUDGET_MS`). MDK's own host spins at a 10 ms clamp
-/// instead (`marmot-app` `client/sync.rs`, T-SCHEDULER).
+/// permanent bound, not a stop-gap. It caps the in-place waits for a deadline
+/// the engine announces for good and, times the pinned quiescence, is the
+/// fold's budget (`relay::fanout::FOLD_BUDGET_MS`). MDK's own host spins at a
+/// 10 ms clamp instead (`marmot-app` `client/sync.rs`, T-SCHEDULER).
 pub const MAX_CONVERGENCE_RETICKS: usize = 6;
 
 /// The furthest-off engine deadline a receive pass waits for in place.
 ///
-/// One pinned quiescence window, which covers a pass's close and the
-/// `SelfRemove` jitter after it. A later deadline — a pass pushed out by a
-/// stream of inputs, a deferred-peel retry — is left for the next wake.
+/// One pinned quiescence window, which covers a pass's close. A later
+/// deadline — a pass pushed out by a stream of inputs, a deferred-peel
+/// retry — is left for the next wake.
 pub const RECEIVE_RETICK_HORIZON: Duration =
     Duration::from_millis(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS);
 
@@ -50,11 +52,10 @@ pub const RECEIVE_RETICK_HORIZON: Duration =
 /// advanced that the runtime still owes a deadline within
 /// [`RECEIVE_RETICK_HORIZON`]. The wait is the nearest such deadline, or none.
 ///
-/// A `SelfRemove` eviction's deadline counts only where the hold `rx` may
-/// stage it: a [`DriveMode::Full`] hold, of a circle whose routing no other
-/// client's collides with and whose last one no relay has just refused
-/// (T-REFUSED-REMAKE). Any other hold would wake for a commit that is not
-/// sent.
+/// A circle left with nothing but the removal of a member who left, not yet
+/// due, is not re-ticked: MDK names it again at every advance until then, so
+/// each would end as the last did. The removal is a drive's to make
+/// ([`departure_wait_ms`]).
 ///
 /// A hold that may not send re-ticks only a circle that still owes inbound
 /// work: MDK has no advance that leaves its queue of changes alone, and names
@@ -67,14 +68,10 @@ pub fn next_receive_retick(
     mut owing: Vec<GroupId>,
 ) -> (Vec<GroupId>, Duration) {
     let full = host.gate().mode() == Some(DriveMode::Full);
-    if !full {
-        owing.retain(|gid| still_owes_advance(rx, gid));
-    }
+    owing.retain(|gid| still_owes_advance(rx, gid) || (full && !awaits_only_a_departure(rx, gid)));
     let mut deadlines = Vec::with_capacity(advanced.len());
     for gid in advanced {
-        let commits =
-            full && !routing_collided(host, gid) && host.gate().commit_wait(gid).is_none();
-        if let Some(after) = receive_retick_after(rx, gid, commits) {
+        if let Some(after) = receive_retick_after(rx, gid) {
             deadlines.push(after);
             if !owing.contains(gid) {
                 owing.push(gid.clone());
@@ -84,8 +81,63 @@ pub fn next_receive_retick(
     (owing, deadlines.into_iter().min().unwrap_or(Duration::ZERO))
 }
 
+/// Whether all an advance of `group` would come to, beside its inbound work,
+/// is the removal of a member who left that is not yet due: no change is
+/// queued.
+fn awaits_only_a_departure(rx: &mut Receive<'_>, group: &GroupId) -> bool {
+    scheduled_departure_ms(rx, group).is_some_and(|delay| delay > 0)
+        && matches!(
+            rx.local(Some(group), |rt| rt.has_queued_outbound_intents(group)),
+            Ok(false)
+        )
+}
+
+/// How long until MDK has the removal of a member who left `group` due;
+/// `None` when it has none scheduled, or cannot say.
+pub fn scheduled_departure_ms(rx: &mut Receive<'_>, group: &GroupId) -> Option<u64> {
+    rx.local(Some(group), |rt| {
+        rt.scheduled_self_remove_auto_commit_delay_ms(group)
+    })
+    .ok()
+    .flatten()
+}
+
+/// How long until a drive could make the removal MDK has scheduled for
+/// `group` ([`scheduled_departure_ms`]).
+///
+/// `None` when it has none, or when the hold `rx` may not begin a commit or
+/// the circle would not make this one. It would not while its routing collides
+/// with another circle's, while it waits after a refusal (T-REFUSED-REMAKE),
+/// or while MDK has something to do first: a convergence pass open or parked,
+/// input to resolve, a send that holds up what follows it. A copy owed to a
+/// second relay holds up nothing.
+///
+/// The pass is read from the store: MDK's own reader of its cutoff may open
+/// one.
+pub fn departure_wait_ms(rx: &mut Receive<'_>, host: &SessionHost, group: &GroupId) -> Option<u64> {
+    if host.gate().mode() != Some(DriveMode::Full)
+        || routing_collided(host, group)
+        || host.gate().commit_wait(group).is_some()
+    {
+        return None;
+    }
+    scheduled_departure_ms(rx, group).filter(|_| {
+        matches!(rx.has_pending_convergence_inputs(group), Ok(false))
+            && host
+                .store()
+                .convergence_pass(group)
+                .is_ok_and(|pass| !pass.is_some_and(|pass| pass.is_active()))
+            && matches!(
+                rx.local(Some(group), |rt| {
+                    rt.queued_outbound_intents_blocked_by_fanouts(group)
+                }),
+                Ok(false)
+            )
+    })
+}
+
 /// Whether `group`'s routing collides with another circle's, or the notes
-/// cannot say: its sends are held, so no eviction is staged for it.
+/// cannot say: its sends are held, so no removal is staged for it.
 fn routing_collided(host: &SessionHost, group: &GroupId) -> bool {
     host.notes().stands(group, ChangeNote::RoutingCollision) != Some(false)
 }

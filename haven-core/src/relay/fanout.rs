@@ -3087,9 +3087,10 @@ impl Publishing<'_> {
     /// advanced once, everything folded.
     ///
     /// What the advances leave owing — a convergence pass still collecting,
-    /// an eviction falling due — is owed to the next plane that drains
-    /// ([`ReceiveState::owe_advance`]) and its wait is
-    /// [`PollOutcome::retry_after_ms`]: no wait is made with the hold held.
+    /// an eviction not yet due — is owed to the next plane that drains
+    /// ([`ReceiveState::owe_advance`]). The wait for the pass is
+    /// [`PollOutcome::retry_after_ms`]; the eviction's is not reported. No wait
+    /// is made with the hold held.
     /// The verdict is read after the hold is dropped, by the function the
     /// catch-up sweep classifies the same answer with: the advances may have
     /// carried the circle past what MDK had only buffered.

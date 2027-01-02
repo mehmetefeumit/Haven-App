@@ -1266,10 +1266,10 @@ pub(crate) async fn cursor_verdict(
 /// strongest member-directory verdict the drained events imply.
 ///
 /// Re-ticks a group the runtime still owes a deadline — a convergence pass
-/// closing, a due `SelfRemove` auto-commit — once it falls due (bounded, see
-/// [`next_receive_retick`]): a single advance would strand the commit and the
-/// eviction. A quiet group exits immediately (no delay). No wait is made
-/// with a hold held.
+/// closing — once it falls due (bounded, see [`next_receive_retick`]): a
+/// single advance would strand the commit. A quiet group exits immediately (no
+/// delay). No wait is made with a hold held, and none for the removal of a
+/// member who left: it stays owed, to a drive of the app in front.
 ///
 /// No deadline is waited out past the sweep's own: a wake's budget is the
 /// operating system's, and a drain that slept through it would be cut off
@@ -1468,7 +1468,9 @@ fn sweep_deadline(max_duration_secs: u64) -> Instant {
 ///
 /// Every circle is first advanced in one full hold, which sends what each
 /// has due — a commit a kill interrupted, a proposal a relay has not taken —
-/// and the maintenance pass runs in it; then the circles are swept.
+/// and the maintenance pass runs in it; then the circles are swept. The
+/// removal of a member whose leave the sweep takes in is not waited for: the
+/// next full hold that advances the circle once it is due makes it.
 ///
 /// Call it from the FOREGROUND only: a background wake redeems no stored
 /// removal (privacy invariant `INV-L-WEDGED-CIRCLE-IS-DETECTED-AND-NAMED`).
@@ -4261,7 +4263,7 @@ mod tests {
             .await
             .expect("bob's runtime takes the commit");
             assert!(
-                crate::nostr::mls::receive_retick_after(&mut rx, &fx.mls_group_id, false)
+                crate::nostr::mls::receive_retick_after(&mut rx, &fx.mls_group_id)
                     .is_some_and(|wait| !wait.is_zero()),
                 "premise: the commit waits for its convergence pass to close",
             );

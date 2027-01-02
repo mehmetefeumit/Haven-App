@@ -67,7 +67,6 @@ use haven_core::relay::catchup::{
 use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, ResumeOutcome, LEAVE_BOUND_MS};
 use haven_core::relay::live_sync::{group_cursor_stream, CircleSpec, Claim, LiveSyncCore};
 use haven_core::relay::negentropy::NEG_SET_LIMIT;
-use haven_core::relay::retick::RECEIVE_RETICK_HORIZON;
 use haven_core::relay::runtime_transport::BackgroundSends;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{RelayError, RelayFetchOutcome, RelayManager};
@@ -548,31 +547,28 @@ async fn bob_leaves(fx: &TwoMemberCircle) -> Event {
     dated(&proposal, stamp(now_secs() - 60))
 }
 
-/// The sweep `member`'s app makes in front, with a departure on the relay.
-///
-/// MDK draws how long an eviction waits from ids no test chooses, and a sweep
-/// waits in place only for a deadline within [`RECEIVE_RETICK_HORIZON`]: one
-/// left further off is brought within it, and the app's next sweep meets it.
+/// The sweep `member`'s app makes in front, with a departure on the relay,
+/// until the eviction has been made, in one of two ways. The sweep waits for
+/// none, so the app's drive makes it once its delay has passed; or, on a
+/// machine so slow that the delay ran out while the sweep was still taking the
+/// leave in, the sweep's own advance has already made it.
 async fn foreground_through_a_departure(member: &CircleMember, group: &GroupId) -> CatchupOutcome {
     let out = foreground(member).await;
-    let Some(due) = eviction_due_in(member, group).await else {
-        return out;
-    };
-    let due = Duration::from_millis(due);
-    member
-        .clocks
-        .step_the_window(due.saturating_sub(RECEIVE_RETICK_HORIZON / 2));
-    foreground(member).await
+    if let Some(due) = eviction_due_in(member, group).await {
+        member.clocks.step_the_window(Duration::from_millis(due));
+        let _ = drives(member).await;
+    }
+    out
 }
 
-/// Rule 13 on the foreground sweep: it does not merely READ. Ingesting a
-/// peer's `SelfRemove` proposal leaves a jitter-delayed eviction due, which the
-/// sweep run in front of the user makes under a record, sends to the circle's
-/// relays and applies only on an ack — so the rest of the group receives the
-/// eviction instead of the sweeper forking. (The wake sweep
+/// Rule 13 behind the foreground sweep: taking a peer's `SelfRemove` proposal
+/// in leaves an eviction due a little later, which the app's next drive in
+/// front makes under a record, sends to the circle's relays and applies only on
+/// an ack — so the rest of the group receives the eviction instead of this
+/// device forking. (The wake sweep
 /// makes no commit: `the_wake_sweep_leaves_the_leave_for_the_first_full_advance`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_peer_leave_is_committed_and_re_broadcast_by_the_foreground_sweep() {
+async fn a_peer_leave_the_foreground_sweep_takes_in_is_committed_and_re_broadcast() {
     let relay = SeededRelay::run().await;
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let epoch_before = epoch(&fx.alice, &fx.group);
@@ -585,8 +581,8 @@ async fn a_peer_leave_is_committed_and_re_broadcast_by_the_foreground_sweep() {
     assert!(!out.drive_errored, "the drive of the sweep erred");
     assert!(
         !roster(&fx.alice, &fx.group).contains(&fx.bob.pubkey_hex()),
-        "the sweep must drive the eviction to completion, not leave the leaver \
-         in the roster until the app is next opened"
+        "the drive after the sweep must take the eviction to completion, not leave \
+         the leaver in the roster until the app is next opened"
     );
     assert_eq!(
         epoch(&fx.alice, &fx.group),
@@ -3279,8 +3275,8 @@ async fn only_the_record_sends(event: &Event, relay: &Relay) -> bool {
     )
 }
 
-/// An owed removal is published from the sweep that surfaces it, and
-/// survives a kill there. The eviction of a member who left is recorded as a
+/// An owed removal is published by the drive after the sweep that surfaces it,
+/// and survives a kill there. The eviction of a member who left is recorded as a
 /// durable fanout in the hold that stages it and sent by the runtime: a
 /// relay that never answers leaves it staged and awaiting — never applied,
 /// never rolled back — and the next session's sweep sends the same bytes
@@ -3334,12 +3330,12 @@ async fn a_removal_owed_after_a_departure_is_published_promptly_from_catchup() {
     );
 }
 
-/// The foreground sweep's eviction is sent through the session's own
-/// transport to the circle's relay, applied on that relay's acknowledgement,
+/// The eviction of a leave the foreground sweep took in is sent through the
+/// session's own transport to the circle's relay, applied on that relay's acknowledgement,
 /// and is on the relay afterwards for the rest of the circle to read: a
 /// member who stayed applies it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_foreground_sweep_sends_an_owed_removal_through_the_apps_own_transport() {
+async fn a_removal_owed_after_the_foreground_sweep_is_sent_through_the_apps_own_transport() {
     let relay = SeededRelay::run().await;
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let carol = CircleMember::running();
@@ -3351,7 +3347,7 @@ async fn the_foreground_sweep_sends_an_owed_removal_through_the_apps_own_transpo
 
     assert!(
         !roster(&fx.alice, &fx.group).contains(&fx.bob.pubkey_hex()),
-        "the member who left is still in the circle after a foreground sweep",
+        "the member who left is still in the circle after the sweep and its drive",
     );
     assert!(
         staged(&fx.alice, &fx.group).await.is_none() && !out.drive_errored,

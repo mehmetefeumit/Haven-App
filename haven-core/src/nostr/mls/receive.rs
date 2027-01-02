@@ -566,42 +566,26 @@ fn peel_drain_due(rx: &mut Receive<'_>, group: &GroupId) -> bool {
 /// `None`: nothing is owed that soon.
 ///
 /// MDK's own scheduler (`marmot-app` `client/sync.rs`
-/// `convergence_schedule_state`) reads the same three deadlines, with one
-/// difference: while a convergence pass is collecting, this waits for the
-/// pass to close rather than for a deferred peel that reads as due. An
-/// advance returns at the collecting pass before it retries any deferred
-/// peel, so that wake would do nothing. A `SelfRemove` auto-commit's
-/// deadline counts only for an otherwise idle group, as there, and only when
-/// `commits`: the plane's hold may stage it (a
-/// [`DriveMode::Full`](crate::relay::fanout::DriveMode::Full) hold of a
-/// circle no other change sets aside); any other plane would wake for a
-/// commit it will not stage.
+/// `convergence_schedule_state`) reads three deadlines. Of a pass's close and a
+/// deferred peel's retry this reads the same, with one difference: while a
+/// convergence pass is collecting, this waits for the pass to close rather than
+/// for a deferred peel that reads as due. An advance returns at the collecting
+/// pass before it retries any deferred peel, so that wake would do nothing. The
+/// third, a `SelfRemove` auto-commit's, no receive waits for: it is the live
+/// session's drive timer's
+/// ([`departure_wait_ms`](crate::relay::retick::departure_wait_ms)).
 ///
 /// `prepare_convergence_cutoff_delay_ms` is a command, not a read: it may
 /// open or rebase the group's convergence pass, exactly as MDK's own host
 /// scheduler uses it. A circle left, or held for a removal unsent, is woken
 /// for nothing ([`never_advanced`]).
-pub fn receive_retick_after(
-    rx: &mut Receive<'_>,
-    group: &GroupId,
-    commits: bool,
-) -> Option<std::time::Duration> {
+pub fn receive_retick_after(rx: &mut Receive<'_>, group: &GroupId) -> Option<std::time::Duration> {
     if never_advanced(rx, group) {
         return None;
     }
     let after = rx.local(Some(group), |rt| {
         let pass_closes = rt.prepare_convergence_cutoff_delay_ms(group).ok().flatten();
-        pass_closes.or_else(|| {
-            let eviction = if commits {
-                rt.scheduled_self_remove_auto_commit_delay_ms(group)
-            } else {
-                Ok(None)
-            };
-            [rt.deferred_peel_cutoff_delay_ms(group), eviction]
-                .into_iter()
-                .filter_map(|delay| delay.ok().flatten())
-                .min()
-        })
+        pass_closes.or_else(|| rt.deferred_peel_cutoff_delay_ms(group).ok().flatten())
     });
     after
         .map(std::time::Duration::from_millis)
@@ -3471,9 +3455,7 @@ mod tests {
         route(&bob, &group, &[&relay]);
         settle(&bob, &convergence, &group).await;
         let mut rx = bob.host.receive(DriveMode::Full).await.expect("a hold");
-        for commits in [false, true] {
-            assert_eq!(receive_retick_after(&mut rx, &group, commits), None);
-        }
+        assert_eq!(receive_retick_after(&mut rx, &group), None);
         assert!(
             !still_owes_advance(&mut rx, &group),
             "an idle circle owes an advance"
@@ -3504,7 +3486,7 @@ mod tests {
             cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS,
         );
         assert!(
-            receive_retick_after(&mut rx, &group, true).is_some_and(|after| after <= window),
+            receive_retick_after(&mut rx, &group).is_some_and(|after| after <= window),
             "a collecting pass was not waited for"
         );
         assert!(still_owes_advance(&mut rx, &group));
@@ -3515,7 +3497,7 @@ mod tests {
             !still_owes_advance(&mut rx, &group),
             "an applied pass still owed"
         );
-        assert_eq!(receive_retick_after(&mut rx, &group, true), None);
+        assert_eq!(receive_retick_after(&mut rx, &group), None);
     }
 
     // ── Ordering a stored batch ───────────────────────────────────────────────
@@ -5921,8 +5903,7 @@ mod tests {
             .await
             .expect("a hold");
         assert!(
-            still_owes_advance(&mut rx, &group)
-                && receive_retick_after(&mut rx, &group, true).is_some(),
+            still_owes_advance(&mut rx, &group) && receive_retick_after(&mut rx, &group).is_some(),
             "premise: a collecting pass owes the circle an advance"
         );
         drop(rx);
@@ -5943,7 +5924,7 @@ mod tests {
         let unsaid = (
             rx.unsent_removal(&group).is_err(),
             still_owes_advance(&mut rx, &group),
-            receive_retick_after(&mut rx, &group, true),
+            receive_retick_after(&mut rx, &group),
         );
         drop(rx);
         fault(false);
@@ -5976,7 +5957,7 @@ mod tests {
             "premise: the circle owes a removal unsent"
         );
         assert!(!still_owes_advance(&mut rx, &group));
-        assert_eq!(receive_retick_after(&mut rx, &group, true), None);
+        assert_eq!(receive_retick_after(&mut rx, &group), None);
         drop(rx);
     }
 

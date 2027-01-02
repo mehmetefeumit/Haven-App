@@ -360,8 +360,8 @@ pub async fn strand(member: &CircleMember, group: &GroupId, [older, newer]: &[Ev
         .receive(DriveMode::FinishOnly)
         .await
         .expect("a hold");
-    let cutoff = receive_retick_after(&mut rx, group, false)
-        .expect("the older commit owes a convergence cutoff");
+    let cutoff =
+        receive_retick_after(&mut rx, group).expect("the older commit owes a convergence cutoff");
     member.clocks.step_the_window(cutoff);
     let served = member
         .circle

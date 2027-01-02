@@ -80,7 +80,8 @@ use crate::relay::fanout::{
     Counted, FanoutClock, InFlight, ModeSource, BUSY_RETRY_MS, RESUME_BUDGET_MS,
 };
 use crate::relay::retick::{
-    begin_hold, next_receive_retick, owe_unfinished, MAX_CONVERGENCE_RETICKS,
+    begin_hold, departure_wait_ms, next_receive_retick, owe_unfinished, scheduled_departure_ms,
+    MAX_CONVERGENCE_RETICKS,
 };
 use crate::relay::runtime_transport::{BackgroundSends, DriveMode};
 use crate::relay::{DeviceClockComplaint, VerifiedEvent};
@@ -596,6 +597,16 @@ pub enum BacklogOutcome {
 /// itself: what a drive answers when a relay it wanted was not free.
 const DRIVE_TIMER_FLOOR_MS: u64 = BUSY_RETRY_MS;
 
+/// When the drive task wakes for a member's removal MDK has due in `wait_ms`.
+///
+/// The floor is added, not the later of the two taken: MDK draws the delay per
+/// device so that members in front do not all commit the same removal at once.
+const fn departure_wake_ms(now_ms: u64, wait_ms: u64) -> u64 {
+    now_ms
+        .saturating_add(wait_ms)
+        .saturating_add(DRIVE_TIMER_FLOOR_MS)
+}
+
 /// The least it sleeps before a drive it wakes for an invitation's copy: MDK's
 /// maintenance names one time for all it has to do, down to a second.
 const COPY_TIMER_FLOOR_MS: u64 = 60_000;
@@ -818,8 +829,9 @@ pub struct EngineProcessor {
     /// stored record, as that drive reported it. Relative, and never logged.
     drive_retry_after_ms: Mutex<Option<u64>>,
     /// The instant, on the driver's clock, at which the last drive's hint, or
-    /// MDK's maintenance while an invitation's copy is owed, falls
-    /// due: what the session's drive task sleeps to.
+    /// MDK's maintenance while an invitation's copy is owed, or the removal
+    /// of a member who left, falls due: what the session's drive task sleeps
+    /// to.
     drive_due_at_ms: Mutex<Option<u64>>,
     /// When, on the driver's clock, a network return last made the relays a
     /// stored fanout still owes due again ([`Self::network_back`]).
@@ -1520,15 +1532,20 @@ impl EngineProcessor {
 
     /// Drains stored convergence for the pending groups, one hold of `mode`
     /// per advance, re-ticking a group the runtime still owes a deadline — a
-    /// convergence pass closing, a due `SelfRemove` auto-commit — once it
-    /// falls due (bounded by [`MAX_CONVERGENCE_RETICKS`], see
-    /// [`next_receive_retick`]). No wait is made with a hold held.
+    /// convergence pass closing — once it falls due (bounded by
+    /// [`MAX_CONVERGENCE_RETICKS`], see [`next_receive_retick`]). No wait is
+    /// made with a hold held.
     ///
-    /// A single advance per group would strand the commit and the eviction: the
-    /// engine applies neither before its cutoff. Each advance's events are
-    /// delivered once its hold is released. A quiet group (nothing owed)
-    /// exits immediately with no delay, so only a membership change pays the
-    /// wait.
+    /// A single advance per group would strand the commit: the engine does not
+    /// apply it before its cutoff. Each advance's events are delivered once its
+    /// hold is released. A quiet group (nothing owed) exits immediately with no
+    /// delay, so only a commit pays the wait.
+    ///
+    /// The removal of a member who left is waited for by no receive: a drive is
+    /// asked for, which makes it or arms the timer for it
+    /// ([`departure_wait_ms`]) — unless the timer is armed no later than that
+    /// drive would arm it, so that a stream of events asks once, or an advance
+    /// here has just found it due and not made it, as a drive's would.
     ///
     /// Returns the strongest member-directory verdict the drained events imply,
     /// for the single reconcile the caller runs once the drain is complete.
@@ -1543,6 +1560,10 @@ impl EngineProcessor {
         let mut directory = None;
         let mut pending: Vec<GroupId> = initial_pending.to_vec();
         let mut advanced: Vec<GroupId> = Vec::new();
+        // Each circle an advance named, and each whose removal one found due
+        // and did not make.
+        let mut named: Vec<GroupId> = Vec::new();
+        let mut unmade: Vec<GroupId> = Vec::new();
         for round in 1..=MAX_CONVERGENCE_RETICKS {
             if pending.is_empty() {
                 break;
@@ -1556,6 +1577,7 @@ impl EngineProcessor {
                     state.owe_advance(&pending);
                     return directory;
                 };
+                let was_due = scheduled_departure_ms(&mut rx, gid) == Some(0);
                 if let Ok(Ok(more)) = state
                     .advance(&mut rx, host, gid, DEFERRED_PEEL_DRAIN_BUDGET)
                     .await
@@ -1563,6 +1585,9 @@ impl EngineProcessor {
                     fold_effects(&rx, host, &more);
                     owing.extend(groups_owing_advance(&more));
                     owed.absorb_account_effects(more);
+                }
+                if was_due && scheduled_departure_ms(&mut rx, gid).is_some() {
+                    unmade.push(gid.clone());
                 }
                 self.release(rx);
                 self.note_commits(&owed);
@@ -1574,6 +1599,7 @@ impl EngineProcessor {
                 state.owe_advance(&owing);
                 return directory;
             };
+            named.extend_from_slice(&owing);
             let (next, wait) = next_receive_retick(&mut rx, host, &pending, owing);
             pending = next;
             // Out of deadlines it may wait out with the runtime still owing
@@ -1583,6 +1609,18 @@ impl EngineProcessor {
             let last = pending.is_empty() || round == MAX_CONVERGENCE_RETICKS;
             if last {
                 owe_unfinished(&mut rx, state, std::mem::take(&mut pending), &advanced);
+                let departure_wait = advanced
+                    .iter()
+                    .chain(&named)
+                    .filter(|gid| !unmade.contains(gid))
+                    .filter_map(|gid| departure_wait_ms(&mut rx, host, gid))
+                    .min();
+                if let (Some(driver), Some(wait)) = (&self.driver, departure_wait) {
+                    let wake_ms = departure_wake_ms(driver.clock.now_ms(), wait);
+                    if self.drive_due_at().is_none_or(|due| due > wake_ms) {
+                        self.request_drive();
+                    }
+                }
             }
             self.release(rx);
             self.note_commits(&owed);
@@ -1601,7 +1639,7 @@ impl EngineProcessor {
     /// waited out (presence-only). No more than [`MAX_CONVERGENCE_RETICKS`]
     /// for one event or one drive, however long a circle goes on announcing
     /// one — and as many again for each circle when the worker comes back for
-    /// it after an open: nothing here arms a timer on an engine deadline.
+    /// it after an open.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn convergence_reticks(&self) -> usize {
@@ -2105,6 +2143,7 @@ impl EngineProcessor {
         // may send.
         let mut sending = None;
         let mut copy_wait_ms = None;
+        let mut departure_at_ms = None;
         let (owed, cut, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
             self.circle.recover_open_outputs().await;
             let Ok(mut drive) = host
@@ -2120,7 +2159,7 @@ impl EngineProcessor {
             drop(sending);
             state.seed_stall_from_retained(&mut drive);
             let retry = self.parked_retry_owed.swap(false, Ordering::SeqCst);
-            let (advanced, cut) = self
+            let (advanced, cut, unmade) = self
                 .drive_circles(&mut drive, &leash, clock, deadline_ms, retry, &mut owed)
                 .await;
             let sending = self.in_flight.count();
@@ -2139,6 +2178,15 @@ impl EngineProcessor {
                 }
             }
             drop(sending);
+            // The clock is read before the delay, so that a drain reads an
+            // instant no earlier.
+            let now_ms = clock.now_ms();
+            departure_at_ms = advanced
+                .iter()
+                .filter(|group| !unmade.contains(group))
+                .filter_map(|group| departure_wait_ms(&mut drive, host, group))
+                .min()
+                .map(|wait| departure_wake_ms(now_ms, wait));
             let (retry, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
             (owed, cut, retry, complaint)
         } else {
@@ -2153,7 +2201,7 @@ impl EngineProcessor {
             };
             let mut owed = begin_hold(&mut rx, host, state).await;
             drop(sending);
-            let (advanced, cut) = self
+            let (advanced, cut, _) = self
                 .drive_circles(&mut rx, &leash, clock, deadline_ms, false, &mut owed)
                 .await;
             let (retry, complaint) = drive_ended(&mut rx, host, &advanced, clock.now_ms());
@@ -2184,11 +2232,7 @@ impl EngineProcessor {
             .map(|wait| wait.max(DRIVE_TIMER_FLOOR_MS));
         let copy_ms = copy_wait_ms.map(|wait| wait.max(COPY_TIMER_FLOOR_MS));
         let wait_ms = wait_ms.into_iter().chain(copy_ms).min();
-        *self
-            .drive_due_at_ms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            wait_ms.map(|wait| clock.now_ms().saturating_add(wait));
+        self.arm_drive_timer(&leash, wait_ms, departure_at_ms, clock);
         // The circles the deadline kept this pass from have no hint here, and
         // MDK makes what is queued behind a commit only once it is taken. No
         // other end of a pass asks: what it held back or left unsent would
@@ -2242,7 +2286,7 @@ impl EngineProcessor {
         if host.gate().mode() == Some(DriveMode::Full) {
             state.seed_stall_from_retained(&mut drive);
         }
-        let (advanced, _) = self
+        let (advanced, _, _) = self
             .drive_circles(&mut drive, &leash, clock, deadline_ms, false, &mut owed)
             .await;
         let (_, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
@@ -2351,9 +2395,10 @@ impl EngineProcessor {
     /// `deadline_ms` has not come, folding what each advance hands back into `owed`. With
     /// `retry_parked`, a pass MDK parked is tried again in its circle's
     /// advance, and one whose circle's turn does not come stays parked.
-    /// Returns the circles advanced, and
-    /// whether the deadline came before the rest. One already past, as after
-    /// a burst's end, is no pass to go on with: the next would end the same.
+    /// Returns the circles advanced, whether the deadline came before the
+    /// rest, and the circles whose advance found the removal of a member who
+    /// left due and did not make it. A deadline already past, as after a
+    /// burst's end, is no pass to go on with: the next would end the same.
     async fn drive_circles(
         &self,
         rx: &mut Receive<'_>,
@@ -2362,11 +2407,12 @@ impl EngineProcessor {
         deadline_ms: u64,
         retry_parked: bool,
         owed: &mut AccountDeviceEffects,
-    ) -> (Vec<GroupId>, bool) {
+    ) -> (Vec<GroupId>, bool, Vec<GroupId>) {
         let host = self.host();
         let state = self.receive_state();
         let groups = rx.driven_group_ids().unwrap_or_default();
         let mut advanced = Vec::with_capacity(groups.len());
+        let mut unmade = Vec::new();
         let mut cut = false;
         for group in groups {
             if clock.now_ms() >= deadline_ms {
@@ -2380,6 +2426,7 @@ impl EngineProcessor {
             if retry_parked {
                 rx.retry_parked_pass(&group);
             }
+            let was_due = scheduled_departure_ms(rx, &group) == Some(0);
             // Held for a removal it owes unsent, or erred: what it holds
             // stays held, and the next drive asks again.
             if let Ok(Ok(effects)) = state
@@ -2389,25 +2436,27 @@ impl EngineProcessor {
                 fold_effects(rx, host, &effects);
                 owed.absorb_account_effects(effects);
             }
+            // However the advance ended: a timer armed on it would wake for
+            // the same end again.
+            if was_due && scheduled_departure_ms(rx, &group).is_some() {
+                unmade.push(group.clone());
+            }
             drop(sending);
             advanced.push(group);
         }
-        (advanced, cut)
+        (advanced, cut, unmade)
     }
 
     /// Completes when the last drive's own hint falls due on the driver's
     /// clock: a stored fanout, or an invitation's copy, it left waiting may
-    /// be sent again. A hint
-    /// completes it once. Never completes while there is no such hint, or in
-    /// a lifecycle that does not drive.
+    /// be sent again, or the removal of a member who left may be made. A hint
+    /// completes it once. Never completes while there is no such hint, nor for
+    /// one dropped while it slept, or in a lifecycle that does not drive.
     ///
     /// It adds a drive, never a send: a drive sends to a relay only when
     /// MDK's schedule for it says it is due.
     pub async fn drive_due_again(&self) {
-        let at_ms = *self
-            .drive_due_at_ms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let at_ms = *self.drive_due_at();
         match (&self.driver, at_ms) {
             // Not for a session only started: it runs the one drive its
             // start asks for and waits for a claim, with no standing contact
@@ -2421,17 +2470,40 @@ impl EngineProcessor {
                 let wait = at_ms.saturating_sub(driver.clock.now_ms());
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 // Spent as it fires: a drive refused its hold leaves no hint
-                // of its own, and this one must not wake it again.
-                let mut due = self
-                    .drive_due_at_ms
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if *due == Some(at_ms) {
-                    *due = None;
+                // of its own, and this one must not wake it again. Emptied
+                // under the sleep, by a pause: it wakes nothing.
+                let fires = self.drive_due_at().take_if(|due| *due == at_ms).is_some();
+                if !fires {
+                    std::future::pending::<()>().await;
                 }
             }
             _ => std::future::pending().await,
         }
+    }
+
+    /// Sets the drive timer to the earlier of `wait_ms` from now and `at_ms`,
+    /// or to nothing.
+    fn arm_drive_timer(
+        &self,
+        leash: &Leash<'_>,
+        wait_ms: Option<u64>,
+        at_ms: Option<u64>,
+        clock: &dyn FanoutClock,
+    ) {
+        let mut due_at_ms = self.drive_due_at();
+        // Read under the slot's lock: a pause changes the lifecycle, then
+        // empties the slot, and nothing is armed behind it.
+        if leash.stands() {
+            let wait_ends_ms = wait_ms.map(|wait| clock.now_ms().saturating_add(wait));
+            *due_at_ms = wait_ends_ms.into_iter().chain(at_ms).min();
+        }
+    }
+
+    /// The drive timer's instant, held.
+    fn drive_due_at(&self) -> MutexGuard<'_, Option<u64>> {
+        self.drive_due_at_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How long after the last drive there is next something to do for a
@@ -2584,10 +2656,7 @@ impl EngineProcessor {
     /// has made.
     fn forget_what_only_the_foreground_does(&self) {
         self.parked_retry_owed.store(false, Ordering::SeqCst);
-        *self
-            .drive_due_at_ms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.drive_due_at() = None;
     }
 
     /// Attaches the owning session's cancellation, so a drive under way when
@@ -3803,7 +3872,7 @@ mod tests {
         let (_sending, mut rx, mut owed) =
             processor.hold(DriveMode::FinishOnly).await.expect("a hold");
         let standing = StandsFor(AtomicUsize::new(usize::MAX));
-        let (mut advanced, _) = processor
+        let (mut advanced, ..) = processor
             .drive_circles(&mut rx, &standing, &clock, u64::MAX, false, &mut owed)
             .await;
         advanced.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));

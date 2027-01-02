@@ -10,28 +10,42 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use cgka_engine::ManualConvergenceClock;
 use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
+use cgka_traits::convergence_pass::{
+    ConvergencePassPhase, ConvergencePassRetry, ConvergencePassStep, DurableConvergencePass,
+};
 use cgka_traits::engine::SendIntent;
+use cgka_traits::storage::{
+    ConvergencePassStorage as _, DisbandRequest, DisbandRequestStatus, DisbandRequestStorage as _,
+};
 use cgka_traits::{
-    FanoutAcknowledgement, OutboundFanoutStorage as _, SystemWallClock, Timestamp,
-    TransportEndpoint, WallClock,
+    FanoutAcknowledgement, OutboundFanout, OutboundFanoutStorage as _, SystemWallClock, Timestamp,
+    TransportEndpoint, TransportPublishTarget, WallClock,
 };
 use marmot_session::MonotonicClock;
-use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag};
+use nostr::prelude::{
+    Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, SubscriptionId, Tag,
+};
 
+use super::supervisor::flush_stored;
 use super::{
     CircleSpec, EngineProcessor, EventBus, LiveDriver, LiveSyncCore, LiveSyncEvent, StopOutcome,
 };
 use crate::circle::{
     CircleConfig, CircleManager, DriveHold, MemberKeyPackage, RelayType, RepairOutcome,
 };
-use crate::nostr::mls::host_tests::{found, found_at, Beside, Clocks, Party, CIRCLE};
-use crate::nostr::mls::types::{GroupId, KeyPackage, ProtocolProfile};
-use crate::nostr::mls::{accept_welcome, ready_to_publish, send_location};
+use crate::nostr::mls::host_tests::{
+    a_peer_commit, found, found_at, row_for, takes_in, Beside, Clocks, Party, CIRCLE,
+};
+use crate::nostr::mls::storage::set_new_stored_message_fault_for_test;
+use crate::nostr::mls::types::{EpochId, GroupId, KeyPackage, ProtocolProfile};
+use crate::nostr::mls::{
+    accept_welcome, ready_to_publish, send_location, ChangeNote, StorageConfig,
+};
 use crate::relay::fanout::{
     EvolutionStatus, FanoutClock, LeaveStatus, LocationPublish, LocationSeal, Publishing, SendHeld,
 };
 use crate::relay::maintenance::build_kp_maintenance_events;
-use crate::relay::retick::{next_receive_retick, MAX_CONVERGENCE_RETICKS};
+use crate::relay::retick::{departure_wait_ms, next_receive_retick, MAX_CONVERGENCE_RETICKS};
 use crate::relay::runtime_transport::{CircleRoute, DriveMode};
 use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 use crate::relay::verified::VerifiedEvent;
@@ -379,7 +393,26 @@ impl Device {
         self.time.pass(Duration::from_secs(3));
     }
 
+    /// How long until MDK has the removal of a member who left due; `None`
+    /// when it has none scheduled.
+    async fn removal_falls_due_in(&self) -> Option<Duration> {
+        removal_falls_due_in(&self.me, &self.group).await
+    }
+
+    /// Whether a drive could make the removal MDK has scheduled.
+    async fn a_drive_could_make_the_removal(&self) -> bool {
+        let host = &self.me.host;
+        let mut rx = host.receive(DriveMode::Full).await.expect("a hold");
+        departure_wait_ms(&mut rx, host, &self.group).is_some()
+    }
+
     async fn takes_in_the_leave_of(&self, member: &Party) {
+        let leave = self.the_leave_of(member).await;
+        let _ = self.processor.process_group_event(&leave, &CIRCLE).await;
+    }
+
+    /// `member`'s leave, as a relay keeps it.
+    async fn the_leave_of(&self, member: &Party) -> Event {
         // To a relay of its own: the circle's are offered this device's
         // changes alone, whenever a second relay's copy would land.
         let leavers = ScriptedRelay::start();
@@ -392,8 +425,7 @@ impl Device {
             .await;
         assert!(matches!(left, Ok(Ok(_))), "the member leaves");
         drop(drive);
-        let leave = leavers.published().remove(0);
-        let _ = self.processor.process_group_event(&leave, &CIRCLE).await;
+        leavers.published().remove(0)
     }
 
     /// Takes in an event of the circle's that this device cannot open.
@@ -842,6 +874,16 @@ fn each_was_offered_one_more(device: &Device, before: &[Vec<EventId>; 2]) {
         assert!(now.len() == before.len() + 1, "a relay was not asked once");
         assert!(now.last().is_some_and(|last| !before.contains(last)));
     }
+}
+
+/// One change more than `before` was offered: to both relays or, when MDK
+/// gave the second send up once the first relay had taken it, to one.
+fn one_more_was_offered(device: &Device, before: &[Vec<EventId>; 2]) {
+    let mut made = device.changes().concat();
+    made.retain(|id| !before.concat().contains(id));
+    made.sort_unstable();
+    made.dedup();
+    assert!(made.len() == 1, "not one change was made");
 }
 
 /// Each relay was offered exactly one more change than `before`: the last one
@@ -1764,8 +1806,9 @@ async fn a_refused_removal_is_paced_in_background_bursts() {
     a_refused_removal_is_paced(Driven::Bursts, 180).await;
 }
 
-/// No receive waits for a removal the wait would not let out: reading on, it
-/// keeps pace with what arrives. Once the wait has ended, one does.
+/// No receive waits for a removal the wait would not let out, and none wakes
+/// the session for it: reading on, it keeps pace with what arrives. Once the
+/// wait has ended, a drive could make it.
 #[tokio::test]
 async fn a_receive_waits_for_no_removal_the_wait_holds_back() {
     let device = Device::new(true).await;
@@ -1776,14 +1819,20 @@ async fn a_receive_waits_for_no_removal_the_wait_holds_back() {
         device.changes().iter().all(|offered| offered.len() == 1),
         "premise: refused"
     );
-    for (wait, comes_back) in [(3, false), (60, true)] {
+    device.processor.set_background_burst(false);
+    for (wait, may_be_made) in [(0, false), (3, false), (60, true)] {
         device.time.pass(Duration::from_secs(wait));
-        let host = &device.me.host;
-        let mut rx = host.receive(DriveMode::Full).await.expect("a hold");
-        let advanced = [device.group.clone()];
-        let (owing, _) = next_receive_retick(&mut rx, host, &advanced, vec![]);
-        drop(rx);
-        assert!(owing.is_empty() != comes_back, "after {wait} s more");
+        assert!(
+            device.a_drive_could_make_the_removal().await == may_be_made,
+            "after {wait} s more"
+        );
+        if !may_be_made {
+            device.processor.drive_due().await;
+            let parts = device.processor.for_test();
+            assert!(parts.drive_due_in().is_none(), "woken inside the wait");
+            device.takes_in_an_unread_event().await;
+            assert!(!parts.drive_was_requested(), "asked for inside the wait");
+        }
     }
 }
 
@@ -2384,5 +2433,630 @@ async fn what_the_apps_own_calls_leave_owed_wakes_the_session() {
 
         device.drives().await;
         assert!(parts.drive_due_in().is_some(), "nothing wakes the session");
+    }
+}
+
+/// The least the session waits before a drive it wakes for itself.
+const FLOOR: Duration = Duration::from_secs(5);
+
+/// A member's leave taken in front of the user holds no receive back, and is
+/// committed by the session's own timed drive: one commit, and the circle's
+/// locations are shared again.
+#[tokio::test]
+async fn a_departure_taken_in_front_is_committed_by_the_sessions_own_timed_drive() {
+    let device = in_front_with_nothing_due(true).await;
+    let before = device.changes();
+    let parts = device.processor.for_test();
+
+    device.takes_in_the_leave_of(&device.leaver).await;
+    let left = device.removal_falls_due_in().await.expect("premise");
+    device.drives_within(Duration::ZERO, 1).await;
+    assert!(
+        parts.drive_due_in() == Some(FLOOR + left),
+        "the session does not wake itself for the removal"
+    );
+    assert!(device.changes() == before, "made before its time");
+    assert!(
+        device.processor.convergence_reticks() == 0,
+        "the receive waited for the removal"
+    );
+
+    device.drives_within(FLOOR + left, 2).await;
+    one_more_was_offered(&device, &before);
+    assert!(!device.still_lists_the_leaver().await);
+    assert_eq!(device.locate(DriveMode::Full).await, SendHeld::Nothing);
+}
+
+/// A leave taken in while the session's timer is armed for an invitation's
+/// copy, due long after, is committed as soon as with the timer free.
+#[tokio::test]
+async fn a_departure_waits_for_no_copy_the_session_wakes_for_later() {
+    let inboxes = Inboxes::new();
+    let device = has_invited(&inboxes, true).await;
+    device.drives_within(Duration::ZERO, 2).await;
+    let before = device.changes();
+    let parts = device.processor.for_test();
+    assert!(
+        parts.drive_due_in() >= Some(Duration::from_mins(1)),
+        "premise: armed for the copy"
+    );
+
+    device.takes_in_the_leave_of(&device.leaver).await;
+    let left = device.removal_falls_due_in().await.expect("premise");
+    assert!(
+        parts.drive_was_requested(),
+        "the removal waits for the copy's instant"
+    );
+    device.processor.drive_due().await;
+    assert!(
+        parts.drive_due_in() == Some(FLOOR + left),
+        "armed for later"
+    );
+
+    device.drives_within(FLOOR + left, 2).await;
+    one_more_was_offered(&device, &before);
+    assert!(!device.still_lists_the_leaver().await);
+}
+
+/// A clock that moves on each time the session reads it.
+struct Ticking(Arc<Time>);
+
+impl FanoutClock for Ticking {
+    fn now_ms(&self) -> u64 {
+        self.0.pass(Duration::from_millis(5));
+        WallClock::now_ms(&*self.0)
+    }
+}
+
+/// Once a drive has armed the session for a removal, no event taken in before
+/// it is due asks for another, however long that drive took to end.
+#[tokio::test]
+async fn a_session_armed_for_a_departure_is_asked_for_no_other_drive() {
+    let device = in_front_with_nothing_due(true).await;
+    let driver = LiveDriver {
+        clock: Arc::new(Ticking(device.time.clone())),
+    };
+    let manager = Arc::clone(&device.manager);
+    let processor = EngineProcessor::with_driver(manager, EventBus::new(), driver);
+    processor.set_background_burst(false);
+    let parts = processor.for_test();
+    let leave = device.the_leave_of(&device.leaver).await;
+    let _ = processor.process_group_event(&leave, &CIRCLE).await;
+    assert!(parts.drive_was_requested(), "premise: asked once");
+    processor.drive_due().await;
+
+    for _ in 0..2 {
+        let event = device.an_unread_event();
+        let _ = processor.process_group_event(&event, &CIRCLE).await;
+        assert!(
+            device.removal_falls_due_in().await > Some(Duration::ZERO),
+            "premise: not yet due"
+        );
+        assert!(!parts.drive_was_requested(), "it is asked again");
+    }
+}
+
+/// A receive in front advances a circle once over a removal that is not yet
+/// due, whether the circle may make it then or waits after a refusal.
+#[tokio::test]
+async fn a_receive_in_front_advances_once_over_a_removal_not_yet_due() {
+    let device = in_front_with_nothing_due(true).await;
+    device.takes_in_the_leave_of(&device.leaver).await;
+    assert!(
+        device.removal_falls_due_in().await > Some(Duration::ZERO),
+        "premise"
+    );
+    assert!(
+        device.processor.convergence_reticks() == 0,
+        "it was advanced again"
+    );
+    assert!(
+        device.processor.for_test().drive_was_requested(),
+        "nobody is asked to make the removal"
+    );
+
+    device.relays_answer(REFUSALS[0]);
+    device.time.pass(Duration::from_secs(3));
+    device.processor.drive_due().await;
+    assert!(
+        device.me.host.gate().commit_wait(&device.group).is_some()
+            && device.removal_falls_due_in().await > Some(Duration::ZERO),
+        "premise: refused, and scheduled again"
+    );
+    device.takes_in_an_unread_event().await;
+    assert!(
+        device.processor.convergence_reticks() == 0,
+        "it was advanced again inside the wait"
+    );
+}
+
+/// A circle left with nothing but a removal not yet due is not advanced again
+/// by the receive that took the leave in; one with a change queued is.
+#[tokio::test]
+async fn a_receive_in_front_still_advances_a_circle_with_a_change_queued() {
+    let device = Device::new(true).await;
+    device.owes_an_eviction().await;
+    device.relays_answer(REFUSALS[0]);
+    device.processor.set_background_burst(false);
+    device.processor.drive_due().await;
+    assert!(
+        device.removal_falls_due_in().await > Some(Duration::ZERO),
+        "premise: refused, and scheduled again"
+    );
+    let host = &device.me.host;
+    let comes_back = || async {
+        let mut rx = host.receive(DriveMode::Full).await.expect("a hold");
+        let named = vec![device.group.clone()];
+        let (owing, _) = next_receive_retick(&mut rx, host, &[], named);
+        owing.contains(&device.group)
+    };
+    assert!(!comes_back().await, "it would be advanced for nothing");
+
+    // Due again, it is the advance's first choice, held back by the wait.
+    device.time.pass(Duration::from_secs(3));
+    let mut drive = host.drive().await.expect("a hold");
+    let asked = drive
+        .send_host_change(SendIntent::SelfUpdate {
+            group_id: device.group.clone(),
+        })
+        .await;
+    drop(drive);
+    assert!(matches!(asked, Ok(Ok(_))), "premise: asked");
+    assert!(device.holds_a_queued_change().await, "premise: queued");
+    assert!(
+        device.removal_falls_due_in().await > Some(Duration::ZERO),
+        "premise: still not due"
+    );
+    assert!(comes_back().await, "the queued change is left waiting");
+}
+
+/// The leaves of two members are made one commit, whether one stored replay
+/// brought both or the second came once the session had armed itself for the
+/// first: then it asks for a drive of its own only where MDK draws it due
+/// before the first.
+#[tokio::test]
+async fn two_departures_are_committed_together() {
+    for together in [true, false] {
+        let device = Device::whose_leavers_come_first(3).await;
+        device.relays_answer(Answer::Takes);
+        let driver = LiveDriver {
+            clock: device.time.clone(),
+        };
+        let bus = EventBus::new();
+        let manager = Arc::clone(&device.manager);
+        let processor = Arc::new(EngineProcessor::with_driver(manager, bus, driver));
+        processor.set_background_burst(false);
+        let parts = processor.for_test();
+        let mut leaves = Vec::new();
+        for member in [&device.leaver, &device.more[0]] {
+            leaves.push(device.the_leave_of(member).await);
+        }
+        let last = leaves.pop().expect("two leaves");
+        let req = SubscriptionId::new("a req");
+        let first = leaves.pop().expect("two leaves");
+        let mut stored = processor.stored.lock().await;
+        stored.hold(&req, CIRCLE.to_vec(), first, None);
+        if together {
+            stored.hold(&req, CIRCLE.to_vec(), last.clone(), None);
+        }
+        drop(stored);
+        flush_stored(&processor, None).await;
+        assert!(parts.drive_was_requested(), "nobody is asked to make it");
+        processor.drive_due().await;
+        if !together {
+            let armed = parts.drive_due_in().expect("the session wakes itself");
+            let _ = processor.process_group_event(&last, &CIRCLE).await;
+            let left = device.removal_falls_due_in().await.expect("premise");
+            let asked = parts.drive_was_requested();
+            assert!(asked == (FLOOR + left < armed), "asked for nothing");
+            if asked {
+                processor.drive_due().await;
+            }
+        }
+
+        let wait = parts.drive_due_in().expect("the session wakes itself");
+        device.time.pass(wait);
+        processor.drive_due().await;
+
+        one_more_was_offered(&device, &[vec![], vec![]]);
+        let host = &device.me.host;
+        let rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let members = rx.members(&device.group).expect("the members");
+        drop(rx);
+        for gone in [&device.leaver, &device.more[0]] {
+            assert!(
+                members.iter().all(|member| member.id != gone.id()),
+                "a member who left is still listed"
+            );
+        }
+    }
+}
+
+/// Two members in front wake as far apart as MDK draws their delays, so they
+/// do not both commit the removal by rule.
+#[tokio::test]
+async fn members_in_front_wake_for_a_departure_as_far_apart_as_mdk_draws_them() {
+    let device = in_front_with_nothing_due(true).await;
+    let manager = Arc::new(CircleManager::over_host_for_test(
+        Arc::clone(&device.peer.host),
+        &device.peer.keys,
+    ));
+    let driver = LiveDriver {
+        clock: device.time.clone(),
+    };
+    let peers = EngineProcessor::with_driver(manager, EventBus::new(), driver);
+    peers.set_background_burst(false);
+    let leave = device.the_leave_of(&device.leaver).await;
+
+    let mut wakes = Vec::new();
+    for (party, processor) in [(&device.me, &device.processor), (&device.peer, &peers)] {
+        let _ = processor.process_group_event(&leave, &CIRCLE).await;
+        processor.drive_due().await;
+        let due = removal_falls_due_in(party, &device.group).await;
+        wakes.push((
+            due.expect("premise"),
+            processor.for_test().drive_due_in().expect("it is armed"),
+        ));
+    }
+    assert!(
+        wakes[0].0.abs_diff(wakes[1].0) == wakes[0].1.abs_diff(wakes[1].1),
+        "the spread MDK draws is lost"
+    );
+}
+
+/// A leave taken in by a session only started, or in a background burst,
+/// wakes the session for nothing: neither may begin a commit by itself.
+#[tokio::test]
+async fn a_departure_taken_in_out_of_front_wakes_nothing() {
+    for burst in [false, true] {
+        let device = in_front_with_nothing_due(true).await;
+        let before = device.changes();
+        let parts = device.processor.for_test();
+        device.processor.leave_foreground();
+        if burst {
+            device.processor.set_background_burst(true);
+        } else {
+            device.processor.note_launched();
+        }
+        device.takes_in_the_leave_of(&device.leaver).await;
+        assert!(!parts.drive_was_requested(), "a drive is asked for");
+        device.processor.drive_due().await;
+        assert!(parts.drive_due_in().is_none(), "the session is armed");
+        device.time.pass(Duration::from_mins(1));
+        device.takes_in_an_unread_event().await;
+        device.drives().await;
+        assert!(device.changes() == before, "the removal was sent");
+        assert!(device.still_lists_the_leaver().await, "premise");
+    }
+}
+
+/// A pause drops the instant the session armed for a removal, and a sleep
+/// already under way to it: nothing wakes, and no relay is offered a commit.
+#[tokio::test]
+async fn a_pause_drops_the_wake_armed_for_a_departure() {
+    let device = in_front_with_nothing_due(true).await;
+    let before = device.changes();
+    let parts = device.processor.for_test();
+    for paused in [true, false] {
+        if paused {
+            device.takes_in_the_leave_of(&device.leaver).await;
+        } else {
+            device.processor.set_background_burst(false);
+        }
+        device.processor.drive_due().await;
+        let wait = parts.drive_due_in().expect("premise: armed");
+
+        tokio::time::pause();
+        let mut sleep = Box::pin(device.processor.drive_due_again());
+        assert!(
+            futures::poll!(sleep.as_mut()).is_pending(),
+            "premise: asleep"
+        );
+        if paused {
+            device.processor.leave_foreground();
+            assert!(parts.drive_due_in().is_none(), "the instant is kept");
+        }
+        tokio::time::advance(wait + Duration::from_secs(1)).await;
+        assert!(
+            futures::poll!(sleep.as_mut()).is_pending() == paused,
+            "it wakes only while the session is in front"
+        );
+        drop(sleep);
+        tokio::time::resume();
+        if paused {
+            device.drives_within(Duration::from_hours(1), 1).await;
+            assert!(device.changes() == before, "a paused session sent it");
+        }
+    }
+}
+
+/// A drive the pause finds under way arms nothing behind it.
+#[tokio::test]
+async fn a_drive_a_pause_overtakes_leaves_nothing_armed() {
+    for paused in [true, false] {
+        let device = in_front_with_nothing_due(true).await;
+        device.owes_an_eviction().await;
+        let (answer, held) = tokio::sync::watch::channel(false);
+        for relay in &device.relays {
+            let held = held.clone();
+            relay
+                .relay
+                .on_publish(move |_| Verdict::HoldThen(held.clone(), Box::new(Verdict::HangUp)));
+        }
+        let offers = || device.relays.iter().map(|relay| relay.relay.offers());
+        let before: usize = offers().sum();
+        let overtakes = async {
+            while offers().sum::<usize>() == before {
+                tokio::task::yield_now().await;
+            }
+            if paused {
+                device.processor.leave_foreground();
+            }
+            answer.send_replace(true);
+        };
+        tokio::join!(device.processor.drive_due(), overtakes);
+        assert!(
+            device.processor.for_test().drive_due_in().is_none() == paused,
+            "armed behind the pause, or the premise fails"
+        );
+    }
+}
+
+/// A removal MDK can make but no relay may be sent — each has just demanded
+/// authentication — or that it cannot make, is tried once by the session's own
+/// timer for each thing that wakes the session from outside, and then wakes it
+/// for nothing.
+#[tokio::test]
+async fn a_removal_that_cannot_be_made_wakes_the_session_twice_and_no_more() {
+    let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+    for unstageable in [false, true] {
+        let device = in_front_with_nothing_due(true).await;
+        let relays = [&device.relays[0].relay, &device.relays[1].relay];
+        let other = found_at(&device.me, [0x5e; 32], &relays, vec![]).await;
+        if !unstageable {
+            device.relays_answer(REFUSALS[1]);
+            device.updates_itself(&other).await;
+        }
+        let parts = device.processor.for_test();
+        let _ = parts.drive_was_requested();
+        let offers = || device.relays.each_ref().map(|relay| relay.relay.offers());
+        let before = offers();
+
+        device.takes_in_the_leave_of(&device.leaver).await;
+        let seen = device.an_unread_event();
+        let _ = device.processor.process_group_event(&seen, &CIRCLE).await;
+        if unstageable {
+            // What MDK stores of a commit it makes fails.
+            set_new_stored_message_fault_for_test(&device.me.db_path(), &key, true)
+                .expect("the fault is set");
+        }
+        for outside in 0..2 {
+            if outside > 0 {
+                device.time.pass(Duration::from_secs(3));
+                if unstageable {
+                    device.processor.request_drive();
+                } else {
+                    device.takes_in_an_unread_event().await;
+                }
+            }
+            // Short of the first re-test of a relay that demanded it.
+            device.drives_within(Duration::from_secs(8), 2).await;
+            assert!(parts.drive_due_in().is_none(), "it wakes itself again");
+            assert!(
+                device.drives_within(Duration::from_hours(1), 0).await == 0,
+                "a drive is made for nothing"
+            );
+        }
+        if unstageable {
+            // A receive that advances the circle meanwhile tries it too.
+            let _ = device.processor.process_group_event(&seen, &CIRCLE).await;
+            assert!(!parts.drive_was_requested(), "it asks for a try that fails");
+        }
+        assert!(offers() == before, "a relay was sent it");
+        assert!(
+            device.removal_falls_due_in().await.is_some(),
+            "premise: still to be made"
+        );
+    }
+}
+
+/// The wake for a removal waits while the circle would not make it: its
+/// routing collides, a send holds up what follows, a pass is open or parked,
+/// or input waits to be resolved. A copy owed to a second relay holds up
+/// nothing, and once this device leaves too there is none to make.
+#[tokio::test]
+async fn no_wake_is_armed_for_a_removal_the_circle_would_not_make() {
+    let device = in_front_with_nothing_due(false).await;
+    device.takes_in_the_leave_of(&device.leaver).await;
+    assert!(device.a_drive_could_make_the_removal().await, "premise");
+    let group = &device.group;
+    let store = device.me.host.store();
+
+    let notes = device.me.host.notes();
+    notes.note(group, ChangeNote::RoutingCollision);
+    assert!(!device.a_drive_could_make_the_removal().await, "collided");
+    notes.clear(group, ChangeNote::RoutingCollision);
+    assert!(device.a_drive_could_make_the_removal().await);
+
+    let mut sent = a_sent_row(&device);
+    store.put_outbound_fanout(&sent).expect("stored");
+    assert!(
+        !device.a_drive_could_make_the_removal().await,
+        "a send no relay has taken holds it up"
+    );
+    for step in [
+        OutboundFanout::mark_attempt_started,
+        OutboundFanout::mark_target_accepted,
+    ] {
+        assert!(matches!(step(&mut sent, 0), Ok(true)), "premise");
+        store.put_outbound_fanout(&sent).expect("stored");
+    }
+    assert!(
+        device.a_drive_could_make_the_removal().await,
+        "a second relay's copy holds it up"
+    );
+    store
+        .delete_outbound_fanout(&sent.request().message.id)
+        .expect("deleted");
+
+    let parked = ConvergencePassRetry {
+        failed_attempts: 9,
+        failed_step: ConvergencePassStep::Select,
+        next_attempt_monotonic_ms: 0,
+        next_attempt_wall_ms: 0,
+        parked_at_wall_ms: Some(1),
+    };
+    for (phase, retry, free) in [
+        (ConvergencePassPhase::Collecting, None, false),
+        (ConvergencePassPhase::Frozen, Some(parked), false),
+        (ConvergencePassPhase::Completed, None, true),
+    ] {
+        let pass = a_pass(group, phase, retry);
+        store.put_convergence_pass(&pass).expect("stored");
+        assert!(
+            device.a_drive_could_make_the_removal().await == free,
+            "a pass of another phase holds it up, or this one does not"
+        );
+    }
+
+    let peers = ScriptedRelay::start();
+    route(&device.peer, group, &[&peers]);
+    let commit = a_peer_commit(&device.peer, &peers, group).await;
+    takes_in(&device.me, group, &[commit]).await;
+    store
+        .put_convergence_pass(&a_pass(group, ConvergencePassPhase::Completed, None))
+        .expect("stored");
+    assert!(
+        device.removal_falls_due_in().await.is_some(),
+        "premise: still scheduled"
+    );
+    assert!(
+        !device.a_drive_could_make_the_removal().await,
+        "unresolved input holds it up"
+    );
+}
+
+/// This device's own leave ends the removals it owed: others make them.
+#[tokio::test]
+async fn a_device_that_leaves_too_wakes_for_no_removal() {
+    let device = in_front_with_nothing_due(false).await;
+    device.takes_in_the_leave_of(&device.leaver).await;
+    assert!(device.a_drive_could_make_the_removal().await, "premise");
+    assert!(device.leaves().await == LeaveStatus::Proposed, "premise");
+    assert!(!device.a_drive_could_make_the_removal().await);
+}
+
+/// A disband the user asked for is made by the next advance, ahead of the
+/// removal, which it ends.
+#[tokio::test]
+async fn a_disband_asked_for_wakes_for_no_removal() {
+    let device = in_front_with_nothing_due(true).await;
+    device.takes_in_the_leave_of(&device.leaver).await;
+    let asked = DisbandRequest {
+        group_id: device.group.clone(),
+        requested_at_ms: 1,
+        status: DisbandRequestStatus::Pending,
+        last_prepared_epoch: None,
+    };
+    let store = device.me.host.store();
+    store.put_disband_request(&asked).expect("stored");
+    let before = device.changes();
+
+    device.processor.drive_due().await;
+    one_more_was_offered(&device, &before);
+    assert!(!device.a_drive_could_make_the_removal().await);
+}
+
+/// The first drive of a session opened over a removal still to be made arms
+/// the session for it.
+#[tokio::test]
+async fn a_session_opened_over_a_departure_arms_itself_for_it() {
+    let device = Device::new(true).await;
+    device.takes_in_the_leave_of(&device.leaver).await;
+    let Device {
+        time,
+        me,
+        manager,
+        processor,
+        relays,
+        group,
+        ..
+    } = device;
+    drop((processor, manager));
+    let clocks = Clocks {
+        wall: time.clone(),
+        uptime: time.clone(),
+        convergence: Some(time.convergence.clone()),
+        ..Clocks::default()
+    };
+    let me = me.closed().opened_with(clocks);
+    route(&me, &group, &[&relays[0].relay, &relays[1].relay]);
+    let manager = Arc::new(CircleManager::over_host_for_test(
+        Arc::clone(&me.host),
+        &me.keys,
+    ));
+    let driver = LiveDriver {
+        clock: time.clone(),
+    };
+    let processor = EngineProcessor::with_driver(manager, EventBus::new(), driver);
+    processor.set_background_burst(false);
+    let left = removal_falls_due_in(&me, &group).await.expect("premise");
+    assert!(left > Duration::ZERO, "premise: not yet due");
+
+    processor.drive_due().await;
+
+    assert!(
+        processor.for_test().drive_due_in() == Some(FLOOR + left),
+        "the session does not wake itself for the removal"
+    );
+}
+
+/// How long until MDK has `party`'s removal of a member who left `group` due;
+/// `None` when it has none scheduled.
+async fn removal_falls_due_in(party: &Party, group: &GroupId) -> Option<Duration> {
+    let mut drive = party.host.drive().await.expect("a hold");
+    drive
+        .local(None, |rt| {
+            rt.scheduled_self_remove_auto_commit_delay_ms(group)
+        })
+        .expect("the schedule is read")
+        .map(Duration::from_millis)
+}
+
+/// A send of the circle's that is no commit, owed to both its relays.
+fn a_sent_row(device: &Device) -> OutboundFanout {
+    let commit = row_for(&device.group, [0x77; 32], 1);
+    let mut request = commit.request().clone();
+    let relays = [&device.relays[0].relay, &device.relays[1].relay];
+    let TransportPublishTarget::Group { endpoints: to, .. } = &mut request.target else {
+        panic!("a circle's send");
+    };
+    *to = endpoints(&relays);
+    OutboundFanout::stage(request, None, Some(device.group.clone()), 1)
+        .unwrap_or_else(|_| panic!("a record is staged"))
+}
+
+fn a_pass(
+    group: &GroupId,
+    phase: ConvergencePassPhase,
+    retry: Option<ConvergencePassRetry>,
+) -> DurableConvergencePass {
+    DurableConvergencePass {
+        group_id: group.clone(),
+        generation: 1,
+        phase,
+        base_epoch: EpochId(1),
+        clock_instance_id: 1,
+        opened_monotonic_ms: 0,
+        quiescence_deadline_monotonic_ms: 0,
+        absolute_deadline_monotonic_ms: 0,
+        opened_wall_ms: 0,
+        quiescence_deadline_wall_ms: 0,
+        absolute_deadline_wall_ms: 0,
+        members: Vec::new(),
+        frozen_at_wall_ms: None,
+        cutoff_cause: None,
+        fairness_slot_available: false,
+        retry,
     }
 }
