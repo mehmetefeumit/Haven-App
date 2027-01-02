@@ -271,12 +271,22 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
     // EOSE has already landed would sample the advanced value and make the
     // precondition trivially false. See the first test.
     let max_cold_seed_ms = (after_start - COLD_SEED_LOOKBACK_SECS) * 1000;
-    let anchored = anchored_above(&engine, &circle, max_cold_seed_ms).await;
+    let _ = anchored_above(&engine, &circle, max_cold_seed_ms).await;
+    // An hour below the clock, so that an advance to any reading of it shows,
+    // whatever second the wrap arrives in. This session's one advance is
+    // spent: nothing but a delivery is left to raise it.
+    let lowered = (now_secs() - 3600) * 1000;
+    assert!(
+        circle
+            .clamp_sync_cursor_down_to(STREAM_INBOX_1059, lowered)
+            .expect("the cursor is lowered"),
+        "premise: the anchored cursor stood above the lowered one"
+    );
     let live_secs = now_secs() + 86_400;
     assert!(
-        live_secs * 1000 > anchored,
-        "precondition: the live wrap must be dated strictly above the anchored \
-         cursor, or a per-event advance would be invisible here"
+        now_secs() * 1000 >= lowered + 1000 && live_secs * 1000 > lowered,
+        "precondition: the clock and the live wrap's date must both stand above \
+         the cursor, or a per-event advance to either would be invisible here"
     );
     let mut bus = engine.bus().subscribe();
     let live = routed_giftwrap_at(own, live_secs);
@@ -291,7 +301,7 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
 
     assert_eq!(
         inbox_cursor(&circle),
-        Some(anchored),
+        Some(lowered),
         "a delivered gift wrap must move the inbox cursor NOWHERE: its outer \
          created_at ({live_secs} s) is chosen by whoever wrapped it, and a wrap \
          that reaches this subscription costs one encryption to a published npub"
@@ -913,6 +923,11 @@ async fn a_wrap_backdated_forty_eight_hours_published_after_the_last_open_is_sti
     // Literal, not `INBOX_RESUBSCRIBE_LOOKBACK_SECS - 1`: an offset derived from
     // the constant slides with it and would still be delivered at any bound.
     let slow_clock = routed_giftwrap_at(own, anchored_secs - 176_399);
+    assert!(
+        slow_clock.created_at < accurate_clock.created_at,
+        "precondition: the slow-clock fixture must sit BELOW the accurate one, \
+         inside the hour of margin a slow clock is allowed"
+    );
     let sent_again = routed_giftwrap_at(own, anchored_secs - 95 * 3600);
 
     let mut bus = engine.bus().subscribe();
