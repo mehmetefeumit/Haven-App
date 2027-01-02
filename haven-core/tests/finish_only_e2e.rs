@@ -658,9 +658,9 @@ async fn a_move_awaiting() -> (
 /// circle's row follows. Nothing is then sealed for the circle away from the
 /// foreground, where this device may not yet listen at its new relays: the
 /// hold is said typed, is not acknowledged away by a shown notice, outlives
-/// a restart, and no drive away from the foreground ends it — one permitted
-/// to send included, and one in front whose turn is never reached. The app
-/// coming back ends it, and the next location goes to the new relay alone.
+/// a restart, and is ended neither by a drive that may not send nor by one
+/// whose permission ended as it waited. The app coming back ends it, and the
+/// next location goes to the new relay alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_of_relays_already_applied_is_finished_and_the_circles_row_follows() {
     let (admin, _others, group, [old, new], latch) = a_move_awaiting().await;
@@ -719,6 +719,42 @@ async fn a_change_of_relays_already_applied_is_finished_and_the_circles_row_foll
 
     comes_back(&admin, MINUTE_MS).await;
     assert!(!waits(&admin), "the app came back and the hold stands");
+    assert_eq!(held_away(&admin, &group).await, None);
+    assert!(
+        new.taken().len() == 1 && old.taken().is_empty(),
+        "the location did not go to the new relay alone"
+    );
+}
+
+/// The app need not come back for it: a background drive the user permitted,
+/// with room in its window, is a full drive and ends that hold, and the next
+/// location goes to the new relay alone. One with no room does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permitted_background_drive_with_room_ends_the_hold_of_a_moved_circle() {
+    let (admin, _others, group, [old, new], latch) = a_move_awaiting().await;
+    passes(&admin, MINUTE_MS);
+    for may in MAY_NOT {
+        let _ = wakes(&admin, sends(may)).await;
+        assert_eq!(
+            held_away(&admin, &group).await,
+            Some(SendHeld::AwaitsForeground),
+            "{may:?}: a drive that may begin no change ended the hold"
+        );
+    }
+    assert!(
+        old.taken().len() == 1 && new.taken().is_empty(),
+        "premise: the commit was sent again, and no location was sent"
+    );
+
+    let resumed = wakes(&admin, permitted(&latch)).await;
+    assert!(
+        !resumed.errored && !resumed.cut_short,
+        "premise: the permission stood throughout"
+    );
+    assert!(
+        !told(&admin, &group).contains(&ChangeNote::AwaitsForeground),
+        "a permitted background drive with room left the hold standing"
+    );
     assert_eq!(held_away(&admin, &group).await, None);
     assert!(
         new.taken().len() == 1 && old.taken().is_empty(),
