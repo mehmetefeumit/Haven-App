@@ -7,208 +7,312 @@
 //!
 //! Real MDK engines over `SQLCipher` stores and an in-process relay. Nothing
 //! in a ledger is written by a test: every owed id is one the engine itself
-//! refused, handed a real event.
+//! gave up. It keeps an event it cannot open for
+//! `MAX_DEFERRED_PEEL_ATTEMPTS` epochs of its circle, then deletes it and
+//! announces its id; so a commit that arrives more epochs early than that is
+//! given up before its turn comes, and only the ledger says it is missing.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
+mod catchup_world;
 mod helpers;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
-use haven_core::nostr::mls::types::{GroupId, SendIntent};
-use haven_core::nostr::mls::{
-    max_rewind_commits, HAND_BACK_SLICE, HAND_BACK_WHOLE, MAX_REFUSED_IDS_PER_GROUP,
+use catchup_world::{circle_of, resolve, took_in, Admits, OnlyLoopback, SeededRelay, AMPLE_SECS};
+use cgka_engine::message_processor::MAX_DEFERRED_PEEL_ATTEMPTS;
+use haven_core::nostr::mls::storage::{
+    set_new_stored_message_fault_naming_for_test, set_stored_message_write_fault_for_test,
 };
+use haven_core::nostr::mls::types::{GroupId, SendIntent};
+use haven_core::nostr::mls::{max_rewind_commits, MAX_REFUSED_IDS_PER_GROUP};
 use haven_core::relay::catchup::{
     run_refused_refetch, CATCHUP_MAX_EVENTS_PER_PAGE, REFETCH_REQS_PER_SWEEP,
 };
-use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use helpers::drive::{epoch, sealed_by, sealed_in_front_by};
-use helpers::stranded::{
-    answer, confirm_and_die, fill_the_deferral_store, held, parks, split, staged, unopenable,
-    unopenable_at, unopened_retryable,
+use haven_core::relay::RelayManager;
+use helpers::drive::{epoch, ngid, reads, sealed_by};
+use helpers::stranded::{fill_the_deferral_store, mls_db, state_of, unopenable_at};
+use helpers::{CircleFixture, CircleMember};
+use nostr::prelude::{
+    Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag, Timestamp,
 };
-use helpers::{setup_circle, CircleMember};
-use nostr::prelude::{Event, EventId};
-use nostr_memory::MemoryDatabase;
-use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
-use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RateLimit, RelayBuilder};
 
-/// Counts the REQs a relay is asked: those that name ids, and the rest.
-#[derive(Debug, Clone, Default)]
+/// Past the longest wait an id or a range can have earned.
+const A_DAY: Duration = Duration::from_hours(24);
+
+/// Counts the filters a relay is asked: those that name ids, and the rest.
+#[derive(Clone, Default)]
 struct Asked {
-    by_id: Arc<std::sync::atomic::AtomicUsize>,
-    other: Arc<std::sync::atomic::AtomicUsize>,
+    by_id: Arc<AtomicUsize>,
+    other: Arc<AtomicUsize>,
 }
 
 impl Asked {
     fn by_id(&self) -> usize {
-        self.by_id.load(std::sync::atomic::Ordering::SeqCst)
+        self.by_id.load(Ordering::SeqCst)
     }
 
     fn other(&self) -> usize {
-        self.other.load(std::sync::atomic::Ordering::SeqCst)
+        self.other.load(Ordering::SeqCst)
     }
 }
 
-impl QueryPolicy for Asked {
-    fn admit_query<'a>(
-        &'a self,
-        query: &'a nostr::prelude::Filter,
-        _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
-        Box::pin(async move {
-            let counter = if query.ids.is_some() {
-                &self.by_id
-            } else {
-                &self.other
-            };
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            PolicyResult::Accept
+/// An event addressed as `group`'s commits are, by a key of its own: what the
+/// envelopes nothing opens are made like, so none of them expires.
+fn like(member: &CircleMember, group: &GroupId) -> Event {
+    EventBuilder::new(Kind::MlsGroupMessage, "")
+        .tag(Tag::parse(["h", &hex::encode(ngid(member, group))]).expect("a tag"))
+        .finalize(&Keys::generate())
+        .expect("sign")
+}
+
+/// The commit `member` makes, as the circle's relay — which then holds
+/// nothing else — was sent it.
+async fn commits(member: &CircleMember, group: &GroupId, relay: &SeededRelay) -> Event {
+    relay.hold_only(&[]).await;
+    let before = epoch(member, group);
+    let mut drive = member.host().drive().await.expect("a hold");
+    let made = drive
+        .send_host_change(SendIntent::SelfUpdate {
+            group_id: group.clone(),
         })
-    }
-}
-
-async fn counting_relay() -> (LocalRelay, String, Asked) {
-    let _ = allow_ws_loopback_for_test();
-    let asked = Asked::default();
-    let relay = LocalRelay::new(
-        RelayBuilder::default()
-            .query_policy(asked.clone())
-            // A flood is published here faster than a relay's default allows.
-            .rate_limit(RateLimit {
-                max_reqs: 500,
-                notes_per_minute: u32::MAX,
-            })
-            .database(MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: None,
-            })),
+        .await;
+    drop(drive);
+    assert!(matches!(made, Ok(Ok(_))), "the member commits");
+    resolve(member, group).await;
+    let mut sent = relay.group_messages().await;
+    assert!(
+        sent.len() == 1 && epoch(member, group) == before + 1,
+        "premise: the relay took the one commit"
     );
-    relay.run().await.expect("an in-process relay");
-    let url = relay.url().await.to_string();
-    (relay, url, asked)
+    sent.remove(0)
 }
 
-/// `count` commits of `member`'s own, each confirmed, oldest first.
-async fn commits_by(member: &CircleMember, group: &GroupId, count: usize) -> Vec<Event> {
-    let mut commits = Vec::new();
-    for _ in 0..count {
-        let effects = member
-            .session()
-            .send(SendIntent::SelfUpdate {
-                group_id: group.clone(),
-            })
-            .await
-            .expect("the member commits");
-        let (commit, pending) = staged(&effects);
-        member
-            .session()
-            .confirm_published(pending)
-            .await
-            .expect("and its relays took the commit");
-        commits.push(commit);
-    }
-    commits
-}
-
-/// Stages a change of `admin`'s that leaves the circle's relays as they are
-/// — both members become admins — and returns it with its pending state.
-async fn stage_a_change(
-    admin: &CircleMember,
-    peer: &CircleMember,
-    group: &GroupId,
-) -> (Event, haven_core::nostr::mls::types::PendingStateRef) {
-    let effects = admin
-        .session()
-        .update_admin_policy(
-            group,
-            &[
-                admin.keys.public_key().to_bytes(),
-                peer.keys.public_key().to_bytes(),
-            ],
-        )
+/// Hands `member` `event` outside any plane, and has it do what follows.
+async fn takes(member: &CircleMember, group: &GroupId, event: &Event) {
+    let _ = member
+        .circle
+        .ingest_for_test(event)
         .await
-        .expect("the change is staged");
-    staged(&effects)
+        .expect("the ingest runs");
+    resolve(member, group).await;
 }
 
-/// Makes every call it takes for `member` to have been handed back all it
-/// holds stranded in `group`, and then serves the engine's deadlines.
-async fn hand_back_everything(member: &CircleMember, group: &GroupId, parked: usize) {
-    for _ in 0..=parked.div_ceil(HAND_BACK_WHOLE) {
-        if unopened_retryable(&held(member.session(), group).await) == 0 {
-            break;
-        }
-        let _ = member.session().advance_for_receive(group).await;
-    }
-    assert_eq!(
-        unopened_retryable(&held(member.session(), group).await),
-        0,
-        "premise: everything stranded was handed back",
-    );
+/// A device far behind its circle, whose engine gave up every event it was
+/// handed early.
+struct Behind {
+    device: CircleMember,
+    peer: CircleMember,
+    group: GroupId,
+    /// Holds nothing until the test seeds it.
+    relay: SeededRelay,
+    asked: Asked,
+    /// The commit the device needs next, which it was never handed.
+    next: Event,
+    /// The commits after it, oldest first, which the engine gave up.
+    given_up: Vec<Event>,
+    /// An outsider's events the engine gave up before those.
+    flood: Vec<Event>,
+    _loopback: OnlyLoopback,
 }
 
-/// Serves the deadlines the engine announces for `group` until `member`
-/// stands on an epoch `reached` accepts, or the engine owes nothing soon,
-/// and returns the epoch it then stands on. No relay is asked.
-///
-/// Not a count of advances: one advance works to a budget of wall time
-/// (MDK's `BACKGROUND_CONVERGENCE_BUDGET_MS`) and, with the deferral store
-/// full, spends it on rows nothing opens before it closes a pass — so how
-/// many a commit takes is the machine's, and a test that counted them would
-/// pass or fail by its load.
-async fn served_until(
-    member: &CircleMember,
-    group: &GroupId,
-    reached: impl Fn(u64) -> bool,
-) -> u64 {
-    let session = member.session();
-    let _ = session.advance_for_receive(group).await;
-    loop {
-        let at = epoch(member, group).await;
-        if reached(at) {
-            return at;
+impl Behind {
+    /// `ahead` commits past the one the device needs next, given up after
+    /// `flood` events of somebody outside the circle.
+    async fn by(ahead: usize, flood: usize) -> Self {
+        let asked = Asked::default();
+        let told = asked.clone();
+        let relay = SeededRelay::judging(move |query| {
+            let counter = if query.ids.is_some() {
+                &told.by_id
+            } else {
+                &told.other
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            Admits::Serve
+        })
+        .await;
+        // The device founded the circle: MDK announces nothing it gives up
+        // that may be older than the Welcome a copy came by.
+        let CircleFixture { members, group } = circle_of(
+            vec![CircleMember::new(), CircleMember::new()],
+            &[&relay.url],
+        )
+        .await;
+        let [device, peer] =
+            <[CircleMember; 2]>::try_from(members).unwrap_or_else(|_| panic!("two members"));
+
+        let near = usize::try_from(MAX_DEFERRED_PEEL_ATTEMPTS).expect("small");
+        let mut made = Vec::new();
+        for _ in 0..=near + ahead {
+            made.push(commits(&peer, &group, &relay).await);
         }
-        let Some(after) = session.receive_retick_after(group).await else {
-            return at;
+        relay.hold_only(&[]).await;
+        // A second below every commit: more than a page of it in a commit's
+        // own second is another test's.
+        let below = Timestamp::from(made[0].created_at.as_secs() - 1);
+        let given_up = made.split_off(near + 1);
+        let next = made.remove(near);
+
+        // What is owed as history is owed up to the instant the engine gave
+        // it up: a minute on, so all a test dates now stands inside it.
+        device.clocks.advance(Duration::from_secs(60));
+        let like = like(&device, &group);
+        let flood: Vec<Event> = (0..flood)
+            .map(|index| unopenable_at(&like, u32::try_from(index).expect("small"), below))
+            .collect();
+        for event in flood.iter().chain(given_up.iter().rev()) {
+            let _ = device
+                .circle
+                .ingest_for_test(event)
+                .await
+                .expect("the ingest runs");
+        }
+        let start = epoch(&device, &group);
+        for commit in &made {
+            takes(&device, &group, commit).await;
+        }
+        assert_eq!(
+            epoch(&device, &group),
+            start + u64::from(MAX_DEFERRED_PEEL_ATTEMPTS),
+            "premise: every commit before the next is applied"
+        );
+        let behind = Self {
+            device,
+            peer,
+            group,
+            relay,
+            asked,
+            next,
+            given_up,
+            flood,
+            _loopback: OnlyLoopback,
         };
-        tokio::time::sleep(after).await;
-        let _ = session.advance_for_receive(group).await;
+        let owes = behind.owes();
+        let given_up = || behind.flood.iter().chain(&behind.given_up);
+        assert!(
+            given_up().all(|event| state_of(&behind.device, event).is_none())
+                && owes.len() == given_up().count().min(MAX_REFUSED_IDS_PER_GROUP),
+            "premise: the engine gave up every event it was handed early, and announced each"
+        );
+        behind
     }
-}
 
-/// Sets `member`'s clock `days` days past the real one.
-fn a_day_later(member: &CircleMember, days: usize) {
-    let now = u64::try_from(haven_core::util::unix_now_millis()).expect("after 1970");
-    member
-        .session()
-        .set_legacy_clock_for_test(now + u64::try_from(days).expect("small") * 24 * 3_600 * 1_000);
-}
+    /// As [`Self::by`], with the ledger full of an outsider's ids: what the
+    /// engine gave up after them is owed as part of the circle's history
+    /// alone.
+    async fn past_the_cap(ahead: usize) -> Self {
+        let behind = Self::by(ahead, MAX_REFUSED_IDS_PER_GROUP + 1).await;
+        let owes = behind.owes();
+        assert!(
+            behind
+                .given_up
+                .iter()
+                .all(|commit| !owes.contains(&commit.id))
+                && behind.owes_its_history(),
+            "premise: the ledger is full, and what came after is owed only as part of the \
+             circle's history",
+        );
+        behind
+    }
 
-/// The ids `member` owes a refetch of in `group` that are due now.
-fn owed(member: &CircleMember, group: &GroupId) -> Vec<EventId> {
-    member.session().refused_redeliveries(group, usize::MAX)
-}
+    /// Leaves the device's engine no room for the smallest envelope more.
+    async fn leave_no_room(&self) {
+        let like = like(&self.device, &self.group);
+        fill_the_deferral_store(&self.device, &self.group, &like).await;
+        // What is left is less than one large envelope: each halving takes at
+        // least half of it.
+        let mut bytes = 512 * 1024;
+        while bytes >= 64 {
+            let envelope = EventBuilder::new(
+                like.kind,
+                base64::engine::general_purpose::STANDARD.encode(vec![0x5a_u8; bytes]),
+            )
+            .tags(like.tags.iter().cloned())
+            .finalize(&Keys::generate())
+            .expect("sign");
+            takes(&self.device, &self.group, &envelope).await;
+            bytes /= 2;
+        }
+        let commit = self.given_up.last().expect("a commit of a later epoch");
+        takes(&self.device, &self.group, commit).await;
+        assert!(
+            state_of(&self.device, commit).is_none(),
+            "premise: the engine has no room for a commit it cannot open yet"
+        );
+    }
 
-/// Every id `member` owes a refetch of in `group`, whatever wait it is
-/// serving: read with its clock `days` days on, which is past the longest
-/// wait an id asked for before then can have earned.
-fn on_record(member: &CircleMember, group: &GroupId, days: usize) -> Vec<EventId> {
-    a_day_later(member, days);
-    owed(member, group)
+    fn at(&self) -> u64 {
+        epoch(&self.device, &self.group)
+    }
+
+    fn tip(&self) -> u64 {
+        epoch(&self.peer, &self.group)
+    }
+
+    /// Every id the device owes a refetch of, whatever wait it is serving.
+    fn owes(&self) -> std::collections::HashSet<EventId> {
+        self.device
+            .circle
+            .receive_state()
+            .refused_owes(&self.group)
+            .into_iter()
+            .collect()
+    }
+
+    fn owes_its_history(&self) -> bool {
+        self.device
+            .circle
+            .receive_state()
+            .refused_range(&self.group)
+            .is_some()
+    }
+
+    /// The refetch the live plane asks the app for, and what it leaves the
+    /// engine to do.
+    async fn refetches(&self) {
+        let _ = run_refused_refetch(&self.device.circle, &RelayManager::new(), AMPLE_SECS).await;
+        resolve(&self.device, &self.group).await;
+    }
+
+    /// The commit the device needs next arrives the ordinary way.
+    async fn next_arrives(&self) {
+        let before = self.at();
+        takes(&self.device, &self.group, &self.next).await;
+        assert_eq!(self.at(), before + 1, "premise: the next commit is applied");
+    }
+
+    /// Refetches a day apart until the device stands where its circle does:
+    /// each must bring it at least an epoch nearer.
+    async fn refetched_to_the_tip(&self, within: usize) {
+        for _ in 0..within {
+            let before = self.at();
+            if before == self.tip() {
+                break;
+            }
+            self.device.clocks.advance(A_DAY);
+            self.refetches().await;
+            assert!(
+                self.at() > before,
+                "a refetch brought the device no nearer its circle's epoch: what it needs is \
+                 owed by nothing",
+            );
+        }
+        assert_eq!(
+            self.at(),
+            self.tip(),
+            "the device did not reach its circle's epoch"
+        );
+    }
 }
 
 /// A device that is more commits behind its circle than the engine rewinds,
 /// with no room left for anything it cannot open, reaches the circle's
 /// epoch — and on the way no commit it still needs stops being owed.
 ///
-/// The commits arrive newest first while a commit of the device's own is
-/// pending, and are stranded behind it by a kill. Handed back, every one but
-/// the oldest is from an epoch the device has not reached: the engine can
-/// only keep such an event to open later, has no room to, and refuses it.
-/// From then on each is on record only as an id owed its refetch — FIRST
+/// Each commit it needs arrived more epochs early than the engine keeps an
+/// event for, so it is on record only as an id owed its refetch — FIRST
 /// refused at the epoch the device stood on then. An id that ended once its
 /// circle had moved some number of epochs past that would be exactly the
 /// commit the device needs next, deleted as it reaches it: it would stop
@@ -216,96 +320,68 @@ fn on_record(member: &CircleMember, group: &GroupId, days: usize) -> Vec<EventId
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_far_behind_with_no_room_reaches_its_circles_epoch_and_no_owed_commit_ends_on_the_way(
 ) {
-    let behind = usize::try_from(max_rewind_commits()).expect("a small number") + 2;
-    let (_relay, url, asked) = counting_relay().await;
-    let relays = RelayManager::new();
-    let fx = setup_circle(2, &[&url]).await;
-    let (admin, others, group) = split(fx);
-    let peer = &others[0];
-    fill_the_deferral_store(&admin, &group, &sealed_by(peer, &group, 0.5).await).await;
-    let source = epoch(&admin, &group).await;
-    let (mine, pending) = stage_a_change(&admin, peer, &group).await;
-    peer.session()
-        .process_event_settled_for_test(&mine)
-        .await
-        .expect("the circle applies this device's commit");
-    let commits = commits_by(peer, &group, behind).await;
-    for commit in commits.iter().rev() {
-        assert!(
-            parks(admin.session(), commit).await,
-            "premise: parked unread"
-        );
-        relays
-            .publish_event(commit, std::slice::from_ref(&url))
-            .await
-            .expect("the relay holds the commit");
-    }
-    let admin = confirm_and_die(admin, pending, source + 1).await.reopen();
-    hand_back_everything(&admin, &group, behind).await;
-    let tip = epoch(peer, &group).await;
-    let needed = |at: u64| -> Vec<EventId> {
-        let applied = usize::try_from(at - (source + 1)).expect("small");
-        commits[applied..].iter().map(|commit| commit.id).collect()
-    };
-    let reached = served_until(&admin, &group, |at| at == source + 2).await;
-    // `assert!`, not `assert_eq!`: an id is never formatted (Security Rule 15).
+    let ahead = usize::try_from(max_rewind_commits()).expect("a small number") + 2;
+    let behind = Behind::by(ahead, 0).await;
+    behind.leave_no_room().await;
+    behind.relay.seed(&behind.given_up).await;
+    behind.next_arrives().await;
+    let first = behind.at();
+    let needed = |at: u64| &behind.given_up[usize::try_from(at - first).expect("small")..];
+    let owes = behind.owes();
     assert!(
-        reached == source + 2
-            && needed(reached).len() == behind - 1
-            && needed(reached)
-                .iter()
-                .all(|id| owed(&admin, &group).contains(id)),
-        "premise: the oldest commit was applied, and every later one — refused for want of \
-         room — is owed its refetch by id",
+        needed(first).len() == ahead && needed(first).iter().all(|c| owes.contains(&c.id)),
+        "premise: every commit the device still needs is owed its refetch by id",
     );
 
-    let mut at = reached;
-    for sweep in 1..=behind {
-        if at == tip {
+    for _ in 0..ahead {
+        let before = behind.at();
+        if before == behind.tip() {
             break;
         }
-        // A day on: whatever wait the last sweep earned an id is over.
-        a_day_later(&admin, sweep);
-        let before = asked.by_id();
-        let _ = run_refused_refetch(&admin.circle, &relays, 120).await;
-        let now = served_until(&admin, &group, |now| now > at).await;
+        // Whatever wait the last sweep earned an id is over.
+        behind.device.clocks.advance(A_DAY);
+        let asked = behind.asked.by_id();
+        behind.refetches().await;
         assert!(
-            now > at,
+            behind.at() > before,
             "a sweep that asked for the commits the device still needs brought it no nearer \
              its circle's epoch",
         );
         assert!(
-            asked.by_id() - before <= REFETCH_REQS_PER_SWEEP,
+            behind.asked.by_id() - asked <= REFETCH_REQS_PER_SWEEP,
             "a sweep asked a relay for refused ids more often than its share",
         );
-        at = now;
-        // On record, due or not: a commit the sweep asked for and the engine
-        // refused again may be serving the wait that earned.
-        let still = on_record(&admin, &group, sweep + 1);
-        // Or the engine's: an id is discharged once the engine holds its event.
-        assert!(
-            needed(at)
-                .iter()
-                .all(|id| still.contains(id) || admin.session().engine_processed(id)),
-            "a commit the device has not reached yet is neither owed its refetch nor held by \
-             the engine: it was ended by how far the circle had moved since it was first refused",
-        );
+        let owes = behind.owes();
+        for commit in needed(behind.at()) {
+            // Or the engine's: an id is discharged once the engine holds its
+            // event.
+            assert!(
+                owes.contains(&commit.id)
+                    || took_in(&behind.device, &behind.group, &commit.id).await,
+                "a commit the device has not reached yet is neither owed its refetch nor held \
+                 by the engine: it was ended by how far the circle had moved since it was \
+                 first refused",
+            );
+        }
     }
-    assert!(at == tip, "the device did not reach its circle's epoch");
+    assert_eq!(
+        behind.at(),
+        behind.tip(),
+        "the device did not reach its circle's epoch"
+    );
+
     // A commit the engine held when its refetch was answered, and applied
     // after, is discharged by the next sweep that asks for it.
-    a_day_later(&admin, behind + 1);
-    let _ = run_refused_refetch(&admin.circle, &relays, 120).await;
+    behind.device.clocks.advance(A_DAY);
+    behind.refetches().await;
+    let owes = behind.owes();
     assert!(
-        on_record(&admin, &group, behind + 2).is_empty(),
+        behind.given_up.iter().all(|c| !owes.contains(&c.id)),
         "a commit the device applied is still owed its refetch",
     );
-    let sealed = sealed_in_front_by(&admin, &group, 12.0).await;
+    let sealed = sealed_by(&behind.device, &behind.group, 12.0).await;
     assert!(
-        matches!(
-            answer(peer.session(), &sealed).await,
-            haven_core::nostr::mls::types::IngestOutcome::Processed
-        ),
+        reads(&behind.peer, &sealed).await,
         "the circle cannot read what the device seals once it has caught up",
     );
 }
@@ -313,14 +389,11 @@ async fn a_device_far_behind_with_no_room_reaches_its_circles_epoch_and_no_owed_
 /// Somebody outside the circle who has had more events refused than the
 /// ledger holds ids for cannot keep a member's commit from being fetched.
 ///
-/// The outsider needs the circle's routing tag and nothing else: enough
-/// events nothing opens to fill the engine's store of what it cannot open,
-/// then more than [`MAX_REFUSED_IDS_PER_GROUP`] while a commit of this
-/// device's is pending. Handed back, each is refused; the ledger fills with
-/// their ids, and the member's commit — from an epoch not reached, refused
-/// like them — is on record only as part of the range of history the circle
-/// owes. The relay goes on serving the outsider's events, so every request
-/// by id comes back with nothing the engine has room for.
+/// The outsider needs the circle's routing tag and nothing else. The ledger
+/// is full of their ids, and the member's commit is on record only as part
+/// of the range of history the circle owes. The relay goes on serving the
+/// outsider's events, so every request by id comes back with nothing the
+/// engine has room for.
 ///
 /// One sweep after the device reaches the epoch that commit leaves has
 /// fetched it: the range is asked for on its own account, whatever became
@@ -329,155 +402,33 @@ async fn a_device_far_behind_with_no_room_reaches_its_circles_epoch_and_no_owed_
 /// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outsiders_refused_flood_cannot_keep_a_members_commit_from_being_fetched() {
-    const FLOOD: usize = MAX_REFUSED_IDS_PER_GROUP + 6;
-    let (_relay, url, asked) = counting_relay().await;
-    let relays = RelayManager::new();
-    let fx = setup_circle(2, &[&url]).await;
-    let (admin, others, group) = split(fx);
-    let peer = &others[0];
-    let like = sealed_by(peer, &group, 0.5).await;
-    fill_the_deferral_store(&admin, &group, &like).await;
-    let source = epoch(&admin, &group).await;
-    let (mine, pending) = stage_a_change(&admin, peer, &group).await;
-    peer.session()
-        .process_event_settled_for_test(&mine)
-        .await
-        .expect("the circle applies this device's commit");
-    // A second below the commits that follow: more than a page of it in a
-    // commit's own second is the one-second pile-up no `until` reaches past
-    // (`a_pile_up_dated_in_one_second_…`), which a fast machine would mint
-    // here by chance.
-    let below = nostr::prelude::Timestamp::from(nostr::prelude::Timestamp::now().as_secs() - 1);
-    for index in 0..FLOOD {
-        let forged = unopenable_at(
-            &like,
-            1_000_000 + u32::try_from(index).expect("small"),
-            below,
-        );
-        assert!(
-            parks(admin.session(), &forged).await,
-            "premise: parked unread"
-        );
-        relays
-            .publish_event(&forged, std::slice::from_ref(&url))
-            .await
-            .expect("the relay holds the outsider's event");
-    }
-    let commits = commits_by(peer, &group, 2).await;
-    assert!(
-        parks(admin.session(), &commits[1]).await,
-        "premise: parked unread"
-    );
-    for commit in &commits {
-        relays
-            .publish_event(commit, std::slice::from_ref(&url))
-            .await
-            .expect("the relay holds the commit");
-    }
-    let admin = confirm_and_die(admin, pending, source + 1).await.reopen();
-    hand_back_everything(&admin, &group, FLOOD + 1).await;
-    assert!(
-        owed(&admin, &group).len() == MAX_REFUSED_IDS_PER_GROUP
-            && !owed(&admin, &group).contains(&commits[1].id)
-            && admin.session().refused_range(&group).is_some()
-            && epoch(&admin, &group).await == source + 1,
-        "premise: the ledger is full of the outsider's ids, and the member's commit is owed \
-         only as part of the circle's history",
-    );
+    let behind = Behind::past_the_cap(1).await;
+    behind.leave_no_room().await;
+    behind.relay.seed(&behind.flood).await;
+    behind.relay.seed(&behind.given_up).await;
+    behind.next_arrives().await;
 
-    // The commit before it arrives the ordinary way, and the epoch moves.
-    assert!(matches!(
-        answer(admin.session(), &commits[0]).await,
-        haven_core::nostr::mls::types::IngestOutcome::Processed
-            | haven_core::nostr::mls::types::IngestOutcome::Buffered { .. }
-    ));
-    assert_eq!(
-        served_until(&admin, &group, |at| at == source + 2).await,
-        source + 2,
-        "premise"
-    );
-
-    let (by_id, other) = (asked.by_id(), asked.other());
-    let _ = run_refused_refetch(&admin.circle, &relays, 300).await;
+    let (by_id, other) = (behind.asked.by_id(), behind.asked.other());
+    let _ = run_refused_refetch(&behind.device.circle, &RelayManager::new(), AMPLE_SECS).await;
     assert!(
-        asked.by_id() - by_id == REFETCH_REQS_PER_SWEEP && asked.other() > other,
+        behind.asked.by_id() - by_id == REFETCH_REQS_PER_SWEEP && behind.asked.other() > other,
         "the sweep after a new epoch did not ask for its whole share of ids and then for the \
          circle's history: an outsider's ids stood between the circle and its own commit",
     );
     // What that one sweep fetched is all the engine is given: it is served
     // its deadlines, and no relay is asked again.
-    let (by_id, other) = (asked.by_id(), asked.other());
-    let tip = epoch(peer, &group).await;
+    let (by_id, other) = (behind.asked.by_id(), behind.asked.other());
+    resolve(&behind.device, &behind.group).await;
     assert_eq!(
-        served_until(&admin, &group, |at| at == tip).await,
-        tip,
-        "a member's commit, refused for want of room and on record only as history, was not \
-         fetched by the first sweep after the epoch it follows was reached",
+        behind.at(),
+        behind.tip(),
+        "a member's commit, refused and on record only as history, was not fetched by the \
+         first sweep after the epoch it follows was reached",
     );
     assert!(
-        asked.by_id() == by_id && asked.other() == other,
+        behind.asked.by_id() == by_id && behind.asked.other() == other,
         "premise: serving the engine's deadlines asked a relay for nothing",
     );
-}
-
-/// A device with its engine's deferral store full, a commit of its own
-/// stranded behind `flood` events nobody can open and then `behind` — what
-/// the test parks after them — and a refused ledger the hand-back has
-/// filled: returns the device reopened, with nothing handed back yet.
-async fn a_full_ledger_stranded(
-    flood: usize,
-    relay: &str,
-    behind: impl AsyncFnOnce(&CircleMember, &CircleMember, &GroupId) -> Vec<Event>,
-) -> (CircleMember, CircleMember, GroupId, u64, Vec<Event>) {
-    let fx = setup_circle(2, &[relay]).await;
-    let (admin, mut others, group) = split(fx);
-    let peer = others.remove(0);
-    let like = sealed_by(&peer, &group, 0.5).await;
-    fill_the_deferral_store(&admin, &group, &like).await;
-    let source = epoch(&admin, &group).await;
-    let (mine, pending) = stage_a_change(&admin, &peer, &group).await;
-    peer.session()
-        .process_event_settled_for_test(&mine)
-        .await
-        .expect("the circle applies this device's commit");
-    for index in 0..flood {
-        let forged = unopenable(&like, 2_000_000 + u32::try_from(index).expect("small"));
-        assert!(
-            parks(admin.session(), &forged).await,
-            "premise: parked unread"
-        );
-    }
-    let commits = behind(&admin, &peer, &group).await;
-    let admin = confirm_and_die(admin, pending, source + 1).await.reopen();
-    (admin, peer, group, source, commits)
-}
-
-/// Sweeps until `admin` stands on `tip`, a day apart, serving the engine
-/// its deadlines after each: every sweep must bring it at least an epoch
-/// nearer.
-async fn swept_to(
-    admin: &CircleMember,
-    group: &GroupId,
-    relays: &RelayManager,
-    tip: u64,
-    sweeps: usize,
-) -> u64 {
-    let mut at = epoch(admin, group).await;
-    for sweep in 1..=sweeps {
-        if at == tip {
-            break;
-        }
-        a_day_later(admin, sweep);
-        let _ = run_refused_refetch(&admin.circle, relays, 300).await;
-        let now = served_until(admin, group, |now| now > at).await;
-        assert!(
-            now > at,
-            "a sweep brought the device no nearer its circle's epoch: what it needs is owed \
-             by nothing",
-        );
-        at = now;
-    }
-    at
 }
 
 /// A range pass ends only what the engine took (Security Rule 12).
@@ -492,155 +443,69 @@ async fn swept_to(
 /// epoch behind its circle for good and go on sealing there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_the_engine_refuses_again_inside_a_range_pass_stays_owed() {
-    let (_relay, url, asked) = counting_relay().await;
-    let relays = RelayManager::new();
-    let (admin, peer, group, source, commits) = a_full_ledger_stranded(
-        MAX_REFUSED_IDS_PER_GROUP,
-        &url,
-        async |admin, peer, group| {
-            let commits = commits_by(peer, group, 3).await;
-            for commit in &commits[1..] {
-                assert!(
-                    parks(admin.session(), commit).await,
-                    "premise: parked unread"
-                );
-                RelayManager::new()
-                    .publish_event(commit, std::slice::from_ref(&url))
-                    .await
-                    .expect("the relay holds the commit");
-            }
-            commits
-        },
-    )
-    .await;
-    hand_back_everything(&admin, &group, MAX_REFUSED_IDS_PER_GROUP + 2).await;
-    assert!(
-        owed(&admin, &group).len() == MAX_REFUSED_IDS_PER_GROUP
-            && commits[1..]
-                .iter()
-                .all(|commit| !owed(&admin, &group).contains(&commit.id))
-            && admin.session().refused_range(&group).is_some()
-            && epoch(&admin, &group).await == source + 1,
-        "premise: the ledger is full, and the peer's last two commits are owed only as part \
-         of the circle's history",
-    );
+    let behind = Behind::past_the_cap(2).await;
+    behind.leave_no_room().await;
+    behind.relay.seed(&behind.given_up).await;
 
     // One refetch before the commit they follow has arrived.
-    let other = asked.other();
-    let _ = run_refused_refetch(&admin.circle, &relays, 300).await;
+    let (at, other) = (behind.at(), behind.asked.other());
+    behind.refetches().await;
     assert!(
-        asked.other() > other && epoch(&admin, &group).await == source + 1,
-        "premise: the range was asked for, and the engine could open neither commit",
+        behind.asked.other() > other
+            && behind.at() == at
+            && behind
+                .given_up
+                .iter()
+                .all(|commit| state_of(&behind.device, commit).is_none()),
+        "premise: the range was asked for, and the engine could open and keep neither commit",
     );
     assert!(
-        admin.session().refused_range(&group).is_some(),
+        behind.owes_its_history(),
         "a range pass every relay answered in full ended the range, though the engine had \
          taken nothing of two commits it brought back: they are owed by nothing",
     );
 
     // The commit before them arrives the ordinary way; the range brings the
     // other two.
-    assert!(matches!(
-        answer(admin.session(), &commits[0]).await,
-        haven_core::nostr::mls::types::IngestOutcome::Processed
-            | haven_core::nostr::mls::types::IngestOutcome::Buffered { .. }
-    ));
-    assert_eq!(
-        served_until(&admin, &group, |at| at == source + 2).await,
-        source + 2,
-        "premise"
-    );
-    let tip = epoch(&peer, &group).await;
-    assert_eq!(
-        swept_to(&admin, &group, &relays, tip, 3).await,
-        tip,
-        "the device did not reach its circle's epoch",
-    );
+    behind.next_arrives().await;
+    behind.refetched_to_the_tip(2).await;
 }
 
-/// The same, when the engine was never asked: the circle still holds more
-/// stranded input than one call hands back, so the pass's first ingest is
-/// answered held by the hand-back and the event it carried goes nowhere.
+/// The same, when the engine was never asked: the ingest of what the pass
+/// brought back errs with nothing of it recorded, so the event it carried
+/// goes nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_range_pass_the_hand_back_held_ends_nothing() {
-    const LEFT: usize = HAND_BACK_WHOLE + 44;
-    let (_relay, url, _asked) = counting_relay().await;
-    let relays = RelayManager::new();
-    // Five calls' worth: the ledger's fill, the peer's commit, and what
-    // makes the fifth call's room up; then more than a call hands back.
-    let (admin, peer, group, source, commits) = a_full_ledger_stranded(
-        MAX_REFUSED_IDS_PER_GROUP,
-        &url,
-        async |admin, peer, group| {
-            let commits = commits_by(peer, group, 2).await;
-            assert!(
-                parks(admin.session(), &commits[1]).await,
-                "premise: parked unread"
-            );
-            RelayManager::new()
-                .publish_event(&commits[1], std::slice::from_ref(&url))
-                .await
-                .expect("the relay holds the commit");
-            let like = sealed_by(peer, group, 0.25).await;
-            for index in 0..HAND_BACK_WHOLE - 1 + LEFT {
-                let forged = unopenable(&like, 3_000_000 + u32::try_from(index).expect("small"));
-                assert!(
-                    parks(admin.session(), &forged).await,
-                    "premise: parked unread"
-                );
-            }
-            commits
-        },
-    )
-    .await;
-    for _ in 0..(MAX_REFUSED_IDS_PER_GROUP + HAND_BACK_WHOLE) / HAND_BACK_WHOLE {
-        let _ = admin.session().advance_for_receive(&group).await;
-    }
-    assert!(
-        unopened_retryable(&held(admin.session(), &group).await) == LEFT
-            && !owed(&admin, &group).contains(&commits[1].id)
-            && admin.session().refused_range(&group).is_some()
-            && epoch(&admin, &group).await == source + 1,
-        "premise: the peer's commit is owed only as part of the circle's history, and more \
-         than one call hands back is still stranded",
-    );
+async fn a_range_pass_whose_ingest_erred_ends_nothing() {
+    let behind = Behind::past_the_cap(1).await;
+    behind.relay.seed(&behind.given_up).await;
+    behind.next_arrives().await;
+    let commit = &behind.given_up[0];
+    let (db, key) = mls_db(behind.device.dir.path());
+    let fault = |armed| {
+        set_new_stored_message_fault_naming_for_test(&db, &key, commit.id.as_bytes(), armed)
+            .expect("the fault is set");
+    };
 
-    // The refetch makes no commit, so its call hands back a slice.
-    let _ = run_refused_refetch(&admin.circle, &relays, 300).await;
+    fault(true);
     assert!(
-        unopened_retryable(&held(admin.session(), &group).await) == LEFT - HAND_BACK_SLICE,
-        "premise: the pass's ingest was answered held by the hand-back",
+        behind.device.circle.ingest_for_test(commit).await.is_err(),
+        "premise: the engine errs on the commit"
+    );
+    let (at, other) = (behind.at(), behind.asked.other());
+    behind.refetches().await;
+    fault(false);
+    assert!(
+        behind.asked.other() > other
+            && behind.at() == at
+            && !took_in(&behind.device, &behind.group, &commit.id).await,
+        "premise: the range was asked for, and nothing of the commit was recorded",
     );
     assert!(
-        admin.session().refused_range(&group).is_some(),
-        "a range pass ended the range over a commit the engine was never asked about",
+        behind.owes_its_history(),
+        "a range pass ended the range over a commit the engine took nothing of",
     );
 
-    hand_back_everything(&admin, &group, LEFT).await;
-    assert!(matches!(
-        answer(admin.session(), &commits[0]).await,
-        haven_core::nostr::mls::types::IngestOutcome::Processed
-            | haven_core::nostr::mls::types::IngestOutcome::Buffered { .. }
-    ));
-    assert_eq!(
-        served_until(&admin, &group, |at| at == source + 2).await,
-        source + 2,
-        "premise"
-    );
-    let tip = epoch(&peer, &group).await;
-    assert_eq!(
-        swept_to(&admin, &group, &relays, tip, 2).await,
-        tip,
-        "the device did not reach its circle's epoch",
-    );
-}
-
-/// Sets `member`'s clock `secs` seconds past the real one.
-fn ahead_by(member: &CircleMember, secs: u64) {
-    let now = u64::try_from(haven_core::util::unix_now_millis()).expect("after 1970");
-    member
-        .session()
-        .set_legacy_clock_for_test(now + secs * 1_000);
+    behind.refetched_to_the_tip(1).await;
 }
 
 /// A second fuller than a relay's page cannot pin the walk of a circle's
@@ -654,117 +519,83 @@ fn ahead_by(member: &CircleMember, secs: u64) {
 /// epoch the member may have removed somebody from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pile_up_dated_in_one_second_cannot_keep_a_commit_below_it_from_being_fetched() {
-    const PILE: usize = CATCHUP_MAX_EVENTS_PER_PAGE + 1;
-    let (_relay, url, _asked) = counting_relay().await;
-    let relays = RelayManager::new();
-    let (admin, peer, group, source, commits) = a_full_ledger_stranded(
-        MAX_REFUSED_IDS_PER_GROUP,
-        &url,
-        async |admin, peer, group| {
-            let commits = commits_by(peer, group, 2).await;
-            assert!(
-                parks(admin.session(), &commits[1]).await,
-                "premise: parked unread"
-            );
-            let publisher = RelayManager::new();
-            publisher
-                .publish_event(&commits[1], std::slice::from_ref(&url))
-                .await
-                .expect("the relay holds the commit");
-            let above = nostr::prelude::Timestamp::from(commits[1].created_at.as_secs() + 1);
-            for index in 0..PILE {
-                let content = base64::engine::general_purpose::STANDARD.encode(
-                    u32::try_from(index)
-                        .expect("small")
-                        .to_be_bytes()
-                        .repeat(24),
-                );
-                let piled = nostr::prelude::EventBuilder::new(commits[1].kind, content)
-                    .tags(commits[1].tags.iter().cloned())
-                    .custom_created_at(above)
-                    .sign_with_keys(&nostr::prelude::Keys::generate())
-                    .expect("sign");
-                publisher
-                    .publish_event(&piled, std::slice::from_ref(&url))
-                    .await
-                    .expect("the relay holds the outsider's event");
-            }
-            commits
-        },
-    )
-    .await;
-    // The range's ceiling is the instant it is recorded: a minute on, so
-    // the pile-up stands inside the walk.
-    ahead_by(&admin, 60);
-    hand_back_everything(&admin, &group, MAX_REFUSED_IDS_PER_GROUP + 1).await;
+    let behind = Behind::past_the_cap(1).await;
+    let commit = &behind.given_up[0];
+    let above = Timestamp::from(commit.created_at.as_secs() + 1);
+    let like = like(&behind.device, &behind.group);
+    let pile: Vec<Event> = (0..=CATCHUP_MAX_EVENTS_PER_PAGE)
+        .map(|index| {
+            let index = 1_000_000 + u32::try_from(index).expect("small");
+            unopenable_at(&like, index, above)
+        })
+        .collect();
+    behind.relay.seed(&pile).await;
+    behind.relay.seed(std::slice::from_ref(commit)).await;
+    let ceiling = behind
+        .device
+        .circle
+        .receive_state()
+        .refused_range(&behind.group)
+        .expect("a range is owed")
+        .until_secs;
     assert!(
-        !owed(&admin, &group).contains(&commits[1].id)
-            && admin.session().refused_range(&group).is_some(),
-        "premise: the member's commit is owed only as part of the circle's history",
+        u64::try_from(ceiling).expect("a date") > above.as_secs(),
+        "premise: the pile-up stands inside the walk",
     );
-    assert!(matches!(
-        answer(admin.session(), &commits[0]).await,
-        haven_core::nostr::mls::types::IngestOutcome::Processed
-            | haven_core::nostr::mls::types::IngestOutcome::Buffered { .. }
-    ));
-    assert_eq!(
-        served_until(&admin, &group, |at| at == source + 2).await,
-        source + 2,
-        "premise"
-    );
+    behind.next_arrives().await;
 
-    for day in 1..=3 {
-        a_day_later(&admin, day);
-        let _ = run_refused_refetch(&admin.circle, &relays, 300).await;
+    for _ in 0..3 {
+        behind.device.clocks.advance(A_DAY);
+        behind.refetches().await;
     }
-    let tip = epoch(&peer, &group).await;
     assert_eq!(
-        served_until(&admin, &group, |at| at == tip).await,
-        tip,
+        behind.at(),
+        behind.tip(),
         "a page of events dated in one second above a member's commit kept the walk of the \
          circle's history from ever reaching it",
     );
 }
 
 /// An event the engine recorded and then erred on is the engine's: a range
-/// pass that brought it back is not owed again for it. A former member can
-/// mint one such message and date it anywhere; a walk that counted it as
-/// owed would re-walk the circle's whole history once a wait, for ever.
+/// pass that brought it back is not owed again for it. A member can mint one
+/// such message and date it anywhere; a walk that counted it as owed would
+/// re-walk the circle's whole history once a wait, for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_the_engine_recorded_and_then_erred_on_keeps_no_range_owed() {
-    let (_relay, url, _asked) = counting_relay().await;
-    let relays = RelayManager::new();
-    let (admin, _peer, group, source, fixes) = a_full_ledger_stranded(
-        MAX_REFUSED_IDS_PER_GROUP + 1,
-        &url,
-        async |_admin, peer, group| {
-            let fix = sealed_by(peer, group, 0.75).await;
-            RelayManager::new()
-                .publish_event(&fix, std::slice::from_ref(&url))
-                .await
-                .expect("the relay holds the fix");
-            vec![fix]
-        },
-    )
-    .await;
-    ahead_by(&admin, 60);
-    hand_back_everything(&admin, &group, MAX_REFUSED_IDS_PER_GROUP + 1).await;
-    assert!(
-        admin.session().refused_range(&group).is_some()
-            && epoch(&admin, &group).await == source + 1,
-        "premise: past the ledger's cap the circle's history is owed",
-    );
+    let behind = Behind::past_the_cap(0).await;
+    behind.next_arrives().await;
+    assert_eq!(behind.at(), behind.tip(), "premise: nobody is ahead");
+    // Sealed for the epoch both stand on, the inner message naming the one
+    // before: the engine records it, then judges it, and it is writing the
+    // judgement that fails.
+    let mint = async || {
+        let fix = sealed_by(&behind.peer, &behind.group, 0.75).await;
+        behind
+            .peer
+            .circle
+            .forge_future_epoch_for_test(&behind.group, &fix, behind.at() - 1)
+            .await
+            .expect("the member mints it")
+    };
+    let (handed, fetched) = (mint().await, mint().await);
+    behind.relay.hold_only(std::slice::from_ref(&fetched)).await;
+    let (db, key) = mls_db(behind.device.dir.path());
 
-    admin.session().fail_next_ingest_for_test();
-    let _ = run_refused_refetch(&admin.circle, &relays, 300).await;
+    let other = behind.asked.other();
+    set_stored_message_write_fault_for_test(&db, &key, true).expect("armed");
     assert!(
-        !admin.session().ingest_fault_armed_for_test()
-            && admin.session().engine_processed(&fixes[0].id),
-        "premise: the range pass brought the fix back, and the engine recorded it before its \
-         ingest erred",
+        behind.device.circle.ingest_for_test(&handed).await.is_err()
+            && took_in(&behind.device, &behind.group, &handed.id).await,
+        "premise: the engine records such a message, then errs on it"
     );
+    behind.refetches().await;
     assert!(
-        admin.session().refused_range(&group).is_none(),
+        behind.asked.other() > other && took_in(&behind.device, &behind.group, &fetched.id).await,
+        "premise: the range pass brought the message back, and the engine recorded it",
+    );
+    set_stored_message_write_fault_for_test(&db, &key, false).expect("disarmed");
+    assert!(
+        !behind.owes_its_history(),
         "a range pass every relay answered in full kept the range owed for an event the \
          engine had recorded",
     );
