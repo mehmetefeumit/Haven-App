@@ -1013,10 +1013,12 @@ about 38 s (79.75 s; release 20-21 ms, reopen 175-190 ms) — re-measured
 *Not ported to MDK v0.24.0 yet: this describes the arms as they were last
 run, and names haven-core as it then was.*
 
-The wake sweep (`run_catchup_all_circles`, the sweep every app wake runs)
-makes no commit since W9q: nothing in it can tell a background wake from the
-foreground, so it drives in the mode that only finishes. S05's
-`kill-sweep-eviction` grades that. The wake is modelled as the background
+A wake's sweep receives in holds that make no commit, and then one hold sends
+what its caller was permitted to: a wake not permitted to send makes no commit,
+and one that is may send a circle's change for the first time, never a location
+(`RelayManagerFfi::run_catchup_all_circles`, `BackgroundSendsFfi`). S05's
+`kill-sweep-eviction` grades the wake that is NOT permitted, which drives in the
+mode that only finishes; until the permission existed (W9q) every wake did. The wake is modelled as the background
 process it is: the committer's engine is stopped, every other remaining member
 is paused so no live plane takes the leave in, and one sweep takes the leave in
 under a silence on every plane that would swallow the `OK` of anything it sent.

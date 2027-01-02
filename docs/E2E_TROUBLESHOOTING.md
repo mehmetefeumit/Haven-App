@@ -666,8 +666,9 @@ the now-initialized (resident, thawed) process, and gate on the worker *starting
 **Symptom.** A leave scenario (admin handoff or non-admin) runs cleanly — the
 leave publishes, `[Leave] completed`, the leaver's own circle list empties — but
 a remaining peer never drops the leaver. The drain log repeats
-`groupUpdates=0 … publishedCommits=0` round after round until the 60s
-convergence budget expires. No error is raised anywhere.
+`groupUpdates=0` round after round until the 60s convergence budget expires
+(when this bit, the line also carried `publishedCommits=0`; today's has no such
+field, because Rust makes the commit). No error is raised anywhere.
 
 **Cause.** A bare `SelfRemove` is a PROPOSAL (RFC 9420 §12.1.2). It becomes a
 removal only when a remaining member publishes the commit their engine stages
@@ -683,11 +684,20 @@ deadlocked.
 
 **Fix / check.** Both APIs are retired; no Dart code publishes or confirms a
 commit. Every receive path — both production polls and the synthetic peer's
-drain (`driven_location.dart`'s `ingestDriven`) — ingests through
-`RelayManagerFfi::ingest_driven`: MDK's runtime makes the eviction the engine
-owes, records it, sends it to the circle's relays and applies it only on an
-acknowledgement, all in Rust. A plane that makes no commit (a background wake,
-for one) leaves the eviction due rather than discarding it.
+drain (`driven_location.dart`'s `ingestForTest`) — ingests through
+`RelayManagerFfi::ingest_driven`. In front of the user (`foreground: true`,
+which the synthetic peer always passes) MDK's runtime then makes the eviction
+the engine owes, records it, sends it to the circle's relays and applies it only
+on an acknowledgement, all in Rust. An ingest away from the front, and a
+background wake or burst whose caller was not permitted to send, makes no
+commit: it leaves the eviction due rather than discarding it. A wake or burst
+that was permitted to send may make it, as the foreground does; a wake never
+sends a location.
+
+So when a leave does not converge, first ask whether any remaining member ran a
+hold that may send. The lane's peers do on every drain, so there `groupUpdates=0`
+to the end is a fault; a backgrounded app that may not send is expected to keep
+the leaver until it is next in front or another member's commit arrives.
 
 Two guards keep this from recurring without an emulator lane:
 `haven/test/lints/receive_side_auto_commit_test.dart` (fails if the synthetic

@@ -108,7 +108,8 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   `mls_session_handover.dart::requestSessionHandover`) asks again, waits ≤ `sessionYieldTimeout`
   (5 s) on the registry's release, and only then stops the FGS, waits ≤ `handoverTimeout`
   (20 s) and restarts it (Unit A, "Asked before it is stopped"). WorkManager 15-min
-  receive-only floor.
+  catch-up floor: it receives, then sends what it was permitted to (a circle's change, a leave),
+  never a location.
 - **iOS background** = the main isolate kept alive by ONE Haven-owned CoreLocation session.
   Since power-plan phase P3 (2026-09-04) its owner is native — `HavenLocationStreamHandler.swift`,
   not geolocator — and the shape is set once in `init` for BOTH accuracy profiles and BOTH toggle
@@ -131,7 +132,9 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   publish tick IS the background healer, at 72-168 s rather than 15 min.)*
   The self-heal timer (`LiveSyncHealBackstop` since 2026-10-11; `_liveSyncHealTimer` before) is
   CANCELLED for the whole background period (`map_shell.dart` `_onPaused`) — unchanged.
-  SLC relaunch + `BGAppRefreshTask` are receive-only catch-ups. *(AMENDED 2026-11-26, owner-directed
+  SLC relaunch + `BGAppRefreshTask` are receive-only catch-ups. *(AMENDED 2027-01-02: they seal and
+  publish no location; where its caller was permitted to send, the sweep they run may send a
+  circle's change for the first time.)* *(AMENDED 2026-11-26, owner-directed
   OD-R1: the wake handlers still are; a LOCATION relaunch under Always with the current background
   disclosure also resumes this device's own sharing, through MapShell's background-launch pause and
   the burst plane — §4's "CLOSED by P3" entry carries the reversal.)*
@@ -1894,7 +1897,7 @@ F above; the Android and clock halves are untouched.**
   activity session and the bar like every other tier.
 - **The relaunch region lives inside `HavenSLCHandler`, not a new file** — no hand-built pbxproj
   ids, and the SLC gates (enable predicate + `authorizedAlways`), the `stopSLC` teardown and the
-  receive-only `runCatchup` channel are reused verbatim. One ~500 m (200 m since 2026-11-26, OD-R1, for a user whose relaunch resumes sharing)
+  `runCatchup` channel, which carries no location, are reused verbatim. One ~500 m (200 m since 2026-11-26, OD-R1, for a user whose relaunch resumes sharing)
   `CLCircularRegion`, exit-only,
   re-centred on every SLC delivery and on its own exit; `stopMonitoring()` iterates
   `monitoredRegions` so an OS-restored region (after a relaunch, where this class holds no
@@ -2351,7 +2354,8 @@ row here for battery is not a power change, it is this document's incident with 
   and a burst makes no commit, so the park, its redemption and the obligation table are gone (C5b's
   last bullet); `od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit` now pins that a
   plane that makes no commit stages none, with the behavioural proofs in `live_plane_drive_e2e` and
-  `live_sync_burst_e2e`.)*
+  `live_sync_burst_e2e`. Amended 2027-01-02: that is the burst whose caller was not permitted to send;
+  a permitted one may make the eviction, in its own first drive.)*
 
 **Two more things this unit owes the reader, because they are wedge-shaped and neither is a C1–C5
 row.** First, **P2a re-created this document's own failure during its review**: two watchdog early
