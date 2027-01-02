@@ -1054,7 +1054,7 @@ mod tests {
         assert!(!past_the_redial_wait(failed, failed));
         assert!(!past_the_redial_wait(
             failed,
-            failed + wait - Duration::from_millis(1)
+            (failed + wait).saturating_sub(Duration::from_millis(1))
         ));
         assert!(past_the_redial_wait(failed, failed + wait));
 

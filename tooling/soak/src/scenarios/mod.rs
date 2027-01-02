@@ -1788,7 +1788,7 @@ mod tests {
                 }),
             "a refused send was graded as something else"
         );
-        assert!(graded.rc() == Rc::ViolationOrLeak);
+        assert_eq!(graded.rc(), Rc::ViolationOrLeak);
         world.teardown().await.expect("teardown");
     }
 
