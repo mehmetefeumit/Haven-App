@@ -363,9 +363,10 @@ use crate::relay::live_sync::group_cursor_stream;
 use crate::relay::live_sync::planes::group::group_filter;
 use crate::relay::negentropy::{self, NegRoute, NegSink, NEG_ROUTE_WAIT};
 use crate::relay::retick::{
-    begin_hold, next_receive_retick, owe_unfinished, plane_hold, MAX_CONVERGENCE_RETICKS,
+    begin_hold, next_receive_retick, owe_unfinished, plane_hold, unhindered_departure_ms,
+    MAX_CONVERGENCE_RETICKS,
 };
-use crate::relay::runtime_transport::{BackgroundSends, DriveMode};
+use crate::relay::runtime_transport::{BackgroundSends, DriveMode, FIRST_SEND_ROOM};
 use crate::relay::{RelayFetchOutcome, RelayManager, VerifiedEvent};
 
 /// Everything one circle's fetch window learned, in the ONLY terms a cursor
@@ -1386,6 +1387,8 @@ async fn refetch_at_a_new_epoch(
 /// has moved past `sends.epoch` ([`BackgroundSends::receive_only`]), then
 /// advances every circle in one hold that may send what `sends` allows, and
 /// runs the maintenance pass in it while that hold may still send in full.
+/// Between the two a permitted wake waits once for a removal its receiving put
+/// off ([`wait_out_departures`]).
 ///
 /// Best-effort and deadline-bounded. Runs through the SAME process-global
 /// session as the foreground (Rule 14 — see the module docs). Fails closed:
@@ -1409,6 +1412,7 @@ pub async fn run_catchup_in_background(
         sweep_deadline(max_duration_secs),
     );
     let mut out = sweep_all_circles(circle_mgr, &plane).await;
+    wait_out_departures(circle_mgr, &plane, sends, entered).await;
     let may_maintain = |rx: &mut Receive<'_>| circle_mgr.may_run_maintenance(rx);
     let state = circle_mgr.receive_state();
     let owed = drive_owed(host, state, sends, entered, may_maintain, &mut out).await;
@@ -1416,6 +1420,71 @@ pub async fn run_catchup_in_background(
     let directory = plane.deliver(circle_mgr, &owed.events).await;
     reconcile_directory(circle_mgr, directory).await;
     out
+}
+
+/// The longest a wake waits for a removal its receiving put off: the most
+/// MDK's delay for one comes to, `SELF_REMOVE_AUTO_COMMIT_JITTER_MIN_MS` plus
+/// `SELF_REMOVE_AUTO_COMMIT_JITTER_SPAN_MS` (250 + 1,750 ms, `cgka-engine`
+/// `message_processor/mod.rs:159-160`, crate-private), by value.
+const DEPARTURE_WAIT_MAX: Duration = Duration::from_secs(2);
+
+/// Waits once, holding nothing, for the removals of members who left that the
+/// wake's own receiving put off, so that its closing hold finds them due.
+///
+/// A hold that may not send has MDK stage a removal that is due and declines
+/// it, and MDK puts it off by a whole delay again (T-RECEIVE-ONLY-ADVANCE): a
+/// closing hold that followed at once would find it not yet due at every wake,
+/// and the circle's sends stay held until it is made.
+///
+/// No wait for a wake that may not send or whose sends the latch has ended,
+/// nor one that would leave `sends.window`, counted from `entered`, without
+/// [`FIRST_SEND_ROOM`].
+async fn wait_out_departures(
+    circle_mgr: &CircleManager,
+    plane: &Plane<'_>,
+    sends: BackgroundSends,
+    entered: Duration,
+) {
+    if !sends.permitted {
+        return;
+    }
+    let host = circle_mgr.host();
+    let Ok((mut rx, owed)) = plane.hold(circle_mgr).await else {
+        return;
+    };
+    let wait = put_off_departure(&mut rx, host);
+    drop(rx);
+    let directory = plane.deliver(circle_mgr, &owed.events).await;
+    reconcile_directory(circle_mgr, directory).await;
+    let Some(wait) = wait else {
+        return;
+    };
+    let has_room = sends.window.is_none_or(|window| {
+        let left = entered.saturating_add(window).saturating_sub(host.uptime());
+        left >= wait + FIRST_SEND_ROOM
+    });
+    if has_room {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The longest delay MDK names for a removal a driven circle would make, at
+/// most [`DEPARTURE_WAIT_MAX`]; `None` when there is none, or once the latch
+/// has cut the hold `rx`. A circle that owes a removal of its user's unsent is
+/// not advanced, so it would make none.
+fn put_off_departure(rx: &mut Receive<'_>, host: &SessionHost) -> Option<Duration> {
+    if host.gate().cut_short() {
+        return None;
+    }
+    rx.driven_group_ids()?
+        .iter()
+        .filter_map(|group| {
+            matches!(rx.unsent_removal(group), Ok(None))
+                .then(|| unhindered_departure_ms(rx, host, group))
+                .flatten()
+        })
+        .max()
+        .map(|delay| Duration::from_millis(delay).min(DEPARTURE_WAIT_MAX))
 }
 
 /// The background sweep's closing hold, every circle advanced in it
@@ -4190,34 +4259,7 @@ mod tests {
         let alice_dir = TempDir::new().unwrap();
         let alice_keys = Keys::generate();
         let alice = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap();
-
-        let bob_dir = TempDir::new().unwrap();
-        let bob_keys = Keys::generate();
-        let bob = CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).unwrap();
-
-        let bob_kp_event = make_kp_event(&bob, &bob_keys, &relays).await;
-        let bob_member = MemberKeyPackage {
-            key_package_event: bob_kp_event,
-            inbox_relays: relays.clone(),
-            nip65_relays: vec![],
-            nip65_write_relays: vec![],
-        };
-
-        let config = CircleConfig::new("Test Circle").with_relays(relays.clone());
-        let creation = alice
-            .create_circle(&alice_keys, vec![bob_member], &config)
-            .await
-            .expect("create two-party circle");
-
-        let mls_group_id = creation.circle.mls_group_id.clone();
-
-        let welcome = creation.welcome_events.first().expect("one welcome");
-        bob.process_gift_wrapped_invitation(&bob_keys, &welcome.event)
-            .await
-            .expect("bob holds welcome");
-        bob.accept_invitation(&welcome.event.id)
-            .await
-            .expect("bob accepts welcome");
+        let (bob, bob_dir, mls_group_id) = a_circle_of_two(&alice, &alice_keys, &relays).await;
 
         AliceBob {
             alice,
@@ -4228,6 +4270,41 @@ mod tests {
             mls_group_id,
             relays,
         }
+    }
+
+    /// A circle `alice` creates on `relays` with a new member, who joins it.
+    async fn a_circle_of_two(
+        alice: &CircleManager,
+        alice_keys: &Keys,
+        relays: &[String],
+    ) -> (CircleManager, TempDir, GroupId) {
+        let bob_dir = TempDir::new().unwrap();
+        let bob_keys = Keys::generate();
+        let bob = CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).unwrap();
+
+        let bob_kp_event = make_kp_event(&bob, &bob_keys, relays).await;
+        let bob_member = MemberKeyPackage {
+            key_package_event: bob_kp_event,
+            inbox_relays: relays.to_vec(),
+            nip65_relays: vec![],
+            nip65_write_relays: vec![],
+        };
+
+        let config = CircleConfig::new("Test Circle").with_relays(relays.to_vec());
+        let creation = alice
+            .create_circle(alice_keys, vec![bob_member], &config)
+            .await
+            .expect("create two-party circle");
+
+        let welcome = creation.welcome_events.first().expect("one welcome");
+        bob.process_gift_wrapped_invitation(&bob_keys, &welcome.event)
+            .await
+            .expect("bob holds welcome");
+        bob.accept_invitation(&welcome.event.id)
+            .await
+            .expect("bob accepts welcome");
+
+        (bob, bob_dir, creation.circle.mls_group_id)
     }
 
     /// The drain waits out no deadline past the sweep's own. A commit that
@@ -4626,6 +4703,394 @@ mod tests {
                 assert!(matches!(advanced, Ok(Ok(_))), "{sent}");
                 drop(rx);
                 assert_eq!(group_frames(&relay, before), sent);
+            }
+        }
+    }
+
+    // ---- The one wait between a wake's receiving and its closing hold.
+
+    mod departures {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use cgka_engine::{ConvergenceClock, ConvergenceTime};
+        use cgka_traits::maintenance::{SystemWallClock, WallClock as _};
+        use cgka_traits::storage::{
+            OutboundIntentStorage as _, OwnCommitBaseline, OwnCommitIntent,
+        };
+        use cgka_traits::MemberId;
+        use nostr::prelude::{Keys, Kind};
+        use tempfile::TempDir;
+
+        use super::super::{
+            drive_owed, put_off_departure, wait_out_departures, CatchupOutcome, Plane,
+            DEPARTURE_WAIT_MAX,
+        };
+        use super::{a_circle_of_two, ingest_one, plane};
+        use crate::circle::CircleManager;
+        use crate::nostr::mls::host_tests::HandUptime;
+        use crate::nostr::mls::types::{GroupId, MessageId, SendIntent};
+        use crate::nostr::mls::{ChangeNote, TestOpenOptions, DEFERRED_PEEL_DRAIN_BUDGET};
+        use crate::relay::retick::scheduled_departure_ms;
+        use crate::relay::runtime_transport::{
+            BackgroundSends, DriveMode, SendsLatch, FIRST_SEND_ROOM,
+        };
+        use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+        use crate::relay::RelayManager;
+
+        /// MDK's convergence clock where the test puts it, backwards too.
+        struct HandConvergence(AtomicU64);
+
+        impl HandConvergence {
+            fn pass(&self, by: Duration) {
+                self.0.fetch_add(ms(by), Ordering::SeqCst);
+            }
+
+            fn go_back(&self, by: Duration) {
+                self.0.fetch_sub(ms(by), Ordering::SeqCst);
+            }
+        }
+
+        impl ConvergenceClock for HandConvergence {
+            fn now(&self) -> ConvergenceTime {
+                ConvergenceTime {
+                    monotonic_ms: self.0.load(Ordering::SeqCst),
+                    wall_ms: SystemWallClock.now_ms(),
+                }
+            }
+        }
+
+        fn ms(by: Duration) -> u64 {
+            u64::try_from(by.as_millis()).expect("a short time")
+        }
+
+        /// The admin of a circle a member has left, every clock it waits on
+        /// the test's.
+        struct Waking {
+            me: CircleManager,
+            keys: Keys,
+            group: GroupId,
+            relay: ScriptedRelay,
+            relays: RelayManager,
+            convergence: Arc<HandConvergence>,
+            uptime: Arc<HandUptime>,
+            latch: Arc<SendsLatch>,
+            _dir: TempDir,
+        }
+
+        impl Waking {
+            /// The removal is scheduled, and not yet due.
+            async fn up() -> Self {
+                let _ = crate::relay::allow_ws_loopback_for_test();
+                let (relay, dir) = (ScriptedRelay::start(), TempDir::new().unwrap());
+                let convergence = Arc::new(HandConvergence(AtomicU64::new(3_600_000)));
+                let uptime = Arc::new(HandUptime::default());
+                let latch = Arc::<SendsLatch>::default();
+                let keys = Keys::generate();
+                let me = CircleManager::new_on_clocks_for_test(
+                    dir.path(),
+                    &keys,
+                    Arc::new(RelayManager::new()),
+                    latch.clone(),
+                    TestOpenOptions {
+                        uptime: uptime.clone(),
+                        convergence: Some(convergence.clone()),
+                        ..TestOpenOptions::default()
+                    },
+                )
+                .expect("the session opens");
+                let relays = RelayManager::new();
+                let group = a_circle_left(&me, &keys, &relay, &relays).await;
+                Self {
+                    me,
+                    keys,
+                    group,
+                    relay,
+                    relays,
+                    convergence,
+                    uptime,
+                    latch,
+                    _dir: dir,
+                }
+            }
+
+            /// The plane a wake receives through.
+            fn plane(&self) -> Plane<'_> {
+                Plane::new(
+                    &self.relays,
+                    BackgroundSends::receive_only(self.latch.epoch()),
+                    Instant::now() + Duration::from_mins(10),
+                )
+            }
+
+            fn sends(&self, permitted: bool, window: Option<Duration>) -> BackgroundSends {
+                BackgroundSends {
+                    permitted,
+                    window,
+                    epoch: self.latch.epoch(),
+                }
+            }
+
+            /// MDK's own delay for the removal in `group`.
+            async fn due_in(&self, group: &GroupId) -> Duration {
+                let (mut rx, _) = self.plane().hold(&self.me).await.expect("a hold");
+                Duration::from_millis(
+                    scheduled_departure_ms(&mut rx, group).expect("a removal is scheduled"),
+                )
+            }
+
+            /// The convergence clock stands `delay` before the removal is due.
+            async fn stands_before_it_by(&self, delay: Duration) {
+                self.convergence.pass(self.due_in(&self.group).await);
+                self.convergence.go_back(delay);
+            }
+
+            /// What a wake's receive hold reads it is to wait for.
+            async fn reads(&self) -> Option<Duration> {
+                let (mut rx, _) = self.plane().hold(&self.me).await.expect("a hold");
+                put_off_departure(&mut rx, self.me.host())
+            }
+
+            /// How much virtual time the wait of a wake given `sends` takes:
+            /// the clock stands still but for what is slept.
+            async fn waits(&self, sends: BackgroundSends, entered: Duration) -> Duration {
+                let plane = self.plane();
+                tokio::time::pause();
+                let began = tokio::time::Instant::now();
+                wait_out_departures(&self.me, &plane, sends, entered).await;
+                let took = began.elapsed();
+                tokio::time::resume();
+                took
+            }
+        }
+
+        /// A circle `me` makes on `relay` with a member who leaves it: `me`
+        /// has taken the leave in.
+        async fn a_circle_left(
+            me: &CircleManager,
+            keys: &Keys,
+            relay: &ScriptedRelay,
+            relays: &RelayManager,
+        ) -> GroupId {
+            let (leaver, _dir, group) = a_circle_of_two(me, keys, &[relay.url().to_string()]).await;
+            let leave = leaver
+                .propose_leave(&group)
+                .await
+                .expect("the member proposes its leave")
+                .expect("a first leave in this epoch proposes");
+            ingest_one(me, &plane(relays), &leave).await;
+            group
+        }
+
+        /// What tokio's timer may add to a sleep: it ends on a whole
+        /// millisecond, never before its end.
+        fn slept(took: Duration, wait: Duration) -> bool {
+            took >= wait && took < wait + Duration::from_millis(3)
+        }
+
+        /// The whole of MDK's longest delay is waited out, once, and the
+        /// session is free meanwhile.
+        #[tokio::test]
+        async fn a_wake_waits_a_whole_delay_out_once_and_holds_nothing_meanwhile() {
+            let waking = Waking::up().await;
+            waking.stands_before_it_by(DEPARTURE_WAIT_MAX).await;
+            let plane = waking.plane();
+            let sends = waking.sends(true, None);
+
+            tokio::time::pause();
+            let began = tokio::time::Instant::now();
+            let ((), free) = tokio::join!(
+                wait_out_departures(&waking.me, &plane, sends, Duration::ZERO),
+                async {
+                    // Ends only once the wait has nothing left to do but sleep.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    waking.me.host().try_receive(DriveMode::FinishOnly).is_ok()
+                }
+            );
+            assert!(
+                slept(began.elapsed(), Duration::from_secs(2)),
+                "the delay was not waited out, or more than once"
+            );
+            assert!(free, "the session is held across the wait");
+        }
+
+        /// The longest of the circles' delays is the wait, never more than
+        /// the cap.
+        #[tokio::test]
+        async fn the_longest_delay_is_waited_for_up_to_the_cap() {
+            let waking = Waking::up().await;
+            waking.stands_before_it_by(Duration::ZERO).await;
+            let other =
+                a_circle_left(&waking.me, &waking.keys, &waking.relay, &waking.relays).await;
+            let longest = waking.due_in(&other).await;
+            assert!(
+                waking.due_in(&waking.group).await.is_zero() && !longest.is_zero(),
+                "premise: one is due and the other is not"
+            );
+            assert!(
+                waking.reads().await == Some(longest),
+                "the wait is not the longest delay"
+            );
+
+            waking.convergence.go_back(Duration::from_mins(1));
+            assert!(
+                waking.reads().await == Some(Duration::from_secs(2)),
+                "the wait is not capped at MDK's longest delay"
+            );
+        }
+
+        /// A circle that would not make its removal is not waited for: its
+        /// routing collides, a relay has just refused the commit, or it owes a
+        /// removal of its user's that was never sent.
+        #[tokio::test]
+        async fn no_wait_is_made_for_a_circle_that_would_not_make_its_removal() {
+            let waking = Waking::up().await;
+            let (host, group) = (waking.me.host(), &waking.group);
+            assert!(waking.reads().await.is_some(), "premise: it would make it");
+
+            host.notes().note(group, ChangeNote::RoutingCollision);
+            assert!(waking.reads().await.is_none(), "its routing collides");
+            host.notes().clear(group, ChangeNote::RoutingCollision);
+            assert!(waking.reads().await.is_some());
+
+            waking.stands_before_it_by(Duration::ZERO).await;
+            waking
+                .relay
+                .on_publish(|_| Verdict::Refuse("blocked: not here".into()));
+            let mut drive = host.drive().await.expect("a hold");
+            let advanced = waking
+                .me
+                .receive_state()
+                .advance(&mut drive, host, group, DEFERRED_PEEL_DRAIN_BUDGET)
+                .await;
+            drop(drive);
+            assert!(matches!(advanced, Ok(Ok(_))), "premise: it is advanced");
+            let wait = host
+                .gate()
+                .commit_wait(group)
+                .expect("premise: the refusal begins a wait");
+            let _ = waking.due_in(group).await;
+            assert!(waking.reads().await.is_none(), "it waits after a refusal");
+            waking.uptime.advance(wait);
+            assert!(waking.reads().await.is_some());
+
+            let (rx, _) = waking.plane().hold(&waking.me).await.expect("a hold");
+            let epoch = rx.group_record(group).expect("the circle").epoch;
+            drop(rx);
+            host.store()
+                .put_own_commit_intent(&OwnCommitIntent {
+                    commit_id: MessageId::new(vec![0x91; 32]),
+                    group_id: group.clone(),
+                    source_epoch: epoch,
+                    intent: SendIntent::RemoveMembers {
+                        group_id: group.clone(),
+                        members: vec![MemberId::new(vec![0x92; 32])],
+                    },
+                    baseline: OwnCommitBaseline::None,
+                    reinvite: None,
+                    reissue_attempts: 0,
+                    created_at_ms: 0,
+                })
+                .expect("the intent is written");
+            let _ = waking.due_in(group).await;
+            assert!(waking.reads().await.is_none(), "it owes a removal unsent");
+        }
+
+        /// The wait is for a wake that may send: not permitted, or its sends
+        /// ended before it, a wake waits for nothing.
+        #[tokio::test]
+        async fn a_wake_that_may_not_send_waits_for_nothing() {
+            let waking = Waking::up().await;
+            let delay = Duration::from_secs(1);
+            waking.stands_before_it_by(delay).await;
+
+            let permitted = waking.sends(true, None);
+            assert!(
+                slept(waking.waits(permitted, Duration::ZERO).await, delay),
+                "premise: a wake that may send waits"
+            );
+            assert!(
+                waking
+                    .waits(waking.sends(false, None), Duration::ZERO)
+                    .await
+                    .is_zero(),
+                "a wake that may not send waited"
+            );
+
+            let plane = waking.plane();
+            waking.latch.end();
+            tokio::time::pause();
+            let began = tokio::time::Instant::now();
+            wait_out_departures(&waking.me, &plane, permitted, Duration::ZERO).await;
+            assert!(
+                began.elapsed().is_zero(),
+                "a wake whose sends were ended waited"
+            );
+        }
+
+        /// The wait is made only where the window, which runs from the wake's
+        /// start, has room for it and a first send after it.
+        #[tokio::test]
+        async fn a_wake_waits_only_where_its_window_keeps_room_for_a_send() {
+            let waking = Waking::up().await;
+            let (delay, swept) = (Duration::from_secs(1), Duration::from_secs(3));
+            waking.stands_before_it_by(delay).await;
+            let entered = waking.me.host().uptime();
+            waking.uptime.advance(swept);
+
+            let enough = swept + delay + FIRST_SEND_ROOM;
+            assert!(
+                slept(
+                    waking
+                        .waits(waking.sends(true, Some(enough)), entered)
+                        .await,
+                    delay
+                ),
+                "a wake with room for both did not wait"
+            );
+            let short = enough.saturating_sub(Duration::from_millis(1));
+            assert!(
+                waking
+                    .waits(waking.sends(true, Some(short)), entered)
+                    .await
+                    .is_zero(),
+                "a wake waited its room for a send away"
+            );
+        }
+
+        /// The closing hold after the wait makes the removal, and sends
+        /// nothing once the latch has landed during the wait.
+        #[tokio::test]
+        async fn a_latch_that_lands_during_the_wait_leaves_the_closing_hold_nothing_to_send() {
+            for (latched, sent) in [(false, 1), (true, 0)] {
+                let waking = Waking::up().await;
+                let delay = DEPARTURE_WAIT_MAX;
+                waking.stands_before_it_by(delay).await;
+                let (plane, sends) = (waking.plane(), waking.sends(true, None));
+                let before = waking.relay.published().len();
+
+                tokio::time::pause();
+                tokio::join!(
+                    wait_out_departures(&waking.me, &plane, sends, Duration::ZERO),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        if latched {
+                            waking.latch.end();
+                        }
+                        waking.convergence.pass(delay);
+                    }
+                );
+                tokio::time::resume();
+                let (host, state) = (waking.me.host(), waking.me.receive_state());
+                let mut out = CatchupOutcome::default();
+                drop(drive_owed(host, state, sends, Duration::ZERO, |_| true, &mut out).await);
+
+                let removals = waking.relay.published()[before..]
+                    .iter()
+                    .filter(|event| event.kind == Kind::MlsGroupMessage)
+                    .count();
+                assert!(removals == sent, "latched during the wait: {latched}");
             }
         }
     }

@@ -103,22 +103,32 @@ pub fn scheduled_departure_ms(rx: &mut Receive<'_>, group: &GroupId) -> Option<u
 }
 
 /// How long until a drive could make the removal MDK has scheduled for
-/// `group` ([`scheduled_departure_ms`]).
+/// `group` ([`unhindered_departure_ms`]); `None` too when the hold `rx` may
+/// not begin a commit.
+pub fn departure_wait_ms(rx: &mut Receive<'_>, host: &SessionHost, group: &GroupId) -> Option<u64> {
+    if host.gate().mode() != Some(DriveMode::Full) {
+        return None;
+    }
+    unhindered_departure_ms(rx, host, group)
+}
+
+/// How long until MDK has the removal it scheduled for `group` due
+/// ([`scheduled_departure_ms`]), whatever the hold `rx` may send.
 ///
-/// `None` when it has none, or when the hold `rx` may not begin a commit or
-/// the circle would not make this one. It would not while its routing collides
-/// with another circle's, while it waits after a refusal (T-REFUSED-REMAKE),
-/// or while MDK has something to do first: a convergence pass open or parked,
-/// input to resolve, a send that holds up what follows it. A copy owed to a
-/// second relay holds up nothing.
+/// `None` when it has none, or when the circle would not make this one. It
+/// would not while its routing collides with another circle's, while it waits
+/// after a refusal (T-REFUSED-REMAKE), or while MDK has something to do first:
+/// a convergence pass open or parked, input to resolve, a send that holds up
+/// what follows it. A copy owed to a second relay holds up nothing.
 ///
 /// The pass is read from the store: MDK's own reader of its cutoff may open
 /// one.
-pub fn departure_wait_ms(rx: &mut Receive<'_>, host: &SessionHost, group: &GroupId) -> Option<u64> {
-    if host.gate().mode() != Some(DriveMode::Full)
-        || routing_collided(host, group)
-        || host.gate().commit_wait(group).is_some()
-    {
+pub fn unhindered_departure_ms(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
+    group: &GroupId,
+) -> Option<u64> {
+    if routing_collided(host, group) || host.gate().commit_wait(group).is_some() {
         return None;
     }
     scheduled_departure_ms(rx, group).filter(|_| {
