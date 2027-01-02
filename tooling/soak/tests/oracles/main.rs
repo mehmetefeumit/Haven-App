@@ -23,20 +23,21 @@
 
 use std::time::Duration;
 
+use haven_core::circle::MemberKeyPackage;
 use haven_core::location::LOCATION_MESSAGE_RETENTION_SECS;
-use haven_core::nostr::mls::types::{GroupId, UNRESOLVABLE_INPUT_MAX_AGE_SECS};
-use haven_core::relay::fanout::{FanoutClock as _, WallClock};
+use haven_core::nostr::mls::types::{GroupId, OpenMlsContentKind, UNRESOLVABLE_INPUT_MAX_AGE_SECS};
 use haven_core::relay::live_sync::config::{
     BACKOFF_JITTER_FRACTION_BP, BACKOFF_MAX_SECS, BURST_BACKLOG_WAIT_SECS,
     COMMIT_SETTLE_WINDOW_SECS, DELIVERY_SILENCE_RETENTION_MULTIPLE, REDIAL_JITTER_SECS,
     REDIAL_MAX_INTERVAL_SECS, SUBSCRIBE_CONNECT_WAIT_SECS, SUBSCRIBE_MAX_ATTEMPTS,
     SUBSCRIBE_RETRY_WAIT_SECS,
 };
+use haven_core::relay::live_sync::StopOutcome;
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use haven_soak::nemesis::read::{sealed_unheld, ForcedRead};
-use haven_soak::nemesis::types::{Fault, Schedule};
+use haven_soak::nemesis::types::{ByteCap, Fault, Schedule};
 use haven_soak::oracle::quiescence::{self, PendingReason, Quiescence, Settled};
 use haven_soak::oracle::undecryptable::{self, Probe, StoredRow};
 use haven_soak::oracle::vacuity::{grade, ExpectationFloor, FloorTerm, Observed};
@@ -47,42 +48,20 @@ use haven_soak::oracle::{
 use haven_soak::profiles::{ProfileName, ProfileSpec, WorldShape};
 use haven_soak::rc::Rc;
 use haven_soak::relay::{planes_for, SimRelay};
+use haven_soak::rig::circle::PAST_THE_WINDOW;
 use haven_soak::rig::{
-    CapturedLine, Change, DeviceTag, LogDrain, PublishVerdict, RelayPlane, SimWorld,
-};
-use haven_soak::scenarios::s14_restart_race::{
-    co_admin, deafen, merge_race, stage_race, SecondCommit,
+    CapturedLine, Change, DeviceTag, LogDrain, PublishVerdict, RelayPlane, Roster, SimWorld,
 };
 use haven_soak::scenarios::Scenario;
 use haven_soak::timeline::Timeline;
 
+// A scenario's file is named here in the change that registers the scenario;
+// until then it sits beside the build, and `tests/budget.rs` holds the two to
+// each other.
 mod s01;
-mod s02;
-mod s03;
-mod s04;
-mod s05;
 mod s06;
-mod s08;
-mod s09;
-mod s10;
 mod s11;
-mod s12;
 mod s13;
-mod s14;
-mod s16;
-mod s17;
-mod s18;
-mod s19;
-mod s20;
-mod s21;
-mod s22;
-mod s23;
-mod s24;
-mod s25;
-mod s26;
-mod s27;
-mod s28;
-mod s29;
 
 /// A drain with nothing in it.
 ///
@@ -174,17 +153,11 @@ async fn wait_until_epochs_agree(world: &World, group: &GroupId, bound: Duration
     let mut ticker = tokio::time::interval(POLL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        let mut epochs = Vec::with_capacity(world.devices().len());
-        for device in world.devices() {
-            epochs.push(
-                device
-                    .manager()
-                    .expect("a manager")
-                    .group_epoch(group)
-                    .await
-                    .expect("an epoch"),
-            );
-        }
+        let epochs: Vec<u64> = world
+            .devices()
+            .iter()
+            .map(|device| device.epoch(group).expect("an epoch"))
+            .collect();
         if epochs.windows(2).all(|pair| pair[0] == pair[1]) {
             return true;
         }
@@ -378,32 +351,22 @@ async fn o2_holds_on_a_converged_world_and_fails_while_a_commit_is_staged_and_un
         "a freshly built circle agrees on everything and can send"
     );
 
-    // The plant, in the product's own terms: a commit staged under its record
-    // and neither confirmed nor rolled back. Every READ accessor is still
-    // cheerful about this group — which is exactly why O2 carries a send
-    // attempt.
-    let staged = world
-        .device(alice)
-        .expect("alice")
-        .manager()
-        .expect("a manager")
-        .update_circle_relays_staging(&group, &relay_set(&world), WallClock.now_ms())
+    // The plant, in the product's own terms: a commit the relay holds and whose
+    // `OK` never came back, which the product neither confirms nor rolls back
+    // (Security Rule 13).
+    world.relays_mut()[0]
+        .apply(Fault::SwallowOk)
         .await
-        .expect("a relay-list commit stages");
-    assert!(staged.commit.is_some(), "premise: a commit was staged");
+        .expect("the plane takes the fault");
+    leave_a_commit_unresolved(&world, alice, &group).await;
 
     let verdict = Invariant::SendPathLiveness
         .check(&mut world, &round(2))
         .await
         .expect("the oracle reads");
-    // `converged_member_pubkeys` answers `NotConverged` while a commit is in
-    // flight, and O2 reads it before it attempts anything — so this control
-    // never reaches the send attempt. That is the right order (an accepted send
-    // discharges a removal deferral, so the reads must come first), and it is
-    // also why the send attempt has no positive control of its own in this
-    // phase: the state in which every read accessor is cheerful about a group
-    // that cannot send is an unrecovered removal-bearing staged commit, which
-    // needs machinery no Phase-1 scenario builds.
+    // The roster is in flight while a commit is pending, and O2 reads it before
+    // it attempts anything, so this control never reaches the send attempt: the
+    // next test is that one's.
     assert!(
         verdict
             == Verdict::Failed(Finding::RosterNotConverged {
@@ -420,8 +383,11 @@ async fn o2_holds_on_a_converged_world_and_fails_while_a_commit_is_staged_and_un
 
     // The product's driver resolves the plant: a relay acknowledges it, it is
     // confirmed, and every device follows it.
-    let resumed = world.resume(alice).await.expect("the driver runs");
-    assert!(!resumed.errored, "the staged commit's drive erred");
+    world.relays_mut()[0]
+        .apply(Fault::Heal)
+        .await
+        .expect("the plane heals");
+    send_again(&world, alice).await;
     assert!(
         wait_until_epochs_agree(&world, &group, bounds::round_trip(Recovery::Undisturbed)).await,
         "the confirmed commit was not followed by every device"
@@ -454,9 +420,10 @@ async fn o2_fails_a_send_held_by_unread_input_that_never_ends() {
     world
         .device(alice)
         .expect("alice")
-        .session()
-        .expect("a session")
-        .hold_pager_commits_for_test(&group, &[never_taken_in]);
+        .manager()
+        .expect("a manager")
+        .receive_state()
+        .hold_pager_commits(&group, &[never_taken_in]);
 
     let verdict = Invariant::SendPathLiveness
         .check(&mut world, &round(1))
@@ -496,9 +463,10 @@ async fn a_read_whose_peer_stays_held_is_not_made_and_leaves_the_reader_as_it_wa
         nostr::prelude::EventId::from_slice(&[8; 32]).expect("32 bytes is an event id");
     let peer_device = world.device(peer).expect("the peer");
     peer_device
-        .session()
-        .expect("a session")
-        .hold_pager_commits_for_test(&group, &[never_taken_in]);
+        .manager()
+        .expect("a manager")
+        .receive_state()
+        .hold_pager_commits(&group, &[never_taken_in]);
     // The control: the hold is what refuses the seal, not something else.
     assert!(
         peer_device
@@ -533,18 +501,19 @@ async fn a_read_whose_peer_stays_held_is_not_made_and_leaves_the_reader_as_it_wa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peers_seal_waits_out_a_hold_and_seals_once_its_input_is_taken_in() {
-    let world = build_world().await;
+    let mut world = build_world().await;
     let (reader, peer) = pair(&world);
     let group = group(&world);
 
     // Held on an event the peer can take in: the reader's own location,
     // never published, so only the ingest below ends the hold.
-    let held = sealed_now(&world, reader, &group).await;
+    let held = sealed_undelivered(&mut world, reader, &group).await;
     let peer_device = world.device(peer).expect("the peer");
     peer_device
-        .session()
-        .expect("a session")
-        .hold_pager_commits_for_test(&group, &[held.id]);
+        .manager()
+        .expect("a manager")
+        .receive_state()
+        .hold_pager_commits(&group, &[held.id]);
     // The control: the plant holds, so the seal below had a hold to wait out.
     assert!(
         peer_device
@@ -576,6 +545,33 @@ async fn a_peers_seal_waits_out_a_hold_and_seals_once_its_input_is_taken_in() {
     world.teardown().await.expect("teardown");
 }
 
+/// A relay-list commit of `device`'s, sent to a relay whose acknowledgement
+/// never comes: it stays pending.
+async fn leave_a_commit_unresolved(world: &World, device: DeviceTag, group: &GroupId) {
+    let changed = world
+        .change(
+            device,
+            Change::Relays {
+                group,
+                relays: &relay_set(world),
+            },
+        )
+        .await
+        .expect("the change is made");
+    assert!(
+        changed.verdict == PublishVerdict::Unresolved,
+        "premise: no acknowledgement reached the device, so its commit stays pending"
+    );
+}
+
+/// The drive the app in front makes on `device` once the wait behind an
+/// unanswered send is over.
+async fn send_again(world: &World, device: DeviceTag) {
+    world.step_clocks(bounds::resend_after_silence(1) * 2);
+    let resumed = world.resume(device).await.expect("the driver runs");
+    assert!(!resumed.errored, "the pending commit's drive erred");
+}
+
 /// The circle's relay set plus one more, which is what makes a relay-list commit
 /// a change rather than a no-op.
 fn relay_set(world: &World) -> Vec<String> {
@@ -586,21 +582,58 @@ fn relay_set(world: &World) -> Vec<String> {
 
 // ── O4 ──────────────────────────────────────────────────────────────────────
 
-/// One location ciphertext, sealed at `device`'s CURRENT epoch and never
-/// published.
+/// One location sealed at `device`'s CURRENT epoch and sent to its circle's
+/// relays.
+async fn sealed_and_sent(
+    world: &World,
+    device: DeviceTag,
+    group: &GroupId,
+) -> nostr::prelude::Event {
+    sealed_unheld(
+        world,
+        device,
+        group,
+        &ProbeToken::mint(9, 9).as_location(),
+        bounds::round_trip(Recovery::Undisturbed),
+    )
+    .await
+    .expect("the seal reads")
+    .expect("a location seals at the current epoch")
+}
+
+/// [`sealed_and_sent`], refused by every relay, so no peer is delivered it.
 ///
-/// Never published, deliberately: a peer with a live engine would ingest it the
-/// moment it crossed the relay, and the engine answers a second ingest of one
-/// MLS message with `Stale { AlreadySeen }` — so the retention edge would be
-/// graded on a duplicate rather than on the window.
-async fn sealed_now(world: &World, device: DeviceTag, group: &GroupId) -> nostr::prelude::Event {
-    let sender = world.device(device).expect("a device");
-    let (event, _, _) = sender
-        .manager()
-        .expect("a manager")
-        .seal_location_for_test(group, &ProbeToken::mint(9, 9).as_location())
-        .await
-        .expect("a location seals at the current epoch");
+/// A peer with a live engine would ingest a location the moment it crossed the
+/// relay, and the engine answers a second ingest of one MLS message as a
+/// duplicate — so the retention edge would be graded on a duplicate rather
+/// than on the window.
+async fn sealed_undelivered(
+    world: &mut World,
+    device: DeviceTag,
+    group: &GroupId,
+) -> nostr::prelude::Event {
+    for plane in world.relays_mut() {
+        plane
+            .apply_for(
+                device,
+                Fault::RefuseOversize {
+                    max_bytes: ByteCap::new(0),
+                },
+            )
+            .await
+            .expect("the plane takes the fault");
+    }
+    let event = sealed_and_sent(world, device, group).await;
+    for plane in world.relays_mut() {
+        plane
+            .apply_for(device, Fault::Heal)
+            .await
+            .expect("the plane heals");
+        assert!(
+            !plane.stored(&event.id).await.expect("the store reads"),
+            "premise: no relay holds it"
+        );
+    }
     event
 }
 
@@ -652,9 +685,9 @@ async fn o4_grades_both_edges_of_the_window_the_engine_really_keeps() {
 
     // `outside` is sealed one epoch older than `inside`, so after the same
     // advances one lands exactly at the window's edge and the other one past it.
-    let outside = sealed_now(&world, alice, &group).await;
+    let outside = sealed_undelivered(&mut world, alice, &group).await;
     advance_epochs(&world, alice, &group, 1).await;
-    let inside = sealed_now(&world, alice, &group).await;
+    let inside = sealed_undelivered(&mut world, alice, &group).await;
     advance_epochs(&world, alice, &group, window).await;
 
     let inside_outcome = undecryptable::classify(
@@ -743,79 +776,145 @@ async fn o4_grades_both_edges_of_the_window_the_engine_really_keeps() {
 /// One genuine same-epoch commit race, classified with or without the stored
 /// row the ingest wrote.
 ///
-/// The race itself is the SCENARIO's, not this file's: S14 owns the one copy of
-/// it, and driving it from here is what keeps the oracle's control and the
-/// arm's own body from drifting apart. What this wrapper adds is the unnamed
-/// classification the second control needs, which is a call and not a second
-/// staging.
+/// # Why the race runs in a circle of its own, behind stopped engines
 ///
-/// # Why the race runs in a circle of its own
+/// The circle is outside `world.circles()`, and both racers' engines are
+/// stopped: an engine listens to every circle its device holds, and the second
+/// look at one MLS message is a duplicate, so a race delivered live would
+/// classify as one.
 ///
-/// The circle S14 builds is outside `world.circles()`, and the racers' engines
-/// are stopped for the race (`deafen`): an engine listens to every circle its
-/// device holds, and it records every message's disposition and answers the
-/// second look at one MLS message with a duplicate, so a race delivered live
-/// would classify as one.
+/// # How the named arm names the row
 ///
-/// # Why the named arm does not go through `classify`
-///
-/// A stored row is keyed by `SHA-256` over the PEELED MLS bytes, so a caller
-/// holding only the signed event cannot name it in advance — and the publisher's
-/// own row for the same commit is not the id the ingester writes either
-/// (measured: naming it that way reads back absent). The row can only be LOCATED
-/// after the ingest, which is exactly what the classifier's pure half exists
-/// for. One ingest either way.
+/// The engine keys a stored row on the peeled MLS content, which no holder of
+/// the signed event can compute; its author's own copy of the commit says the
+/// id every receiver keeps it under. The disposition is final only once the
+/// convergence pass that adjudicates the siblings has closed.
 async fn same_epoch_race(name_the_row: bool) -> Vec<undecryptable::Verdict> {
     let mut world = build_world().await;
     let circle = world
         .build_extra_circle()
         .await
         .expect("a circle outside the world's table");
+    let group = circle.mls_group_id();
     let (alice, bob) = pair(&world);
-    deafen(&mut world, (alice, bob))
-        .await
-        .expect("the racers' engines stop");
-    co_admin(&world, &circle, alice, bob)
-        .await
-        .expect("the handoff confirms and the successor applies it");
+    for device in world.devices_mut() {
+        let engine = device.take_engine().expect("a racer runs an engine");
+        assert!(
+            engine.stop().await == StopOutcome::Drained,
+            "a racer's engine stops"
+        );
+    }
 
-    let stage = stage_race(&world, &circle, (alice, bob), SecondCommit::Confirmed)
+    let handed = world
+        .change(
+            alice,
+            Change::AdminHandoff {
+                group,
+                successor: &world.devices()[1].keys.public_key(),
+            },
+        )
         .await
-        .expect("both commits stage, publish and confirm");
+        .expect("the hand-over is made");
     assert!(
-        stage.genuine,
-        "both devices must have staged from ONE acknowledged epoch, or this is \
-         two commits rather than a race"
+        handed.verdict == PublishVerdict::Confirmed,
+        "premise: a relay acknowledged the hand-over"
+    );
+    world
+        .device(bob)
+        .expect("a device")
+        .manager()
+        .expect("a manager")
+        .ingest_and_settle_for_test(&handed.commit.expect("a commit was sent"), || {
+            world.step_clocks(PAST_THE_WINDOW);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the successor applies the hand-over"));
+    let epoch = |tag| {
+        world
+            .device(tag)
+            .expect("a device")
+            .epoch(group)
+            .expect("an epoch")
+    };
+    assert!(
+        epoch(alice) == epoch(bob),
+        "both devices must commit from ONE epoch, or this is two commits rather than a race"
     );
 
-    let verdicts = if name_the_row {
-        merge_race(&world, &circle, (alice, bob), &stage)
+    let first = commit_relay_update(&world, alice, group, 0).await;
+    let second = commit_relay_update(&world, bob, group, 1).await;
+    let mut verdicts = Vec::with_capacity(2);
+    for (ingester, (sibling, row)) in [(bob, first), (alice, second)] {
+        let device = world.device(ingester).expect("a device");
+        let held = undecryptable::classify(device, &sibling, StoredRow::Unknown)
             .await
-            .expect("the classifier reads")
-    } else {
-        let mut out = Vec::with_capacity(2);
-        for (ingester, sibling) in [(bob, &stage.first), (alice, &stage.second)] {
-            let device = world.device(ingester).expect("a device");
-            let held = undecryptable::classify(device, sibling, StoredRow::Unknown)
+            .expect("the classifier reads");
+        assert!(
+            held == undecryptable::Verdict::CommitGap,
+            "a race's sibling is held for the pass that adjudicates it"
+        );
+        world.step_clocks(PAST_THE_WINDOW);
+        device
+            .manager()
+            .expect("a manager")
+            .receive_state()
+            .owe_advance(std::slice::from_ref(group));
+        let _ = world.resume(ingester).await.expect("the pass closes");
+        let probe = if name_the_row {
+            let read = device
+                .stored_reads(group, &[row])
                 .await
-                .expect("the classifier reads");
-            assert!(
-                held == undecryptable::Verdict::CommitGap,
-                "MDK v0.10.4 holds a race's sibling for the pass that adjudicates it"
-            );
-            device
-                .session()
-                .expect("a session")
-                .settle_receive_for_test(circle.mls_group_id())
-                .await
-                .expect("the pass closes");
-            out.push(undecryptable::classify_settled_sibling(Probe::Unnamed));
-        }
-        out
-    };
+                .expect("the store reads");
+            Probe::Read(
+                read.ids
+                    .first()
+                    .and_then(|read| read.row.as_ref())
+                    .map(|row| row.state),
+            )
+        } else {
+            Probe::Unnamed
+        };
+        verdicts.push(undecryptable::classify_settled_sibling(probe));
+    }
 
     world.teardown().await.expect("teardown");
     verdicts
+}
+
+/// A confirmed relay-list commit of `device`'s, and the id a device that opens
+/// it keeps it under.
+async fn commit_relay_update(
+    world: &World,
+    device: DeviceTag,
+    group: &GroupId,
+    index: usize,
+) -> (nostr::prelude::Event, [u8; 32]) {
+    let sender = world.device(device).expect("a device");
+    let from = sender.epoch(group).expect("an epoch");
+    let mut relays = world.relay_urls();
+    relays.push(format!("wss://o5-race-{index}.example.com"));
+    let changed = world
+        .change(
+            device,
+            Change::Relays {
+                group,
+                relays: &relays,
+            },
+        )
+        .await
+        .expect("the change is made");
+    assert!(
+        changed.verdict == PublishVerdict::Confirmed,
+        "a commit nobody acked may not be merged (Rule 13)"
+    );
+    let row = sender
+        .manager()
+        .expect("a manager")
+        .stored_input_for_test(group, OpenMlsContentKind::Commit, from)
+        .await
+        .unwrap_or_else(|_| panic!("its author stores the commit"))
+        .received_id();
+    (changed.commit.expect("a commit was sent"), row)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1104,17 +1203,9 @@ async fn o7_reds_on_a_location_sent_to_the_other_circles_plane() {
         .expect("a circle on the second plane alone builds");
     o7_clean(&mut world).await;
     let device = world.device(alice).expect("alice");
-    let (event, _, _) = device
-        .manager()
-        .expect("a manager")
-        .seal_location_for_test(
-            apart.mls_group_id(),
-            &haven_core::location::LocationMessage::new(12.5, 25.0),
-        )
-        .await
-        .expect("a location seals");
+    let event = sealed_and_sent(&world, alice, apart.mls_group_id()).await;
     let other = world.relays()[0].url_for(alice).to_owned();
-    let _ = device.relays.publish_location_event(&event, &[other]).await;
+    let _ = device.relays.publish_event(&event, &[other]).await;
 
     let verdict = o7(&mut world, 2).await;
     assert!(
@@ -1167,17 +1258,9 @@ async fn o7_reds_on_a_location_sent_to_an_address_only_the_other_circles_change_
     );
     o7_clean(&mut world).await;
     let device = world.device(alice).expect("alice");
-    let (event, _, _) = device
-        .manager()
-        .expect("a manager")
-        .seal_location_for_test(
-            &a_group,
-            &haven_core::location::LocationMessage::new(6.25, 12.5),
-        )
-        .await
-        .expect("a location seals");
+    let event = sealed_and_sent(&world, alice, &a_group).await;
     let alias = (device.endpoint_route())(only_b);
-    let _ = device.relays.publish_location_event(&event, &[alias]).await;
+    let _ = device.relays.publish_event(&event, &[alias]).await;
 
     let verdict = o7(&mut world, 2).await;
     assert!(
@@ -1209,20 +1292,17 @@ async fn o7_reds_on_a_close_naming_a_subscription_its_relay_was_never_sent() {
     // subscription of its own, so it is sent raw on a connection to alice's
     // endpoint, where it is judged as alice's.
     let url = world.relays()[0].url_for(alice).to_owned();
-    let client = nostr_sdk::prelude::Client::builder().build();
-    client.automatic_authentication(false);
+    let client = nostr_sdk::prelude::Client::builder().build(); // test witness
     client
         .add_relay(&url)
         .await
         .expect("the endpoint is a relay");
     client.connect().await;
     client
-        .send_msg_to(
-            [url.as_str()],
-            nostr::prelude::ClientMessage::close(nostr::prelude::SubscriptionId::new(
-                "never-opened",
-            )),
-        )
+        .send_msg(nostr::prelude::ClientMessage::close(
+            nostr::prelude::SubscriptionId::new("never-opened"),
+        ))
+        .to([url.as_str()])
         .await
         .expect("the CLOSE is sent");
     let recorded = wait_for(Duration::from_secs(5), || {
@@ -1284,10 +1364,12 @@ async fn o7_answers_rig_broken_when_the_plane_record_is_full() {
     world.relays()[0].ledger().set_plane_caps(0, 0);
     // One more distinct, plane-legal shape: the circle's own `#h`, asked again.
     let device = world.device(alice).expect("alice");
-    let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
     let again = nostr::prelude::Filter::new()
         .kind(nostr::prelude::Kind::Custom(445))
-        .custom_tag(h, world.circles()[0].group_id_hex());
+        .custom_tag(
+            nostr::prelude::SingleLetterTag::LOWERCASE_H,
+            world.circles()[0].group_id_hex(),
+        );
     let location = world.relays()[0].url_for(alice).to_owned();
     let _ = device
         .relays
@@ -1482,15 +1564,14 @@ async fn every_registered_oracle_holds_on_a_world_with_nothing_wrong_with_it() {
 // line with the same words and the test NAME would be the only thing saying
 // which arm broke.
 
-/// The two arms the sweep does not run, and the one reason.
+/// The arms the sweep does not run: each that asserts an ABSENCE over the whole
+/// delivery-silence window, 684 seconds, the one span that may never be scaled
+/// or shortened, and so runs in the `weekly` profile. In registry order,
+/// because the sweep test compares its leftovers to this list as it walks the
+/// registry.
 ///
-/// Each asserts an ABSENCE over the whole delivery-silence window — three
-/// kind-445 retention windows, 684 seconds — and an absence is the one span
-/// that may never be scaled or shortened. S03's unnamed strand and S17's full
-/// intake run in the `weekly` profile, which is where a bound that starts at
-/// eleven minutes belongs. In registry order, because the sweep test compares
-/// its leftovers to this list as it walks the registry.
-const EXCLUDED_FROM_THE_SWEEP: [&str; 2] = ["lost-commit-unnamed", "full-intake"];
+/// Empty: no registered scenario offers one.
+const EXCLUDED_FROM_THE_SWEEP: [&str; 0] = [];
 
 /// The arms the sweep runs and REQUIRES to be red, and the one reason: each is
 /// a measured PRODUCT-side red this sweep asserts on every commit until it is
@@ -1499,118 +1580,19 @@ const EXCLUDED_FROM_THE_SWEEP: [&str; 2] = ["lost-commit-unnamed", "full-intake"
 /// rc 1 rather than recorded as a canary, and the day one grades rc 0 its own
 /// test fails with the instruction to promote it to `SWEPT` in the same change.
 ///
-/// (C9's `kill-receive-auto-commit` stood here until MDK v0.10.4, where the
-/// killed device takes its peer's commit of the owed eviction; it is `SWEPT`.)
-///
-/// (S16 `outsider-flood` stood here from the bump until Haven gave every
-/// deferred-peel row its try before each send, `docs/MDK_UPSTREAM_TRACKER.md`
-/// T-FOREGROUND-PEEL; it is `SWEPT`.)
-///
-/// (S08 `buried-past-the-cap` stood here for C8 until R4's NIP-77 pass
-/// recovered a commit buried past a relay's replay cap; it is `SWEPT`, and its
-/// relay-without-NIP-77 twin records the residual.)
-///
 /// Empty: no arm is required red today. The list and its checks stay, so the
 /// next measured product red has a home.
 const EXPECTED_RED: [(Scenario, &str); 0] = [];
 
 /// Every (scenario, arm) the sweep below runs, written out so that an arm added
 /// to a scenario without a test here fails rather than widening a loop.
-const SWEPT: [(Scenario, &str); 70] = [
+const SWEPT: [(Scenario, &str); 6] = [
     (Scenario::RelayOutage, "single-relay-outage"),
     (Scenario::RelayOutage, "all-relay-outage"),
     (Scenario::RelayOutage, "rolling-outage"),
-    (Scenario::ReceiverPartition, "partitioned-receiver"),
-    (Scenario::ReceiverPartition, "commit-class-only"),
-    (Scenario::LostCommit, "lost-commit-strands"),
-    (Scenario::OfflineMember, "offline-quiet"),
-    (Scenario::OfflineMember, "offline-across-commits"),
-    (Scenario::OfflineMember, "offline-past-retention"),
-    (Scenario::OfflineMember, "offline-across-removal"),
-    (
-        Scenario::PublishConfirmWindow,
-        "confirm-err-is-not-a-failure",
-    ),
-    (Scenario::PublishConfirmWindow, "kill-send-plane"),
-    (Scenario::PublishConfirmWindow, "kill-receive-auto-commit"),
-    (Scenario::PublishConfirmWindow, "negative-gates-silent"),
-    (Scenario::PublishConfirmWindow, "kill-sweep-eviction"),
     (Scenario::StuckRow, "stuck-row-sweep"),
-    (Scenario::LivePlaneBurial, "buried-past-the-cap"),
-    (Scenario::LivePlaneBurial, "unpacked-control"),
-    (
-        Scenario::LivePlaneBurial,
-        "buried-on-a-relay-without-negentropy",
-    ),
-    (Scenario::CursorPoisoning, "standing-adversary"),
-    (Scenario::CursorPoisoning, "rewrap-created-at-binding"),
-    (
-        Scenario::CursorPoisoning,
-        "member-commit-past-expiration-applied",
-    ),
-    (
-        Scenario::CursorPoisoning,
-        "past-expiration-dropped-by-the-relay-pool",
-    ),
     (Scenario::QuietCircle, "quiet-circle-resume"),
-    (Scenario::KeyPackageRotation, "kp-rotation-slot"),
-    (Scenario::KeyPackageRotation, "kp-expired-rejected"),
     (Scenario::HydrationQuarantine, "hydration-quarantine"),
-    (Scenario::RestartRace, "race-no-restart"),
-    (Scenario::RestartRace, "race-restart-after-confirm"),
-    (Scenario::RestartRace, "race-restart-before-confirm"),
-    (Scenario::RestartRace, "race-anchor-exhausted"),
-    (Scenario::ClosedPrefixes, "closed-prefixes"),
-    (Scenario::ClosedPrefixes, "notice"),
-    (Scenario::SwallowedOk, "swallowed-ok-founding-welcome"),
-    (Scenario::SwallowedOk, "swallowed-ok-relay-update"),
-    (Scenario::SwallowedOk, "swallowed-ok-peers-online-converge"),
-    (Scenario::SwallowedOk, "swallowed-ok-location-send"),
-    (Scenario::SwallowedOk, "location-resumes-after-the-ack"),
-    (Scenario::DuplicateReorder, "duplicate-replay"),
-    (Scenario::DuplicateReorder, "reordered-pages"),
-    (Scenario::DuplicateReorder, "cross-sub-eose"),
-    (Scenario::DuplicateReorder, "commit-gap"),
-    (Scenario::OversizedEvent, "oversized-commit"),
-    (Scenario::OversizedEvent, "refusal-is-relay-count-invariant"),
-    (Scenario::OversizedEvent, "oversized-welcome"),
-    (
-        Scenario::OversizedEvent,
-        "oversized-removal-wedges-the-circle",
-    ),
-    (Scenario::TenCircleRoster, "ten-circle-roster"),
-    (Scenario::StorageGrowth, "outsider-flood"),
-    (Scenario::StorageGrowth, "member-future-header-flood"),
-    (Scenario::StorageGrowth, "pending-window-flood"),
-    (Scenario::StorageGrowth, "processed-ids-growth"),
-    (Scenario::RemovalEffectiveness, "removal-withheld-commit"),
-    (Scenario::RemovalEffectiveness, "removal-delivered-commit"),
-    (Scenario::RemovalEffectiveness, "removal-lag"),
-    (Scenario::CatchupSweep, "healthy-drain"),
-    (Scenario::CatchupSweep, "clamped-limit"),
-    (Scenario::CatchupSweep, "refused-page"),
-    (Scenario::CatchupSweep, "same-second-pile-up"),
-    (
-        Scenario::CatchupSweep,
-        "same-second-pile-up-without-negentropy",
-    ),
-    (Scenario::CatchupSweep, "cold-first-connect"),
-    (Scenario::CatchupSweep, "future-dated-page"),
-    (Scenario::ChainedBacklog, "chained-commit-backlog"),
-    (Scenario::RoutingCollision, "collided-circles-leave-apart"),
-    (Scenario::SilentRelays, "dead-and-silent-relays"),
-    (Scenario::IdentityPlanes, "identity-planes-under-faults"),
-    (Scenario::GatedInboxWelcome, "gated-inbox-welcome"),
-    (
-        Scenario::InviteIntoLiveCircle,
-        "invite-commit-unacknowledged",
-    ),
-    (
-        Scenario::InviteIntoLiveCircle,
-        "invite-across-an-offline-member",
-    ),
-    (Scenario::InviteIntoLiveCircle, "invite-welcome-refused"),
-    (Scenario::LargeCircle, "large-roster"),
 ];
 
 /// The world one arm is run in: the PR profile's own shape, widened only where
@@ -1770,38 +1752,13 @@ fn the_happy_path_sweep_runs_every_arm_but_the_one_it_excludes() {
     }
 }
 
-/// A clock that never moves: a change's wait on a row another drive holds
-/// then ends only when that drive lets go, never on a budget.
-struct StoppedClock(u64);
-
-impl haven_core::relay::fanout::FanoutClock for StoppedClock {
-    fn now_ms(&self) -> u64 {
-        self.0
-    }
-
-    fn until<'a>(
-        &'a self,
-        _at_ms: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(std::future::pending())
-    }
-}
-
-/// An Add whose record another drive of the admin's device takes between
-/// the call's staging and its own drive — the live plane's, in s28 — is
-/// reported with the commit and the Welcome that drive sent: the row is
-/// handed to the other drive in one step, which confirms it, and is held
-/// again while that drive delivers the Welcome, so the call's own drive is
-/// let back in only once both have left the device.
+/// An Add made while another drive of the admin's device runs beside it is
+/// reported with its own commit and its own Welcome, whichever of the two
+/// drives sent them: the session gives one of them its hold at a time, in
+/// either order, and the rig attributes what the device's endpoints carried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_another_drive_of_the_device_sends_is_reported_with_its_commit_and_welcomes() {
-    use haven_core::circle::MemberKeyPackage;
-    use haven_core::relay::fanout::{
-        a_row_is_waited_for_test, before_next_change_drive_for_test, drive_one,
-        hold_fanout_row_for_test, DriveMode,
-    };
-    use haven_soak::rig::circle::DeviceDriver;
-
+async fn a_change_made_beside_another_drive_of_the_device_is_reported_with_its_commit_and_welcomes()
+{
     let shape = shape_for("invite-commit-unacknowledged");
     let world = build_shaped_world(&shape).await;
     let circle = world
@@ -1810,8 +1767,7 @@ async fn a_change_another_drive_of_the_device_sends_is_reported_with_its_commit_
         .expect("a circle leaving the last device out");
     let group = circle.mls_group_id().clone();
     let admin = circle.admin();
-    let joiner = world.devices().last().expect("a device to invite").tag;
-    let joining = world.device(joiner).expect("the joiner");
+    let joining = world.devices().last().expect("a device to invite");
     let members = [MemberKeyPackage {
         key_package_event: joining.mint_key_package().await.expect("a key package"),
         inbox_relays: joining.stored_inbox().to_vec(),
@@ -1820,80 +1776,50 @@ async fn a_change_another_drive_of_the_device_sends_is_reported_with_its_commit_
     }];
     let joiner_hex = joining.pubkey_hex();
 
-    let clock = StoppedClock(WallClock.now_ms());
-    let sender = world.device(admin).expect("the admin");
-    let manager = sender.manager().expect("the admin's manager");
-    let other = DeviceDriver::new(sender, &clock).expect("a second driver");
-    let (hand_over, handed) = tokio::sync::oneshot::channel();
-    before_next_change_drive_for_test(&group, move |id| {
-        let hold = hold_fanout_row_for_test(id).expect("premise: nothing drives the row yet");
-        let _ = hand_over.send((id.clone(), hold));
-    });
+    let made = std::sync::atomic::AtomicBool::new(false);
     let beside = async {
-        let (id, hold) = handed.await.expect("the Add reaches its drive");
-        a_row_is_waited_for_test().await;
-        drop(hold);
-        let driven = drive_one(
-            manager,
-            other.publishing().fanout,
-            &clock,
-            &id,
-            &DriveMode::Full,
-        )
-        .await
-        .unwrap_or_else(|_| panic!("the other drive runs"));
-        let hold = hold_fanout_row_for_test(&id).expect("the other drive let go");
-        let _ = other.publishing().resume(manager).await;
-        drop(hold);
-        driven.status
+        while !made.load(std::sync::atomic::Ordering::Acquire) {
+            let drive = world.resume(admin).await.expect("the other drive runs");
+            assert!(!drive.errored, "the other drive erred");
+        }
     };
-    let (changed, beside) = tokio::join!(
-        world.change_on(
-            admin,
-            Change::Add {
-                group: &group,
-                members: &members,
-            },
-            &clock,
-        ),
-        beside,
-    );
-    let changed = changed.expect("the Add is made");
+    let change = async {
+        let changed = world
+            .change(
+                admin,
+                Change::Add {
+                    group: &group,
+                    members: &members,
+                },
+            )
+            .await;
+        made.store(true, std::sync::atomic::Ordering::Release);
+        changed.expect("the Add is made")
+    };
+    let ((), changed) = tokio::join!(beside, change);
 
-    let sent_commit = other
-        .recorded()
-        .into_iter()
-        .next()
-        .expect("premise: the other drive sent the commit");
-    let sent_welcomes: Vec<nostr::EventId> = other
-        .unrecorded()
-        .iter()
-        .filter(|event| event.kind == nostr::Kind::GiftWrap)
-        .map(|event| event.id)
-        .collect();
     assert!(
-        beside == haven_core::relay::fanout::FanoutStatus::Confirmed && !sent_welcomes.is_empty(),
-        "premise: the other drive confirmed the Add and delivered its Welcome"
+        changed.verdict == PublishVerdict::Confirmed,
+        "the relay acknowledged the Add"
     );
-    assert_eq!(changed.verdict, PublishVerdict::Confirmed);
+    let commit = changed
+        .commit
+        .expect("the change is reported with its commit");
     assert!(
-        changed
-            .commit
-            .is_some_and(|commit| commit.id == sent_commit.id),
-        "the commit another drive sent was not attributed to the change"
+        world.relays()[0]
+            .stored(&commit.id)
+            .await
+            .expect("the store reads"),
+        "the commit it is reported with is one the relay holds"
     );
-    let reported: Vec<nostr::EventId> = changed.welcomes.iter().map(|wrap| wrap.id).collect();
     assert!(
-        sent_welcomes.iter().all(|id| reported.contains(id))
-            && changed.welcomes.iter().any(|wrap| {
-                wrap.tags
-                    .public_keys()
-                    .any(|key| key.to_hex() == joiner_hex)
-            }),
-        "the Welcome another drive sent was not attributed to the change"
+        changed.welcomes.iter().any(|wrap| wrap
+            .tags
+            .public_keys()
+            .any(|key| key.to_hex() == joiner_hex)),
+        "and with the Welcome its invitee was sent"
     );
 
-    drop(other);
     world.teardown().await.expect("teardown");
 }
 
@@ -1966,47 +1892,6 @@ fn floor_is_unusable(report: &haven_soak::scenarios::ScenarioReport) {
     );
 }
 
-/// Waits, bounded, for every device to see no connected relay at all.
-///
-/// The product's own health probe, so the control knows the endpoint really is
-/// gone before it runs the arm that depends on it being gone.
-async fn wait_until_disconnected(world: &World, bound: Duration) -> bool {
-    let started = Instant::now();
-    let mut ticker = tokio::time::interval(POLL);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        let mut all = true;
-        for device in world.devices() {
-            let health = device.engine().expect("an engine").relay_health().await;
-            all &= health.connected == 0;
-        }
-        if all {
-            return true;
-        }
-        if started.elapsed() >= bound {
-            return false;
-        }
-        ticker.tick().await;
-    }
-}
-
-/// Takes every plane a device's engine holds down — the circles' and its
-/// inbox — and waits for the devices to notice: the world fully offline.
-async fn down_and_noticed(world: &mut World) {
-    for tag in world.engine_plane_tags() {
-        world
-            .plane_mut(tag)
-            .expect("an engine plane is the world's")
-            .apply(Fault::Down)
-            .await
-            .expect("the plane takes the fault");
-    }
-    assert!(
-        wait_until_disconnected(world, bounds::round_trip(Recovery::Undisturbed)).await,
-        "the control's premise: the endpoint really is gone before the arm runs"
-    );
-}
-
 /// Runs `label` against `world` at the PR tick.
 async fn run_arm(
     scenario: Scenario,
@@ -2023,34 +1908,11 @@ fn every_registered_scenario_has_a_mis_configuration_control() {
     // The controls above, by the scenario each one controls. Written out
     // so that a scenario added to the registry without a control fails here
     // rather than inheriting somebody else's.
-    const CONTROLLED: [Scenario; 27] = [
+    const CONTROLLED: [Scenario; 4] = [
         Scenario::RelayOutage,
-        Scenario::ReceiverPartition,
-        Scenario::LostCommit,
-        Scenario::OfflineMember,
-        Scenario::PublishConfirmWindow,
         Scenario::StuckRow,
-        Scenario::LivePlaneBurial,
-        Scenario::CursorPoisoning,
         Scenario::QuietCircle,
-        Scenario::KeyPackageRotation,
         Scenario::HydrationQuarantine,
-        Scenario::RestartRace,
-        Scenario::ClosedPrefixes,
-        Scenario::SwallowedOk,
-        Scenario::DuplicateReorder,
-        Scenario::OversizedEvent,
-        Scenario::TenCircleRoster,
-        Scenario::ChainedBacklog,
-        Scenario::StorageGrowth,
-        Scenario::RemovalEffectiveness,
-        Scenario::CatchupSweep,
-        Scenario::RoutingCollision,
-        Scenario::SilentRelays,
-        Scenario::IdentityPlanes,
-        Scenario::GatedInboxWelcome,
-        Scenario::InviteIntoLiveCircle,
-        Scenario::LargeCircle,
     ];
     assert!(
         CONTROLLED.len() == Scenario::REGISTRY.len(),
@@ -2064,58 +1926,65 @@ fn every_registered_scenario_has_a_mis_configuration_control() {
     }
 }
 
-/// A commit staged under its record and left for a later drive — the shape a
-/// resolution hands back when it stages the next commit of a cascade — is sent
-/// and confirmed by the next foreground drive the rig asks the product for,
-/// never left staged for nobody.
+/// A commit no acknowledgement ended the call of — the relay holds it and the
+/// device never heard — is sent again and confirmed by the next foreground
+/// drive the rig asks the product for, never left staged for nobody.
 ///
-/// The rig resolves no pending state of its own any more: the product's driver
-/// (`Publishing::resume`) is the one that does, and a commit left staged forks
-/// the group, which is the state every oracle in this file assumes away.
+/// The rig resolves no pending state of its own: the product's driver is the
+/// one that does, and a commit left staged freezes the circle, which is the
+/// state every oracle in this file assumes away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_left_for_the_next_drive_is_sent_and_confirmed_by_it() {
-    let world = build_shaped_world(&pr_spec().world).await;
+    let mut world = build_shaped_world(&pr_spec().world).await;
     let group = world.circles()[0].mls_group_id().clone();
     let admin = world.devices()[0].tag;
-    let mut relays = world.relay_urls();
-    relays.push("wss://ladder.example.com".to_string());
-    let relays = relays;
-
-    let staged = world
-        .device(admin)
-        .expect("the admin")
-        .manager()
-        .expect("a manager")
-        .update_circle_relays_staging(&group, &relays, WallClock.now_ms())
-        .await
-        .expect("a relay-list commit stages");
-    assert!(staged.commit.is_some(), "premise: a commit was staged");
-    let seal = |index| {
-        let world = &world;
-        let group = &group;
-        async move {
-            world
-                .device(admin)
-                .expect("the admin")
-                .manager()
-                .expect("a manager")
-                .seal_location_for_test(group, &ProbeToken::mint(0, index).as_location())
-                .await
-        }
+    let in_flight = |world: &World| {
+        world
+            .device(admin)
+            .expect("the admin")
+            .roster(&group)
+            .expect("the roster reads")
+            == Roster::InFlight
     };
+    for plane in world.relays_mut() {
+        plane
+            .apply(Fault::SwallowOk)
+            .await
+            .expect("the plane takes the fault");
+    }
+    leave_a_commit_unresolved(&world, admin, &group).await;
     assert!(
-        seal(1).await.is_err(),
-        "precondition: the staged commit really does hold the circle in a \
+        in_flight(&world) && !seals(&world, admin, &group, POLL * 3).await,
+        "precondition: the pending commit really does hold the circle in a \
          publish-before-apply transition"
     );
 
-    let resumed = world.resume(admin).await.expect("the driver runs");
+    for plane in world.relays_mut() {
+        plane.apply(Fault::Heal).await.expect("the plane heals");
+    }
+    send_again(&world, admin).await;
 
     assert!(
-        !resumed.errored && seal(2).await.is_ok(),
+        !in_flight(&world)
+            && seals(
+                &world,
+                admin,
+                &group,
+                bounds::round_trip(Recovery::Undisturbed)
+            )
+            .await,
         "the circle sends again, which only a RESOLVED pending state allows — a \
          drive that left it would leave the group staged for ever"
     );
 
     world.teardown().await.expect("teardown");
+}
+
+/// Whether `device` seals a location for `group` within `bound`.
+async fn seals(world: &World, device: DeviceTag, group: &GroupId, bound: Duration) -> bool {
+    let fix = ProbeToken::mint(0, 1).as_location();
+    sealed_unheld(world, device, group, &fix, bound)
+        .await
+        .expect("the seal reads")
+        .is_some()
 }

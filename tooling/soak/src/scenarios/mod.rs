@@ -1788,7 +1788,10 @@ mod tests {
                 }),
             "a refused send was graded as something else"
         );
-        assert!(graded.rc() == Rc::ViolationOrLeak);
+        assert!(
+            graded.rc() == Rc::ViolationOrLeak,
+            "a red oracle is a finding about the subject"
+        );
         world.teardown().await.expect("teardown");
     }
 

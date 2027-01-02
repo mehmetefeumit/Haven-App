@@ -3,7 +3,7 @@
 //! An oracle is not a check that something did not crash. Each one here names a
 //! promise Haven makes, states it in terms the product itself can answer, and
 //! FAILS when the promise breaks — which is why every one of them has a positive
-//! control in `tests/oracles.rs` that plants a defect and watches it go red.
+//! control in `tests/oracles/main.rs` that plants a defect and watches it go red.
 //!
 //! # The registry is exhaustive, and deliberately short
 //!

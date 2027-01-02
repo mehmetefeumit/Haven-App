@@ -666,7 +666,7 @@ mod tests {
         self_check().expect("a bound drifted from its source constant");
         assert_eq!(
             (identity_planes(4, 2), identity_planes(5, 2)),
-            (Duration::from_secs(1_045), Duration::from_secs(1_620)),
+            (Duration::from_secs(1_045), Duration::from_mins(27)),
             "the identity-plane figures the doc quotes for the nightly and weekly worlds"
         );
     }
