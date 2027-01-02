@@ -293,7 +293,8 @@ import 'package:haven/src/constants/location.dart'
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/background_location_provider.dart'
     show backgroundSharingProvider;
-import 'package:haven/src/providers/circles_provider.dart' show circlesProvider;
+import 'package:haven/src/providers/circles_provider.dart'
+    show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
     show identityProvider;
 import 'package:haven/src/providers/live_sync_provider.dart'
@@ -318,7 +319,11 @@ import 'package:haven/src/providers/service_providers.dart'
         locationSharingServiceProvider,
         subscriptionServiceProvider;
 import 'package:haven/src/rust/api.dart'
-    show CircleManagerFfi, LiveSyncFfi, MemberKeyPackageFfi, RelayManagerFfi;
+    show
+        CircleManagerFfi,
+        LiveSyncFfi,
+        MemberKeyPackageFfi,
+        RelayManagerFfi;
 import 'package:haven/src/services/background_burst_coordinator.dart'
     show burstBound;
 import 'package:haven/src/services/circle_service.dart'
@@ -1153,7 +1158,11 @@ Future<({MemberLocation? fix, int polls, Duration wall})> _pollForPeerFix(
     }
     await Future<void>.delayed(_statusPollInterval);
   }
-  return (fix: fix, polls: polls, wall: DateTime.now().difference(startedAt));
+  return (
+    fix: fix,
+    polls: polls,
+    wall: DateTime.now().difference(startedAt),
+  );
 }
 
 /// P2d's read of the PERSISTED last-known-location store for the circle named
@@ -1361,6 +1370,7 @@ void main() {
       } finally {
         await relayManager.shutdown();
       }
+
 
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);
       expect(
@@ -1792,7 +1802,8 @@ void main() {
       expect(
         streamStatus.showsBackgroundLocationIndicator,
         expectedTier == IosAuthStatus.whenInUse,
-        reason: expectedTier == IosAuthStatus.whenInUse
+        reason:
+            expectedTier == IosAuthStatus.whenInUse
             ? 'Under When-In-Use the manager must ask for the background '
                   'location indicator. The OS shows it either way there, so a '
                   'false flag is not a privacy leak — it is a copy lie: the '
@@ -1989,7 +2000,8 @@ void main() {
         // publish was still inside the overlap guard), not that a publish is
         // still coming. Either way, what follows the wait is attributable.
         // =================================================================
-        final pausePublishWindow = oneCircleBurstBound + _relayObservationSlack;
+        final pausePublishWindow =
+            oneCircleBurstBound + _relayObservationSlack;
         // Past the transition SECOND, not merely past the transition: a
         // foreground tick that published in the same whole second the host
         // backgrounded the app would otherwise end this wait at once and put
@@ -2609,10 +2621,8 @@ void main() {
           // this can only fail on a store that was not empty — and without it
           // a row written at any earlier point would let the poll below pass
           // on something the backgrounded sweep never did.
-          final lastKnownStore = _lastKnownStore(
-            circleService,
-            creation.circle.nostrGroupId,
-          );
+          final lastKnownStore =
+              _lastKnownStore(circleService, creation.circle.nostrGroupId);
           final storeBaseline = await pollForStoredPeerFix(
             read: lastKnownStore,
             senderPubkeyHex: bob.pubkeyHex,
@@ -2660,8 +2670,8 @@ void main() {
             () => sweeping,
             _pollPathCatchupWindow,
             "the poll path's "
-            '${_pollPathReceiveInterval.inSeconds}s background receive '
-            'timer to catch the peer up',
+                '${_pollPathReceiveInterval.inSeconds}s background receive '
+                'timer to catch the peer up',
           );
           final catchup = await catchupFuture;
           await catchupHeartbeat;
@@ -2707,17 +2717,13 @@ void main() {
                 'ingest',
           );
           expect(catchup.fix!.longitude, closeTo(_peerLongitude, 1e-6));
-          expect(
-            MapShell.backgroundReceiveTimerSweeps,
-            greaterThan(swept),
-            reason:
-                "the peer's row arrived, but across the whole "
-                '${_pollPathCatchupWindow.inSeconds}s window the poll '
-                "path's background receive timer completed no sweep — it "
-                'is dead, or every sweep failed `catchupCompleted` (a relay '
-                "error or its deadline); the row came from a burst's "
-                'receive-before-seal',
-          );
+          expect(MapShell.backgroundReceiveTimerSweeps, greaterThan(swept),
+              reason: "the peer's row arrived, but across the whole "
+                  '${_pollPathCatchupWindow.inSeconds}s window the poll '
+                  "path's background receive timer completed no sweep — it "
+                  'is dead, or every sweep failed `catchupCompleted` (a relay '
+                  "error or its deadline); the row came from a burst's "
+                  'receive-before-seal');
           debugPrint(
             "[bg-publish] poll-path catch-up: the peer's location was in the "
             'persisted store and the receive timer had swept by read '
