@@ -376,7 +376,7 @@ async fn a_device_far_behind_with_no_room_reaches_its_circles_epoch_and_no_owed_
     behind.refetches().await;
     let owes = behind.owes();
     assert!(
-        behind.given_up.iter().all(|c| !owes.contains(&c.id)),
+        owes.is_empty(),
         "a commit the device applied is still owed its refetch",
     );
     let sealed = sealed_by(&behind.device, &behind.group, 12.0).await;
@@ -471,9 +471,8 @@ async fn a_commit_the_engine_refuses_again_inside_a_range_pass_stays_owed() {
     behind.refetched_to_the_tip(2).await;
 }
 
-/// The same, when the engine was never asked: the ingest of what the pass
-/// brought back errs with nothing of it recorded, so the event it carried
-/// goes nowhere.
+/// The same, when the engine gives no answer: the ingest of what the pass
+/// brought back errs with nothing of it recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_range_pass_whose_ingest_erred_ends_nothing() {
     let behind = Behind::past_the_cap(1).await;
