@@ -117,7 +117,7 @@ dependencies {
     // flutter_foreground_task plugins bring these two libraries as well;
     // Gradle takes the higher version.
     implementation("androidx.work:work-runtime:2.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // Haven declares no guava; CameraX's camera-video and media3-common bring
     // it in at 33.3.1-android, inside GHSA-xxph-c9ww-hj94 (unbounded allocation
     // on Java deserialization), fixed in 33.7.2-android, and GHSA-v5x9-67m3-7m56
