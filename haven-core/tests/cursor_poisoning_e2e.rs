@@ -720,6 +720,16 @@ async fn livesync_a_malformed_445_does_not_disarm_a_real_hold_back() {
         .await;
     fx.alice_write_fault(false);
     assert_eq!(outcome, GroupProcessOutcome::Unprocessable);
+    // And one after it: nothing a stranger sends lifts a hold that stands.
+    assert_eq!(
+        processor
+            .process_group_event(
+                &malformed_445(&fx.group_hex(), now_secs() - 60),
+                &fx.nostr_group_id,
+            )
+            .await,
+        GroupProcessOutcome::RejectedBeforeAuth,
+    );
 
     assert!(processor.note_end_of_stored_events(&fx.group_hex()));
     assert_eq!(
@@ -993,7 +1003,13 @@ async fn catchup_a_window_of_only_undecryptable_events_still_advances() {
     // Addressed and tagged as a location of the circle's is, but ciphertext no
     // key of its opens.
     let junk = unopenable_at(&fx.bob_location(1.0).await, 0, stamp(now_secs() - 60));
-    relay.hold_only(std::slice::from_ref(&junk)).await;
+    // And one the engine judges for good instead of keeping.
+    let judged = undecodable_445(&fx.group_hex(), now_secs() - 120);
+    assert!(
+        event_to_transport_message(&judged).is_ok(),
+        "precondition: the envelope parses, so the verdict is the engine's"
+    );
+    relay.hold_only(&[junk.clone(), judged]).await;
 
     let before = now_secs();
     let out = sweep_over(&fx.alice, &relay_mgr).await;
