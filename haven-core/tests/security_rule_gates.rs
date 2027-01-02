@@ -2917,6 +2917,40 @@ fn assert_the_drive_task_and_its_timer() {
             && processor.matches("drive_due_at_ms:").count() == 2,
         "the drive timer arms in a session only started or in a pause, or below its floor",
     );
+    // A member's removal: read in the hold that may begin a commit and in no
+    // other, never for a circle whose advance left one unmade, and woken for
+    // the floor and MDK's delay together.
+    assert!(
+        drive.contains(
+            "departure_at_ms=advanced.iter().filter(|group|!unmade.contains(group))\
+             .filter_map(|group|departure_wait_ms(&mutdrive,host,group)).min()\
+             .map(|wait|departure_wake_ms(now_ms,wait));"
+        ) && drive.matches("departure_wait_ms(").count() == 1
+            && drive.contains("let(advanced,cut,_)=self.drive_circles(&mutrx,")
+            && drive.contains("self.arm_drive_timer(&leash,wait_ms,departure_at_ms,clock);"),
+        "a removal is woken for outside the full drive, or for a circle that could not make it",
+    );
+    assert_body(
+        &processor,
+        "const fn departure_wake_ms(",
+        "{ now_ms.saturating_add(wait_ms).saturating_add(DRIVE_TIMER_FLOOR_MS) }",
+        "a removal's wake is not the floor and MDK's delay together",
+    );
+    assert_body(
+        &processor,
+        "fn arm_drive_timer(",
+        "{ let mut due_at_ms = self.drive_due_at();
+            if leash.stands() {
+                let wait_ends_ms = wait_ms.map(|wait| clock.now_ms().saturating_add(wait));
+                *due_at_ms = wait_ends_ms.into_iter().chain(at_ms).min();
+            } }",
+        "the drive timer is written behind a pause",
+    );
+    assert_callers(
+        "arm_drive_timer(",
+        &["relay/live_sync/processor.rs: drive_due"],
+        "the drive timer is armed from somewhere new",
+    );
 }
 
 /// The bridge drives stored records through its `*_driven` entries, on the
