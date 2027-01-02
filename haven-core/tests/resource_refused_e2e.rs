@@ -625,6 +625,9 @@ async fn resource_refused_range_refetched_after_capacity() {
         let fx = TwoMemberCircle::on(&[&relay.url]).await;
         fx.fill_alice_deferral_store().await;
         let (location, commit) = fx.bob_location_one_epoch_ahead(&relay).await;
+        // An hour old: a cursor at the window's own open time is then past it,
+        // whatever second the sweep runs in.
+        let location = dated(&location, stamp(now_secs() - 3600));
         relay.hold_only(std::slice::from_ref(&location)).await;
         let relays = RelayManager::new();
 
@@ -665,6 +668,9 @@ async fn haven_dedup_never_suppresses_refused_redelivery() {
     let fx = TwoMemberCircle::on(&[&relay.url]).await;
     fx.fill_alice_deferral_store().await;
     let (location, commit) = fx.bob_location_one_epoch_ahead(&relay).await;
+    // An hour old: a cursor at the REQ's own open time is then past it,
+    // whatever second the REQ goes out in.
+    let location = dated(&location, stamp(now_secs() - 3600));
     relay.hold_only(std::slice::from_ref(&location)).await;
 
     let engine = LiveSyncCore::new_local(Arc::clone(&fx.alice.circle));
