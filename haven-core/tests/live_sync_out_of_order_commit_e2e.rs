@@ -1,292 +1,180 @@
-//! F2 sign-off gate — black-box multi-party OUT-OF-ORDER convergence over the
-//! Dark Matter engine (DM-5a).
+//! Security finding F2's gate: what reaches a member out of order is kept and
+//! released, never lost and never poisoned.
 //!
-//! # What this gate proves (security F2)
+//! MDK keeps a message of an epoch the member has not reached, durably, and
+//! hands it on once stored convergence reaches that epoch. Haven does nothing
+//! to recover one, so these tests go through the circle API alone and never
+//! hand the early event in a second time: a device one epoch behind may never
+//! be sent it again.
 //!
-//! Haven's pre-migration stack hand-rolled a `retry_failed_future_epoch_messages`
-//! sweep to un-poison MDK's sticky-`Unprocessable` failure rows when a successor
-//! commit / a future-epoch message arrived before its predecessor (MDK #633). The
-//! Dark Matter engine designs that poison OUT: an out-of-order message is
-//! classified `Buffered` and stored DURABLY, then RELEASED by
-//! `advance_convergence` once its epoch is reachable — never a sticky failure.
-//!
-//! These black-box tests drive the PUBLIC async circle API only
-//! (`create_circle` → `confirm_published` → `accept_invitation` →
-//! `encrypt_location`/`decrypt_location`), run under the landed
-//! `settlement_quiescence_ms = 0` policy, and assert:
-//!
-//! - **TEST 1 (headline / restart-durable):** a member receives a FUTURE-EPOCH
-//!   application message (a location Alice sends at N+1) BEFORE the commit that
-//!   creates that epoch. The engine BUFFERS it (nothing delivered, no advance);
-//!   the buffered state SURVIVES a full manager teardown + reopen against the same
-//!   on-disk store; and once the predecessor commit arrives, the location is
-//!   RELEASED and delivered — nothing lost, nothing poisoned, both parties
-//!   converge.
-//! - **TEST 2 (out-of-order commits):** the original #633 shape — a member
-//!   receives commit C2 (N+1 → N+2) before C1 (N → N+1). C2 is retained; C1 applies;
-//!   C2 releases; the member reaches N+2 and cross-decrypts with the author (no
-//!   twin fork). This is the direct engine-owned replacement for the deleted
-//!   Haven un-poison sweep.
+//! - A location of epoch N+1 arrives before the commit that makes the epoch,
+//!   and the process restarts in between.
+//! - Commit C2 (N+1 to N+2) arrives before C1 (N to N+1).
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
+mod helpers;
+
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::prelude::Keys;
-use tempfile::TempDir;
+use haven_core::relay::scripted_relay::ScriptedRelay;
+use helpers::drive::{epoch, has_fix, sealed_by, settle};
+use helpers::{setup_circle, CircleMember};
+use nostr::prelude::Event;
 
-/// A genuine MLS circle: `admin` (creator) + `members`, each with its own on-disk
-/// (unencrypted) MLS store. The `TempDir`s are retained so a receiving member's
-/// `SQLite` files survive a manager teardown/reopen (TEST 1's restart proof).
-struct BuiltCircle {
-    admin: CircleManager,
-    members: Vec<CircleManager>,
-    member_keys: Vec<Keys>,
-    mls_group_id: GroupId,
-    _admin_dir: TempDir,
-    member_dirs: Vec<TempDir>,
-}
+/// How many convergence passes a member is given to apply what it holds: one
+/// pass is not promised to be enough, and a passing run needs fewer.
+const PASSES: usize = 8;
 
-async fn build_circle(num_members: usize) -> BuiltCircle {
-    let relays = vec!["wss://group.example.com".to_string()];
-
-    let mut members = Vec::with_capacity(num_members);
-    let mut member_keys = Vec::with_capacity(num_members);
-    let mut member_dirs = Vec::with_capacity(num_members);
-    let mut member_kps = Vec::with_capacity(num_members);
-    for _ in 0..num_members {
-        let dir = TempDir::new().unwrap();
-        let keys = Keys::generate();
-        let mgr = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-        let kp_event = build_kp_maintenance_events(
-            mgr.session(),
-            &keys,
-            &["wss://kp.example.com".to_string()],
-            None,
-            None,
-        )
-        .await
-        .expect("member key package")
-        .event;
-        member_kps.push(MemberKeyPackage {
-            key_package_event: kp_event,
-            inbox_relays: vec!["wss://member-inbox.example.com".to_string()],
-            nip65_relays: vec![],
-            nip65_write_relays: vec![],
-        });
-        members.push(mgr);
-        member_keys.push(keys);
-        member_dirs.push(dir);
-    }
-
-    let admin_dir = TempDir::new().unwrap();
-    let admin_keys = Keys::generate();
-    let admin = CircleManager::new_unencrypted(admin_dir.path(), &admin_keys).unwrap();
-    let config = CircleConfig::new("Out Of Order Commit Circle").with_relays(relays.clone());
-    let result = admin
-        .create_circle(&admin_keys, member_kps, &config)
-        .await
-        .expect("create circle");
-    let mls_group_id = result.circle.mls_group_id.clone();
-
-    for (mgr, keys) in members.iter().zip(member_keys.iter()) {
-        let my_hex = keys.public_key().to_hex();
-        let welcome = result
-            .welcome_events
-            .iter()
-            .find(|w| w.recipient_pubkey == my_hex)
-            .expect("welcome addressed to this member");
-        mgr.process_gift_wrapped_invitation(keys, &welcome.event)
-            .await
-            .expect("member processes welcome");
-        mgr.accept_invitation(&welcome.event.id)
-            .await
-            .expect("member accepts");
-    }
-
-    BuiltCircle {
-        admin,
-        members,
-        member_keys,
-        mls_group_id,
-        _admin_dir: admin_dir,
-        member_dirs,
-    }
-}
-
-/// Whether `decryptor` can decrypt a fresh Location `encryptor` sends for the
-/// group — the sole reliable detector of a TWIN fork (same epoch NUMBER but a
-/// different exporter secret).
-async fn cross_decrypts(
-    encryptor: &CircleManager,
-    decryptor: &CircleManager,
-    gid: &GroupId,
-) -> bool {
-    let location = LocationMessage::new(40.12, -74.34);
-    let Ok((event, _, _)) = encryptor.seal_location_for_test(gid, &location).await else {
-        return false;
-    };
-    matches!(
-        decryptor.ingest_for_test(&event).await,
-        Ok(ref results) if results.iter().any(|r| matches!(r, LocationMessageResult::Location { .. }))
-    )
-}
-
-/// An admin routing commit that advances the epoch by one; returns the publishable
-/// commit event.
-async fn admin_commit(admin: &CircleManager, gid: &GroupId, relay: &str) -> nostr::prelude::Event {
+/// A commit of `admin`'s that moves the circle onto `relay` and its epoch on
+/// by one.
+async fn admin_commit(admin: &CircleMember, group: &GroupId, relay: &ScriptedRelay) -> Event {
+    let before = epoch(admin, group);
     let commit = admin
-        .update_relays_for_test(gid, &[relay.to_string()])
+        .circle
+        .update_relays_for_test(group, &[relay.url().to_owned()])
         .await
-        .expect("admin stages a routing commit");
+        .expect("the admin moves the circle");
+    assert!(
+        epoch(admin, group) == before + 1,
+        "premise: the admin stands on its own commit"
+    );
     commit
 }
 
-/// Returns the (lat, lon) of the first delivered Location in a decrypt batch.
+/// `member` takes `commit` in, and nothing after it: passes convergence until
+/// it stands at `target`. Everything handed on.
+async fn converges_to(
+    member: &CircleMember,
+    group: &GroupId,
+    commit: &Event,
+    target: u64,
+) -> Vec<LocationMessageResult> {
+    let mut handed = member
+        .circle
+        .ingest_for_test(commit)
+        .await
+        .expect("the commit is taken in");
+    for _ in 0..PASSES {
+        if epoch(member, group) == target {
+            break;
+        }
+        handed.extend(settle(member, group).await);
+    }
+    assert!(
+        epoch(member, group) == target,
+        "the member did not converge on what it holds"
+    );
+    handed
+}
+
+/// Where the first location among `results` is.
 fn first_location(results: &[LocationMessageResult]) -> Option<(f64, f64)> {
-    results.iter().find_map(|r| match r {
+    results.iter().find_map(|result| match result {
         LocationMessageResult::Location { content, .. } => LocationMessage::from_string(content)
             .ok()
-            .map(|l| (l.latitude, l.longitude)),
+            .map(|at| (at.latitude, at.longitude)),
         _ => None,
     })
 }
 
-/// TEST 1 (HEADLINE, F2): a future-epoch APPLICATION MESSAGE that arrives before
-/// its epoch's commit is BUFFERED (not lost, not poisoned), the buffered state
-/// SURVIVES a manager teardown + reopen, and the message is RELEASED + delivered
-/// once the predecessor commit arrives. Both parties converge.
+/// Whether `reader` reads a location `sender` seals now: what tells a twin
+/// fork, whose members stand on one epoch number and hold different secrets.
+async fn cross_decrypts(sender: &CircleMember, reader: &CircleMember, group: &GroupId) -> bool {
+    let sealed = sealed_by(sender, group, 40.12).await;
+    let handed = reader
+        .circle
+        .ingest_for_test(&sealed)
+        .await
+        .expect("the location is taken in");
+    has_fix(&handed, sender, 40.12)
+}
+
+/// A location of an epoch its reader has not reached is kept across a restart
+/// of the process, and handed on, whole, once the epoch's commit arrives.
 #[tokio::test]
 async fn future_epoch_app_message_buffers_then_releases_across_a_restart() {
-    let mut circle = build_circle(1).await;
-    let gid = circle.mls_group_id.clone();
-    let bob_keys = circle.member_keys.remove(0);
-    let bob = circle.members.remove(0);
-    let alice = &circle.admin;
+    let (first, second) = (ScriptedRelay::start(), ScriptedRelay::start());
+    let mut fx = setup_circle(2, &[first.url()]).await;
+    let bob = fx.members.pop().expect("two members");
+    let (alice, group) = (fx.admin(), &fx.group);
+    let n = epoch(alice, group);
+    assert!(epoch(&bob, group) == n, "premise: both start at N");
 
-    let n = alice.group_epoch(&gid).await.unwrap();
-    assert_eq!(bob.group_epoch(&gid).await.unwrap(), n, "both start at N");
-
-    // Alice advances N -> N+1 with a commit C1, then sends a location L at N+1.
-    let c1 = admin_commit(alice, &gid, "wss://group2.example.com").await;
-    assert_eq!(alice.group_epoch(&gid).await.unwrap(), n + 1);
-    let (lat, lon) = (48.85, 2.35);
-    let (loc_at_n1, _ng, _relays) = alice
-        .seal_location_for_test(&gid, &LocationMessage::new(lat, lon))
+    let commit = admin_commit(alice, group, &second).await;
+    let at = (48.85, 2.35);
+    let (early, _, _) = alice
+        .circle
+        .seal_location_for_test(group, &LocationMessage::new(at.0, at.1))
         .await
-        .expect("alice sends a location at N+1");
+        .expect("Alice seals at N+1");
 
-    // Phase A: L arrives at Bob FIRST, while he is still at N. He lacks the N+1
-    // exporter secret, so the engine BUFFERS it — nothing delivered, no advance.
-    let early = bob
-        .ingest_for_test(&loc_at_n1)
+    let mut handed = bob
+        .circle
+        .ingest_for_test(&early)
         .await
-        .expect("bob ingests L early");
+        .expect("the early location is taken in");
+    handed.extend(settle(&bob, group).await);
     assert!(
-        first_location(&early).is_none(),
-        "a future-epoch location must NOT be delivered before its epoch exists; got {early:?}"
+        first_location(&handed).is_none(),
+        "a location was handed on before its epoch exists here"
     );
-    assert_eq!(
-        bob.group_epoch(&gid).await.unwrap(),
-        n,
-        "a buffered future-epoch message must not advance Bob's epoch"
+    assert!(
+        epoch(&bob, group) == n,
+        "a message of a later epoch moved the member"
     );
 
-    // Phase B: teardown + reopen against the SAME on-disk store. The durable buffer
-    // must survive the restart.
-    drop(bob);
-    let bob = CircleManager::new_unencrypted(circle.member_dirs[0].path(), &bob_keys)
-        .expect("reopen Bob's on-disk store");
-    assert_eq!(
-        bob.group_epoch(&gid).await.unwrap(),
-        n,
-        "Bob's N state persisted across the restart"
-    );
+    let bob = bob.reopen();
+    assert!(epoch(&bob, group) == n, "the restart moved the member");
 
-    // Phase C: the predecessor commit C1 arrives. Applying it advances Bob to N+1
-    // and RELEASES the buffered location L via stored convergence — nothing lost.
-    let released = bob.ingest_for_test(&c1).await.expect("bob applies C1");
-    assert_eq!(
-        bob.group_epoch(&gid).await.unwrap(),
-        n + 1,
-        "C1 advances Bob to N+1"
-    );
-    // The buffered location is delivered — either folded into this batch, or on a
-    // follow-up ingest of the same (idempotent) message after convergence.
-    // (Was `.or_else(|| None)` — an exact no-op on any `Option`, so it read as a
-    // fallback that never existed. Dropped; the real fallback is the `else` arm.)
-    let delivered = first_location(&released);
-    let (glat, glon) = if let Some(p) = delivered {
-        p
-    } else {
-        // Re-feed L (a re-fetch / cursor replay): now at N+1, Bob decrypts it.
-        let replay = bob
-            .ingest_for_test(&loc_at_n1)
-            .await
-            .expect("bob replays L");
-        first_location(&replay).expect("the buffered future-epoch location must be released at N+1")
-    };
+    let mut released = converges_to(&bob, group, &commit, n + 1).await;
+    for _ in 0..PASSES {
+        if first_location(&released).is_some() {
+            break;
+        }
+        released.extend(settle(&bob, group).await);
+    }
+    let (latitude, longitude) =
+        first_location(&released).expect("the kept location is handed on at N+1");
     assert!(
-        (glat - lat).abs() < 1e-9 && (glon - lon).abs() < 1e-9,
-        "the released location content is intact"
+        (latitude - at.0).abs() < 1e-9 && (longitude - at.1).abs() < 1e-9,
+        "the released location is not the one that was sealed"
     );
-
-    // Both converge; no twin fork.
     assert!(
-        cross_decrypts(alice, &bob, &gid).await,
-        "the restarted Bob decrypts a fresh location Alice publishes at N+1 (converged, un-forked)"
+        cross_decrypts(alice, &bob, group).await,
+        "the restarted member does not read a location sealed at N+1"
     );
 }
 
-/// TEST 2 (out-of-order commits): the #633 shape. Bob receives C2 (N+1 -> N+2)
-/// before C1 (N -> N+1). C2 is retained; C1 applies; C2 releases; Bob reaches N+2 and
-/// cross-decrypts with Alice — the engine's stored convergence replaces Haven's
-/// deleted un-poison sweep.
+/// A commit whose predecessor has not arrived is kept and does not apply; the
+/// predecessor's arrival alone takes the member through both.
 #[tokio::test]
 async fn out_of_order_commit_recovers_when_predecessor_arrives() {
-    let mut circle = build_circle(1).await;
-    let gid = circle.mls_group_id.clone();
-    let _bob_keys = circle.member_keys.remove(0);
-    let bob = circle.members.remove(0);
-    let alice = &circle.admin;
-
-    let n = alice.group_epoch(&gid).await.unwrap();
-    assert_eq!(bob.group_epoch(&gid).await.unwrap(), n, "both start at N");
-
-    // Alice authors two sequential commits: C1 (N -> N+1), C2 (N+1 -> N+2).
-    let c1 = admin_commit(alice, &gid, "wss://group-a.example.com").await;
-    assert_eq!(alice.group_epoch(&gid).await.unwrap(), n + 1);
-    let c2 = admin_commit(alice, &gid, "wss://group-b.example.com").await;
-    assert_eq!(
-        alice.group_epoch(&gid).await.unwrap(),
-        n + 2,
-        "Alice authored C1 then C2"
+    let (first, second, third) = (
+        ScriptedRelay::start(),
+        ScriptedRelay::start(),
+        ScriptedRelay::start(),
     );
+    let fx = setup_circle(2, &[first.url()]).await;
+    let (alice, bob, group) = (&fx.members[0], &fx.members[1], &fx.group);
+    let n = epoch(alice, group);
+    assert!(epoch(bob, group) == n, "premise: both start at N");
 
-    // C2 arrives FIRST at Bob (still at N): sealed above him ⇒ retained, no advance.
-    let early = bob
+    let c1 = admin_commit(alice, group, &second).await;
+    let c2 = admin_commit(alice, group, &third).await;
+
+    let _ = bob
+        .circle
         .ingest_for_test(&c2)
         .await
-        .expect("bob ingests C2 early");
-    assert_eq!(
-        bob.group_epoch(&gid).await.unwrap(),
-        n,
-        "an out-of-order successor commit must NOT apply (Bob still at N); got {early:?}"
-    );
-
-    // C1 applies (N -> N+1), and its epoch change drains the retained C2
-    // (N+1 -> N+2) in the same call — no re-fetch of C2, which a device one epoch
-    // behind may never be handed again (C7, `docs/MDK_UPSTREAM_TRACKER.md`).
-    let _ = bob.ingest_for_test(&c1).await.expect("bob applies C1");
-    assert_eq!(
-        bob.group_epoch(&gid).await.unwrap(),
-        n + 2,
-        "applying C1 alone must converge Bob to N+2 (out-of-order recovery, no poison)"
-    );
-
-    // The recovered N+2 state is un-forked.
+        .expect("the successor is taken in");
+    let _ = settle(bob, group).await;
     assert!(
-        cross_decrypts(alice, &bob, &gid).await,
-        "Bob decrypts a location Alice publishes at N+2 (shared exporter, no twin fork)"
+        epoch(bob, group) == n,
+        "a commit applied ahead of its predecessor"
+    );
+
+    let _ = converges_to(bob, group, &c1, n + 2).await;
+    assert!(
+        cross_decrypts(alice, bob, group).await,
+        "the member does not read a location sealed at N+2"
     );
 }
