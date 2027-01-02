@@ -1,86 +1,71 @@
-//! Inbox (`kind:1059`) sync-cursor integrity against UNAUTHENTICATED input.
+//! Inbox (`kind:1059`) sync-cursor integrity against UNAUTHENTICATED input: the
+//! companion to `cursor_poisoning_e2e.rs`, which covers the `kind:445` group
+//! stream.
 //!
-//! The companion to `cursor_poisoning_e2e.rs`, which covers the same defect on
-//! the `kind:445` group stream. This one is the inbox instance — the last, and
-//! the cheapest to exploit.
+//! # What a gift wrap says about itself
 //!
-//! # Who can mint a gift wrap that reaches a victim's inbox
+//! A gift wrap is routed by a `#p` tag carrying the recipient's public key,
+//! which is public by design, and is authored by a throwaway ephemeral key *by
+//! construction* (NIP-59). **Nothing binds the outer `created_at` to the
+//! payload**, so the date of a wrap that reaches this device is whatever its
+//! sender wrote, whoever that is.
 //!
-//! Anyone who knows the victim's public key, which is public by design: it is
-//! in their `kind:0` profile, their `kind:10002` / `kind:10050` relay lists and
-//! every `kind:30443` `KeyPackage` they publish. A gift wrap is routed by a `#p`
-//! tag carrying exactly that key, is authored by a throwaway ephemeral key *by
-//! construction* (NIP-59), and is peeled with NIP-59 alone — a valid seal over a
-//! `kind:444` rumor with a well-formed `e` tag, a well-formed `relays` tag and
-//! non-empty base64 content is accepted. **No MLS state is consulted on that
-//! path and nothing binds the outer `created_at` to the payload.** So the whole
-//! attack costs one NIP-44 encryption to a published npub and one relay
-//! publish; no membership, no invitation, no prior relationship.
+//! # What these gates assert
 //!
-//! # Why a FUTURE-dated wrap was the whole exploit
-//!
-//! [`since_for_stream`] caps the derived REQ floor at `now`, so a cursor parked
-//! above the wall clock does not produce a future-dated filter — it silently
-//! pins EVERY subsequent inbox floor at `now` for the duration of the skew. And
-//! NIP-59 *requires* gift wraps to be backdated (rust-nostr randomizes up to
-//! 48h into the past), so with the floor at `now` even a wrap published this
-//! second falls below it. Invitation delivery stops entirely — permanently, and
-//! across restarts, because the advance path is monotonic-max and can never
-//! bring the value back down. The inbox lookback bounds the BACKWARD
-//! direction only; here it is subtracted from a number already ahead of the
-//! clock.
-//!
-//! # What replaced it, and what these gates therefore assert
-//!
-//! The inbox cursor advances on exactly one signal now: the inbox REQ's own
+//! The inbox cursor advances on exactly one signal: the inbox REQ's own
 //! `EOSE`, redeemed against the LOCAL clock reading taken when that REQ was
 //! issued (`live_sync::anchor::InboxAnchor`). A gift wrap's `created_at` enters
-//! in NO direction — it is not even carried across the FFI boundary any more.
+//! in NO direction — it is not even carried across the FFI boundary.
 //!
-//! So the gates come in matched pairs, as in the group file:
+//! [`since_for_stream`] caps the derived REQ floor at `now`, so a cursor above
+//! the wall clock would pin every later inbox floor at `now` — and NIP-59
+//! *requires* gift wraps to be backdated (by up to 48 h), so a floor at `now`
+//! admits none of them. So the gates come in matched pairs, as in the group
+//! file:
 //!
 //! * a future-dated wrap moves the cursor nowhere near its own timestamp; and
 //! * the plane still advances on its own trusted signal, so the first half is
-//!   the anchor refusing a remote number and not the advance having been
-//!   quietly deleted.
+//!   the anchor refusing a remote number and not a cursor that never advances.
 //!
-//! Plus the two properties the original defect made durable: the corrected
-//! cursor survives a restart, and an install that already took a poisoned value
-//! is REPAIRED on the next session start rather than left pinned forever.
+//! Plus two durable properties: the anchored cursor survives a restart, and a
+//! cursor that reads ahead of the local clock — a clock set back is enough to
+//! leave one — is REPAIRED on the next session start rather than left pinned.
 //!
 //! # The other half: the floor must stay LOW ENOUGH
 //!
 //! Everything above is about a floor pushed too HIGH. The bounded re-subscribe
 //! lookback (`INBOX_RESUBSCRIBE_LOOKBACK_SECS`) moves the floor deliberately
-//! upward — a re-anchor asks for 96 h, not 7 days — so the last three gates in
-//! this file assert the opposite direction: what the narrowed window must still
-//! reach. They are the availability counterweight to the poisoning gates, and
-//! they are in this file rather than a new one precisely because the two
-//! directions have to be read together.
+//! upward — a re-anchor asks for 96 h, not 7 days — so the last gates in this
+//! file assert the opposite direction: what the narrowed window must still
+//! reach. They are in this file because the two directions have to be read
+//! together.
 
+mod catchup_world;
+mod helpers;
+
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use catchup_world::{world, OnlyLoopback};
 use haven_core::circle::CircleManager;
 use haven_core::relay::cursor::{
     since_for_stream, SubscribePhase, INBOX_GIFTWRAP_LOOKBACK_SECS,
     INBOX_RESUBSCRIBE_LOOKBACK_SECS, STREAM_INBOX_1059,
 };
 use haven_core::relay::live_sync::{Claim, LiveSyncCore, LiveSyncEvent, StopOutcome};
-use nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK;
+use haven_core::relay::scripted_relay::ScriptedRelay;
+use haven_core::util::unix_now_secs as now_secs;
+use helpers::signals::{signed_at, until_welcome, within};
+use helpers::CircleMember;
 use nostr::prelude::{
     Event, EventBuilder, EventId, Filter, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
 };
-use nostr_memory::MemoryDatabase;
-use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
-use nostr_sdk::local_relay::{LocalRelay, MockRelay, QueryPolicy, RelayBuilder};
-use nostr_sdk::prelude::{Client, NostrDatabase};
-use tempfile::TempDir;
-
-fn now_secs() -> i64 {
-    i64::try_from(Timestamp::now().as_secs()).unwrap()
-}
+use nostr_memory::prelude::{MemoryDatabase, NostrDatabase as _};
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::Client;
+use tokio::sync::{broadcast, Notify};
 
 /// A day before `start`'s own clock read, which the EOSE anchor — the REQ's
 /// open time — clears by a day: the cursor's first write is that anchor
@@ -88,41 +73,22 @@ fn now_secs() -> i64 {
 /// be it.
 const COLD_SEED_LOOKBACK_SECS: i64 = 86_400;
 
-/// Scales the wall-clock budget of the waits below.
-///
-/// Every `wait_*` in this file bounds how long a DELIVERY may take; none of
-/// them is the property under test. That distinction is what makes scaling
-/// them safe: the assertion is always "the thing arrived", so a larger budget
-/// can only remove a false negative — it can never let a broken build pass,
-/// because a delivery that never happens still exhausts any budget.
-///
-/// The budgets are sized for an uninstrumented build, where the whole target
-/// runs in ~7s. Under `cargo llvm-cov` every basic block carries counter
-/// updates, so the scale absorbs that.
-///
-/// It absorbs slowness and nothing else. An earlier version of this comment
-/// blamed the bound for the flake in CI runs 31216078806 and 31555665220 —
-/// "the bound was the problem, not the code under it" — and that was wrong.
-/// The code under it was the problem: the engine `Client` enabled nostr-sdk's
-/// `verify_subscriptions`, which discards the stored events a REQ replays
-/// before nostr-relay-pool registers that REQ's filter. Measured against a
-/// 120-second budget the forged wrap still never arrived: delivery was ~1ms or
-/// never, so no bound could have fixed it. See `build_engine_client` and
-/// `scripts/ci/check_engine_client_options.sh`.
-///
-/// Set by the coverage workflow. Absent or unparsable means 1, so an ordinary
-/// `cargo test` keeps today's fast feedback.
-fn wait_scale() -> u32 {
-    std::env::var("HAVEN_TEST_WAIT_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|s| *s >= 1)
-        .unwrap_or(1)
+/// A device with no circle, and the identity its inbox is asked for. Nothing it
+/// does may reach a host but loopback.
+fn device() -> (CircleMember, OnlyLoopback) {
+    let _ = world();
+    (CircleMember::running(), OnlyLoopback)
 }
 
-/// A delivery budget of `base_secs`, scaled for instrumented runs.
-fn wait_budget(base_secs: u64) -> Duration {
-    Duration::from_secs(base_secs * u64::from(wait_scale()))
+/// A live session over `device`'s stores.
+fn session(device: &CircleMember) -> LiveSyncCore {
+    LiveSyncCore::new_local(Arc::clone(&device.circle))
+}
+
+fn inbox_cursor(circle: &CircleManager) -> Option<i64> {
+    circle
+        .read_sync_cursor(STREAM_INBOX_1059)
+        .expect("cursor read")
 }
 
 /// A `kind:1059` routed at `recipient`'s `#p` tag, minted by a throwaway key
@@ -132,102 +98,57 @@ fn wait_budget(base_secs: u64) -> Duration {
 /// gated here looks at the ciphertext. The relay routes on `#p` and the kind,
 /// the live worker hands the JSON to the consumer, and the cursor question —
 /// the only thing under test — is settled before any peel is attempted. Using
-/// an opaque body keeps the fixture to the two fields an attacker actually
+/// an opaque body keeps the fixture to the two fields a sender actually
 /// controls: the routing tag and the timestamp.
 fn routed_giftwrap_at(recipient: PublicKey, created_at_secs: i64) -> Event {
-    EventBuilder::new(Kind::GiftWrap, "b3BhcXVl")
-        .tags(vec![Tag::public_key(recipient)])
-        .custom_created_at(Timestamp::from(u64::try_from(created_at_secs).unwrap()))
-        .sign_with_keys(&Keys::generate())
-        .unwrap()
+    signed_at(
+        EventBuilder::new(Kind::GiftWrap, "b3BhcXVl").tags([Tag::public_key(recipient)]),
+        &Keys::generate(),
+        Timestamp::from(u64::try_from(created_at_secs).unwrap()),
+    )
 }
 
+/// Sends `event` to the relay at `url` over a socket, which hands it to every
+/// live subscription it matches.
 async fn publish(url: &str, event: &Event) {
     let publisher = Client::builder().build();
     publisher.add_relay(url).await.unwrap();
     publisher.connect().await;
-    publisher.send_event(event).await.expect("publish");
+    let sent = publisher.send_event(event).await.expect("publish");
+    assert!(
+        !sent.success.is_empty(),
+        "premise: the relay took the event"
+    );
 }
 
-/// Waits (bounded) for a `Welcome` to surface on the engine bus — i.e. for a
-/// routed gift wrap to have travelled relay → receiver → worker → consumer.
-async fn wait_for_welcome(
-    bus: &mut tokio::sync::broadcast::Receiver<LiveSyncEvent>,
-    budget: Duration,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + budget;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        // A timeout ends the wait; anything else is judged on what it carried.
-        let Ok(received) = tokio::time::timeout(remaining, bus.recv()).await else {
-            return false;
-        };
-        match received {
-            Ok(LiveSyncEvent::Welcome { .. }) => return true,
-            // Any other event, or a LAGGED bus (events dropped — not evidence
-            // either way): keep waiting within the budget.
-            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
-        }
-    }
-}
-
-/// Waits (bounded) until every id in `expected` has surfaced as a `Welcome`,
-/// returning whatever is still missing when the budget runs out.
+/// Waits until every wrap in `expected` has surfaced as a `Welcome`.
 ///
 /// Plural because a fixture set that differs only in `created_at` is exactly how
-/// a lookback WIDTH is probed: [`wait_for_welcome`] returning on the first
-/// arrival cannot tell "both were fetched" from "the shallower one was".
-async fn wait_for_welcomes(
-    bus: &mut tokio::sync::broadcast::Receiver<LiveSyncEvent>,
-    expected: &[EventId],
-    budget: Duration,
-) -> Vec<EventId> {
-    let mut missing: Vec<EventId> = expected.to_vec();
-    let deadline = tokio::time::Instant::now() + budget;
-    while !missing.is_empty() {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let Ok(received) = tokio::time::timeout(remaining, bus.recv()).await else {
-            break;
-        };
-        match received {
-            Ok(LiveSyncEvent::Welcome { gift_wrap_json }) => {
-                if let Ok(event) = Event::from_json(&gift_wrap_json) {
-                    missing.retain(|id| *id != event.id);
-                }
+/// a lookback WIDTH is probed: one arrival cannot tell "both were fetched" from
+/// "the shallower one was".
+async fn until_welcomes(bus: &mut broadcast::Receiver<LiveSyncEvent>, expected: &[EventId]) {
+    let mut missing = expected.to_vec();
+    within("every expected gift wrap", async {
+        while !missing.is_empty() {
+            let said = bus.recv().await.expect("the bus drops and loses nothing");
+            if let LiveSyncEvent::Welcome { gift_wrap_json } = said {
+                let wrap = Event::from_json(&gift_wrap_json).expect("a gift wrap");
+                missing.retain(|id| *id != wrap.id);
             }
-            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
-    }
-    missing
+    })
+    .await;
 }
 
-/// Polls the inbox cursor until it exceeds `floor` (or the budget elapses).
-async fn wait_inbox_cursor_above(
-    manager: &CircleManager,
-    floor: Option<i64>,
-    budget: Duration,
-) -> Option<i64> {
-    let deadline = tokio::time::Instant::now() + budget;
-    loop {
-        let cur = manager.read_sync_cursor(STREAM_INBOX_1059).ok().flatten();
-        let advanced = match (cur, floor) {
-            (Some(c), Some(f)) => c > f,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if advanced || tokio::time::Instant::now() >= deadline {
-            return cur;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+/// The inbox cursor once an inbox REQ's end of stored events has written one
+/// above `floor`.
+async fn anchored_above(engine: &LiveSyncCore, circle: &CircleManager, floor: i64) -> i64 {
+    within(
+        "the inbox REQ's end of stored events advancing the cursor",
+        engine.settles_until_for_test(|| inbox_cursor(circle).is_some_and(|ms| ms > floor)),
+    )
+    .await;
+    inbox_cursor(circle).expect("a cursor above the floor")
 }
 
 /// THE GATE. A gift wrap dated far in the future is delivered on the inbox
@@ -236,30 +157,26 @@ async fn wait_inbox_cursor_above(
 /// keep its full per-phase lookback rather than collapsing to `now`.
 ///
 /// Both halves matter. The first is the anchor refusing the remote number; the
-/// second is the CONSEQUENCE the defect actually had, asserted directly, so a
+/// second is the consequence, asserted directly, so a
 /// future change that keeps the cursor "small enough" but still ahead of the
 /// clock cannot pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_clock() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
+    let relay = InboxRelay::run().await;
+    let url = relay.url.clone();
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let own = keys.public_key();
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
+    let own = device.keys.public_key();
 
     // A year ahead: far enough that no clock-skew tolerance anywhere could
     // excuse it, and far enough that `cursor - 7d` is still in the future.
     let forged_secs = now_secs() + 365 * 86_400;
-    publish(&url, &routed_giftwrap_at(own, forged_secs)).await;
+    let forged = routed_giftwrap_at(own, forged_secs);
+    relay.seed(&forged).await;
 
     let opened_at = now_secs();
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = session(&device);
     // Subscribe BEFORE start so the stored replay cannot be missed.
     let mut bus = engine.bus().subscribe();
     engine
@@ -271,14 +188,8 @@ async fn a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_c
     // Anti-vacuity, the load-bearing one: the forged wrap must actually reach
     // the receive path. If the relay never served it (or the `#p` filter never
     // matched), every cursor assertion below would hold for the trivial reason
-    // that nothing was delivered — and the defect this file pins would be
-    // untested rather than fixed.
-    let delivered = wait_for_welcome(&mut bus, wait_budget(10)).await;
-    assert!(
-        delivered,
-        "precondition: the future-dated gift wrap must have been DELIVERED on \
-         the inbox subscription, or the cursor gates below prove nothing"
-    );
+    // that nothing was delivered.
+    until_welcome(&mut bus, &forged.id).await;
 
     // The EOSE anchor writes the inbox cursor at the REQ's open time, at or
     // after `opened_at`; comparing against a fixed bound a day below the clock
@@ -286,27 +197,19 @@ async fn a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_c
     // anti-vacuity check race-free — by the time the welcome above surfaced,
     // the EOSE may already have landed.
     let max_cold_seed_ms = (after_start - COLD_SEED_LOOKBACK_SECS) * 1000;
-    let advanced = wait_inbox_cursor_above(&circle, Some(max_cold_seed_ms), wait_budget(10))
-        .await
-        .expect("the inbox REQ's end of stored events writes the cursor");
+    let advanced = anchored_above(&engine, &circle, max_cold_seed_ms).await;
 
-    // Anti-vacuity: the advance still happens on its own trusted signal.
-    // Without this the assertions below would pass just as well if the inbox
-    // advance had been deleted outright.
-    assert!(
-        advanced > max_cold_seed_ms,
-        "the inbox subscription's EOSE must advance the cursor off its cold \
-         seed, which cannot exceed {max_cold_seed_ms} ms (otherwise every \
-         assertion below holds vacuously); got {advanced} ms"
-    );
+    // That it came at all is the anti-vacuity: the advance still happens on its
+    // own trusted signal. Without it the assertions below would pass just as
+    // well if the inbox advance had been deleted outright.
 
     // THE INVARIANT.
     let settled = now_secs();
     assert!(
         advanced <= settled * 1000,
         "the inbox cursor must never sit above the local wall clock: got \
-         {advanced} ms against a clock of {settled} s. The delivered wrap was \
-         dated {forged_secs} s, which is what the defect wrote."
+         {advanced} ms against a clock of {settled} s, with a delivered wrap \
+         dated {forged_secs} s"
     );
     assert!(
         advanced >= opened_at * 1000,
@@ -322,8 +225,8 @@ async fn a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_c
     // THE CONSEQUENCE, asserted directly, in BOTH phases. A cursor ahead of the
     // clock collapses the inbox lookback to nothing, and NIP-59 backdates every
     // genuine wrap by up to 48h — so a floor at `now` hides even one published
-    // this second. The two phases now buy different widths, and the poisoning
-    // has to be excluded from each of them: a `Resubscribe`-only check would
+    // this second. The two phases buy different widths, and each
+    // has to keep its own: a `Resubscribe`-only check would
     // leave every cold start unguarded, and vice versa.
     for (phase, lookback) in [
         (SubscribePhase::Initial, INBOX_GIFTWRAP_LOOKBACK_SECS),
@@ -346,24 +249,18 @@ async fn a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_c
 /// — must move the cursor nowhere.
 ///
 /// The generation's one advance is already spent, and a live delivery carries no
-/// completeness claim of its own. Under the defect this was the second lever:
-/// every arriving wrap re-raised the cursor to its own timestamp, so the
-/// attacker did not even need to win a race with the stored replay.
+/// completeness claim of its own: every arriving wrap re-raising the cursor to
+/// its own timestamp would let any sender move it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
+    let relay = InboxRelay::run().await;
+    let url = relay.url.clone();
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let own = keys.public_key();
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
+    let own = device.keys.public_key();
 
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = session(&device);
     engine
         .start(&[], std::slice::from_ref(&url))
         .await
@@ -374,16 +271,7 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
     // EOSE has already landed would sample the advanced value and make the
     // precondition trivially false. See the first test.
     let max_cold_seed_ms = (after_start - COLD_SEED_LOOKBACK_SECS) * 1000;
-    let anchored = wait_inbox_cursor_above(&circle, Some(max_cold_seed_ms), wait_budget(10))
-        .await
-        .expect("cursor reads back");
-    assert!(
-        anchored > max_cold_seed_ms,
-        "precondition: the EOSE anchor must have been redeemed already"
-    );
-
-    // Let whole seconds pass so a per-event advance would be unmistakable.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let anchored = anchored_above(&engine, &circle, max_cold_seed_ms).await;
     let live_secs = now_secs() + 86_400;
     assert!(
         live_secs * 1000 > anchored,
@@ -396,23 +284,13 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
     // The worker is serial: once a wrap published after the live one has
     // surfaced, the live one's handling has ended, so a cursor it moved has
     // already moved. A window of wall clock would pass if it moved late.
-    assert!(
-        wait_for_welcomes(&mut bus, &[live.id], wait_budget(10))
-            .await
-            .is_empty(),
-        "premise: the live wrap reaches the worker"
-    );
+    until_welcome(&mut bus, &live.id).await;
     let sentinel = routed_giftwrap_at(own, live_secs);
     publish(&url, &sentinel).await;
-    assert!(
-        wait_for_welcomes(&mut bus, &[sentinel.id], wait_budget(10))
-            .await
-            .is_empty(),
-        "premise: the wrap published after the live one reaches the worker"
-    );
+    until_welcome(&mut bus, &sentinel.id).await;
 
     assert_eq!(
-        circle.read_sync_cursor(STREAM_INBOX_1059).unwrap(),
+        inbox_cursor(&circle),
         Some(anchored),
         "a delivered gift wrap must move the inbox cursor NOWHERE: its outer \
          created_at ({live_secs} s) is chosen by whoever wrapped it, and a wrap \
@@ -424,40 +302,27 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
 
 /// The anchored advance persists across a session restart and never regresses —
 /// and a second session does not re-advance past what it earned.
-///
-/// The original defect's damage was durable (a poisoned cursor survived every
-/// restart), so its fix has to be durable too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_anchored_inbox_cursor_survives_a_restart() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
+    let relay = InboxRelay::run().await;
+    let url = relay.url.clone();
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let own = keys.public_key();
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
+    let own = device.keys.public_key();
 
-    publish(&url, &routed_giftwrap_at(own, now_secs() + 365 * 86_400)).await;
+    relay
+        .seed(&routed_giftwrap_at(own, now_secs() + 365 * 86_400))
+        .await;
 
-    let engine1 = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine1 = session(&device);
     engine1
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session 1");
     // A day below the clock read once `start` returned — see the first test.
     let max_cold_seed_ms = (now_secs() - COLD_SEED_LOOKBACK_SECS) * 1000;
-    let advanced = wait_inbox_cursor_above(&circle, Some(max_cold_seed_ms), wait_budget(10))
-        .await
-        .expect("cursor reads back");
-    assert!(
-        advanced > max_cold_seed_ms,
-        "precondition: the anchor redeemed"
-    );
-
+    let advanced = anchored_above(&engine1, &circle, max_cold_seed_ms).await;
     // Rule 14 (single live session per MLS DB): session 2 re-opens the SAME
     // store, so session 1's supervisor tasks must be joined first.
     assert_ne!(
@@ -466,29 +331,25 @@ async fn the_anchored_inbox_cursor_survives_a_restart() {
         "session 1 must be fully drained before session 2 opens the same store"
     );
     assert_eq!(
-        circle.read_sync_cursor(STREAM_INBOX_1059).unwrap(),
+        inbox_cursor(&circle),
         Some(advanced),
         "the anchored cursor must persist across a session teardown"
     );
 
     // Reopen the STORE, not just the session: the persisted value has to come
-    // back off disk, which is where the defect's damage lived. The engine holds
-    // its own `Arc<CircleManager>`, so it has to go too before the Rule-14
-    // single-session guard will let the file be reopened.
+    // back off disk. The engine holds its own `Arc<CircleManager>`, so it has to
+    // go too before the Rule-14 single-session guard lets the file be reopened.
     drop(engine1);
     drop(circle);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let reopened = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("reopen"));
+    let device = device.reopen();
+    let reopened = Arc::clone(&device.circle);
     assert_eq!(
-        reopened.read_sync_cursor(STREAM_INBOX_1059).unwrap(),
+        inbox_cursor(&reopened),
         Some(advanced),
         "and across a full process restart"
     );
 
-    let engine2 = LiveSyncCore::new_local(
-        Arc::clone(&reopened),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine2 = session(&device);
     engine2
         .start(&[], std::slice::from_ref(&url))
         .await
@@ -496,19 +357,12 @@ async fn the_anchored_inbox_cursor_survives_a_restart() {
     // Its EOSE is taken in after every wrap it replayed, the future-dated one
     // included: whatever the replay could do to the cursor is done by then.
     let relay_url = RelayUrl::parse(&url).expect("a relay url");
-    assert!(
-        tokio::time::timeout(
-            wait_budget(10),
-            engine2.settles_until_for_test(|| engine2.endpoint_settled_for_test(&relay_url)),
-        )
-        .await
-        .is_ok(),
-        "premise: session 2's inbox REQ is answered to its end"
-    );
-    let after_restart = reopened
-        .read_sync_cursor(STREAM_INBOX_1059)
-        .unwrap()
-        .unwrap();
+    within(
+        "the end of session 2's inbox REQ",
+        engine2.settles_until_for_test(|| engine2.endpoint_settled_for_test(&relay_url)),
+    )
+    .await;
+    let after_restart = inbox_cursor(&reopened).expect("cursor present");
     assert!(
         after_restart >= advanced,
         "a restart must never regress the persisted cursor: {after_restart} ms \
@@ -523,30 +377,25 @@ async fn the_anchored_inbox_cursor_survives_a_restart() {
     let _ = engine2.stop().await;
 }
 
-/// An install that ALREADY carries a poisoned cursor is repaired on the next
-/// session start.
+/// A cursor that reads ahead of the local clock — a clock set back is enough to
+/// leave one — is repaired on the next session start.
 ///
-/// Deleting the write path stops new poisoning but does nothing for a device
-/// that took one before the fix — and nothing in the advance path can ever undo
-/// it, because that path is monotonic-max. Without this repair such an install
-/// stays pinned at `now` for as long as the attacker's timestamp says, which is
-/// as long as they like.
+/// The advance path is monotonic-max, so nothing in it can ever bring such a
+/// value back down: without this repair every later REQ floor stays at `now`
+/// until the clock catches up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cursor_poisoned_by_a_pre_fix_build_is_repaired_on_the_next_start() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
+async fn a_cursor_ahead_of_the_local_clock_is_repaired_on_the_next_start() {
+    let relay = InboxRelay::run().await;
+    let url = relay.url.clone();
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
 
-    // Exactly what the pre-fix path wrote: the wrap's outer `created_at`, in ms,
-    // unclamped. A year ahead.
-    let poisoned_secs = now_secs() + 365 * 86_400;
+    // A year ahead.
+    let ahead_secs = now_secs() + 365 * 86_400;
     circle
-        .advance_sync_cursor(STREAM_INBOX_1059, poisoned_secs * 1000)
-        .expect("plant the poisoned cursor");
+        .advance_sync_cursor(STREAM_INBOX_1059, ahead_secs * 1000)
+        .expect("plant a cursor ahead of the clock");
 
     // Precondition: this really is the failure mode. With the cursor a year
     // ahead, the derived REQ floor collapses onto `now` — and NIP-59 backdates
@@ -555,37 +404,31 @@ async fn a_cursor_poisoned_by_a_pre_fix_build_is_repaired_on_the_next_start() {
     assert_eq!(
         since_for_stream(
             STREAM_INBOX_1059,
-            poisoned_secs * 1000,
+            ahead_secs * 1000,
             SubscribePhase::Initial,
             before
         ),
         before,
-        "precondition: a future cursor must pin the floor at `now`, or this \
-         test is not about the defect"
+        "precondition: a future cursor must pin the floor at `now`, or there is \
+         nothing to repair"
     );
 
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = session(&device);
     engine
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session");
 
-    let repaired = circle
-        .read_sync_cursor(STREAM_INBOX_1059)
-        .unwrap()
-        .expect("cursor present");
+    let repaired = inbox_cursor(&circle).expect("cursor present");
     let after = now_secs();
     assert!(
         repaired <= after * 1000,
-        "the poisoned cursor must be clamped back to the local clock on start: \
+        "the cursor must be clamped back to the local clock on start: \
          got {repaired} ms against a clock of {after} s"
     );
     assert!(
-        repaired < poisoned_secs * 1000,
-        "precondition: the clamp must actually have moved it off {poisoned_secs} s"
+        repaired < ahead_secs * 1000,
+        "precondition: the clamp must actually have moved it off {ahead_secs} s"
     );
     for (phase, lookback) in [
         (SubscribePhase::Initial, INBOX_GIFTWRAP_LOOKBACK_SECS),
@@ -607,7 +450,7 @@ async fn a_cursor_poisoned_by_a_pre_fix_build_is_repaired_on_the_next_start() {
 ///
 /// The complement of the test above, and the reason the repair is a conditional
 /// UPDATE rather than a reset: "re-floor the inbox cursor on every start" would
-/// also "fix" the poisoning, and would silently re-open a window the device had
+/// also undo a cursor ahead of the clock, and would silently re-open a window the device had
 /// already closed on every launch — the same availability failure from the
 /// other side, self-inflicted every time the app opens.
 ///
@@ -617,13 +460,11 @@ async fn a_cursor_poisoned_by_a_pre_fix_build_is_repaired_on_the_next_start() {
 /// legitimate EOSE advance to `now` land on the same value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_start_never_lowers_a_healthy_inbox_cursor() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
+    let relay = InboxRelay::run().await;
+    let url = relay.url.clone();
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
 
     // A perfectly ordinary cursor: an hour old, comfortably below the clock.
     let healthy_ms = (now_secs() - 3600) * 1000;
@@ -631,20 +472,14 @@ async fn a_session_start_never_lowers_a_healthy_inbox_cursor() {
         .advance_sync_cursor(STREAM_INBOX_1059, healthy_ms)
         .expect("plant a healthy cursor");
 
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = session(&device);
     engine
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session");
 
     // Read it immediately, before the EOSE anchor can legitimately raise it.
-    let after_start = circle
-        .read_sync_cursor(STREAM_INBOX_1059)
-        .unwrap()
-        .expect("cursor present");
+    let after_start = inbox_cursor(&circle).expect("cursor present");
     assert!(
         after_start >= healthy_ms,
         "the future-cursor repair must leave a healthy cursor alone: \
@@ -659,13 +494,14 @@ async fn a_session_start_never_lowers_a_healthy_inbox_cursor() {
 // ---------------------------------------------------------------------------
 
 /// NIP-59's maximum backdate, read from the PINNED CRATE, not written down: a
-/// sender subtracts a uniform offset in `0..RANGE_RANDOM_TIMESTAMP_TWEAK` from
-/// the wrapper's build time, so this is the largest gap a conformant sender can
-/// put between a wrap's ARRIVAL and its `created_at`. A crate bump that widens
-/// it makes the fixtures below reach past the bound and these gates go red —
-/// which is the whole point of not hard-coding 172 800.
+/// sender subtracts a uniform offset below it from the wrapper's build time, so
+/// this is the largest gap a conformant sender can put between a wrap's ARRIVAL
+/// and its `created_at`. A bump that widens it makes the fixtures below reach
+/// past the bound and these gates go red — which is the whole point of not
+/// hard-coding 172 800.
 fn max_nip59_backdate_secs() -> i64 {
-    i64::try_from(RANGE_RANDOM_TIMESTAMP_TWEAK.end).expect("the tweak range fits in i64")
+    i64::try_from(transport_nostr_adapter::NIP59_TIMESTAMP_TWEAK_SECS)
+        .expect("the tweak range fits in i64")
 }
 
 /// Records the `since` of every `kind:1059` REQ the relay is asked to serve.
@@ -675,30 +511,62 @@ fn max_nip59_backdate_secs() -> i64 {
 /// the derived floor is observable from outside `haven-core`. Reading the
 /// delivered events instead could not tell "asked for 96 h" from "asked for 7
 /// days and the extra five days happened to be empty".
-#[derive(Debug)]
-struct RecordInboxSince {
+#[derive(Debug, Default)]
+struct InboxReqs {
     /// One entry per inbox REQ, in arrival order. `None` = a REQ with no
     /// `since` at all, i.e. the forbidden "send all history" window.
-    seen: Arc<Mutex<Vec<Option<i64>>>>,
+    seen: Mutex<Vec<Option<i64>>>,
+    heard: Notify,
 }
 
-impl QueryPolicy for RecordInboxSince {
-    fn admit_query<'a>(
-        &'a self,
-        query: &'a Filter,
-        _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
-        if query
+impl InboxReqs {
+    /// Records `query` when it asks for gift wraps, and says whether it does.
+    fn hear(&self, query: &Filter) -> bool {
+        let inbox = query
             .kinds
             .as_ref()
-            .is_some_and(|kinds| kinds.contains(&Kind::GiftWrap))
-        {
+            .is_some_and(|kinds| kinds.contains(&Kind::GiftWrap));
+        if inbox {
             let since = query
                 .since
                 .map(|t| i64::try_from(t.as_secs()).unwrap_or(i64::MAX));
             self.seen.lock().expect("recorder mutex").push(since);
+            self.heard.notify_waiters();
         }
-        Box::pin(async { PolicyResult::Accept })
+        inbox
+    }
+
+    /// The inbox REQ floors recorded, oldest first, once there are `count`.
+    async fn until(&self, count: usize) -> Vec<Option<i64>> {
+        within("the inbox REQs", async {
+            loop {
+                // Armed before the read, so a REQ recorded in between still
+                // wakes it.
+                let heard = self.heard.notified();
+                tokio::pin!(heard);
+                heard.as_mut().enable();
+                let seen = self.seen.lock().expect("recorder mutex").clone();
+                if seen.len() >= count {
+                    return seen;
+                }
+                heard.await;
+            }
+        })
+        .await
+    }
+}
+
+#[derive(Debug)]
+struct RecordInboxSince(Arc<InboxReqs>);
+
+impl QueryPolicy for RecordInboxSince {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut Filter,
+        _addr: &'a SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+        self.0.hear(query);
+        Box::pin(async { QueryPolicyResult::Accept })
     }
 }
 
@@ -714,30 +582,26 @@ impl QueryPolicy for RecordInboxSince {
 struct InboxRelay {
     _relay: LocalRelay,
     url: String,
-    db: MemoryDatabase,
-    seen: Arc<Mutex<Vec<Option<i64>>>>,
+    db: Arc<MemoryDatabase>,
+    reqs: Arc<InboxReqs>,
 }
 
 impl InboxRelay {
     async fn run() -> Self {
         let _ = haven_core::relay::allow_ws_loopback_for_test();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        let relay = LocalRelay::new(RelayBuilder::default().database(db.clone()).query_policy(
-            RecordInboxSince {
-                seen: Arc::clone(&seen),
-            },
-        ));
+        let reqs = Arc::new(InboxReqs::default());
+        let db = Arc::new(MemoryDatabase::unbounded());
+        let relay = LocalRelay::builder()
+            .database(Arc::clone(&db))
+            .query_policy(RecordInboxSince(Arc::clone(&reqs)))
+            .build();
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         Self {
             _relay: relay,
             url,
             db,
-            seen,
+            reqs,
         }
     }
 
@@ -750,24 +614,6 @@ impl InboxRelay {
              test has nothing to fetch"
         );
     }
-
-    /// The inbox REQ floors recorded so far, oldest first.
-    fn inbox_since_values(&self) -> Vec<Option<i64>> {
-        self.seen.lock().expect("recorder mutex").clone()
-    }
-
-    /// Waits (bounded) until at least `count` inbox REQs have been recorded,
-    /// then returns them. Bounds a DELIVERY, never the property under test.
-    async fn wait_for_inbox_reqs(&self, count: usize, budget: Duration) -> Vec<Option<i64>> {
-        let deadline = tokio::time::Instant::now() + budget;
-        loop {
-            let seen = self.inbox_since_values();
-            if seen.len() >= count || tokio::time::Instant::now() >= deadline {
-                return seen;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
 }
 
 /// Starts an engine on `relays` with no circles and waits for the inbox anchor
@@ -778,29 +624,20 @@ impl InboxRelay {
 /// number the caller chose, rather than one derived from `start`'s own clock
 /// read.
 async fn engine_anchored_on(
-    circle: &Arc<CircleManager>,
+    device: &CircleMember,
     relays: &[String],
     planted_cursor_secs: i64,
 ) -> (LiveSyncCore, i64) {
     let planted_ms = planted_cursor_secs * 1000;
+    let circle = &device.circle;
     circle
         .advance_sync_cursor(STREAM_INBOX_1059, planted_ms)
         .expect("plant a healthy cursor");
 
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = session(device);
     engine.start(&[], relays).await.expect("start session");
 
-    let anchored = wait_inbox_cursor_above(circle, Some(planted_ms), wait_budget(10))
-        .await
-        .expect("the planted cursor always reads back");
-    assert!(
-        anchored > planted_ms,
-        "precondition: the inbox REQ's EOSE must have advanced the cursor off \
-         the planted value ({planted_ms} ms); got {anchored} ms"
-    );
+    let anchored = anchored_above(&engine, circle, planted_ms).await;
     // The first EOSE advances the cursor; every other relay owes the inbox the
     // `since` it was asked until its own EOSE (Security Rule 12), and the next
     // REQ asks a relay still owing from there.
@@ -810,15 +647,11 @@ async fn engine_anchored_on(
             circle.inbox_floor_for_test(key.as_str()).is_none()
         })
     };
-    assert!(
-        tokio::time::timeout(
-            wait_budget(10),
-            engine.settles_until_for_test(every_relay_answered)
-        )
-        .await
-        .is_ok(),
-        "precondition: every inbox relay must have answered the first REQ to its end"
-    );
+    within(
+        "every inbox relay's end of the first REQ",
+        engine.settles_until_for_test(every_relay_answered),
+    )
+    .await;
     (engine, anchored)
 }
 
@@ -835,22 +668,20 @@ async fn engine_anchored_on(
 /// re-advertises the one query that links its npub to itself — and replays a
 /// week of gift wraps — several times an hour.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_resubscribe_asks_for_two_days_plus_an_hour_never_seven() {
+async fn a_resubscribe_asks_for_ninety_six_hours_never_seven_days() {
     let relay = InboxRelay::run().await;
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let (device, _loopback) = device();
 
     let planted_secs = now_secs() - 600;
     let (engine, anchored_ms) =
-        engine_anchored_on(&circle, std::slice::from_ref(&relay.url), planted_secs).await;
+        engine_anchored_on(&device, std::slice::from_ref(&relay.url), planted_secs).await;
 
     engine
         .resume_after_background(Claim::Foreground)
         .await
         .expect("re-anchor succeeds");
-    let seen = relay.wait_for_inbox_reqs(2, wait_budget(10)).await;
+    let seen = relay.reqs.until(2).await;
 
     assert_eq!(
         seen.len(),
@@ -901,28 +732,24 @@ async fn a_resubscribe_asks_for_two_days_plus_an_hour_never_seven() {
 async fn a_first_ever_start_with_no_cursor_asks_for_seven_days() {
     let relay = InboxRelay::run().await;
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
     assert_eq!(
-        circle.read_sync_cursor(STREAM_INBOX_1059).unwrap(),
+        inbox_cursor(&circle),
         None,
         "precondition: the store must carry no inbox cursor, or this asserts \
          the wrong phase"
     );
 
     let before = now_secs();
-    let engine = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine = session(&device);
     engine
         .start(&[], std::slice::from_ref(&relay.url))
         .await
         .expect("start session");
     let after = now_secs();
 
-    let seen = relay.wait_for_inbox_reqs(1, wait_budget(10)).await;
+    let seen = relay.reqs.until(1).await;
     let floor = seen
         .first()
         .copied()
@@ -944,83 +771,44 @@ async fn a_first_ever_start_with_no_cursor_asks_for_seven_days() {
 /// cursor is written to narrow the next one to 96 hours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_cut_before_its_inbox_end_leaves_the_next_start_seven_days() {
-    let relay = haven_core::relay::scripted_relay::ScriptedRelay::start();
+    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let relay = ScriptedRelay::start();
     let url = relay.url().to_owned();
-    let floors: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
-    let heard = Arc::new(tokio::sync::Notify::new());
-    let recorded = Arc::clone(&floors);
-    let told = Arc::clone(&heard);
-    relay.answer(
-        move |filter| {
-            let inbox = filter
-                .kinds
-                .as_ref()
-                .is_some_and(|kinds| kinds.contains(&nostr::prelude::Kind::GiftWrap));
-            if inbox {
-                recorded
-                    .lock()
-                    .expect("recorder mutex")
-                    .push(filter.since.map(|since| since.as_secs()));
-                told.notify_waiters();
-            }
-            inbox
-        },
-        Vec::new(),
-    );
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let asked = |count: usize| {
-        let floors = Arc::clone(&floors);
-        let heard = Arc::clone(&heard);
-        async move {
-            let deadline = tokio::time::Instant::now() + wait_budget(10);
-            loop {
-                // Armed before the read, so a REQ recorded in between still wakes it.
-                let next = heard.notified();
-                tokio::pin!(next);
-                next.as_mut().enable();
-                let seen = floors.lock().expect("recorder mutex").clone();
-                if seen.len() >= count || tokio::time::timeout_at(deadline, next).await.is_err() {
-                    return floors.lock().expect("recorder mutex").clone();
-                }
-            }
-        }
-    };
-
+    let reqs = Arc::new(InboxReqs::default());
+    let recorded = Arc::clone(&reqs);
+    // Takes the inbox REQ and never ends it.
+    relay.answer(move |filter| recorded.hear(filter), Vec::new());
+    let (device, _loopback) = device();
     let first_before = now_secs();
-    let first = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let first = session(&device);
     first
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session 1");
     let first_after = now_secs();
-    assert_eq!(asked(1).await.len(), 1, "premise: the inbox was asked for");
+    assert_eq!(
+        reqs.until(1).await.len(),
+        1,
+        "premise: the inbox was asked for"
+    );
     assert_ne!(
         first.stop().await,
         StopOutcome::TimedOut,
         "session 1 drains"
     );
 
-    let second = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let second = session(&device);
     second
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session 2");
     let after = now_secs();
-    let sinces = asked(2).await;
+    let sinces = reqs.until(2).await;
     let since_of = |at: usize| {
         sinces
             .get(at)
             .copied()
             .flatten()
-            .and_then(|since| i64::try_from(since).ok())
             .expect("each start put a since on the wire")
     };
     let (first_since, floor) = (since_of(0), since_of(1));
@@ -1045,20 +833,19 @@ async fn a_start_cut_before_its_inbox_end_leaves_the_next_start_seven_days() {
 /// The engine is no longer a process-lifetime thing: turning background sharing
 /// off stops it, and the next foreground glance builds a new core and calls
 /// `start` again. Keying the inbox width on "is this core fresh" rather than
-/// "is the cursor known" therefore bought a seven-day gift-wrap replay, keyed on
-/// this device's `#p`, on every one of those cycles — and undebounced, because
-/// the 60 s resume gate guards `resume_after_background`, which no-ops on a
-/// stopped engine.
+/// "is the cursor known" would buy a seven-day gift-wrap replay, keyed on this
+/// device's `#p`, on every one of those cycles — and undebounced, because the
+/// 60 s resume gate guards `resume_after_background`, which no-ops on a stopped
+/// engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restart_on_a_known_cursor_asks_for_forty_nine_hours_not_seven_days() {
+async fn a_restart_on_a_known_cursor_asks_for_ninety_six_hours_not_seven_days() {
     let relay = InboxRelay::run().await;
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let (device, _loopback) = device();
+    let circle = Arc::clone(&device.circle);
 
     let (engine1, _) =
-        engine_anchored_on(&circle, std::slice::from_ref(&relay.url), now_secs() - 600).await;
+        engine_anchored_on(&device, std::slice::from_ref(&relay.url), now_secs() - 600).await;
 
     // Rule 14 (single live session per MLS DB): session 1's supervisor tasks
     // must be joined before a second core runs against the same store.
@@ -1067,22 +854,17 @@ async fn a_restart_on_a_known_cursor_asks_for_forty_nine_hours_not_seven_days() 
         StopOutcome::TimedOut,
         "session 1 must be fully drained before session 2 starts"
     );
-    let carried_secs = circle
-        .read_sync_cursor(STREAM_INBOX_1059)
-        .unwrap()
+    let carried_secs = inbox_cursor(&circle)
         .expect("session 1 anchored a cursor")
         .div_euclid(1000);
 
-    let engine2 = LiveSyncCore::new_local(
-        Arc::clone(&circle),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let engine2 = session(&device);
     engine2
         .start(&[], std::slice::from_ref(&relay.url))
         .await
         .expect("start session 2");
 
-    let seen = relay.wait_for_inbox_reqs(2, wait_budget(10)).await;
+    let seen = relay.reqs.until(2).await;
     assert_eq!(
         seen.len(),
         2,
@@ -1093,83 +875,61 @@ async fn a_restart_on_a_known_cursor_asks_for_forty_nine_hours_not_seven_days() 
         seen[1],
         Some(carried_secs - 345_600),
         "the RESTART must ask from the persisted cursor minus 96 h. A literal, \
-         so a bound that slides with the constant cannot hide here — and the \
-         value this replaces was {} (seven days), asked on every sharing-off \
-         glance cycle",
-        carried_secs - 604_800,
+         so a bound that slides with the constant cannot hide here"
     );
 
     let _ = engine2.stop().await;
 }
 
 /// A wrap that reached the relay AFTER the last EOSE, backdated by the NIP-59
-/// maximum, is still fetched by the bounded re-anchor — and so is the same wrap
-/// from a sender whose clock is nearly an hour slow.
+/// maximum, is still fetched by the bounded re-anchor — and so are the same wrap
+/// from a sender whose clock is nearly an hour slow, and one at the age a
+/// Welcome is last sent again.
 ///
-/// Two fixtures, because the constant has two summands and each buys a distinct
-/// guarantee:
+/// Three fixtures, because each depth buys a distinct guarantee:
 ///
 /// * `cursor − 48 h` is what a CONFORMANT sender with an accurate clock
-///   produces at the worst end of `RANGE_RANDOM_TIMESTAMP_TWEAK`. Two days of
-///   lookback is what covers it.
+///   produces at the worst end of `NIP59_TIMESTAMP_TWEAK_SECS`.
 /// * `cursor − 48 h − 59 m 59 s` is the same wrap from a sender whose clock is
-///   slow by just under the margin. The extra hour is the ONLY thing that
-///   covers it, and a bound of exactly 172 800 s drops it — which is precisely
-///   the boundary Residual 1 names.
+///   slow: a bound of exactly 172 800 s drops it.
+/// * `cursor − 95 h` is a Welcome sent again, byte for byte, as late as one is
+///   (`relay::runtime_transport`), an hour inside the 96 h window.
 ///
-/// Both are seeded straight into the relay's store, so neither ever crossed a
-/// socket and neither has a live-delivery path: a REQ whose floor admits them is
-/// the only way either can arrive.
+/// All are seeded straight into the relay's store, so none ever crossed a
+/// socket and none has a live-delivery path: a REQ whose floor admits them is
+/// the only way any can arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrap_backdated_forty_eight_hours_published_after_the_last_open_is_still_delivered() {
     let relay = InboxRelay::run().await;
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let own = keys.public_key();
+    let (device, _loopback) = device();
+    let own = device.keys.public_key();
 
     let (engine, anchored_ms) =
-        engine_anchored_on(&circle, std::slice::from_ref(&relay.url), now_secs() - 600).await;
+        engine_anchored_on(&device, std::slice::from_ref(&relay.url), now_secs() - 600).await;
     let anchored_secs = anchored_ms.div_euclid(1000);
 
     let accurate_clock = routed_giftwrap_at(own, anchored_secs - max_nip59_backdate_secs());
     // Literal, not `INBOX_RESUBSCRIBE_LOOKBACK_SECS - 1`: an offset derived from
     // the constant slides with it and would still be delivered at any bound.
     let slow_clock = routed_giftwrap_at(own, anchored_secs - 176_399);
-    assert!(
-        slow_clock.created_at < accurate_clock.created_at,
-        "precondition: the slow-clock fixture must sit BELOW the accurate one, \
-         inside the hour of margin that is the only thing covering it"
-    );
+    let sent_again = routed_giftwrap_at(own, anchored_secs - 95 * 3600);
 
     let mut bus = engine.bus().subscribe();
     relay.seed(&accurate_clock).await;
     relay.seed(&slow_clock).await;
+    relay.seed(&sent_again).await;
 
     engine
         .resume_after_background(Claim::Foreground)
         .await
         .expect("re-anchor succeeds");
 
-    let missing = wait_for_welcomes(
-        &mut bus,
-        &[accurate_clock.id, slow_clock.id],
-        wait_budget(10),
-    )
-    .await;
-    assert!(
-        missing.is_empty(),
-        "every conformant gift wrap at or above the re-anchor floor of {} s \
-         must be delivered — the accurate-clock one is {} s and the \
-         nearly-an-hour-slow one is {} s; missing: {missing:?}",
-        anchored_secs - 345_600,
-        accurate_clock.created_at.as_secs(),
-        slow_clock.created_at.as_secs(),
-    );
+    // Every conformant gift wrap at or above the re-anchor floor is delivered.
+    until_welcomes(&mut bus, &[accurate_clock.id, slow_clock.id, sent_again.id]).await;
 
     // The floor is what let them through, stated as the wire fact.
-    let seen = relay.wait_for_inbox_reqs(2, wait_budget(10)).await;
+    let seen = relay.reqs.until(2).await;
     assert_eq!(
         seen.last().copied().flatten(),
         Some(anchored_secs - 345_600),
@@ -1188,20 +948,18 @@ async fn a_wrap_backdated_forty_eight_hours_published_after_the_last_open_is_sti
 /// gets asked from the shared floor, which by then has marched on. That is the
 /// residual, and this stages its compressed form: a wrap that exists in exactly
 /// one relay's store, dated a full 48 h below the shared cursor. It comes back,
-/// and the two relays are provably asked the same question. At ~50 h below it
-/// would not come back, which is what the constant documents.
+/// and the two relays are provably asked the same question. Past 96 h below it
+/// it would not come back, which is what the constant documents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrap_only_the_slow_inbox_relay_holds_is_fetched_within_the_lookback() {
     let answering = InboxRelay::run().await;
     let lagging = InboxRelay::run().await;
 
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let own = keys.public_key();
+    let (device, _loopback) = device();
+    let own = device.keys.public_key();
 
     let relays = vec![answering.url.clone(), lagging.url.clone()];
-    let (engine, anchored_ms) = engine_anchored_on(&circle, &relays, now_secs() - 600).await;
+    let (engine, anchored_ms) = engine_anchored_on(&device, &relays, now_secs() - 600).await;
     let anchored_secs = anchored_ms.div_euclid(1000);
 
     let wrap = routed_giftwrap_at(own, anchored_secs - max_nip59_backdate_secs());
@@ -1223,22 +981,17 @@ async fn a_wrap_only_the_slow_inbox_relay_holds_is_fetched_within_the_lookback()
         .await
         .expect("re-anchor succeeds");
 
-    assert!(
-        wait_for_welcome(&mut bus, wait_budget(10)).await,
-        "a wrap only the lagging inbox relay holds must still be fetched while \
-         it sits inside the {INBOX_RESUBSCRIBE_LOOKBACK_SECS} s lookback: its \
-         created_at is {} s, the shared floor is {} s",
-        anchored_secs - max_nip59_backdate_secs(),
-        anchored_secs - INBOX_RESUBSCRIBE_LOOKBACK_SECS,
-    );
+    // A wrap only the lagging inbox relay holds is fetched while it sits inside
+    // the lookback below the shared floor.
+    until_welcome(&mut bus, &wrap.id).await;
 
     // The un-keyed anchor, stated as the wire fact that makes the residual real:
     // the relay that was behind is asked from the SHARED floor, not from its own
     // last EOSE — so how far behind it may fall is decided by this constant
     // alone.
     let shared_floor = Some(anchored_secs - 345_600);
-    let asked_answering = answering.wait_for_inbox_reqs(2, wait_budget(10)).await;
-    let asked_lagging = lagging.wait_for_inbox_reqs(2, wait_budget(10)).await;
+    let asked_answering = answering.reqs.until(2).await;
+    let asked_lagging = lagging.reqs.until(2).await;
     assert_eq!(asked_answering.last().copied().flatten(), shared_floor);
     assert_eq!(asked_lagging.last().copied().flatten(), shared_floor);
 
