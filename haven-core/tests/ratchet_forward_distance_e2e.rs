@@ -1,29 +1,31 @@
 //! A receiver that misses too many consecutive messages from one peer goes
-//! permanently deaf to that peer — and a commit is what gets it hearing again.
+//! deaf to that peer for the rest of the epoch — and a commit is what gets it
+//! hearing again.
 //!
 //! # The failure (C4)
 //!
 //! `OpenMLS` keeps a per-sender decryption ratchet and refuses to wind it further
 //! than `SenderRatchetConfiguration::maximum_forward_distance` past its head
 //! (`sender_ratchet.rs::secret_for_decryption` → `TooDistantInTheFuture`). A
-//! ratchet cannot be rewound, and a Haven circle's epoch only moves when its
-//! membership changes, so once a member has missed more than that many
-//! application messages from one peer, **every** later message from that peer
-//! fails forever. At the worst cadence Haven publishes (one fix every 72 s) that
-//! is a bit over 20 hours of one-way silence.
+//! ratchet cannot be rewound, and nothing moves a circle's epoch by itself, so
+//! once a member has missed more than that many application messages from one
+//! peer, **every** later message from that peer fails until the circle's epoch
+//! changes. At the worst cadence Haven publishes (one fix every 72 s) that is a
+//! bit over 20 hours of one-way silence.
 //!
 //! # What each half of this file proves
 //!
 //! * `the_forward_distance_boundary_is_mdks_own_and_a_self_update_resets_it`
 //!   is the MECHANISM, walked to the real boundary. It drives `OpenMLS` directly,
 //!   at the configuration MDK installs — `cgka_engine::wire_format::join_config`
-//!   is what MDK hands `StagedWelcome::new_from_welcome`
-//!   (`group_lifecycle.rs:518-522`), so the receiver under test runs MDK's own
-//!   `maximum_forward_distance`, read at runtime rather than hard-coded. That
-//!   makes this test the detector the upstream ask needs
-//!   (`docs/MDK_UPSTREAM_TRACKER.md` T-FORWARD-DISTANCE): the day MDK overrides
-//!   the configuration, or `OpenMLS` changes its default, the observed boundary
-//!   and this expectation part company and this goes red.
+//!   is what MDK joins every Welcome with (`group_lifecycle.rs`,
+//!   `join_peeled_welcome_with_consent`),
+//!   so the receiver under test runs MDK's own `maximum_forward_distance`
+//!   (`DEFAULT_MAXIMUM_FORWARD_DISTANCE`), read at runtime rather than
+//!   hard-coded. That makes this test the detector the upstream ask needs
+//!   (`docs/MDK_UPSTREAM_TRACKER.md` T-FORWARD-DISTANCE): the day MDK's
+//!   configuration changes what it allows, the observed boundary and this
+//!   expectation part company and this goes red.
 //! * `rotation_uses_a_real_self_update_and_advances_every_sender_ratchet` is the
 //!   HAVEN path: the repair is a real self-update — the repairer's leaf changes
 //!   — both members apply it, and the circle still sends and receives
@@ -31,42 +33,43 @@
 //!
 //! # Why the mechanism half does not go through `CircleManager`
 //!
-//! It cannot. The engine's send path re-reads every retained message for the
-//! group on **every** send (`should_queue_outbound_intent` →
-//! `advance_convergence_inputs_until_settled` → `list_messages` over
-//! `[tip - 5, …]`, and a Haven circle's tip does not move), so walking a
-//! thousand sends is quadratic. Measured at MDK `e391adc` on a debug build:
-//! sends 0–100 took 64 s and sends 100–200 a further 197 s, extrapolating to
-//! ~1.8 hours for the full walk — and no MDK API can prune the rows that cause
-//! it (`MessageStorage` has no delete). Driving `OpenMLS` at MDK's configuration
-//! measures exactly the same ratchet under exactly the same numbers, in seconds.
-//! (The quadratic itself is a real production cost, not a test artefact: a
-//! circle publishing 50 fixes an hour into an epoch that never advances is
-//! paying an O(rows) scan per publish. Recorded here rather than hidden.)
+//! Walking the boundary takes more than a thousand messages. Through the
+//! circle API each is a durable send and a stored ingest, which measures the
+//! stores; `OpenMLS` at MDK's configuration winds exactly the same ratchet
+//! under exactly the same numbers, in seconds.
 //!
 //! The two halves meet at the wire-format policy, which is pinned below: MDK
 //! runs `PURE_PLAINTEXT_WIRE_FORMAT_POLICY`, so commits travel as
 //! `PublicMessage` and never touch the `SecretTree` — which is why a member whose
 //! application ratchet is exhausted can still ingest and apply the commit that
 //! repairs it. The mechanism half exercises that directly, on a commit built the
-//! way MDK builds a self-update (`cgka-engine/src/self_update.rs` 145-160:
+//! way MDK builds a self-update (`cgka-engine/src/self_update.rs` 158-166:
 //! `force_self_update(true)`, `consume_proposal_store(false)`), asserted to
 //! carry an `UpdatePath`: the repairer's leaf is rotated, and the new epoch's
 //! secret restarts every sender ratchet.
 
+mod catchup_world;
+mod helpers;
+
+use std::time::Duration;
+
+use catchup_world::{circle_of, OnlyLoopback};
 use cgka_engine::wire_format::{join_config, PURE_PLAINTEXT_WIRE_FORMAT_POLICY};
 use cgka_engine::{DEFAULT_CIPHERSUITE, DEFAULT_MAX_PAST_EPOCHS};
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage, SkipReason};
-use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{GroupId as HavenGroupId, LocationMessageResult};
-use haven_core::relay::fanout::{EvolutionStatus, RepairOutcome};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::prelude::Keys;
+use cgka_traits::maintenance::{MaintenancePhase, MaintenanceTrigger, WallClock as _};
+use cgka_traits::StorageProvider as _;
+use haven_core::circle::{RepairOutcome, SkipReason};
+use haven_core::nostr::mls::types::GroupId as HavenGroupId;
+use haven_core::relay::runtime_transport::DriveMode;
+use haven_core::relay::scripted_relay::ScriptedRelay;
+use haven_core::util::unix_now_secs;
+use helpers::drive::{epoch, group_messages, has_fix, sealed_by, settle, takes_in};
+use helpers::stranded::{mls_db, split};
+use helpers::CircleMember;
 use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
-use tempfile::TempDir;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 // ══ The mechanism, at MDK's own configuration ═══════════════════════════════
@@ -139,7 +142,7 @@ fn marmot_leaf_capabilities() -> Capabilities {
             ExtensionType::LastResort,
         ]),
         Some(&[ProposalType::AppDataUpdate]),
-        None,
+        Some(&[CredentialType::Basic]),
     )
 }
 
@@ -186,7 +189,7 @@ fn receive(group: &mut MlsGroup, provider: &OpenMlsRustCrypto, out: &MlsMessageO
 
 /// Builds the commit Haven's repair asks the engine for: a self-update, staged
 /// the way `cgka-engine`'s `do_send_self_update` stages one
-/// (`self_update.rs` 145-160) — this device's leaf rotated through an
+/// (`self_update.rs` 158-166) — this device's leaf rotated through an
 /// `UpdatePath`, and no stored proposal taken in.
 fn self_update_commit(group: &mut MlsGroup, party: &Party) -> MlsMessageOut {
     let bundle = group
@@ -195,12 +198,7 @@ fn self_update_commit(group: &mut MlsGroup, party: &Party) -> MlsMessageOut {
         .force_self_update(true)
         .load_psks(party.provider.storage())
         .expect("load psks")
-        .build(
-            party.provider.rand(),
-            party.provider.crypto(),
-            &party.signer,
-            |_| true,
-        )
+        .build(party.provider.crypto(), &party.signer, |_| true)
         .expect("build the self-update")
         .stage_commit(&party.provider)
         .expect("stage the self-update");
@@ -210,7 +208,7 @@ fn self_update_commit(group: &mut MlsGroup, party: &Party) -> MlsMessageOut {
 
 /// A three-member group at MDK's own configuration: `alice` creates it and adds
 /// `bob` and `carol`, who join from the Welcome through the very
-/// `join_config` MDK hands `StagedWelcome::new_from_welcome`.
+/// `join_config` MDK joins every Welcome with.
 fn three_member_group(
     mdk_join: &MlsGroupJoinConfig,
     alice: &Party,
@@ -274,7 +272,7 @@ fn receive_commit(
 }
 
 /// Publishes past the sender-ratchet ceiling while nobody receives, then pins
-/// BOTH edges of the boundary and its permanence.
+/// BOTH edges of the boundary, and that the epoch stays past it.
 ///
 /// The inclusive edge is probed on `carol`, who is otherwise untouched: a
 /// SUCCESSFUL decryption advances the receiver's head, so probing it on the
@@ -330,7 +328,7 @@ fn walk_past_the_ceiling_and_pin_both_edges(
     );
 
     // And it stays that way for everything Alice sends afterwards — this is what
-    // makes C4 permanent rather than one lost message.
+    // makes C4 an outage rather than one lost message.
     let still = receive(bob_group, &bob.provider, &sent[distance + 2]);
     assert!(
         matches!(still, Received::TooDistantInTheFuture),
@@ -342,7 +340,7 @@ fn walk_past_the_ceiling_and_pin_both_edges(
 #[test]
 fn the_forward_distance_boundary_is_mdks_own_and_a_self_update_resets_it() {
     // MDK's OWN join configuration — the value it hands every joiner
-    // (`group_lifecycle.rs`, `StagedWelcome::new_from_welcome(.., &join_config, ..)`),
+    // (`group_lifecycle.rs`, `join_peeled_welcome_with_consent`),
     // read at runtime. Nothing here restates 1000.
     let mdk_join = join_config(DEFAULT_MAX_PAST_EPOCHS);
     assert_eq!(
@@ -440,196 +438,169 @@ fn the_forward_distance_boundary_is_mdks_own_and_a_self_update_resets_it() {
 
 // ══ The Haven path ══════════════════════════════════════════════════════════
 
-const GROUP_RELAY: &str = "wss://group.example.com";
+/// More full drives than MDK's waits before a self-update take, each
+/// [`A_WAIT`] after the last.
+const DRIVES: usize = 8;
+const A_WAIT: Duration = Duration::from_secs(180);
 
-/// A member with their own real MLS store, plus the `KeyPackage` that lets
-/// someone invite them.
-struct Member {
-    manager: CircleManager,
-    keys: Keys,
-    _dir: TempDir,
-    key_package: MemberKeyPackage,
-}
-
-async fn new_member() -> Member {
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-    let key_package_event = build_kp_maintenance_events(
-        manager.session(),
-        &keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
+/// The key of `member`'s own leaf in `group`, read from its MLS store while
+/// its process is down, and the member again.
+fn own_leaf_key(
+    member: CircleMember,
+    group: &HavenGroupId,
+) -> (openmls::treesync::EncryptionKey, CircleMember) {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let closed = member.closed();
+    let (db, key) = mls_db(closed.dir.path());
+    let store = storage_sqlite::SqliteAccountStorage::open_encrypted_with_options(
+        db,
+        &key,
+        haven_core::nostr::mls::StorageConfig::test_storage_options(),
     )
-    .await
-    .expect("key package")
-    .event;
-    let key_package = MemberKeyPackage {
-        key_package_event,
-        inbox_relays: vec!["wss://member-inbox.example.com".to_string()],
-        nip65_relays: vec![],
-        nip65_write_relays: vec![],
-    };
-    Member {
-        manager,
-        keys,
-        _dir: dir,
-        key_package,
-    }
+    .expect("the MLS store opens");
+    let leaf = MlsGroup::load(store.mls_storage(), &GroupId::from_slice(group.as_slice()))
+        .expect("the group is read")
+        .expect("the member holds the group")
+        .own_leaf_node()
+        .expect("the member has a leaf")
+        .encryption_key()
+        .clone();
+    drop(store);
+    (leaf, closed.opened())
 }
 
-/// A real two-member Haven circle, built through the public API: Alice founds
-/// it, Bob joins.
-async fn haven_two_member_circle() -> (CircleManager, Keys, Member, HavenGroupId) {
-    let relays = vec![GROUP_RELAY.to_string()];
-    let bob = new_member().await;
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap();
-
-    let config = CircleConfig::new("Ratchet Repair Circle").with_relays(relays.clone());
-    let created = alice
-        .create_circle(&alice_keys, vec![bob.key_package.clone()], &config)
+/// The phase of the self-update `member`'s user asked for, as MDK keeps it.
+async fn asked_repair(member: &CircleMember, group: &HavenGroupId) -> Vec<MaintenancePhase> {
+    member
+        .host()
+        .receive(DriveMode::FinishOnly)
         .await
-        .expect("create circle");
-    let mls_group_id: HavenGroupId = created.circle.mls_group_id.clone();
-    let welcome = &created.welcome_events[0];
-    bob.manager
-        .process_gift_wrapped_invitation(&bob.keys, &welcome.event)
-        .await
-        .expect("bob processes welcome");
-    bob.manager
-        .accept_invitation(&welcome.event.id)
-        .await
-        .expect("bob accepts");
-    // The temp dir must outlive the manager, so it is leaked into the test's
-    // lifetime rather than dropped here.
-    std::mem::forget(alice_dir);
-    (alice, alice_keys, bob, mls_group_id)
+        .expect("a hold")
+        .local(Some(group), |rt| rt.maintenance_status(group))
+        .unwrap_or_else(|_| panic!("the circle's maintenance is read"))
+        .obligations
+        .into_iter()
+        .filter(|owed| owed.trigger == MaintenanceTrigger::Manual)
+        .map(|owed| owed.phase)
+        .collect()
 }
 
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
+/// Whether `reader` opens what `sender` seals now, at `latitude`.
+async fn hears(
+    reader: &CircleMember,
+    sender: &CircleMember,
+    group: &HavenGroupId,
+    latitude: f64,
+) -> bool {
+    let fix = sealed_by(sender, group, latitude).await;
+    let read = reader
+        .circle
+        .ingest_for_test(&fix)
+        .await
+        .expect("the location is taken in");
+    has_fix(&read, sender, latitude)
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rotation_uses_a_real_self_update_and_advances_every_sender_ratchet() {
-    let (alice, alice_keys, bob, mls_group_id) = haven_two_member_circle().await;
-
-    let before = alice
-        .session()
-        .epoch(&mls_group_id)
-        .await
-        .expect("alice epoch");
-    let leaf_before = alice
-        .session()
-        .own_leaf_hash_for_test(&mls_group_id)
-        .await
-        .expect("alice's leaf");
+    let _world = OnlyLoopback;
+    let relay = ScriptedRelay::start();
+    let fx = circle_of(
+        vec![CircleMember::new(), CircleMember::new()],
+        &[relay.url()],
+    )
+    .await;
+    let (alice, mut others, group) = split(fx);
+    let bob = others.pop().expect("the peer");
+    let before = epoch(&alice, &group);
+    let admins = |member: &CircleMember| {
+        member
+            .host()
+            .read_groups(|groups| groups.admin_pubkeys(&group))
+            .expect("the admins are read")
+    };
+    let admins_before = admins(&bob);
+    let (leaf_before, alice) = own_leaf_key(alice, &group);
 
     // A clock past every rotation window. The gate matrix itself is covered
     // exhaustively by `circle::rotation`'s unit tests and by the manager tests;
     // what this asserts is that the commit the gates let through is a real
     // self-update that lands on the peer and leaves the circle working.
-    let now = u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock")
-        + 25 * 60 * 60;
-    let (outcome, commit) = alice
-        .repair_rotation_for_test(&mls_group_id, now)
+    let real_now = || u64::try_from(unix_now_secs()).expect("a positive unix clock");
+    let asked = alice
+        .circle
+        .repair_epoch_rotation(&group, real_now() + 25 * 60 * 60)
         .await
         .expect("the repair must not fail for a member of a quiet circle");
-    let (RepairOutcome::Rotated(made), Some(commit)) = (&outcome, commit) else {
-        panic!("a member of a quiet circle must make a rotation, got {outcome:?}");
-    };
     assert_eq!(
-        made.status,
-        EvolutionStatus::Confirmed,
+        asked,
+        RepairOutcome::Scheduled,
+        "a member of a quiet circle may repair it"
+    );
+    alice.host().mark_caught_up(&group);
+    for _ in 0..DRIVES {
+        if !group_messages(&relay).is_empty() {
+            break;
+        }
+        alice.clocks.advance(A_WAIT);
+        let drive = alice
+            .circle
+            .drive_foreground(alice.clocks.now_ms())
+            .await
+            .expect("a hold");
+        assert!(!drive.resumed.errored, "a call of the drive failed");
+    }
+    let made = group_messages(&relay);
+    assert_eq!(made.len(), 1, "the repair is one kind-445 commit");
+    settle(&alice, &group).await;
+    assert_eq!(
+        asked_repair(&alice, &group).await,
+        [MaintenancePhase::Complete],
         "the rotation is applied on a relay's ack"
     );
-    assert_eq!(
-        commit.kind.as_u16(),
-        445,
-        "the repair commit rides the ordinary group-message kind"
-    );
-    assert_ne!(
-        alice
-            .session()
-            .own_leaf_hash_for_test(&mls_group_id)
-            .await
-            .expect("alice's leaf"),
-        leaf_before,
+    let (leaf_after, alice) = own_leaf_key(alice, &group);
+    assert!(
+        leaf_after != leaf_before,
         "the repair is a self-update: the repairer's leaf is rotated"
     );
 
-    bob.manager
-        .ingest_for_test(&commit)
-        .await
-        .expect("bob ingests the repair commit");
-
-    for (who, mgr) in [("alice", &alice), ("bob", &bob.manager)] {
+    takes_in(&bob, &group, &made).await;
+    for (who, member) in [("alice", &alice), ("bob", &bob)] {
         assert_eq!(
-            mgr.session()
-                .epoch(&mls_group_id)
-                .await
-                .unwrap_or_else(|e| panic!("{who} epoch: {e}")),
+            epoch(member, &group),
             before + 1,
             "{who} must have applied the repair: a new epoch restarts every sender ratchet"
         );
     }
 
     // The self-update changes nobody's permissions.
-    assert_eq!(
-        bob.manager
-            .session()
-            .admin_pubkeys(&mls_group_id)
-            .await
-            .expect("bob admins"),
-        vec![alice_keys.public_key().to_bytes()],
+    assert!(
+        admins_before == [alice.keys.public_key().to_bytes()] && admins(&bob) == admins_before,
         "applying the repair must leave the peer's admin set exactly as it was"
-    );
-
-    // The circle still works in both directions afterwards.
-    let (from_bob, _ngid, _relays) = bob
-        .manager
-        .seal_location_for_test(&mls_group_id, &LocationMessage::new(48.85, 2.35))
-        .await
-        .expect("bob sends after the repair");
-    let results = alice
-        .ingest_for_test(&from_bob)
-        .await
-        .expect("alice ingests bob's location");
-    assert!(
-        results
-            .iter()
-            .any(|r| matches!(r, LocationMessageResult::Location { .. })),
-        "the repairer must hear the peer after the repair"
-    );
-    let (from_alice, _ngid, _relays) = alice
-        .seal_location_for_test(&mls_group_id, &LocationMessage::new(48.86, 2.36))
-        .await
-        .expect("alice sends after the repair");
-    let results = bob
-        .manager
-        .ingest_for_test(&from_alice)
-        .await
-        .expect("bob ingests alice's location");
-    assert!(
-        results
-            .iter()
-            .any(|r| matches!(r, LocationMessageResult::Location { .. })),
-        "the peer must hear the repairer after the repair"
     );
 
     // And the repair is rate-limited: the epoch it just moved is itself the
     // evidence gate 3 reads, so a second tap at the REAL clock (which is what
     // production passes) is declined.
-    let real_now = u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock");
     assert!(
         matches!(
             alice
-                .repair_rotation_for_test(&mls_group_id, real_now)
+                .circle
+                .repair_epoch_rotation(&group, real_now())
                 .await
-                .expect("outcome")
-                .0,
+                .expect("outcome"),
             RepairOutcome::Skipped(SkipReason::RecentEpochChange | SkipReason::RotatedRecently)
         ),
         "a circle whose epoch has just moved must not be repaired again"
+    );
+
+    // The circle still works in both directions afterwards.
+    assert!(
+        hears(&alice, &bob, &group, 48.85).await,
+        "the repairer must hear the peer after the repair"
+    );
+    assert!(
+        hears(&bob, &alice, &group, 48.86).await,
+        "the peer must hear the repairer after the repair"
     );
 }
