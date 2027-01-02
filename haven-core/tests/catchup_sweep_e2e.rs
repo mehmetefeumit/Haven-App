@@ -2480,3 +2480,465 @@ async fn a_genuine_location_in_a_later_page_is_still_applied_and_persisted() {
         "and the completed window advances past everything it retrieved",
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Resuming the descent across sweeps (Security Rule 12)
+//
+// The page budget bounds one sweep's chase, so a circle holding more backlog
+// than that budget can retrieve has an oldest tail that a sweep restarting at
+// the newest end would fetch on no wake at all. Nothing is dropped — the cursor
+// holds — but nothing reaches it either, and the circle quietly stops
+// converging. A halted chase therefore persists the `until` it stopped at, and
+// the next sweep spends a SECOND pass resuming there.
+//
+// These drive the real `sweep` over successive sweeps: the
+// backlog is walked down to its oldest event, the same backlog with the floor
+// thrown away never is, and a relay serving forged timestamps cannot move the
+// floor out of the band this device asked in.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A sweep count no scenario below needs, so exhausting it is a failure rather
+/// than a shrug. The deepest descent here finishes in three.
+const MAX_SWEEPS: usize = 8;
+
+/// A backlog `span` seconds deep holding TWO events per second, all strictly
+/// newer than `oldest_secs` and none of them newer than `oldest_secs + span`.
+///
+/// Two per second rather than one: the chase descends by SECONDS, not by
+/// events, so the same page budget binds over half the span.
+fn packed_window(h: &str, span: usize, oldest_secs: i64) -> Vec<Event> {
+    stacked_window(
+        h,
+        span,
+        2,
+        oldest_secs + i64::try_from(span).expect("span fits i64"),
+    )
+}
+
+/// A circle whose relay holds a backlog deeper than one sweep's page budget,
+/// with the PEER'S LOCATION as its oldest event.
+///
+/// "Reached" is then not a counter: it is the peer's decrypted coordinates
+/// appearing in Alice's store, which can only happen once a sweep has paged all
+/// the way down to it. The relay clamps every `limit` to four, so the budget
+/// binds over a few seconds of history.
+struct BackloggedCircle {
+    _relay: SeededRelay,
+    relay_mgr: RelayManager,
+    fx: TwoMemberCircle,
+    /// The newest second the backlog occupies, already in the past.
+    newest_secs: i64,
+}
+
+impl BackloggedCircle {
+    async fn build() -> Self {
+        let relay = SeededRelay::with_cap(4).await.without_negentropy().await;
+        let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+        let loc_secs = now_secs() - 60;
+        let span = 15;
+        relay
+            .hold_only(&[fix_at(&fx, &fx.bob, -33.856_78, 151.215_28, loc_secs).await])
+            .await;
+        relay
+            .seed(&packed_window(
+                &hex::encode(fx.nostr_group_id),
+                span,
+                loc_secs,
+            ))
+            .await;
+        Self {
+            _relay: relay,
+            relay_mgr: RelayManager::new(),
+            fx,
+            newest_secs: loc_secs + i64::try_from(span).expect("span fits i64"),
+        }
+    }
+}
+
+/// A window bigger than one sweep can retrieve is walked DOWN to its oldest
+/// event over successive sweeps.
+///
+/// The stall this closes: every sweep restarted the chase at the newest end of
+/// the same `since`, so the newest pages were fetched over and over while the
+/// oldest tail was fetched by nobody. The cursor correctly refused to advance
+/// over it, which is what kept it reachable — and also what kept the window from
+/// ever shrinking, so the circle stopped converging without a single error.
+///
+/// Bob's location is the OLDEST thing in the window, under a backlog deeper than
+/// one sweep's page budget. So "reached" is not a counter here: it is the peer's
+/// decrypted coordinates appearing in Alice's store, which can only happen once
+/// a sweep has actually paged all the way down to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backlog_bigger_than_one_sweep_is_walked_down_to_its_oldest_event() {
+    let backlogged = BackloggedCircle::build().await;
+    let (fx, relay_mgr, newest_secs) = (
+        &backlogged.fx,
+        &backlogged.relay_mgr,
+        backlogged.newest_secs,
+    );
+
+    let mut floors: Vec<i64> = Vec::new();
+    let mut reached_on: Option<usize> = None;
+    let mut finished_at: Option<i64> = None;
+    for sweep in 1..=MAX_SWEEPS {
+        let resumed_at = fx.alice_floor();
+        sweep_over(&fx.alice, relay_mgr).await;
+        if reached_on.is_none() && !fx.alice_peer_locations().is_empty() {
+            reached_on = Some(sweep);
+        }
+        if let Some(floor) = fx.alice_floor() {
+            floors.push(floor);
+        } else {
+            // No floor left: this sweep's descent reached the bottom of the band
+            // it resumed into, which is the only thing that clears one.
+            finished_at = resumed_at;
+            break;
+        }
+    }
+
+    let reached_on = reached_on.unwrap_or_else(|| {
+        panic!(
+            "the oldest event must be reached: {MAX_SWEEPS} sweeps left it \
+             unfetched, which is the descent never resuming"
+        )
+    });
+    assert!(
+        reached_on > 1,
+        "precondition: one sweep's budget must NOT be enough for this backlog, \
+         or the resumption is doing no work and every assertion here is vacuous"
+    );
+    assert!(
+        floors.windows(2).all(|pair| pair[1] < pair[0]),
+        "each sweep must resume BELOW where the last one stopped — a floor that \
+         does not descend is a circle re-fetching the same band forever; got \
+         {floors:?}"
+    );
+
+    let rows = fx.alice_peer_locations();
+    assert_eq!(rows.len(), 1, "exactly one peer row");
+    assert!(rows[0].sender_pubkey == fx.bob.pubkey_hex(), "bob's");
+    assert!((rows[0].latitude - -33.856_78).abs() < 1e-9);
+    assert!((rows[0].longitude - 151.215_28).abs() < 1e-9);
+
+    // And the sweep that finished a descent claimed ONLY the band it drained. A
+    // resumed pass covers `[since, floor]`, not the whole window, so the cursor
+    // may not land on the sweep's own open time: everything above the floor
+    // still has to be asked for again. Landing there instead would step over
+    // whatever the top-down pass ran out of budget before reaching.
+    let resumed_at = finished_at.expect("a descent that reached the bottom");
+    let cursor = fx
+        .alice_cursor()
+        .expect("a drained band advances the cursor");
+    assert!(
+        cursor <= resumed_at * 1000,
+        "the advance must not exceed the band the pass resumed into \
+         ({resumed_at} s); got {cursor} ms",
+    );
+    assert!(
+        resumed_at < newest_secs,
+        "precondition: that band really is a strict subset of the window, so \
+         the bound above is a restriction and not a tautology"
+    );
+
+    // ...AND THE CIRCLE THEN CATCHES UP. Reaching the oldest event is only half
+    // the promise: a sweep that keeps re-fetching the same window for ever has
+    // not caught the circle up, it has paid for it repeatedly.
+    //
+    // The completing descent above could claim no more than the band it resumed
+    // into, which sits inside the backlog — so `since` comes back below the
+    // whole of it, the next top-down pass runs out of budget in the same place,
+    // and a sweep counting only what ONE pass finished has nothing left to
+    // learn. That is a limit cycle, not convergence: byte-for-byte the same
+    // three sweeps, for ever, with the cursor pinned where it is now.
+    //
+    // What breaks it is composition — a sweep's own passes retrieving a
+    // contiguous band that comes down to meet the cursor covers the whole
+    // window between them, even though neither did alone. The cursor then rises
+    // ABOVE every event in the backlog, which no event's own timestamp could
+    // ever license and the cycle can never reach.
+    assert!(
+        cursor <= newest_secs * 1000,
+        "precondition: the descent has NOT caught the circle up yet, so the \
+         convergence below is this loop's doing and not already true"
+    );
+    let mut caught_up = false;
+    for _ in 1..=MAX_SWEEPS {
+        sweep_over(&fx.alice, relay_mgr).await;
+        if fx.alice_cursor().is_some_and(|ms| ms > newest_secs * 1000) {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(
+        caught_up,
+        "the circle must converge, not cycle: {MAX_SWEEPS} further sweeps left \
+         the cursor at {:?} ms, at or below the backlog's newest event \
+         ({newest_secs} s), so every one of them re-fetched and re-ingested the \
+         whole window for nothing",
+        fx.alice_cursor()
+    );
+}
+
+/// The negative control: the SAME backlog, with the resume point thrown away
+/// between sweeps, is never reached however many sweeps run.
+///
+/// Without this, the test above would pass for an implementation that simply got
+/// lucky with budgets — it pins that the persisted resume point is what does the
+/// work, and it is the stall itself, stated as a failing behaviour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_backlog_is_never_reached_when_the_resume_point_is_discarded() {
+    let backlogged = BackloggedCircle::build().await;
+    let (fx, relay_mgr) = (&backlogged.fx, &backlogged.relay_mgr);
+
+    for _ in 0..MAX_SWEEPS {
+        sweep_over(&fx.alice, relay_mgr).await;
+        fx.alice
+            .circle
+            .clear_backfill_floor(&fx.cursor_stream())
+            .expect("discard the resume point");
+    }
+
+    assert!(
+        fx.alice_peer_locations().is_empty(),
+        "a sweep that always restarts at the newest end re-fetches the same top \
+         of the window forever: {MAX_SWEEPS} of them must leave the oldest event \
+         exactly where it was"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "and the cursor must hold throughout — the tail is reachable only while \
+         `since` stays below it, which is what makes the stall a stall and not a \
+         loss"
+    );
+}
+
+/// A relay serving forged timestamps cannot move the persisted floor out of the
+/// band this device asked in.
+///
+/// The floor is the one piece of new state that survives a sweep, so the first
+/// question about it is what a remote party can do to its value. Two shapes are
+/// free to any observer of the circle's PUBLIC `#h`:
+///
+/// * a FUTURE-dated event, which as a resume point would sit above the window and
+///   strand everything under it; and
+/// * an ANCIENT one padding a page, which proposes a paging boundary far below
+///   where the honest relays' backlogs actually stop — and, taken as the resume
+///   point, would send the next sweep straight past them.
+///
+/// Neither reaches the floor. Every page is bounded above by the window's own
+/// open time, so the future event is never in an answer at all; and the paging
+/// boundary is the MAXIMUM across contributing relays, so the honest relay's
+/// bottom is what the chain descends by. The floor is then the `until` this
+/// device ISSUED — always inside `[since, window open]`, never a number a relay
+/// handed us.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_timestamp_cannot_drag_the_backfill_floor_out_of_our_own_band() {
+    let poisoned = SeededRelay::with_cap(2).await.without_negentropy().await;
+    let honest = SeededRelay::with_cap(2).await.without_negentropy().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![poisoned.url.clone(), honest.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    let now = now_secs();
+    let newest_secs = now - 60;
+    honest.seed(&unparseable_window(&h, 21, newest_secs)).await;
+
+    // One event an hour old — inside the window, an hour below where the honest
+    // relay's backlog stops — and one a day in the future.
+    let ancient_secs = now - 3600;
+    poisoned
+        .seed(&unparseable_window(&h, 1, ancient_secs))
+        .await;
+    poisoned
+        .seed(&unparseable_window(&h, 1, now + 86_400))
+        .await;
+
+    let first = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        first.events_rejected_pre_auth, 10,
+        "precondition: exactly the honest relay's newest nine plus the ancient \
+         event may come back — the future-dated one is outside the band every \
+         page is bounded by, so it is never served, never ingested, and can \
+         never be anything's boundary"
+    );
+    let floor = fx
+        .alice_floor()
+        .expect("a halted chase leaves a resume point");
+    assert!(
+        floor > ancient_secs,
+        "the resume point must not be dragged to the forged bottom at \
+         {ancient_secs} s: a sweep resuming there would page straight past the \
+         honest relay's remaining backlog; got {floor} s"
+    );
+    assert!(
+        floor <= newest_secs,
+        "and it must sit inside the band we asked in, at or below the window's \
+         newest event ({newest_secs} s); got {floor} s"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "precondition: this window is not finished, so nothing here is explained \
+         by an advance"
+    );
+
+    // The second sweep resumes, and the forged bottom is no more able to pull the
+    // floor down on a resumed pass than on the first one.
+    sweep_over(&fx.alice, &relay_mgr).await;
+    let resumed = fx
+        .alice_floor()
+        .expect("the descent is still unfinished, so it still has a resume point");
+    assert!(
+        resumed < floor,
+        "the descent must have progressed past {floor} s; got {resumed} s"
+    );
+    assert!(
+        resumed > ancient_secs,
+        "and it must still be walking the honest relay's backlog rather than \
+         having jumped to the forged bottom at {ancient_secs} s; got {resumed} s"
+    );
+}
+
+/// A resume point the cursor has since risen past is not resumed into — and is
+/// REPAIRED, so the backfill is not switched off for that circle for good.
+///
+/// Nothing exotic gets a floor into that state: live sync writes the same cursor
+/// stream this sweep reads, so a foreground session can raise the cursor above a
+/// floor a background wake left behind. What is left is a request ceiling BELOW
+/// the band anybody will ask about again.
+///
+/// Resuming there would be a claim about nothing: the pass would ask
+/// `[since, floor]` with the ceiling under the floor, be handed an empty answer,
+/// call the chase finished and report that it drained the circle. And leaving
+/// the value alone is no better — the storage write only ever LOWERS a floor, so
+/// every later sweep would refuse the same stale number and this circle would
+/// never resume a descent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
+    let relay = SeededRelay::with_cap(4).await.without_negentropy().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+    let stream = fx.cursor_stream();
+
+    // A backlog no single pass can drain, so the sweep below really does halt
+    // and really does have a resume point to record.
+    let span = 20;
+    let newest_secs = now_secs() - 5;
+    relay
+        .seed(&packed_window(
+            &h,
+            span,
+            newest_secs - i64::try_from(span).expect("span fits i64"),
+        ))
+        .await;
+
+    // A cursor well above the whole backlog's bottom, and a floor beneath the
+    // REQ floor that cursor derives — exactly what a foreground session leaves
+    // behind when it advances past a background wake's resume point.
+    let cursor_secs = newest_secs - 300;
+    let stale_floor = cursor_secs - 400;
+    fx.alice
+        .circle
+        .advance_sync_cursor(&stream, cursor_secs * 1000)
+        .expect("seed a cursor a live session could have written");
+    fx.alice
+        .circle
+        .lower_backfill_floor(&stream, stale_floor)
+        .expect("a resume point from an earlier, lower cursor");
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.windows_truncated, 1,
+        "the sweep must not read a floor below its own REQ floor as a band it \
+         drained: the empty answer to a request whose ceiling sits under its \
+         floor says nothing about this circle at all"
+    );
+    let repaired = fx
+        .alice_floor()
+        .expect("a halted chase still leaves a resume point");
+    assert!(
+        repaired > stale_floor,
+        "and the spent floor must be replaced rather than kept: the write can \
+         only ever LOWER one, so a stale value left in place refuses every later \
+         resume and disables this circle's backfill permanently; got \
+         {repaired} s, still at or below the stale {stale_floor} s"
+    );
+
+    // The repair is what the next sweep needs: it resumes into the fresh point
+    // and drives the descent below it, which is the behaviour the stale floor
+    // had been blocking.
+    sweep_over(&fx.alice, &relay_mgr).await;
+    let descended = fx.alice_floor();
+    assert!(
+        descended.is_none_or(|f| f < repaired),
+        "the descent must have resumed at {repaired} s and gone below it (or \
+         reached the bottom and cleared it); got {descended:?}"
+    );
+}
+
+/// A relay that CLAMPS our `limit` and holds a one-second pile-up at the chase's
+/// boundary must not be able to hide everything beneath it.
+///
+/// The hiding place `drained` and the contribution rule between them still left
+/// open, and it needs no attacker. NIP-11 `limitation.max_limit` lets a relay
+/// clamp our `limit` to its own, and `limit: n` serves the NEWEST n — so a relay
+/// whose cap sits at or below the number of events sharing the boundary second
+/// answers the identical page every round. Every event in it is one we already
+/// hold, so nothing CONTRIBUTES; the page never reaches OUR limit, so nothing
+/// looks truncated either. Read as "the relays are drained", the sweep declared
+/// the window COMPLETE and advanced the cursor over the entire backlog
+/// underneath — the Rule-12 silent drop, with the next sweep's floor then
+/// sitting above everything it lost.
+///
+/// Two events share the boundary second against a relay capping at two, so the
+/// repeat is exact, and six more sit below where no page would ever have been
+/// issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clamped_pile_up_at_the_boundary_cannot_hide_the_backlog_under_it() {
+    let relay = SeededRelay::with_cap(2).await.without_negentropy().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    let boundary_secs = now_secs() - 60;
+    let beneath = 6;
+    // Exactly the relay's cap, sharing one second: the page it serves for
+    // `until = boundary` is the page it already served, to the byte.
+    relay.seed(&unparseable_window(&h, 1, boundary_secs)).await;
+    relay.seed(&unparseable_window(&h, 1, boundary_secs)).await;
+    relay
+        .seed(&unparseable_window(&h, beneath, boundary_secs - 1))
+        .await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        2 + beneath,
+        "every event beneath the pile-up must still be retrieved: a page of \
+         nothing but events we already hold is a relay that is drained OR one \
+         clamping at a pile-up, and the two are the same bytes — so the chase \
+         has to ASK one second lower rather than assume the first"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "and until it has, nothing may claim the window: an advance here would \
+         put the next sweep's floor above the {beneath} events below the pile-up, \
+         permanently"
+    );
+
+    // The second sweep resumes below where this one ran out of budget and
+    // finishes the band, which is what turns the hold above into a delay rather
+    // than a stall.
+    let again = sweep_over(&fx.alice, &relay_mgr).await;
+    assert_eq!(again.windows_truncated, 0, "the resumed descent finished");
+    assert!(
+        fx.alice_cursor().is_some(),
+        "so the circle converges instead of holding forever"
+    );
+}
