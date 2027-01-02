@@ -3942,3 +3942,206 @@ async fn a_history_range_never_tells_a_relay_the_circle_left_its_new_id() {
         "the relay the circle left with its prior id was told the new one",
     );
 }
+
+// ============================================================================
+// NIP-77 — a window the pager cannot finish (`relay::negentropy`)
+// ============================================================================
+
+/// A full page of junk in the second `above`: the pager's first page is all
+/// junk and cannot step below that second (C10).
+fn pile_at(fx: &TwoMemberCircle, above: i64) -> Vec<Event> {
+    stacked_window(&hex::encode(fx.nostr_group_id), 1, PAGE_LIMIT, above)
+}
+
+/// When the commit under each pile is dated; the pile is a second above.
+fn under_the_pile() -> i64 {
+    now_secs() - 60
+}
+
+/// A page of junk dated in one second fills the pager's page, and a genuine
+/// commit sits one second below it: no `until` reaches it. A relay that speaks
+/// NIP-77 reports it; the first sweep fetches it by id and applies it, and with
+/// every id the relay reported resolved, the window completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_second_events_across_a_page_boundary_are_all_recovered() {
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let at = under_the_pile();
+    relay.hold_only(&[fx.commit_at(at).await]).await;
+    relay.seed(&pile_at(&fx, at + 1)).await;
+    let before = epoch(&fx.bob, &fx.group);
+
+    let first = sweep(&fx.bob).await;
+
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "the first sweep applies the commit under the pile"
+    );
+    let second = sweep(&fx.bob).await;
+    assert!(
+        first.windows_truncated == 0 || second.windows_truncated == 0,
+        "the circle's window completes by that sweep or the next"
+    );
+    assert!(fx.bob_cursor().is_some(), "and its cursor moves");
+}
+
+/// The same pile, on a routing whose second relay answers a NIP-77 session as
+/// `declines` says: what every test of a pass that could not cover the routing
+/// asks. The first relay speaks NIP-77, and it alone holds the commit.
+async fn a_pass_one_relay_of_two_leaves_uncovered(declines: NegPolicy) {
+    let (speaks, other) = (SeededRelay::run().await, SeededRelay::run().await);
+    let declines = NegWire::in_front_of(&other.url, declines).await;
+    let fx = build_two_member_circle(vec![speaks.url.clone(), declines.url.clone()]).await;
+    let at = under_the_pile();
+    let pile = pile_at(&fx, at + 1);
+    speaks.hold_only(&[fx.commit_at(at).await]).await;
+    speaks.seed(&pile).await;
+    other.hold_only(&pile).await;
+    let before = epoch(&fx.bob, &fx.group);
+
+    let out = sweep(&fx.bob).await;
+
+    assert!(
+        !declines.frames_of(Dir::ToRelay, "NEG-OPEN").is_empty(),
+        "premise: the second relay was asked for a session"
+    );
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "the relay that speaks NIP-77 still gives the commit up"
+    );
+    assert_eq!(out.windows_truncated, 1, "and the window stays held");
+    assert_eq!(fx.bob_cursor(), None, "the cursor does not move");
+}
+
+/// The same pile, on a routing with a second relay that does not speak NIP-77:
+/// the commit is still recovered from the relay that does, and the window
+/// stays held — a relay that cannot say what it holds leaves the pager's rule
+/// in force (the recorded residual, `T-NIP77-FALLBACK`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routing_with_a_relay_without_negentropy_keeps_the_frozen_window_held() {
+    a_pass_one_relay_of_two_leaves_uncovered(NegPolicy::Notice(
+        "ERROR: bad msg: unknown cmd".into(),
+    ))
+    .await;
+}
+
+/// A routing whose second relay never answers its session: the commit is
+/// still recovered from the relay that speaks NIP-77, and the window stays
+/// held — an unanswered session says nothing of what that relay holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_never_answers_its_session_keeps_the_window_held() {
+    a_pass_one_relay_of_two_leaves_uncovered(NegPolicy::Silent).await;
+}
+
+/// A relay that applies the session's `limit` returns the newest ids of a
+/// larger set and says nothing of the rest: here the answer is capped, and
+/// every id in it is one Bob already holds, so nothing is missing from it —
+/// and still the window is held, because the commit under the backlog is in
+/// no capped answer. The pager's own backfill then walks down to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capped_answer_never_completes_the_window() {
+    let relay = SeededRelay::run().await;
+    let capped: Vec<[u8; 32]> = (0..NEG_SET_LIMIT).map(|_| rand::random()).collect();
+    let wire = NegWire::in_front_of(&relay.url, NegPolicy::Answer(capped.clone())).await;
+    let fx = build_two_member_circle(vec![wire.url.clone()]).await;
+    let base = now_secs() - 60;
+    relay.hold_only(&[fx.commit_at(base).await]).await;
+    // Nine seconds of junk above the commit, a page short of full in each, so
+    // the pager descends a second a page and needs more than one sweep's pages.
+    for second in 1..=9 {
+        relay
+            .seed(&stacked_window(
+                &hex::encode(fx.nostr_group_id),
+                1,
+                PAGE_LIMIT - 1,
+                base + second,
+            ))
+            .await;
+    }
+    let route = TransportReconciliationRoute::Group(fx.nostr_group_id);
+    let held: Vec<TransportReconciliationItem> = capped
+        .into_iter()
+        .map(|event_id| TransportReconciliationItem {
+            event_id,
+            created_at: u64::try_from(base).expect("a date after 1970"),
+        })
+        .collect();
+    let bob = fx.bob.closed();
+    closed_store(&bob)
+        .app_storage()
+        .record_reconciliation_items(held.iter().map(|item| (&route, item)))
+        .expect("bob holds what the relay names");
+    let fx = TwoMemberCircle {
+        bob: bob.opened(),
+        ..fx
+    };
+    let before = epoch(&fx.bob, &fx.group);
+
+    let first = sweep(&fx.bob).await;
+
+    assert!(
+        !wire.frames_of(Dir::ToClient, "NEG-MSG").is_empty(),
+        "premise: the capped answer was given"
+    );
+    assert!(
+        wire.frames_of(Dir::ToRelay, "REQ")
+            .iter()
+            .all(|frame| !frame.text.contains("\"ids\"")),
+        "premise: nothing was missing from it"
+    );
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before,
+        "premise: one sweep's pages do not reach the commit"
+    );
+    assert_eq!(
+        first.windows_truncated, 1,
+        "a capped answer held nothing back"
+    );
+    assert_eq!(
+        fx.bob_cursor(),
+        None,
+        "the cursor passed a commit it never fetched"
+    );
+    for _ in 0..MAX_SWEEPS {
+        if epoch(&fx.bob, &fx.group) > before {
+            break;
+        }
+        let _ = sweep(&fx.bob).await;
+    }
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "the pager's backfill walks down to the commit"
+    );
+}
+
+/// A relay whose by-id answer never finishes: what it reported missing was
+/// asked for and not shown to be all of its answer, so the window stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_by_id_answer_cut_before_its_end_keeps_the_window_held() {
+    let relay = SeededRelay::run().await;
+    let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
+    wire.leave_by_id_answers_unfinished();
+    let fx = build_two_member_circle(vec![wire.url.clone()]).await;
+    let at = under_the_pile();
+    let commit = fx.commit_at(at).await;
+    relay.hold_only(std::slice::from_ref(&commit)).await;
+    relay.seed(&pile_at(&fx, at + 1)).await;
+
+    let out = sweep(&fx.bob).await;
+
+    assert!(
+        wire.frames_of(Dir::ToRelay, "REQ")
+            .iter()
+            .any(|frame| frame.text.contains(&commit.id.to_hex())),
+        "premise: the pass asked for the commit by id"
+    );
+    assert_eq!(
+        out.windows_truncated, 1,
+        "an unfinished answer completed the window"
+    );
+    assert_eq!(fx.bob_cursor(), None, "the cursor does not move");
+}
