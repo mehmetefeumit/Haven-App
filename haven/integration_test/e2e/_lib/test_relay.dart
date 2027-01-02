@@ -1640,6 +1640,13 @@ class TestRelay {
   /// `firstWhere` is the canonical cross-process synchronization primitive
   /// in E2E scenarios — Bob's role waits for Alice's gift-wrap before
   /// tapping Accept, etc.
+  ///
+  /// Where the test awaits the publish itself, call this AFTER it, never
+  /// before. strfry serves a stored event to any later REQ, but can lose the
+  /// push to an already open one: its monitor is woken by the commit's file
+  /// write, which LMDB makes before readers can see the commit, and then
+  /// stays asleep until the next write (CI run 50720387300; a location that
+  /// both relays had acknowledged).
   Future<TestRelayEvent> firstWhere({
     required Map<String, dynamic> filter,
     bool Function(TestRelayEvent event)? matcher,
