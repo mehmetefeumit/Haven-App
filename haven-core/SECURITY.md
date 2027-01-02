@@ -844,7 +844,8 @@ every relay of the pool was lost and the network is back, every relay a stored
 event is still owed to and may still take is made due at once — in the
 foreground or a burst only, at most once a minute. A live session in the
 foreground or a burst, and in no other state, wakes itself when a relay is next
-due for a change or an invitation, never sooner than five seconds, however old
+due for a change or an invitation or, in the foreground only, when a member's
+departure is to be committed, never sooner than five seconds, however old
 the change is; each such call shows that relay the device's address. A
 confirmed commit's copies also keep MDK's own wait for each relay.
 
@@ -1333,15 +1334,15 @@ its opener measured, on the monotonic clock as well as the wall one.
 
 A circle is *caught up* in a session only when every relay its REQ covers ended
 its stored events, or a sweep's pass was answered to the end with nothing held
-back. The mark is dropped at a pause, a stop, a re-issued REQ and the start of
-a sweep, and no eviction, self-update or re-invite of this device's own is made
-for a circle without it. A relay that was not connected when it was asked, or
-that is silent past five seconds, is left out of the coverage and owes the
-circle its history from that point (`relay_floors`, Rule 12). Its limits: a
-relay that withholds events and still ends its stored events makes a circle
-look caught up, one relay that drains is enough for a sweep, and a flood the
-sweep holds back can keep a circle from being caught up. None gives anyone read
-access; duplicate evictions are settled by convergence.
+back. The mark is dropped at a pause, a stop, a re-issued REQ and the start of a
+sweep, and no self-update of this device's own is made for a circle without it.
+The eviction of a member who left waits for no mark. A relay that was not
+connected when it was asked, or that is silent past five seconds, is left out of
+the coverage and owes the circle its history from that point (`relay_floors`,
+Rule 12). Its limits: a relay that withholds events and still ends its stored
+events makes a circle look caught up, one relay that drains is enough for a
+sweep, and a flood the sweep holds back can keep a circle from being caught up.
+None gives anyone read access; duplicate evictions are settled by convergence.
 
 Proof: `only_the_foreground_makes_commits_and_a_pause_drives_nothing`,
 `a_leash_reads_full_only_in_the_foreground_it_was_taken_in`
