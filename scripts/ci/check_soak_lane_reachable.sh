@@ -101,6 +101,18 @@
 #       carries `inputs.slot` (one run, four slots, one name = three 409s; and
 #       file_soak_issue.sh reads each slot's name from it).
 #
+#   L9  EVERY ARM THE RIG IS TO HAVE IS ACCOUNTED FOR. tooling/soak/arms.tsv
+#       holds one row per arm; while any row says `unported` this check is red
+#       BY DESIGN, in one finding that names the scenarios still to come. It is
+#       also red when the table is gone or its row count is not the pin below;
+#       when a `ported` row and the profiles disagree, in either direction; and
+#       when a file src/scenarios/s*.rs has no row. A scenario is held to its
+#       source file and its `pub mod` line from its first `ported` row on, not
+#       before: one whose rows are all `unported` is already the one finding,
+#       whether its file is not written yet or is in the tree uncompiled. The
+#       cells themselves are tests/budget.rs's, against the registry. `--arms`
+#       runs this check alone, for the lane to ask before it builds anything.
+#
 # ## Absent crate
 #
 # L5 and L6 read `tooling/soak/profiles/`. While that directory is not in the
@@ -115,6 +127,7 @@
 #
 # Usage:
 #   bash scripts/ci/check_soak_lane_reachable.sh
+#   bash scripts/ci/check_soak_lane_reachable.sh --arms       # L9 alone
 #   bash scripts/ci/check_soak_lane_reachable.sh --self-test
 #
 # Exit codes:
@@ -139,11 +152,15 @@ readonly DRIVE_SKIPS='tooling/e2e/expected_drive_skips.txt'
 readonly NIGHTLY_YML='.github/workflows/soak-nightly.yml'
 readonly WEEKLY_YML='.github/workflows/soak-weekly.yml'
 readonly SEED_SH='scripts/ci/soak_seed.sh'
+readonly ARMS_TSV='tooling/soak/arms.tsv'
+readonly SCENARIO_DIR='tooling/soak/src/scenarios'
+# Equality pin: an arm is added or dropped by a change that moves this line.
+readonly ARM_ROWS=92
 # C15: soak-core.yml + soak-nightly.yml + soak-weekly.yml.
 readonly SOAK_WORKFLOWS=3
 # Equality pin: a fixture added or removed without moving this line is a
 # self-test that no longer says what it runs.
-readonly SELF_TEST_FIXTURES=60
+readonly SELF_TEST_FIXTURES=74
 # The scheduler jobs L4/L7 skip by id, and why each has nothing to gate. Any
 # other job in a scheduler either calls the reusable or drives the rig itself.
 declare -A SCHEDULER_JOBS=(
@@ -690,6 +707,90 @@ check_scheduler() { # check_scheduler <root> <profile> <workflow>
   return "${rc}"
 }
 
+# `<scenario>\t<arm>\t<profiles>\t<status>` for every row of the arms table, the
+# scenario lower-cased as profile_pairs spells it. The header and the comments
+# are dropped; a line with another number of cells is an `?` status, which no
+# reader below accepts.
+arm_rows() { # arm_rows <tsv>
+  awk -F'\t' '
+    /^#/ { next }
+    !header { header = 1; next }
+    NF != 10 { print "?\t?\t?\t?"; next }
+    { print tolower($1) "\t" $2 "\t" $3 "\t" $9 }
+  ' "$1"
+}
+
+# L9 — every arm is ported, run by its profiles, and compiled from a file.
+check_arms_are_accounted_for() {
+  local root="$1" rc=0 tsv="${1}/${ARMS_TSV}" dir="${1}/${SCENARIO_DIR}"
+  local rows count bad unported
+  if [[ ! -f "${tsv}" ]]; then
+    fail "${ARMS_TSV} not found. It is the one list of what the rig must have; without it an arm that was dropped is an arm nobody misses."
+    return 1
+  fi
+  rows="$(arm_rows "${tsv}")"
+  count="$(grep -c . <<<"${rows}" || true)"
+  if (( count != ARM_ROWS )); then
+    fail "${ARMS_TSV} holds ${count} row(s), pinned at ${ARM_ROWS}. A row is added or dropped only by a change that moves the pin."
+    rc=1
+  fi
+  bad="$(awk -F'\t' '$4 != "ported" && $4 != "unported"' <<<"${rows}" | grep -c . || true)"
+  if (( bad )); then
+    fail "${ARMS_TSV}: ${bad} row(s) have another number of cells than the table has columns, or a status that is neither \`ported\` nor \`unported\`."
+    rc=1
+  fi
+  unported="$(awk -F'\t' '$4 == "unported" { n++; if (!($1 in s)) { s[$1]; ids = ids " " toupper($1) } }
+    END { if (n) print n ":" ids }' <<<"${rows}")"
+  if [[ -n "${unported}" ]]; then
+    fail "${ARMS_TSV}: ${unported%%:*} arm(s) are still \`unported\`, in${unported#*:}. No lane runs them."
+    rc=1
+  fi
+
+  # Both directions per profile, over the rows that run.
+  local profile wanted declared
+  for profile in pr nightly weekly; do
+    wanted="$(awk -F'\t' -v p="${profile}" '
+      $4 == "ported" && index("," $3 ",", "," p ",") { print $1 "/" $2 }' <<<"${rows}" | sort -u)"
+    declared="$(profile_pairs "${root}/${PROFILE_DIR}/${profile}.toml")"
+    bad="$(comm -23 <(printf '%s\n' "${wanted}") <(printf '%s\n' "${declared}") | tr '\n' ' ')"
+    if [[ -n "${bad// }" ]]; then
+      fail "${PROFILE_DIR}/${profile}.toml does not run ported arm(s) whose row names it (${bad% })."
+      rc=1
+    fi
+    bad="$(comm -13 <(printf '%s\n' "${wanted}") <(printf '%s\n' "${declared}") | tr '\n' ' ')"
+    if [[ -n "${bad// }" ]]; then
+      fail "${PROFILE_DIR}/${profile}.toml runs arm(s) no \`ported\` row gives it (${bad% })."
+      rc=1
+    fi
+  done
+
+  # A source with no row, and a ported scenario with no compiled source.
+  local file stem id seen='' ported
+  ported=" $(awk -F'\t' '$4 == "ported" { print $1 }' <<<"${rows}" | sort -u | tr '\n' ' ')"
+  for file in "${dir}"/s*.rs; do
+    [[ -f "${file}" ]] || continue
+    stem="$(basename "${file}" .rs)"; id="${stem%%_*}"
+    if ! awk -F'\t' -v id="${id}" '$1 == id { found = 1 } END { exit !found }' <<<"${rows}"; then
+      fail "${SCENARIO_DIR}/${stem}.rs has no row in ${ARMS_TSV}, so nothing says which arms it owes."
+      rc=1
+    fi
+    [[ "${ported}" == *" ${id} "* ]] || continue
+    seen+=" ${id} "
+    if ! grep -qE "^pub mod ${stem};" "${dir}/mod.rs" 2>/dev/null; then
+      fail "${SCENARIO_DIR}/mod.rs has no \`pub mod ${stem};\`, and ${ARMS_TSV} says the scenario is ported. A file no module names is not compiled."
+      rc=1
+    fi
+  done
+  for id in ${ported}; do
+    if [[ "${seen}" != *" ${id} "* ]]; then
+      fail "${ARMS_TSV} says ${id^^} is ported, and ${SCENARIO_DIR} holds no file of it."
+      rc=1
+    fi
+  done
+  (( rc == 0 )) && log "L9: ${count} arm(s), every one ported, run by the profiles its row names and compiled."
+  return "${rc}"
+}
+
 run_all() {
   local root="$1"
   check_ci_calls_the_lane "${root}" || true
@@ -701,6 +802,7 @@ run_all() {
   check_deadlines_agree "${root}" || true
   check_nightly_scheduler "${root}" || true
   check_weekly_scheduler "${root}" || true
+  check_arms_are_accounted_for "${root}" || true
 }
 
 # ---------------------------------------------------------------------------
@@ -937,6 +1039,40 @@ id = "S19"
 arms = ["duplicate-replay"]
 TOML
     printf '# declared drive hatches\nsome/dart/path.dart|reason\n' > "${r}/${DRIVE_SKIPS}"
+  }
+
+  # The arms table of _mk's own profiles, padded to the pin with arms of one
+  # more scenario that every profile runs, and a source file per scenario.
+  _mk_arms() { # _mk_arms <root>
+    local r="$1" id arm profiles n
+    _mk "${r}"
+    mkdir -p "${r}/${SCENARIO_DIR}"
+    {
+      printf '# a comment\nscenario\tarm\tprofiles\tfaults_applied\tepochs_crossed\tdeliveries_observed\tcanaries_caught\trecovery\tstatus\treason\n'
+      while read -r id arm profiles; do
+        printf '%s\t%s\t%s\t1\t0\t1\t2\tundisturbed\tported\t-\n' "${id}" "${arm}" "${profiles}"
+      done <<'ROWS'
+S01 all-relay-outage nightly,weekly
+S01 rolling-outage nightly,weekly
+S01 single-relay-outage pr,nightly,weekly
+S06 stuck-row-sweep pr,nightly,weekly
+S17 closed-prefixes nightly,weekly
+S17 full-intake weekly
+S19 duplicate-replay weekly
+ROWS
+      for (( n = 8; n <= ARM_ROWS; n++ )); do
+        printf 'S90\tpad-%d\tweekly\t1\t0\t1\t2\tundisturbed\tported\t-\n' "${n}"
+      done
+    } > "${r}/${ARMS_TSV}"
+    {
+      printf '[[scenarios]]\nid = "S90"\narms = ['
+      for (( n = 8; n <= ARM_ROWS; n++ )); do printf '"pad-%d", ' "${n}"; done
+      printf ']\n'
+    } >> "${r}/${PROFILE_DIR}/weekly.toml"
+    for id in s01_outage s06_row s17_closed s19_replay s90_pad; do
+      : > "${r}/${SCENARIO_DIR}/${id}.rs"
+      printf 'pub mod %s;\n' "${id}" >> "${r}/${SCENARIO_DIR}/mod.rs"
+    done
   }
 
   echo "[${SELF_NAME}] self-test"
@@ -1229,6 +1365,74 @@ YAML
   sed -i 's/soak-core-weekly-${{ inputs.slot }}-/soak-core-weekly-/' "${weeklyartifact}/${LANE_YML}"
   _case "a weekly artifact name without the slot fails" 1 check_weekly_scheduler "${weeklyartifact}"
 
+  # --- L9: every clause, broken in turn.
+  local arms="${tmp}/arms"; _mk_arms "${arms}"
+  _case "a table whose every arm is ported, run and compiled passes L9" 0 check_arms_are_accounted_for "${arms}"
+
+  local unported="${tmp}/unported"; _mk_arms "${unported}"
+  sed -i '/^S19\t/s/\tported\t/\tunported\t/' "${unported}/${ARMS_TSV}"
+  sed -i '/^id = "S19"$/,/^arms/d' "${unported}/${PROFILE_DIR}/weekly.toml"
+  _case "an unported row fails" 1 check_arms_are_accounted_for "${unported}"
+
+  # The one finding of an unported scenario does not grow with its source: no
+  # file, or a file no module names, adds nothing until a row says ported.
+  _one_finding() { # _one_finding <root>
+    local said
+    said="$(FAILED=0; check_arms_are_accounted_for "$1" 2>&1 >/dev/null || true)"
+    [[ "$(grep -c '^FAIL: ' <<<"${said}")" == 1 && "${said}" == *'1 arm(s) are still `unported`, in S19.'* ]] \
+      || fail "not the one finding"
+  }
+  _case "an unported scenario with a compiled file is one finding" 0 _one_finding "${unported}"
+  sed -i '/s19_replay/d' "${unported}/${SCENARIO_DIR}/mod.rs"
+  _case "an unported scenario whose file no module names is one finding" 0 _one_finding "${unported}"
+  rm -f "${unported}/${SCENARIO_DIR}/s19_replay.rs"
+  _case "an unported scenario with no file is one finding" 0 _one_finding "${unported}"
+
+  local notable="${tmp}/notable"; _mk_arms "${notable}"
+  rm -f "${notable}/${ARMS_TSV}"
+  _case "no arms table fails" 1 check_arms_are_accounted_for "${notable}"
+
+  local droppedrow="${tmp}/droppedrow"; _mk_arms "${droppedrow}"
+  sed -i '/^S90\tpad-9\t/d' "${droppedrow}/${ARMS_TSV}"
+  sed -i 's/"pad-9", //' "${droppedrow}/${PROFILE_DIR}/weekly.toml"
+  _case "an arm dropped from the table and its profile alike fails" 1 check_arms_are_accounted_for "${droppedrow}"
+
+  local badstatus="${tmp}/badstatus"; _mk_arms "${badstatus}"
+  sed -i '/^S90\tpad-9\t/s/\tported\t/\tPORTED\t/; /^S90\tpad-9\t/s/\tweekly\t/\t-\t/' "${badstatus}/${ARMS_TSV}"
+  sed -i 's/"pad-9", //' "${badstatus}/${PROFILE_DIR}/weekly.toml"
+  _case "a status that is neither ported nor unported fails" 1 check_arms_are_accounted_for "${badstatus}"
+
+  local unrun="${tmp}/unrun"; _mk_arms "${unrun}"
+  sed -i 's/, "rolling-outage"\]/]/' "${unrun}/${PROFILE_DIR}/weekly.toml"
+  _case "a ported arm missing from a profile its row names fails" 1 check_arms_are_accounted_for "${unrun}"
+
+  local rowless="${tmp}/rowless"; _mk_arms "${rowless}"
+  sed -i 's/"stuck-row-sweep"/"stuck-row-sweep", "no-such-row"/' "${rowless}/${PROFILE_DIR}/nightly.toml"
+  _case "a profile naming an arm with no row fails" 1 check_arms_are_accounted_for "${rowless}"
+
+  local nomod="${tmp}/nomod"; _mk_arms "${nomod}"
+  sed -i 's/^pub mod s06_row;/\/\/ pub mod s06_row;/' "${nomod}/${SCENARIO_DIR}/mod.rs"
+  _case "a ported scenario whose file no module names fails" 1 check_arms_are_accounted_for "${nomod}"
+
+  local strayfile="${tmp}/strayfile"; _mk_arms "${strayfile}"
+  : > "${strayfile}/${SCENARIO_DIR}/s42_stray.rs"
+  _case "a scenario file with no row fails" 1 check_arms_are_accounted_for "${strayfile}"
+
+  local nofile="${tmp}/nofile"; _mk_arms "${nofile}"
+  rm -f "${nofile}/${SCENARIO_DIR}/s06_row.rs"
+  _case "a ported scenario with no file fails" 1 check_arms_are_accounted_for "${nofile}"
+
+  # One ported row is enough to hold a scenario to its file.
+  local halfported="${tmp}/halfported"; _mk_arms "${halfported}"
+  sed -i '/\tfull-intake\t/s/\tported\t/\tunported\t/' "${halfported}/${ARMS_TSV}"
+  sed -i 's/, "full-intake"//' "${halfported}/${PROFILE_DIR}/weekly.toml"
+  rm -f "${halfported}/${SCENARIO_DIR}/s17_closed.rs"
+  _two_findings() { # _two_findings <root>
+    [[ "$(FAILED=0; check_arms_are_accounted_for "$1" 2>&1 >/dev/null | grep -c '^FAIL: ')" == 2 ]] \
+      || fail "a missing file hid behind an unported row"
+  }
+  _case "a half-ported scenario with no file is its own finding" 0 _two_findings "${halfported}"
+
   # --- the landing window.
   local absent="${tmp}/absent"; _mk "${absent}"
   rm -rf "${absent}/tooling/soak"
@@ -1252,8 +1456,12 @@ main() {
     self_test
     exit $?
   fi
+  if [[ "${1:-}" == "--arms" ]]; then
+    check_arms_are_accounted_for "${REPO_ROOT}"
+    exit $?
+  fi
   if [[ $# -gt 0 ]]; then
-    echo "usage: $(basename "$0") [--self-test]" >&2
+    echo "usage: $(basename "$0") [--arms | --self-test]" >&2
     exit 2
   fi
 
@@ -1272,7 +1480,7 @@ main() {
     echo "own fixtures, executed nowhere. See docs/SOAK_LANE.md." >&2
     exit 1
   fi
-  log "OK — ci.yml drives the pr profile, each nightly slot is named, the artifact is self-tested, the gate stands before every upload and again in a step no reaping can skip, and the profiles and deadlines agree."
+  log "OK — ci.yml drives the pr profile, each nightly slot is named, the artifact is self-tested, the gate stands before every upload and again in a step no reaping can skip, the profiles and deadlines agree, and every arm is ported."
 }
 
 main "$@"
