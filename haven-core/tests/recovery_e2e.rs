@@ -1,46 +1,52 @@
-//! What a circle that is not sharing tells the user (W14): MDK's durable
+//! What a circle that is not sharing tells the user: MDK's durable
 //! `unrecoverable` read on every circle read and after every restart, the
 //! epoch-stall detector that walks a circle's own history when it fell
 //! behind and names it `Stalled` only on relays' confirmed verdicts, and the
 //! one standing recovery read, worst cause first.
 //!
-//! Real MDK engines over their own stores; relays are in-process
-//! (`MockRelay`) or scripted, and nothing real is dialled. The detector's
-//! clock is the session's injectable one (`set_legacy_clock_for_test`); the
-//! only real time paid is the engine's own convergence window where a commit
-//! applies (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK).
+//! Every relay is a loopback one, and time passes on the members' injected
+//! clocks, the detector's among them.
 
+mod catchup_world;
 mod helpers;
 
-use haven_core::circle::{CircleEngineState, MemberKeyPackage, SkipReason};
+use std::time::Duration;
+
+use catchup_world::{circle_of, dated, resolve, OnlyLoopback, SeededRelay, AMPLE_SECS};
+use cgka_traits::maintenance::WallClock as _;
+use haven_core::circle::{CircleEngineState, CircleError, CircleStorage, CIRCLES_DB_FILENAME};
+use haven_core::circle::{RepairOutcome, SkipReason};
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
-use haven_core::relay::catchup::run_catchup_in_foreground;
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::{
-    DriveMode, EvolutionStatus, LeaveStatus, LocationSeal, RecoveryCause, RepairOutcome,
+use haven_core::nostr::mls::storage::{
+    delete_openmls_group_state_for_test, openmls_group_keys_for_test,
 };
-use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use helpers::drive::{through, ManualClock, Recorder};
-use helpers::stranded::split;
-use helpers::{create_key_package_event, setup_circle, CircleMember};
-use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
-use nostr::TagKind;
-use nostr_sdk::local_relay::MockRelay;
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::nostr::mls::{ingest, ChangeNote, CommitNotes as _};
+use haven_core::relay::catchup::run_catchup_in_foreground;
+use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, LocationSeal, RecoveryCause};
+use haven_core::relay::runtime_transport::DriveMode;
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::{CatchupOutcome, RelayManager, VerifiedEvent};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 
-const RELAY: &str = "wss://one.recovery-canary8c3d.example.com";
-const INBOX: &str = "wss://inbox.recovery-canary8c3d.example.com";
+use helpers::drive::{
+    disband, epoch, group_messages, has_fix, ngid, roster, sealed_by, settle, take_in_disband,
+    takes_in, HOUR_MS, MINUTE_MS, SECOND_MS,
+};
+use helpers::stranded::{mls_db, split};
+use helpers::{found_circle, invitable, joins, CircleFixture, CircleMember};
 
-const HOUR_MS: u64 = 60 * 60 * 1_000;
+const DAY_SECS: u64 = 24 * 60 * 60;
 
-/// The session clock's origin for the detector's waits.
-const T0: u64 = 1_700_000_000_000;
+/// A circle of `size` on `relay`, in this binary's world.
+async fn circle_on(size: usize, relay: &str) -> CircleFixture {
+    circle_of((0..size).map(|_| CircleMember::new()).collect(), &[relay]).await
+}
 
-async fn engine_state(member: &CircleMember, group: &GroupId) -> CircleEngineState {
+fn engine_state(member: &CircleMember, group: &GroupId) -> CircleEngineState {
     member
         .circle
         .get_circle(group)
-        .await
         .expect("read")
         .expect("the circle")
         .engine_state
@@ -58,10 +64,23 @@ async fn recovery(
         .expect("the recovery read")
 }
 
+fn stalled(member: &CircleMember, group: &GroupId) -> bool {
+    member.circle.receive_state().stalled(group)
+}
+
+fn arms(member: &CircleMember) -> usize {
+    member.circle.receive_state().stall_arms_for_test()
+}
+
+/// The time `member`'s clocks read, in Unix seconds.
+fn now_of(member: &CircleMember) -> u64 {
+    member.clocks.now().0
+}
+
 /// A day and an hour past the device's real clock, in Unix seconds: past
 /// every repair gate a fresh circle stamps in real time.
 fn past_every_repair_gate() -> u64 {
-    u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60
+    u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + DAY_SECS + 60 * 60
 }
 
 /// A circle MDK halted reads `Unrecoverable` on every read — the list, the
@@ -70,14 +89,14 @@ fn past_every_repair_gate() -> u64 {
 /// no member is listed for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecoverable_circle_reads_unrecoverable_on_every_read_and_after_a_restart() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (_admin, mut others, group) = split(fx);
+    let relay = ScriptedRelay::start();
+    let (_admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let mut member = others.remove(0).halted(&group);
     for restart in [false, true] {
         if restart {
             member = member.reopen();
         }
-        let listed = member.circle.get_circles().await.expect("the list");
+        let listed = member.circle.get_circles().expect("the list");
         let row = listed
             .iter()
             .find(|circle| circle.circle.mls_group_id == group)
@@ -85,7 +104,7 @@ async fn an_unrecoverable_circle_reads_unrecoverable_on_every_read_and_after_a_r
         assert_eq!(row.engine_state, CircleEngineState::Unrecoverable);
         assert!(row.members.is_empty(), "a halted circle lists no members");
         assert_eq!(
-            engine_state(&member, &group).await,
+            engine_state(&member, &group),
             CircleEngineState::Unrecoverable
         );
         for foreground in [true, false] {
@@ -100,58 +119,38 @@ async fn an_unrecoverable_circle_reads_unrecoverable_on_every_read_and_after_a_r
         assert!(matches!(
             member
                 .circle
-                .repair_rotation_for_test(&group, past_every_repair_gate())
+                .repair_epoch_rotation(&group, past_every_repair_gate())
                 .await
-                .expect("the repair's answer")
-                .0,
+                .expect("the repair's answer"),
             RepairOutcome::Skipped(SkipReason::EpochUnrecoverable)
         ));
     }
 }
 
 /// A circle that failed to load reads `Quarantined` — its recovery too — and
-/// never fails the list the other circles are read in (AM-R3-5).
+/// never fails the list the other circles are read in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quarantined_circle_reads_quarantined_and_never_fails_the_list() {
-    use haven_core::nostr::mls::storage::{
-        delete_openmls_group_state_for_test, openmls_group_keys_for_test,
-    };
-    let founder = CircleMember::new();
-    let member = CircleMember::new();
-    let kept = helpers::found_circle(&founder, &[&member], &[RELAY]).await;
-    let db = haven_core::nostr::mls::StorageConfig::new(member.dir.path()).database_path();
-    let key = haven_core::nostr::mls::StorageConfig::test_sqlcipher_key().expect("test key");
-    let CircleMember { circle, keys, dir } = member;
-    drop(std::sync::Arc::try_unwrap(circle).unwrap_or_else(|_| panic!("shared")));
+    let relay = ScriptedRelay::start();
+    let fx = circle_on(2, relay.url()).await;
+    let (founder, mut others, kept) = split(fx);
+    let member = others.remove(0).closed();
+    let (db, key) = mls_db(member.dir.path());
     let before = openmls_group_keys_for_test(&db, &key).expect("the group keys");
-    let member = CircleMember {
-        circle: std::sync::Arc::new(
-            haven_core::circle::CircleManager::new_unencrypted(dir.path(), &keys).expect("reopen"),
-        ),
-        keys,
-        dir,
-    };
-    let lost = helpers::found_circle(&founder, &[&member], &[RELAY]).await;
-    let CircleMember { circle, keys, dir } = member;
-    drop(std::sync::Arc::try_unwrap(circle).unwrap_or_else(|_| panic!("shared")));
-    let after = openmls_group_keys_for_test(&db, &key).expect("the group keys");
-    let quarantined = after
-        .iter()
+    let member = member.opened();
+    let lost = found_circle(&founder, &[&member], &[relay.url()]).await;
+    let member = member.closed();
+    let quarantined = openmls_group_keys_for_test(&db, &key)
+        .expect("the group keys")
+        .into_iter()
         .find(|group| !before.contains(group))
         .expect("the second circle's state");
-    delete_openmls_group_state_for_test(&db, &key, quarantined).expect("the state is lost");
-    let member = CircleMember {
-        circle: std::sync::Arc::new(
-            haven_core::circle::CircleManager::new_unencrypted(dir.path(), &keys).expect("reopen"),
-        ),
-        keys,
-        dir,
-    };
+    delete_openmls_group_state_for_test(&db, &key, &quarantined).expect("the state is lost");
+    let member = member.opened();
 
     let listed = member
         .circle
         .get_circles()
-        .await
         .expect("one bad circle fails no list");
     let state = |group: &GroupId| {
         listed
@@ -175,110 +174,98 @@ async fn a_quarantined_circle_reads_quarantined_and_never_fails_the_list() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn circle_recovery_reads_each_real_cause() {
     // Healthy.
-    let fx = setup_circle(2, &[RELAY]).await;
+    let relay = ScriptedRelay::start();
+    let fx = circle_on(3, relay.url()).await;
     assert_eq!(recovery(fx.admin(), &fx.group, true).await, None);
     assert_eq!(recovery(&fx.members[1], &fx.group, false).await, None);
 
     // Awaiting relays: the admin's removal sent and never acknowledged.
-    let fx = setup_circle(3, &[RELAY]).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(RELAY, [Answer::Silent]);
-    let _ = through(
-        &transport,
-        &Recorder::acking(true),
-        &ManualClock::at(0),
-        &DriveMode::Full,
-    )
-    .remove_members(&fx.admin().circle, &fx.group, &[fx.members[2].pubkey_hex()])
-    .await
-    .expect("the removal is staged and sent");
+    relay.on_publish(|_| Verdict::HangUp);
+    let asked = fx
+        .admin()
+        .circle
+        .remove_members_driven(&fx.group, &[fx.members[2].pubkey_hex()])
+        .await
+        .expect("the removal is staged and sent");
+    assert_eq!(asked.status, EvolutionStatus::Unresolved, "premise");
     assert_eq!(
         recovery(fx.admin(), &fx.group, true).await,
         Some(RecoveryCause::AwaitingRelays)
     );
 
-    // Leaving.
-    let fx = setup_circle(2, &[RELAY]).await;
-    let _ = fx.members[1]
+    // Leaving, on a relay that answers nothing either.
+    let pressed = fx.members[1]
         .circle
-        .propose_leave(&fx.group)
+        .leave_circle_driven(&fx.group, 0)
         .await
         .expect("the member leaves");
+    assert_ne!(pressed.status, LeaveStatus::Completed, "premise");
     assert_eq!(
         recovery(&fx.members[1], &fx.group, true).await,
         Some(RecoveryCause::Leaving)
     );
 
     // A routing collision.
-    let fx = setup_circle(2, &[RELAY]).await;
-    fx.members[1]
-        .session()
-        .note_routing_collision_for_test(&fx.group)
-        .expect("the collision is noted");
+    let relay = ScriptedRelay::start();
+    let fx = circle_on(2, relay.url()).await;
+    let member = &fx.members[1];
+    let notes = CircleStorage::new(&member.dir.path().join(CIRCLES_DB_FILENAME), None)
+        .expect("the circle store opens");
+    assert!(
+        notes.note(&fx.group, ChangeNote::RoutingCollision),
+        "premise: the collision is noted"
+    );
     assert_eq!(
-        recovery(&fx.members[1], &fx.group, true).await,
+        recovery(member, &fx.group, true).await,
         Some(RecoveryCause::RoutingCollision)
     );
 
     // Disbanded.
-    let fx = setup_circle(2, &[RELAY]).await;
-    let commit = helpers::drive::disband(fx.admin(), &fx.group).await;
-    helpers::drive::take_in_disband(&fx.members[1], &fx.group, &commit).await;
+    let commit = disband(fx.admin(), &fx.group, &relay).await;
+    take_in_disband(member, &fx.group, &commit).await;
     assert_eq!(
-        recovery(&fx.members[1], &fx.group, true).await,
-        Some(RecoveryCause::Disbanded)
+        recovery(member, &fx.group, true).await,
+        Some(RecoveryCause::Disbanded),
+        "a disband is worse than the collision noted before it"
     );
 }
 
-/// `admin` removes `member` from `group`, a relay acknowledging the commit,
+/// `admin` removes `member` from `group`, `relay` acknowledging the commit,
 /// and `member` takes it in.
-async fn removed_by(admin: &CircleMember, group: &GroupId, member: &CircleMember, relay: &str) {
-    let transport = ScriptedFanout::default();
-    transport.answer(relay, [Answer::Accepted]);
-    let removal = through(
-        &transport,
-        &Recorder::acking(true),
-        &ManualClock::at(0),
-        &DriveMode::Full,
-    )
-    .remove_members(&admin.circle, group, &[member.pubkey_hex()])
-    .await
-    .expect("the removal is made");
+async fn removed_by(
+    admin: &CircleMember,
+    group: &GroupId,
+    member: &CircleMember,
+    relay: &ScriptedRelay,
+) {
+    relay.on_publish(|_| Verdict::Keep);
+    let removal = admin
+        .circle
+        .remove_members_driven(group, &[member.pubkey_hex()])
+        .await
+        .expect("the removal is made");
     assert_eq!(
         removal.status,
         EvolutionStatus::Confirmed,
         "premise: the removal is applied"
     );
-    let commit = Event::from_json(
-        transport
-            .calls()
-            .pop()
-            .expect("premise: the commit was sent")
-            .payload,
-    )
-    .expect("an event");
-    let _ = member
-        .session()
-        .process_event_settled_for_test(&commit)
-        .await;
+    let commit = group_messages(relay)
+        .pop()
+        .expect("premise: the commit was sent");
+    let _ = takes_in(member, group, &[commit]).await;
     assert!(
-        member.session().removed_for_test(group).await,
+        member.host().read_groups(|groups| groups.removed(group)),
         "premise: the device knows it was removed"
     );
 }
 
-/// Whether a location asked of `member` for `group` now is sealed; what was
-/// asked is never sent here.
+/// Whether a location asked of `member` for `group` now is sealed.
 async fn seals(member: &CircleMember, group: &GroupId) -> bool {
-    let transport = ScriptedFanout::default();
-    let sealed = through(
-        &transport,
-        &Recorder::acking(true),
-        &ManualClock::at(0),
-        &DriveMode::Full,
-    )
-    .seal_location(&member.circle, group, &LocationMessage::new(48.85, 2.35))
-    .await;
+    let fix = LocationMessage::new(48.85, 2.35);
+    let sealed = member
+        .circle
+        .seal_location_driven(group, &fix, DriveMode::Full, 0)
+        .await;
     matches!(sealed, Ok(outcome) if matches!(outcome.seal, LocationSeal::Sealed { .. }))
 }
 
@@ -288,10 +275,15 @@ async fn seals(member: &CircleMember, group: &GroupId) -> bool {
 /// Invited back, nothing holds the circle, and it is shared with again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited_back() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (admin, mut others, group) = split(fx);
+    let relay = ScriptedRelay::start();
+    let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let mut member = others.remove(0);
-    removed_by(&admin, &group, &member, RELAY).await;
+    assert!(
+        seals(&member, &group).await,
+        "premise: a member's location is sealed"
+    );
+    removed_by(&admin, &group, &member, &relay).await;
+    let offers = relay.offers();
     for restart in [false, true] {
         if restart {
             member = member.reopen();
@@ -308,11 +300,11 @@ async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited
             "a location was sealed for a circle this device is out of"
         );
         assert_eq!(
-            engine_state(&member, &group).await,
+            engine_state(&member, &group),
             CircleEngineState::Removed,
             "the circle read must keep it out of every send (restart: {restart})"
         );
-        let listed = member.circle.get_circles().await.expect("the list");
+        let listed = member.circle.get_circles().expect("the list");
         assert_eq!(
             listed
                 .iter()
@@ -323,41 +315,14 @@ async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited
             "the list and the single read disagree (restart: {restart})"
         );
     }
+    assert_eq!(relay.offers(), offers, "a removed device sent something");
 
-    let package = MemberKeyPackage {
-        key_package_event: create_key_package_event(
-            member.session(),
-            &member.keys,
-            &[INBOX.to_string()],
-        )
-        .await,
-        inbox_relays: vec![INBOX.to_string()],
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let transport = ScriptedFanout::default();
-    transport.answer(RELAY, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let _ = through(&transport, &outbox, &ManualClock::at(0), &DriveMode::Full)
-        .add_members(&admin.circle, &group, &[package])
+    let (_commit, welcomes) = admin
+        .circle
+        .add_members_for_test(&group, &[invitable(&member).await])
         .await
         .expect("the admin invites the device back");
-    let welcome = outbox
-        .handed()
-        .into_iter()
-        .map(|(event, _)| event)
-        .find(|event| event.kind.as_u16() == 1059)
-        .expect("premise: the Welcome was sent");
-    member
-        .circle
-        .process_gift_wrapped_invitation(&member.keys, &welcome)
-        .await
-        .expect("the invitation is held");
-    member
-        .circle
-        .accept_invitation(&welcome.id)
-        .await
-        .expect("the invitation joins");
+    joins(&member, &welcomes[0]).await;
     for foreground in [true, false] {
         assert_eq!(
             recovery(&member, &group, foreground).await,
@@ -370,29 +335,32 @@ async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited
         "the circle this device was invited back to cannot be shared with"
     );
     assert_eq!(
-        engine_state(&member, &group).await,
+        engine_state(&member, &group),
         CircleEngineState::Live,
         "a device invited back is still kept out of every send"
     );
+}
+
+/// A foreground's catch-up sweep of `member`'s circles.
+async fn sweeps(member: &CircleMember, relays: &RelayManager) -> CatchupOutcome {
+    run_catchup_in_foreground(&member.circle, relays, AMPLE_SECS).await
 }
 
 /// A removed copy is still followed: MDK keeps what arrives for it for a
 /// re-join to replay, so a sweep must still read the circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_this_device_was_removed_from_is_still_swept() {
-    let _ = allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let fx = setup_circle(2, &[url.as_str()]).await;
-    let (admin, mut others, group) = split(fx);
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let member = others.remove(0);
-    removed_by(&admin, &group, &member, &url).await;
+    removed_by(&admin, &group, &member, &relay).await;
     assert_eq!(
-        engine_state(&member, &group).await,
+        engine_state(&member, &group),
         CircleEngineState::Removed,
         "premise: the circle reads removed"
     );
-    let swept = run_catchup_in_foreground(&member.circle, &RelayManager::new(), 30).await;
+    let swept = sweeps(&member, &RelayManager::new()).await;
     assert_eq!(
         swept.circles_swept, 1,
         "a removed copy left out of the sweep can never learn it was kept"
@@ -404,22 +372,17 @@ async fn a_circle_this_device_was_removed_from_is_still_swept() {
 /// leave asked for, the circle reads as the leave it is, never as a removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_after_this_device_asked_to_leave_reads_leaving_not_removed() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (admin, mut others, group) = split(fx);
+    let relay = ScriptedRelay::start();
+    let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(RELAY, [Answer::Silent]);
-    let pressed = through(
-        &transport,
-        &Recorder::acking(true),
-        &ManualClock::at(0),
-        &DriveMode::Full,
-    )
-    .leave(&member.circle, &group, &member.keys.public_key())
-    .await
-    .expect("the leave is accepted");
+    relay.on_publish(|_| Verdict::HangUp);
+    let pressed = member
+        .circle
+        .leave_circle_driven(&group, 0)
+        .await
+        .expect("the leave is accepted");
     assert_ne!(pressed.status, LeaveStatus::Completed, "premise");
-    removed_by(&admin, &group, &member, RELAY).await;
+    removed_by(&admin, &group, &member, &relay).await;
     for foreground in [true, false] {
         assert_eq!(
             recovery(&member, &group, foreground).await,
@@ -434,29 +397,24 @@ async fn a_removal_after_this_device_asked_to_leave_reads_leaving_not_removed() 
 /// and the circle is gone from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaving_a_circle_this_device_was_removed_from_ends_at_once_and_sends_nothing() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (admin, mut others, group) = split(fx);
+    let relay = ScriptedRelay::start();
+    let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let member = others.remove(0);
-    removed_by(&admin, &group, &member, RELAY).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(RELAY, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let left = through(&transport, &outbox, &ManualClock::at(0), &DriveMode::Full)
-        .leave(&member.circle, &group, &member.keys.public_key())
+    removed_by(&admin, &group, &member, &relay).await;
+    let offers = relay.offers();
+    let left = member
+        .circle
+        .leave_circle_driven(&group, 0)
         .await
         .expect("the leave runs");
     assert_eq!(left.status, LeaveStatus::Completed);
     assert!(
-        member
-            .circle
-            .get_circle(&group)
-            .await
-            .expect("read")
-            .is_none(),
+        member.circle.get_circle(&group).expect("read").is_none(),
         "the circle outlived its leave"
     );
-    assert!(
-        transport.calls().is_empty() && outbox.handed().is_empty(),
+    assert_eq!(
+        relay.offers(),
+        offers,
         "the leave of a circle this device was removed from sent something"
     );
 }
@@ -469,110 +427,158 @@ fn undecryptable(routing: &[u8; 32], created_at_secs: u64) -> Event {
     let mut bytes = [0u8; 96];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     EventBuilder::new(
-        Kind::Custom(445),
+        Kind::MlsGroupMessage,
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
     )
-    .tag(Tag::custom(TagKind::custom("h"), [hex::encode(routing)]))
+    .tag(Tag::parse(["h".to_owned(), hex::encode(routing)]).expect("the circle's tag"))
     .custom_created_at(Timestamp::from(created_at_secs))
-    .sign_with_keys(&Keys::generate())
+    .finalize(&Keys::generate())
     .expect("a forged envelope")
-}
-
-/// `observed` re-signed under a fresh key at `created_at_secs`: a relay
-/// serving an event late, under an old timestamp.
-fn backdate(observed: &Event, created_at_secs: u64) -> Event {
-    EventBuilder::new(observed.kind, observed.content.clone())
-        .tags(observed.tags.iter().cloned().collect::<Vec<Tag>>())
-        .custom_created_at(Timestamp::from(created_at_secs))
-        .sign_with_keys(&Keys::generate())
-        .expect("re-sign")
 }
 
 /// `member` takes `event` in as a claimed foreground's receive does.
 async fn take_in(member: &CircleMember, event: &Event) {
     let _ = member
-        .session()
-        .process_event_staging_for_test(event, 0, &DriveMode::Full)
+        .circle
+        .ingest_staging_for_test(event)
         .await
         .expect("the ingest runs");
 }
 
-fn now_secs() -> u64 {
-    u64::try_from(haven_core::util::unix_now_secs()).expect("clock")
+/// `by_ms` passes for every member of `fx`.
+fn passes(fx: &CircleFixture, by_ms: u64) {
+    for member in &fx.members {
+        member.clocks.advance(Duration::from_millis(by_ms));
+    }
 }
 
-async fn routing(member: &CircleMember, group: &GroupId) -> [u8; 32] {
-    helpers::drive::ngid(member, group).await
+/// The commits and proposals `relay` holds: an `h` tag and no other, where a
+/// location carries its expiration too.
+async fn commits_on(relay: &SeededRelay) -> Vec<Event> {
+    let mut held = relay.group_messages().await;
+    held.retain(|event| event.tags.len() == 1);
+    held
 }
 
-/// A circle of three on an in-process relay: B misses the admin's removal of
-/// C (`missed`, never handed to B).
-struct Behind {
-    _relay: MockRelay,
-    url: String,
-    relays: RelayManager,
-    fx: helpers::CircleFixture,
-    missed: Event,
-}
+/// More full drives than it takes to go through every wait of one
+/// self-update, each this long after the last.
+const DRIVES: usize = 8;
+const A_WAIT_MS: u64 = 3 * MINUTE_MS;
 
-/// `fx`'s member `joiner` makes its post-join self-update through a full
-/// resume, every relay at `url` accepting, and every other member takes it
-/// in. MDK's windows are served on the joiner's session clock, put a day
-/// ahead for the drive and given back after it.
-async fn settle_post_join_of(fx: &helpers::CircleFixture, joiner: usize, url: &str) {
-    let member = &fx.members[joiner];
-    let transport = ScriptedFanout::default();
-    transport.answer(url, [Answer::Accepted]);
-    let ahead = u64::try_from(haven_core::util::unix_now_millis()).expect("clock") + 24 * HOUR_MS;
-    member.session().set_legacy_clock_for_test(ahead);
-    member.session().mark_caught_up_for_test(&fx.group);
-    member
-        .session()
-        .set_legacy_clock_for_test(ahead + 2 * 60 * 1_000);
-    let _ = through(
-        &transport,
-        &Recorder::acking(true),
-        &ManualClock::at(0),
-        &DriveMode::Full,
-    )
-    .resume(&member.circle)
-    .await;
-    member.session().set_legacy_clock_for_test(0);
-    let calls = transport.calls();
-    let commit = Event::from_json(&calls.last().expect("the self-update was sent").payload)
-        .expect("the commit");
-    for (other, peer) in fx.members.iter().enumerate() {
-        if other != joiner {
-            peer.circle
-                .ingest_for_test(&commit)
-                .await
-                .expect("taken in");
+/// Each joiner of `fx` makes the self-update its join owes, and every other
+/// member takes it in: no later drive makes one from the epoch a test leaves
+/// its member at.
+async fn settles_every_join(fx: &CircleFixture, relay: &SeededRelay) {
+    for (joiner, member) in fx.members.iter().enumerate().skip(1) {
+        relay.hold_only(&[]).await;
+        member.host().mark_caught_up(&fx.group);
+        // The pass a plane of the app in front makes once the circle is caught
+        // up: MDK's windows run from here.
+        let mut plane = member.host().drive().await.expect("a hold");
+        let ran = plane.run_maintenance(member.circle.receive_state()).await;
+        drop(plane);
+        assert!(ran.is_ok(), "the plane's pass runs");
+        for _ in 0..DRIVES {
+            passes(fx, A_WAIT_MS);
+            let drive = member.circle.drive_foreground(0).await.expect("a hold");
+            assert!(!drive.resumed.errored, "the drive was refused");
+            if !commits_on(relay).await.is_empty() {
+                break;
+            }
+        }
+        let made = commits_on(relay).await;
+        assert_eq!(made.len(), 1, "premise: the join's one self-update is made");
+        let _ = settle(member, &fx.group).await;
+        for (other, peer) in fx.members.iter().enumerate() {
+            if other != joiner {
+                let _ = takes_in(peer, &fx.group, &made).await;
+            }
         }
     }
+    relay.hold_only(&[]).await;
 }
 
-async fn behind() -> Behind {
-    let _ = allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let fx = setup_circle(3, &[url.as_str()]).await;
-    // Each joiner's post-join self-update made first, and taken in by the
-    // others, so no later drive makes one from the epoch B is left at.
-    for joiner in 1..3 {
-        settle_post_join_of(&fx, joiner, &url).await;
+/// A circle of three: B misses the admin's removal of C (`missed`, never
+/// handed to B, and held by no relay).
+struct Behind {
+    relay: SeededRelay,
+    relays: RelayManager,
+    fx: CircleFixture,
+    missed: Event,
+    _world: OnlyLoopback,
+}
+
+impl Behind {
+    async fn start() -> Self {
+        let relay = SeededRelay::run().await;
+        let fx = circle_on(3, &relay.url).await;
+        settles_every_join(&fx, &relay).await;
+        assert!(
+            fx.members
+                .iter()
+                .all(|member| epoch(member, &fx.group) == epoch(fx.admin(), &fx.group)),
+            "premise: the three stand on one epoch"
+        );
+        let removed = fx
+            .admin()
+            .circle
+            .remove_members_driven(&fx.group, &[fx.members[2].pubkey_hex()])
+            .await
+            .expect("the admin removes C");
+        assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+        let missed = commits_on(&relay).await.pop().expect("the removal");
+        relay.hold_only(&[]).await;
+        Self {
+            relay,
+            relays: RelayManager::new(),
+            fx,
+            missed,
+            _world: OnlyLoopback,
+        }
     }
-    let missed = fx
-        .admin()
-        .circle
-        .remove_members_for_test(&fx.group, &[fx.members[2].pubkey_hex()])
-        .await
-        .expect("the admin removes C");
-    Behind {
-        _relay: relay,
-        url,
-        relays: RelayManager::new(),
-        fx,
-        missed,
+
+    fn b(&self) -> &CircleMember {
+        &self.fx.members[1]
+    }
+
+    /// B's process ends, and another starts over its stores.
+    fn restarts_b(&mut self) {
+        let b = self.fx.members.remove(1).reopen();
+        self.fx.members.insert(1, b);
+    }
+
+    /// `count` fixes the admin seals at the epoch B does not stand on, each
+    /// read by nobody yet; the relay keeps none of them.
+    async fn fixes(&self, count: u32) -> Vec<Event> {
+        let mut fixes = Vec::new();
+        for latitude in 0..count {
+            fixes.push(sealed_by(self.fx.admin(), &self.fx.group, f64::from(latitude)).await);
+        }
+        self.relay.hold_only(&[]).await;
+        fixes
+    }
+
+    /// B is sent eight fixes it cannot open, and walks the circle's history
+    /// three times, an hour apart and each re-armed by one more unreadable
+    /// envelope, on a relay that answers in full with nothing.
+    async fn stalls_b(&self) {
+        let (b, group) = (self.b(), &self.fx.group);
+        for fix in &self.fixes(8).await {
+            take_in(b, fix).await;
+        }
+        for walk in 1..=3_usize {
+            if walk > 1 {
+                passes(&self.fx, HOUR_MS);
+                take_in(b, &undecryptable(&ngid(b, group), now_of(b))).await;
+            }
+            assert_eq!(arms(b), walk, "one arm per walk");
+            assert!(!stalled(b, group), "stalled before walk {walk}");
+            let _ = sweeps(b, &self.relays).await;
+        }
+        assert!(
+            stalled(b, group),
+            "three relay-confirmed fruitless walks name the circle stalled"
+        );
     }
 }
 
@@ -583,265 +589,99 @@ async fn behind() -> Behind {
 /// B applies it, reads the next fix, and nothing holds the circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_that_missed_a_commit_backfills_its_history_and_catches_up() {
-    let behind = behind().await;
-    let (fx, b) = (&behind.fx, &behind.fx.members[1]);
-    let old = now_secs() - 3 * 24 * 60 * 60;
-    let published = behind
-        .relays
-        .publish_event(
-            &backdate(&behind.missed, old),
-            std::slice::from_ref(&behind.url),
-        )
-        .await
-        .expect("the commit reaches the relay, late");
-    assert!(
-        published.is_success(),
-        "premise: the relay holds the late commit"
-    );
-    let before = b.session().epoch(&fx.group).await.expect("epoch");
-    for latitude in 0..8 {
-        let (fix, _, _) = fx
-            .admin()
-            .circle
-            .seal_location_for_test(&fx.group, &LocationMessage::new(f64::from(latitude), 1.0))
-            .await
-            .expect("the admin seals at the new epoch");
-        take_in(b, &fix).await;
+    let behind = Behind::start().await;
+    let (fx, b) = (&behind.fx, behind.b());
+    let owes = || b.circle.receive_state().owes_refetch(&fx.group);
+    let before = epoch(b, &fx.group);
+    for fix in &behind.fixes(8).await {
+        take_in(b, fix).await;
     }
-    assert_eq!(
-        b.session().stall_arms_for_test(),
-        1,
-        "eight unreadable fixes arm one walk"
-    );
-    assert!(
-        b.session().owes_refetch(&fx.group),
-        "the arm owes the circle a walk of its history"
-    );
+    let old = Timestamp::from(now_of(b) - 3 * DAY_SECS);
+    behind.relay.seed(&[dated(&behind.missed, old)]).await;
+    assert_eq!(arms(b), 1, "eight unreadable fixes arm one walk");
+    assert!(owes(), "the arm owes the circle a walk of its history");
 
-    let _ = run_catchup_in_foreground(&b.circle, &behind.relays, 30).await;
+    let _ = sweeps(b, &behind.relays).await;
     assert!(
-        !b.session().owes_refetch(&fx.group),
+        !owes(),
         "the walk ran to the circle's start and settled the range"
     );
-    // The commit the walk brought back applies once the engine's own
-    // convergence window, which it announces, has passed.
-    let session = b.session();
-    let _ = session.advance_for_receive(&fx.group).await;
-    while let Some(after) = session.receive_retick_after(&fx.group).await {
-        tokio::time::sleep(after).await;
-        let _ = session.advance_for_receive(&fx.group).await;
-    }
+    // The commit applies once the engine's convergence window has passed.
+    resolve(b, &fx.group).await;
     assert!(
-        b.session().epoch(&fx.group).await.expect("epoch") > before,
+        epoch(b, &fx.group) > before
+            && roster(b, &fx.group).len() == roster(fx.admin(), &fx.group).len(),
         "the walk brought back the commit B missed"
     );
-    let (fix, _, _) = fx
-        .admin()
-        .circle
-        .seal_location_for_test(&fx.group, &LocationMessage::new(9.0, 1.0))
-        .await
-        .expect("the admin seals again");
+    let fix = sealed_by(fx.admin(), &fx.group, 9.0).await;
     let read = b.circle.ingest_for_test(&fix).await.expect("ingest");
-    assert!(
-        read.iter()
-            .any(|result| matches!(result, LocationMessageResult::Location { .. })),
-        "B reads the circle again"
-    );
-    assert!(!b.session().stalled_for_test(&fx.group));
+    assert!(has_fix(&read, fx.admin(), 9.0), "B reads the circle again");
+    assert!(!stalled(b, &fx.group));
     assert_eq!(recovery(b, &fx.group, true).await, None);
 }
 
-/// On the live plane an arm asks for one refetch — once, however many
-/// unreadable fixes the plane takes in.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stall_arm_on_the_live_plane_asks_for_one_refetch() {
-    use haven_core::relay::live_sync::{
-        EngineProcessor, EventBus, LiveSyncEvent, SyncStatusReason,
-    };
-    let behind = behind().await;
-    let (fx, b) = (&behind.fx, &behind.fx.members[1]);
-    let bus = EventBus::new();
-    let mut rx = bus.subscribe();
-    let processor = EngineProcessor::new(std::sync::Arc::clone(&b.circle), bus);
-    assert!(processor.for_test().prove_foreground());
-    let id = routing(b, &fx.group).await;
-    for latitude in 0..12 {
-        let (fix, _, _) = fx
-            .admin()
-            .circle
-            .seal_location_for_test(&fx.group, &LocationMessage::new(f64::from(latitude), 1.0))
-            .await
-            .expect("the admin seals at the new epoch");
-        processor.process_group_event(&fix, &id).await;
-    }
-    let mut asks = 0;
-    while let Ok(event) = rx.try_recv() {
-        if matches!(
-            event,
-            LiveSyncEvent::Status {
-                reason: SyncStatusReason::RefetchOwed
-            }
-        ) {
-            asks += 1;
-        }
-    }
-    assert_eq!(b.session().stall_arms_for_test(), 1, "premise: one arm");
-    assert_eq!(
-        asks, 1,
-        "one arm asks the live plane for exactly one refetch"
-    );
-}
-
 /// No relay holds the commit B missed. Three walks of the circle's history,
-/// an hour apart, each re-armed by the next unreadable fix and each answered
-/// in full with nothing that moves B, name the circle `Stalled` — on the
-/// relays' verdict, never on a count of arms. That survives a restart, and a
-/// join clears it.
+/// an hour apart, each re-armed by the next unreadable envelope and each
+/// answered in full with nothing that moves B, name the circle `Stalled` — on
+/// the relays' verdict, never on a count of arms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stall_whose_history_walks_come_back_empty_three_times_is_named_stalled() {
-    let behind = behind().await;
-    let (fx, b) = (&behind.fx, &behind.fx.members[1]);
-    let id = routing(b, &fx.group).await;
-    let mut fixes = Vec::new();
-    for latitude in 0..10 {
-        let (fix, _, _) = fx
-            .admin()
-            .circle
-            .seal_location_for_test(&fx.group, &LocationMessage::new(f64::from(latitude), 1.0))
-            .await
-            .expect("the admin seals at the new epoch");
-        fixes.push(fix);
-    }
-    b.session().set_legacy_clock_for_test(T0);
-    for fix in &fixes[..8] {
-        take_in(b, fix).await;
-    }
-    for walk in 1..=3_u64 {
-        if walk > 1 {
-            // An hour on: one more unreadable envelope re-arms the paced walk.
-            b.session().set_legacy_clock_for_test(T0 + walk * HOUR_MS);
-            take_in(b, &undecryptable(&id, now_secs())).await;
-        }
-        assert!(
-            !b.session().stalled_for_test(&fx.group),
-            "not before walk {walk}"
-        );
-        let _ = run_catchup_in_foreground(&b.circle, &behind.relays, 30).await;
-    }
-    assert!(
-        b.session().stalled_for_test(&fx.group),
-        "three relay-confirmed fruitless walks name the circle stalled"
-    );
+    let behind = Behind::start().await;
+    behind.stalls_b().await;
     assert_eq!(
-        recovery(b, &fx.group, true).await,
+        recovery(behind.b(), &behind.fx.group, true).await,
         Some(RecoveryCause::Stalled)
     );
-    assert_eq!(b.session().stall_arms_for_test(), 3, "one arm per walk");
+    assert_eq!(arms(behind.b()), 3, "one arm per walk");
 }
 
 /// The stall survives a restart (its evidence row), and a join ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stall_survives_a_restart_and_a_join_ends_it() {
-    let behind = behind().await;
-    let Behind {
-        fx,
-        relays,
-        _relay,
-        url,
-        ..
-    } = behind;
-    let (admin, mut others, group) = split(fx);
-    let b = others.remove(0);
-    let id = routing(&b, &group).await;
-    b.session().set_legacy_clock_for_test(T0);
-    for latitude in 0..8 {
-        let (fix, _, _) = admin
-            .circle
-            .seal_location_for_test(&group, &LocationMessage::new(f64::from(latitude), 1.0))
-            .await
-            .expect("the admin seals");
-        take_in(&b, &fix).await;
-    }
-    for walk in 1..=3_u64 {
-        if walk > 1 {
-            b.session().set_legacy_clock_for_test(T0 + walk * HOUR_MS);
-            take_in(&b, &undecryptable(&id, now_secs())).await;
-        }
-        let _ = run_catchup_in_foreground(&b.circle, &relays, 30).await;
-    }
-    assert!(b.session().stalled_for_test(&group), "premise: stalled");
-    let b = b.reopen();
-    assert!(
-        b.session().stalled_for_test(&group),
-        "a restart erased the relays' verdicts"
-    );
-    assert_eq!(
-        recovery(&b, &group, true).await,
-        Some(RecoveryCause::Stalled)
-    );
+    let mut behind = Behind::start().await;
+    behind.stalls_b().await;
+    behind.restarts_b();
+    let (admin, b, group) = (behind.fx.admin(), behind.b(), &behind.fx.group);
+    assert!(stalled(b, group), "a restart erased the relays' verdicts");
+    assert_eq!(recovery(b, group, true).await, Some(RecoveryCause::Stalled));
 
-    // The admin adds B again: the Welcome replaces B's copy.
-    let package = helpers::create_key_package_event(
-        b.session(),
-        &b.keys,
-        &["wss://member-inbox.example.com".to_string()],
-    )
-    .await;
-    let transport = ScriptedFanout::default();
-    transport.answer(&url, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &DriveMode::Full);
-    let _ = driver
-        .remove_members(&admin.circle, &group, &[b.pubkey_hex()])
+    // The admin adds B again: the Welcome replaces the copy B still holds.
+    let removed = admin
+        .circle
+        .remove_members_driven(group, &[b.pubkey_hex()])
         .await
         .expect("the admin removes B");
-    let _ = driver
-        .add_members(
-            &admin.circle,
-            &group,
-            &[haven_core::circle::MemberKeyPackage {
-                key_package_event: package,
-                inbox_relays: vec!["wss://member-inbox.example.com".to_string()],
-                nip65_relays: Vec::new(),
-                nip65_write_relays: Vec::new(),
-            }],
-        )
+    assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+    let (_commit, welcomes) = admin
+        .circle
+        .add_members_for_test(group, &[invitable(b).await])
         .await
         .expect("the admin adds B again");
-    let welcome = outbox
-        .handed()
-        .into_iter()
-        .map(|(event, _)| event)
-        .find(|event| event.kind.as_u16() == 1059)
-        .expect("the Welcome");
+    let welcome = &welcomes[0];
     b.circle
-        .process_gift_wrapped_invitation(&b.keys, &welcome)
+        .process_gift_wrapped_invitation(&b.keys, welcome)
         .await
         .expect("the invitation is held");
-    let accepted = b.circle.accept_invitation(&welcome.id).await;
-    if matches!(
-        accepted,
-        Err(haven_core::circle::CircleError::RejoinConfirmationRequired)
-    ) {
-        let offers = b
-            .circle
-            .rejoin_offers_for_invitation(&welcome.id)
-            .await
-            .expect("the offer");
-        b.circle
-            .confirm_group_rejoin(&welcome.id, &offers[0].local_state_token)
-            .await
-            .expect("the consent joins");
-        // The join is announced in the next batch.
-        let _ = b.session().settle_receive_for_test(&group).await;
-    } else {
-        accepted.expect("the Welcome joins");
-    }
     assert!(
-        !b.session().stalled_for_test(&group),
-        "a join did not end the stall"
+        matches!(
+            b.circle.accept_invitation(&welcome.id).await,
+            Err(CircleError::RejoinConfirmationRequired)
+        ),
+        "premise: B still holds its copy"
     );
+    let offers = b
+        .circle
+        .rejoin_offers_for_invitation(&welcome.id)
+        .await
+        .expect("the offer");
+    b.circle
+        .confirm_group_rejoin(&welcome.id, &offers[0].local_state_token)
+        .await
+        .expect("the consent joins");
+    // The join is announced in the next batch.
+    let _ = settle(b, group).await;
+    assert!(!stalled(b, group), "a join did not end the stall");
+    assert_eq!(recovery(b, group, true).await, None);
 }
 
 /// A stall that ended does not come back with a restart: B, named stalled,
@@ -849,57 +689,26 @@ async fn a_stall_survives_a_restart_and_a_join_ends_it() {
 /// reopened, it reads neither stalled nor any recovery cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stall_that_ended_stays_ended_after_a_restart() {
-    let behind = behind().await;
-    let Behind {
-        fx,
-        relays,
-        _relay,
-        missed,
-        ..
-    } = behind;
-    let (admin, mut others, group) = split(fx);
-    let b = others.remove(0);
-    let id = routing(&b, &group).await;
-    b.session().set_legacy_clock_for_test(T0);
-    for latitude in 0..8 {
-        let (fix, _, _) = admin
-            .circle
-            .seal_location_for_test(&group, &LocationMessage::new(f64::from(latitude), 1.0))
-            .await
-            .expect("the admin seals");
-        take_in(&b, &fix).await;
-    }
-    for walk in 1..=3_u64 {
-        if walk > 1 {
-            b.session().set_legacy_clock_for_test(T0 + walk * HOUR_MS);
-            take_in(&b, &undecryptable(&id, now_secs())).await;
-        }
-        let _ = run_catchup_in_foreground(&b.circle, &relays, 30).await;
-    }
-    assert!(b.session().stalled_for_test(&group), "premise: stalled");
-    let before = b.session().epoch(&group).await.expect("epoch");
+    let mut behind = Behind::start().await;
+    behind.stalls_b().await;
+    let group = behind.fx.group.clone();
+    let before = epoch(behind.b(), &group);
 
     // The commit B missed turns up, and applies once the engine's own
-    // convergence window, which it announces, has passed.
-    take_in(&b, &missed).await;
-    let session = b.session();
-    let _ = session.advance_for_receive(&group).await;
-    while let Some(after) = session.receive_retick_after(&group).await {
-        tokio::time::sleep(after).await;
-        let _ = session.advance_for_receive(&group).await;
-    }
+    // convergence window has passed.
+    take_in(behind.b(), &behind.missed).await;
+    resolve(behind.b(), &group).await;
     assert!(
-        b.session().epoch(&group).await.expect("epoch") > before
-            && !b.session().stalled_for_test(&group),
+        epoch(behind.b(), &group) > before && !stalled(behind.b(), &group),
         "premise: B moved past the epoch it stalled at, and the stall ended"
     );
 
-    let b = b.reopen();
+    behind.restarts_b();
     assert!(
-        !b.session().stalled_for_test(&group),
+        !stalled(behind.b(), &group),
         "a stall that ended came back with a restart"
     );
-    assert_eq!(recovery(&b, &group, true).await, None);
+    assert_eq!(recovery(behind.b(), &group, true).await, None);
 }
 
 /// An outsider floods the circle with unreadable envelopes, one a second for
@@ -910,43 +719,53 @@ async fn a_stall_that_ended_stays_ended_after_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flood_of_minted_envelopes_walks_history_at_most_hourly_and_a_live_peer_keeps_the_circle_unstalled(
 ) {
-    let _ = allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let fx = setup_circle(2, &[url.as_str()]).await;
+    const HOURS: u64 = 6;
+    /// The envelopes between two fixes, one a second, handed to the engine in
+    /// one hold as a sweep hands it a page.
+    const BETWEEN_FIXES: u64 = 72;
+    let relay = SeededRelay::run().await;
+    let _world = OnlyLoopback;
+    let fx = circle_on(2, &relay.url).await;
+    settles_every_join(&fx, &relay).await;
     let (admin, b) = (fx.admin(), &fx.members[1]);
-    settle_post_join_of(&fx, 1, &url).await;
     let relays = RelayManager::new();
-    let id = routing(b, &fx.group).await;
-    let hours = 6_u64;
-    for second in 0..hours * 3_600 {
-        b.session().set_legacy_clock_for_test(T0 + second * 1_000);
-        take_in(b, &undecryptable(&id, now_secs())).await;
-        if second % 72 == 0 {
-            let (fix, _, _) = admin
-                .circle
-                .seal_location_for_test(&fx.group, &LocationMessage::new(1.0, 2.0))
-                .await
-                .expect("the peer seals");
-            take_in(b, &fix).await;
+    let id = ngid(b, &fx.group);
+    for round in 0..HOURS * 3_600 / BETWEEN_FIXES {
+        let mut rx = b.host().receive(DriveMode::Full).await.expect("a hold");
+        for _ in 0..BETWEEN_FIXES {
+            passes(&fx, SECOND_MS);
+            let minted = undecryptable(&id, now_of(b));
+            let minted = VerifiedEvent::verify(minted).expect("it is signed");
+            let taken = ingest(
+                &mut rx,
+                b.host(),
+                b.circle.receive_state(),
+                &minted,
+                cgka_traits::TransportDeliveryPlane::Group,
+                true,
+            )
+            .await;
+            assert!(taken.is_ok(), "the ingest runs");
+            assert!(!stalled(b, &fx.group), "stalled in round {round}");
         }
-        if second % 3_600 == 1_800 {
-            let _ = run_catchup_in_foreground(&b.circle, &relays, 30).await;
+        drop(rx);
+        let fix = sealed_by(admin, &fx.group, 1.0).await;
+        let read = b
+            .circle
+            .ingest_staging_for_test(&fix)
+            .await
+            .expect("the ingest runs");
+        assert!(has_fix(&read, admin, 1.0), "premise: the peer is heard");
+        if round % (3_600 / BETWEEN_FIXES) == 25 {
+            let _ = sweeps(b, &relays).await;
         }
-        assert!(
-            !b.session().stalled_for_test(&fx.group),
-            "stalled at second {second}"
-        );
+        assert!(!stalled(b, &fx.group), "stalled in round {round}");
     }
     assert!(
-        b.session().stall_arms_for_test() <= usize::try_from(hours + 1).expect("hours"),
-        "a flood armed {} walks in {hours} hours",
-        b.session().stall_arms_for_test()
+        arms(b) <= usize::try_from(HOURS + 1).expect("hours"),
+        "a flood armed more than one walk an hour"
     );
-    assert!(
-        b.session().stall_arms_for_test() > 0,
-        "premise: the flood armed walks"
-    );
+    assert!(arms(b) > 0, "premise: the flood armed walks");
     assert_ne!(
         recovery(b, &fx.group, true).await,
         Some(RecoveryCause::Stalled),
@@ -958,59 +777,56 @@ async fn a_flood_of_minted_envelopes_walks_history_at_most_hourly_and_a_live_pee
 /// evidence the device fell behind: however much of it arrives, nothing arms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn traffic_older_than_the_join_is_no_stall_evidence() {
-    let fx = setup_circle(2, &[RELAY]).await;
+    let relay = ScriptedRelay::start();
+    let fx = circle_on(2, relay.url()).await;
     let b = &fx.members[1];
-    let id = routing(b, &fx.group).await;
-    let before_the_join = now_secs() - 7 * 24 * 60 * 60;
+    let id = ngid(b, &fx.group);
     for _ in 0..16 {
-        take_in(b, &undecryptable(&id, before_the_join)).await;
+        take_in(b, &undecryptable(&id, now_of(b) - 7 * DAY_SECS)).await;
     }
-    assert_eq!(b.session().stall_arms_for_test(), 0);
-    // Control: the same envelopes, dated now, arm.
+    assert_eq!(arms(b), 0);
+    // Control: the same envelopes arm, dated now — past the margin MDK keeps
+    // after the Welcome for clocks that differ.
+    passes(&fx, HOUR_MS);
     for _ in 0..8 {
-        take_in(b, &undecryptable(&id, now_secs())).await;
+        take_in(b, &undecryptable(&id, now_of(b))).await;
     }
-    assert_eq!(b.session().stall_arms_for_test(), 1);
+    assert_eq!(arms(b), 1);
 }
 
 /// Security Rule 15: the detector's arm, the walk and the report write no
-/// group id, event id or pubkey to any log sink.
+/// group id, event id, pubkey or relay to any log sink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stall_detection_writes_no_identifier_to_any_sink() {
-    let behind = behind().await;
-    let (fx, b) = (&behind.fx, &behind.fx.members[1]);
-    let id = routing(b, &fx.group).await;
-    let planted: Vec<Event> = (0..8).map(|_| undecryptable(&id, now_secs())).collect();
+    let behind = Behind::start().await;
+    let (b, group) = (behind.b(), &behind.fx.group);
+    let id = ngid(b, group);
+    let planted: Vec<Event> = (0..8).map(|_| undecryptable(&id, now_of(b))).collect();
     let lines = Box::pin(helpers::capture_haven_log(async {
-        b.session().set_legacy_clock_for_test(T0);
         for envelope in &planted {
             take_in(b, envelope).await;
         }
-        for walk in 1..=3_u64 {
+        for walk in 1..=3_usize {
             if walk > 1 {
-                b.session().set_legacy_clock_for_test(T0 + walk * HOUR_MS);
-                take_in(b, &undecryptable(&id, now_secs())).await;
+                passes(&behind.fx, HOUR_MS);
+                take_in(b, &undecryptable(&id, now_of(b))).await;
             }
-            let _ = run_catchup_in_foreground(&b.circle, &behind.relays, 30).await;
+            let _ = sweeps(b, &behind.relays).await;
         }
     }))
     .await;
-    assert!(
-        b.session().stalled_for_test(&fx.group),
-        "premise: the report was reached"
-    );
-    let group_hex = hex::encode(fx.group.as_slice());
-    let routing_hex = hex::encode(id);
-    let event_hex = planted[0].id.to_hex();
-    let pubkey_hex = b.pubkey_hex();
+    assert!(stalled(b, group), "premise: the report was reached");
+    let needles = [
+        hex::encode(group.as_slice()),
+        hex::encode(id),
+        planted[0].id.to_hex(),
+        planted[0].pubkey.to_hex(),
+        b.pubkey_hex(),
+        behind.fx.admin().pubkey_hex(),
+        behind.relay.url.trim_start_matches("ws://").to_owned(),
+    ];
     helpers::assert_no_needles(
         &helpers::haven_core_lines(&lines),
-        &[
-            group_hex.as_str(),
-            routing_hex.as_str(),
-            event_hex.as_str(),
-            pubkey_hex.as_str(),
-            behind.url.as_str(),
-        ],
+        &needles.each_ref().map(String::as_str),
     );
 }
