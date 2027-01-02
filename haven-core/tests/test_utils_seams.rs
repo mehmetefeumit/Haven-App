@@ -3,28 +3,26 @@
 //!
 //! A seam is a promise made to a harness in another crate, so it carries the
 //! same obligation as a production promise: a test that fails when it breaks.
-//! Every test here drives a genuine `AccountDeviceSession` over a genuine
-//! `SQLCipher` database — none of them plants a row to "reach" the state it
-//! asserts.
+//! Every test here drives a genuine session over a genuine `SQLCipher`
+//! database — none of them plants a row to "reach" the state it asserts.
 //!
-//! Eight are READ seams; three are not. `set_stored_message_write_fault_for_test`
+//! Most are READ seams; three are not. `set_stored_message_write_fault_for_test`
 //! MUTATES a live database so a harness can make a write the engine performs
-//! mid-call fail, `forge_future_header_445_for_test` SEALS a crafted event
-//! under the group key (a member's outbound power, not a reader's), and
-//! `LiveSyncCore::new_local_with_relay_map_for_test` lets a harness rewrite the
-//! addresses the engine's auto-commit publish targets. They are listed last and
-//! marked, because "a harness can see state the product does not expose" is not
-//! a true description of any of them.
+//! mid-call fail, `CircleManager::forge_future_epoch_for_test` SEALS a crafted
+//! event under the group key (a member's outbound power, not a reader's), and
+//! a session's address map rewrites the addresses it dials and sends to. They
+//! are marked, because "a harness can see state the product does not expose"
+//! is not a true description of any of them.
 //!
 //! The eleven seams and what each is for:
 //!
-//! 1. `SessionManager::process_event_typed_for_test` — one ingest of one event
+//! 1. `CircleManager::ingest_and_settle_for_test` — one ingest of one event
 //!    that keeps production's pre-authentication screen and hands back the
-//!    engine's own error type, so a classifier can match a variant instead of
-//!    parsing redacted prose.
-//! 2. `SessionManager::stored_message_record_for_test` — a stored row's
-//!    disposition AND epoch, which is what tells a branch loss from an ordinary
-//!    past-epoch drop.
+//!    engine's own answer, so a classifier can match a variant instead of
+//!    parsing redacted prose, and the advance after it.
+//! 2. `CircleManager::stored_reads_for_test` / `stored_input_for_test` — a
+//!    stored row's disposition, and the row a message is kept under, which is
+//!    what tells a branch loss from an ordinary past-epoch drop.
 //! 3. `LiveSyncCore::processor` — the engine processor a quiescence predicate
 //!    must read, rather than a second one built over the same state.
 //! 4. `CircleManager::circle_rotation_state` — the rotation stamps a harness
@@ -33,34 +31,26 @@
 //! 5. `openmls_group_keys_for_test` / `delete_openmls_group_state_for_test` —
 //!    the only honest way to induce hydration quarantine, which the engine sets
 //!    at session open and offers no API to trigger.
-//! 6. `set_stored_message_write_fault_for_test` — the one WRITE seam, and the
-//!    only deterministic way to make an in-flight engine call fail after it has
-//!    already emitted: it installs a `BEFORE UPDATE` abort trigger on the
-//!    engine's stored-message table, in a LIVE database, so a replay can be
-//!    aborted between the event buffer and the durable row. Unlike the other
-//!    five it changes what the engine does rather than revealing it, which is
-//!    why it is armed and disarmed around one call and never left in place.
-//! 7. `SessionManager::convergence_buffer_len_for_test` — a count of the
-//!    engine's uncapped future-epoch convergence buffer (mdk#757), the store
-//!    `gating_input_count` deliberately cannot see. It is the only instrument a
-//!    flood scenario has to watch that buffer grow.
-//! 8. `SessionManager::forge_future_header_445_for_test` — the one OUTBOUND
-//!    seam: it seals a kind-445 whose outer layer a co-member peels while its
-//!    cleartext inner header claims a future epoch. A relay plane cannot mint
-//!    this (it holds no group key); only a member can, so the sealing lives at
-//!    the session. It is a member's forging power, not a reader's, which is why
-//!    it is marked here beside the write-fault seam.
-//! 9. `LiveSyncCore::new_local_with_relay_map_for_test` — the engine built with
-//!    an ADDRESS MAP in front of its auto-commit publish, and nothing wider. A
-//!    rig that fronts one relay with a distinct address per device holds only
-//!    the device's address in the pool while storage names the shared one, so
-//!    the production publisher is refused (`RelayNotFound`) and every
-//!    receive-side eviction stays owed. The harness supplies `Fn(&str) ->
-//!    String`; haven-core wraps the engine's OWN `Client` in a private type
-//!    that delegates to production's `impl UnrecordedPublisher for Client`, so
-//!    the pool, the sockets and the ≥1-relay OK rule cannot be substituted.
-//!    Its socket-opening tests live in `test_utils_seams_sockets.rs`, apart
-//!    from this file's process-wide log capture; its gate test is below.
+//! 6. `set_stored_message_write_fault_for_test` — the WRITE seam: it installs a
+//!    `BEFORE UPDATE` abort trigger on the engine's stored-message table, in a
+//!    LIVE database, so an in-flight engine call fails on its own write. It
+//!    changes what the engine does rather than revealing it, which is why it is
+//!    armed and disarmed around one call and never left in place.
+//! 7. `StoredReads::buffered_inputs` — a count of the engine's uncapped
+//!    future-epoch buffer (Security Rule 12): the only instrument a flood
+//!    scenario has to watch that buffer grow.
+//! 8. `CircleManager::forge_future_epoch_for_test` — the OUTBOUND seam: it
+//!    seals a kind-445 whose outer layer a co-member peels while its cleartext
+//!    inner header names another epoch. A relay plane cannot mint this (it holds
+//!    no group key); only a member can.
+//! 9. The address map: `LiveSyncCore::new_local_with_relay_map_for_test` for
+//!    what the live pools dial, `TestOpenOptions::relay_map` for what the
+//!    session host sends. A rig that fronts one relay with a distinct address
+//!    per device dials the device's address while storage names the shared one.
+//!    The harness supplies `Fn(&str) -> String` and nothing wider, so the pool,
+//!    the sockets and the one-acknowledgement rule cannot be substituted. Its
+//!    socket-opening test lives in `test_utils_seams_sockets.rs`, apart from
+//!    this file's process-wide log capture; its gate test is below.
 //! 10. `processed_transport_id_count_for_test` — a count of the engine's
 //!     processed-transport-id rows for one group: one per peeled wrapper, kept
 //!     for the life of the group and never pruned (T-DEDUPE-GROWTH). The engine
@@ -74,17 +64,16 @@
 //!
 //! # Rule 15 over this file
 //!
-//! `SessionError`, `EngineError` and `IngestEffects` are MATCHED here, never
-//! formatted: `EngineError::ForkedEpoch`'s derived `Debug` prints a real MLS
-//! group id and its `Display` prints two absolute epochs. There is no `{:?}` of
-//! any `haven_core` / `cgka_*` / `nostr` / `openmls` value anywhere below, no
-//! `.expect()` on a `Result<_, SessionError>`, and no assertion message that
-//! interpolates an identifier or an instant.
+//! `EngineError`, `IngestOutcome` and `CircleError` are MATCHED here, never
+//! formatted. There is no `{:?}` of any `haven_core` / `cgka_*` / `nostr` /
+//! `openmls` value anywhere below, and no assertion message that interpolates
+//! an identifier or an instant.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
+use haven_core::circle::CircleConfig;
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::{
     delete_openmls_group_state_for_test, openmls_group_keys_for_test,
@@ -92,139 +81,178 @@ use haven_core::nostr::mls::storage::{
     OpenMlsGroupKey,
 };
 use haven_core::nostr::mls::types::{
-    DeferralLineage, EpochId, GroupEvent, GroupId, IngestOutcome, InputRejectionCategory,
-    LocationMessageResult, MessageId, MessageState, OpenMlsContentKind, PreAuthRejection,
-    ScreenedIngest, StoredMessageProbe,
+    DeferralLineage, GroupId, IngestOutcome, InputRejectionCategory, LocationMessageResult,
+    PreAuthRejection, ScreenedIngest,
 };
 use haven_core::nostr::mls::StorageConfig;
+use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::live_sync::{group_cursor_stream, LiveSyncCore};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::prelude::{Event, EventBuilder, Keys, Kind, SingleLetterTag, Tag, Timestamp};
-use nostr::{Alphabet, TagKind};
+use haven_core::relay::scripted_relay::ScriptedRelay;
+use haven_core::test_seams::{MessageState, OpenMlsContentKind, Settled, StoredReads};
+use nostr::prelude::{
+    Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag, Timestamp,
+};
 use tempfile::TempDir;
 
 mod helpers;
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
+use helpers::drive::{epoch, group_messages, ngid, settle, takes_in};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines, invitable,
+    joins, CircleMember, LogLine,
+};
 
-const GROUP_RELAY: &str = "wss://seams.example.com";
+/// Addresses a circle's relay list moves to. Each refuses a dial at once:
+/// nothing here needs an answer from them.
+const NEXT: [&str; 3] = ["ws://127.0.0.1:2", "ws://127.0.0.1:3", "ws://127.0.0.1:4"];
+
+/// How many convergence passes a device is given to conclude what one ingest
+/// left open: one is not promised to be enough, and a passing run needs fewer.
+const PASSES: usize = 8;
 
 // ── Fixture ──────────────────────────────────────────────────────────────────
 
-/// A device with its own real `SQLCipher` MLS store.
-struct Device {
-    manager: Arc<CircleManager>,
-    keys: Keys,
-    dir: TempDir,
+/// The `SQLCipher` database `device`'s session keeps, for a seam that opens a
+/// second handle.
+fn db_of(device: &CircleMember) -> PathBuf {
+    StorageConfig::new(device.dir.path()).database_path()
 }
 
-impl Device {
-    fn new() -> Self {
-        let dir = TempDir::new().expect("temp dir");
-        let keys = Keys::generate();
-        let manager =
-            Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("open a session"));
-        Self { manager, keys, dir }
-    }
-
-    /// The device's own data directory, for a seam that opens a second handle.
-    fn dir_path(&self) -> &std::path::Path {
-        self.dir.path()
-    }
-
-    async fn key_package(&self) -> MemberKeyPackage {
-        let key_package_event = build_kp_maintenance_events(
-            self.manager.session(),
-            &self.keys,
-            &[GROUP_RELAY.to_string()],
-            None,
-            None,
-        )
-        .await
-        .expect("mint a key package")
-        .event;
-        MemberKeyPackage {
-            key_package_event,
-            inbox_relays: vec![GROUP_RELAY.to_string()],
-            nip65_relays: vec![],
-            nip65_write_relays: vec![],
-        }
-    }
-}
-
-/// A genuine two-member circle built through the public API: create → confirm →
-/// welcome → accept. Every row under test is one production really wrote.
+/// A genuine two-member circle built through the public API: create → welcome →
+/// accept. Every row under test is one production really wrote.
 struct Circle {
-    alice: Device,
-    bob: Device,
+    alice: CircleMember,
+    bob: CircleMember,
     mls_group_id: GroupId,
     nostr_group_id: [u8; 32],
+    relay: ScriptedRelay,
 }
 
 async fn two_member_circle(name: &str) -> Circle {
-    let relays = vec![GROUP_RELAY.to_string()];
-    let alice = Device::new();
-    let bob = Device::new();
-
+    let relay = ScriptedRelay::start();
+    let (alice, bob) = (CircleMember::new(), CircleMember::new());
     let result = alice
-        .manager
+        .circle
         .create_circle(
             &alice.keys,
-            vec![bob.key_package().await],
-            &CircleConfig::new(name).with_relays(relays.clone()),
+            vec![invitable(&bob).await],
+            &CircleConfig::new(name).with_relays([relay.url().to_owned()]),
         )
         .await
         .expect("create a circle");
-    // As the app's driven create leaves it: the founding Welcomes sent from
-    // their records and acknowledged, so no later drive sends them.
-    let _ = alice.manager.land_staged_for_test().await;
-    let mls_group_id = result.circle.mls_group_id.clone();
-    let nostr_group_id = result.circle.nostr_group_id;
-    bob.manager
-        .process_gift_wrapped_invitation(&bob.keys, &result.welcome_events[0].event)
-        .await
-        .expect("bob peels the welcome");
-    bob.manager
-        .accept_invitation(&result.welcome_events[0].event.id)
-        .await
-        .expect("bob joins");
-
+    joins(&bob, &result.welcome_events[0].event).await;
+    let mls_group_id = result.circle.mls_group_id;
     Circle {
+        nostr_group_id: ngid(&alice, &mls_group_id),
         alice,
         bob,
         mls_group_id,
-        nostr_group_id,
+        relay,
     }
 }
 
 /// Promotes Bob to admin so both devices may commit, leaving both on one epoch.
 async fn make_co_admins(c: &Circle) {
-    let handoff = c
+    let before = group_messages(&c.relay).len();
+    let made = c
         .alice
-        .manager
-        .admin_handoff_for_test(&c.mls_group_id, &c.bob.keys.public_key())
+        .circle
+        .admin_handoff_driven(&c.mls_group_id, &c.bob.keys.public_key())
         .await
         .expect("alice hands bob the admin bit");
-    c.bob
-        .manager
-        .ingest_for_test(&handoff)
-        .await
-        .expect("bob applies the handoff commit");
     assert!(
-        c.alice.manager.group_epoch(&c.mls_group_id).await.unwrap()
-            == c.bob.manager.group_epoch(&c.mls_group_id).await.unwrap(),
+        made.status == EvolutionStatus::Confirmed,
+        "premise: the handoff is confirmed"
+    );
+    let handoff = group_messages(&c.relay).split_off(before);
+    takes_in(&c.bob, &c.mls_group_id, &handoff).await;
+    assert!(
+        epoch(&c.alice, &c.mls_group_id) == epoch(&c.bob, &c.mls_group_id),
         "both devices must sit on one epoch before a same-epoch race means anything"
     );
 }
 
-/// A relay-list commit staged and confirmed by `dev`, returning the commit event
-/// every co-member must apply.
-async fn commit_relay_update(dev: &Device, group_id: &GroupId, relay: &str) -> Event {
-    let staged = dev
-        .manager
-        .update_relays_for_test(group_id, &[GROUP_RELAY.to_string(), relay.to_string()])
+/// A relay-list commit `device` makes and confirms, naming `next` beside the
+/// circle's relay: what every co-member must apply.
+async fn commit_relay_update(c: &Circle, device: &CircleMember, next: &str) -> Event {
+    device
+        .circle
+        .update_relays_for_test(
+            &c.mls_group_id,
+            &[c.relay.url().to_owned(), next.to_owned()],
+        )
         .await
-        .expect("stage a relay-list commit");
-    staged
+        .expect("a relay-list commit")
+}
+
+/// A location `device` seals now.
+async fn sealed(device: &CircleMember, group_id: &GroupId) -> Event {
+    helpers::drive::sealed_by(device, group_id, 48.85).await
+}
+
+/// A kind-445 naming each of `routes` in an `h` tag of its own, signed by a
+/// fresh key as any relay client could.
+fn envelope(content: impl Into<String>, routes: &[[u8; 32]], expiration: Option<u64>) -> Event {
+    let tags = routes
+        .iter()
+        .map(|route| Tag::parse(["h", &hex::encode(route)]).expect("a tag"))
+        .chain(expiration.map(|at| Tag::expiration(Timestamp::from(at))));
+    EventBuilder::new(Kind::MlsGroupMessage, content)
+        .tags(tags)
+        .finalize(&Keys::generate())
+        .expect("sign")
+}
+
+/// A well-formed kind-445 routed at the circle whose content is valid base64 of
+/// more than the minimum bytes but no seal any member holds the key of.
+fn undecryptable(c: &Circle) -> Event {
+    envelope("A".repeat(40), &[c.nostr_group_id], None)
+}
+
+/// One ingest of `event` by `device` through the typed seam, passing its
+/// convergence window before the advance that follows.
+async fn taken(device: &CircleMember, event: &Event) -> Settled {
+    device
+        .circle
+        .ingest_and_settle_for_test(event, || device.clocks.pass_the_window())
+        .await
+        .unwrap_or_else(|_| panic!("the ingest erred"))
+}
+
+/// The engine's own answer to one ingest.
+fn outcome_of(settled: &Settled) -> &IngestOutcome {
+    let Some(ScreenedIngest::Ingested(effects)) = &settled.ingest else {
+        panic!("a well-formed envelope passes the pre-authentication screen");
+    };
+    &effects.outcome
+}
+
+/// What `device`'s store holds of the circle, and under `ids`.
+async fn reads_of(device: &CircleMember, group_id: &GroupId, ids: &[[u8; 32]]) -> StoredReads {
+    device
+        .circle
+        .stored_reads_for_test(group_id, ids)
+        .await
+        .unwrap_or_else(|_| panic!("the store is read"))
+}
+
+fn locations(results: &[LocationMessageResult]) -> usize {
+    results
+        .iter()
+        .filter(|result| matches!(result, LocationMessageResult::Location { .. }))
+        .count()
+}
+
+fn has_location(results: &[LocationMessageResult]) -> bool {
+    locations(results) > 0
+}
+
+/// Whether the circle's relay list on `device` names `relay`.
+fn routes_by(device: &CircleMember, group_id: &GroupId, relay: &str) -> bool {
+    let (_, relays) = device
+        .host()
+        .read_groups(|groups| groups.group_routing(group_id))
+        .unwrap_or_else(|_| panic!("a live group has routing"));
+    relays.iter().any(|named| named == relay)
 }
 
 /// The value-free shape of one ingest, so a test can assert which arm the engine
@@ -242,46 +270,91 @@ enum Arm {
 /// routes by that commit, `PastEpoch` when it kept the branch it was on and
 /// discarded this one.
 ///
-/// One event, one ingest, one call: the engine answers a second ingest of the
-/// same MLS content as a duplicate, so a helper that ingested twice would
-/// classify the second look and turn a branch loss into a duplicate. The arm is
-/// read off the group's routing rather than the ingest outcome, because at MDK
-/// v0.10.4 a commit is `Buffered` on arrival and the branch is selected only
-/// when its convergence pass closes.
-async fn ingest_arm(dev: &Device, group_id: &GroupId, event: &Event, commit_relay: &str) -> Arm {
-    let Ok(screened) = dev
-        .manager
-        .session()
-        .process_event_typed_for_test(event)
-        .await
-    else {
-        panic!("a co-member commit must not fail the ingest outright");
-    };
-    let ScreenedIngest::Ingested(effects) = screened else {
-        panic!("a co-member commit passes the pre-auth screen");
-    };
+/// One event, one ingest: the engine answers a second ingest of the same MLS
+/// content as a duplicate, so a helper that ingested twice would classify the
+/// second look and turn a branch loss into a duplicate. The arm is read off the
+/// group's routing rather than the ingest outcome, because a commit is
+/// `Buffered` on arrival and the branch is selected only when its convergence
+/// pass closes.
+async fn ingest_arm(
+    device: &CircleMember,
+    group_id: &GroupId,
+    event: &Event,
+    commit_relay: &str,
+) -> Arm {
+    let settled = taken(device, event).await;
     if !matches!(
-        effects.outcome,
+        outcome_of(&settled),
         IngestOutcome::Processed | IngestOutcome::Buffered { .. }
     ) {
         return Arm::Other;
     }
-    let Ok(_) = dev
-        .manager
-        .session()
-        .settle_receive_for_test(group_id)
-        .await
-    else {
-        panic!("serving the convergence window must not fail");
-    };
-    let Ok((_, relays)) = dev.manager.session().group_routing(group_id).await else {
-        panic!("a live group has routing");
-    };
-    if relays.iter().any(|relay| relay == commit_relay) {
-        Arm::Applied
-    } else {
-        Arm::PastEpoch
+    for _ in 0..PASSES {
+        if routes_by(device, group_id, commit_relay) {
+            return Arm::Applied;
+        }
+        let _ = settle(device, group_id).await;
     }
+    Arm::PastEpoch
+}
+
+/// A same-epoch commit race between the two co-admins: each commits from one
+/// epoch, then ingests the other's. The commits, and the arm each device took.
+async fn race(c: &Circle) -> ([Event; 2], [Arm; 2]) {
+    let by_alice = commit_relay_update(c, &c.alice, NEXT[0]).await;
+    let by_bob = commit_relay_update(c, &c.bob, NEXT[1]).await;
+    let arms = [
+        ingest_arm(&c.alice, &c.mls_group_id, &by_bob, NEXT[1]).await,
+        ingest_arm(&c.bob, &c.mls_group_id, &by_alice, NEXT[0]).await,
+    ];
+    ([by_alice, by_bob], arms)
+}
+
+/// The source of `path`, under this crate.
+fn source_of(path: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+        .expect("read a module of this crate")
+}
+
+/// The attribute that keeps an item out of a shipped build.
+const GATE: &str = "#[cfg(any(test, feature = \"test-utils\"))]";
+
+/// Asserts the item `declaration` opens in `source` carries [`GATE`] as its OWN
+/// attribute, not one belonging to an earlier item.
+fn assert_gated(source: &str, declaration: &str) {
+    let declared = source.find(declaration).expect("the seam is declared here");
+    let gate = source[..declared]
+        .rfind(GATE)
+        .expect("and it carries a gate");
+    assert!(
+        !source[gate + GATE.len()..declared]
+            .lines()
+            .any(|line| !line.trim().is_empty()
+                && !line.trim_start().starts_with("///")
+                && !line.trim_start().starts_with("#[")),
+        "the gate must be the seam's OWN attribute, not one belonging to an earlier item"
+    );
+}
+
+/// Asserts `declaration` is an item of `test_seams`, a module that does not
+/// exist without the feature, in a crate that does not build with the feature
+/// and without debug assertions.
+fn assert_gated_with_its_module(declaration: &str) {
+    assert!(
+        source_of("src/test_seams/mod.rs").contains(declaration),
+        "the seam is declared in the gated module"
+    );
+    let root = source_of("src/lib.rs");
+    assert!(
+        root.contains(&format!("{GATE}\npub mod test_seams;")),
+        "the gate must be the module's OWN attribute, not one belonging to an earlier item"
+    );
+    assert!(
+        root.contains(
+            "#[cfg(all(feature = \"test-utils\", not(debug_assertions)))]\ncompile_error!("
+        ),
+        "a release build with the feature must not compile"
+    );
 }
 
 // ── Seam 1: the typed ingest keeps production's pre-authentication screen ────
@@ -293,57 +366,20 @@ async fn ingest_arm(dev: &Device, group_id: &GroupId, event: &Event, commit_rela
 #[tokio::test]
 async fn typed_ingest_never_screens_on_expiration_and_keeps_the_malformed_screen() {
     let c = two_member_circle("typed expiry").await;
-    let commit = commit_relay_update(&c.alice, &c.mls_group_id, "wss://second.example.com").await;
-    let h = Tag::custom(
-        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-        [hex::encode(c.nostr_group_id)],
-    );
-    let expired = EventBuilder::new(Kind::Custom(445), commit.content.clone())
-        .tags([h.clone(), Tag::expiration(Timestamp::from(1))])
-        .sign_with_keys(&Keys::generate())
-        .expect("sign");
+    let commit = commit_relay_update(&c, &c.alice, NEXT[0]).await;
+    let expired = envelope(commit.content.clone(), &[c.nostr_group_id], Some(1));
     assert_eq!(
-        ingest_arm(
-            &c.bob,
-            &c.mls_group_id,
-            &expired,
-            "wss://second.example.com"
-        )
-        .await,
+        ingest_arm(&c.bob, &c.mls_group_id, &expired, NEXT[0]).await,
         Arm::Applied,
         "an expired but member-sealed commit must reach the engine and apply"
     );
-    assert_eq!(
-        c.bob.manager.group_epoch(&c.mls_group_id).await.unwrap(),
-        c.alice.manager.group_epoch(&c.mls_group_id).await.unwrap()
+    assert!(
+        epoch(&c.bob, &c.mls_group_id) == epoch(&c.alice, &c.mls_group_id),
+        "both stand on one epoch"
     );
 
-    let double_h = EventBuilder::new(Kind::Custom(445), commit.content)
-        .tags([
-            h,
-            Tag::custom(
-                TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                [hex::encode([0x11u8; 32])],
-            ),
-        ])
-        .sign_with_keys(&Keys::generate())
-        .expect("sign");
-    let Ok(screened) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&double_h)
-        .await
-    else {
-        panic!("an unparseable envelope is screened, never an engine failure");
-    };
-    assert!(
-        matches!(
-            screened,
-            ScreenedIngest::RejectedBeforeAuth(PreAuthRejection::Malformed)
-        ),
-        "the typed seam must run production's pre-engine transport parse"
-    );
+    let double_h = envelope(commit.content, &[c.nostr_group_id, [0x11; 32]], None);
+    assert_malformed(&taken(&c.bob, &double_h).await);
 }
 
 #[tokio::test]
@@ -351,23 +387,17 @@ async fn typed_ingest_keeps_the_malformed_screen() {
     let c = two_member_circle("typed malformed").await;
     // No `h` tag at all: the pure pre-engine parse rejects it, and that is a
     // pre-authentication judgement, never an un-applied message.
-    let unroutable = EventBuilder::new(Kind::Custom(445), "no routing tag")
-        .sign_with_keys(&Keys::generate())
-        .expect("sign");
+    let unroutable = envelope("no routing tag", &[], None);
+    assert_malformed(&taken(&c.bob, &unroutable).await);
+}
 
-    let Ok(screened) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&unroutable)
-        .await
-    else {
-        panic!("an unparseable envelope is screened, never an engine failure");
-    };
+fn assert_malformed(settled: &Settled) {
     assert!(
         matches!(
-            screened,
-            ScreenedIngest::RejectedBeforeAuth(PreAuthRejection::Malformed)
+            settled.ingest,
+            Some(ScreenedIngest::RejectedBeforeAuth(
+                PreAuthRejection::Malformed
+            ))
         ),
         "the typed seam must run production's pre-engine transport parse"
     );
@@ -376,30 +406,11 @@ async fn typed_ingest_keeps_the_malformed_screen() {
 #[tokio::test]
 async fn typed_ingest_applies_a_real_group_event() {
     let c = two_member_circle("typed apply").await;
-    let sent = c
-        .alice
-        .manager
-        .seal_location_for_test(&c.mls_group_id, &LocationMessage::new(48.85, 2.35))
-        .await
-        .expect("alice encrypts")
-        .0;
-
-    let Ok(screened) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&sent)
-        .await
-    else {
-        panic!("a genuine co-member location must ingest");
-    };
-    let ScreenedIngest::Ingested(effects) = screened else {
-        panic!("a screened-clean event must reach the engine");
-    };
+    let sent = sealed(&c.alice, &c.mls_group_id).await;
+    let settled = taken(&c.bob, &sent).await;
     assert!(
-        matches!(effects.outcome, IngestOutcome::Processed),
-        "the seam is production's body with one substitution, so it must APPLY \
-         what production applies"
+        matches!(outcome_of(&settled), IngestOutcome::Processed) && has_location(&settled.replayed),
+        "the seam is production's body, so it must APPLY what production applies"
     );
 }
 
@@ -411,33 +422,14 @@ async fn typed_ingest_applies_a_real_group_event() {
 /// Both co-admins commit from one epoch and each ingests the other's. The
 /// ordering key is content-derived and the comparison symmetric, so the same
 /// commit wins on both devices: one side applies the peer's branch and the other
-/// reports the peer's commit as past-epoch. WHICH side that is varies with the
-/// commits' own fresh randomness, so "exactly one of each" is the invariant —
-/// naming a winner would be a coin flip dressed up as an assertion.
+/// keeps its own. WHICH side that is varies with the commits' own fresh
+/// randomness, so "exactly one of each" is the invariant — naming a winner would
+/// be a coin flip dressed up as an assertion.
 #[tokio::test]
 async fn a_same_epoch_race_costs_exactly_one_branch() {
     let c = two_member_circle("race").await;
     make_co_admins(&c).await;
-    let alice_commit =
-        commit_relay_update(&c.alice, &c.mls_group_id, "wss://alice.example.com").await;
-    let bob_commit = commit_relay_update(&c.bob, &c.mls_group_id, "wss://bob.example.com").await;
-
-    let arms = [
-        ingest_arm(
-            &c.alice,
-            &c.mls_group_id,
-            &bob_commit,
-            "wss://bob.example.com",
-        )
-        .await,
-        ingest_arm(
-            &c.bob,
-            &c.mls_group_id,
-            &alice_commit,
-            "wss://alice.example.com",
-        )
-        .await,
-    ];
+    let (_, arms) = race(&c).await;
     assert_eq!(
         arms.iter().filter(|a| **a == Arm::PastEpoch).count(),
         1,
@@ -452,136 +444,122 @@ async fn a_same_epoch_race_costs_exactly_one_branch() {
     // Convergence is the point of the resolution, so it is asserted as
     // behaviour: one epoch, and a location that really crosses.
     assert!(
-        c.alice.manager.group_epoch(&c.mls_group_id).await.unwrap()
-            == c.bob.manager.group_epoch(&c.mls_group_id).await.unwrap(),
+        epoch(&c.alice, &c.mls_group_id) == epoch(&c.bob, &c.mls_group_id),
         "both devices must land on one epoch after the race resolves"
     );
-    let sent = c
-        .alice
-        .manager
-        .seal_location_for_test(&c.mls_group_id, &LocationMessage::new(51.5, -0.12))
-        .await
-        .expect("alice sends after the race")
-        .0;
+    let sent = sealed(&c.alice, &c.mls_group_id).await;
     assert!(
-        c.bob
-            .manager
-            .ingest_for_test(&sent)
-            .await
-            .expect("bob ingests")
-            .iter()
-            .any(|r| matches!(r, LocationMessageResult::Location { .. })),
+        has_location(
+            &c.bob
+                .circle
+                .ingest_for_test(&sent)
+                .await
+                .expect("bob ingests")
+        ),
         "equal epoch NUMBERS are not convergence; a decrypt is"
     );
 }
 
-// ── Seam 2: the stored probe ────────────────────────────────────────────────
+// ── Seam 2: the stored row ──────────────────────────────────────────────────
 
-/// The probe is what tells a branch loss from every other disposition, proved on
-/// the loser of a REAL same-epoch commit race — never on a planted row.
+/// The row read is what tells a branch loss from every other disposition,
+/// proved on the loser of a REAL same-epoch commit race — never on a planted
+/// row.
 ///
-/// # Why the row is located rather than addressed by the event id
+/// # Why the row is not addressed by the event id
 ///
-/// The engine keys every stored row on a CONTENT-derived id — `SHA-256` over the
-/// peeled MLS bytes (`content_dedup_id`, `cgka-engine/src/message_processor/mod.rs`)
-/// — and deliberately NOT on the transport event id, so that one MLS message
-/// re-wrapped in a fresh kind-445 envelope collapses to a single duplicate. A
-/// caller holding only the signed event therefore CANNOT name the row its own
-/// ingest just wrote; it locates it through `stored_convergence_input_for_test`,
-/// or it knows the id because it staged the row itself. That constraint is
-/// recorded here because a classifier that guessed the id would quietly probe
-/// the wrong row and report a fork that never happened.
+/// A device that opens a message keeps it under a CONTENT-derived id — SHA-256
+/// over the peeled MLS bytes — and deliberately NOT under the transport event
+/// id, so that one MLS message re-wrapped in a fresh kind-445 envelope collapses
+/// to a single duplicate. So the row a peer's commit is kept under is named from
+/// its author's own row (`StoredInput::received_id`); a classifier that guessed
+/// the event id would quietly read no row, or the wrong one, and report a fork
+/// that never happened.
 #[tokio::test]
 async fn the_probe_reports_the_branch_the_engine_discarded() {
     let c = two_member_circle("probe").await;
     make_co_admins(&c).await;
-    let alice_commit =
-        commit_relay_update(&c.alice, &c.mls_group_id, "wss://alice-probe.example.com").await;
-    let bob_commit =
-        commit_relay_update(&c.bob, &c.mls_group_id, "wss://bob-probe.example.com").await;
+    let from = epoch(&c.alice, &c.mls_group_id);
+    let by_alice = commit_relay_update(&c, &c.alice, NEXT[0]).await;
+    let by_bob = commit_relay_update(&c, &c.bob, NEXT[1]).await;
+    // Each commit under the id its receiver will keep it by, read while it is
+    // the author's only commit from the epoch both were made at.
+    let mut kept_under = Vec::new();
+    for author in [&c.bob, &c.alice] {
+        let stored = author
+            .circle
+            .stored_input_for_test(&c.mls_group_id, OpenMlsContentKind::Commit, from)
+            .await
+            .unwrap_or_else(|_| panic!("the author holds its own commit's row"));
+        kept_under.push(stored.received_id());
+        assert!(
+            author
+                .circle
+                .stored_input_for_test(&c.mls_group_id, OpenMlsContentKind::Commit, from + 1)
+                .await
+                .is_err(),
+            "the row carries the commit's own source epoch, and none later"
+        );
+    }
 
     let arms = [
-        ingest_arm(
-            &c.alice,
-            &c.mls_group_id,
-            &bob_commit,
-            "wss://bob-probe.example.com",
-        )
-        .await,
-        ingest_arm(
-            &c.bob,
-            &c.mls_group_id,
-            &alice_commit,
-            "wss://alice-probe.example.com",
-        )
-        .await,
+        ingest_arm(&c.alice, &c.mls_group_id, &by_bob, NEXT[1]).await,
+        ingest_arm(&c.bob, &c.mls_group_id, &by_alice, NEXT[0]).await,
     ];
     let mut losses = 0;
-    for (device, arm) in [(&c.alice, &arms[0]), (&c.bob, &arms[1])] {
-        let probe = locate_commit_probe(device, &c.mls_group_id).await;
-        let tip = device.manager.group_epoch(&c.mls_group_id).await.unwrap();
+    for ((device, arm), id) in [(&c.alice, &arms[0]), (&c.bob, &arms[1])]
+        .into_iter()
+        .zip(&kept_under)
+    {
+        let read = reads_of(device, &c.mls_group_id, std::slice::from_ref(id)).await;
+        let row = read.ids[0].row.as_ref().expect("the peer's commit is kept");
         if *arm == Arm::PastEpoch {
             losses += 1;
-            assert_eq!(
-                probe.state,
-                MessageState::ConvergenceDeferred,
-                "the device that kept its branch discarded the peer's commit, and at \
-                 MDK v0.10.4 the discarded edge stays as convergence-graph input \
-                 (`ConvergenceDeferred`), never applied — which is what tells it \
-                 from an ordinary past-epoch drop (`Failed`)"
-            );
             assert!(
-                probe.epoch == EpochId(tip - 1),
-                "and the row carries the commit's own source epoch — the one both \
-                 racing commits were made from, below the surviving branch's tip"
+                row.state == MessageState::ConvergenceDeferred,
+                "the device that kept its branch keeps the peer's commit as convergence \
+                 input and never applied — which is what tells it from an ordinary \
+                 past-epoch drop (`Failed`)"
             );
         } else {
-            assert_eq!(
-                probe.state,
-                MessageState::Processed,
+            assert!(
+                row.state == MessageState::Processed,
                 "the device that APPLIED the surviving branch holds it applied"
             );
         }
+        assert!(!row.raw, "an opened commit is no raw envelope");
+        assert!(
+            epoch(device, &c.mls_group_id) == from + 1,
+            "both racing commits were made from the epoch below the surviving tip"
+        );
     }
     assert_eq!(losses, 1, "a same-epoch race costs exactly one branch");
 
+    let missing = reads_of(&c.alice, &c.mls_group_id, &[[0; 32]]).await;
     assert!(
-        c.alice
-            .manager
-            .session()
-            .stored_message_record_for_test(&MessageId::new(vec![0u8; 32]))
-            .await
-            .expect("read a missing row")
-            .is_none(),
+        missing.ids[0].row.is_none() && !missing.ids[0].processed,
         "an id no row uses must read as absent, never as a default disposition"
     );
 }
 
-/// The most recently stored commit row of `group_id` on this device, probed.
-async fn locate_commit_probe(dev: &Device, group_id: &GroupId) -> StoredMessageProbe {
-    let session = dev.manager.session();
-    let record = session
-        .stored_convergence_input_for_test(group_id, OpenMlsContentKind::Commit, 1)
-        .await
-        .expect("this device holds a real commit row");
-    session
-        .stored_message_record_for_test(&record.id)
-        .await
-        .expect("read the row")
-        .expect("the row the locator just returned exists")
-}
-
 // ── Rule 15: forcing the fork path leaks no identifier ──────────────────────
+
+/// The third-party crates that wrote one of `lines`.
+fn third_parties(lines: &[LogLine]) -> BTreeSet<&str> {
+    lines
+        .iter()
+        .filter_map(|line| line.target.split("::").next())
+        .filter(|root| *root != "haven_core")
+        .collect()
+}
 
 /// The whole fork scenario is run inside a log capture with every identifier it
 /// holds planted as a needle, and no line this crate wrote carries any of them.
 ///
 /// The needles are the values the engine holds while the fork resolves: the real
 /// MLS group id, the public `nostr_group_id`, both members' pubkeys, both
-/// commits' event ids and the circle name. `EngineError::ForkedEpoch`'s derived
-/// `Debug` prints the first of those and its `Display` prints two absolute
-/// epochs — which is why this file matches those types and never formats them,
-/// and why the engine's own error prose must reach no line either.
+/// commits' event ids, the circle's relay and the circle name. The engine's own
+/// error prose, which can carry absolute epochs, must reach no line either.
 ///
 /// # The third-party residual, named rather than hidden
 ///
@@ -592,72 +570,56 @@ async fn locate_commit_probe(dev: &Device, group_id: &GroupId) -> StoredMessageP
 /// release log silencer). So the needle assertion narrows to this crate's own
 /// lines, and the root-target assertion below bounds the residual: a NEW
 /// dependency logging on the MLS fork path reddens this test and gets reviewed
-/// rather than inherited.
+/// rather than inherited. Making the commits opens a loopback socket; resolving
+/// the fork opens none, so that part is captured apart.
 #[tokio::test]
 async fn fork_classification_leaks_no_identifier() {
     const CIRCLE_NAME: &str = "fork needle circle";
-    let facts: Mutex<Option<(Vec<String>, usize)>> = Mutex::new(None);
-
-    let lines = Box::pin(capture_haven_log(async {
+    let made: Mutex<Option<(Circle, [Event; 2])>> = Mutex::new(None);
+    let mut lines = capture_haven_log_here(async {
         let c = two_member_circle(CIRCLE_NAME).await;
         make_co_admins(&c).await;
-        let alice_commit =
-            commit_relay_update(&c.alice, &c.mls_group_id, "wss://alice-fork.example.com").await;
-        let bob_commit =
-            commit_relay_update(&c.bob, &c.mls_group_id, "wss://bob-fork.example.com").await;
-        let arms = [
-            ingest_arm(
-                &c.alice,
-                &c.mls_group_id,
-                &bob_commit,
-                "wss://bob-fork.example.com",
-            )
-            .await,
-            ingest_arm(
-                &c.bob,
-                &c.mls_group_id,
-                &alice_commit,
-                "wss://alice-fork.example.com",
-            )
-            .await,
-        ];
-        *facts.lock().unwrap() = Some((
-            vec![
-                hex::encode(c.mls_group_id.as_slice()),
-                hex::encode(c.nostr_group_id),
-                c.alice.keys.public_key().to_hex(),
-                c.bob.keys.public_key().to_hex(),
-                alice_commit.id.to_hex(),
-                bob_commit.id.to_hex(),
-                CIRCLE_NAME.to_string(),
-            ],
-            arms.iter().filter(|a| **a == Arm::PastEpoch).count(),
-        ));
-    }))
+        let by_alice = commit_relay_update(&c, &c.alice, NEXT[0]).await;
+        let by_bob = commit_relay_update(&c, &c.bob, NEXT[1]).await;
+        *made.lock().unwrap() = Some((c, [by_alice, by_bob]));
+    })
     .await;
+    let (c, [by_alice, by_bob]) = made.into_inner().unwrap().expect("the commits were made");
 
-    let (needles, branch_losses) = facts.into_inner().unwrap().expect("the scenario ran");
+    let branch_losses = Mutex::new(0);
+    let fork = capture_haven_log_here(async {
+        let arms = [
+            ingest_arm(&c.alice, &c.mls_group_id, &by_bob, NEXT[1]).await,
+            ingest_arm(&c.bob, &c.mls_group_id, &by_alice, NEXT[0]).await,
+        ];
+        *branch_losses.lock().unwrap() = arms.iter().filter(|a| **a == Arm::PastEpoch).count();
+    })
+    .await;
     assert_eq!(
-        branch_losses, 1,
+        branch_losses.into_inner().unwrap(),
+        1,
         "the capture must span a real branch loss, or its absences prove nothing"
     );
-
-    let ours = haven_core_lines(&lines);
-    assert_some_line_from(&lines, "haven_core");
-    let borrowed: Vec<&str> = needles.iter().map(String::as_str).collect();
-    assert_no_needles(&ours, &borrowed);
-
-    let roots: BTreeSet<&str> = lines
-        .iter()
-        .filter_map(|l| l.target.split("::").next())
-        .filter(|root| *root != "haven_core")
-        .collect();
-    assert_eq!(
-        roots,
-        BTreeSet::from(["openmls"]),
+    assert!(
+        third_parties(&fork) == BTreeSet::from(["openmls"]),
         "openmls is the one known third-party logger on this path and the release \
          log silencer is its only lever; a new one must be reviewed, not inherited"
     );
+
+    lines.extend(fork);
+    assert_some_line_from(&lines, "haven_core");
+    let needles = [
+        hex::encode(c.mls_group_id.as_slice()),
+        hex::encode(c.nostr_group_id),
+        c.alice.pubkey_hex(),
+        c.bob.pubkey_hex(),
+        by_alice.id.to_hex(),
+        by_bob.id.to_hex(),
+        c.relay.url().to_owned(),
+        CIRCLE_NAME.to_owned(),
+    ];
+    let borrowed: Vec<&str> = needles.iter().map(String::as_str).collect();
+    assert_no_needles(&haven_core_lines(&lines), &borrowed);
 
     // The absolute-epoch half. An epoch is a small decimal, so it cannot be a
     // needle without matching arbitrary prose; what CAN be asserted is that the
@@ -670,9 +632,8 @@ async fn fork_classification_leaks_no_identifier() {
             !text.contains("forked epoch")
                 && !text.contains("last stable")
                 && !text.contains("conflicting "),
-            "the engine's fork error prose reached a log line from {}, and it \
-             carries two absolute epochs (Security Rule 15)",
-            line.target
+            "the engine's fork error prose reached a log line, and it carries two \
+             absolute epochs (Security Rule 15)"
         );
     }
 }
@@ -684,10 +645,7 @@ async fn the_processor_accessor_reaches_the_cores_own_processor() {
     let c = two_member_circle("processor").await;
     let group_hex = hex::encode(c.nostr_group_id);
     let stream = group_cursor_stream(&group_hex);
-    let core = LiveSyncCore::new_local(
-        Arc::clone(&c.alice.manager),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let core = LiveSyncCore::new_local(Arc::clone(&c.alice.circle));
 
     assert!(
         core.processor().all_advances_consumed(),
@@ -710,7 +668,7 @@ async fn the_processor_accessor_reaches_the_cores_own_processor() {
     );
     assert!(
         c.alice
-            .manager
+            .circle
             .read_sync_cursor(&stream)
             .expect("read the cursor")
             .is_some(),
@@ -723,11 +681,13 @@ async fn the_processor_accessor_reaches_the_cores_own_processor() {
 #[tokio::test]
 async fn circle_rotation_state_reads_back_what_the_write_side_stamped() {
     let c = two_member_circle("rotation stamps").await;
-    let before = c
-        .bob
-        .manager
-        .circle_rotation_state(&c.nostr_group_id)
-        .expect("read the stamps");
+    let stamps = || {
+        c.bob
+            .circle
+            .circle_rotation_state(&c.nostr_group_id)
+            .expect("read the stamps")
+    };
+    let before = stamps();
     assert!(
         before.last_epoch_change_seen_at_ms.is_none()
             && before.last_inbound_event_at_ms.is_none()
@@ -736,25 +696,32 @@ async fn circle_rotation_state_reads_back_what_the_write_side_stamped() {
          gate must read that as 'no evidence' rather than as 'just now'"
     );
 
+    let commit = commit_relay_update(&c, &c.alice, NEXT[0]).await;
+    // An hour ahead of the system clock: a stamp computed from the device's
+    // stepped clock would land outside the bracket below.
+    c.bob.clocks.advance(std::time::Duration::from_hours(1));
+    // An applied commit names no author, so it stamps the epoch alone; a
+    // co-member's message is what stamps an arrival.
     let floor_ms = haven_core::util::unix_now_millis();
-    let commit = commit_relay_update(&c.alice, &c.mls_group_id, "wss://rotation.example.com").await;
-    c.bob
-        .manager
-        .ingest_for_test(&commit)
-        .await
-        .expect("bob applies the commit");
+    assert_eq!(
+        ingest_arm(&c.bob, &c.mls_group_id, &commit, NEXT[0]).await,
+        Arm::Applied,
+        "premise: bob applies the commit"
+    );
+    let applied = stamps();
+    let sent = sealed(&c.alice, &c.mls_group_id).await;
+    assert!(
+        has_location(&taken(&c.bob, &sent).await.replayed),
+        "premise: bob reads the location"
+    );
     let ceiling_ms = haven_core::util::unix_now_millis();
 
-    let after = c
-        .bob
-        .manager
-        .circle_rotation_state(&c.nostr_group_id)
-        .expect("read the stamps");
+    let after = stamps();
     for stamp in [
-        after.last_epoch_change_seen_at_ms,
+        applied.last_epoch_change_seen_at_ms,
         after.last_inbound_event_at_ms,
     ] {
-        let at = stamp.expect("an applied commit stamps both instants");
+        let at = stamp.expect("an applied commit and a read message each stamp their instant");
         assert!(
             (floor_ms..=ceiling_ms).contains(&at),
             "the stamp must be the REAL instant the write side recorded, which is \
@@ -776,22 +743,20 @@ async fn circle_rotation_state_reads_back_what_the_write_side_stamped() {
 /// one group hydrates from — on a CLOSED database — and reopen.
 #[tokio::test]
 async fn deleting_one_groups_openmls_state_quarantines_exactly_that_group() {
-    let dir = TempDir::new().expect("temp dir");
-    let keys = Keys::generate();
-    let relays = vec![GROUP_RELAY.to_string()];
-    let db = StorageConfig::new(dir.path()).database_path();
     let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+    let device = CircleMember::new();
+    let db = db_of(&device);
+    let keys_held = || openmls_group_keys_for_test(&db, &key).expect("read the openmls group keys");
 
-    let manager = CircleManager::new_unencrypted(dir.path(), &keys).expect("open a session");
-    let healthy = create_confirmed_circle(&manager, &keys, "healthy", &relays).await;
+    let healthy = create_circle(&device, "healthy").await;
     // Rule 14: only a CLOSED database may be opened by a second handle.
-    drop(manager);
-    let before = openmls_group_keys_for_test(&db, &key).expect("read the openmls group keys");
+    let device = device.closed();
+    let before = keys_held();
 
-    let manager = CircleManager::new_unencrypted(dir.path(), &keys).expect("reopen");
-    let victim = create_confirmed_circle(&manager, &keys, "victim", &relays).await;
-    drop(manager);
-    let after = openmls_group_keys_for_test(&db, &key).expect("read the openmls group keys");
+    let device = device.opened();
+    let victim = create_circle(&device, "victim").await;
+    let device = device.closed();
+    let after = keys_held();
 
     // Key discovery by set difference: `openmls_values.group_key` is an opaque
     // serde encoding, so the victim is identified as the single key the second
@@ -816,152 +781,157 @@ async fn deleting_one_groups_openmls_state_quarantines_exactly_that_group() {
         "a group key matching no row would make the reopen below vacuous"
     );
 
-    let reopened = CircleManager::new_unencrypted(dir.path(), &keys)
-        .expect("the session reopens with one group unhydratable");
-    let quarantined = reopened.session().quarantined_group_ids().await;
+    let reopened = device.opened();
+    let (victim_is, healthy_is) = reopened.host().read_groups(|groups| {
+        let quarantined = groups.quarantined_group_ids();
+        (
+            quarantined.contains(&victim),
+            quarantined.contains(&healthy),
+        )
+    });
     assert!(
-        quarantined.contains(&victim),
+        victim_is,
         "a group whose OpenMLS state will not load must be quarantined at open"
     );
     assert!(
-        !quarantined.contains(&healthy),
+        !healthy_is,
         "and a sibling group in the SAME database must not be"
     );
     reopened
+        .circle
         .seal_location_for_test(&healthy, &LocationMessage::new(51.5, -0.12))
         .await
         .expect("the healthy sibling must still send after the reopen");
 }
 
-/// Creates and confirms a one-invitee circle, returning its MLS group id.
-async fn create_confirmed_circle(
-    manager: &CircleManager,
-    keys: &Keys,
-    name: &str,
-    relays: &[String],
-) -> GroupId {
-    let invitee = Device::new();
-    let result = manager
+/// A one-invitee circle of `founder`'s, by its MLS group id. Its relay refuses
+/// a dial at once.
+async fn create_circle(founder: &CircleMember, name: &str) -> GroupId {
+    let invitee = CircleMember::new();
+    founder
+        .circle
         .create_circle(
-            keys,
-            vec![invitee.key_package().await],
-            &CircleConfig::new(name).with_relays(relays.to_vec()),
+            &founder.keys,
+            vec![invitable(&invitee).await],
+            &CircleConfig::new(name).with_relays([NEXT[0].to_owned()]),
         )
         .await
-        .expect("create a circle");
-    // As the app's driven create leaves it: the founding Welcomes sent from
-    // their records and acknowledged, so no later drive sends them.
-    let _ = manager.land_staged_for_test().await;
-    result.circle.mls_group_id
+        .expect("create a circle")
+        .circle
+        .mls_group_id
 }
 
 // ── Seam 6: the write fault ─────────────────────────────────────────────────
 
+/// Whether `device`'s ingest of `event` failed, as a plane reads it, and
+/// handed nothing on.
+async fn ingest_fails(device: &CircleMember, event: &Event) -> bool {
+    device
+        .circle
+        .ingest_and_settle_for_test(event, || ())
+        .await
+        .map_or(true, |settled| {
+            settled.ingest.is_none() && !has_location(&settled.replayed)
+        })
+}
+
 /// The one MUTATION seam: arming it makes the engine's own stored-message write
 /// fail, and disarming it restores the call it broke.
 ///
-/// It reaches an engine call that fails mid-way on a storage write (PLAN §8 V4:
-/// the trigger still fires at MDK v0.10.4). Both directions are asserted,
-/// because a fault that could not be lifted would make every later test in the
-/// same database a fiction, and a fault that never bit would make the tests it
-/// exists for vacuous.
+/// Both directions are asserted, because a fault that could not be lifted would
+/// make every later test in the same database a fiction, and a fault that never
+/// bit would make the tests it exists for vacuous.
 #[tokio::test]
 async fn the_write_fault_breaks_exactly_one_engine_write_and_then_lets_go() {
     let c = two_member_circle("write fault").await;
     // ALICE's database, because the seam is only useful against a LIVE session:
     // the write it breaks is one the engine makes in the middle of a call.
-    let db = StorageConfig::new(c.alice.dir_path()).database_path();
-    let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+    let (db, key) = (
+        db_of(&c.alice),
+        StorageConfig::test_sqlcipher_key().expect("the test key"),
+    );
 
-    let first = c
-        .bob
-        .manager
-        .seal_location_for_test(&c.mls_group_id, &LocationMessage::new(51.5, -0.12))
-        .await
-        .expect("bob sends");
-
+    let first = sealed(&c.bob, &c.mls_group_id).await;
     set_stored_message_write_fault_for_test(&db, &key, true).expect("arm the fault");
     assert!(
-        c.alice
-            .manager
-            .session()
-            .process_event(&first.0)
-            .await
-            .is_err(),
+        ingest_fails(&c.alice, &first).await,
         "armed, the engine's own stored-message write must fail the ingest — the \
          seam is useless if the call it is aimed at still succeeds"
     );
     set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm the fault");
 
-    let second = c
-        .bob
-        .manager
-        .seal_location_for_test(&c.mls_group_id, &LocationMessage::new(48.85, 2.35))
-        .await
-        .expect("bob sends again");
+    let second = sealed(&c.bob, &c.mls_group_id).await;
+    let settled = taken(&c.alice, &second).await;
     assert!(
-        c.alice
-            .manager
-            .session()
-            .process_event(&second.0)
-            .await
-            .is_ok(),
+        matches!(outcome_of(&settled), IngestOutcome::Processed) && !settled.errored,
         "disarmed, the same call must succeed again: a fault that outlived its \
          own scope would make every later assertion in this database a fiction"
     );
 }
 
-/// A peer message whose ingest a storage fault aborted is lost to MDK's
-/// dedupe: the redelivery is `Ignored { Duplicate }` and delivers nothing, so
-/// no relay redelivery can recover it (`docs/MDK_UPSTREAM_TRACKER.md`
-/// T-FAULTED-INGEST-SEEN). Haven cannot undo the engine's record of the
-/// object; this pins the residual, and goes red the day MDK stops recording
-/// an aborted ingest as seen.
+/// A peer message whose ingest a storage fault aborted is not lost and not
+/// doubled: its redelivery is processed once and delivers one location, and a
+/// further one is a duplicate that delivers nothing.
+///
+/// MDK writes the wrapper's id, the ratchet step and the output in one
+/// transaction, so a failed durable write leaves the id unrecorded. That
+/// record is the observable read here, by its count and by id: an event it
+/// names is answered as a duplicate for good, so a cursor held on the error
+/// (Security Rule 12) brings the event back only while the record lacks it.
 #[tokio::test]
-async fn an_ingest_a_storage_fault_aborted_is_never_redelivered() {
+async fn an_ingest_a_storage_fault_aborted_is_taken_in_when_redelivered() {
     let c = two_member_circle("faulted ingest").await;
-    let db = StorageConfig::new(c.alice.dir_path()).database_path();
-    let key = StorageConfig::test_sqlcipher_key().expect("the test key");
-    let (event, _, _) = c
-        .bob
-        .manager
-        .seal_location_for_test(&c.mls_group_id, &LocationMessage::new(51.5, -0.12))
-        .await
-        .expect("bob sends");
+    let (db, key) = (
+        db_of(&c.alice),
+        StorageConfig::test_sqlcipher_key().expect("the test key"),
+    );
+    let recorded = || {
+        processed_transport_id_count_for_test(&db, &key, &c.mls_group_id)
+            .expect("read the processed-id count")
+    };
+    let event = sealed(&c.bob, &c.mls_group_id).await;
+    let id = [event.id.to_bytes()];
+    let before = recorded();
 
     set_stored_message_write_fault_for_test(&db, &key, true).expect("arm the fault");
-    let faulted = c.alice.manager.session().process_event(&event).await;
+    let faulted = ingest_fails(&c.alice, &event).await;
     set_stored_message_write_fault_for_test(&db, &key, false).expect("disarm the fault");
+    assert!(faulted, "precondition: the fault aborted the ingest");
+    let held = reads_of(&c.alice, &c.mls_group_id, &id).await;
     assert!(
-        faulted.is_err(),
-        "precondition: the fault aborted the ingest"
+        recorded() == before && !held.ids[0].processed,
+        "the aborted ingest was recorded as seen"
     );
 
-    let redelivered = c
-        .alice
-        .manager
-        .session()
-        .process_event(&event)
-        .await
-        .expect("the redelivery is ingested");
-    let ingest = redelivered.ingested().expect("an authenticated envelope");
+    let redelivered = taken(&c.alice, &event).await;
+    assert!(
+        matches!(outcome_of(&redelivered), IngestOutcome::Processed) && !redelivered.errored,
+        "the redelivery was not processed"
+    );
+    assert!(
+        locations(&redelivered.replayed) == 1,
+        "the redelivery did not deliver exactly one location"
+    );
+    let held = reads_of(&c.alice, &c.mls_group_id, &id).await;
+    assert!(
+        recorded() == before + 1 && held.ids[0].processed,
+        "the redelivery was not recorded as seen exactly once"
+    );
+
+    let again = taken(&c.alice, &event).await;
     assert!(
         matches!(
-            ingest.outcome,
+            outcome_of(&again),
             IngestOutcome::Ignored {
                 category: InputRejectionCategory::Duplicate,
                 ..
             }
         ),
-        "the engine recorded the aborted object as seen"
+        "a delivery after the one that succeeded is not a duplicate"
     );
     assert!(
-        !ingest
-            .effects
-            .events
-            .iter()
-            .any(|e| matches!(e, GroupEvent::MessageReceived { .. })),
-        "and the redelivery delivers nothing"
+        locations(&again.replayed) == 0 && recorded() == before + 1,
+        "a duplicate delivered a location, or was recorded"
     );
 }
 
@@ -969,24 +939,13 @@ async fn an_ingest_a_storage_fault_aborted_is_never_redelivered() {
 ///
 /// Structural rather than behavioural, because a test cannot compile against a
 /// symbol that is not there: what is asserted is that the declaration carries
-/// the gate, in the same file the shipped build compiles.
+/// the gate, in the same file the shipped build compiles. A mutation seam in a
+/// shipped build is a lever on the user's MLS store.
 #[test]
 fn the_write_fault_is_gated_by_the_test_utils_feature() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/storage.rs"),
-    )
-    .expect("read the storage module");
-    let declaration = source
-        .find("pub fn set_stored_message_write_fault_for_test")
-        .expect("the seam is declared here");
-    let gate = source[..declaration]
-        .rfind("#[cfg(any(test, feature = \"test-utils\"))]")
-        .expect("and it carries a gate");
-    assert!(
-        !source[gate..declaration].contains("pub fn "),
-        "the gate must be the seam's OWN attribute, not one belonging to an \
-         earlier item — a mutation seam in a shipped build is a lever on the \
-         user's MLS store"
+    assert_gated(
+        &source_of("src/nostr/mls/storage.rs"),
+        "pub fn set_stored_message_write_fault_for_test",
     );
 }
 
@@ -1000,12 +959,11 @@ async fn the_injection_seam_refuses_a_database_the_engine_never_wrote() {
     // A real key, so the refusals below are about the DATABASE rather than about
     // a handle this test invented — which it could not: the type is opaque and
     // has no constructor outside its module.
-    let real = TempDir::new().expect("temp dir");
-    let keys = Keys::generate();
-    let manager = CircleManager::new_unencrypted(real.path(), &keys).expect("open a session");
-    create_confirmed_circle(&manager, &keys, "refusal", &[GROUP_RELAY.to_string()]).await;
-    drop(manager);
-    let group = openmls_group_keys_for_test(&StorageConfig::new(real.path()).database_path(), &key)
+    let device = CircleMember::new();
+    create_circle(&device, "refusal").await;
+    let db = db_of(&device);
+    let _closed = device.closed();
+    let group = openmls_group_keys_for_test(&db, &key)
         .expect("a real store answers")
         .into_iter()
         .next()
@@ -1025,164 +983,118 @@ async fn the_injection_seam_refuses_a_database_the_engine_never_wrote() {
 
 // ── Seam 7: the convergence-buffer count ─────────────────────────────────────
 
+/// How many future-epoch inputs `device` buffers for the circle.
+async fn buffered(device: &CircleMember, group_id: &GroupId) -> usize {
+    reads_of(device, group_id, &[]).await.buffered_inputs
+}
+
 /// The count starts at zero, grows by one when a co-member's future-header
 /// forgery is buffered, and drains once the tip catches up to the forged epoch.
 ///
-/// The forgery is minted through seam 8 (`forge_future_header_445_for_test`),
-/// which is the only honest way to reach this store: it is the one wire shape
-/// that grows the engine's uncapped convergence buffer (mdk#757), and a planted
-/// row would prove nothing about whether the engine really buffers it.
+/// The forgery is minted through seam 8 (`forge_future_epoch_for_test`), which
+/// is the only honest way to reach this store: it is the one wire shape that
+/// grows the engine's uncapped convergence buffer, and a planted row would prove
+/// nothing about whether the engine really buffers it.
 #[tokio::test]
 async fn the_convergence_count_grows_on_a_buffered_future_header_and_drains_at_the_tip() {
     let c = two_member_circle("conv buffer").await;
-    let tip = c.bob.manager.group_epoch(&c.mls_group_id).await.unwrap();
+    let tip = epoch(&c.bob, &c.mls_group_id);
     assert_eq!(
-        c.bob
-            .manager
-            .session()
-            .convergence_buffer_len_for_test(&c.mls_group_id)
-            .await
-            .expect("read the buffer count"),
+        buffered(&c.bob, &c.mls_group_id).await,
         0,
         "a healthy circle buffers nothing"
     );
 
-    let forged = c
-        .alice
-        .manager
-        .session()
-        .forge_future_header_445_for_test(&c.mls_group_id, tip + 3)
-        .await
-        .expect("alice seals a future-header 445");
-    let Ok(screened) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&forged)
-        .await
-    else {
-        panic!("a co-member-sealed forgery must not fail the ingest outright");
-    };
-    let ScreenedIngest::Ingested(effects) = screened else {
-        panic!("a peelable forgery passes both pre-authentication screens");
-    };
+    let forged = forged(&c, tip + 3).await;
     assert!(
-        matches!(effects.outcome, IngestOutcome::Buffered { .. }),
+        matches!(
+            outcome_of(&taken(&c.bob, &forged).await),
+            IngestOutcome::Buffered { .. }
+        ),
         "a future-epoch application message is buffered, never delivered or dropped"
     );
     assert_eq!(
-        c.bob
-            .manager
-            .session()
-            .convergence_buffer_len_for_test(&c.mls_group_id)
-            .await
-            .expect("read the buffer count"),
+        buffered(&c.bob, &c.mls_group_id).await,
         1,
         "the future-epoch row is in the convergence buffer this count exists to watch"
     );
 
     // The real chain arriving: three relay-list commits raise Bob's tip past the
     // forged row's epoch, and a row that is no longer FUTURE leaves the count.
-    for relay in [
-        "wss://a.example.com",
-        "wss://b.example.com",
-        "wss://c.example.com",
-    ] {
-        let commit = commit_relay_update(&c.alice, &c.mls_group_id, relay).await;
-        c.bob
-            .manager
-            .ingest_for_test(&commit)
-            .await
-            .expect("bob applies the commit");
+    for relay in NEXT {
+        let commit = commit_relay_update(&c, &c.alice, relay).await;
+        assert_eq!(
+            ingest_arm(&c.bob, &c.mls_group_id, &commit, relay).await,
+            Arm::Applied,
+            "bob applies the commit"
+        );
     }
     assert!(
-        c.bob.manager.group_epoch(&c.mls_group_id).await.unwrap() >= tip + 3,
+        epoch(&c.bob, &c.mls_group_id) >= tip + 3,
         "bob's tip must reach the forged row's epoch"
     );
     assert_eq!(
-        c.bob
-            .manager
-            .session()
-            .convergence_buffer_len_for_test(&c.mls_group_id)
-            .await
-            .expect("read the buffer count"),
+        buffered(&c.bob, &c.mls_group_id).await,
         0,
         "a row is no longer future once the tip catches up, so the count drains"
     );
 }
 
-/// The negative half, required (`review_rig` §2.1): an event the device cannot peel
-/// is retained in the CAPPED `PeelDeferred` store, which projects to nothing —
-/// so the convergence count stays at zero while that other store fills.
+/// A location of Alice's, sealed again with its inner header naming
+/// `inner_epoch`.
+async fn forged(c: &Circle, inner_epoch: u64) -> Event {
+    let genuine = sealed(&c.alice, &c.mls_group_id).await;
+    c.alice
+        .circle
+        .forge_future_epoch_for_test(&c.mls_group_id, &genuine, inner_epoch)
+        .await
+        .unwrap_or_else(|_| panic!("a co-member seals it"))
+}
+
+/// The negative half: an event the device cannot peel is retained in the CAPPED
+/// `PeelDeferred` store, raw, so the convergence count stays at zero while that
+/// other store fills.
 ///
 /// Without this the count could silently be watching the wrong store, and a
-/// bounded `PeelDeferred` curve would be reported as a #757 result.
+/// bounded `PeelDeferred` curve would be reported as growth of the uncapped one.
 #[tokio::test]
 async fn an_unpeelable_event_fills_peel_deferred_and_leaves_the_convergence_count_zero() {
     let c = two_member_circle("peel deferred").await;
-    // A well-formed kind-445 routed at the circle whose content is valid base64
-    // of more than the minimum bytes but is no ChaCha20 seal Bob holds: it
-    // reaches the engine, peel-fails, and is retained as a raw PeelDeferred row.
-    let undecryptable = EventBuilder::new(Kind::Custom(445), "A".repeat(40))
-        .tags([Tag::custom(
-            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-            [hex::encode(c.nostr_group_id)],
-        )])
-        .sign_with_keys(&Keys::generate())
-        .expect("sign");
-
-    let Ok(screened) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&undecryptable)
-        .await
-    else {
-        panic!("a peel failure is an outcome, not an ingest error");
-    };
-    let ScreenedIngest::Ingested(effects) = screened else {
-        panic!("a well-formed envelope passes both pre-auth screens and reaches the engine");
-    };
+    let event = undecryptable(&c);
+    let settled = taken(&c.bob, &event).await;
     assert!(
         matches!(
-            effects.outcome,
+            outcome_of(&settled),
             IngestOutcome::TransportDeferred {
                 lineage: DeferralLineage::Uncontested,
                 ..
             }
         ),
-        "an event the device cannot peel is retained as PeelDeferred, reported \
-         TransportDeferred with no competing branch"
+        "an event the device cannot peel is retained, reported TransportDeferred \
+         with no competing branch"
+    );
+    let read = reads_of(&c.bob, &c.mls_group_id, &[id_of(&event)]).await;
+    assert!(
+        read.ids[0]
+            .row
+            .as_ref()
+            .is_some_and(|row| row.raw && row.state == MessageState::PeelDeferred),
+        "premise: the other store holds it, raw"
     );
     assert_eq!(
-        c.bob
-            .manager
-            .session()
-            .convergence_buffer_len_for_test(&c.mls_group_id)
-            .await
-            .expect("read the buffer count"),
-        0,
-        "a PeelDeferred row is raw transport, not openmls-wire, so the convergence \
-         count never sees it — the count watches the #757 buffer alone"
+        read.buffered_inputs, 0,
+        "a PeelDeferred row is raw transport, not opened MLS bytes, so the count \
+         never sees it — the count watches the uncapped buffer alone"
     );
+}
+
+fn id_of(event: &Event) -> [u8; 32] {
+    EventId::to_bytes(event.id)
 }
 
 #[test]
 fn convergence_buffer_len_is_gated_by_its_own_test_utils_attribute() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-    )
-    .expect("read the manager module");
-    let declaration = source
-        .find("pub async fn convergence_buffer_len_for_test")
-        .expect("the seam is declared here");
-    let gate = source[..declaration]
-        .rfind("#[cfg(any(test, feature = \"test-utils\"))]")
-        .expect("and it carries a gate");
-    assert!(
-        !source[gate..declaration].contains("pub "),
-        "the gate must be the seam's OWN attribute, not one belonging to an earlier item"
-    );
+    assert_gated_with_its_module("pub async fn stored_reads_for_test(");
 }
 
 // ── Seam 8: the outbound future-header seal ──────────────────────────────────
@@ -1197,103 +1109,63 @@ fn convergence_buffer_len_is_gated_by_its_own_test_utils_attribute() {
 #[tokio::test]
 async fn the_forge_seam_buffers_a_future_header_and_applies_a_current_one() {
     let c = two_member_circle("forge seam").await;
-    let tip = c.alice.manager.group_epoch(&c.mls_group_id).await.unwrap();
+    let tip = epoch(&c.alice, &c.mls_group_id);
 
-    let future = c
-        .alice
-        .manager
-        .session()
-        .forge_future_header_445_for_test(&c.mls_group_id, tip + 5)
-        .await
-        .expect("seal a future header");
+    let future = forged(&c, tip + 5).await;
     // The seal is application-shaped on the wire: kind 445 WITH a NIP-40
     // expiration, exactly as a real location — so a wire classifier that reads
-    // the absence of an expiration as a commit (DropClass::of) classes it
-    // Application, not Handshake.
-    assert_eq!(future.kind, Kind::Custom(445), "the seal is a kind-445");
+    // the absence of an expiration as a commit classes it as an application
+    // message.
     assert!(
-        future.tags.find(nostr::TagKind::Expiration).is_some(),
+        future.kind == Kind::MlsGroupMessage,
+        "the seal is a kind-445"
+    );
+    assert!(
+        future.tags.expiration().is_some(),
         "the seal must carry a NIP-40 expiration, or it reads as a commit on the wire"
     );
-    let Ok(ScreenedIngest::Ingested(effects)) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&future)
-        .await
-    else {
-        panic!("a co-member-peelable forgery passes pre-authentication and reaches the engine");
-    };
     assert!(
-        matches!(effects.outcome, IngestOutcome::Buffered { .. }),
+        matches!(
+            outcome_of(&taken(&c.bob, &future).await),
+            IngestOutcome::Buffered { .. }
+        ),
         "the outer layer peeled (a co-member sealed it) and the future inner header buffered it"
     );
 
-    let current = c
-        .alice
-        .manager
-        .session()
-        .forge_future_header_445_for_test(&c.mls_group_id, tip)
-        .await
-        .expect("seal at the current epoch");
-    let Ok(ScreenedIngest::Ingested(effects)) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&current)
-        .await
-    else {
-        panic!("a co-member-peelable message passes pre-authentication and reaches the engine");
-    };
+    let current = forged(&c, tip).await;
+    let settled = taken(&c.bob, &current).await;
     assert!(
-        matches!(effects.outcome, IngestOutcome::Processed),
+        matches!(outcome_of(&settled), IngestOutcome::Processed) && has_location(&settled.replayed),
         "a current-epoch seal is a real message the engine applies, not a buffered one"
     );
 }
 
 #[test]
 fn forge_future_header_is_gated_by_its_own_test_utils_attribute() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-    )
-    .expect("read the manager module");
-    let declaration = source
-        .find("pub async fn forge_future_header_445_for_test")
-        .expect("the seam is declared here");
-    let gate = source[..declaration]
-        .rfind("#[cfg(any(test, feature = \"test-utils\"))]")
-        .expect("and it carries a gate");
-    assert!(
-        !source[gate..declaration].contains("pub "),
-        "the gate must be the seam's OWN attribute, not one belonging to an earlier item"
-    );
+    assert_gated_with_its_module("pub async fn forge_future_epoch_for_test(");
 }
 
-// ── Seam 9: the drive's address map (socket tests: test_utils_seams_sockets.rs)
+// ── Seam 9: a session's address map (socket test: test_utils_seams_sockets.rs)
 
 #[test]
 fn new_local_with_relay_map_is_gated_by_its_own_test_utils_attribute() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/relay/live_sync/session.rs"),
-    )
-    .expect("read the session module");
-    let declaration = source
-        .find("pub fn new_local_with_relay_map_for_test")
-        .expect("the seam is declared here");
-    let gate = source[..declaration]
-        .rfind("#[cfg(any(test, feature = \"test-utils\"))]")
-        .expect("and it carries a gate");
-    assert!(
-        !source[gate..declaration].contains("pub "),
-        "the gate must be the seam's OWN attribute, not one belonging to an earlier item"
+    let session = source_of("src/relay/live_sync/session.rs");
+    assert_gated(&session, "pub fn new_local_with_relay_map_for_test(");
+    // "Cannot substitute a transport" holds only while a map turns one address
+    // into another and is private to the session: each is pinned in both halves.
+    assert_gated(&session, "    dial: Option<DialMap>,");
+    assert_gated(
+        &session,
+        "type DialMap = Arc<dyn Fn(&str) -> String + Send + Sync>;",
     );
-    // "Cannot substitute a transport" holds only while the wrapper is haven-core's
-    // own and unreachable: a visible one could be built around anything.
     assert!(
-        source.contains("\nstruct RelayMappedPool<")
-            && !source.contains("pub struct RelayMappedPool")
-            && !source.contains("pub(crate) struct RelayMappedPool"),
-        "the address-map wrapper stays private to the session module"
+        !session.contains("pub dial:") && !session.contains("pub(crate) dial:"),
+        "the live plane's map stays private to the session module"
+    );
+    assert_gated_with_its_module("pub type RelayMap = Arc<dyn Fn(&str) -> String + Send + Sync>;");
+    assert_gated(
+        &source_of("src/nostr/mls/open.rs"),
+        "pub struct TestOpenOptions {",
     );
 }
 
@@ -1305,66 +1177,34 @@ fn new_local_with_relay_map_is_gated_by_its_own_test_utils_attribute() {
 #[tokio::test]
 async fn the_processed_id_count_grows_once_per_peeled_wrapper_and_never_on_a_duplicate() {
     let c = two_member_circle("processed ids").await;
-    let db = StorageConfig::new(c.bob.dir_path()).database_path();
-    let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+    let (db, key) = (
+        db_of(&c.bob),
+        StorageConfig::test_sqlcipher_key().expect("the test key"),
+    );
     let count = || {
         processed_transport_id_count_for_test(&db, &key, &c.mls_group_id)
             .expect("read the processed-id count")
     };
     let before = count();
 
-    let sent = c
-        .alice
-        .manager
-        .seal_location_for_test(&c.mls_group_id, &LocationMessage::new(48.85, 2.35))
-        .await
-        .expect("alice encrypts")
-        .0;
-    let Ok(ScreenedIngest::Ingested(effects)) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&sent)
-        .await
-    else {
-        panic!("a genuine co-member location must ingest");
-    };
-    assert!(matches!(effects.outcome, IngestOutcome::Processed));
+    let sent = sealed(&c.alice, &c.mls_group_id).await;
+    assert!(matches!(
+        outcome_of(&taken(&c.bob, &sent).await),
+        IngestOutcome::Processed
+    ));
     assert!(
         count() == before + 1,
         "a peeled wrapper is recorded exactly once"
     );
 
-    let Ok(ScreenedIngest::Ingested(effects)) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&sent)
-        .await
-    else {
-        panic!("a redelivery is an outcome, not an ingest error");
-    };
-    assert!(matches!(effects.outcome, IngestOutcome::Ignored { .. }));
+    assert!(matches!(
+        outcome_of(&taken(&c.bob, &sent).await),
+        IngestOutcome::Ignored { .. }
+    ));
     assert!(count() == before + 1, "a duplicate records nothing");
 
-    let undecryptable = EventBuilder::new(Kind::Custom(445), "A".repeat(40))
-        .tags([Tag::custom(
-            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-            [hex::encode(c.nostr_group_id)],
-        )])
-        .sign_with_keys(&Keys::generate())
-        .expect("sign");
-    let Ok(ScreenedIngest::Ingested(effects)) = c
-        .bob
-        .manager
-        .session()
-        .process_event_typed_for_test(&undecryptable)
-        .await
-    else {
-        panic!("a peel failure is an outcome, not an ingest error");
-    };
     assert!(matches!(
-        effects.outcome,
+        outcome_of(&taken(&c.bob, &undecryptable(&c)).await),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert!(
@@ -1389,19 +1229,9 @@ fn the_processed_id_count_refuses_a_database_the_engine_never_wrote() {
 
 #[test]
 fn the_processed_id_count_is_gated_by_its_own_test_utils_attribute() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/storage.rs"),
-    )
-    .expect("read the storage module");
-    let declaration = source
-        .find("pub fn processed_transport_id_count_for_test")
-        .expect("the seam is declared here");
-    let gate = source[..declaration]
-        .rfind("#[cfg(any(test, feature = \"test-utils\"))]")
-        .expect("and it carries a gate");
-    assert!(
-        !source[gate..declaration].contains("pub fn "),
-        "the gate must be the seam's OWN attribute, not one belonging to an earlier item"
+    assert_gated(
+        &source_of("src/nostr/mls/storage.rs"),
+        "pub fn processed_transport_id_count_for_test",
     );
 }
 
@@ -1412,37 +1242,19 @@ fn the_processed_id_count_is_gated_by_its_own_test_utils_attribute() {
 /// the witness can change what a test observes and never what a client does.
 #[test]
 fn the_dial_witness_is_gated_and_admits_exactly_as_the_default_does() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/relay/verified.rs"),
-    )
-    .expect("read the verified module");
-    let declaration = source
-        .find("fn admit_connection<")
-        .expect("the hook is declared here");
-    let gate = source[..declaration]
-        .rfind("#[cfg(any(test, feature = \"test-utils\"))]")
-        .expect("and it carries a gate");
-    assert!(
-        !source[gate..declaration].contains("fn "),
-        "the gate must be the hook's OWN attribute, not one belonging to an earlier item"
-    );
+    let source = source_of("src/relay/verified.rs");
+    assert_gated(&source, "fn admit_connection<");
+    let declaration = source.find("fn admit_connection<").expect("the hook");
     let open = declaration + source[declaration..].find('{').expect("a body");
     let close = open + source[open..].find("\n    }\n").expect("the body ends");
     let body: String = source[open + 1..close]
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    assert_eq!(
-        body,
-        "super::dial_witness::note(relay_url.as_str());Box::pin(asyncmove{Ok(AdmitStatus::Success)})",
-        "the hook does more than note the dial and admit it"
-    );
-    let module = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/relay/mod.rs"),
-    )
-    .expect("read the relay module");
+    assert!(body == "super::dial_witness::note(relay_url.as_str());Box::pin(asyncmove{Ok(AdmitStatus::Success)})", "the hook does more than note the dial and admit it");
+    let module = source_of("src/relay/mod.rs");
     assert!(
-        module.contains("#[cfg(any(test, feature = \"test-utils\"))]\npub mod dial_witness;"),
+        module.contains(&format!("{GATE}\npub mod dial_witness;")),
         "the witness module is gated by its own attribute"
     );
 }
