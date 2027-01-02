@@ -1416,14 +1416,14 @@ mod tests {
             .count()
     }
 
-    /// Closing the app in mid-pass is ordinary use: the SDK closes a session
-    /// that failed or was cut with a `CLOSE` for an id no `REQ` opened, and the
-    /// planes stay contained.
+    /// Closing the app after its pass has opened a session is ordinary use: the
+    /// SDK closes a session that failed or was cut with a `CLOSE` for an id no
+    /// `REQ` opened, and the planes stay contained.
     ///
     /// A pause and a stop also close the pool the session ran on, which may
     /// take that `CLOSE` with it; a device left running always writes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_engine_paused_or_stopped_in_mid_pass_leaves_the_planes_contained() {
+    async fn an_engine_paused_or_stopped_after_a_session_opened_leaves_the_planes_contained() {
         let mut world = world_with_sessions_left_open().await;
         let [running, stopped, paused] = [0, 1, 2].map(DeviceTag::new);
         let sessions = |world: &MembershipWorld, device, frame| {
@@ -1458,7 +1458,7 @@ mod tests {
         assert!(
             crate::oracle::planes::plane_containment(&world).expect("the frames are judged")
                 == Verdict::Holds,
-            "a cut session was graded as a crossing"
+            "a session's close was graded as a crossing"
         );
     }
 
