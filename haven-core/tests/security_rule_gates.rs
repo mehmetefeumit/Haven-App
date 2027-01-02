@@ -2488,11 +2488,13 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
         // return in a lifecycle that drives on a timer, by a pass that was cut
         // short or had a change taken, by a start, an open, a claim, a health
         // tick, and by each way a circle's coverage completes, which is when
-        // an eviction left due may first be made.
+        // an eviction left due may first be made; and by a receive that leaves
+        // a member's removal for the timed drive.
         (
             "request_drive",
             "pub(super) fn request_drive(&self)",
             &[
+                "processor.rs: drain_convergence",
                 "processor.rs: take_in",
                 "processor.rs: network_back",
                 "processor.rs: drive_due",
