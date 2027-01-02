@@ -18,7 +18,7 @@
 //! `check_soak_lane_reachable.sh`: a crate test that parsed a workflow would
 //! duplicate a guard and split its ownership.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use haven_soak::nemesis::generator::{Generator, READ_FAULTS};
@@ -39,82 +39,452 @@ const PR: &[ProfileName] = &[ProfileName::Pr, ProfileName::Nightly, ProfileName:
 const NIGHTLY: &[ProfileName] = &[ProfileName::Nightly, ProfileName::Weekly];
 const WEEKLY: &[ProfileName] = &[ProfileName::Weekly];
 
-/// Every arm this rig offered when its port to the current engine began, and
-/// the profiles that ran it. Frozen: an arm leaves this list never, and moves
-/// profile only by a decision of its own.
-const ORIGINAL: [(&str, &str, &[ProfileName]); 72] = [
-    ("S01", "all-relay-outage", NIGHTLY),
-    ("S01", "rolling-outage", NIGHTLY),
-    ("S01", "single-relay-outage", PR),
-    ("S02", "commit-class-only", NIGHTLY),
-    ("S02", "partitioned-receiver", NIGHTLY),
-    ("S03", "lost-commit-strands", NIGHTLY),
-    ("S03", "lost-commit-unnamed", WEEKLY),
-    ("S04", "offline-across-commits", NIGHTLY),
-    ("S04", "offline-across-removal", NIGHTLY),
-    ("S04", "offline-past-retention", NIGHTLY),
-    ("S04", "offline-quiet", NIGHTLY),
-    ("S05", "confirm-err-is-not-a-failure", NIGHTLY),
-    ("S05", "kill-receive-auto-commit", WEEKLY),
-    ("S05", "kill-send-plane", NIGHTLY),
-    ("S05", "kill-sweep-eviction", NIGHTLY),
-    ("S05", "negative-gates-silent", NIGHTLY),
-    ("S06", "stuck-row-sweep", PR),
-    ("S08", "buried-on-a-relay-without-negentropy", NIGHTLY),
-    ("S08", "buried-past-the-cap", NIGHTLY),
-    ("S08", "unpacked-control", NIGHTLY),
-    ("S09", "member-commit-past-expiration-applied", NIGHTLY),
-    ("S09", "past-expiration-dropped-by-the-relay-pool", NIGHTLY),
-    ("S09", "rewrap-created-at-binding", NIGHTLY),
-    ("S09", "standing-adversary", NIGHTLY),
-    ("S10", "ten-circle-roster", NIGHTLY),
-    ("S11", "quiet-circle-resume", PR),
-    ("S12", "kp-expired-rejected", NIGHTLY),
-    ("S12", "kp-rotation-slot", NIGHTLY),
-    ("S13", "hydration-quarantine", PR),
-    ("S14", "race-anchor-exhausted", NIGHTLY),
-    ("S14", "race-no-restart", NIGHTLY),
-    ("S14", "race-restart-after-confirm", NIGHTLY),
-    ("S14", "race-restart-before-confirm", NIGHTLY),
-    ("S16", "member-future-header-flood", NIGHTLY),
-    ("S16", "outsider-flood", NIGHTLY),
-    ("S16", "pending-window-flood", NIGHTLY),
-    ("S16", "processed-ids-growth", NIGHTLY),
-    ("S17", "closed-prefixes", NIGHTLY),
-    ("S17", "full-intake", WEEKLY),
-    ("S17", "notice", NIGHTLY),
-    ("S18", "location-resumes-after-the-ack", NIGHTLY),
-    ("S18", "swallowed-ok-founding-welcome", NIGHTLY),
-    ("S18", "swallowed-ok-location-send", NIGHTLY),
-    ("S18", "swallowed-ok-peers-online-converge", NIGHTLY),
-    ("S18", "swallowed-ok-relay-update", NIGHTLY),
-    ("S19", "commit-gap", NIGHTLY),
-    ("S19", "cross-sub-eose", NIGHTLY),
-    ("S19", "duplicate-replay", NIGHTLY),
-    ("S19", "reordered-pages", NIGHTLY),
-    ("S20", "clamped-limit", NIGHTLY),
-    ("S20", "cold-first-connect", NIGHTLY),
-    ("S20", "future-dated-page", NIGHTLY),
-    ("S20", "healthy-drain", NIGHTLY),
-    ("S20", "refused-page", NIGHTLY),
-    ("S20", "same-second-pile-up", NIGHTLY),
-    ("S20", "same-second-pile-up-without-negentropy", NIGHTLY),
-    ("S21", "removal-delivered-commit", NIGHTLY),
-    ("S21", "removal-lag", NIGHTLY),
-    ("S21", "removal-withheld-commit", NIGHTLY),
-    ("S22", "oversized-commit", NIGHTLY),
-    ("S22", "oversized-removal-wedges-the-circle", NIGHTLY),
-    ("S22", "oversized-welcome", NIGHTLY),
-    ("S22", "refusal-is-relay-count-invariant", NIGHTLY),
-    ("S23", "chained-commit-backlog", NIGHTLY),
-    ("S24", "collided-circles-leave-apart", NIGHTLY),
-    ("S25", "dead-and-silent-relays", WEEKLY),
-    ("S26", "identity-planes-under-faults", NIGHTLY),
-    ("S27", "gated-inbox-welcome", WEEKLY),
-    ("S28", "invite-across-an-offline-member", WEEKLY),
-    ("S28", "invite-commit-unacknowledged", WEEKLY),
-    ("S28", "invite-welcome-refused", WEEKLY),
-    ("S29", "large-roster", WEEKLY),
+/// An arm as it was: its scenario, its label, the profiles that ran it, its
+/// floor (faults, epochs, deliveries, canaries) and its recovery.
+type OriginalArm = (
+    &'static str,
+    &'static str,
+    &'static [ProfileName],
+    [u64; 4],
+    &'static str,
+);
+
+/// Every arm this rig offered when its port to the current engine began.
+/// Frozen: an arm leaves this list never, and `arms.tsv` names the decision
+/// behind every row that differs from it.
+const ORIGINAL: [OriginalArm; 72] = [
+    (
+        "S01",
+        "all-relay-outage",
+        NIGHTLY,
+        [2, 0, 2, 2],
+        "reconnect",
+    ),
+    ("S01", "rolling-outage", NIGHTLY, [3, 0, 2, 6], "reconnect"),
+    ("S01", "single-relay-outage", PR, [1, 0, 2, 2], "reconnect"),
+    (
+        "S02",
+        "commit-class-only",
+        NIGHTLY,
+        [1, 1, 2, 3],
+        "undisturbed",
+    ),
+    (
+        "S02",
+        "partitioned-receiver",
+        NIGHTLY,
+        [2, 1, 2, 4],
+        "undisturbed",
+    ),
+    (
+        "S03",
+        "lost-commit-strands",
+        NIGHTLY,
+        [3, 1, 1, 6],
+        "undisturbed",
+    ),
+    (
+        "S03",
+        "lost-commit-unnamed",
+        WEEKLY,
+        [3, 1, 1, 7],
+        "undisturbed",
+    ),
+    (
+        "S04",
+        "offline-across-commits",
+        NIGHTLY,
+        [0, 3, 2, 3],
+        "undisturbed",
+    ),
+    (
+        "S04",
+        "offline-across-removal",
+        NIGHTLY,
+        [0, 1, 2, 3],
+        "undisturbed",
+    ),
+    (
+        "S04",
+        "offline-past-retention",
+        NIGHTLY,
+        [0, 6, 2, 5],
+        "undisturbed",
+    ),
+    ("S04", "offline-quiet", NIGHTLY, [0, 0, 2, 3], "undisturbed"),
+    (
+        "S05",
+        "confirm-err-is-not-a-failure",
+        NIGHTLY,
+        [0, 0, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S05",
+        "kill-receive-auto-commit",
+        WEEKLY,
+        [1, 1, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S05",
+        "kill-send-plane",
+        NIGHTLY,
+        [1, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S05",
+        "kill-sweep-eviction",
+        NIGHTLY,
+        [1, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S05",
+        "negative-gates-silent",
+        NIGHTLY,
+        [1, 1, 1, 5],
+        "undisturbed",
+    ),
+    ("S06", "stuck-row-sweep", PR, [0, 1, 1, 4], "undisturbed"),
+    (
+        "S08",
+        "buried-on-a-relay-without-negentropy",
+        NIGHTLY,
+        [1, 0, 2, 7],
+        "undisturbed",
+    ),
+    (
+        "S08",
+        "buried-past-the-cap",
+        NIGHTLY,
+        [0, 1, 2, 6],
+        "undisturbed",
+    ),
+    (
+        "S08",
+        "unpacked-control",
+        NIGHTLY,
+        [0, 1, 2, 5],
+        "undisturbed",
+    ),
+    (
+        "S09",
+        "member-commit-past-expiration-applied",
+        NIGHTLY,
+        [0, 1, 2, 2],
+        "undisturbed",
+    ),
+    (
+        "S09",
+        "past-expiration-dropped-by-the-relay-pool",
+        NIGHTLY,
+        [2, 0, 2, 3],
+        "undisturbed",
+    ),
+    (
+        "S09",
+        "rewrap-created-at-binding",
+        NIGHTLY,
+        [1, 0, 2, 2],
+        "undisturbed",
+    ),
+    (
+        "S09",
+        "standing-adversary",
+        NIGHTLY,
+        [3, 0, 2, 6],
+        "undisturbed",
+    ),
+    (
+        "S10",
+        "ten-circle-roster",
+        NIGHTLY,
+        [1, 0, 10, 4],
+        "reconnect",
+    ),
+    (
+        "S11",
+        "quiet-circle-resume",
+        PR,
+        [0, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S12",
+        "kp-expired-rejected",
+        NIGHTLY,
+        [0, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S12",
+        "kp-rotation-slot",
+        NIGHTLY,
+        [0, 0, 1, 8],
+        "undisturbed",
+    ),
+    (
+        "S13",
+        "hydration-quarantine",
+        PR,
+        [0, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S14",
+        "race-anchor-exhausted",
+        NIGHTLY,
+        [0, 0, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S14",
+        "race-no-restart",
+        NIGHTLY,
+        [0, 0, 2, 3],
+        "undisturbed",
+    ),
+    (
+        "S14",
+        "race-restart-after-confirm",
+        NIGHTLY,
+        [0, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S14",
+        "race-restart-before-confirm",
+        NIGHTLY,
+        [0, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S16",
+        "member-future-header-flood",
+        NIGHTLY,
+        [1, 1, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S16",
+        "outsider-flood",
+        NIGHTLY,
+        [1, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S16",
+        "pending-window-flood",
+        NIGHTLY,
+        [2, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S16",
+        "processed-ids-growth",
+        NIGHTLY,
+        [0, 7, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S17",
+        "closed-prefixes",
+        NIGHTLY,
+        [11, 0, 1, 11],
+        "throttled",
+    ),
+    ("S17", "full-intake", WEEKLY, [1, 0, 1, 2], "undisturbed"),
+    ("S17", "notice", NIGHTLY, [1, 0, 1, 1], "undisturbed"),
+    (
+        "S18",
+        "location-resumes-after-the-ack",
+        NIGHTLY,
+        [1, 1, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S18",
+        "swallowed-ok-founding-welcome",
+        NIGHTLY,
+        [1, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S18",
+        "swallowed-ok-location-send",
+        NIGHTLY,
+        [1, 0, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S18",
+        "swallowed-ok-peers-online-converge",
+        NIGHTLY,
+        [1, 1, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S18",
+        "swallowed-ok-relay-update",
+        NIGHTLY,
+        [1, 1, 1, 7],
+        "undisturbed",
+    ),
+    ("S19", "commit-gap", NIGHTLY, [0, 1, 1, 5], "undisturbed"),
+    (
+        "S19",
+        "cross-sub-eose",
+        NIGHTLY,
+        [1, 0, 1, 2],
+        "undisturbed",
+    ),
+    (
+        "S19",
+        "duplicate-replay",
+        NIGHTLY,
+        [1, 0, 1, 2],
+        "undisturbed",
+    ),
+    (
+        "S19",
+        "reordered-pages",
+        NIGHTLY,
+        [1, 0, 2, 2],
+        "undisturbed",
+    ),
+    ("S20", "clamped-limit", NIGHTLY, [1, 0, 1, 3], "undisturbed"),
+    (
+        "S20",
+        "cold-first-connect",
+        NIGHTLY,
+        [1, 0, 1, 2],
+        "undisturbed",
+    ),
+    (
+        "S20",
+        "future-dated-page",
+        NIGHTLY,
+        [0, 0, 1, 3],
+        "undisturbed",
+    ),
+    ("S20", "healthy-drain", NIGHTLY, [0, 0, 1, 2], "undisturbed"),
+    ("S20", "refused-page", NIGHTLY, [1, 0, 1, 3], "undisturbed"),
+    (
+        "S20",
+        "same-second-pile-up",
+        NIGHTLY,
+        [0, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S20",
+        "same-second-pile-up-without-negentropy",
+        NIGHTLY,
+        [1, 0, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S21",
+        "removal-delivered-commit",
+        NIGHTLY,
+        [1, 1, 1, 5],
+        "undisturbed",
+    ),
+    ("S21", "removal-lag", NIGHTLY, [1, 1, 2, 3], "undisturbed"),
+    (
+        "S21",
+        "removal-withheld-commit",
+        NIGHTLY,
+        [1, 1, 2, 6],
+        "undisturbed",
+    ),
+    (
+        "S22",
+        "oversized-commit",
+        NIGHTLY,
+        [1, 1, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S22",
+        "oversized-removal-wedges-the-circle",
+        NIGHTLY,
+        [1, 0, 1, 6],
+        "undisturbed",
+    ),
+    (
+        "S22",
+        "oversized-welcome",
+        NIGHTLY,
+        [1, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S22",
+        "refusal-is-relay-count-invariant",
+        NIGHTLY,
+        [2, 1, 1, 2],
+        "undisturbed",
+    ),
+    (
+        "S23",
+        "chained-commit-backlog",
+        NIGHTLY,
+        [0, 2, 2, 5],
+        "undisturbed",
+    ),
+    (
+        "S24",
+        "collided-circles-leave-apart",
+        NIGHTLY,
+        [0, 0, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S25",
+        "dead-and-silent-relays",
+        WEEKLY,
+        [3, 0, 3, 6],
+        "reconnect",
+    ),
+    (
+        "S26",
+        "identity-planes-under-faults",
+        NIGHTLY,
+        [1, 0, 1, 4],
+        "undisturbed",
+    ),
+    (
+        "S27",
+        "gated-inbox-welcome",
+        WEEKLY,
+        [2, 0, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S28",
+        "invite-across-an-offline-member",
+        WEEKLY,
+        [0, 1, 1, 3],
+        "undisturbed",
+    ),
+    (
+        "S28",
+        "invite-commit-unacknowledged",
+        WEEKLY,
+        [1, 1, 1, 5],
+        "undisturbed",
+    ),
+    (
+        "S28",
+        "invite-welcome-refused",
+        WEEKLY,
+        [1, 1, 1, 4],
+        "undisturbed",
+    ),
+    ("S29", "large-roster", WEEKLY, [0, 45, 1, 4], "undisturbed"),
 ];
 
 /// The arms of [`ORIGINAL`] the crate does not run yet. An arm leaves this
@@ -428,7 +798,7 @@ fn every_original_arm_is_registered_or_named_unported_and_keeps_its_profiles() {
     let unported: BTreeSet<(&str, &str)> = UNPORTED.into_iter().collect();
     let original: BTreeSet<(&str, &str)> = ORIGINAL
         .iter()
-        .map(|&(scenario, arm, _)| (scenario, arm))
+        .map(|&(scenario, arm, ..)| (scenario, arm))
         .collect();
     assert!(
         original.len() == ORIGINAL.len() && unported.len() == UNPORTED.len(),
@@ -439,14 +809,16 @@ fn every_original_arm_is_registered_or_named_unported_and_keeps_its_profiles() {
         "an arm the crate runs is still listed as unported"
     );
     assert!(
-        registered
-            .union(&unported)
-            .copied()
-            .collect::<BTreeSet<_>>()
-            == original,
+        unported.is_subset(&original),
+        "an arm listed as unported was never an original one"
+    );
+    assert!(
+        original
+            .iter()
+            .all(|arm| registered.contains(arm) || unported.contains(arm)),
         "an original arm is neither registered nor listed as unported"
     );
-    for (scenario, arm, profiles) in ORIGINAL {
+    for (scenario, arm, profiles, ..) in ORIGINAL {
         for name in ProfileName::ALL {
             let runs = ProfileSpec::embedded(name)
                 .expect("an embedded profile")
@@ -458,6 +830,184 @@ fn every_original_arm_is_registered_or_named_unported_and_keeps_its_profiles() {
             );
         }
     }
+}
+
+/// The arms table: one row per arm the rig has or is to have.
+const TABLE: &str = include_str!("../arms.tsv");
+
+/// The table's columns, in order.
+const COLUMNS: [&str; 10] = [
+    "scenario",
+    "arm",
+    "profiles",
+    "faults_applied",
+    "epochs_crossed",
+    "deliveries_observed",
+    "canaries_caught",
+    "recovery",
+    "status",
+    "reason",
+];
+
+/// A cell the change that ports the arm sets.
+const UNSET: &str = "?";
+
+/// No reason: the row is what the original arm was.
+const NO_REASON: &str = "-";
+
+/// One row of the table, its cells as the file spells them.
+struct Row {
+    key: (&'static str, &'static str),
+    /// Profiles, the four floor terms, recovery.
+    declared: [&'static str; 6],
+    ported: bool,
+    reason: &'static str,
+}
+
+fn table() -> Vec<Row> {
+    let mut lines = TABLE.lines().filter(|line| !line.starts_with('#'));
+    assert!(
+        lines
+            .next()
+            .is_some_and(|header| header.split('\t').eq(COLUMNS)),
+        "the table's first line does not name its columns"
+    );
+    lines
+        .map(|line| {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let [scenario, arm, profiles, faults, epochs, deliveries, canaries, recovery, status, reason] =
+                cells[..]
+            else {
+                panic!("a row has more or fewer cells than the table has columns: {line}");
+            };
+            assert!(
+                cells.iter().all(|cell| !cell.trim().is_empty()),
+                "a row has an empty cell: {line}"
+            );
+            assert!(
+                ["ported", "unported"].contains(&status),
+                "a row has a status of its own: {line}"
+            );
+            Row {
+                key: (scenario, arm),
+                declared: [profiles, faults, epochs, deliveries, canaries, recovery],
+                ported: status == "ported",
+                reason,
+            }
+        })
+        .collect()
+}
+
+/// How the table spells a list of profiles.
+fn spelled(profiles: impl IntoIterator<Item = ProfileName>) -> String {
+    let names: Vec<&str> = profiles.into_iter().map(ProfileName::as_str).collect();
+    names.join(",")
+}
+
+/// How the table spells a recovery.
+const fn recovery_name(recovery: Recovery) -> &'static str {
+    match recovery {
+        Recovery::Undisturbed => "undisturbed",
+        Recovery::Reconnect => "reconnect",
+        Recovery::Throttled => "throttled",
+    }
+}
+
+/// The table and the crate say the same of every arm that runs: its profiles,
+/// its floor and its recovery. An arm in one of them alone is red, so neither a
+/// registered arm with no row nor an `unported` row that runs can stand.
+#[test]
+fn the_registry_is_exactly_the_ported_rows_of_the_table() {
+    let specs =
+        ProfileName::ALL.map(|name| (name, ProfileSpec::embedded(name).expect("a profile")));
+    let registered: BTreeSet<((&str, &str), [String; 6])> = registry()
+        .iter()
+        .flat_map(|scenario| scenario.arms().iter().map(move |arm| (scenario.id(), arm)))
+        .map(|(scenario, arm)| {
+            let runs = specs.iter().filter(|(_, spec)| {
+                spec.arms(scenario)
+                    .is_some_and(|labels| labels.iter().any(|label| label == arm.label))
+            });
+            (
+                (scenario, arm.label),
+                [
+                    spelled(runs.map(|(name, _)| *name)),
+                    arm.floor.faults_applied.to_string(),
+                    arm.floor.epochs_crossed.to_string(),
+                    arm.floor.deliveries_observed.to_string(),
+                    arm.floor.canaries_caught.to_string(),
+                    recovery_name(arm.recovery).to_owned(),
+                ],
+            )
+        })
+        .collect();
+    let ported: BTreeSet<((&str, &str), [String; 6])> = table()
+        .iter()
+        .filter(|row| row.ported)
+        .map(|row| (row.key, row.declared.map(str::to_owned)))
+        .collect();
+    let differ: Vec<_> = registered
+        .symmetric_difference(&ported)
+        .map(|(key, _)| key)
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "the crate and arms.tsv differ on {differ:?}"
+    );
+}
+
+/// The frozen arms stay provable: each has its row, and a row that differs from
+/// what the arm was, or that was added, names the decision behind it. Only an
+/// added row no change has ported yet may leave a cell unset.
+#[test]
+fn every_original_arm_keeps_its_row_and_every_change_to_one_names_its_reason() {
+    let rows = table();
+    let keys: BTreeSet<_> = rows.iter().map(|row| row.key).collect();
+    assert!(keys.len() == rows.len(), "the table names one arm twice");
+
+    let originals: BTreeMap<(&str, &str), [String; 6]> = ORIGINAL
+        .iter()
+        .map(|&(scenario, arm, profiles, floor, recovery)| {
+            let [faults, epochs, deliveries, canaries] = floor.map(|term| term.to_string());
+            (
+                (scenario, arm),
+                [
+                    spelled(profiles.iter().copied()),
+                    faults,
+                    epochs,
+                    deliveries,
+                    canaries,
+                    recovery.to_owned(),
+                ],
+            )
+        })
+        .collect();
+    assert!(
+        originals.keys().all(|key| keys.contains(key)),
+        "an original arm has no row"
+    );
+    for row in &rows {
+        let original = originals.get(&row.key);
+        assert!(
+            original.is_some_and(|was| *was == row.declared) || row.reason != NO_REASON,
+            "{:?} is not what the original arm was, and its row says no reason",
+            row.key
+        );
+        assert!(
+            (original.is_none() && !row.ported) || !row.declared.contains(&UNSET),
+            "{:?} leaves a cell unset",
+            row.key
+        );
+    }
+    let unported: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| !row.ported && originals.contains_key(&row.key))
+        .map(|row| row.key)
+        .collect();
+    assert!(
+        unported == UNPORTED.into_iter().collect(),
+        "the table and the list of unported arms differ"
+    );
 }
 
 #[test]

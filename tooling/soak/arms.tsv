@@ -1,0 +1,109 @@
+# Every arm of the rig: what runs it, the floor it must reach, and whether the
+# crate runs it. Tab-separated; `#` lines are comments, the first other line
+# names the columns, and no cell is empty.
+#
+# profiles  the profiles that run the arm, comma-separated, narrowest first
+# floor     the four terms of `ExpectationFloor`, in its own order
+# recovery  the `Recovery` the arm's bounds are derived from, in lower case
+# status    `ported` (registered, and run by the profiles it names) or
+#           `unported` (not registered, and run by none)
+# reason    `-`, or the decision behind a row that differs from the frozen
+#           ones of tests/budget.rs or was added to them
+#
+# `?` is a cell the change that ports the arm sets: only an `unported` row that
+# was added to the frozen ones may hold one. tests/budget.rs holds every row
+# against the registry; scripts/ci/check_soak_lane_reachable.sh L9 holds the
+# rows against the profiles and the scenario sources.
+scenario	arm	profiles	faults_applied	epochs_crossed	deliveries_observed	canaries_caught	recovery	status	reason
+S01	all-relay-outage	nightly,weekly	2	0	2	2	reconnect	ported	-
+S01	rolling-outage	nightly,weekly	3	0	2	6	reconnect	ported	-
+S01	single-relay-outage	pr,nightly,weekly	1	0	2	2	reconnect	ported	-
+S02	commit-class-only	nightly,weekly	1	1	2	3	undisturbed	unported	-
+S02	partitioned-receiver	nightly,weekly	2	1	2	4	undisturbed	unported	-
+S03	lost-commit-strands	nightly,weekly	3	1	1	6	undisturbed	unported	-
+S03	lost-commit-unnamed	weekly	3	1	1	7	undisturbed	unported	-
+S04	offline-across-commits	nightly,weekly	0	3	2	3	undisturbed	unported	-
+S04	offline-across-removal	nightly,weekly	0	1	2	3	undisturbed	unported	-
+S04	offline-past-retention	nightly,weekly	0	6	2	5	undisturbed	unported	-
+S04	offline-quiet	nightly,weekly	0	0	2	3	undisturbed	unported	-
+S05	confirm-err-is-not-a-failure	nightly,weekly	0	0	1	5	undisturbed	unported	-
+S05	kill-receive-auto-commit	weekly	1	1	1	4	undisturbed	unported	-
+S05	kill-send-plane	nightly,weekly	1	0	1	4	undisturbed	unported	-
+S05	kill-sweep-eviction	nightly,weekly	1	0	1	3	undisturbed	unported	-
+S05	kill-sweep-eviction-permitted	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S05	negative-gates-silent	nightly,weekly	1	1	1	5	undisturbed	unported	-
+S06	stuck-row-sweep	pr,nightly,weekly	0	1	1	4	undisturbed	ported	-
+S08	buried-on-a-relay-without-negentropy	nightly,weekly	1	0	2	7	undisturbed	unported	-
+S08	buried-past-the-cap	nightly,weekly	0	1	2	6	undisturbed	unported	-
+S08	unpacked-control	nightly,weekly	0	1	2	5	undisturbed	unported	-
+S09	member-commit-past-expiration-applied	nightly,weekly	0	1	2	2	undisturbed	unported	-
+S09	past-expiration-dropped-by-the-relay-pool	nightly,weekly	2	0	2	3	undisturbed	unported	-
+S09	rewrap-created-at-binding	nightly,weekly	1	0	2	2	undisturbed	unported	-
+S09	standing-adversary	nightly,weekly	3	0	2	6	undisturbed	unported	-
+S10	ten-circle-roster	nightly,weekly	1	0	10	4	reconnect	unported	-
+S11	quiet-circle-resume	pr,nightly,weekly	0	0	1	4	undisturbed	ported	-
+S12	kp-expired-rejected	nightly,weekly	0	0	1	3	undisturbed	unported	-
+S12	kp-replacement-across-a-kill	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S12	kp-rotation-slot	nightly,weekly	0	0	1	8	undisturbed	unported	-
+S13	hydration-quarantine	pr,nightly,weekly	0	0	1	3	undisturbed	ported	-
+S14	race-anchor-exhausted	nightly,weekly	0	0	1	5	undisturbed	unported	-
+S14	race-no-restart	nightly,weekly	0	0	2	3	undisturbed	unported	-
+S14	race-restart-after-confirm	nightly,weekly	0	0	1	4	undisturbed	unported	-
+S14	race-restart-before-confirm	nightly,weekly	0	0	1	4	undisturbed	unported	-
+S16	member-future-header-flood	nightly,weekly	1	1	1	4	undisturbed	unported	-
+S16	outsider-flood	nightly,weekly	1	0	1	4	undisturbed	unported	-
+S16	pending-window-flood	nightly,weekly	2	0	1	4	undisturbed	unported	-
+S16	processed-ids-growth	nightly,weekly	0	7	1	4	undisturbed	unported	-
+S17	closed-prefixes	nightly,weekly	11	0	1	11	throttled	unported	-
+S17	full-intake	weekly	1	0	1	2	undisturbed	unported	-
+S17	notice	nightly,weekly	1	0	1	1	undisturbed	unported	-
+S18	location-resumes-after-the-ack	nightly,weekly	1	1	1	3	undisturbed	unported	-
+S18	swallowed-ok-founding-welcome	nightly,weekly	1	0	1	3	undisturbed	unported	-
+S18	swallowed-ok-location-send	nightly,weekly	1	0	1	5	undisturbed	unported	-
+S18	swallowed-ok-past-a-day	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S18	swallowed-ok-peers-online-converge	nightly,weekly	1	1	1	5	undisturbed	unported	-
+S18	swallowed-ok-relay-update	nightly,weekly	1	1	1	7	undisturbed	unported	-
+S18	welcome-life-ends-taken-once	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S18	welcome-life-ends-untaken	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S19	commit-gap	nightly,weekly	0	1	1	5	undisturbed	unported	-
+S19	cross-sub-eose	nightly,weekly	1	0	1	2	undisturbed	unported	-
+S19	duplicate-replay	nightly,weekly	1	0	1	2	undisturbed	unported	-
+S19	reordered-pages	nightly,weekly	1	0	2	2	undisturbed	unported	-
+S20	clamped-limit	nightly,weekly	1	0	1	3	undisturbed	unported	-
+S20	cold-first-connect	nightly,weekly	1	0	1	2	undisturbed	unported	-
+S20	future-dated-page	nightly,weekly	0	0	1	3	undisturbed	unported	-
+S20	healthy-drain	nightly,weekly	0	0	1	2	undisturbed	unported	-
+S20	mixed-negentropy	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S20	refused-page	nightly,weekly	1	0	1	3	undisturbed	unported	-
+S20	same-second-pile-up	nightly,weekly	0	0	1	3	undisturbed	unported	-
+S20	same-second-pile-up-without-negentropy	nightly,weekly	1	0	1	5	undisturbed	unported	-
+S21	removal-delivered-commit	nightly,weekly	1	1	1	5	undisturbed	unported	-
+S21	removal-lag	nightly,weekly	1	1	2	3	undisturbed	unported	-
+S21	removal-withheld-commit	nightly,weekly	1	1	2	6	undisturbed	unported	-
+S22	oversized-commit	nightly,weekly	1	1	1	4	undisturbed	unported	-
+S22	oversized-removal-wedges-the-circle	nightly,weekly	1	0	1	6	undisturbed	unported	-
+S22	oversized-welcome	nightly,weekly	1	0	1	3	undisturbed	unported	-
+S22	refusal-is-relay-count-invariant	nightly,weekly	2	1	1	2	undisturbed	unported	-
+S22	refused-user-removal-stays-pending	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S23	chained-commit-backlog	nightly,weekly	0	2	2	5	undisturbed	unported	-
+S24	collided-circles-leave-apart	nightly,weekly	0	0	1	3	undisturbed	unported	-
+S25	dead-and-silent-relays	weekly	3	0	3	6	reconnect	unported	-
+S26	identity-planes-under-faults	nightly,weekly	1	0	1	4	undisturbed	unported	-
+S27	gated-inbox-welcome	weekly	2	0	1	5	undisturbed	unported	-
+S28	invite-across-an-offline-member	weekly	0	1	1	3	undisturbed	unported	-
+S28	invite-commit-unacknowledged	weekly	1	1	1	5	undisturbed	unported	-
+S28	invite-welcome-refused	weekly	1	1	1	4	undisturbed	unported	-
+S29	large-roster	weekly	0	45	1	4	undisturbed	unported	-
+S30	leave-across-a-kill	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S30	owed-welcome-across-a-kill	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S30	pending-commit-across-a-kill	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S30	undo-waits-for-its-bound-and-a-refusal	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S31	network-change-closes-the-send-pool	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S31	pause-closes-the-send-pool	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S31	redial-closes-the-send-pool	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S31	stop-closes-the-send-pool	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S32	self-updates-keep-their-gap	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S33	parked-input-read-at-the-next-open	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S34	sends-ended-after-the-hold	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S34	sends-ended-before-the-hold	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
+S34	sends-ended-during-the-hold	nightly,weekly	?	?	?	?	?	unported	added during the port; the change that ports the arm sets its floor and recovery
