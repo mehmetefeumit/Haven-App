@@ -18,13 +18,17 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 
-/// A loopback `ws://` URL that refuses every connection, and a different one
-/// at each call.
+/// A loopback `ws://` URL no connection succeeds on, and a different one at
+/// each call.
 ///
 /// The port is bound, never listened on, and held for the life of the process.
 /// One bound and released again is anybody's: the next bind of port 0 can be
 /// given it back, so two such URLs can be one relay, and a relay started later
 /// can answer on it.
+///
+/// The refusal is instant on Linux, where CI runs every suite. macOS drops a
+/// connection to a port that is bound but not listened on, so there a dial ends
+/// at its own timeout.
 ///
 /// # Panics
 ///
@@ -481,10 +485,12 @@ mod tests {
     fn an_unreachable_url_refuses_and_nothing_else_can_take_its_port() {
         let url = unreachable_url();
         let addr = url.strip_prefix("ws://").expect("a ws url");
-        assert_eq!(
-            TcpStream::connect(addr).expect_err("refused").kind(),
-            ErrorKind::ConnectionRefused,
-        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                TcpStream::connect(addr).expect_err("refused").kind(),
+                ErrorKind::ConnectionRefused,
+            );
+        }
         assert_eq!(
             TcpListener::bind(addr)
                 .expect_err("the port is still held")
