@@ -1489,12 +1489,18 @@ fn od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends() 
             )
             .expect("seal_location_driven")
         )
-        .contains(
+        .ends_with(
             ".receive(BackgroundSends{permitted:mode==DriveMode::Full,window:None,\
-             epoch:sends_epoch,})"
+             epoch:sends_epoch,}).await.map_err(|_|CircleError::EngineHeld)?;\
+             self.follow_routing_in(&*rx,group)?;\
+             letsealed=self.publishing().seal_location(&mutrx,group,payload,sends_epoch).await;\
+             drop(rx);sealed}"
         ),
         "a location's hold is taken outside its caller's token",
     );
+    assert_the_bridge_hands_on_its_callers_permission(&bridge);
+    assert_the_lists_and_a_bursts_maintenance_keep_to_the_permission(&bridge);
+    assert_a_token_cuts_the_hold_it_was_given();
 
     let processor = production("haven-core/src/relay/live_sync/processor.rs");
     assert!(
@@ -2599,13 +2605,14 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
             "front.departures+=1",
             "front.token=",
             "self.front()",
+            "self.front.lock()",
             "self.lifecycle.prove_foreground()",
             "self.lifecycle.end_foreground()",
             "self.change(",
         ]
         .map(|written| squashed.matches(written).count()
             + squash(&lifecycle).matches(written).count()),
-        [1, 3, 6, 1, 1, 2],
+        [1, 3, 6, 1, 1, 1, 2],
         "what the session is held to outside the foreground is written somewhere new",
     );
     // The writers, and the drive, are the SESSION's: each can put a processor
@@ -3155,6 +3162,210 @@ fn assert_the_drive_task_and_its_timer() {
         ) && drive.contains("letcopy_ms=copy_wait_ms.map(|wait|wait.max(COPY_TIMER_FLOOR_MS));")
             && processor.matches("drive_due_at_ms:").count() == 2,
         "the drive timer arms in a session only started or in a pause, or below its floor",
+    );
+}
+
+/// The bridge makes no background permission and raises none: every entry
+/// hands on the one its caller gave, from its first statement.
+fn assert_the_bridge_hands_on_its_callers_permission(bridge: &str) {
+    assert_eq!(
+        callers("BackgroundSendsFfi {"),
+        // Its declaration and its `Debug`: the bridge makes none.
+        [
+            "haven/rust_builder/src/api.rs",
+            "haven/rust_builder/src/api.rs"
+        ],
+        "the bridge makes a background permission of its own",
+    );
+    for (signature, body) in [
+        (
+            "pub async fn run_catchup_all_circles(",
+            "{letoutcome=haven_core::relay::catchup::run_catchup_in_background(&circle.inner,\
+             &self.inner,max_duration_secs,sends.into(),).await;\
+             Ok(CatchupResultFfi::from(outcome))}",
+        ),
+        (
+            "pub async fn resume_leave_driven(",
+            "{letgroup=GroupId::from_slice(&mls_group_id);\
+             lethold=drive_hold(foreground,background);\
+             letcarried=circle.inner.resume_leave_driven(&group,drive_now_ms(),hold);\
+             letintent_stands=||leave_intent_stands(circle,&group);\
+             letmutoutcome=LeaveOutcomeFfi::answer_standing(carried.await,intent_stands)?;\
+             outcome.change_newly_accepted=newly_accepted(circle,outcome.clock_rejected);\
+             Ok(outcome)}",
+        ),
+        (
+            "pub async fn seal_location_driven(",
+            "{letgroup=GroupId::from_slice(&mls_group_id);\
+             letsealed=circle.inner.seal_location_driven(&group,&location.inner,\
+             drive_mode(foreground),sends_epoch,);\
+             letmutoutcome=SealOutcomeFfi::answer(sealed.await)?;\
+             outcome.change_newly_accepted=newly_accepted(circle,outcome.clock_rejected);\
+             Ok(outcome)}",
+        ),
+        (
+            "pub async fn ingest_driven(",
+            "{letevent=serde_json::from_str(&event_json).ok()\
+             .and_then(haven_core::relay::VerifiedEvent::verify)\
+             .ok_or_else(||\"Invalidevent\".to_string())?;\
+             letgate=sends_token(foreground,background)\
+             .map_or(HoldGate::Mode(DriveMode::Full),|epoch|{\
+             BackgroundSends::receive_only(epoch).into()});\
+             letingested=circle.inner.ingest_polled(gate,&event);\
+             letmutoutcome=IngestOutcomeFfi::answer(ingested.await)?;\
+             outcome.change_newly_accepted=newly_accepted(circle,outcome.clock_rejected);\
+             Ok(outcome)}",
+        ),
+        (
+            "pub async fn run_refused_refetch(",
+            "{usehaven_core::relay::catchup;let(circle,relays)=(&circle.inner,&self.inner);\
+             letoutcome=matchsends_token(foreground,background){\
+             None=>catchup::run_refused_refetch(circle,relays,max_duration_secs).await,\
+             Some(epoch)=>{catchup::run_refused_refetch_in_background(\
+             circle,relays,max_duration_secs,epoch).await}};\
+             Ok(CatchupResultFfi::from(outcome))}",
+        ),
+        // A burst's opening and its maintenance are given the word of the
+        // caller that read the permission, and nothing else.
+        (
+            "pub async fn run_burst_maintenance(",
+            "{ifletSome(core)=live_session_core()?{\
+             core.run_burst_maintenance(sends_permitted,sends_epoch).await;}Ok(())}",
+        ),
+        (
+            "pub async fn open_background_burst_within(",
+            "{letSome(core)=live_session_core()?else{returnOk(BurstOpenFfi::NoSession);};\
+             BurstOpenFfi::answer(core.open_background_burst_within(\
+             budget_ms,sends_permitted,sends_epoch).await,)}",
+        ),
+    ] {
+        assert_eq!(
+            squash(fn_body(bridge, signature).expect("a bridge entry")),
+            body,
+            "`{signature}` hands on something other than its caller's word",
+        );
+    }
+    // A permission is never raised in place either.
+    for (name, source) in shipped_sources() {
+        assert!(
+            !squash(source)
+                .replace(".permitted==", "")
+                .contains(".permitted="),
+            "{name} writes a background permission",
+        );
+    }
+}
+
+/// The account's own lists, away from the foreground, are published only
+/// while the caller's permission stands, with room left for one whole send
+/// (the one widening is the inbox read the user asked for in front), and a
+/// burst's maintenance runs only on its caller's word.
+fn assert_the_lists_and_a_bursts_maintenance_keep_to_the_permission(bridge: &str) {
+    let lists =
+        squash(fn_body(bridge, "pub async fn maintain_relay_list(").expect("maintain_relay_list"));
+    assert!(
+        lists.starts_with(
+            "{letasked=std::time::Instant::now();lethold=drive_hold(foreground,background);\
+             letmay_send=move||matchhold{DriveHold::Foreground=>true,\
+             DriveHold::Background(sends)=>{sends.permitted\
+             &&sends.epoch==sends_latch().epoch()\
+             &&sends.window.is_none_or(|window|{\
+             window.saturating_sub(asked.elapsed())>=FIRST_SEND_ROOM})}};"
+        ),
+        "the account's lists are published on something other than their caller's permission",
+    );
+    let pass = squash(fn_body(bridge, "async fn relay_list_pass(").expect("relay_list_pass"));
+    assert_eq!(
+        (
+            pass.matches("letmay_send=&||read_inbox||may_send();")
+                .count(),
+            pass.matches("may_send").count(),
+        ),
+        (1, 4),
+        "a relay-list pass widens what it may send",
+    );
+    let category = squash(
+        fn_body(bridge, "async fn maintain_relay_list_category(")
+            .expect("maintain_relay_list_category"),
+    );
+    assert!(
+        category.contains(
+            "RelayListSnapshot,};if!may_send(){returnRelayListCategoryOutcome::no_publish(\
+             RelayListAction::AwaitingForeground);}letown_pk="
+        ) && category.matches("if!may_send(){").count() == 2,
+        "a relay list is read or published before its pass is asked whether it may send",
+    );
+    // The latch is read where a permission is made or ended, never by an
+    // entry that was handed its caller's token.
+    assert_callers(
+        "sends_latch(",
+        &[
+            "haven/rust_builder/src/api.rs: new",
+            "haven/rust_builder/src/api.rs: background_sends_epoch",
+            "haven/rust_builder/src/api.rs: end_background_sends",
+            "haven/rust_builder/src/api.rs: maintain_relay_list",
+            "haven/rust_builder/src/api.rs: start_session",
+        ],
+        "the bridge reads the latch where it was handed its caller's token",
+    );
+    // The session's own: maintenance runs only on that word.
+    let session = production("haven-core/src/relay/live_sync/session.rs");
+    assert_body(
+        &session,
+        "pub async fn run_burst_maintenance(",
+        "{ if sends_permitted {
+            let _ran = self.processor.burst_maintenance(true, sends_epoch).await; } }",
+        "a burst's maintenance runs for a caller that was not permitted to send",
+    );
+    assert_callers(
+        ".burst_maintenance(",
+        &["relay/live_sync/session.rs: run_burst_maintenance"],
+        "a burst's maintenance is reached beside the entry that asks its caller's word",
+    );
+}
+
+/// What makes a token cut a hold: the transport's own reading of the latch,
+/// the three values a background hold stores, and the host's one match.
+fn assert_a_token_cuts_the_hold_it_was_given() {
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    for (signature, body) in [
+        (
+            "pub fn cut_short(",
+            "{ self.state() == BACKGROUND && locked(&self.background)
+                .is_none_or(|window| window.epoch != self.latch.epoch()) }",
+        ),
+        (
+            "pub fn ended_since(",
+            "{ self.latch.epoch() != sends_epoch }",
+        ),
+        (
+            "pub fn set_background(",
+            "{ *locked(&self.background) = Some(Window { permitted: sends.permitted,
+                epoch: sends.epoch, ends_at: sends.window.map(|window|
+                self.uptime.elapsed().saturating_add(window)), });
+                self.begin(BACKGROUND); }",
+        ),
+    ] {
+        assert_body(
+            &transport,
+            signature,
+            body,
+            "a hold outlives the token it was given",
+        );
+    }
+    assert!(
+        squash(
+            fn_body(
+                &production("haven-core/src/nostr/mls/host.rs"),
+                "fn hold<'a>("
+            )
+            .expect("the host's hold")
+        )
+        .contains(
+            "matchgate{HoldGate::Mode(mode)=>self.gate.set(mode),\
+             HoldGate::Background(sends)=>self.gate.set_background(sends),}"
+        ),
+        "a hold is given something other than the gate it was asked with",
     );
 }
 
@@ -3713,7 +3924,8 @@ fn the_drivers_public_surface_is_pinned() {
 /// where it is chosen, the bridge chooses it from its caller's one flag, and
 /// nothing hands a mode on under another name — no `Default`, no new source of
 /// one — but the hold's own gate (`HoldGate`), which carries a named mode or a
-/// background caller's token and is made only where this gate lists.
+/// background caller's token, and whose two sources, and every place that
+/// spells one, are listed here.
 #[allow(clippy::too_many_lines)]
 fn every_driver_is_given_its_mode_by_name() {
     assert_callers(
