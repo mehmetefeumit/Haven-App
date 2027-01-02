@@ -58,8 +58,8 @@ use helpers::removals::{held, store};
 use helpers::signals::within;
 use helpers::stranded::{co_admin, mls_db, split, state_of};
 use helpers::{
-    assert_no_needles, capture_haven_log, create_key_package_event, haven_core_lines, joins,
-    setup_circle_of, CircleFixture, CircleMember, ClosedMember, LogLine,
+    assert_no_needles, capture_haven_log, create_key_package_event, found_circle, haven_core_lines,
+    joins, setup_circle_of, CircleFixture, CircleMember, ClosedMember, LogLine,
 };
 use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind};
 use storage_sqlite::SqliteAccountStorage;
@@ -2836,71 +2836,159 @@ async fn invitable_at(member: &CircleMember, inbox: &ScriptedRelay) -> MemberKey
     }
 }
 
-/// An invite of `joiner` recorded on the admin's device and never sent: the
+/// A circle with an invite recorded on its admin's device and never sent: the
 /// circle's relay could not be reached when it was made.
-async fn an_invite_recorded_and_unsent(
-    fx: &CircleFixture,
-    relay: &Relay,
-    joiner: &CircleMember,
-    inbox: &ScriptedRelay,
-) {
-    relay.answers(Answer::Unreachable);
-    let invited = fx
-        .admin()
-        .circle
-        .add_members_driven(&fx.group, &[invitable_at(joiner, inbox).await])
-        .await
-        .expect("the invite is accepted");
-    assert!(
-        invited.status == EvolutionStatus::Unresolved
-            && relay.taken().is_empty()
-            && gift_wraps(inbox).is_empty(),
-        "premise: recorded, and no relay was sent any of it",
-    );
+struct InviteUnsent {
+    group: GroupId,
+    relay: Relay,
+    joiner: CircleMember,
+    inbox: ScriptedRelay,
+    record: OutboundFanout,
 }
 
-/// The foreground ends while a drive has its call out. That call is let end,
-/// and the acknowledgement it brings is kept: the next foreground stands on
-/// it without calling the relay again, the invited member is on the roster,
-/// and their Welcome reaches them once — also when the foreground has come
-/// back before the answer. Until it has, no hold begun after it ended sends
-/// anything: not a drive of the session, nor a background hold that was not
-/// permitted to send.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_out_when_the_foreground_ends_is_let_end_and_no_later_hold_sends_until_it_is_back() {
-    for returns in [false, true] {
+impl InviteUnsent {
+    /// Made by `admin`, in a circle of its own with a relay of its own.
+    async fn of(admin: &CircleMember) -> Self {
+        LazyLock::force(&DISCOVERY);
         let relay = Relay::start(Answer::Accepted).await;
-        let fx = circle_on(2, &[&relay]).await;
-        let (admin, joiner, inbox) = (fx.admin(), CircleMember::new(), ScriptedRelay::start());
-        an_invite_recorded_and_unsent(&fx, &relay, &joiner, &inbox).await;
-        // No Welcome is delivered while away, so one stays owed throughout.
-        inbox.on_publish(|_| Verdict::HangUp);
-        let plane = Plane::in_front(admin);
-        let mut held = Unanswered::on(&relay, || Verdict::Keep);
+        let (joiner, inbox) = (CircleMember::new(), ScriptedRelay::start());
+        let group = found_circle(admin, &[&CircleMember::new()], &[&relay.way]).await;
+        relay.answers(Answer::Unreachable);
+        let invited = admin
+            .circle
+            .add_members_driven(&group, &[invitable_at(&joiner, &inbox).await])
+            .await
+            .expect("the invite is accepted");
+        let [record] = <[OutboundFanout; 1]>::try_from(records_of(admin, &group).await)
+            .unwrap_or_else(|_| panic!("premise: one record"));
+        assert!(
+            invited.status == EvolutionStatus::Unresolved
+                && relay.taken().is_empty()
+                && inbox.offers() == 0,
+            "premise: recorded, and no relay was sent any of it",
+        );
+        Self {
+            group,
+            relay,
+            joiner,
+            inbox,
+            record,
+        }
+    }
+
+    /// Whether neither its relay, since it was last asked, nor its inbox was
+    /// sent anything of it.
+    fn is_unsent(&self) -> bool {
+        self.relay.changes().is_empty() && self.inbox.offers() == 0
+    }
+
+    /// Its change is made, and the one it invited joins on the one Welcome
+    /// their inbox took, and reads the circle.
+    async fn is_finished(&self, admin: &CircleMember) {
+        assert!(
+            nothing_is_left(admin, &self.group).await,
+            "a change was not finished",
+        );
+        let [welcome] = <[Event; 1]>::try_from(gift_wraps(&self.inbox))
+            .unwrap_or_else(|_| panic!("an invitee was not delivered their Welcome, once"));
+        joins(&self.joiner, &welcome).await;
+        let after = sealed_by(admin, &self.group, LATITUDE).await;
+        assert!(
+            reads(&self.joiner, &after).await,
+            "the member who joined does not read the circle",
+        );
+    }
+}
+
+/// What the foreground does while a pass has its call out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    Stays,
+    Ends,
+    /// It ends, and is back before the relay answers.
+    Returns,
+}
+
+/// The foreground ends while a full hold has a circle's commit on its way,
+/// with another circle's change recorded, due and never sent. The call is let
+/// end: the acknowledgement it brings is kept, and it makes its own first
+/// send, the Welcome of the change it confirmed, once and only then. The pass
+/// begins no other circle, which it does where the foreground stays. Until
+/// the foreground is back no later hold sends anything: not a drive of the
+/// session, nor a background hold that was not permitted to send. The next
+/// foreground drive sends what was left, and everyone invited joins on one
+/// Welcome.
+///
+/// The two circles are alike, so nothing here depends on which the pass takes
+/// first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_the_foreground_ends_under_sends_its_own_calls_welcome_and_begins_no_other_circle() {
+    for front in [Front::Stays, Front::Ends, Front::Returns] {
+        let admin = CircleMember::new();
+        let invites = [
+            InviteUnsent::of(&admin).await,
+            InviteUnsent::of(&admin).await,
+        ];
+        if front == Front::Ends {
+            // Sent, and not acknowledged, so that one stays owed while away.
+            for invite in &invites {
+                invite.inbox.on_publish(|_| Verdict::HangUp);
+            }
+        }
+        let plane = Plane::in_front(&admin);
+        let mut calls = invites
+            .each_ref()
+            .map(|invite| Unanswered::on(&invite.relay, || Verdict::Keep));
         admin.clocks.advance(Duration::from_millis(MINUTE_MS));
         let mut pass = Box::pin(plane.drives());
-        let commit = held.reached_by(&mut pass).await;
+        let [one, two] = &mut calls;
+        let (first, commit) = tokio::select! {
+            biased;
+            () = &mut pass => panic!("the drive finished while its call was unanswered"),
+            sent = one.arrivals.recv() => (0, sent),
+            sent = two.arrivals.recv() => (1, sent),
+        };
+        let commit = commit.expect("the relay runs");
+        let (begun, other) = (&invites[first], &invites[1 - first]);
         assert!(
-            inbox.offers() == 0,
-            "a Welcome was sent before its commit was acknowledged",
-        );
-        // The pause flips the lifecycle; then the relay answers — in the
-        // second run, after the foreground has come back.
-        plane.processor.for_test().leave_foreground();
-        if returns {
-            plane.enters(Lifecycle::Foreground);
-        }
-        held.answers();
-        pass.await;
-        assert!(
-            relay.changes() == [commit] && roster(admin, &fx.group).contains(&joiner.pubkey_hex()),
-            "an acknowledgement that came after the foreground had ended was lost \
-             (returns={returns})",
+            begun.inbox.offers() == 0 && other.is_unsent(),
+            "{front:?}: something was sent beside a commit no relay had acknowledged",
         );
 
-        if !returns {
-            let offered = inbox.offers();
-            plane.drives_after(admin, HOUR_MS).await;
+        if front != Front::Stays {
+            plane.processor.for_test().leave_foreground();
+        }
+        if front == Front::Returns {
+            plane.enters(Lifecycle::Foreground);
+        }
+        for call in &calls {
+            call.answers();
+        }
+        pass.await;
+        assert!(
+            begun.relay.changes() == [commit]
+                && roster(&admin, &begun.group).contains(&begun.joiner.pubkey_hex()),
+            "{front:?}: the acknowledgement of the call under way was lost",
+        );
+        assert!(
+            begun.inbox.offers() == 1,
+            "{front:?}: the call under way did not send the Welcome it released, once",
+        );
+        if front == Front::Stays {
+            assert!(
+                other.relay.changes().len() == 1 && other.inbox.offers() == 1,
+                "control: a pass whose foreground stays sends the other circle's too",
+            );
+        } else {
+            assert!(
+                other.is_unsent()
+                    && records_of(&admin, &other.group).await == [other.record.clone()],
+                "{front:?}: a pass began another circle after its foreground had ended",
+            );
+        }
+
+        if front == Front::Ends {
+            plane.drives_after(&admin, HOUR_MS).await;
             admin.clocks.advance(Duration::from_millis(HOUR_MS));
             let driven = admin
                 .circle
@@ -2908,27 +2996,24 @@ async fn a_call_out_when_the_foreground_ends_is_let_end_and_no_later_hold_sends_
                 .await;
             assert!(driven.is_ok(), "premise: the background hold was had");
             assert!(
-                inbox.offers() == offered && relay.changes().is_empty(),
+                other.is_unsent() && begun.relay.changes().is_empty() && begun.inbox.offers() == 1,
                 "a hold begun after the foreground ended sent something",
             );
         }
 
-        inbox.on_publish(|_| Verdict::Keep);
+        for invite in &invites {
+            invite.inbox.on_publish(|_| Verdict::Keep);
+        }
         plane.enters(Lifecycle::Foreground);
-        plane.drives_after(admin, HOUR_MS).await;
+        plane.drives_after(&admin, HOUR_MS).await;
         assert!(
-            relay.changes().is_empty() && nothing_is_left(admin, &fx.group).await,
-            "the next foreground called a relay again for what it had acknowledged \
-             (returns={returns})",
+            begun.relay.changes().is_empty()
+                && other.relay.changes().len() == usize::from(front != Front::Stays),
+            "{front:?}: the next foreground did not send just what was left",
         );
-        let [welcome] = <[Event; 1]>::try_from(gift_wraps(&inbox))
-            .unwrap_or_else(|_| panic!("the invitee was not sent their Welcome, once"));
-        joins(&joiner, &welcome).await;
-        let after = sealed_by(admin, &fx.group, LATITUDE).await;
-        assert!(
-            reads(&joiner, &after).await,
-            "the member who joined does not read the circle",
-        );
+        for invite in &invites {
+            invite.is_finished(&admin).await;
+        }
     }
 }
 
