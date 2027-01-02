@@ -4266,7 +4266,7 @@ threat model is honest:
   runtime records every commit before its transport is called, so a later hold
   sends it again, byte for byte, and never rolls it back while a relay may hold
   it. A background hold makes one only where its caller was permitted to send:
-  until then, or the first foreground drive, the eviction stays due
+  until then, or the first foreground drive, the eviction stays owed
   (residual 4 below).
 
 - **Incremental subscribe/unsubscribe REQ shape (live-sync engine).** When the
@@ -4505,10 +4505,27 @@ Twelve residuals, none of them optional:
    the runtime before a relay is asked, so a process ended between the send and
    its `OK` leaves a record that a later hold sends again, byte for byte, and
    that is never undone while a relay may hold it. A hold that may not send
-   makes no commit: the eviction of a member who left comes due and stays due,
-   nothing staged, until a hold that may — unless another member's eviction is
+   makes no commit: the eviction of a member who left stays owed, nothing of it
+   sent, until a hold that may — unless another member's eviction is
    applied first (`od4c_removal_deferral_e2e`,
    `live_plane_drive_e2e::a_started_session_and_a_burst_make_nothing_of_a_departure`).
+   An advance in a hold that may not send declines an eviction that is due, and
+   MDK then puts it off by its own delay again, 250 to 2000 ms (tracker
+   T-RECEIVE-ONLY-ADVANCE). So a wake's sweep that may send waits once, holding
+   nothing, between its receiving and its closing hold, for the longest such
+   delay a circle it could make the eviction for still has, at most 2 s, so
+   that the closing hold finds it due. It does not wait when it was not permitted to
+   send or its token has ended, nor when the wait would leave its window less
+   than a first send needs (`relay::catchup::wait_out_departures`;
+   `background_eviction_e2e::a_wake_that_may_send_makes_the_removal_that_was_due_when_it_began`).
+   The room is measured before the wait, so a wake whose window had exactly
+   that much left can end its wait with less, and its closing hold then makes
+   nothing new until a later wake. The same sweep run with leave to send for
+   another reason, in front before a repair or as a burst's receive in a build
+   without the live engine, waits the same way. A burst's own drives and the
+   foreground service's tick make no such wait: each makes what is due when its
+   sending drive runs; what comes due later in that burst or tick is made by
+   the next hold that may send.
 
    **What it detects.** A circle MDK halted is read as such on every circle
    read and after every restart, from MDK's persisted `unrecoverable` flag
@@ -4539,6 +4556,10 @@ Twelve residuals, none of them optional:
    **What remains.** (a) While an eviction stands due after a hold that may not
    send, that circle's sends are deferred, and its card says so. On a device
    whose owner rarely opens Haven that is a real gap in the circle's sharing.
+   Each such hold that advances the circle puts a due eviction off by at most
+   MDK's delay, 2 s, and the wait of the next sweep that may send absorbs it
+   where its window has the room
+   (`background_eviction_e2e::the_wake_after_one_that_may_not_send_makes_the_removal_it_put_off`).
    (b) A commit staged by a process that was killed before the runtime's record
    was written is told at the next open; a removal killed there holds its
    circle until it is asked again (tracker T-KILL-WINDOW).
