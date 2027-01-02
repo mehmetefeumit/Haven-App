@@ -477,7 +477,7 @@ void main() {
     });
 
     test(
-      'a start into a burst whose word is unread may send nothing',
+      'a start into a burst whose word is unread is not permitted to send',
       () async {
         away();
         await build().startIntoBurst(

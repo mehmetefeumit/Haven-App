@@ -22,7 +22,7 @@ bool neverInFront() => false;
 Future<BackgroundSendsFfi?> unreadBackgroundSends() async => null;
 
 /// What a sweep of [window] may send when nothing says it may send anything:
-/// it receives, and sends nothing.
+/// it receives and begins no send. A change sent before may be sent again.
 BackgroundSendsFfi receiveOnlySends(Duration window) => BackgroundSendsFfi(
   epoch: BigInt.zero,
   permitted: false,

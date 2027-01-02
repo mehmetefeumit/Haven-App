@@ -6419,7 +6419,7 @@
         },
         {
           "file": "haven/test/services/bridge_word_test.dart",
-          "name": "a start into a burst whose word is unread may send nothing"
+          "name": "a start into a burst whose word is unread is not permitted to send"
         },
         {
           "file": "haven/test/lints/background_sends_permission_test.dart",
