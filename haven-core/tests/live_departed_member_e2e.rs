@@ -10,115 +10,89 @@ mod helpers;
 
 use std::sync::Arc;
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
-use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::LocationMessageResult;
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveSyncEvent};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::prelude::{Event, Keys};
-use tempfile::TempDir;
+use haven_core::relay::scripted_relay::ScriptedRelay;
+use helpers::drive::{has_fix, is_at, ngid, roster, sealed_by, stored_fix};
+use helpers::{setup_circle, CircleMember};
+use nostr::prelude::Event;
 
-fn senders(rx: &mut tokio::sync::broadcast::Receiver<LiveSyncEvent>) -> Vec<String> {
-    let mut out = Vec::new();
+const MEMBER_FIX: f64 = 52.37;
+const IN_FLIGHT: f64 = 52.38;
+const REMAINING: f64 = 48.85;
+
+/// Whether `rx` has carried a fix `sender` sealed at `latitude`.
+fn routed(
+    rx: &mut tokio::sync::broadcast::Receiver<LiveSyncEvent>,
+    sender: &CircleMember,
+    latitude: f64,
+) -> bool {
+    let mut seen = false;
     while let Ok(event) = rx.try_recv() {
-        if let LiveSyncEvent::Location { sender_pubkey, .. } = event {
-            out.push(sender_pubkey);
+        if let LiveSyncEvent::Location {
+            sender_pubkey,
+            content,
+            ..
+        } = event
+        {
+            seen |= sender_pubkey == sender.pubkey_hex() && is_at(&content, latitude);
         }
     }
-    out
+    seen
 }
 
-/// Alice's circle with Bob in it and two fixes Bob sealed while a member: one
-/// to read before Alice removes him, one still in flight when she does.
+/// Alice's circle with Bob and Carol in it and two fixes Bob sealed while a
+/// member: one to read before Alice removes him, one still in flight when she
+/// does. Carol sealed one at the same epoch, in flight beside it.
 struct InFlightFromRemoved {
-    alice: Arc<CircleManager>,
-    group: haven_core::nostr::mls::types::GroupId,
-    bob_hex: String,
-    ngid: [u8; 32],
+    alice: CircleMember,
+    bob: CircleMember,
+    carol: CircleMember,
+    group: GroupId,
     member_fix: Event,
     in_flight: Event,
-    _dirs: Vec<TempDir>,
+    remaining: Event,
+    _relay: ScriptedRelay,
 }
 
 async fn a_fix_in_flight_from_a_removed_member() -> InFlightFromRemoved {
-    let relays = vec!["wss://group.example.com".to_string()];
-    let bob_dir = TempDir::new().unwrap();
-    let bob_keys = Keys::generate();
-    let bob = CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).unwrap();
-    let key_package_event = build_kp_maintenance_events(
-        bob.session(),
-        &bob_keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
-    )
-    .await
-    .expect("bob's key package")
-    .event;
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let created = alice
-        .create_circle(
-            &alice_keys,
-            vec![MemberKeyPackage {
-                key_package_event,
-                inbox_relays: vec!["wss://inbox.example.com".to_string()],
-                nip65_relays: vec![],
-                nip65_write_relays: vec![],
-            }],
-            &CircleConfig::new("Roster Circle").with_relays(relays.clone()),
-        )
-        .await
-        .expect("create");
-    let welcome = &created.welcome_events[0];
-    bob.process_gift_wrapped_invitation(&bob_keys, &welcome.event)
-        .await
-        .expect("welcome");
-    bob.accept_invitation(&welcome.event.id)
-        .await
-        .expect("join");
-    let group = created.circle.mls_group_id.clone();
-    let seal = |lat: f64| {
-        let bob = &bob;
-        let group = group.clone();
-        async move {
-            bob.seal_location_for_test(&group, &LocationMessage::new(lat, 4.89))
-                .await
-                .expect("bob seals a fix")
-                .0
-        }
-    };
-    let member_fix = seal(52.37).await;
-    let in_flight = seal(52.38).await;
+    let relay = ScriptedRelay::start();
+    let fx = setup_circle(3, &[relay.url()]).await;
+    let [alice, bob, carol]: [CircleMember; 3] =
+        fx.members.try_into().unwrap_or_else(|_| panic!("three"));
+    let group = fx.group;
     InFlightFromRemoved {
+        member_fix: sealed_by(&bob, &group, MEMBER_FIX).await,
+        in_flight: sealed_by(&bob, &group, IN_FLIGHT).await,
+        remaining: sealed_by(&carol, &group, REMAINING).await,
         alice,
+        bob,
+        carol,
         group,
-        bob_hex: bob_keys.public_key().to_hex(),
-        ngid: created.circle.nostr_group_id,
-        member_fix,
-        in_flight,
-        _dirs: vec![alice_dir, bob_dir],
+        _relay: relay,
     }
 }
 
 impl InFlightFromRemoved {
     /// Alice removes Bob, and a relay acks it.
     async fn remove_bob(&self) {
-        self.alice
-            .remove_members_for_test(&self.group, std::slice::from_ref(&self.bob_hex))
+        let made = self
+            .alice
+            .circle
+            .remove_members_driven(&self.group, &[self.bob.pubkey_hex()])
             .await
             .expect("alice removes bob");
+        assert!(
+            made.status == EvolutionStatus::Confirmed
+                && !roster(&self.alice, &self.group).contains(&self.bob.pubkey_hex()),
+            "premise: bob is removed"
+        );
     }
 
-    /// Whether Alice's store holds Bob's in-flight fix (sealed at latitude
-    /// 52.38).
+    /// Whether Alice's store holds Bob's in-flight fix.
     fn stores_the_in_flight_fix(&self) -> bool {
-        self.alice
-            .snapshot_last_known_for_circle(&self.ngid, haven_core::util::unix_now_secs())
-            .expect("snapshot")
-            .iter()
-            .any(|row| row.sender_pubkey == self.bob_hex && (row.latitude - 52.38).abs() < 1e-9)
+        stored_fix(&self.alice, &self.group, &self.bob, IN_FLIGHT)
     }
 }
 
@@ -127,57 +101,59 @@ async fn a_fix_from_a_member_removed_since_never_reaches_the_bus() {
     let fx = a_fix_in_flight_from_a_removed_member().await;
     let bus = EventBus::new();
     let mut rx = bus.subscribe();
-    let processor = EngineProcessor::new(Arc::clone(&fx.alice), bus);
+    let processor = EngineProcessor::new(Arc::clone(&fx.alice.circle), bus);
+    let routing_id = ngid(&fx.alice, &fx.group);
     let _ = processor
-        .process_group_event(&fx.member_fix, &fx.ngid)
+        .process_group_event(&fx.member_fix, &routing_id)
         .await;
     assert!(
-        senders(&mut rx).contains(&fx.bob_hex),
+        routed(&mut rx, &fx.bob, MEMBER_FIX),
         "anti-vacuity: a member's fix is routed"
     );
 
     fx.remove_bob().await;
-    let _ = processor.process_group_event(&fx.in_flight, &fx.ngid).await;
-
+    let _ = processor
+        .process_group_event(&fx.in_flight, &routing_id)
+        .await;
     assert!(
-        !senders(&mut rx).contains(&fx.bob_hex),
+        !routed(&mut rx, &fx.bob, IN_FLIGHT),
         "a removed member's fix is not shown"
     );
     assert!(!fx.stores_the_in_flight_fix(), "nor stored");
+
+    let _ = processor
+        .process_group_event(&fx.remaining, &routing_id)
+        .await;
+    assert!(
+        routed(&mut rx, &fx.carol, REMAINING),
+        "anti-vacuity: a fix sealed at the same epoch by a remaining member opens"
+    );
 }
 
-/// The poll and background planes (`Publishing::ingest_for_poll`, which the
+/// The poll and background planes (`CircleManager::ingest_polled`, which the
 /// FGS cycle calls) hand their results across the FFI, where Dart writes them
 /// to its own store: a removed member's fix must be in neither the results
 /// nor the core's store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_poll_plane_returns_and_stores_no_fix_from_a_removed_member() {
     let fx = a_fix_in_flight_from_a_removed_member().await;
-    let bob_fix = |results: &[LocationMessageResult]| {
-        results.iter().any(|result| {
-            matches!(
-                result,
-                LocationMessageResult::Location { sender_pubkey, .. } if *sender_pubkey == fx.bob_hex
-            )
-        })
-    };
-    let member = fx
-        .alice
-        .ingest_for_test(&fx.member_fix)
-        .await
-        .expect("alice reads");
-    assert!(bob_fix(&member), "anti-vacuity: a member's fix is returned");
+    let circle = &fx.alice.circle;
+    let polled =
+        |event: Event| async move { circle.ingest_for_test(&event).await.expect("alice reads") };
+    assert!(
+        has_fix(&polled(fx.member_fix.clone()).await, &fx.bob, MEMBER_FIX),
+        "anti-vacuity: a member's fix is returned"
+    );
 
     fx.remove_bob().await;
-    let ingest = fx
-        .alice
-        .ingest_for_test(&fx.in_flight)
-        .await
-        .expect("alice reads");
-
     assert!(
-        !bob_fix(&ingest),
+        !has_fix(&polled(fx.in_flight.clone()).await, &fx.bob, IN_FLIGHT),
         "a removed member's fix is not handed to the app"
     );
     assert!(!fx.stores_the_in_flight_fix(), "nor stored");
+
+    assert!(
+        has_fix(&polled(fx.remaining.clone()).await, &fx.carol, REMAINING),
+        "anti-vacuity: a fix sealed at the same epoch by a remaining member opens"
+    );
 }
