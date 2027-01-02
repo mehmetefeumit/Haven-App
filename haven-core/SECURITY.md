@@ -778,9 +778,10 @@ Proof: `a_change_is_confirmed_only_on_an_acknowledgement`,
 **2. Holds.** One `SessionHost` owns the session and lends it as `Reading`,
 `Receive` or `Drive`; a call that can send exists on `Drive` alone, and a hold
 makes the calls of one plane while every other waits. A drive is full or
-finishing (`DriveMode`). In a finishing hold a location is sent; a commit or a
-proposal a relay was sent before is sent again, byte for byte, unless the token
-its call was given has ended; a commit the engine made and never sent is undone
+finishing (`DriveMode`). In a finishing hold a location is sent; a commit a
+relay was sent before, or a proposal one was sent while its circle is still at
+the epoch it was made for, is sent again, byte for byte, unless the token its
+call was given has ended; a commit the engine made and never sent is undone
 before any relay is asked; a change the user asked for waits, unsent, for a
 full hold; a commit whose record cannot be read is held; and a proposal or a
 Welcome never sent waits for a full hold. A background hold that asks for more
@@ -977,7 +978,13 @@ is waited for, and the intent before MDK is asked. From the press no location
 of the circle is sealed, by any plane; a store that cannot say whether a leave
 stands is read as "it does". A sole admin hands the circle over first, and an
 admin steps down; the leave is then a proposal, answered as proposed only once
-a relay took it, and proposed again at each later epoch. It ends on this device
+a relay took it, and proposed again at each later epoch. The record of one made
+for an epoch the circle has left is deleted before the circle's next advance, so
+it is not sent again (`retire_stale_proposals`); that recalls nothing a relay
+took, the stored proposal stays on the device, and the leave itself goes on. The
+record waits while a commit of this device's is pending, when a relay can still
+be sent it, and for the next advance where the store refused the read or the
+delete. The leave ends on this device
 when the copy here is marked removed, at once when this device is alone in the
 circle or the circle is over, and otherwise once a day has passed since the
 press (or when a clock set back leaves the press more than a day ahead of it):
@@ -1001,6 +1008,16 @@ shared meanwhile; the engine keeps at most 8192 of them for a circle
 the circle's members bring about. A commit made ahead of the leave that no relay
 will take counts as the leave's try, so the leave can end without its own
 hand-over or step-down having been offered.
+
+Residual (accepted): a leave's proposal made for an epoch the circle has left can
+still be committed by a member still at that epoch who holds it. That commit can
+be selected while it is inside the rewind window, and a member still at that
+epoch who reads only a relay that never took the proposal cannot follow it. It
+takes the whole chain: a proposal one relay took, whether or not it said so, and
+another never did, members reading different relays, one still at the earlier
+epoch committing it, and that commit being selected. Sending the proposal again
+is not a dependable remedy, and the leave is proposed for the later epoch in any
+case.
 
 Its end forgets the circle's MLS group (`forget_group_local`): state, epoch
 secrets, records and keys. Three things keep a group unforgotten, asked about
@@ -1053,8 +1070,21 @@ Proof: `a_leave_holds_every_seal_and_ends_only_at_its_bound`,
 (`circle/manager.rs`);
 `the_forget_leaves_no_key_of_the_group_behind`,
 `leaving_a_disbanded_circle_keeps_its_tombstone`,
-`an_orphaned_group_is_forgotten_at_the_next_open` (`left_circle_e2e.rs`).
-Tracker: T-REJOIN-LEAVE, T-FORGET-TOMBSTONE, T-LEAVE-FANOUT.
+`an_orphaned_group_is_forgotten_at_the_next_open` (`left_circle_e2e.rs`);
+`a_leave_proposed_for_an_epoch_its_circle_has_left_is_not_sent_again`,
+`a_leave_proposed_again_replaces_the_record_of_the_earlier_one`,
+`a_leave_one_relay_took_is_not_sent_to_the_other_once_its_circle_has_moved_on`,
+`a_leave_proposed_again_for_a_later_epoch_ends_when_a_member_commits_it`,
+`a_leave_whose_earlier_record_went_still_ends_a_day_after_the_press`
+(`catchup_sweep_e2e.rs`);
+`only_a_proposal_of_an_epoch_its_circle_has_left_loses_its_record`,
+`a_pending_commit_keeps_every_record_of_its_circle`,
+`a_confirmed_commits_record_stands_for_the_relay_still_owed_it`,
+`a_record_that_could_not_be_retired_is_kept_and_said_without_naming_it`
+(`nostr/mls/host.rs`);
+`a_leave_made_from_the_queue_is_proposed_once_for_a_later_epoch`
+(`relay/fanout.rs`).
+Tracker: T-REJOIN-LEAVE, T-FORGET-TOMBSTONE, T-LEAVE-FANOUT, T-STALE-LEAVE.
 
 **11. A removal set aside unmade** — undone, refused, withdrawn by branch
 selection, or dropped from the queue — holds the circle's sends
@@ -2075,8 +2105,9 @@ caller was permitted to send and nothing has ended that since**:
 
 - A wake runs the catch-up sweep (`run_catchup_all_circles`), which receives in
   holds that make no commit and then sends, in one hold, what the wake was
-  permitted to. Not permitted, it only sends again, byte for byte, a commit or
-  a proposal a relay was already sent; once its token has ended it begins no
+  permitted to. Not permitted, it only sends again, byte for byte, a commit a
+  relay was already sent, or a proposal one was while its circle is at the epoch
+  it was made for; once its token has ended it begins no
   send. It seals and sends no location. Then, under the same consent read, an
   Android wake carries on each leave this device asked for, claiming no
   foreground; on iOS a burst does (`LeaverBackstop` → `resume_leave_driven`
@@ -3330,8 +3361,9 @@ REV-1 converges the deferred leave within a bounded window via two drivers:
   race against the non-removal commit that opened the window (the membership op
   the deferring member published early). When the non-removal commit wins —
   which needs only a single pre-windowed member, and is therefore common in the
-  racing case — the leaver is not removed on this pass and the now-epoch-stale
-  `SelfRemove` is dropped everywhere; convergence falls to Driver 2. (The same
+  racing case — the leaver is not removed on this pass, and no member past the
+  `SelfRemove`'s epoch can commit it (one still at that epoch can: the residual
+  of item 10); convergence falls to Driver 2. (The same
   happens when EVERY member is windowed at once and none auto-commits.) Either
   way the group deterministically stays on ONE branch — no fork.
 
@@ -3384,7 +3416,7 @@ stay automatically unconverged. (1) The bound: at the first hold that may send,
 past `LEAVE_BOUND_MS` (a day after the press), that finds the leave's step made
 or none to make (item 10), the leaver ends the leave on its own device whether
 or not any member committed it, and if its last proposal was for an epoch the
-circle has since left, no member ever commits that stale proposal. (2) No wake
+circle has since left, no member past that epoch can commit it. (2) No wake
 that may send: the leaver's device takes none before the bound — switched off,
 or the app not opened with background sharing off (every background carry-on
 runs only under that consent) or no background call permitted to send — while
