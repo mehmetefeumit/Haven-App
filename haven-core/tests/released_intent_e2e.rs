@@ -21,7 +21,9 @@ use haven_core::relay::catchup::{
     run_catchup_in_background, run_catchup_in_foreground, run_refused_refetch,
     run_refused_refetch_in_background,
 };
-use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, LocationSeal, SendHeld};
+use haven_core::relay::fanout::{
+    EvolutionStatus, LeaveStatus, LocationSeal, RecoveryCause, SendHeld,
+};
 use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveDriver};
 use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, FIRST_SEND_ROOM};
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
@@ -48,6 +50,8 @@ enum Answer {
     Accepted,
     /// Read, and never answered: the connection ends.
     Silent,
+    /// Refused until this device authenticates, which it never does.
+    Refused,
     /// No connection comes about.
     Unreachable,
 }
@@ -110,6 +114,7 @@ impl Relay {
             match answer {
                 Answer::Accepted => Verdict::Keep,
                 Answer::Silent | Answer::Unreachable => Verdict::HangUp,
+                Answer::Refused => Verdict::Refuse("auth-required: members only".to_owned()),
             }
         });
     }
@@ -246,9 +251,34 @@ impl Settling {
         }
     }
 
+    /// Bob's poll is handed Alice's commit `next`, then what she shares after
+    /// it, in calls that only finish, until he stands where she does. Nothing
+    /// but those calls advances his circle.
+    async fn bobs_poll_follows(&self, next: &Event) {
+        /// One call for each commit Bob is behind by, and as many to spare.
+        const POLLS: u32 = 4;
+        self.bob.clocks.pass_the_window();
+        let mut polled = next.clone();
+        for shared in 0..POLLS {
+            let taken = self
+                .bob
+                .circle
+                .ingest_polled(DriveMode::FinishOnly, &verified(&polled))
+                .await
+                .expect("the poll runs");
+            assert!(!taken.errored, "the poll's advance was refused");
+            if epoch(&self.bob, &self.group) == epoch(&self.alice, &self.group) {
+                return;
+            }
+            self.bob.clocks.pass_the_window();
+            polled = sealed_by(&self.alice, &self.group, f64::from(shared)).await;
+        }
+        panic!("the poll left the device behind its circle");
+    }
+
     /// A plane that may not send met Bob's queued change: it stands as it
-    /// was, nothing of it left the device or was said, and Bob is where
-    /// Alice is.
+    /// was, nothing of it left the device or was said, Bob is where Alice is,
+    /// and the read behind the circle's card says what holds it.
     async fn still_queued(&self, plane: &str) {
         assert!(
             self.relay.changes().is_empty(),
@@ -274,6 +304,11 @@ impl Settling {
         assert!(
             epoch(&self.bob, &self.group) == epoch(&self.alice, &self.group),
             "{plane}: the device does not follow its circle"
+        );
+        assert_eq!(
+            cause(&self.bob, &self.group).await,
+            Some(RecoveryCause::StoredInput),
+            "{plane}: the circle does not say that something holds it"
         );
     }
 
@@ -347,6 +382,15 @@ async fn nothing_stands(member: &CircleMember, group: &GroupId) -> bool {
     staged(member, group).await.is_none() && records_of(member, group).await.is_empty()
 }
 
+/// What the circle's card reads while the app is not in front.
+async fn cause(member: &CircleMember, group: &GroupId) -> Option<RecoveryCause> {
+    member
+        .circle
+        .circle_recovery(group, DriveMode::FinishOnly)
+        .await
+        .expect("the circle is read")
+}
+
 /// What the circle has not been told.
 fn told(member: &CircleMember, group: &GroupId) -> Vec<ChangeNote> {
     member.circle.change_notice(group).notes
@@ -381,6 +425,16 @@ fn may_not() -> [BackgroundSends; 2] {
             epoch: 0,
         },
     ]
+}
+
+/// A wake that may begin a change: permitted, with no window on it or one
+/// with room for a first send.
+fn may() -> [BackgroundSends; 2] {
+    [None, Some(FIRST_SEND_ROOM * 4)].map(|window| BackgroundSends {
+        permitted: true,
+        window,
+        epoch: 0,
+    })
 }
 
 /// More than any sweep here takes: what ends each is its circle's input.
@@ -458,6 +512,27 @@ async fn a_queued_removal_stays_queued_on_the_catch_up_plane_and_its_circle_is_f
     }
 }
 
+/// Control of the sweep above: the same sweep of a wake that may send makes
+/// the queued removal itself. Nothing is sent behind the removal here, which
+/// would be made as its rival.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_removal_is_made_by_the_catch_up_plane_of_a_wake_that_may_send() {
+    for sends in may() {
+        let fx = a_queued_removal().await.bob_restarts_running();
+
+        let swept =
+            run_catchup_in_background(&fx.bob.circle, &RelayManager::new(), SWEEP_SECS, sends)
+                .await;
+
+        assert_eq!(swept.circles_swept, 1, "premise: the circle was swept");
+        let _ = fx.was_made().await;
+        assert!(
+            !fx.lists_carol(&fx.bob),
+            "the change made is not the removal the user asked for"
+        );
+    }
+}
+
 /// The poll of a call that only finishes: the commit in front of the queued
 /// removal is applied, and so is the one that arrives behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -465,23 +540,17 @@ async fn a_queued_removal_holds_no_finish_only_poll_at_its_epoch_and_stays_queue
     let fx = a_queued_removal().await;
     for (ahead, name) in ["two", "three"].into_iter().enumerate() {
         let next = fx.alice_commits(name).await;
-        fx.bob.clocks.pass_the_window();
-        for _ in 0..2 {
-            let polled = fx
-                .bob
-                .circle
-                .ingest_polled(DriveMode::FinishOnly, &verified(&next))
-                .await
-                .expect("the poll runs");
-            assert!(!polled.errored, "the poll's advance was refused");
-            fx.bob.clocks.pass_the_window();
-        }
-        let _ = settle(&fx.bob, &fx.group).await;
+        fx.bobs_poll_follows(&next).await;
         assert!(
             epoch(&fx.bob, &fx.group) == fx.before + 2 + ahead as u64,
             "the device stayed at its epoch behind a change no finish-only call can make"
         );
         fx.still_queued("the finish-only poll").await;
+        let fix = sealed_by(&fx.alice, &fx.group, 7.25).await;
+        assert!(
+            reads(&fx.bob, &fix).await,
+            "a peer's location was not read behind the queued change"
+        );
     }
     let _ = fx.bobs_foreground_makes_it().await;
     assert!(
@@ -686,6 +755,69 @@ async fn a_queued_user_evolution_released_by_the_catchup_plane_is_fanned_out_nev
     lands_as_recorded(&fx, &recorded).await;
 }
 
+/// A queued removal every relay refuses once it is sent ends with nobody
+/// waiting on it: its circle is told once and of nothing else, no location is
+/// sealed for it, its card says what its relays do, and the note, dismissed,
+/// does not come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_removal_its_relay_refuses_is_told_once_and_holds_its_circle() {
+    let fx = a_queued_removal().await;
+    let _ = settle(&fx.bob, &fx.group).await;
+    fx.still_queued("a wake").await;
+
+    fx.relay.answers(Answer::Refused);
+    let foreground = || async {
+        let _ = fx
+            .bob
+            .circle
+            .drive_foreground(0)
+            .await
+            .expect("a foreground hold");
+    };
+    foreground().await;
+    assert!(
+        !fx.relay.changes().is_empty(),
+        "premise: the removal was sent, and refused"
+    );
+    assert!(
+        queued(&fx.bob, &fx.group) == 0 && nothing_stands(&fx.bob, &fx.group).await,
+        "a removal no relay will take still stands"
+    );
+    let notice = fx.bob.circle.change_notice(&fx.group);
+    assert_eq!(
+        notice.notes, A_REMOVAL_DROPPED,
+        "the removal ended and its circle was not told, once"
+    );
+    for mode in [DriveMode::FinishOnly, DriveMode::Full] {
+        assert!(
+            matches!(
+                seals(&fx.bob, &fx.group, mode).await,
+                LocationSeal::Deferred(SendHeld::RemovalUnmade)
+            ),
+            "a location was sealed for the member whose removal was not made"
+        );
+    }
+    assert_eq!(
+        cause(&fx.bob, &fx.group).await,
+        Some(RecoveryCause::RelaysRequireAuth),
+        "the circle does not say that its relays take nothing from this device"
+    );
+
+    fx.bob
+        .circle
+        .acknowledge_change_notice(&fx.group, &notice)
+        .await
+        .expect("the notice is acknowledged");
+    for _ in 0..3 {
+        fx.bob.clocks.advance(Duration::from_millis(MINUTE_MS));
+        foreground().await;
+        assert!(
+            told(&fx.bob, &fx.group).is_empty() && fx.relay.changes().is_empty(),
+            "the removal that ended was told, or sent, again"
+        );
+    }
+}
+
 /// The same of the foreground's poll.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_user_evolution_released_by_the_poll_plane_is_fanned_out_never_rolled_back() {
@@ -790,6 +922,10 @@ async fn a_come_back_in_the_foreground_drops_no_queued_change() {
         .await
         .expect("the peer's next commit is ingested");
     let fx = fx.bob_restarts_running();
+    assert!(
+        epoch(&fx.bob, &fx.group) == fx.before,
+        "premise: the come-back has both commits to settle"
+    );
     let plane = EngineProcessor::with_driver(
         Arc::clone(&fx.bob.circle),
         EventBus::new(),
@@ -805,6 +941,10 @@ async fn a_come_back_in_the_foreground_drops_no_queued_change() {
     plane.for_test().come_back_if_owed().await;
     fx.still_queued("a come-back").await;
     let _ = fx.bobs_foreground_makes_it().await;
+    assert!(
+        !fx.lists_carol(&fx.bob),
+        "the change made is not the removal the user asked for"
+    );
 }
 
 /// The sweep's budget crosses the FFI as a number of seconds. A figure no
@@ -830,7 +970,9 @@ async fn a_sweep_budget_no_instant_can_hold_is_clamped_at_every_entry() {
 /// A leave asked for while the circle settles is never answered as one that
 /// was not made: it is pending, it holds every location of the circle, the
 /// lines it writes name nothing, and the next foreground drive proposes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+///
+/// On one thread, so the lines captured are this test's own.
+#[tokio::test]
 async fn a_leave_asked_while_its_circle_settles_is_pending_names_nothing_and_is_carried_on() {
     let fx = a_settling_circle().await;
     let commit = group_messages(&fx.relay.behind)
@@ -843,7 +985,7 @@ async fn a_leave_asked_while_its_circle_settles_is_pending_names_nothing_and_is_
         .await
         .expect("carol takes the commit in");
     let now_ms = nostr::prelude::Timestamp::now().as_secs() * 1_000;
-    let lines = helpers::capture_haven_log(Box::pin(async {
+    let lines = helpers::capture_haven_log_here(Box::pin(async {
         let left = fx
             .carol
             .circle
@@ -867,6 +1009,11 @@ async fn a_leave_asked_while_its_circle_settles_is_pending_names_nothing_and_is_
                 "a location was sealed for a circle being left"
             );
         }
+        assert_eq!(
+            cause(&fx.carol, &fx.group).await,
+            Some(RecoveryCause::Leaving),
+            "the circle does not say that it is being left"
+        );
         fx.carol.clocks.pass_the_window();
         let drive = fx
             .carol
@@ -957,15 +1104,19 @@ async fn a_change_found_queued_at_an_upgrade_is_dropped_said_and_holds_nothing_b
                 .process_group_event(&next, &ngid(&fx.bob, &fx.group))
                 .await;
         } else {
-            fx.bob.clocks.pass_the_window();
-            for _ in 0..2 {
-                let _ = takes_in(&fx.bob, &fx.group, std::slice::from_ref(&next)).await;
-            }
+            fx.bobs_poll_follows(&next).await;
         }
         assert!(
             epoch(&fx.bob, &fx.group) == fx.before + 2
                 && epoch(&fx.alice, &fx.group) == fx.before + 2,
             "the device did not follow its circle after the open (live_sync={live_sync})"
+        );
+        assert!(
+            matches!(
+                seals(&fx.bob, &fx.group, DriveMode::FinishOnly).await,
+                LocationSeal::Deferred(SendHeld::RemovalUnmade)
+            ) && cause(&fx.bob, &fx.group).await == Some(RecoveryCause::RemovalUnmade),
+            "the upgrade itself left the circle unheld (live_sync={live_sync})"
         );
         let _ = fx
             .bob
@@ -1057,6 +1208,11 @@ async fn a_change_found_queued_at_an_upgrade_is_kept_while_its_circle_cannot_be_
              named could not be kept"
         );
         assert!(fx.relay.changes().is_empty(), "the kept change was made");
+        assert_eq!(
+            cause(&fx.bob, &fx.group).await,
+            Some(RecoveryCause::Quarantined),
+            "a circle whose session gives no hold reads as one nothing is wrong with"
+        );
 
         store(&fx.bob)
             .execute_batch(disarm)
@@ -1106,7 +1262,8 @@ async fn a_queued_invite(inboxes: &[&ScriptedRelay]) -> (Settling, CircleMember)
     (fx, dave)
 }
 
-async fn welcomes_owed(member: &CircleMember) -> usize {
+/// The Welcomes `member` still owes a relay, as its engine stored them.
+async fn welcomes_owed(member: &CircleMember) -> Vec<Event> {
     member
         .host()
         .receive(DriveMode::FinishOnly)
@@ -1114,7 +1271,9 @@ async fn welcomes_owed(member: &CircleMember) -> usize {
         .expect("a hold")
         .local(None, |rt| rt.outstanding_welcome_deliveries())
         .unwrap_or_else(|_| panic!("the Welcomes owed are read"))
-        .len()
+        .into_iter()
+        .map(|(_, wrap)| Event::from_json(&wrap.payload).expect("the stored event"))
+        .collect()
 }
 
 /// A send that may make no change meets a queued invite: it is not made, no
@@ -1217,17 +1376,25 @@ async fn a_queued_invite_released_by_the_deferred_send_repair_keeps_its_welcome_
 /// its size: nothing is refused in advance. When every inbox relay of the
 /// invitee refuses it as too large the inviter is told so, once; when one of
 /// them takes it nobody is told anything, and the invitee joins from it.
+///
+/// A send ends at the first acknowledgement, so the inbox that takes it reads
+/// it without an answer until the other has been asked, and refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_invite_whose_welcome_every_inbox_relay_refuses_for_size_is_made_and_told_once() {
     for one_takes_it in [false, true] {
         let inboxes = [ScriptedRelay::start(), ScriptedRelay::start()];
-        let offered = Arc::<Mutex<Vec<Event>>>::default();
+        let offered = Arc::<Mutex<Vec<(usize, Event)>>>::default();
         for (at, inbox) in inboxes.iter().enumerate() {
             let log = Arc::clone(&offered);
             inbox.on_publish(move |event| {
-                log.lock().expect("the offers").push(event.clone());
+                let mut log = log.lock().expect("the offers");
+                log.push((at, event.clone()));
                 if one_takes_it && at == 1 {
-                    Verdict::Keep
+                    if log.iter().any(|(at, _)| *at == 0) {
+                        Verdict::Keep
+                    } else {
+                        Verdict::HangUp
+                    }
                 } else {
                     Verdict::Refuse("invalid: event too large: 65536".to_owned())
                 }
@@ -1240,17 +1407,32 @@ async fn a_queued_invite_whose_welcome_every_inbox_relay_refuses_for_size_is_mad
             roster(&fx.bob, &fx.group).contains(&dave.pubkey_hex()),
             "the queued invite was not made"
         );
-        let wraps = offered.lock().expect("the offers").clone();
+        if one_takes_it && gift_wraps(&inboxes[1]).is_empty() {
+            fx.bob.clocks.advance(Duration::from_millis(90 * MINUTE_MS));
+            let _ = fx
+                .bob
+                .circle
+                .drive_foreground(0)
+                .await
+                .expect("a foreground hold");
+        }
+        let offers = offered.lock().expect("the offers").clone();
+        let wrap = &offers[0].1;
         assert!(
-            wraps.len() == 2 && wraps[0] == wraps[1],
-            "the Welcome was not sent, as it was sealed, to each inbox relay"
+            [0, 1].map(|inbox| offers.iter().any(|(at, _)| *at == inbox)) == [true; 2]
+                && offers.iter().all(|(_, offer)| offer == wrap),
+            "the Welcome was not sent to each inbox relay, the same to both"
         );
-        fx.bobs_next_fix_is_read().await;
         if one_takes_it {
+            assert!(
+                gift_wraps(&inboxes[1]).len() == 1,
+                "premise: one inbox relay took the Welcome, after the other refused it"
+            );
             assert!(
                 told(&fx.bob, &fx.group).is_empty(),
                 "an invitation one relay took was told as one none takes"
             );
+            fx.bobs_next_fix_is_read().await;
             joins(&dave, &gift_wraps(&inboxes[1])[0]).await;
             continue;
         }
@@ -1260,6 +1442,11 @@ async fn a_queued_invite_whose_welcome_every_inbox_relay_refuses_for_size_is_mad
             notice.notes == [ChangeNote::WelcomeTooLarge],
             "the inviter was not told that no inbox relay takes the invitation"
         );
+        assert!(
+            offers.len() == 2 && welcomes_owed(&fx.bob).await == std::slice::from_ref(wrap),
+            "what the inbox relays were sent is not the Welcome as it was sealed"
+        );
+        fx.bobs_next_fix_is_read().await;
         fx.bob
             .circle
             .acknowledge_change_notice(&fx.group, &notice)
