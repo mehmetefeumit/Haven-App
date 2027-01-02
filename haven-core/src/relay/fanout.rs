@@ -2308,8 +2308,9 @@ impl Publishing<'_> {
     /// Whether no relay can hold the request to leave `group` as it stands at
     /// the circle's epoch: MDK has not proposed it, or every record of its
     /// proposal says so of each relay. A read that cannot say counts as sent.
-    /// A proposal made for an epoch the circle has left has no record, and is
-    /// not counted (tracker T-STALE-LEAVE).
+    /// A proposal made for an epoch the circle has left is counted only until
+    /// its record is retired (tracker T-STALE-LEAVE); proposed with no record
+    /// left counts as sent.
     pub(crate) fn leave_unsent(&self, rx: &mut Receive<'_>, group: &GroupId) -> bool {
         match self.host.store().leave_request(group) {
             Ok(Some(request)) if request.last_proposed_epoch.is_some() => {}
