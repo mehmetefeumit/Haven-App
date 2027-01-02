@@ -33,7 +33,7 @@ use haven_core::relay::catchup::{
 };
 use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::live_sync::{
-    group_cursor_stream, CircleSpec, Claim, LiveSyncCore, StopOutcome,
+    group_cursor_stream, CircleSpec, Claim, LiveSyncCore, LiveSyncEvent, StopOutcome,
 };
 use haven_core::relay::negentropy::{
     set_pass_clock_for_test, set_route_after_for_test, NEG_NEGOTIATION_WAIT, NEG_PASS_SPACING_MS,
@@ -50,6 +50,7 @@ use helpers::{
     invitable, joins, CircleMember,
 };
 use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
+use tokio::sync::broadcast::Receiver;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Harness
@@ -837,10 +838,12 @@ async fn a_circle_a_welcome_repairs_in_place_is_followed_again_at_once() {
     let from = wire.frames().len();
     joins(&bob, &welcomes[0]).await;
     within("the follow", core.follows_ended_for_test(seen)).await;
-    assert!(
-        poll_until(|| asks_for_it(from)).await,
-        "a circle a Welcome repaired in place was not followed again until a later start",
-    );
+    // The relay answers the REQ the follow issued, and its answer settles.
+    within(
+        "a REQ for the circle a Welcome repaired in place",
+        core.settles_until_for_test(|| asks_for_it(from)),
+    )
+    .await;
     let _ = core.stop().await;
 }
 
@@ -854,6 +857,22 @@ async fn entry_pass_ended(core: &LiveSyncCore) -> bool {
         .for_test()
         .entry_pass_ended(Duration::from_secs(60))
         .await
+}
+
+/// Waits until `bus` says a commit was applied to `circle`.
+async fn until_applied(bus: &mut Receiver<LiveSyncEvent>, circle: &Joined) {
+    within("the news of the commit the foreground entry applies", async {
+        loop {
+            let said = bus.recv().await.expect("the bus dropped nothing");
+            if matches!(
+                said,
+                LiveSyncEvent::GroupUpdate { nostr_group_id } if nostr_group_id == circle.nostr_group_id
+            ) {
+                return;
+            }
+        }
+    })
+    .await;
 }
 
 /// Bob's engine over `urls`, started and settled, then paused: the state a
@@ -937,6 +956,8 @@ async fn a_foreground_entry_recovers_a_buried_commit_once() {
     let core = paused_engine(&pair, &circle, &urls).await;
     let before = pair.bob_epoch(&circle);
     let commit = bury(&pair, &circle, &[&relay], &urls).await;
+    // Before the entry, so nothing it says is missed.
+    let mut bus = core.bus().subscribe();
 
     core.resume_after_background(Claim::Foreground)
         .await
@@ -947,8 +968,10 @@ async fn a_foreground_entry_recovers_a_buried_commit_once() {
     );
     // Nothing here advances Bob's engine: what the entry recovers, the entry
     // applies, once the convergence window it opened has run out.
-    assert!(
-        poll_until(|| pair.bob_epoch(&circle) == before + 1).await,
+    until_applied(&mut bus, &circle).await;
+    assert_eq!(
+        pair.bob_epoch(&circle),
+        before + 1,
         "the foreground entry did not apply the commit its pass recovered"
     );
     assert_eq!(
@@ -1578,7 +1601,7 @@ async fn a_foreground_pass_the_pause_overtakes_dials_nothing_after_it() {
     open.send(true).expect("the relay answers again");
     let processor = core.processor();
     assert!(
-        poll_until(|| processor.for_test().negentropy_steps().1 == 1).await,
+        entry_pass_ended(&core).await && processor.for_test().negentropy_steps().1 == 1,
         "premise: the drive task finished with the entry's pass"
     );
 
