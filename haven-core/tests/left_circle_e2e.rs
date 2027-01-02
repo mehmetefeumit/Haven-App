@@ -41,6 +41,7 @@ use nostr::prelude::{
     Event, EventBuilder, EventId, Filter, FinalizeEvent as _, FinalizeUnsignedEvent as _, Keys,
     RelayUrl,
 };
+use tokio::sync::watch;
 
 use helpers::drive::{
     disband, disbanded, epoch, eviction_due_in, gift_wraps, group_messages, reads, records_of,
@@ -684,29 +685,34 @@ async fn an_owed_consented_join_is_never_swept() {
     );
 }
 
-/// [`co_admin`] in a circle on `one` and `two`. Only `one` answers, here and
-/// until the caller says otherwise: a change is confirmed on the first
-/// acknowledgement, and the relay that did not give it may hold nothing.
-async fn co_admin_on(fx: &CircleFixture, one: &ScriptedRelay, two: &ScriptedRelay) {
-    two.on_publish(|_| Verdict::HangUp);
+/// [`co_admin`] in a circle on `one` and `two`. Only `one` is reached, here
+/// and until `true` is sent on what is handed back: a change is confirmed on
+/// the first acknowledgement, and a frame written to the other relay by then
+/// could still be unread.
+async fn co_admin_on(
+    fx: &CircleFixture,
+    one: &ScriptedRelay,
+    two: &ScriptedRelay,
+) -> watch::Sender<bool> {
+    let (reachable, dials) = watch::channel(false);
+    two.hold_dials(dials);
     co_admin(fx, one).await;
+    reachable
 }
 
-/// `admin` commits a removal of `target` that `one` acknowledges and `two`
-/// never answers for: it is applied, and its record still owes `two`. The
-/// commit is handed back.
+/// `admin` commits a removal of `target` that `one` acknowledges while `two`
+/// is not reached: it is applied, and its record still owes `two`. The commit
+/// is handed back.
 async fn a_removal_owing_a_relay(
     admin: &CircleMember,
     group: &GroupId,
     target: &CircleMember,
     [one, two]: [&ScriptedRelay; 2],
 ) -> Event {
-    two.on_publish(|_| Verdict::HangUp);
     let commit = removal_of(admin, group, target, one).await;
-    assert_eq!(
-        records_of(admin, group).await.len(),
-        1,
-        "premise: the applied commit's record owes a relay",
+    assert!(
+        records_of(admin, group).await.len() == 1 && two.connections() == 0,
+        "premise: the applied commit's record owes the relay not reached",
     );
     commit
 }
@@ -723,7 +729,7 @@ async fn the_fanout_rows_of_a_group_this_device_was_removed_from_are_deleted() {
     for (removes, restart) in [(false, false), (true, false), (true, true)] {
         let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
         let fx = setup_circle(3, &[one.url(), two.url()]).await;
-        co_admin_on(&fx, &one, &two).await;
+        let reachable = co_admin_on(&fx, &one, &two).await;
         let (admin, mut others, group) = split(fx);
         let target = others.remove(1);
         let co = others.remove(0);
@@ -734,8 +740,13 @@ async fn the_fanout_rows_of_a_group_this_device_was_removed_from_are_deleted() {
             let _ = takes_in(&co, &group, &[removal]).await;
         }
         assert_eq!(removed(&co, &group), removes, "premise");
-        two.on_publish(|_| Verdict::Keep);
         let offers = (one.offers(), two.offers());
+        assert_eq!(
+            two.connections(),
+            0,
+            "premise: the other relay was not reached"
+        );
+        reachable.send_replace(true);
         let co = if restart { co.reopen() } else { co };
         // Past the relay's retry wait.
         co.clocks.advance(Duration::from_millis(HOUR_MS));
@@ -828,7 +839,7 @@ async fn a_rejoin_deletes_the_groups_fanout_rows() {
     // one relay is still owed, joined again on the user's press.
     let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
     let fx = setup_circle(3, &[one.url(), two.url()]).await;
-    co_admin_on(&fx, &one, &two).await;
+    let _unreached = co_admin_on(&fx, &one, &two).await;
     let (admin, mut others, group) = split(fx);
     let target = others.remove(1);
     let member = others.remove(0);
