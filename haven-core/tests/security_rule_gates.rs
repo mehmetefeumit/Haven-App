@@ -3415,6 +3415,7 @@ fn every_driver_is_given_its_mode_by_name() {
             "relay/live_sync/processor.rs: drive_burst_open",
             "relay/live_sync/processor.rs: burst_maintenance",
             "relay/retick.rs: next_receive_retick",
+            "relay/retick.rs: departure_wait_ms",
             "relay/runtime_transport.rs: set",
             "relay/runtime_transport.rs: mode",
             "relay/runtime_transport.rs: mode",
