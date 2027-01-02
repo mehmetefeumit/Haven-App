@@ -469,20 +469,22 @@ async fn what_waited_behind_a_failed_confirm_is_read_by_the_finish_only_call_tha
 
         let fresh = sealed_by(&others[1], &group, 48.5).await;
         let _ = relays[0].taken();
-        let handed = admin
+        let mut handed = admin
             .circle
             .ingest_for_test(&fresh)
             .await
             .expect("the next finish-only call runs");
-        let mut handed = handed;
-        handed.extend(settle(&admin, &group).await);
         handed.retain(is_a_fix);
         assert!(
             handed.len() == 2
                 && has_fix(&handed[..1], &others[0], 48.25)
                 && has_fix(&handed[1..], &others[1], 48.5),
-            "in_front {in_front}, dies {dies}: what waited behind the commit was not read \
-             ahead of the event the call was made with"
+            "in_front {in_front}, dies {dies}: what waited behind the commit was not read by \
+             that call, ahead of the event it was made with"
+        );
+        assert!(
+            !settle(&admin, &group).await.iter().any(is_a_fix),
+            "in_front {in_front}, dies {dies}: a location was handed on twice"
         );
         assert!(
             epoch(&admin, &group) == before + 1
@@ -496,16 +498,33 @@ async fn what_waited_behind_a_failed_confirm_is_read_by_the_finish_only_call_tha
     }
 }
 
-/// What a confirm's replay leaves stranded is all handed on by the next call,
-/// however much of it there is: the replay ends on an error at the first of
-/// twenty-one fixes, and the next wake hands on every one behind it, once
-/// and in the order it came. The one it failed at is stored by the next
-/// process at the latest.
+/// The hold that comes after one whose replay ended on an error.
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    /// A background drive that may not send.
+    Wake,
+    /// The foreground's drive.
+    Front,
+    /// A location sent from the background.
+    Seal,
+}
+
+/// What a confirm's replay leaves stranded is all handed on by the next drive
+/// or send, whichever it is and however much of it there is: the replay ends
+/// on an error at the first of twenty-one fixes, and that hold hands on every
+/// one behind it, before anything else and in the order it came. A send is
+/// made all the same, and no later hold hands on any of them again. The one
+/// the replay failed at is stored by the next process at the latest.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_a_confirms_replay_left_stranded_is_all_handed_back_by_the_next_call() {
+async fn what_a_confirms_replay_left_stranded_is_handed_on_first_by_the_next_drive_or_send() {
     const BEHIND: u32 = 20;
-    for in_front in [false, true] {
-        let (admin, others, group, relays, _) = a_hand_over_awaiting(&[Answer::Silent]).await;
+    for (in_front, next) in [
+        (false, Next::Wake),
+        (false, Next::Front),
+        (false, Next::Seal),
+        (true, Next::Wake),
+    ] {
+        let (admin, others, group, relays, latch) = a_hand_over_awaiting(&[Answer::Silent]).await;
         let before = epoch(&admin, &group);
         let (db, key) = mls_db(admin.dir.path());
         let struck = sealed_by(&others[0], &group, 48.25).await;
@@ -527,13 +546,38 @@ async fn what_a_confirms_replay_left_stranded_is_all_handed_back_by_the_next_cal
         set_stored_message_write_fault_naming_for_test(&db, &key, struck.id.as_bytes(), false)
             .expect("disarm");
         assert!(
-            resumed.errored && epoch(&admin, &group) == before + 1,
-            "premise: the commit was applied and its replay ended on an error"
+            resumed.errored
+                && epoch(&admin, &group) == before + 1
+                && !resumed.replayed.iter().any(is_a_fix),
+            "premise: the commit was applied, and its replay ended on an error at the first"
         );
-        let mut handed = resumed.replayed;
-        handed.extend(wakes(&admin, sends(May::NotPermitted)).await.replayed);
-        handed
-            .retain(|one| is_a_fix(one) && !has_fix(std::slice::from_ref(one), &others[0], 48.25));
+
+        let _ = relays[0].taken();
+        let handed = match next {
+            Next::Wake => wakes(&admin, sends(May::NotPermitted)).await.replayed,
+            Next::Front => {
+                let drive = admin.circle.drive_foreground(0).await.expect("a hold");
+                drive.resumed.replayed
+            }
+            Next::Seal => {
+                let sent = admin
+                    .circle
+                    .seal_location_driven(
+                        &group,
+                        &LocationMessage::new(51.5, -0.12),
+                        DriveMode::FinishOnly,
+                        latch.epoch(),
+                    )
+                    .await
+                    .expect("the send is answered");
+                assert!(
+                    matches!(sent.seal, LocationSeal::Sealed { .. })
+                        && relays[0].taken().len() == 1,
+                    "the send that handed on what was stranded was not itself made"
+                );
+                sent.replayed
+            }
+        };
         assert!(
             handed.len() == BEHIND as usize
                 && (0..BEHIND).zip(&handed).all(|(index, one)| has_fix(
@@ -541,15 +585,27 @@ async fn what_a_confirms_replay_left_stranded_is_all_handed_back_by_the_next_cal
                     &others[1],
                     latitude_of(index)
                 )),
-            "in_front {in_front}: what a confirm's replay left stranded was not all handed on \
-             by the next call, once each, in the order it came"
+            "in_front {in_front}, {next:?}: what a confirm's replay left stranded was not all \
+             handed on by the next hold, before anything else, in the order it came"
+        );
+
+        // Not again: by a wake, by the foreground, nor by an event taken in.
+        let fresh = sealed_by(&others[1], &group, 77.5).await;
+        let mut later = wakes(&admin, sends(May::NotPermitted)).await.replayed;
+        let drive = admin.circle.drive_foreground(0).await.expect("a hold");
+        later.extend(drive.resumed.replayed);
+        later.extend(takes_in(&admin, &group, &[fresh]).await);
+        later.retain(is_a_fix);
+        assert!(
+            later.len() == 1 && has_fix(&later, &others[1], 77.5),
+            "in_front {in_front}, {next:?}: a later hold handed on what was handed on before"
         );
 
         let admin = admin.reopen();
         let _ = settle(&admin, &group).await;
         assert!(
             stored_fix(&admin, &group, &others[0], 48.25),
-            "in_front {in_front}: the fix the replay failed at was lost"
+            "in_front {in_front}, {next:?}: the fix the replay failed at was lost"
         );
         assert!(
             told(&admin, &group)
