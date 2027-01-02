@@ -106,7 +106,9 @@
 #       BY DESIGN, in one finding that names the scenarios still to come. It is
 #       also red when the table is gone or its row count is not the pin below;
 #       when a `ported` row and the profiles disagree, in either direction; and
-#       when a file src/scenarios/s*.rs has no row. A scenario is held to its
+#       when a file src/scenarios/s*.rs has no row. Two rows that name one arm
+#       are red as well: the second would hold the count while another arm is
+#       gone. A scenario is held to its
 #       source file and its `pub mod` line from its first `ported` row on, not
 #       before: one whose rows are all `unported` is already the one finding,
 #       whether its file is not written yet or is in the tree uncompiled. The
@@ -160,7 +162,7 @@ readonly ARM_ROWS=92
 readonly SOAK_WORKFLOWS=3
 # Equality pin: a fixture added or removed without moving this line is a
 # self-test that no longer says what it runs.
-readonly SELF_TEST_FIXTURES=74
+readonly SELF_TEST_FIXTURES=76
 # The scheduler jobs L4/L7 skip by id, and why each has nothing to gate. Any
 # other job in a scheduler either calls the reusable or drives the rig itself.
 declare -A SCHEDULER_JOBS=(
@@ -737,6 +739,11 @@ check_arms_are_accounted_for() {
   bad="$(awk -F'\t' '$4 != "ported" && $4 != "unported"' <<<"${rows}" | grep -c . || true)"
   if (( bad )); then
     fail "${ARMS_TSV}: ${bad} row(s) have another number of cells than the table has columns, or a status that is neither \`ported\` nor \`unported\`."
+    rc=1
+  fi
+  bad="$(awk -F'\t' '$1 != "?" { print $1 "/" $2 }' <<<"${rows}" | sort | uniq -d | tr '\n' ' ')"
+  if [[ -n "${bad// }" ]]; then
+    fail "${ARMS_TSV} names arm(s) more than once (${bad% }). A second row keeps the count while another arm is gone."
     rc=1
   fi
   unported="$(awk -F'\t' '$4 == "unported" { n++; if (!($1 in s)) { s[$1]; ids = ids " " toupper($1) } }
@@ -1401,6 +1408,25 @@ YAML
   sed -i '/^S90\tpad-9\t/s/\tported\t/\tPORTED\t/; /^S90\tpad-9\t/s/\tweekly\t/\t-\t/' "${badstatus}/${ARMS_TSV}"
   sed -i 's/"pad-9", //' "${badstatus}/${PROFILE_DIR}/weekly.toml"
   _case "a status that is neither ported nor unported fails" 1 check_arms_are_accounted_for "${badstatus}"
+
+  # Red for its own clause and no other, so neither case leans on a neighbour.
+  _only_finding() { # _only_finding <root> <text>
+    local said
+    said="$(FAILED=0; check_arms_are_accounted_for "$1" 2>&1 >/dev/null || true)"
+    [[ "$(grep -c '^FAIL: ' <<<"${said}")" == 1 && "${said}" == *"$2"* ]] || fail "not the one finding"
+  }
+  _cells_finding() { _only_finding "$1" 'another number of cells'; }
+  _twice_finding() { _only_finding "$1" 'more than once (s90/pad-10)'; }
+  local badcells="${tmp}/badcells"; _mk_arms "${badcells}"
+  sed -i '/^S90\tpad-9\t/s/$/\tone cell too many/' "${badcells}/${ARMS_TSV}"
+  sed -i 's/"pad-9", //' "${badcells}/${PROFILE_DIR}/weekly.toml"
+  _case "a row with another number of cells is its own finding" 0 _cells_finding "${badcells}"
+
+  # One arm gone and another named twice: the count still meets its pin.
+  local duplicate="${tmp}/duplicate"; _mk_arms "${duplicate}"
+  sed -i '/^S90\tpad-9\t/s/pad-9/pad-10/' "${duplicate}/${ARMS_TSV}"
+  sed -i 's/"pad-9", //' "${duplicate}/${PROFILE_DIR}/weekly.toml"
+  _case "an arm named by two rows is its own finding" 0 _twice_finding "${duplicate}"
 
   local unrun="${tmp}/unrun"; _mk_arms "${unrun}"
   sed -i 's/, "rolling-outage"\]/]/' "${unrun}/${PROFILE_DIR}/weekly.toml"
