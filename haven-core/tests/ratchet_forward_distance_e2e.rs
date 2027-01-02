@@ -386,12 +386,13 @@ fn the_forward_distance_boundary_is_mdks_own_and_a_self_update_resets_it() {
     alice_group
         .merge_pending_commit(&alice.provider)
         .expect("alice merges her own repair commit");
-    assert_ne!(
+    // `assert!`, not `assert_ne!`: a key is never formatted (Security Rule 15).
+    assert!(
         alice_group
             .own_leaf_node()
             .expect("alice's leaf")
-            .encryption_key(),
-        &leaf_before,
+            .encryption_key()
+            != &leaf_before,
         "the repair rotates the repairer's leaf key"
     );
 
