@@ -951,7 +951,6 @@ async fn a_relay_that_wants_authentication_is_read_before_the_change_awaiting_it
         .leave_circle_driven(group, 0)
         .await
         .expect("the admin asks to leave");
-    // The relay has answered nothing else since: the milder cause stands.
     assert_eq!(
         recovery(admin, group, true).await,
         Some(RecoveryCause::Leaving),
