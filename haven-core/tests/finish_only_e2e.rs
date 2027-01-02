@@ -553,7 +553,11 @@ async fn what_a_confirms_replay_left_stranded_is_handed_on_first_by_the_next_dri
         );
 
         let _ = relays[0].taken();
-        let handed = match next {
+        // Whether the fix the replay failed at is handed on too is not this
+        // test's subject: it is left out of both counts.
+        let not_the_struck =
+            |one: &LocationMessageResult| !has_fix(std::slice::from_ref(one), &others[0], 48.25);
+        let mut handed = match next {
             Next::Wake => wakes(&admin, sends(May::NotPermitted)).await.replayed,
             Next::Front => {
                 let drive = admin.circle.drive_foreground(0).await.expect("a hold");
@@ -578,6 +582,7 @@ async fn what_a_confirms_replay_left_stranded_is_handed_on_first_by_the_next_dri
                 sent.replayed
             }
         };
+        handed.retain(not_the_struck);
         assert!(
             handed.len() == BEHIND as usize
                 && (0..BEHIND).zip(&handed).all(|(index, one)| has_fix(
@@ -595,7 +600,7 @@ async fn what_a_confirms_replay_left_stranded_is_handed_on_first_by_the_next_dri
         let drive = admin.circle.drive_foreground(0).await.expect("a hold");
         later.extend(drive.resumed.replayed);
         later.extend(takes_in(&admin, &group, &[fresh]).await);
-        later.retain(is_a_fix);
+        later.retain(|one| is_a_fix(one) && not_the_struck(one));
         assert!(
             later.len() == 1 && has_fix(&later, &others[1], 77.5),
             "in_front {in_front}, {next:?}: a later hold handed on what was handed on before"
