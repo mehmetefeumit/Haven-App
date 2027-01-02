@@ -278,7 +278,10 @@ backgrounded state changed, and both are properties of the UI isolate rather tha
    resume. Before P1 that pause path stopped only publishing, so a backgrounded Android device with
    sharing off went on holding a standing engine socket until the OS froze the process. The restart
    is cheap because P4-1's bounded inbox lookback landed in the same phase: a re-anchor asks the
-   inbox for ≤ 96 h (4 days since decision 231), never 7 days.
+   inbox for ≤ 96 h (4 days since decision 231), never 7 days. Sends end earlier than the engine: with
+   sharing off, at the first `hidden`, when no view of Haven is visible any more, and not at
+   `inactive`, where a visible Haven goes on sharing (`FrontDeparture`; `haven-core/SECURITY.md`
+   "Circle changes and locations", paragraph 18).
 
    **The `!isIOS` form missed the iOS sharing-OFF arm, which P4 closed.** It made the rule false
    there, so an iPhone whose owner had explicitly turned background sharing off still held every
@@ -717,8 +720,9 @@ triple consent gating, presence-only logging, M10.1 pending-wipe interaction; wo
 wake holds a full `CircleManagerFfi` but invokes only `run_catchup_all_circles`, which never authors,
 `try_acquire_background` yielding to any authoring writer; per-platform triggers — all as first written:
 the yield went at Dark Matter, replaced by the Rule-14 session guard that fails a racing wake closed, and
-since W9o-1b the wake also carries a leave on, claiming no foreground, and makes no commit; see that
-subsection). The
+since W9o-1b an Android wake also carries a leave on, claiming no foreground, and since the
+background-sends permission (`BackgroundSendsFfi`) a wake may send a circle's change, never a
+location, where it was permitted to; see that subsection). The
 persistent-connection disclosure remains an M11 item. Owner checklist = §6 (canonical; no separate
 file).
 
@@ -1394,7 +1398,7 @@ opt-out remains enforced even on stale builds.
 | Flag flip is complete & stays flipped | guard 14a + flipped unit pin |
 | Registration actually registers (flag ON) | Phase A dumpsys assert |
 | Worker isolate boots Rust+keyring+SQLCipher cold | Phase A `bootstrap ok` marker |
-| Worker terminates in receive-only chokepoint, not authoring (since W9o-1b: the receive, then a leave's carry-on claiming no foreground, which makes no commit — SECURITY.md "Scheduled background wakes (M7)") | guard 14f + code review + Phase A counters |
+| Worker terminates in receive-only chokepoint, not authoring (since W9o-1b: the receive, then what the wake was permitted to send of a circle's changes and a leave's carry-on claiming no foreground, never a location — SECURITY.md "Scheduled background wakes (M7)") | guard 14f + code review + Phase A counters |
 | Sweep decrypts real peer MLS traffic | Phase A `locations>=1` (pinned locally first) |
 | Consent gate blocks a leaked wake w/ zero network | Phase C2 marker + strfry-silence |
 | NEW pending-wipe gate blocks w/ zero network | unit order tests + Phase C1 |

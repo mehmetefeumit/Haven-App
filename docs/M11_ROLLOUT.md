@@ -151,7 +151,7 @@ The socket no longer persists through a backgrounded period on iOS. Since P4 the
 branch is PAUSED between publishes: `LiveSyncCore::pause_subscriptions` CLOSEs every REQ and
 terminates every relay (`client.disconnect()`, never `shutdown()`), so the crate's per-relay
 connection task and its 55 s pinger exit with it, and each publish tick opens ONE bounded burst
-(`open_background_burst` → settle → publish → fold → `settle_before_pause` → pause → shut the
+(`open_background_burst_within` → settle → publish → fold → `settle_before_pause` → pause → shut the
 publish pool) before closing again. A pause that drives no burst runs the same teardown through
 `BackgroundBurstCoordinator.closeIdle`. With background sharing OFF the iOS pause now STOPS the
 engine, as Android's does — `MapShell.shouldStopLiveSyncOnPause` is `!(isIOS &&

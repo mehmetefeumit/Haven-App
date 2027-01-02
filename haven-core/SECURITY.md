@@ -896,10 +896,11 @@ deleted in the same hold, whatever was answered. One a kill left behind is
 deleted at the next open and never sent: the core cannot tell whether its user
 still shares, and the next tick seals a fresher fix. A location whose record
 cannot be written is not sent. Turning sharing off stops a location that is
-waiting to be sealed. A commit applied while the bytes travel does not recall
-them. A sealed location crosses to the app as an opaque handle: its event, its
-circle's id and its relays stay in Rust, and the one accessor a test reads the
-event through exists in debug builds alone.
+waiting to be sealed or sent, and so does leaving the app with background
+sharing off (paragraph 18). A commit applied while the bytes travel does not
+recall them. A sealed location crosses to the app as an opaque handle: its
+event, its circle's id and its relays stay in Rust, and the one accessor a test
+reads the event through exists in debug builds alone.
 
 Proof: `a_location_is_not_sent_when_a_send_could_outlive_its_own_expiration`,
 `once_one_relay_took_a_location_the_others_are_not_waited_for`
@@ -1262,6 +1263,33 @@ tick without it repairs only the REQ that is due. A pass belongs to the stretch
 of the lifecycle it began in: a pause narrows it, nothing widens it, and it
 begins no further circle.
 
+The front ends when no view of Haven is visible, not when Haven loses the
+focus. Once it has ended, no location is sealed and no change of a circle is
+begun or sent again unless it was asked for in front or the user allowed
+background sharing (paragraph 2). The departure is made at the first `hidden`,
+in the dispatch itself (`FrontDeparture.onState`,
+`haven/lib/src/services/front_departure.dart`, the first statement of
+MapShell's `didChangeAppLifecycleState`), and again as the first statement of
+the `paused` and the `detached` handlers: it tells the session that the app has
+left (`LiveSyncFfi::leave_front`) and, with background sharing off or
+unreadable, ends every send that waits on the latch's token
+(`RelayManagerFfi::end_background_sends`). A location's seal carries that token
+wherever it was asked, so the end stops it before it is sealed and again before
+each relay is written to. `inactive` ends nothing: a Haven that is visible
+without the focus (Android's notification shade, a system dialog, the unfocused
+half of a split screen; iOS's Control Center, an incoming call, the app
+switcher) goes on sharing, because the two publishers ask whether the app is
+visible (`appIsVisible`) and only then whether the user shares in the
+background. A circle change the user asks for is begun only with the focus,
+Leave apart: every claim handed to the bridge is the strict `resumed`
+(`appIsResumed`). Two limits. A send under way while the app animates off the
+screen, between `inactive` and `hidden`, can complete, as can an attempt
+already being written at `hidden`. And what was asked of the bridge in front, a
+circle change the user made included, ends as it began, a location excepted; so
+does a full hold of the live session already under way at the departure, which
+may still make a first send in its current runtime call and begins no other
+circle.
+
 A pause that lands during a start waits for it and then pauses the session it
 made; a stop ends the start, and nothing takes a running session from it. The
 app starts no session while it is away on a branch whose pause stops the engine
@@ -1297,7 +1325,20 @@ Proof: `only_the_foreground_makes_commits_and_a_pause_drives_nothing`,
 `a_bursts_measured_end_is_not_stretched_by_a_clock_set_back`
 (`live_plane_drive_e2e.rs`);
 `haven/test/lints/foreground_claim_strict_read_test.dart`,
-`haven/test/services/background_burst_coordinator_test.dart`.
+`haven/test/services/background_burst_coordinator_test.dart`. Where the front
+ends: `haven/test/services/front_departure_test.dart` ("losing the focus alone is
+no departure", "on the way out, the departure is made once at `hidden`", "past
+the bridge call: its token is ended before the pause first waits");
+`haven/test/lints/lifecycle_handler_reread_test.dart` ("every pause tells the
+session and the background sends before anything else it does");
+`haven/test/providers/location_publish_scheduler_provider_test.dart` ("beside a
+focused neighbour or under the shade Haven is open");
+`haven/test/providers/location_sharing_provider_test.dart` ("on screen without
+the focus, background sharing off");
+`an_entry_asked_before_the_app_left_enters_nothing`
+(`relay/live_sync/session.rs`);
+`a_stop_before_the_seal_is_answered_stopped_and_sends_nothing`
+(`haven/rust_builder/src/api.rs`).
 
 **19. When a relay blames the clock.** Every publish path keeps one rule
 (`clock_skew::classify_publish_outcome`). A send is a clock refusal only when
@@ -3336,24 +3377,24 @@ below).
 admin-side record of a departing member's intent (it deliberately never acts on
 the peeked, unauthenticated `SelfRemove` sender, which closes a forged-removal
 vector), so there is no automatic admin-side backstop: a stale ghost is
-recoverable only by a normal manual admin removal. Crashing no longer
-matters: the intent is durable, and the Android foreground service and
-WorkManager carry the leave on, where permitted to send, without the app being
-opened. Two cases stay
-automatically unconverged. (1) The bound: in the first hold past `LEAVE_BOUND_MS`
-(a day after the press) that has offered the leave's step, the leaver ends the
-leave on its own device whether or not any member committed it, and if its last
-proposal was for an epoch the circle has since left, no member ever commits that
-stale proposal. (2) No wake that may send: the
-leaver's device takes none before the bound — switched off, or background
-sharing off with the app never opened again (every background carry-on runs
-only under that consent), or no background call permitted to send — while its
-`SelfRemove` was deferred or lost the order race.
-In either case a stale roster ghost remains until an admin removes it. This is not a confidentiality regression for peers: the ghost is a
-departing, trusted, non-adversarial member who stays authorized until removed —
-exactly the posture of a member who had not yet chosen to leave — so no
-forward-secrecy property is weakened for anyone else. It is net-positive versus
-the unbounded ghost that a race-losing leave would otherwise leave behind.
+recoverable only by a normal manual admin removal. Crashing does not matter:
+the intent is durable, and the Android foreground service and WorkManager carry
+the leave on, where permitted to send, without the app being opened. Two cases
+stay automatically unconverged. (1) The bound: at the first hold that may send,
+past `LEAVE_BOUND_MS` (a day after the press), that finds the leave's step made
+or none to make (item 10), the leaver ends the leave on its own device whether
+or not any member committed it, and if its last proposal was for an epoch the
+circle has since left, no member ever commits that stale proposal. (2) No wake
+that may send: the leaver's device takes none before the bound — switched off,
+or the app not opened with background sharing off (every background carry-on
+runs only under that consent) or no background call permitted to send — while
+its `SelfRemove` was deferred or lost the order race. In either case a stale
+roster ghost remains until an admin removes it. This is not a confidentiality
+regression for peers: the ghost is a departing, trusted, non-adversarial member
+who stays authorized until removed — exactly the posture of a member who had
+not yet chosen to leave — so no forward-secrecy property is weakened for anyone
+else. It is net-positive versus the unbounded ghost that a race-losing leave
+would otherwise leave behind.
 
 ### Outer kind:445 metadata: group-governed NIP-40 expiration
 
@@ -4672,16 +4713,19 @@ Twelve residuals, none of them optional:
       KeyPackage and relay-list ticks, gated at arming only, fire, and contact
       their relays only if their caller claims the foreground or, for the
       relay-list one, is permitted to send.
-    - Mounted under `inactive` (neither the Android nor the iOS embedder
-      sends `hidden`, so no binding rests on it at a mount there): the mount
-      starts a session — unclaimed, staging nothing, arming no drive timer
-      and no heal timer — that holds its group and inbox REQs and their
-      sockets for as long as the process stays there, and the start-up's
-      relay contact waits for the first resume. Nothing pauses the session
-      while the process stays there, and its publishes are not bursts; if the
-      app leaves `inactive` for the background, `paused` is dispatched and
-      the pause handler runs then (iOS sends `inactive` from
-      `viewWillAppear` whatever follows).
+    - Mounted under `inactive` (neither the Android nor the iOS embedder sends
+      `hidden`, so no binding rests on it at a mount there): the mount starts
+      a session — unclaimed, staging nothing, arming no drive timer and no
+      heal timer — that holds its group and inbox REQs and their sockets for
+      as long as the process stays there, and the start-up's relay contact
+      waits for the first resume. Nothing pauses the session while the process
+      stays there, and its publishes are not bursts. They do not ask whether
+      background sharing is on, since `inactive` reads as visible; in a
+      process iOS reports as backgrounded the native stream refuses to start
+      without it and no one-shot runs, so with sharing off there is no fix to
+      seal. If the app leaves `inactive` for the background, `hidden` makes
+      the departure, `paused` is dispatched and the pause handler runs then
+      (iOS sends `inactive` from `viewWillAppear` whatever follows).
     - Mounted under `paused`: the shell takes the pause it was never
       dispatched (`pausedAtMount`). It stamps no foreground and, once the
       background-sharing consent has loaded (or 5 s after the iOS session

@@ -321,7 +321,10 @@ this document and in `POWER_EFFICIENCY_PLAN.md`. Read the five-wedge framing bel
   stays: while an eviction is due and unmade its circle's sends are deferred
   (`SendHeld::DepartureDue`) until a foreground — a real gap on a rarely-foregrounded device; a
   commit recorded in the foreground that no relay may hold gets no first transmission from a
-  background wake, so its circle is silent and deaf until the app is opened (tracker T-FANOUT (41));
+  background wake, so its circle is silent and deaf until the app is opened (tracker T-FANOUT (41))
+  — *both narrowed since the background-sends permission (`BackgroundSendsFfi`): a background call
+  its caller was permitted to send in makes that eviction and that first transmission too, and one
+  not permitted makes neither (tracker T-SENDS-LATCH)*;
   and the engine's own `Unrecoverable` verdict is still reported per circle (on the live plane, and
   through a circle's own decrypt on either plane).
 - Full record: `POWER_EFFICIENCY_PLAN.md` §4 OD4-c and §5.4 (L-121 the decision, L-133 the
