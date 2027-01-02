@@ -1823,13 +1823,15 @@ fn assert_no_change_is_resolved_outside_the_runtime() {
             && !abandon.contains("run_due_maintenance"),
         "the abandon sends the commit it stages",
     );
-    // A record is removed only by the open's sweep, the replaced copy's end and
-    // the drop of what holds no commit.
+    // A record is removed only by the open's sweep, the replaced copy's end,
+    // the drop of what holds no commit and the retirement of a proposal made
+    // for an epoch its circle has left.
     assert_eq!(
         callers("delete_outbound_fanout("),
         [
             "haven-core/src/nostr/mls/changes.rs: drop",
             "haven-core/src/nostr/mls/changes.rs: sweep_location_rows",
+            "haven-core/src/nostr/mls/host.rs: retire_stale_proposals",
             "haven-core/src/nostr/mls/open.rs: drop_unstaged_records",
             "haven-core/src/nostr/mls/open.rs: sweep_stale_fanouts",
             "haven-core/src/nostr/mls/open.rs: sweep_stale_fanouts",
@@ -3974,8 +3976,63 @@ fn no_product_path_leaves_a_group_change_queued() {
             "nostr/mls/changes.rs: settle_refused_drains",
             // The self-update an abandoned removal is undone with.
             "nostr/mls/host.rs: abandon_staged_removal",
+            // The leave a proposal for an epoch its circle has left was made
+            // from: MDK keeps the request, and proposes it again.
+            "nostr/mls/host.rs: retire_stale_proposals",
         ],
         "a queued change is deleted somewhere new",
+    );
+    // That retirement takes a standalone proposal of this circle's alone, made
+    // for an epoch earlier than the one the circle has settled at: never a
+    // commit's record, a location's, or anything while a commit is pending.
+    // The intent goes first, and a record whose intent could not go is kept.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    assert_body(
+        &host,
+        "fn retire_stale_proposals(",
+        "{ if !matches!(self.rt.epoch_state(group), Some(EpochState::Stable { .. })) { return; }
+            let store = &self.host.store;
+            let retire = |row: &OutboundFanout, live: EpochId| -> StorageResult<()> {
+                if row.mls_state() != FanoutMlsState::NotApplicable
+                    || row.application_message().is_some() { return Ok(()); }
+                match self.host.stored_proposal(row.message_id())? {
+                    Some((of, made_for)) if of == *group && made_for < live => {}
+                    _ => return Ok(()),
+                }
+                if let Some(intent) = row.queued_intent_id() {
+                    match store.delete_queued_outbound_intent(intent) {
+                        Ok(()) | Err(StorageError::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                store.delete_outbound_fanout(row.message_id())
+            };
+            let kept = store.get_group(group).and_then(|record| {
+                let rows = store.list_outbound_fanouts_for_group(group)?;
+                Ok(rows.iter().filter(|row| retire(row, record.epoch).is_err()).count())
+            });
+            if !matches!(kept, Ok(0)) {
+                log::warn!(\"[Host] a proposal's record could not be read or deleted\");
+            } }",
+        "the retirement of a proposal's record takes something else, or at another time",
+    );
+    assert_callers(
+        "retire_stale_proposals(",
+        &["nostr/mls/host.rs: advance"],
+        "a proposal's record is retired from somewhere new",
+    );
+    assert_callers(
+        "stored_proposal(",
+        &["nostr/mls/host.rs: retire_stale_proposals"],
+        "a proposal is read in any state from somewhere new",
+    );
+    assert!(
+        squash(fn_body(&host, "pub(super) async fn advance(").expect("advance")).contains(
+            "returnErr(NotMade::RemovalUnsent);}self.retire_stale_proposals(group);\
+             self.in_flight=true;letadvanced=Box::pin(self.rt\
+             .advance_convergence_with_publication_progress_and_yield("
+        ),
+        "a proposal's record is retired elsewhere than just before the runtime's advance",
     );
     assert_body(
         &changes,
