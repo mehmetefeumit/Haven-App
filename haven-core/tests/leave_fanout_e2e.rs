@@ -3,520 +3,724 @@
 //! the engine for a new one; and the leave ends at a bound measured from the
 //! instant it was asked for.
 //!
-//! Real MDK engines over `SQLCipher` stores; the transport is scripted, so no
-//! socket is opened and no clock but the driver's own is waited on.
+//! Real MDK engines over `SQLCipher` stores, driven through the circle API.
+//! Every relay is a loopback one the test scripts, and a leave's instants are
+//! the ones each call is given.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod helpers;
 
-use haven_core::circle::CircleError;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cgka_traits::transport_adapter::OutboundFanout;
+use futures::FutureExt as _;
+use haven_core::circle::{
+    CircleError, CircleManager, CircleStorage, DriveHold, CIRCLES_DB_FILENAME,
+};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, SendIntent};
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
+use haven_core::nostr::mls::{ChangeNote, CommitNotes as _};
 use haven_core::relay::fanout::{
-    DriveMode, LeaveStatus, LocationPublish, LocationSeal, ModeSource, Publishing, SendHeld,
-    LEAVE_BOUND_MS, RETRY_MAX_MS, ROW_BUDGET_MS,
+    EvolutionStatus, LeaveStatus, LocationSeal, RecoveryCause, SendHeld, LEAVE_BOUND_MS,
 };
-use helpers::drive::{
-    epoch, leave_of, make_a_departure_due, ngid, sealed_by, staged_ref, through, within,
-    ManualClock, Recorder,
-};
-use helpers::stranded::{split, staged};
-use helpers::{assert_no_needles, capture_haven_log, setup_circle, CircleMember};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, SendsLatch};
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::{RelayManager, VerifiedEvent};
+use nostr::prelude::Event;
 
-const ONE: &str = "wss://one.leave-canary7c2d.example.com";
-const FULL: DriveMode = DriveMode::Full;
-const FINISH_ONLY: DriveMode = DriveMode::FinishOnly;
-const ROOM_MS: u64 = 2 * ROW_BUDGET_MS;
+use helpers::drive::{
+    epoch, eviction_due_in, finishes, lands_while_waiting, leave_of, make_a_departure_due, ngid,
+    records_of, roster, sealed_by, staged, takes_in, HOUR_MS, MINUTE_MS, SECOND_MS,
+};
+use helpers::removals::store;
+use helpers::stranded::{mls_db, split};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log, found_circle, haven_core_lines,
+    setup_circle, setup_circle_of, CircleMember, ClosedMember,
+};
+
+// ── The circle's relay ───────────────────────────────────────────────────────
+
+/// A loopback relay that notes every event it is offered, kept or not.
+struct Wire {
+    relay: ScriptedRelay,
+    offered: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Wire {
+    /// A relay that keeps what it is sent.
+    fn start() -> Self {
+        let wire = Self {
+            relay: ScriptedRelay::start(),
+            offered: Arc::default(),
+        };
+        wire.says(|| Verdict::Keep);
+        wire
+    }
+
+    /// What the relay makes of every event from here on.
+    fn says(&self, verdict: impl Fn() -> Verdict + Send + Sync + 'static) {
+        let offered = Arc::clone(&self.offered);
+        self.relay.on_publish(move |event| {
+            offered.lock().expect("the log").push(event.clone());
+            verdict()
+        });
+    }
+
+    /// The relay takes an event and its connection ends with no answer: it
+    /// may hold the event.
+    fn goes_silent(&self) {
+        self.says(|| Verdict::HangUp);
+    }
+
+    /// What the relay was offered since this was last asked.
+    fn offered(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.offered.lock().expect("the log"))
+    }
+}
+
+/// Only a location carries an expiration.
+fn is_location(event: &Event) -> bool {
+    event.tags.expiration().is_some()
+}
+
+// ── What a member does ───────────────────────────────────────────────────────
 
 fn fix() -> LocationMessage {
     LocationMessage::new(48.85, 2.35)
 }
 
-/// What a seal through `driver` answered: the event, or why there was none.
-async fn seal(
-    driver: &Publishing<'_, ScriptedFanout>,
+/// What a location asked of `member` in a hold of `mode` is answered: the
+/// event sent, or what held it.
+async fn seal(member: &CircleMember, group: &GroupId, mode: DriveMode) -> Result<Event, SendHeld> {
+    seal_under(member, group, mode, 0).await
+}
+
+/// [`seal`] under `token`, the sends' epoch the caller read.
+async fn seal_under(
     member: &CircleMember,
     group: &GroupId,
-) -> Result<nostr::prelude::Event, SendHeld> {
-    match driver
-        .seal_location(&member.circle, group, &fix())
+    mode: DriveMode,
+    token: u64,
+) -> Result<Event, SendHeld> {
+    let asked = member
+        .circle
+        .seal_location_driven(group, &fix(), mode, token)
         .await
-        .expect("the seal runs")
-        .seal
-    {
-        LocationSeal::Sealed { event, .. } => Ok(*event),
+        .expect("the seal runs");
+    match asked.seal {
+        LocationSeal::Sealed { event, .. } => Ok(*event.expect("premise: the sealed event")),
         LocationSeal::Deferred(held) => Err(held),
+        LocationSeal::Stopped => panic!("the seal was stopped"),
     }
 }
 
-/// The payloads of the calls made since the last read: the proposal's
-/// bytes as each relay was handed them.
-fn payloads(transport: &ScriptedFanout) -> Vec<Vec<u8>> {
-    transport
-        .calls()
-        .into_iter()
-        .map(|call| call.payload)
-        .collect()
-}
-
-/// The circle store of `member`, opened beside its own handle.
-fn circle_store(member: &CircleMember) -> rusqlite::Connection {
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    rusqlite::Connection::open(
-        member
-            .dir
-            .path()
-            .join(haven_core::circle::CIRCLES_DB_FILENAME),
+/// Whether a location asked of `member` now is held by the leave, in the app
+/// in front and in a call that may make nothing new.
+async fn held_as_leaving(member: &CircleMember, group: &GroupId) -> bool {
+    matches!(
+        seal(member, group, DriveMode::Full).await,
+        Err(SendHeld::Leaving)
+    ) && matches!(
+        seal(member, group, DriveMode::FinishOnly).await,
+        Err(SendHeld::Leaving)
     )
-    .expect("the circle store opens")
 }
 
-/// Writes `member`'s leave intent the way a process that died right after
-/// writing it leaves it: the circle store's row, and nothing in the engine.
-fn intent_only(member: &CircleMember, group: &GroupId, at_secs: u64) {
-    let rows = circle_store(member)
-        .execute(
-            "INSERT INTO user_settings (key, value) VALUES (?1, ?2)",
-            [
-                format!("leave_intent_v1:{}", hex::encode(group.as_slice())),
-                at_secs.to_string(),
-            ],
-        )
-        .expect("the intent is written");
-    assert_eq!(rows, 1, "premise");
+/// Why `member` cannot share, as its circle's card reads it in front of the
+/// user and behind.
+async fn causes(member: &CircleMember, group: &GroupId) -> [Option<RecoveryCause>; 2] {
+    let read = |foreground| async move {
+        member
+            .circle
+            .circle_recovery_for_test(group, foreground)
+            .await
+            .expect("the circle is read")
+    };
+    [read(true).await, read(false).await]
 }
 
-/// From the instant Leave is pressed nothing of the circle is sealed or
-/// sent, on any entry and in any mode — the legacy send, the driver's seal
-/// in the full mode and in a drive that only finishes, and after a restart
-/// — and a location sealed just before is not sent after. A burst, a
-/// session only started and a process with no live plane reach a circle
-/// through these two entries alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pending_leave_stops_location_publishing_on_every_plane_immediately() {
-    let fx = setup_circle(3, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+const LEAVING: [Option<RecoveryCause>; 2] =
+    [Some(RecoveryCause::Leaving), Some(RecoveryCause::Leaving)];
+
+/// `member` presses Leave at `now_ms`.
+async fn press(member: &CircleMember, group: &GroupId, now_ms: u64) -> LeaveStatus {
+    member
+        .circle
+        .leave_circle_driven(group, now_ms)
+        .await
+        .expect("the leave is accepted")
+        .status
+}
+
+/// `member`'s leave is carried on at `now_ms` by the app in front.
+async fn carried_on(member: &CircleMember, group: &GroupId, now_ms: u64) -> LeaveStatus {
+    member
+        .circle
+        .resume_leave_driven(group, now_ms, DriveHold::Foreground)
+        .await
+        .expect("the leave carries on")
+        .status
+}
+
+/// `member`'s leave is carried on by the app in front, each time past the
+/// engine's window and every relay's wait, until it reads proposed or the
+/// drives run out: the caller asserts which.
+async fn carried_until_proposed(
+    member: &CircleMember,
+    group: &GroupId,
+    now_ms: u64,
+) -> LeaveStatus {
+    let mut status = LeaveStatus::Pending;
+    for _ in 0..6 {
+        driven(member, now_ms).await;
+        status = carried_on(member, group, now_ms).await;
+        if status == LeaveStatus::Proposed {
+            break;
+        }
+    }
+    status
+}
+
+/// The app in front drives `member`'s session at `now_ms`, every relay's
+/// retry wait past.
+async fn driven(member: &CircleMember, now_ms: u64) {
+    member.clocks.advance(Duration::from_millis(HOUR_MS));
+    let _ = member
+        .circle
+        .drive_foreground(now_ms)
+        .await
+        .expect("the foreground drives");
+}
+
+/// Whether `member` still lists `group`.
+fn listed(member: &CircleMember, group: &GroupId) -> bool {
+    member.circle.get_circle(group).expect("read").is_some()
+}
+
+/// A commit of `member`'s own its one relay, `wire`, was sent and never
+/// answered for: it stays pending. The commit as it was offered.
+async fn stages_a_commit(member: &CircleMember, group: &GroupId, wire: &Wire) -> Event {
+    wire.goes_silent();
+    let _ = wire.offered();
+    let asked = member
+        .host()
+        .drive()
+        .await
+        .expect("a hold")
+        .send_host_change(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await;
+    assert!(matches!(asked, Ok(Ok(_))), "the commit is asked for");
+    assert!(
+        staged(member, group).await.is_some(),
+        "premise: the commit is pending",
+    );
+    let mut sent = wire.offered();
+    assert_eq!(sent.len(), 1, "premise: the commit was sent once");
+    sent.remove(0)
+}
+
+/// `member`'s MLS store, opened beside its live session.
+fn mls_store(member: &CircleMember) -> rusqlite::Connection {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (db, key) = mls_db(member.dir.path());
+    let store = rusqlite::Connection::open(db).expect("the MLS store opens");
+    store
+        .pragma_update(None, "cipher_compatibility", 4_i64)
+        .and_then(|()| store.pragma_update(None, "key", key.as_secret_str()))
+        .expect("the store's key is given");
+    store
+}
+
+/// How many changes the engine of `member` holds queued.
+fn queued(member: &CircleMember) -> i64 {
+    mls_store(member)
+        .query_row("SELECT count(*) FROM cgka_queued_outbound", [], |row| {
+            row.get(0)
+        })
+        .expect("the queue is counted")
+}
+
+/// A member of a circle of two on a relay that never answers, who pressed
+/// Leave at 0, and whose process ended after the engine recorded the request
+/// and before the record of its proposal was written: no relay is owed it.
+async fn a_request_without_its_record() -> (CircleMember, CircleMember, GroupId, Wire) {
+    let wire = Wire::start();
+    let (admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let before = seal(&driver, &member, &group)
-        .await
-        .unwrap_or_else(|_| panic!("premise: a location is sealed before the leave"));
-
-    let left = driver
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave is accepted");
-    assert!(left.status == LeaveStatus::Proposed, "premise: proposed");
-
-    assert!(
-        matches!(
-            driver.publish_location(&member.circle, &before).await,
-            LocationPublish::Ended | LocationPublish::Superseded
-        ) && transport.location_call_count() == 0,
-        "a location sealed before Leave was pressed was sent after it",
-    );
-    let narrow = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    assert!(
-        matches!(seal(&driver, &member, &group).await, Err(SendHeld::Leaving))
-            && matches!(seal(&narrow, &member, &group).await, Err(SendHeld::Leaving)),
-        "a location was sealed for a circle this device is leaving",
-    );
+    wire.goes_silent();
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Pending);
+    let gone = mls_store(&member)
+        .execute("DELETE FROM cgka_outbound_fanout", [])
+        .expect("the record goes");
+    assert_eq!(gone, 1, "premise: the proposal had its record");
     let member = member.reopen();
     assert!(
-        matches!(seal(&driver, &member, &group).await, Err(SendHeld::Leaving))
-            && transport.location_call_count() == 0,
-        "a restart ended the leave's hold on the circle's sharing",
+        records_of(&member, &group).await.is_empty()
+            && member
+                .host()
+                .reading()
+                .await
+                .expect("the session reads")
+                .leave_in_progress(&group)
+                .unwrap_or_else(|_| panic!("the request is read")),
+        "premise: the request stands and no record of it does",
     );
+    let _ = wire.offered();
+    (admin, member, group, wire)
+}
+
+// ── A departure due on a member ──────────────────────────────────────────────
+
+/// A circle of four whose member 1 has left and whose eviction of that member
+/// is due on `device`.
+struct DepartureDue {
+    gone: CircleMember,
+    device: CircleMember,
+    witness: CircleMember,
+    /// The proposal member 1 left by.
+    leave: Event,
+    group: GroupId,
+    wire: Wire,
+    /// What ends the sends of `device`'s process.
+    latch: Arc<SendsLatch>,
+}
+
+/// Starts a process over `closed`'s stores whose sends `latch` ends.
+fn opened_on(closed: ClosedMember, latch: &Arc<SendsLatch>) -> CircleMember {
+    let ClosedMember { keys, dir, clocks } = closed;
+    let circle = CircleManager::new_on_clocks_for_test(
+        dir.path(),
+        &keys,
+        Arc::new(RelayManager::new()),
+        Arc::clone(latch),
+        clocks.options(),
+    )
+    .expect("the member's stores open");
+    CircleMember {
+        circle: Arc::new(circle),
+        keys,
+        dir,
+        clocks,
+    }
+}
+
+async fn a_departure_due() -> DepartureDue {
+    a_departure_due_in(false).await
+}
+
+/// [`a_departure_due`], in a circle `device`'s process was started to hold as
+/// one whose routing id is another circle's too, if `collided`.
+async fn a_departure_due_in(collided: bool) -> DepartureDue {
+    let latch = Arc::<SendsLatch>::default();
+    let device = opened_on(CircleMember::new().closed(), &latch);
+    let wire = Wire::start();
+    let members = vec![
+        CircleMember::new(),
+        CircleMember::new(),
+        device,
+        CircleMember::new(),
+    ];
+    let fx = setup_circle_of(members, &[wire.relay.url()]).await;
+    let leave = leave_of(&fx, 1).await;
+    let (_admin, mut others, group) = split(fx);
+    let (gone, mut device, witness) = (others.remove(0), others.remove(0), others.remove(0));
+    if collided {
+        let notes = CircleStorage::new(&device.dir.path().join(CIRCLES_DB_FILENAME), None)
+            .expect("the circle store opens");
+        assert!(
+            notes.note(&group, ChangeNote::RoutingCollision),
+            "premise: the collision is noted",
+        );
+        device = opened_on(device.closed(), &latch);
+    }
+    make_a_departure_due(&device, &group, &leave).await;
+    // Caught up, as a sweep or the live plane's end of stored events makes it.
+    device.host().mark_caught_up(&group);
+    DepartureDue {
+        gone,
+        device,
+        witness,
+        leave,
+        group,
+        wire,
+        latch,
+    }
+}
+
+impl DepartureDue {
+    /// A background call's word that it may send, its token read now.
+    fn permitted(&self) -> BackgroundSends {
+        BackgroundSends {
+            permitted: true,
+            window: None,
+            epoch: self.latch.epoch(),
+        }
+    }
+
+    /// `call` is made while the session is held elsewhere, and the sends end
+    /// while it waits.
+    async fn ends_while_waiting<T>(&self, call: impl Future<Output = T>) -> T {
+        lands_while_waiting(self.device.host(), call, || self.latch.end()).await
+    }
+
+    /// Whether nothing was made of the eviction: nothing stands staged or
+    /// recorded, nothing was offered, and it is still owed.
+    async fn still_due(&self) -> bool {
+        staged(&self.device, &self.group).await.is_none()
+            && records_of(&self.device, &self.group).await.is_empty()
+            && self.wire.offered().is_empty()
+            && eviction_due_in(&self.device, &self.group).await.is_some()
+            && self.still_lists_the_member()
+    }
+
+    /// The engine's wait before it makes the eviction, which each try starts
+    /// anew, passes.
+    async fn falls_due_again(&self) {
+        let wait = eviction_due_in(&self.device, &self.group)
+            .await
+            .expect("premise: the eviction is owed");
+        self.device
+            .clocks
+            .step_the_window(Duration::from_millis(wait));
+        assert_eq!(
+            eviction_due_in(&self.device, &self.group).await,
+            Some(0),
+            "premise: the eviction is due",
+        );
+    }
+
+    fn still_lists_the_member(&self) -> bool {
+        roster(&self.device, &self.group).contains(&self.gone.pubkey_hex())
+    }
+}
+
+// ── What the press holds ─────────────────────────────────────────────────────
+
+/// From the instant Leave is pressed nothing of the circle is sealed or
+/// sent, whatever its relay makes of the request — nothing, or a refusal of
+/// any kind — in the app in front and in a call that may make nothing new,
+/// after a drive and after a restart; the circle's card says it is being
+/// left. A location sent just before is not sent after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_leave_stops_location_publishing_on_every_plane_immediately() {
+    for answer in [None, Some("blocked: no"), Some("auth-required: who")] {
+        let wire = Wire::start();
+        let (_admin, mut others, group) = split(setup_circle(3, &[wire.relay.url()]).await);
+        let member = others.remove(0);
+        assert!(
+            seal(&member, &group, DriveMode::Full).await.is_ok()
+                && wire.offered().iter().filter(|e| is_location(e)).count() == 1,
+            "premise: a location is sent before the leave",
+        );
+
+        wire.says(move || {
+            answer.map_or(Verdict::HangUp, |refused| {
+                Verdict::Refuse(refused.to_owned())
+            })
+        });
+        assert_eq!(press(&member, &group, 0).await, LeaveStatus::Pending);
+        assert!(
+            held_as_leaving(&member, &group).await,
+            "a location was sealed for a circle this device is leaving",
+        );
+        assert_eq!(causes(&member, &group).await, LEAVING);
+
+        let member = member.reopen();
+        assert!(
+            held_as_leaving(&member, &group).await,
+            "a restart ended the leave's hold on the circle's sharing",
+        );
+        assert_eq!(causes(&member, &group).await, LEAVING);
+        driven(&member, HOUR_MS).await;
+        assert!(
+            held_as_leaving(&member, &group).await,
+            "a drive ended the leave's hold on the circle's sharing",
+        );
+        let offered = wire.offered();
+        assert!(
+            !offered.is_empty() && !offered.iter().any(is_location),
+            "a location left after Leave was pressed, or the leave itself never did",
+        );
+    }
 }
 
 /// A leave proposal no relay acknowledged is sent again as the same bytes:
 /// the engine's own stored proposal, never a fresh one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_leave_proposal_is_redriven_byte_identical_in_a_quiet_circle() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent, Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-
-    let _ = driver
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave is accepted");
-    let first = payloads(&transport);
+    wire.goes_silent();
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Pending);
+    let first = wire.offered();
     assert!(first.len() == 1, "premise: the proposal was sent once");
 
     let member = member.reopen();
-    clock.set(LEAVE_BOUND_MS / 2);
-    let again = driver
-        .resume_leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave carries on");
-    let second = payloads(&transport);
+    assert_eq!(
+        carried_on(&member, &group, HOUR_MS).await,
+        LeaveStatus::Pending
+    );
     assert!(
-        again.status == LeaveStatus::Proposed && second.len() == 1 && second[0] == first[0],
+        wire.offered().is_empty(),
+        "premise: the relay is not due it yet"
+    );
+    wire.says(|| Verdict::Keep);
+    driven(&member, LEAVE_BOUND_MS / 2).await;
+    let again = carried_on(&member, &group, LEAVE_BOUND_MS / 2).await;
+    let second = wire.offered();
+    assert!(
+        again == LeaveStatus::Proposed
+            && second.len() == 1
+            && second[0].as_json() == first[0].as_json(),
         "a leave proposal was sent again as anything but the bytes first sent",
     );
 }
 
 /// A leave pressed while a commit of this device's is pending stops sharing
-/// at once, is not proposed while the circle cannot take one — the legacy
-/// entry fails plainly — and is proposed once the commit is applied.
+/// at once, is not proposed while the circle cannot take one, and is
+/// proposed once the commit is applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_pressed_while_a_commit_is_pending_stops_sharing_and_is_proposed_after_the_ack() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let effects = member
-        .session()
-        .send(SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .expect("the member stages a commit of its own");
-    let (_commit, pending) = staged(&effects);
+    let commit = stages_a_commit(&member, &group, &wire).await;
+    let before = epoch(&member, &group);
 
-    // The legacy leave fails plainly, and its intent stands.
-    assert!(
-        member.circle.propose_leave(&group).await.is_err()
-            && payloads(&transport).is_empty()
-            && member
-                .circle
-                .leave_intent_at(&group)
-                .expect("read")
-                .is_some(),
-        "a legacy leave behind a pending commit did not fail plainly, or let its intent go",
+    assert_eq!(
+        press(&member, &group, 0).await,
+        LeaveStatus::Pending,
+        "a leave behind a pending commit was not accepted as pending",
     );
-    let held = driver
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("a leave behind a pending commit is accepted");
     assert!(
-        held.status == LeaveStatus::Pending
-            && payloads(&transport).is_empty()
-            && matches!(seal(&driver, &member, &group).await, Err(SendHeld::Leaving)),
-        "a leave behind a pending commit was proposed, or let the circle share",
+        member.circle.leave_intent_at(&group).expect("read") == Some(0)
+            && held_as_leaving(&member, &group).await,
+        "a leave behind a pending commit let the circle share",
+    );
+    assert!(
+        wire.offered().iter().all(|sent| sent.id == commit.id)
+            && staged(&member, &group).await.is_some(),
+        "a leave was proposed behind a pending commit, or undid it",
     );
 
-    member
-        .session()
-        .confirm_published(pending)
-        .await
-        .expect("a relay took the commit");
-    let proposed = driver
-        .resume_leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave carries on");
+    wire.says(|| Verdict::Keep);
+    member.clocks.advance(Duration::from_millis(HOUR_MS));
+    let status = carried_until_proposed(&member, &group, HOUR_MS).await;
+    let sent = wire.offered();
     assert!(
-        proposed.status == LeaveStatus::Proposed && payloads(&transport).len() == 1,
+        status == LeaveStatus::Proposed
+            && epoch(&member, &group) == before + 1
+            && sent.len() == 2
+            && sent[0].as_json() == commit.as_json(),
         "the leave was not proposed once the pending commit was applied",
     );
 }
 
+// ── A process that ends inside a leave ───────────────────────────────────────
+
 /// A process that died after the engine recorded the leave and before its
-/// proposal was handed anywhere still ends the leave: the engine refuses a
-/// second proposal for that epoch, so nothing more is sent at it, and the
-/// leave ends at its bound, measured from the intent.
+/// proposal had a record still ends the leave: the engine proposes once per
+/// epoch, so nothing more is sent at this one, and the leave ends at its
+/// bound, measured from the press.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kill_between_the_leave_request_and_its_fanout_put_still_ends_the_leave() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
-    let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let _unsent = member
-        .circle
-        .propose_leave(&group)
-        .await
-        .expect("the engine records the leave")
-        .expect("a first proposal for the epoch");
-    let since_ms = u64::try_from(
-        member
-            .circle
-            .leave_intent_at(&group)
-            .expect("read")
-            .expect("premise: the intent stands"),
-    )
-    .expect("after 1970")
-        * 1_000;
-    let member = member.reopen();
-    let driver = through(&transport, &outbox, &clock, &FULL);
+    let (_admin, member, group, wire) = a_request_without_its_record().await;
 
-    clock.set(since_ms + LEAVE_BOUND_MS - 1_000 - ManualClock::ORIGIN);
-    let early = driver
-        .resume_leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave carries on");
+    let early = carried_on(&member, &group, LEAVE_BOUND_MS - SECOND_MS).await;
     assert!(
-        early.status != LeaveStatus::Completed
-            && matches!(seal(&driver, &member, &group).await, Err(SendHeld::Leaving)),
+        early != LeaveStatus::Completed && held_as_leaving(&member, &group).await,
         "the leave ended before its bound, or let the circle share",
     );
-    clock.set(since_ms + LEAVE_BOUND_MS - ManualClock::ORIGIN);
-    let ended = driver
-        .resume_leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave carries on");
+    let ended = carried_on(&member, &group, LEAVE_BOUND_MS).await;
     assert!(
-        ended.status == LeaveStatus::Completed
-            && member
-                .circle
-                .get_circle(&group)
-                .await
-                .expect("read")
-                .is_none(),
+        ended == LeaveStatus::Completed && !listed(&member, &group),
         "a leave whose proposal a kill kept from its relays never ended",
     );
+    assert!(
+        wire.offered().is_empty(),
+        "a second proposal was made in one epoch",
+    );
 }
 
-/// A process that died right after writing the intent leaves no engine
-/// trace of the leave; the next process proposes it, and shares nothing
-/// before it does.
+/// A process that died right after the press was written, waiting for the
+/// session or having marked the leave, leaves no engine trace of it; the
+/// next process proposes it, and shares nothing before it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_killed_between_the_mark_and_the_proposal_is_reproposed_on_reopen() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
-    let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    intent_only(&member, &group, ManualClock::ORIGIN / 1_000);
-    let member = member.reopen();
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    assert!(
-        matches!(seal(&driver, &member, &group).await, Err(SendHeld::Leaving)),
-        "a circle whose leave intent stands shared before the leave was proposed",
-    );
-    let proposed = driver
-        .resume_leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave carries on");
-    assert!(
-        proposed.status == LeaveStatus::Proposed && payloads(&transport).len() == 1,
-        "a leave whose process died before its proposal was not proposed by the next",
-    );
+    for marked in [false, true] {
+        let wire = Wire::start();
+        let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+        let member = others.remove(0);
+        {
+            let rows = CircleStorage::new(&member.dir.path().join(CIRCLES_DB_FILENAME), None)
+                .expect("the circle store opens");
+            if marked {
+                rows.mark_leave_intent(&group, 0, None).expect("marked");
+            } else {
+                assert!(rows.record_leave_press(&group, 0).expect("pressed"));
+            }
+        }
+        let member = member.reopen();
+        assert!(
+            held_as_leaving(&member, &group).await,
+            "a circle whose leave was pressed shared before the leave was proposed",
+        );
+        assert_eq!(causes(&member, &group).await, LEAVING);
+        assert!(wire.offered().is_empty(), "premise: nothing was proposed");
+
+        let proposed = carried_on(&member, &group, HOUR_MS).await;
+        let sent = wire.offered();
+        assert!(
+            proposed == LeaveStatus::Proposed && sent.len() == 1 && !is_location(&sent[0]),
+            "a leave whose process died before its proposal was not proposed by the next",
+        );
+    }
 }
 
+// ── The bound ────────────────────────────────────────────────────────────────
+
 /// The leave ends at its bound, a day from the instant Leave was first
-/// pressed once a proposal has been minted: neither a later press nor a
+/// pressed once a relay may hold its proposal: neither a later press nor a
 /// later attempt moves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_leave_ends_at_its_bound_anchored_on_the_intent_time() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = member.keys.public_key();
+    wire.goes_silent();
 
-    let _ = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave is accepted");
-    clock.set(LEAVE_BOUND_MS / 2);
-    let _ = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("pressed again");
-    clock.set(LEAVE_BOUND_MS - 1_000);
-    let early = driver
-        .resume_leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
+    let _ = press(&member, &group, 0).await;
+    assert_eq!(wire.offered().len(), 1, "premise: a relay may hold it");
+    let _ = press(&member, &group, LEAVE_BOUND_MS / 2).await;
+    let early = carried_on(&member, &group, LEAVE_BOUND_MS - SECOND_MS).await;
     assert!(
-        early.status != LeaveStatus::Completed
-            && member
-                .circle
-                .get_circle(&group)
-                .await
-                .expect("read")
-                .is_some(),
+        early != LeaveStatus::Completed && listed(&member, &group),
         "the leave ended before a day had passed since it was first asked for",
     );
-    clock.set(LEAVE_BOUND_MS);
-    let ended = driver
-        .resume_leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
+    let ended = carried_on(&member, &group, LEAVE_BOUND_MS).await;
     assert!(
-        ended.status == LeaveStatus::Completed
-            && member
-                .circle
-                .get_circle(&group)
-                .await
-                .expect("read")
-                .is_none(),
+        ended == LeaveStatus::Completed && !listed(&member, &group),
         "a leave nobody committed did not end a day after it was first asked for",
     );
 }
 
-/// A location sealed for a circle whose leave is then asked for, and not
-/// yet sent, is deleted without a relay being contacted.
+/// A location no relay could be reached for, or none answered for, when
+/// Leave is then pressed is not sent once the relay is back: a location has
+/// one attempt, and its record goes with it. The leave's own proposal is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unattempted_location_for_a_leaving_circle_is_deleted_not_published() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let sealed = seal(&driver, &member, &group)
+    let (reachable, dials) = tokio::sync::watch::channel(false);
+    wire.relay.hold_dials(dials);
+    let location = seal(&member, &group, DriveMode::Full)
         .await
         .unwrap_or_else(|_| panic!("premise: sealed"));
     assert!(
-        member
-            .session()
-            .location_records_for_test(&group)
-            .await
-            .expect("read")
-            .len()
-            == 1,
-        "premise: recorded",
+        wire.offered().is_empty() && records_of(&member, &group).await.is_empty(),
+        "premise: no relay was sent the location, and it is owed to none",
     );
 
-    let _ = driver
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave is accepted");
+    reachable.send_replace(true);
+    wire.goes_silent();
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Pending);
+    driven(&member, HOUR_MS).await;
+    let offered = wire.offered();
     assert!(
-        member
-            .session()
-            .location_records_for_test(&group)
-            .await
-            .expect("read")
-            .is_empty()
-            && matches!(
-                driver.publish_location(&member.circle, &sealed).await,
-                LocationPublish::Ended
-            )
-            && transport.location_call_count() == 0,
-        "a location of a circle being left was published, or its record kept",
+        offered.len() >= 2 && offered.iter().all(|sent| sent.id == offered[0].id),
+        "premise: the drive sent the leave's proposal again",
+    );
+    assert!(
+        !offered
+            .iter()
+            .any(|sent| sent.id == location.id || is_location(sent)),
+        "a location of a circle being left was published",
     );
 }
 
 /// When the circle moves to a new epoch, the engine mints the leave's next
-/// proposal itself; it is recorded and sent, and the stale epoch's record
-/// is never sent again, and is deleted once its attempt paces no relay.
+/// proposal itself; it is recorded and sent, and neither the stale epoch's
+/// bytes nor its record are seen again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_leave_proposal_for_a_new_epoch_deletes_the_stale_epochs_fanout() {
-    let fx = setup_circle(3, &[ONE]).await;
-    let (admin, mut others, group) = split(fx);
-    let member = others.remove(0);
-    let other = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let _ = driver
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave is accepted");
-    let stale = member
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("read");
-    let first = payloads(&transport);
-    assert!(
-        stale.len() == 1 && first.len() == 1,
-        "premise: one proposal"
-    );
+    let wire = Wire::start();
+    let (admin, mut others, group) = split(setup_circle(3, &[wire.relay.url()]).await);
+    let (member, other) = (others.remove(0), others.remove(0));
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Proposed);
+    let first = wire.offered();
+    assert!(first.len() == 1, "premise: one proposal");
 
-    // The admin removes somebody else: a new epoch.
+    // The admin, who has not read it, removes somebody else: a new epoch.
     let removal = admin
-        .session()
-        .remove_members(&group, &[other.pubkey_hex()])
+        .circle
+        .remove_members_driven(&group, &[other.pubkey_hex()])
         .await
-        .expect("the admin removes the other member");
-    let (commit, pending) = staged(&removal);
-    admin
-        .session()
-        .confirm_published(pending)
-        .await
-        .expect("its relays took it");
-    let before = epoch(&member, &group).await;
-    clock.set(LEAVE_BOUND_MS / 4);
-    let _ = driver
-        .ingest_for_poll(&member.circle, &commit)
-        .await
-        .expect("the commit is ingested");
+        .expect("the removal is made");
+    assert_eq!(removal.status, EvolutionStatus::Confirmed, "premise");
+    let commit = wire.offered().pop().expect("premise: the removal was sent");
+    let before = epoch(&member, &group);
+    wire.goes_silent();
+    let _ = takes_in(&member, &group, &[commit]).await;
+    assert!(epoch(&member, &group) == before + 1, "premise: a new epoch");
+
+    driven(&member, HOUR_MS).await;
+    let sent = wire.offered();
+    let records = records_of(&member, &group).await;
     assert!(
-        epoch(&member, &group).await == before + 1,
-        "premise: a new epoch"
-    );
-    let _ = driver.resume(&member.circle).await;
-    let now = member
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("read");
-    let sent = payloads(&transport);
-    assert!(
-        now.len() == 2 && now.contains(&stale[0]) && sent.len() == 1 && sent[0] != first[0],
+        !sent.is_empty()
+            && sent[0].id != first[0].id
+            && sent.iter().all(|event| event.id == sent[0].id)
+            && records.len() == 1
+            && records[0].message_id().as_slice() == sent[0].id.as_bytes()
+            && carried_on(&member, &group, HOUR_MS).await == LeaveStatus::Pending,
         "the leave's proposal for the new epoch was not recorded and sent, or the stale \
-         epoch's was sent again",
+         epoch's stood for it",
     );
-    // The stale record makes no call; it is kept only while its unanswered
-    // attempt is part of the schedule of a relay the new one still owes a
-    // call, and is deleted once the relay has taken the new one.
-    transport.answer(ONE, [Answer::Accepted]);
-    clock.set(LEAVE_BOUND_MS / 2);
-    let _ = driver.resume(&member.circle).await;
-    let _ = driver.resume(&member.circle).await;
-    let later = member
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("read");
+    wire.says(|| Verdict::Keep);
     assert!(
-        !later.contains(&stale[0]) && payloads(&transport).iter().all(|p| *p != first[0]),
-        "the stale epoch's leave proposal was kept once it paced no relay, or was sent again",
+        carried_until_proposed(&member, &group, HOUR_MS).await == LeaveStatus::Proposed
+            && wire.offered().iter().all(|event| event.id == sent[0].id),
+        "the new epoch's proposal was not taken, or the stale epoch's was sent again",
     );
 }
 
-/// A leave the engine refuses for good — an admin who must step down first,
-/// a circle it does not hold — ends its intent: the circle shares again,
-/// and a later removal of this device reads as what it is.
+// ── A leave that is refused ──────────────────────────────────────────────────
+
+/// Every write to `member`'s table `table` fails from here on.
+fn fail_writes_to(member: &CircleMember, table: &str) {
+    store(member)
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .expect("the trigger is made");
+}
+
+/// A leave refused before anything was made of it — here a sole admin's,
+/// whose hand-over cannot be written down — ends its intent and forgets the
+/// successor: the circle shares again, no later drive carries the leave on,
+/// and a later removal of this device reads as what it is. A circle the
+/// engine does not hold has nothing to leave, and no intent is left standing
+/// for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_permanently_refused_leave_clears_the_intent_and_keeps_its_directory_semantics() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-
+    let wire = Wire::start();
+    let (admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+    let other = others.remove(0);
+    let rows = CircleStorage::new(&admin.dir.path().join(CIRCLES_DB_FILENAME), None)
+        .expect("the circle store opens");
+    fail_writes_to(&admin, "asked_changes");
     assert!(
-        matches!(
-            admin.circle.propose_leave(&group).await,
-            Err(CircleError::AdminSelfDemoteRequired)
-        ),
-        "premise: the sole admin must step down first",
+        admin.circle.leave_circle_driven(&group, 0).await.is_err() && wire.offered().is_empty(),
+        "premise: refused, with nothing sent",
     );
     assert!(
         admin
@@ -524,449 +728,467 @@ async fn a_permanently_refused_leave_clears_the_intent_and_keeps_its_directory_s
             .leave_intent_at(&group)
             .expect("read")
             .is_none()
-            && seal(&driver, &admin, &group).await.is_ok(),
-        "a leave refused for good kept the circle from sharing",
+            && rows.leave_successor(&group).expect("read").is_none()
+            && seal(&admin, &group, DriveMode::Full).await.is_ok(),
+        "a leave that was refused kept the circle from sharing, or kept its successor",
+    );
+    store(&admin)
+        .execute_batch("DROP TRIGGER fail_asked_changes;")
+        .expect("the trigger goes");
+    let _ = wire.offered();
+    driven(&admin, HOUR_MS).await;
+    assert!(
+        wire.offered().is_empty() && causes(&admin, &group).await == [None, None],
+        "a drive carried on a leave that was refused",
+    );
+
+    // Removed later by another admin, this device was not leaving.
+    let handed = admin
+        .circle
+        .admin_handoff_driven(&group, &other.keys.public_key())
+        .await
+        .expect("the change is made");
+    assert_eq!(handed.status, EvolutionStatus::Confirmed, "premise");
+    let _ = takes_in(&other, &group, &wire.offered()).await;
+    let removed = other
+        .circle
+        .remove_members_driven(&group, &[admin.pubkey_hex()])
+        .await
+        .expect("the removal is made");
+    assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+    let _ = takes_in(&admin, &group, &wire.offered()).await;
+    assert_eq!(
+        causes(&admin, &group).await,
+        [Some(RecoveryCause::Removed), Some(RecoveryCause::Removed)],
+        "a removal after a refused leave does not read as a removal",
     );
 
     let unknown = GroupId::new(vec![7_u8; 32]);
+    let _ = admin.circle.leave_circle_driven(&unknown, 0).await;
     assert!(
-        matches!(
-            admin.circle.propose_leave(&unknown).await,
-            Err(CircleError::NotFound(_))
-        ) && admin
+        admin
             .circle
             .leave_intent_at(&unknown)
             .expect("read")
-            .is_none(),
+            .is_none()
+            && wire.offered().is_empty(),
         "a leave of a circle the engine does not hold left its intent standing",
     );
 }
 
-/// A leave is the user's own act, made in front of the app: a drive that
-/// makes no new commit still gives its proposal the first transmission.
+/// A call that may make nothing new still offers the leave proposal one relay
+/// took to the circle's other relay, the same bytes. A leave the engine was
+/// not asked for waits there, unsent, with the circle still held, and a
+/// background call that may send carries it out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_proposal_is_sent_by_a_drive_that_only_finishes() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
-    let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let narrow = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let left = narrow
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave is accepted");
+    let (one, two) = (Wire::start(), Wire::start());
+    let (_admin, mut others, group) =
+        split(setup_circle(3, &[one.relay.url(), two.relay.url()]).await);
+    let (sent_before, never_asked) = (others.remove(0), others.remove(0));
+    let may = |permitted| {
+        DriveHold::Background(BackgroundSends {
+            permitted,
+            window: None,
+            epoch: 0,
+        })
+    };
+    two.goes_silent();
+    assert_eq!(press(&sent_before, &group, 0).await, LeaveStatus::Proposed);
+    let first = one.offered();
     assert!(
-        left.status == LeaveStatus::Proposed && payloads(&transport).len() == 1,
-        "a drive that only finishes did not send the leave's proposal",
+        first.len() == 1 && two.offered().len() == 1,
+        "premise: the proposal was sent once to each",
+    );
+    two.says(|| Verdict::Keep);
+    sent_before.clocks.advance(Duration::from_millis(HOUR_MS));
+    let _ = finishes(&sent_before).await;
+    let again = two.offered();
+    assert!(
+        one.offered().is_empty() && again.len() == 1 && again[0].as_json() == first[0].as_json(),
+        "a drive that only finishes did not send the leave's proposal to the relay still owed it",
+    );
+
+    CircleStorage::new(&never_asked.dir.path().join(CIRCLES_DB_FILENAME), None)
+        .and_then(|rows| rows.mark_leave_intent(&group, 0, None))
+        .expect("the press of a process that died there");
+    let waits = never_asked
+        .circle
+        .resume_leave_driven(&group, HOUR_MS, may(false))
+        .await;
+    assert!(
+        matches!(waits, Err(CircleError::ForegroundOnly))
+            && one.offered().is_empty()
+            && two.offered().is_empty()
+            && held_as_leaving(&never_asked, &group).await,
+        "a call that may make nothing new made a first request to leave, or ended the leave",
+    );
+    let asked = never_asked
+        .circle
+        .resume_leave_driven(&group, HOUR_MS, may(true))
+        .await
+        .expect("the leave carries on")
+        .status;
+    assert!(
+        asked == LeaveStatus::Proposed && one.offered().len() == 1 && two.offered().len() == 1,
+        "a background call that may send did not ask to leave",
     );
 }
 
 /// An admin's leave holds the circle's sharing from its first step, the
-/// hand-over of the circle — not only once its own proposal is made.
+/// hand-over of the circle — not only once its own proposal is made —
+/// whether the circle's relay stays silent or refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admins_leave_holds_sharing_from_its_first_step() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pending = driver
-        .leave(&admin.circle, &group, &admin.keys.public_key())
-        .await
-        .expect("the hand-over is staged");
-    assert!(
-        pending.status == LeaveStatus::Pending
-            && matches!(seal(&driver, &admin, &group).await, Err(SendHeld::Leaving)),
-        "an admin's leave let the circle share while its hand-over awaited its relays",
-    );
+    for silent in [true, false] {
+        let wire = Wire::start();
+        let (admin, _others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+        wire.says(move || {
+            if silent {
+                Verdict::HangUp
+            } else {
+                Verdict::Refuse("blocked: no".to_owned())
+            }
+        });
+        assert_eq!(press(&admin, &group, 0).await, LeaveStatus::Pending);
+        assert!(
+            staged(&admin, &group).await.is_some() == silent && !wire.offered().is_empty(),
+            "premise: the hand-over awaits a silent relay, and is undone by a refusing one",
+        );
+        assert!(
+            held_as_leaving(&admin, &group).await && causes(&admin, &group).await == LEAVING,
+            "an admin's leave let the circle share while its hand-over awaited its relays",
+        );
+        assert!(
+            !wire.offered().iter().any(is_location),
+            "a location was sent after an admin pressed Leave",
+        );
+    }
 }
 
-/// A leave asked for while the legacy seal waits in its hand-back holds that
-/// seal: the intent is read again with nothing awaited before it.
+/// Leave pressed while a location waits for the session holds that location:
+/// the press is written before it waits, and read by the seal once it has
+/// the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_asked_for_while_the_legacy_seal_hands_back_holds_that_seal() {
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let path = member
-        .dir
-        .path()
-        .join(haven_core::circle::CIRCLES_DB_FILENAME);
-    let key = format!("leave_intent_v1:{}", hex::encode(group.as_slice()));
-    member.session().during_next_hand_back_for_test(move || {
-        rusqlite::Connection::open(path)
-            .expect("the circle store opens")
-            .execute(
-                "INSERT INTO user_settings (key, value) VALUES (?1, '1')",
-                [key],
-            )
-            .expect("the intent is written");
-    });
+    let mut leave = Box::pin(member.circle.leave_circle_driven(&group, 0));
+    let held = lands_while_waiting(
+        member.host(),
+        seal(&member, &group, DriveMode::Full),
+        || {
+            assert!(
+                leave.as_mut().now_or_never().is_none(),
+                "premise: the leave waits behind the seal",
+            );
+        },
+    )
+    .await;
     assert!(
-        matches!(
-            member
-                .session()
-                .send_location(&group, fix().to_string().expect("a fix"))
-                .await,
-            Err(haven_core::nostr::NostrError::LeaveInProgress)
-        ),
-        "a seal that was waiting in its hand-back when Leave was pressed was made",
+        matches!(held, Err(SendHeld::Leaving)) && wire.offered().is_empty(),
+        "a seal that was waiting for the session when Leave was pressed was made",
+    );
+    let left = leave.await.expect("the leave is accepted");
+    let sent = wire.offered();
+    assert!(
+        left.status == LeaveStatus::Proposed && sent.len() == 1 && !is_location(&sent[0]),
+        "the leave pressed behind a seal was not proposed",
     );
 }
 
-/// A location sealed before a leave the legacy way — proposed, then left on
-/// this device with no drive between — is never sent after: leaving the
-/// circle ends its location records.
+// ── A leave that has ended ───────────────────────────────────────────────────
+
+/// A location sent before a leave is never sent again once the circle is
+/// left: no drive offers it, and the ended leave keeps no record of the
+/// circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_location_sealed_before_a_leave_is_never_sent_once_the_circle_is_left() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let sealed = seal(&driver, &member, &group)
+    wire.goes_silent();
+    let location = seal(&member, &group, DriveMode::Full)
         .await
         .unwrap_or_else(|_| panic!("premise: sealed"));
-    let _ = member
-        .circle
-        .propose_leave(&group)
-        .await
-        .expect("the leave is proposed");
-    member
-        .circle
-        .complete_leave(&group, 1_700_000_000)
-        .await
-        .expect("the circle is left");
     assert!(
-        member
-            .session()
-            .location_records_for_test(&group)
-            .await
-            .expect("read")
-            .is_empty()
-            && !matches!(
-                driver.publish_location(&member.circle, &sealed).await,
-                LocationPublish::Sent(_)
-            )
-            && transport.location_call_count() == 0,
-        "a location of a circle this device has left was sent, or its record kept",
+        wire.offered().len() == 1,
+        "premise: sent once, and never answered for",
+    );
+    let _ = press(&member, &group, 0).await;
+    assert_eq!(
+        carried_on(&member, &group, LEAVE_BOUND_MS).await,
+        LeaveStatus::Completed
+    );
+    wire.says(|| Verdict::Keep);
+    driven(&member, LEAVE_BOUND_MS + HOUR_MS).await;
+    let member = member.reopen();
+    driven(&member, LEAVE_BOUND_MS + 2 * HOUR_MS).await;
+    assert!(
+        !wire
+            .offered()
+            .iter()
+            .any(|sent| sent.id == location.id || is_location(sent))
+            && records_of(&member, &group).await.is_empty(),
+        "a location of a circle this device has left was sent, or a record of it kept",
     );
 }
 
-/// Once the leave has completed its proposal is not sent again by any
-/// drive, though its record's day has not run out.
+/// Once the leave has completed its proposal is not sent again by any drive,
+/// where the same drive sends again the proposal of a leave still pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_proposal_is_not_sent_once_the_leave_has_completed() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
-    let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = member.keys.public_key();
-    let _ = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave is accepted");
-    assert!(payloads(&transport).len() == 1, "premise: proposed once");
-    member
-        .circle
-        .complete_leave(&group, 1_700_000_000)
-        .await
-        .expect("the circle is left");
-    // Within the record's day, after the relay's longest wait: a record
-    // still owed would be sent now.
-    clock.set(RETRY_MAX_MS + 1_000);
-    let _ = driver.resume(&member.circle).await;
-    assert!(
-        payloads(&transport).is_empty(),
-        "a leave proposal was sent after the leave had completed",
-    );
+    for completed in [false, true] {
+        let wire = Wire::start();
+        let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+        let member = others.remove(0);
+        wire.goes_silent();
+        let _ = press(&member, &group, 0).await;
+        assert!(wire.offered().len() == 1, "premise: proposed once");
+        if completed {
+            assert_eq!(
+                carried_on(&member, &group, LEAVE_BOUND_MS).await,
+                LeaveStatus::Completed
+            );
+            let _ = wire.offered();
+        }
+        // Within the record's day, after the relay's longest wait: a record
+        // still owed is sent now.
+        driven(&member, HOUR_MS).await;
+        assert!(
+            wire.offered().is_empty() == completed,
+            "a leave proposal was sent after the leave had completed, or a pending one was not",
+        );
+    }
 }
 
-/// A leave whose intent lies further ahead of the clock than any wait —
-/// the clock was stepped back — ends: its age can no longer be known. A
-/// smaller step is an ordinary correction and ends nothing.
+/// A leave whose intent lies further ahead of the clock than its bound — the
+/// clock was stepped back — ends: its age can no longer be known. A smaller
+/// step is an ordinary correction and ends nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_whose_intent_lies_ahead_of_a_stepped_back_clock_ends() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(LEAVE_BOUND_MS);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = member.keys.public_key();
-    let _ = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave is accepted");
-    clock.set(LEAVE_BOUND_MS - 60_000);
-    let corrected = driver
-        .resume_leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
+    wire.goes_silent();
+    let pressed = 3 * LEAVE_BOUND_MS;
+    let _ = press(&member, &group, pressed).await;
+    for corrected in [MINUTE_MS, LEAVE_BOUND_MS - SECOND_MS] {
+        assert!(
+            carried_on(&member, &group, pressed - corrected).await != LeaveStatus::Completed
+                && listed(&member, &group),
+            "a correction of the clock shorter than the bound ended the leave",
+        );
+    }
+    let ended = carried_on(&member, &group, pressed - LEAVE_BOUND_MS - SECOND_MS).await;
     assert!(
-        corrected.status != LeaveStatus::Completed,
-        "an ordinary correction of the clock ended the leave",
-    );
-    clock.set(LEAVE_BOUND_MS - RETRY_MAX_MS - 1_000);
-    let ended = driver
-        .resume_leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
-    assert!(
-        ended.status == LeaveStatus::Completed,
+        ended == LeaveStatus::Completed && !listed(&member, &group),
         "a leave whose intent lies far ahead of a stepped-back clock did not end",
     );
 }
 
-/// A press that finds the intent standing and no proposal ever minted for
-/// it renews the leave's instant (decision 218): the bound limits the wait
-/// once a proposal can exist, and none could.
+/// A press that finds the leave standing and no proposal ever minted for it
+/// renews the leave's instant: the bound limits the wait once a relay may
+/// hold the proposal, and none could.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_press_that_finds_no_proposal_ever_minted_renews_the_leaves_instant() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = member.keys.public_key();
-    let effects = member
-        .session()
-        .send(SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .expect("the member stages a commit of its own");
-    let (_commit, pending) = staged(&effects);
-    let held = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("accepted");
+    let commit = stages_a_commit(&member, &group, &wire).await;
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Pending);
     assert!(
-        held.status == LeaveStatus::Pending,
-        "premise: nothing proposed"
+        wire.offered().iter().all(|sent| sent.id == commit.id),
+        "premise: nothing proposed",
     );
-    clock.set(LEAVE_BOUND_MS - 1_000);
-    let _ = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("pressed again");
-    member
-        .session()
-        .confirm_published(pending)
-        .await
-        .expect("a relay took the commit");
-    clock.set(LEAVE_BOUND_MS + 1_000);
-    let later = driver
-        .resume_leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
+    let _ = press(&member, &group, LEAVE_BOUND_MS - SECOND_MS).await;
+    let _ = wire.offered();
+
+    wire.says(|| Verdict::Keep);
+    member.clocks.advance(Duration::from_millis(HOUR_MS));
+    let later = carried_until_proposed(&member, &group, LEAVE_BOUND_MS + SECOND_MS).await;
+    let sent = wire.offered();
     assert!(
-        later.status == LeaveStatus::Proposed && payloads(&transport).len() == 1,
+        later == LeaveStatus::Proposed
+            && sent.iter().filter(|event| event.id != commit.id).count() == 1
+            && listed(&member, &group),
         "a leave pressed again before any proposal could exist was ended by the first press's \
          bound instead of being proposed",
     );
 }
 
-/// A leave the engine queues behind the removal of a member who left is
-/// taken back in the hold that queued it: nothing is left for a later drain
-/// to mint outside a record, and the next attempt proposes it.
+/// A leave pressed while the removal of a member who left is due goes behind
+/// it: the removal is made first, then the leave is proposed, each sent from
+/// its record, and nothing stays queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_the_engine_queued_is_taken_back_and_proposed_from_its_record() {
-    let fx = setup_circle(4, &[ONE]).await;
-    let leave = leave_of(&fx, 1).await;
-    let (_admin, others, group) = split(fx);
-    let (device, witness) = (&others[1], &others[2]);
-    make_a_departure_due(device, witness, &group, &leave).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = device.keys.public_key();
-    let held = driver
-        .leave(&device.circle, &group, &pubkey)
-        .await
-        .expect("accepted");
+    let due = a_departure_due().await;
+    let (device, group, wire) = (&due.device, &due.group, &due.wire);
     assert!(
-        held.status == LeaveStatus::Pending
-            && device
-                .session()
-                .queued_intent_count_for_test(&group)
-                .await
-                .expect("read")
-                == 0,
-        "a leave the engine queued was left in its queue",
+        press(device, group, 0).await == LeaveStatus::Pending && queued(device) == 1,
+        "premise: the engine queued the leave",
     );
+    let status = carried_until_proposed(device, group, 0).await;
+    let sent = wire.offered();
     assert!(
-        payloads(&transport).len() == 1,
-        "premise: the removal the leave's send staged first was sent by the same call",
+        status == LeaveStatus::Proposed
+            && sent.len() == 2
+            && !due.still_lists_the_member()
+            && queued(device) == 0,
+        "the leave was not proposed once the removal it waited for was made",
     );
-    let proposed = driver
-        .resume_leave(&device.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
+
+    // Another member reads both: the one who left is out, and the leave is a
+    // request this member may now commit.
+    for event in std::iter::once(&due.leave).chain(&sent) {
+        let _ = takes_in(&due.witness, group, std::slice::from_ref(event)).await;
+    }
     assert!(
-        proposed.status == LeaveStatus::Proposed && payloads(&transport).len() == 1,
-        "the leave taken back was not proposed from a record by the next attempt",
+        !roster(&due.witness, group).contains(&due.gone.pubkey_hex())
+            && eviction_due_in(&due.witness, group).await.is_some(),
+        "the removal, or the leave made behind it, did not reach the circle",
     );
 }
 
-/// A leave refused for good whose intent cannot be cleared keeps the circle
-/// held, and what is logged of it names no circle and no member.
+// ── Stores that fail ─────────────────────────────────────────────────────────
+
+/// What may not be logged of `member`, its circle and its relay.
+fn needles_of(member: &CircleMember, group: &GroupId, wire: &Wire) -> [String; 4] {
+    let host = wire.relay.url().trim_start_matches("ws://").to_owned();
+    [
+        hex::encode(group.as_slice()),
+        hex::encode(ngid(member, group)),
+        member.pubkey_hex(),
+        host,
+    ]
+}
+
+/// Runs `body` and asserts that haven-core logged something of it, and none
+/// of `needles`.
+async fn logs_nothing_identifying(needles: &[String], body: impl Future<Output = ()>) {
+    let lines = haven_core_lines(&capture_haven_log(Box::pin(body)).await);
+    assert_some_line_from(&lines, "haven_core");
+    let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+    assert_no_needles(&lines, &needles);
+}
+
+/// A leave refused before anything was made of it, whose intent cannot be
+/// cleared, keeps the circle held and is answered as pending; what is logged
+/// of it, and of the drive that finds it refused again, names no circle, no
+/// member and no relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_leave_whose_intent_cannot_be_cleared_holds_and_logs_nothing_identifying() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let needles = [
-        hex::encode(group.as_slice()),
-        hex::encode(ngid(&admin, &group).await),
-        admin.pubkey_hex(),
-    ];
-    circle_store(&admin)
+    let wire = Wire::start();
+    let (admin, _others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+    let needles = needles_of(&admin, &group, &wire);
+    fail_writes_to(&admin, "asked_changes");
+    store(&admin)
         .execute_batch(
             "CREATE TRIGGER keep_settings BEFORE DELETE ON user_settings \
+             WHEN OLD.key LIKE 'leave_intent_v1:%' \
              BEGIN SELECT RAISE(ABORT, 'kept'); END;",
         )
         .expect("the store refuses deletes");
-    let mut refused = None;
-    let lines = capture_haven_log(async {
-        refused = Some(admin.circle.propose_leave(&group).await);
+    logs_nothing_identifying(&needles, async {
+        assert_eq!(press(&admin, &group, 0).await, LeaveStatus::Pending);
+        driven(&admin, HOUR_MS).await;
     })
     .await;
     assert!(
-        matches!(refused, Some(Err(CircleError::AdminSelfDemoteRequired)))
-            && matches!(seal(&driver, &admin, &group).await, Err(SendHeld::Leaving)),
-        "premise: refused for good, and the intent that could not be cleared still holds",
-    );
-    let lines = helpers::haven_core_lines(&lines);
-    assert!(
-        lines.iter().any(|line| line
-            .message
-            .contains("a refused leave's intent was not cleared")),
-        "premise: the failure is logged",
-    );
-    assert_no_needles(
-        &lines,
-        &[&needles[0], &needles[1], &needles[2], "leave-canary7c2d"],
+        wire.offered().is_empty() && held_as_leaving(&admin, &group).await,
+        "a leave refused whose intent could not be cleared let the circle share",
     );
 }
 
-/// A store that cannot say whether the circle's row stands holds a sealed
-/// location's send, and one that cannot say whether a leave was asked for
-/// holds the circle's seals; what is logged of either names nothing.
+/// A store that cannot say whether the circle's row stands seals nothing for
+/// it, and one that cannot say whether a leave was asked for holds the
+/// circle's seals; what is logged of either names nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_circle_store_holds_every_send_and_logs_nothing_identifying() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let needles = [
-        hex::encode(group.as_slice()),
-        hex::encode(ngid(&admin, &group).await),
-        admin.pubkey_hex(),
-    ];
-    let sealed = seal(&driver, &admin, &group)
-        .await
-        .unwrap_or_else(|_| panic!("premise: sealed"));
+    let wire = Wire::start();
+    let (admin, _others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+    let needles = needles_of(&admin, &group, &wire);
+    assert!(
+        seal(&admin, &group, DriveMode::Full).await.is_ok() && wire.offered().len() == 1,
+        "premise: the circle shares",
+    );
 
-    circle_store(&admin)
+    store(&admin)
         .execute_batch("ALTER TABLE circles RENAME TO circles_unread;")
         .expect("the circles table is hidden");
-    let mut sent = None;
-    let lines = capture_haven_log(async {
-        sent = Some(driver.publish_location(&admin.circle, &sealed).await);
+    logs_nothing_identifying(&needles, async {
+        for mode in [DriveMode::Full, DriveMode::FinishOnly] {
+            assert!(
+                admin
+                    .circle
+                    .seal_location_driven(&group, &fix(), mode, 0)
+                    .await
+                    .is_err(),
+                "a location was sealed though its circle's row could not be read",
+            );
+        }
+        driven(&admin, HOUR_MS).await;
     })
     .await;
-    assert!(
-        matches!(sent, Some(LocationPublish::Superseded)) && transport.location_call_count() == 0,
-        "a location was sent though its circle's row could not be read",
-    );
-    let lines = helpers::haven_core_lines(&lines);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.message.contains("a circle's row was not read")),
-        "premise: the failure is logged",
-    );
-    assert_no_needles(
-        &lines,
-        &[&needles[0], &needles[1], &needles[2], "leave-canary7c2d"],
-    );
-
-    circle_store(&admin)
+    store(&admin)
         .execute_batch(
             "ALTER TABLE circles_unread RENAME TO circles; \
              ALTER TABLE user_settings RENAME TO user_settings_unread;",
         )
         .expect("the settings table is hidden");
-    let mut held = None;
-    let lines = capture_haven_log(async {
-        held = Some(Box::pin(seal(&driver, &admin, &group)).await);
+    logs_nothing_identifying(&needles, async {
+        assert!(
+            held_as_leaving(&admin, &group).await,
+            "a location was sealed though whether a leave was asked for could not be read",
+        );
+        driven(&admin, HOUR_MS).await;
     })
     .await;
+    store(&admin)
+        .execute_batch("ALTER TABLE user_settings_unread RENAME TO user_settings;")
+        .expect("the settings table reads again");
     assert!(
-        matches!(held, Some(Err(SendHeld::Leaving))),
-        "a location was sealed though whether a leave was asked for could not be read",
+        wire.offered().is_empty(),
+        "something was sent while the store could not be read",
     );
-    let lines = helpers::haven_core_lines(&lines);
     assert!(
-        lines
-            .iter()
-            .any(|line| line.message.contains("a leave intent was not read")),
-        "premise: the failure is logged",
-    );
-    assert_no_needles(
-        &lines,
-        &[&needles[0], &needles[1], &needles[2], "leave-canary7c2d"],
+        seal(&admin, &group, DriveMode::Full).await.is_ok(),
+        "the circle did not share again once its store could be read",
     );
 }
 
-/// An admin's leave runs its whole plan in one call when every step is
-/// applied: the circle is handed over, the admin steps down, and the leave
-/// is proposed.
+/// An admin's one press of Leave runs its whole plan: the circle is handed
+/// over, and the app's own drives then have him step down and propose the
+/// leave, each once, with nothing shared between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_admins_leave_hands_over_steps_down_and_proposes_in_one_call() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let before = epoch(&admin, &group).await;
-    let left = driver
-        .leave(&admin.circle, &group, &admin.keys.public_key())
-        .await
-        .expect("the leave runs");
+async fn an_admins_leave_hands_over_steps_down_and_proposes_from_one_press() {
+    let wire = Wire::start();
+    let (admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
+    let other = others.remove(0);
+    let before = epoch(&admin, &group);
+    let _ = press(&admin, &group, 0).await;
+    let admins = || {
+        admin
+            .host()
+            .read_groups(|groups| groups.admin_pubkeys(&group))
+            .expect("the admins are read")
+    };
     assert!(
-        left.status == LeaveStatus::Proposed
-            && epoch(&admin, &group).await == before + 2
-            && payloads(&transport).len() == 3,
-        "an admin's leave did not hand over, step down and propose in one call",
+        admins().contains(&other.keys.public_key().to_bytes())
+            && held_as_leaving(&admin, &group).await,
+        "the press did not hand the circle over, or let it share",
+    );
+    let status = carried_until_proposed(&admin, &group, HOUR_MS).await;
+    let sent = wire.offered();
+    assert!(
+        status == LeaveStatus::Proposed
+            && epoch(&admin, &group) == before + 2
+            && admins() == [other.keys.public_key().to_bytes()]
+            && sent.len() == 3
+            && !sent.iter().any(is_location)
+            && held_as_leaving(&admin, &group).await,
+        "one press did not hand over, step down and propose, each once, sharing nothing",
     );
 }
 
@@ -974,65 +1196,34 @@ async fn an_admins_leave_hands_over_steps_down_and_proposes_in_one_call() {
 /// ends on this device at the next attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_a_peer_has_committed_ends_on_this_device() {
-    let fx = setup_circle(3, &[ONE]).await;
-    let (admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (admin, mut others, group) = split(setup_circle(3, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let witness = others.remove(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = member.keys.public_key();
-    let _ = driver
-        .leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave is proposed");
-    let proposal = nostr::prelude::Event::from_json(
-        transport
-            .calls()
-            .pop()
-            .expect("premise: the proposal was sent")
-            .payload,
-    )
-    .expect("the proposal's event");
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Proposed);
+    let proposal = wire
+        .offered()
+        .pop()
+        .expect("premise: the proposal was sent");
 
-    // The admin makes the eviction the leave asks for; the device applies it.
-    make_a_departure_due(&admin, &witness, &group, &proposal).await;
-    admin.session().mark_caught_up_for_test(&group);
-    let commit_transport = ScriptedFanout::default();
-    commit_transport.answer(ONE, [Answer::Accepted]);
-    let _ = through(&commit_transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    let eviction = nostr::prelude::Event::from_json(
-        commit_transport
-            .calls()
-            .pop()
-            .expect("premise: the admin sent the eviction")
-            .payload,
-    )
-    .expect("the eviction's event");
-    let _ = member
-        .session()
-        .process_event_settled_for_test(&eviction)
-        .await;
+    // The admin makes the removal the leave asks for; the device applies it.
+    make_a_departure_due(&admin, &group, &proposal).await;
+    admin.host().mark_caught_up(&group);
+    let _ = admin
+        .circle
+        .drive_foreground(HOUR_MS)
+        .await
+        .expect("the admin drives");
+    let removal = wire.offered();
+    assert_eq!(removal.len(), 1, "premise: the admin sent the removal");
+    let _ = takes_in(&member, &group, &removal).await;
     assert!(
-        member.session().removed_for_test(&group).await,
+        member.host().read_groups(|groups| groups.removed(&group)),
         "premise: this device's copy is marked removed",
     );
-    let ended = driver
-        .resume_leave(&member.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
     assert!(
-        ended.status == LeaveStatus::Completed
-            && member
-                .circle
-                .get_circle(&group)
-                .await
-                .expect("read")
-                .is_none(),
+        carried_on(&member, &group, HOUR_MS).await == LeaveStatus::Completed
+            && !listed(&member, &group)
+            && wire.offered().is_empty(),
         "a leave a peer had committed did not end on this device",
     );
 }
@@ -1041,506 +1232,371 @@ async fn a_leave_a_peer_has_committed_ends_on_this_device() {
 /// nobody to propose to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_last_members_leave_abandons_the_circle_locally() {
-    let fx = setup_circle(1, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let left = through(&transport, &outbox, &clock, &FULL)
-        .leave(&admin.circle, &group, &admin.keys.public_key())
-        .await
-        .expect("the leave runs");
+    let wire = Wire::start();
+    let (admin, _others, group) = split(setup_circle(1, &[wire.relay.url()]).await);
+    let left = press(&admin, &group, 0).await;
     assert!(
-        left.status == LeaveStatus::Completed
-            && admin
-                .circle
-                .get_circle(&group)
-                .await
-                .expect("read")
-                .is_none()
-            && payloads(&transport).is_empty(),
+        left == LeaveStatus::Completed && !listed(&admin, &group) && wire.offered().is_empty(),
         "the last member's leave was not abandoned locally, or reached a relay",
     );
 }
 
-/// A leave proposal's record whose circle's row cannot be read is neither
-/// sent nor ended by that pass: what cannot be read ends nothing, and what is
-/// logged of it names nothing. Once the row reads again, it is sent when due.
+/// A leave proposal's record whose circle's row cannot be read is ended by
+/// no drive: what cannot be read ends nothing, and what is logged of it
+/// names nothing. Once the row reads again, it is sent when due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_proposal_whose_circles_row_cannot_be_read_is_kept_untouched() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, mut others, group) = split(fx);
+    let wire = Wire::start();
+    let (_admin, mut others, group) = split(setup_circle(2, &[wire.relay.url()]).await);
     let member = others.remove(0);
-    let needles = [
-        hex::encode(group.as_slice()),
-        hex::encode(ngid(&admin, &group).await),
-        member.pubkey_hex(),
-    ];
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let _ = driver
-        .leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave is proposed");
-    assert!(payloads(&transport).len() == 1, "premise: proposed once");
-    let record = member
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("read");
+    let needles = needles_of(&member, &group, &wire);
+    wire.goes_silent();
+    assert_eq!(press(&member, &group, 0).await, LeaveStatus::Pending);
+    let first = wire.offered();
+    assert!(first.len() == 1, "premise: proposed once");
+    let ids = |rows: &[OutboundFanout]| {
+        rows.iter()
+            .map(|row| row.message_id().clone())
+            .collect::<Vec<_>>()
+    };
+    let record = ids(&records_of(&member, &group).await);
 
-    circle_store(&member)
+    store(&member)
         .execute_batch("ALTER TABLE circles RENAME TO circles_unread;")
         .expect("the circles table is hidden");
-    clock.set(RETRY_MAX_MS + 1_000);
-    let lines = capture_haven_log(Box::pin(async {
-        let _ = driver.resume(&member.circle).await;
-    }))
-    .await;
+    logs_nothing_identifying(&needles, driven(&member, HOUR_MS)).await;
     assert!(
-        payloads(&transport).is_empty()
-            && member
-                .session()
-                .fanout_ids_for_test(&group)
-                .await
-                .expect("read")
-                == record,
+        wire.offered().is_empty() && ids(&records_of(&member, &group).await) == record,
         "a leave proposal whose circle's row could not be read was sent, or ended",
     );
-    let lines = helpers::haven_core_lines(&lines);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.message.contains("a circle's row was not read")),
-        "premise: the failure is logged",
-    );
-    assert_no_needles(
-        &lines,
-        &[&needles[0], &needles[1], &needles[2], "leave-canary7c2d"],
-    );
 
-    circle_store(&member)
+    store(&member)
         .execute_batch("ALTER TABLE circles_unread RENAME TO circles;")
         .expect("the circles table reads again");
-    let _ = driver.resume(&member.circle).await;
+    driven(&member, HOUR_MS).await;
+    let sent = wire.offered();
     assert!(
-        payloads(&transport).len() == 1,
+        !sent.is_empty() && sent.iter().all(|event| event.id == first[0].id),
         "a leave proposal kept while its circle's row could not be read was not sent once it \
          could",
     );
 }
 
-/// The legacy leave, queued by the engine behind the removal of a member who
-/// left, is answered as standing — not as a failure — and left queued for
-/// the engine's own drain to propose (decision 222).
+/// A leave the engine queued, behind the removal of a member who left that
+/// the same press made, is answered as standing — not as a failure — and
+/// stays queued, once, until that removal is resolved and the circle has
+/// settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_leave_the_engine_queued_stands_and_stays_queued() {
-    let fx = setup_circle(4, &[ONE]).await;
-    let leave = leave_of(&fx, 1).await;
-    let (_admin, others, group) = split(fx);
-    let (device, witness) = (&others[1], &others[2]);
-    make_a_departure_due(device, witness, &group, &leave).await;
-    let answered = device.circle.propose_leave(&group).await;
-    assert!(
-        matches!(answered, Ok(None))
-            && device
-                .session()
-                .queued_intent_count_for_test(&group)
-                .await
-                .expect("read")
-                == 1,
-        "a legacy leave the engine queued was answered as a failure, or taken out of the queue",
-    );
+    for silent in [false, true] {
+        let due = a_departure_due().await;
+        let (device, group, wire) = (&due.device, &due.group, &due.wire);
+        if silent {
+            wire.goes_silent();
+        }
+        assert_eq!(
+            press(device, group, 0).await,
+            LeaveStatus::Pending,
+            "a leave the engine could not make yet was answered as a failure",
+        );
+        assert!(
+            staged(device, group).await.is_some() == silent,
+            "premise: the removal awaits its relay only where that is silent",
+        );
+        let removal = wire.offered();
+        assert!(removal.len() == 1, "premise: the removal was sent");
+        // The circle has not settled: nothing that reads it moves the leave.
+        let _ = finishes(device).await;
+        assert!(
+            queued(device) == 1
+                && held_as_leaving(device, group).await
+                && wire.offered().iter().all(|sent| sent.id == removal[0].id),
+            "a leave the engine queued was taken out of the queue, or made ahead of its turn",
+        );
+    }
 }
 
-/// A leave whose proposal the engine holds and no record of which stands —
-/// proposed the legacy way, handed to a caller and never recorded — is not
-/// answered as proposed by the driver: nothing says it was sent.
+/// A leave whose proposal the engine holds and no record of which stands is
+/// not answered as proposed: nothing says it was sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_proposed_with_no_record_is_not_answered_as_proposed() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (_admin, mut others, group) = split(fx);
-    let member = others.remove(0);
-    let _ = member
-        .circle
-        .propose_leave(&group)
-        .await
-        .expect("the legacy leave is proposed")
-        .expect("a first leave in this epoch proposes");
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    // The intent's own instant, so the leave is inside its day.
-    let since_secs = member
-        .circle
-        .leave_intent_at(&group)
-        .expect("read")
-        .expect("the legacy leave wrote its intent");
-    let clock = ManualClock::at(
-        (u64::try_from(since_secs).expect("a past instant") * 1_000)
-            .checked_sub(ManualClock::ORIGIN)
-            .expect("the intent is after the clock's origin"),
-    );
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let carried = driver
-        .resume_leave(&member.circle, &group, &member.keys.public_key())
-        .await
-        .expect("the leave carries on");
+    let (_admin, member, group, wire) = a_request_without_its_record().await;
+    wire.says(|| Verdict::Keep);
+    member.clocks.advance(Duration::from_millis(HOUR_MS));
     assert_eq!(
-        carried.status,
+        carried_on(&member, &group, HOUR_MS).await,
         LeaveStatus::Pending,
         "a proposal no record stands for was answered as proposed",
     );
+    assert!(wire.offered().is_empty(), "premise: nothing was sent");
 }
 
-/// The foreground of a call that ends while the call waits in its hand-back:
-/// full, and standing, until the hand-back it is armed for runs; finish-only,
-/// and ended, from then on.
-struct EndsInTheHandBack(Arc<AtomicBool>);
+// ── A foreground that ends while a call waits for the session ────────────────
 
-impl ModeSource for EndsInTheHandBack {
-    fn mode(&self) -> DriveMode {
-        if self.0.load(Ordering::SeqCst) {
-            FINISH_ONLY
-        } else {
-            FULL
-        }
-    }
-
-    fn stands(&self) -> bool {
-        !self.0.load(Ordering::SeqCst)
-    }
-}
-
-/// A foreground that ends in `member`'s next hand-back of stranded input.
-fn ends_in_the_next_hand_back(member: &CircleMember) -> EndsInTheHandBack {
-    let ended = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&ended);
-    member
-        .session()
-        .during_next_hand_back_for_test(move || flag.store(true, Ordering::SeqCst));
-    EndsInTheHandBack(ended)
-}
-
-/// A circle of four whose member 1 has left and whose eviction of that member
-/// is due on `others[1]`, with `others[2]` its witness.
-async fn a_departure_due() -> (Vec<CircleMember>, GroupId) {
-    let fx = setup_circle(4, &[ONE]).await;
-    let leave = leave_of(&fx, 1).await;
-    let (_admin, others, group) = split(fx);
-    make_a_departure_due(&others[1], &others[2], &group, &leave).await;
-    (others, group)
-}
-
-/// A send asked for in the foreground, with the eviction of a member who left
-/// due, is held when that foreground ends while the send waits in its
-/// hand-back: the decision is asked again after it, and a hold that makes no
-/// commit seals nothing the member who left can read.
+/// A send asked for with the removal of a member who left due, whose sends
+/// end while it waits for the session, makes nothing: no removal is staged,
+/// and no location the member who left can read is sealed. One that may make
+/// nothing new is held by the removal. A send that stands makes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_whose_foreground_ends_in_its_hand_back_is_held_for_a_due_departure() {
-    let (others, group) = a_departure_due().await;
-    let device = &others[1];
-    assert_eq!(
+    let due = a_departure_due().await;
+    let (device, group) = (&due.device, &due.group);
+    let location = fix();
+    let asked =
         device
-            .session()
-            .departure_holds_a_send_for_test(&group, 0, &FULL)
-            .await
-            .expect("asked"),
-        None,
-        "premise: in a foreground that stands, nothing holds the send",
+            .circle
+            .seal_location_driven(group, &location, DriveMode::Full, due.latch.epoch());
+    let ended = due.ends_while_waiting(asked).await.expect("the call runs");
+    assert!(
+        matches!(ended.seal, LocationSeal::Stopped) && due.still_due().await,
+        "a send whose foreground ended as it waited was made, or staged the due removal",
     );
-    let ending = ends_in_the_next_hand_back(device);
-    assert_eq!(
+    let asked_as = |mode| {
         device
-            .session()
-            .departure_holds_a_send_for_test(&group, 0, &ending)
-            .await
-            .expect("asked"),
-        Some(true),
-        "a send whose foreground ended in its hand-back was let through to a preflight that \
-         stages the due eviction",
+            .circle
+            .seal_location_driven(group, &location, mode, due.latch.epoch())
+    };
+    let narrow = asked_as(DriveMode::FinishOnly)
+        .await
+        .expect("the call runs");
+    assert!(
+        matches!(narrow.seal, LocationSeal::Deferred(SendHeld::DepartureDue))
+            && due.still_due().await,
+        "a send that may make nothing new was not held by the due removal",
+    );
+
+    let before = sealed_by(&due.witness, group, 21.0).await;
+    assert!(
+        helpers::drive::reads(&due.gone, &before).await,
+        "premise: the member who left reads what is sealed before its removal",
+    );
+    let _ = due.wire.offered();
+    due.falls_due_again().await;
+    let standing = asked_as(DriveMode::Full).await.expect("the call runs");
+    assert!(
+        matches!(standing.seal, LocationSeal::Sealed { .. }) && !due.still_lists_the_member(),
+        "control: a send that stands makes the removal, and is sealed after it",
+    );
+    let LocationSeal::Sealed {
+        event: Some(event), ..
+    } = standing.seal
+    else {
+        panic!("control: the sealed event");
+    };
+    assert!(
+        !helpers::drive::reads(&due.gone, &event).await,
+        "the member who left reads a location sealed after its removal",
     );
 }
 
-/// A leave asked for in the foreground, with the eviction of a member who
-/// left due, records no eviction when that foreground ends while the leave
-/// waits in its hand-back: the eviction its preflight stages is undone in the
-/// hold, as in any hold that makes no commit — where a leave whose
-/// foreground stands records it.
+/// A leave carried on with the removal of a member who left due, whose
+/// permission to send ends while it waits for the session, makes nothing:
+/// no removal, no request, and the circle stays held by the leave. One whose
+/// permission stands makes the removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_whose_foreground_ends_in_its_hand_back_records_no_eviction() {
-    let (others, group) = a_departure_due().await;
-    let device = &others[1];
-    let standing = device
-        .session()
-        .leave_group_staging_for_test(&group, 0, &FULL)
-        .await
-        .expect("the leave is asked")
-        .expect("no proposal of this epoch exists yet");
+    let due = a_departure_due().await;
+    let (device, group) = (&due.device, &due.group);
+    CircleStorage::new(&device.dir.path().join(CIRCLES_DB_FILENAME), None)
+        .and_then(|rows| rows.mark_leave_intent(group, 0, None))
+        .expect("a press no session has taken to the engine");
+    let hold = DriveHold::Background(due.permitted());
+    let asked = device.circle.resume_leave_driven(group, HOUR_MS, hold);
+    let ended = due.ends_while_waiting(asked).await;
     assert!(
-        !standing.fanouts.is_empty() && staged_ref(device, &group).await.is_some(),
-        "premise: a leave whose foreground stands records that eviction",
+        matches!(ended, Err(CircleError::ForegroundOnly)) && due.still_due().await,
+        "a leave whose permission ended as it waited made the due removal, or was asked for",
+    );
+    assert!(
+        matches!(
+            seal_under(device, group, DriveMode::Full, due.latch.epoch()).await,
+            Err(SendHeld::Leaving)
+        ),
+        "a leave cut short let the circle share",
     );
 
-    let (others, group) = a_departure_due().await;
-    let device = &others[1];
-    let ending = ends_in_the_next_hand_back(device);
-    let ended = device
-        .session()
-        .leave_group_staging_for_test(&group, 0, &ending)
+    let hold = DriveHold::Background(due.permitted());
+    let _ = device
+        .circle
+        .resume_leave_driven(group, HOUR_MS, hold)
         .await
-        .expect("the leave is asked")
-        .expect("no proposal of this epoch exists yet");
+        .expect("the leave carries on");
     assert!(
-        ended.fanouts.is_empty() && staged_ref(device, &group).await.is_none(),
-        "a leave whose foreground ended in its hand-back recorded the eviction its preflight \
-         staged",
+        !due.still_lists_the_member() && !due.wire.offered().is_empty(),
+        "control: a leave whose permission stands makes the removal it waits for",
     );
 }
 
-/// An ingest records no commit when its foreground ends while it waits in
-/// its hand-back — nor, on MDK v0.10.4, in a foreground that stands: the
-/// engine's ingest only schedules a departure's eviction
-/// (`cgka-engine/src/message_processor/ingest.rs` 1940-1950) and stages it
-/// in an advance or a send's preflight alone (`mod.rs` 1151, 1231). An MDK
-/// that stages at ingest fails the second half, and the re-read of the mode
-/// after the hand-back is then what keeps the first.
+/// A polled event taken in by a call whose permission to send ends while it
+/// waits for the session is applied, and makes no removal of the member who
+/// left. Nor does one whose permission stands: the engine makes a removal in
+/// an advance, which an event that moves nothing does not ask for. The next
+/// drive that may send makes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ingest_whose_foreground_ends_in_its_hand_back_records_no_commit() {
-    let (others, group) = a_departure_due().await;
-    let (device, witness) = (&others[1], &others[2]);
-    let ending = ends_in_the_next_hand_back(device);
-    let (_, ended) = device
-        .session()
-        .process_event_staging_for_test(&sealed_by(witness, &group, 30.25).await, 0, &ending)
+    let due = a_departure_due().await;
+    let (device, group) = (&due.device, &due.group);
+    let first =
+        VerifiedEvent::verify(sealed_by(&due.witness, group, 30.25).await).expect("it is signed");
+    let second =
+        VerifiedEvent::verify(sealed_by(&due.witness, group, 30.5).await).expect("it is signed");
+    let _ = due.wire.offered();
+    let asked = device.circle.ingest_polled(due.permitted(), &first);
+    let ended = due
+        .ends_while_waiting(asked)
         .await
-        .expect("the ingest runs");
+        .expect("the event is taken in");
     assert!(
-        ended.is_empty() && staged_ref(device, &group).await.is_none(),
-        "an ingest whose foreground ended in its hand-back recorded a commit",
+        helpers::drive::has_fix(&ended.replayed, &due.witness, 30.25),
+        "premise: the event was applied",
     );
-    let (_, standing) = device
-        .session()
-        .process_event_staging_for_test(&sealed_by(witness, &group, 30.5).await, 0, &FULL)
-        .await
-        .expect("the ingest runs");
     assert!(
-        standing.is_empty()
-            && staged_ref(device, &group).await.is_none()
-            && device
-                .session()
-                .eviction_due_after_for_test(&group)
-                .await
-                .is_some(),
-        "MDK's ingest now stages a due eviction: an ingest's mode decides a commit",
+        due.still_due().await,
+        "an ingest whose permission ended as it waited made a commit",
+    );
+    let standing = device
+        .circle
+        .ingest_polled(due.permitted(), &second)
+        .await
+        .expect("the event is taken in");
+    assert!(
+        helpers::drive::has_fix(&standing.replayed, &due.witness, 30.5) && due.still_due().await,
+        "an ingest whose permission stands made a commit: its mode now decides one",
+    );
+    let _ = device
+        .circle
+        .drive_background(due.permitted())
+        .await
+        .expect("the background drives");
+    assert!(
+        !due.still_lists_the_member() && !due.wire.offered().is_empty(),
+        "control: the next drive that may send makes the removal",
     );
 }
 
-/// The eviction of a member who left, due in a circle whose routing id is
-/// another circle's on this device too, is made by no advance of this
-/// device's — the driver's, a receive plane's or the legacy repair's — and
-/// wakes no receive pass: in the circle MDK stopped routing to it would be a
-/// fork at an epoch the circle may have left. It stays due. The leave is the
-/// one exception: the engine's own leave stages the due eviction before it
+// ── Circles that share a routing id, or a device ─────────────────────────────
+
+/// The removal of a member who left, due in a circle whose routing id is
+/// another circle's on this device too, is made by no drive, no ingest and
+/// no seal of this device's: in the circle relays stopped routing to it
+/// would be a fork at an epoch the circle may have left. It stays due. The
+/// leave is the one exception: the engine makes the due removal before it
 /// proposes, so that one commit goes with the leave, to the circle's own
-/// relays; the leave is proposed, and ends at its bound.
+/// relay; the leave is proposed, and ends at its bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_due_eviction_in_a_collided_circle_is_not_made_and_the_leave_still_ends() {
-    let (others, group) = a_departure_due().await;
-    let (gone, device, witness) = (others[0].pubkey_hex(), &others[1], &others[2]);
-    device
-        .session()
-        .note_routing_collision_for_test(&group)
-        .expect("the hold is noted");
-    device.session().mark_caught_up_for_test(&group);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted, Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let _ = driver.resume(&device.circle).await;
-    let fix = sealed_by(witness, &group, 21.0).await;
-    let _ = driver
-        .ingest_for_poll(&device.circle, &fix)
+    let due = a_departure_due_in(true).await;
+    let (device, group) = (&due.device, &due.group);
+    let location = sealed_by(&due.witness, group, 21.0).await;
+    let _ = due.wire.offered();
+    for _ in 0..2 {
+        let _ = device
+            .circle
+            .drive_foreground(0)
+            .await
+            .expect("the foreground drives");
+        let _ = device
+            .circle
+            .drive_background(due.permitted())
+            .await
+            .expect("the background drives");
+    }
+    let _ = device
+        .circle
+        .ingest_staging_for_test(&location)
         .await
-        .expect("a fix is received");
-    let received = device
-        .session()
-        .advance_for_receive(&group)
-        .await
-        .expect("a receive plane advances");
-    let legacy = device
-        .session()
-        .advance_convergence(&group)
-        .await
-        .expect("the legacy repair advances");
+        .expect("a location is received");
     assert!(
-        transport.calls().is_empty()
-            && received.publish.is_empty()
-            && legacy.publish.is_empty()
-            && device
-                .session()
-                .receive_retick_after(&group)
-                .await
-                .is_none()
-            && staged_ref(device, &group).await.is_none()
-            && helpers::drive::roster(device, &group).await.contains(&gone)
-            && device
-                .session()
-                .eviction_due_after_for_test(&group)
-                .await
-                .is_some(),
-        "an eviction was made in a circle whose routing id is shared, or stopped being due",
+        matches!(
+            seal(device, group, DriveMode::Full).await,
+            Err(SendHeld::RoutingCollision)
+        ) && due.still_due().await,
+        "a removal was made in a circle whose routing id is shared, or stopped being due",
     );
 
-    let pubkey = device.keys.public_key();
-    let first = driver
-        .leave(&device.circle, &group, &pubkey)
-        .await
-        .expect("the leave is accepted");
-    let sent = transport.calls();
+    due.falls_due_again().await;
+    let _ = press(device, group, 0).await;
+    let status = carried_until_proposed(device, group, 0).await;
+    let sent = due.wire.offered();
+    let own = hex::encode(ngid(device, group));
     assert!(
-        first.status == LeaveStatus::Pending
-            && sent.len() == 1
-            && sent[0].target == ONE
-            && !helpers::drive::roster(device, &group).await.contains(&gone),
-        "the eviction the leave's own call stages did not go with it, to the circle's relays",
+        status == LeaveStatus::Proposed
+            && sent.len() == 2
+            && sent.iter().all(|event| addressed_to(event) == own)
+            && !due.still_lists_the_member(),
+        "the leave of a held circle, with the removal it waits for, did not go to its own relay",
     );
-    let proposed = driver
-        .resume_leave(&device.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
-    let sent = transport.calls();
     assert!(
-        proposed.status == LeaveStatus::Proposed && sent.len() == 1 && sent[0].target == ONE,
-        "the leave of a held circle was not proposed at its own relays",
-    );
-    clock.set(LEAVE_BOUND_MS + 1_000);
-    let ended = driver
-        .resume_leave(&device.circle, &group, &pubkey)
-        .await
-        .expect("the leave carries on");
-    assert!(
-        ended.status == LeaveStatus::Completed
-            && device
-                .circle
-                .get_circle(&group)
-                .await
-                .expect("read")
-                .is_none(),
+        carried_on(device, group, LEAVE_BOUND_MS).await == LeaveStatus::Completed
+            && !listed(device, group),
         "the leave of a held circle did not end at its bound",
     );
 }
 
-/// The relay each call went to and the routing id its event is addressed to
-/// (its `h` tag).
-fn addressed(calls: Vec<haven_core::relay::fanout::scripted::Call>) -> Vec<(String, String)> {
-    calls
-        .into_iter()
-        .map(|call| {
-            let event = nostr::prelude::Event::from_json(&call.payload).expect("a sent event");
-            let h = event
-                .tags
-                .iter()
-                .find(|tag| tag.kind() == nostr::TagKind::h())
-                .and_then(|tag| tag.content())
-                .expect("an h tag")
-                .to_string();
-            (call.target, h)
+/// The routing id `event` is addressed to (its `h` tag).
+fn addressed_to(event: &Event) -> String {
+    event
+        .tags
+        .iter()
+        .find_map(|tag| match tag.as_slice() {
+            [name, id] if name == "h" => Some(id.clone()),
+            _ => None,
         })
-        .collect()
+        .expect("an h tag")
 }
 
-/// A leave proposal of another circle left in the engine's one-shot buffer
-/// — re-minted for the epoch a commit moved that circle to, and collected by
-/// whichever engine call comes next — is recorded for the circle MDK's own
-/// record of it names, and sent to that circle's relays, when that next call
-/// is a leave of a circle on other relays; never to the leaving circle's
-/// relays, which it would tell of a circle they do not carry.
+/// A leave proposal the engine makes again for the epoch another member's
+/// commit moved its circle to goes to that circle's relay, whichever call
+/// has the engine make it — here the leave of a circle on another relay —
+/// and never to that other relay, which it would tell of a circle it does
+/// not carry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_circles_proposal_a_leave_hands_back_goes_to_that_circles_relays() {
-    use haven_core::nostr::mls::types::PublishWork;
-    const A: &str = "wss://a.leave-canary9e4f.example.com";
-    const B: &str = "wss://b.leave-canary9e4f.example.com";
     let (device, admin_a, peer, admin_b) = (
         CircleMember::new(),
         CircleMember::new(),
         CircleMember::new(),
         CircleMember::new(),
     );
-    let group_a = helpers::found_circle(&admin_a, &[&device, &peer], &[A]).await;
-    let group_b = helpers::found_circle(&admin_b, &[&device], &[B]).await;
+    let (a, b) = (Wire::start(), Wire::start());
+    let group_a = found_circle(&admin_a, &[&device, &peer], &[a.relay.url()]).await;
+    let group_b = found_circle(&admin_b, &[&device], &[b.relay.url()]).await;
     let (id_a, id_b) = (
-        hex::encode(ngid(&device, &group_a).await),
-        hex::encode(ngid(&device, &group_b).await),
+        hex::encode(ngid(&device, &group_a)),
+        hex::encode(ngid(&device, &group_b)),
     );
-    let transport = ScriptedFanout::default();
-    transport.answer(A, [Answer::Accepted; 8]);
-    transport.answer(B, [Answer::Accepted; 8]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let driver = through(&transport, &outbox, &clock, &FULL);
-    let pubkey = device.keys.public_key();
-    let _ = driver
-        .leave(&device.circle, &group_a, &pubkey)
+    assert_eq!(press(&device, &group_a, 0).await, LeaveStatus::Proposed);
+    let first = a.offered().pop().expect("premise: A's proposal was sent");
+    let removed = admin_a
+        .circle
+        .remove_members_driven(&group_a, &[peer.pubkey_hex()])
         .await
-        .expect("the leave of A is proposed");
-    let commit = helpers::removals::confirmed(
-        &admin_a,
-        &admin_a
-            .session()
-            .remove_members(&group_a, &[peer.pubkey_hex()])
-            .await
-            .expect("A's admin removes the peer"),
-    )
-    .await;
-    let _ = device
-        .session()
-        .process_event(&commit)
-        .await
-        .expect("the commit is taken in");
-    let mut reminted = device
-        .session()
-        .settle_receive_for_test(&group_a)
-        .await
-        .expect("the commit is applied");
-    // A receive advance takes inputs only; the full one re-mints the leave.
-    reminted.publish.extend(
-        device
-            .session()
-            .advance_convergence(&group_a)
-            .await
-            .expect("the full advance")
-            .publish,
+        .expect("A's admin removes the peer");
+    assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+    let commit = a.offered().pop().expect("premise: the removal was sent");
+    let before = epoch(&device, &group_a);
+    let _ = takes_in(&device, &group_a, &[commit]).await;
+    assert_eq!(
+        epoch(&device, &group_a),
+        before + 1,
+        "premise: the commit is applied"
     );
-    assert!(
-        reminted
-            .publish
-            .iter()
-            .any(|work| matches!(work, PublishWork::Proposal { .. })),
-        "premise: the engine re-minted A's leave for the epoch the commit reached",
-    );
-    device.session().strand_effects_for_test(reminted);
-    let _ = transport.calls();
 
-    let _ = driver
-        .leave(&device.circle, &group_b, &pubkey)
-        .await
-        .expect("the leave of B is answered");
-    let sent = addressed(transport.calls());
+    assert_eq!(press(&device, &group_b, 0).await, LeaveStatus::Proposed);
+    for _ in 0..4 {
+        if carried_on(&device, &group_a, HOUR_MS).await == LeaveStatus::Proposed {
+            break;
+        }
+        driven(&device, HOUR_MS).await;
+    }
+    let (sent_a, sent_b) = (a.offered(), b.offered());
     assert!(
-        sent.iter()
-            .all(|(to, h)| (*h == id_a && to == A) || (*h == id_b && to == B)),
-        "a circle's leave proposal reached another circle's relays ({} of {} calls to A's)",
-        sent.iter().filter(|(to, _)| to == A).count(),
-        sent.len(),
+        sent_a.iter().all(|event| addressed_to(event) == id_a)
+            && sent_b.iter().all(|event| addressed_to(event) == id_b),
+        "a circle's leave proposal reached another circle's relay",
     );
     assert!(
-        sent.iter().any(|(to, h)| to == A && *h == id_a)
-            && sent.iter().any(|(to, h)| to == B && *h == id_b),
-        "A's re-minted proposal or B's own was not sent to its circle's relays",
+        sent_a.len() == 1 && sent_a[0].id != first.id && sent_b.len() == 1,
+        "A's proposal for its new epoch or B's own was not sent once to its circle's relay",
     );
 }
