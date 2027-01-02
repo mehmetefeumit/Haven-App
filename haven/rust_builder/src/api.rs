@@ -14975,6 +14975,7 @@ mod maintenance_real_ffi_tests {
     };
     use haven_core::circle::RelayType;
     use haven_core::relay::recording_front::RecordingFront;
+    use haven_core::relay::scripted_relay::unreachable_url;
     use nostr::{Keys, Kind};
     use nostr_relay_builder::MockRelay;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -15116,15 +15117,6 @@ mod maintenance_real_ffi_tests {
         keys.secret_key().to_secret_bytes().to_vec()
     }
 
-    /// A loopback URL that refuses every connection: bind an ephemeral port to
-    /// reserve it, then drop the listener before returning.
-    fn dead_loopback_relay() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        format!("ws://127.0.0.1:{port}")
-    }
-
     /// Contaminates every curated profile relay — eight real public hosts — so
     /// the account's profile pool is only what the test seeds after it.
     fn retire_curated_profile_pool(circle: &CircleManagerFfi) {
@@ -15163,7 +15155,7 @@ mod maintenance_real_ffi_tests {
         for _ in 0..3 {
             circle
                 .inner
-                .add_user_relay(&dead_loopback_relay(), RelayType::Profile)
+                .add_user_relay(&unreachable_url(), RelayType::Profile)
                 .expect("seed a dead profile relay");
         }
         // Also holds the pool minimum, without which the pre-check would
@@ -15232,7 +15224,7 @@ mod maintenance_real_ffi_tests {
                 urls.push(relay.url().await.to_string());
                 relays.push(relay);
             }
-            urls.extend((0..dead).map(|_| dead_loopback_relay()));
+            urls.extend((0..dead).map(|_| unreachable_url()));
             Self {
                 urls,
                 asked,
@@ -16367,7 +16359,7 @@ mod maintenance_real_ffi_tests {
             .expect("RelayManagerFfi::new_instance");
         for (url, relay_type) in [
             (inbox_relay.url().to_owned(), RelayTypeFfi::Inbox),
-            (dead_loopback_relay(), RelayTypeFfi::Inbox),
+            (unreachable_url(), RelayTypeFfi::Inbox),
             (kp_relay.url().to_owned(), RelayTypeFfi::Nip65),
         ] {
             circle
@@ -16862,7 +16854,7 @@ mod maintenance_real_ffi_tests {
         // KeyPackage relay removed takes its KeyPackage cell with it.
         let cells = |kind: &OwnKindBoardFfi| kind.cells.clone();
         circle
-            .add_user_relay(dead_loopback_relay(), RelayTypeFfi::Inbox)
+            .add_user_relay(unreachable_url(), RelayTypeFfi::Inbox)
             .await
             .expect("the user adds an inbox relay");
         let inbox_edit = circle.own_relay_board();
@@ -19068,7 +19060,7 @@ mod maintenance_real_ffi_tests {
         };
 
         let stranded = Keys::generate();
-        let write = nostr::Tag::parse(["r", dead_loopback_relay().as_str()]).expect("an r tag");
+        let write = nostr::Tag::parse(["r", unreachable_url().as_str()]).expect("an r tag");
         publish(
             nostr::EventBuilder::new(Kind::RelayList, "")
                 .tags([write])
@@ -21704,7 +21696,7 @@ mod maintenance_real_ffi_tests {
                 .expect("date the first list ahead");
             first.push(list[0].id);
             circle
-                .add_user_relay(dead_loopback_relay(), relay_type)
+                .add_user_relay(unreachable_url(), relay_type)
                 .await
                 .expect("an edit that supersedes the first list");
         }

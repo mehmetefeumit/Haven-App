@@ -36,6 +36,7 @@ use haven_core::relay::live_sync::{
     LiveSyncCore, LiveSyncEvent, SyncStatusReason,
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::relay::scripted_relay::unreachable_url;
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use nostr::{Event, EventBuilder, EventId, Keys, Kind, Tag, TagKind, Timestamp};
 use nostr_relay_builder::prelude::{
@@ -820,14 +821,6 @@ async fn a_refused_id_survives_a_reopen_and_is_still_refetched() {
     );
 }
 
-/// A relay address nothing listens at.
-fn a_dead_relay() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    format!("ws://127.0.0.1:{port}")
-}
-
 /// Sets what `manager`'s refused ledger reads as now: `secs` after a fixed
 /// instant near the real one.
 fn at(manager: &CircleManager, secs: u64) {
@@ -849,7 +842,7 @@ async fn a_request_the_engine_has_no_room_for_costs_no_id_its_turn_and_makes_the
     let (_relay, url, asked) = recording_relay().await;
     // One relay never answers, so an id the other does not hold is not
     // discharged either: only the refusal is left to decide.
-    let fx = build_two_member_circle(vec![url.clone(), a_dead_relay()]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     let relay_mgr = RelayManager::new();
     fx.fill_alice_deferral_store().await;
     // Asked for first and found nowhere: it waits out its own minute.
@@ -913,7 +906,7 @@ async fn a_request_the_engine_has_no_room_for_costs_no_id_its_turn_and_makes_the
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_the_engine_parks_is_not_one_it_had_no_room_for() {
     let (_relay, url, asked) = recording_relay().await;
-    let fx = build_two_member_circle(vec![url.clone(), a_dead_relay()]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     let relay_mgr = RelayManager::new();
     let earlier = random_ids(1);
     at(&fx.alice, 0);
@@ -987,7 +980,7 @@ async fn a_range_is_asked_for_on_its_own_doubling_wait_whatever_its_ids_are_wait
     let (_relay, url, asked) = recording_relay().await;
     // One relay never answers, so nothing is discharged and the range is
     // never answered in full.
-    let fx = build_two_member_circle(vec![url.clone(), a_dead_relay()]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     let relay_mgr = RelayManager::new();
     at(&fx.alice, 0);
     let share = REFETCH_IDS_PER_REQ * REFETCH_REQS_PER_SWEEP;
@@ -1064,7 +1057,7 @@ async fn a_range_is_asked_for_on_its_own_doubling_wait_whatever_its_ids_are_wait
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_id_one_relay_never_answers_for_stays_owed_and_is_asked_for_on_a_doubling_wait() {
     let (_relay, url, asked) = recording_relay().await;
-    let fx = build_two_member_circle(vec![url.clone(), a_dead_relay()]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     at(&fx.alice, 0);
     // Never published: no relay holds it.
     let junk = undecryptable_445(&fx.group_hex(), now_secs());
@@ -1106,7 +1099,7 @@ async fn a_refused_id_one_relay_never_answers_for_stays_owed_and_is_asked_for_on
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_event_a_relay_comes_to_hold_is_fetched_when_its_wait_is_over() {
     let (_relay, url, asked) = recording_relay().await;
-    let fx = build_two_member_circle(vec![url.clone(), a_dead_relay()]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     at(&fx.alice, 0);
     let (location, _, _) = fx
         .bob
@@ -1310,14 +1303,8 @@ async fn an_id_a_relay_left_out_beside_others_it_sent_is_asked_for_again_and_not
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_backlog_is_asked_for_in_bounded_requests_oldest_first() {
     let (_relay, url, asked) = recording_relay().await;
-    let dead = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        format!("ws://127.0.0.1:{port}")
-    };
     // One relay never answers, so nothing is discharged and every id stays owed.
-    let fx = build_two_member_circle(vec![url.clone(), dead]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     let share = REFETCH_IDS_PER_REQ * REFETCH_REQS_PER_SWEEP;
     let owed = random_ids(share + 88);
     fx.alice
@@ -1407,7 +1394,7 @@ async fn a_new_epoch_on_the_live_plane_asks_for_what_its_circle_owes() {
 async fn a_new_epoch_inside_a_sweep_costs_a_relay_no_request_beyond_the_sweeps_share() {
     let (_relay, url, asked) = recording_relay().await;
     // One relay never answers, so nothing is discharged and every id stays owed.
-    let fx = build_two_member_circle(vec![url.clone(), a_dead_relay()]).await;
+    let fx = build_two_member_circle(vec![url.clone(), unreachable_url()]).await;
     let relay_mgr = RelayManager::new();
     fx.alice.session().record_refused_for_test(
         &fx.mls_group_id,

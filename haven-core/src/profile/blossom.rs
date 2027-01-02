@@ -1193,10 +1193,8 @@ mod tests {
 
     /// A loopback base that refuses every connection.
     fn dead_server() -> UploadServer {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        drop(listener);
-        let base = url::Url::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let unreachable = crate::relay::scripted_relay::unreachable_url();
+        let base = url::Url::parse(&unreachable.replacen("ws", "http", 1)).expect("url");
         UploadServer {
             base,
             site: "127.0.0.1".to_string(),

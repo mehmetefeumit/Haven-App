@@ -19,7 +19,7 @@ use haven_core::nostr::mls::types::KeyPackageAdmissionRule;
 use haven_core::nostr::mls::SessionManager;
 use haven_core::relay::fanout::ReinviteLookup;
 use haven_core::relay::maintenance::build_kp_maintenance_events;
-use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
+use haven_core::relay::scripted_relay::{unreachable_url, Frame, ScriptedRelay};
 use haven_core::relay::{set_discovery_relays_for_test, MemberLookup, RelayManager};
 use helpers::twin_key_packages::pre_migration;
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
@@ -134,14 +134,6 @@ const fn verdict(lookup: &MemberLookup) -> &'static str {
     }
 }
 
-/// A loopback address nothing listens on.
-fn dead_relay() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    format!("ws://127.0.0.1:{port}")
-}
-
 /// Every discovery relay answered every REQ with `EOSE` and nothing else: the
 /// account has no 10002, so discovery holds its packages, and it has none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -205,7 +197,7 @@ async fn a_dead_write_relay_is_incomplete() {
     let invitee = Keys::generate();
     plane.a.answer(
         asks(invitee.public_key(), Kind::RelayList),
-        served(vec![nip65(&invitee, &dead_relay())]),
+        served(vec![nip65(&invitee, &unreachable_url())]),
     );
     assert_eq!(verdict(&look_up(&invitee).await), "incomplete");
 }
@@ -379,7 +371,7 @@ async fn a_reinvite_lookup_leaves_the_shared_pool_untouched() {
 async fn a_lookup_logs_no_person_relay_or_relay_text() {
     let plane = discovery();
     let write = ScriptedRelay::start();
-    let dead = dead_relay();
+    let dead = unreachable_url();
     let (found, closing, stranded) = (Keys::generate(), Keys::generate(), Keys::generate());
     write.answer(
         asks(found.public_key(), Kind::Custom(30443)),

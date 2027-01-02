@@ -3431,7 +3431,7 @@ mod tests {
     use super::*;
     use crate::nostr::mls::SessionManager;
     use crate::nostr::KIND_GROUP_MESSAGE;
-    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::scripted_relay::{unreachable_url, ScriptedRelay, Verdict};
 
     #[test]
     fn validate_relay_urls_rejects_plaintext() {
@@ -5881,18 +5881,6 @@ mod tests {
         .ok()
     }
 
-    /// A loopback port that was free at the instant it was returned.
-    ///
-    /// Stale by construction (TOCTOU): the probe socket is released before
-    /// returning, so a foreign socket arriving there turns an expected
-    /// connection refusal into a live relay.
-    async fn ephemeral_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind ephemeral port");
-        listener.local_addr().expect("local addr").port()
-    }
-
     /// A loopback front door to a relay, on a port the TEST holds for its whole
     /// life, whose open connections the test can cut.
     ///
@@ -8312,7 +8300,7 @@ mod tests {
         let relays = vec![
             refused_url,
             accepting.url().await.to_string(),
-            format!("ws://127.0.0.1:{}", ephemeral_port().await),
+            unreachable_url(),
         ];
 
         let manager = RelayManager::new();
@@ -8354,11 +8342,6 @@ mod tests {
     }
 
     // ---- the profile offer and the per-relay read bound ----------------------
-
-    /// A relay that was free a moment ago and now refuses every connection.
-    async fn dead_relay_for_offer() -> String {
-        format!("ws://127.0.0.1:{}", ephemeral_port().await)
-    }
 
     /// The live relay's admission signal: the id of each event it is offered,
     /// so a test can wait for the offer to ARRIVE rather than for time to pass.
@@ -8417,7 +8400,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_profile_offer_never_sends_to_a_relay_it_could_not_connect() {
         let live = ScriptedRelay::start();
-        let dead = dead_relay_for_offer().await;
+        let dead = unreachable_url();
         let relays = vec![live.url().to_string(), dead];
         let expected = RelayManager::validate_relay_urls(&relays).expect("valid urls");
         let event = throwaway_note("never sent to a dead relay");
@@ -8443,7 +8426,7 @@ mod tests {
         let relays = vec![
             keeping.url().to_string(),
             refusing.url().to_string(),
-            dead_relay_for_offer().await,
+            unreachable_url(),
         ];
         let expected = RelayManager::validate_relay_urls(&relays).expect("valid urls");
 
@@ -8484,7 +8467,7 @@ mod tests {
         let relays = vec![
             refused_url,
             accepting.url().await.to_string(),
-            format!("ws://127.0.0.1:{}", ephemeral_port().await),
+            unreachable_url(),
         ];
         let event = throwaway_note("who is listening");
 
@@ -8772,7 +8755,7 @@ mod tests {
             manager
                 .offer_event_to(
                     &throwaway_note("own"),
-                    &dead_relay_for_offer().await,
+                    &unreachable_url(),
                     OFFER_ACK_TIMEOUT
                 )
                 .await

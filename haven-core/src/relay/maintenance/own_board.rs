@@ -726,7 +726,7 @@ mod tests {
     use super::*;
     use crate::relay::maintenance::{KeyPackageLifetime, KIND_MARMOT_KEY_PACKAGE};
     use crate::relay::recording_front::RecordingFront;
-    use crate::relay::scripted_relay::{Frame, ScriptedRelay};
+    use crate::relay::scripted_relay::{unreachable_url, Frame, ScriptedRelay};
     use nostr::{EventBuilder, Filter, Keys, Tag, Timestamp};
     use OwnCell::{Checking, Current, Missing, NoAnswer, Publishing, Refused};
 
@@ -1127,11 +1127,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_inbox_relay_that_cannot_be_reached_is_unreached() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
         let unreachable = vec![
-            format!("ws://127.0.0.1:{port}"),
+            unreachable_url(),
             "ws://insecure.relay.example.com".to_owned(),
             "not-a-url".to_owned(),
         ];
@@ -1658,11 +1655,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relay_that_cannot_be_reached_is_no_answer() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
         let unreachable = vec![
-            format!("ws://127.0.0.1:{port}"),
+            unreachable_url(),
             "ws://insecure.relay.example.com".to_owned(),
             "not-a-url".to_owned(),
         ];
