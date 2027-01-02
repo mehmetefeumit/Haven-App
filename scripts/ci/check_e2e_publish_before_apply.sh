@@ -33,9 +33,10 @@
 # `tooling/soak` reaches the same engine from Rust, and the rule binds it
 # harder: it is the world's only publisher, and the soak grades the SHIPPED
 # publish path only if every commit it makes is staged, sent, confirmed and
-# rolled back through the product's own driver
-# (`haven_core::relay::fanout::Publishing`, the rig's `DeviceDriver`). A rig
-# that resolved a staged commit itself — `confirm_published`,
+# rolled back through the entries the app itself calls (`CircleManager`'s
+# `*_driven` ones). A rig that staged a change or built the driver itself
+# (`Publishing {`, `SendIntent`, a `*_staging(` call), or that resolved a
+# staged commit itself — `confirm_published`,
 # `finalize_relay_update`, `publish_failed`, or the legacy receive entry that
 # hands a commit back to its caller, `decrypt_location_collecting_commits` —
 # would grade a publish path the product does not have, and could merge a
@@ -81,8 +82,9 @@
 #   2. No file under tooling/soak resolves a staged commit itself: none calls
 #      `confirm_published(`, `finalize_relay_update(`, `publish_failed(` or
 #      `decrypt_location_collecting_commits(`, in code rather than in a
-#      comment; and the rig's publish path, `src/rig/circle.rs`, builds the
-#      product's driver (`Publishing {`).
+#      comment; and the rig, `src/rig`, neither stages a change nor builds
+#      the driver (`Publishing {`, `SendIntent`, `_staging(`) and still calls
+#      each of the app's `*_driven` entries listed in RIG_ENTRIES.
 #   3. In the shipped Rust of haven-core/src, haven/rust_builder/src and
 #      tooling/soak/src (scripts/ci/lib/rust_view.sh), in any spelling:
 #      - `session_mut`, `publish_not_delivered`, and every name that begins
@@ -126,7 +128,7 @@ readonly RECORD_WRITERS=(
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=53
+readonly SELF_TEST_FIXTURES=57
 
 log() {
   printf '\033[1;34m[check_e2e_publish_before_apply]\033[0m %s\n' "$*"
@@ -184,6 +186,18 @@ check_dart_creates_are_delivered() { # <root>
 # Check 2: no soak source or test resolves a staged commit itself; the rig's
 # publish path is the product's driver.
 # ---------------------------------------------------------------------------
+# The app's entries the rig makes each kind of change through, as
+# <file under src/rig>:<entry>.
+readonly RIG_ENTRIES=(
+  circle.rs:create_circle_driven
+  world.rs:update_circle_relays_driven
+  world.rs:remove_members_driven
+  world.rs:add_members_driven
+  world.rs:admin_handoff_driven
+  world.rs:self_demote_driven
+  world.rs:leave_circle_driven
+  world.rs:seal_location_driven
+)
 check_soak_commits_go_through_the_driver() { # <root>
   local root="$1" soak="$1/${SOAK_REL}"
   [[ -d "${soak}" ]] || return 0
@@ -198,12 +212,19 @@ check_soak_commits_go_through_the_driver() { # <root>
 
   if [[ -n "${violations}" ]]; then
     printf '%s' "${violations}" >&2
-    fail "the file(s) above resolve a staged commit themselves. Every commit the rig makes goes through the product's driver (rig/circle.rs DeviceDriver over haven_core::relay::fanout::Publishing), which confirms only on a relay's OK and rolls back only on a proven refusal (Security Rule 13); a rig that resolves commits itself grades a publish path the product does not have"
+    fail "the file(s) above resolve a staged commit themselves. Every commit the rig makes goes through the app's own *_driven entries, under which MDK's runtime confirms only on a relay's OK and rolls back only on a proven refusal (Security Rule 13); a rig that resolves commits itself grades a publish path the product does not have"
   fi
-  local circle="${soak}/src/rig/circle.rs"
-  if ! grep -vE '^[[:space:]]*//' "${circle}" 2>/dev/null | grep -F 'Publishing {' >/dev/null; then
-    fail "${circle#"${root}/"} no longer builds the product's driver (Publishing { … }): the rig's one publish path for commits is gone or moved — restore it, or update this guard"
+  local rig="${soak}/src/rig" entry
+  if grep -rnE --include='*.rs' '\bPublishing[[:space:]]*\{|\bSendIntent\b|_staging\(' "${rig}" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' >&2; then
+    fail "the rig stages a change or builds the driver itself: every commit it makes goes through the app's own *_driven entries (Security Rule 13)"
   fi
+  for entry in "${RIG_ENTRIES[@]}"; do
+    file="${rig}/${entry%%:*}"
+    if ! grep -vE '^[[:space:]]*//' "${file}" 2>/dev/null | grep -F ".${entry#*:}(" >/dev/null; then
+      fail "${file#"${root}/"} no longer calls .${entry#*:}(: the rig's path for that change moved — restore it, or update this guard"
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -283,8 +304,13 @@ self_test() {
       > "${r}/${HELPER_REL}"
     printf 'void main() { createCircleDelivered(); }\n' \
       > "${r}/${IT_REL}/e2e/flow_test.dart"
-    printf 'pub fn publishing(&self) -> Publishing<T> { Publishing { fanout: &self.t } }\n' \
-      > "${r}/${SOAK_REL}/src/rig/circle.rs"
+    local entry
+    : > "${r}/${SOAK_REL}/src/rig/circle.rs"
+    : > "${r}/${SOAK_REL}/src/rig/world.rs"
+    for entry in "${RIG_ENTRIES[@]}"; do
+      printf 'async fn via_%s() { manager.%s(args).await; }\n' "${entry#*:}" "${entry#*:}" \
+        >> "${r}/${SOAK_REL}/src/rig/${entry%%:*}"
+    done
     printf 'fn control() { let _ = world.change(d, c); }\n' \
       > "${r}/${SOAK_REL}/tests/oracles.rs"
   }
@@ -405,10 +431,30 @@ self_test() {
     > "${commented}/${SOAK_REL}/tests/oracles.rs"
   _case "a comment naming a rung is not a call" 0 check_soak_commits_go_through_the_driver "${commented}"
 
-  local no_driver="${tmp}/no-driver"; _mk "${no_driver}"
-  printf '// Publishing { fanout } once lived here.\npub fn nothing() {}\n' \
-    > "${no_driver}/${SOAK_REL}/src/rig/circle.rs"
-  _case "a rig whose publish path no longer builds the driver fails" 1 check_soak_commits_go_through_the_driver "${no_driver}"
+  local own_driver="${tmp}/own-driver"; _mk "${own_driver}"
+  printf 'pub fn publishing(&self) -> Publishing<T> { Publishing { fanout: &self.t } }\n' \
+    >> "${own_driver}/${SOAK_REL}/src/rig/circle.rs"
+  _case "a rig that builds the driver itself fails" 1 check_soak_commits_go_through_the_driver "${own_driver}"
+
+  local own_intent="${tmp}/own-intent"; _mk "${own_intent}"
+  printf 'fn stage() { let _ = SendIntent::RemoveMembers { group_id, members }; }\n' \
+    >> "${own_intent}/${SOAK_REL}/src/rig/world.rs"
+  _case "a rig that names a send intent fails" 1 check_soak_commits_go_through_the_driver "${own_intent}"
+
+  local own_staging="${tmp}/own-staging"; _mk "${own_staging}"
+  printf 'async fn stage() { mgr.remove_members_staging(g, m).await; }\n' \
+    >> "${own_staging}/${SOAK_REL}/src/rig/world.rs"
+  _case "a rig that stages a change itself fails" 1 check_soak_commits_go_through_the_driver "${own_staging}"
+
+  local no_entry="${tmp}/no-entry"; _mk "${no_entry}"
+  printf '// manager.create_circle_driven( once lived here.\npub fn nothing() {}\n' \
+    > "${no_entry}/${SOAK_REL}/src/rig/circle.rs"
+  _case "a rig that no longer calls one of the app's entries fails" 1 check_soak_commits_go_through_the_driver "${no_entry}"
+
+  local driver_named="${tmp}/driver-named"; _mk "${driver_named}"
+  printf '// Publishing { fanout } and SendIntent once lived here.\n' \
+    >> "${driver_named}/${SOAK_REL}/src/rig/world.rs"
+  _case "a comment naming the driver is not a use" 0 check_soak_commits_go_through_the_driver "${driver_named}"
 
   # The helper is the one allowed definition site; skipping it must not skip
   # anything else.
@@ -467,7 +513,7 @@ main() {
   if (( FAILED )); then
     exit 1
   fi
-  log "OK: every founded circle in the harnesses goes through the delivering helper, no harness resolves a commit, every commit the rig makes goes through the product's driver, and the product opens no door past MDK's runtime but the listed ones."
+  log "OK: every founded circle in the harnesses goes through the delivering helper, no harness resolves a commit, every commit the rig makes goes through the app's *_driven entries, and the product opens no door past MDK's runtime but the listed ones."
 }
 
 main "$@"

@@ -11,7 +11,7 @@
 #
 #   POLICY seams decide whether something has aged out — `sweep_unresolvable_
 #   inputs`, `rotation_decision`, `prune_expired_last_known`,
-#   `prune_processed_gift_wraps`, `complete_leave`.
+#   `prune_processed_gift_wraps`.
 #   Stepping this clock is the whole mechanism.
 #
 #   WALL seams decide where a relay cursor sits and when a delivery or
@@ -122,7 +122,6 @@ readonly POLICY_SEAMS=(
   'rotation_decision'
   'prune_expired_last_known'
   'prune_processed_gift_wraps'
-  'complete_leave'
 )
 
 # Written as bracket expressions, not backslash escapes: these go to awk

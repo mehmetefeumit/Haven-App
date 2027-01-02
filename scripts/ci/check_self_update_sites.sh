@@ -43,6 +43,7 @@
 #      `repair_rotation_driven`: no wake, plane or tick asks for a rotation.
 #   8. `run_maintenance` and `run_due_maintenance` are called only from the
 #      functions listed in PASS_CALLERS, and each of them still calls one.
+#      The soak rig's post-join settle is one of them; it never ships.
 #   9. None of the functions above arms a timer, a task or a sleep.
 #
 # Pure-grep gate (no Rust toolchain), part of the shared repo-guards job.
@@ -74,6 +75,7 @@ readonly PASS_CALLERS=(
   "haven-core/src/relay/fanout.rs:resume"
   "haven-core/src/relay/live_sync/processor.rs:burst_maintenance"
   "haven-core/src/relay/live_sync/processor.rs:drive_due"
+  "tooling/soak/src/rig/circle.rs:maintain"
 )
 readonly UNTIMED=(
   "${HOST}:abandon_staged_removal" "${HOST}:run_due_maintenance_holding"
@@ -258,7 +260,8 @@ self_test() {
     [[ "$2" == *:* ]] && marker="${2#*:}"
     root="${tmp}/${checked}"
     mkdir -p "${root}/haven-core/src/nostr/mls" "${root}/haven-core/src/circle" \
-      "${root}/haven-core/src/relay/live_sync" "${root}/haven/rust_builder/src"
+      "${root}/haven-core/src/relay/live_sync" "${root}/haven/rust_builder/src" \
+      "${root}/tooling/soak/src/rig"
     for part in host maintenance open circle bridge; do
       [[ "${at[${part}]}" == "${WITHOUT:-}" ]] && continue
       printf '%s\n' "${!part}" >"${root}/${at[${part}]}"
