@@ -1968,6 +1968,7 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
     the_drivers_public_surface_is_pinned();
     every_driver_is_given_its_mode_by_name();
     assert_the_bridge_and_the_sweep_drive_through_their_named_entries();
+    assert_the_wake_sweep_waits_for_a_departure_holding_nothing();
 }
 
 /// Asserts that the body of the function `signature` opens is `body`,
@@ -2950,6 +2951,79 @@ fn assert_the_drive_task_and_its_timer() {
         "arm_drive_timer(",
         &["relay/live_sync/processor.rs: drive_due"],
         "the drive timer is armed from somewhere new",
+    );
+}
+
+/// A wake that may send waits once, between its receiving and its closing
+/// hold, for a removal that receiving put off: read in a hold that is
+/// released before the sleep, never when the wake may not send or the latch
+/// has ended its sends, and never into the room a first send needs.
+fn assert_the_wake_sweep_waits_for_a_departure_holding_nothing() {
+    let sweep = production("haven-core/src/relay/catchup.rs");
+    let unattended = squash(
+        fn_body(&sweep, "pub async fn run_catchup_in_background(")
+            .expect("catchup.rs defines the wake's sweep"),
+    );
+    assert!(
+        unattended.contains(
+            "letmutout=sweep_all_circles(circle_mgr,&plane).await;\
+             wait_out_departures(circle_mgr,&plane,sends,entered).await;\
+             letmay_maintain="
+        ) && unattended.matches("sends").count() == 3,
+        "the wake's sweep waits somewhere but between its receiving and its closing hold, \
+         or reads what it may send somewhere new",
+    );
+    assert_callers(
+        "wait_out_departures(",
+        &["relay/catchup.rs: run_catchup_in_background"],
+        "a removal is waited for outside the wake's sweep",
+    );
+    assert_body(
+        &sweep,
+        "async fn wait_out_departures(",
+        "{ if !sends.permitted { return; }
+            let host = circle_mgr.host();
+            let Ok((mut rx, owed)) = plane.hold(circle_mgr).await else { return; };
+            let wait = put_off_departure(&mut rx, host);
+            drop(rx);
+            let directory = plane.deliver(circle_mgr, &owed.events).await;
+            reconcile_directory(circle_mgr, directory).await;
+            let Some(wait) = wait else { return; };
+            let has_room = sends.window.is_none_or(|window| {
+                let left = entered.saturating_add(window).saturating_sub(host.uptime());
+                left >= wait + FIRST_SEND_ROOM
+            });
+            if has_room { tokio::time::sleep(wait).await; } }",
+        "the wake's wait for a removal holds the session, or is made by a wake that may not send",
+    );
+    assert_body(
+        &sweep,
+        "fn put_off_departure(",
+        "{ if host.gate().cut_short() { return None; }
+            rx.driven_group_ids()?
+                .iter()
+                .filter_map(|group| {
+                    matches!(rx.unsent_removal(group), Ok(None))
+                        .then(|| unhindered_departure_ms(rx, host, group))
+                        .flatten()
+                })
+                .max()
+                .map(|delay| Duration::from_millis(delay).min(DEPARTURE_WAIT_MAX)) }",
+        "the wake waits for a removal after the latch, past MDK's longest delay, or for a \
+         circle that would not make it",
+    );
+    assert_callers(
+        "put_off_departure(",
+        &["relay/catchup.rs: wait_out_departures"],
+        "the wake's wait is read somewhere new",
+    );
+    assert_callers(
+        "unhindered_departure_ms(",
+        &[
+            "relay/catchup.rs: put_off_departure",
+            "relay/retick.rs: departure_wait_ms",
+        ],
+        "a removal's delay is read by something new",
     );
 }
 
