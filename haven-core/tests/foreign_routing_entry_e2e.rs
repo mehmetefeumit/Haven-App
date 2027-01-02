@@ -21,8 +21,8 @@ use cgka_traits::app_components::{
     encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
 };
 use haven_core::circle::{
-    CircleConfig, CircleError, CircleHealth, DriveHold, LastKnownLocation, MemberKeyPackage,
-    RepairOutcome,
+    set_location_relays_for_test, CircleConfig, CircleError, CircleHealth, DriveHold,
+    LastKnownLocation, MemberKeyPackage, RepairOutcome,
 };
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{AppComponentData, GroupId, SendIntent};
@@ -36,7 +36,7 @@ use haven_core::relay::runtime_transport::DriveMode;
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
 use haven_core::relay::RelayManager;
 use nostr::prelude::{
-    Event, EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag, Timestamp,
+    Event, EventBuilder, EventId, Filter, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag, Timestamp,
 };
 
 use helpers::drive::{epoch, group_messages, ngid, records_of, staged, takes_in, HOUR_MS};
@@ -87,8 +87,29 @@ const NON_PUBLIC_NEEDLES: [&str; 10] = [
 struct NoOtherDial;
 
 impl NoOtherDial {
-    fn from_here() -> Self {
-        let _ = catchup_world::world();
+    /// From here on every relay list this crate falls back to is a loopback
+    /// one, and every dial is noted: proved once, on a relay of its own.
+    async fn armed() -> Self {
+        static PROVED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        PROVED
+            .get_or_init(|| async {
+                let watch = catchup_world::world();
+                set_location_relays_for_test(vec!["ws://127.0.0.1:1".to_owned()])
+                    .expect("the location pool");
+                let relay = ScriptedRelay::start();
+                relay.serve_kept();
+                let _ = RelayManager::new()
+                    .fetch_events(Filter::new().limit(1), &[relay.url().to_owned()], None)
+                    .await;
+                let dialled = RelayUrl::parse(relay.url()).is_ok_and(|own| {
+                    let dials = watch.dials();
+                    dials
+                        .iter()
+                        .any(|dial| RelayUrl::parse(dial).is_ok_and(|dial| dial == own))
+                });
+                assert!(dialled, "premise: the watch notes a dial");
+            })
+            .await;
         Self
     }
 }
@@ -98,9 +119,7 @@ impl Drop for NoOtherDial {
         if std::thread::panicking() {
             return;
         }
-        let dials = catchup_world::world().dials();
-        assert!(!dials.is_empty(), "premise: the witness saw the dials");
-        let only_ours = dials.iter().all(|dial| {
+        let only_ours = catchup_world::world().dials().iter().all(|dial| {
             RelayUrl::parse(dial).is_ok_and(|url| {
                 url.scheme().as_str() == "ws"
                     && url
@@ -500,7 +519,7 @@ async fn pooled_by(engine: &LiveSyncCore) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_routing_entry_costs_the_circle_that_relay_and_nothing_else() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let (device, third, foreign) = joined_foreign_circle(&good, &[good.url(), REFUSED]).await;
     let group = &foreign.group;
@@ -557,7 +576,7 @@ async fn a_refused_routing_entry_costs_the_circle_that_relay_and_nothing_else() 
 /// relay, and says so: nothing is published anywhere else in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_whose_every_routing_entry_is_refused_has_no_relay() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let (device, _third, foreign) = joined_foreign_circle(&good, &[REFUSED]).await;
     let before = good.offers();
@@ -586,7 +605,7 @@ async fn a_circle_whose_every_routing_entry_is_refused_has_no_relay() {
 /// rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_entry_on_a_non_public_host_is_dropped_on_every_read_path() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let lines = Box::pin(capture_haven_log(async {
         let (good, moved) = (ScriptedRelay::start(), ScriptedRelay::start());
         let and = |relay| {
@@ -687,7 +706,7 @@ async fn refuses_to_write(device: &CircleMember, own: &GroupId, good: &str, host
 /// about it names the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn haven_never_writes_a_routing_relay_on_a_non_public_host() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let lines = Box::pin(capture_haven_log(async {
         let good = ScriptedRelay::start();
         let device = CircleMember::new();
@@ -704,9 +723,8 @@ async fn haven_never_writes_a_routing_relay_on_a_non_public_host() {
         for host in NON_PUBLIC {
             refuses_to_write(&device, &own, good.url(), host).await;
         }
-        assert_eq!(
-            epoch(&device, &own),
-            before.0,
+        assert!(
+            epoch(&device, &own) == before.0,
             "a refused relay set moved the circle's epoch",
         );
         assert!(
@@ -724,9 +742,8 @@ async fn haven_never_writes_a_routing_relay_on_a_non_public_host() {
                 && component_of(&device, &own).1 == [good.url()],
             "a refused relay set changed the circle's relays",
         );
-        assert_eq!(
-            circles(),
-            before.2,
+        assert!(
+            circles() == before.2,
             "a circle was founded on a non-public host",
         );
         // A set it may write is made: the refusals above are the hosts'.
@@ -790,7 +807,7 @@ fn cursor_of(device: &CircleMember, id: &[u8; 32]) -> Option<i64> {
 /// id's sync state with the circle. No line about it names either id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_rotation_another_client_makes_is_followed_with_what_the_circle_keeps() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let device = CircleMember::new();
     let foreign = Foreign::joined_by(&device, &good).await;
@@ -897,7 +914,7 @@ fn rows_under(device: &CircleMember, id: &[u8; 32]) -> i64 {
 /// either circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_rotation_onto_another_circles_id_holds_both_circles() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     // Each circle at a relay of its own: what one circle's traffic reaches
     // tells which circle it was sent for.
     let (good, home) = (ScriptedRelay::start(), ScriptedRelay::start());
@@ -965,7 +982,7 @@ async fn a_routing_rotation_onto_another_circles_id_holds_both_circles() {
 /// sent to them from then on, so the profile pool must never use them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rotation_onto_another_circles_id_records_the_relays_it_names() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let (good, home, moved) = (
         ScriptedRelay::start(),
         ScriptedRelay::start(),
@@ -1076,7 +1093,7 @@ async fn each_leave_goes_to_its_own_relays(
 /// circles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rotation_whose_follow_a_kill_missed_is_followed_by_the_next_sweep_after_a_reopen() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let device = CircleMember::new();
     let foreign = Foreign::joined_by(&device, &good).await;
@@ -1164,7 +1181,7 @@ fn history_reads(device: &CircleMember, reads: bool) {
 /// says so names nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_welcome_whose_routing_id_the_store_cannot_check_is_joined_and_held() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let device = CircleMember::new();
     let foreign = Foreign::founded_on(&good).await;
@@ -1209,7 +1226,7 @@ async fn invited_onto(
 /// the id's route to the joined group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_welcome_naming_another_circles_routing_id_holds_both_circles() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let (good, home) = (ScriptedRelay::start(), ScriptedRelay::start());
     let device = CircleMember::new();
     let (own, own_id, _friend) = own_circle_with_a_member(&device, &home).await;
@@ -1285,7 +1302,7 @@ async fn a_shared_id_is_nobodys(
 /// either circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_welcome_joined_under_a_store_error_holds_the_other_circle_at_the_next_reconcile() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let (good, home) = (ScriptedRelay::start(), ScriptedRelay::start());
     let device = CircleMember::new();
     let (own, own_id, friend) = own_circle_with_a_member(&device, &home).await;
@@ -1346,7 +1363,7 @@ async fn a_welcome_joined_under_a_store_error_holds_the_other_circle_at_the_next
 /// would name — and sent to that circle's relays alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_collided_circles_later_leave_proposal_is_recorded_for_its_own_relays() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let (good, home) = (ScriptedRelay::start(), ScriptedRelay::start());
     let device = CircleMember::new();
     let foreign = Foreign::joined_by(&device, &good).await;
@@ -1404,7 +1421,7 @@ async fn a_collided_circles_later_leave_proposal_is_recorded_for_its_own_relays(
 /// the next follow moves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_id_two_rows_name_is_listed_once_at_both_rows_relays() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let (good, home, left) = (
         ScriptedRelay::start(),
         ScriptedRelay::start(),
@@ -1483,7 +1500,7 @@ fn dated(event: &Event, created_at: u64) -> Event {
 /// asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rotation_applied_days_after_it_was_made_asks_the_new_id_from_the_rotation() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let device = CircleMember::new();
     let foreign = Foreign::joined_by(&device, &good).await;
@@ -1541,7 +1558,7 @@ async fn a_rotation_applied_days_after_it_was_made_asks_the_new_id_from_the_rota
 /// a residue row under its prior id included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writes_made_with_a_rotated_circles_prior_id_land_on_it_and_go_with_it() {
-    let _dials = NoOtherDial::from_here();
+    let _dials = NoOtherDial::armed().await;
     let good = ScriptedRelay::start();
     let device = CircleMember::new();
     let foreign = Foreign::joined_by(&device, &good).await;
