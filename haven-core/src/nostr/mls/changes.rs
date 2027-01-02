@@ -256,8 +256,6 @@ pub async fn send_location_read(
 > {
     settle_owed_holds(rx, host);
     settle_refused_drains(rx, host);
-    // What an earlier session left kept: no batch need name the circle first.
-    settle_asked(rx, host, group);
     if removal_unmade(rx, host, group) {
         return Err(LocationHeld::RemovalUnmade);
     }
@@ -829,14 +827,15 @@ fn fold_superseded(rx: &Receive<'_>, host: &SessionHost, report: &SupersededInte
             SupersededIntentOutcome::Conflict | SupersededIntentOutcome::Abandoned,
         ) => {
             let named = named_by(host, &report.group_id, &report.commit_id);
-            hold(
+            let held = hold(
                 rx,
                 host,
                 &report.group_id,
                 named.as_deref().unwrap_or_default(),
             );
             notes.keep_dropped_removal(&report.group_id, &report.commit_id);
-            if named.is_some() {
+            // Unwritten, it stays kept: the store then says it is still owed.
+            if named.is_some() && held != Hold::Unwritten {
                 notes.forget_asked_change(&report.group_id, &report.commit_id);
             }
             notes.note(&report.group_id, ChangeNote::ChangeWithdrawn);
@@ -889,7 +888,7 @@ fn recorded_in(effects: &AccountDeviceEffects, group: &GroupId) -> bool {
 /// in progress: forgotten once made, held and told once undone. A removal
 /// recorded as not made ([`not_made`]) stays kept until its hold is written
 /// or nobody it names is listed.
-fn settle_asked(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) {
+pub fn settle_asked(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) {
     let store = host.store();
     let notes = host.notes();
     let Some(kept) = notes.asked_changes(group) else {
@@ -1461,7 +1460,7 @@ pub mod tests {
         set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
     use crate::nostr::mls::{still_owes_advance, ReceiveState};
-    use crate::relay::fanout::DriveMode;
+    use crate::relay::fanout::{seal_a_fix, DriveMode, LocationSeal, SendHeld};
     use crate::relay::retick::MAX_CONVERGENCE_RETICKS;
     use crate::relay::runtime_transport::{BackgroundSends, CircleRoute};
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
@@ -2948,8 +2947,30 @@ pub mod tests {
         let alice = alice.closed().opened_beside(Clocks::default(), beside);
         route(&alice, group, &[relay]);
         assert!(alice.host.gate().unread_holds().is_empty(), "premise");
-        assert!(!kept_by(&alice.host, group).is_empty(), "premise: kept");
+        assert!(alice.host.gate().owed_holds().is_empty(), "premise");
         alice
+    }
+
+    /// The next location the app asks for seals nothing and reaches no
+    /// relay, and that one call holds the circle and tells it.
+    async fn first_send_holds(
+        alice: &Party,
+        rx: &mut Receive<'_>,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+    ) {
+        let notes = alice.host.notes();
+        let held = || notes.removal_targets(group).expect("read").len();
+        assert_eq!(held(), 0, "premise");
+        let (offered, told) = (relay.offers(), notes.notice(group).seen());
+        let seal = seal_a_fix(alice, rx, group).await;
+        assert!(
+            matches!(seal, LocationSeal::Deferred(SendHeld::RemovalUnmade)),
+            "sealed"
+        );
+        assert_eq!(relay.offers(), offered, "a location was sent");
+        assert_eq!(held(), 1, "not held");
+        assert!(notes.notice(group).seen() != told, "not told");
     }
 
     /// The circle of a removal `ended` unmade while whom it named could not
@@ -2962,10 +2983,7 @@ pub mod tests {
         let alice = restarted(alice, &targets, &group, &relay);
         let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
         assert!(removal_unmade(&rx, &alice.host, &group), "not held");
-        let offered = relay.offers();
-        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
-        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
-        assert_eq!(relay.offers(), offered, "a location was sent");
+        first_send_holds(&alice, &mut rx, &relay, &group).await;
         drop(rx);
         held_for(&alice, &relay, &group, &bob).await;
         assert!(kept_by(&alice.host, &group).is_empty(), "kept once held");
@@ -2982,6 +3000,25 @@ pub mod tests {
     #[tokio::test]
     async fn a_refused_removal_not_made_holds_after_a_restart() {
         a_removal_not_made_holds_after_a_restart(Ended::Refused).await;
+    }
+
+    /// The hold for a removal branch selection dropped, which no write could
+    /// keep while the session lasted, is written by the next session's first
+    /// send, and ends with the user's answer.
+    #[tokio::test]
+    async fn a_hold_not_written_before_a_restart_is_written_by_the_first_send_after_it() {
+        let targets = Arc::new(UnreadTargets::default());
+        let (alice, bob, relay, group) = owing_a_hold(Ended::Dropped, &targets).await;
+        let alice = restarted(alice, &targets, &group, &relay);
+        targets.unkept.store(false, Ordering::Release);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        first_send_holds(&alice, &mut rx, &relay, &group).await;
+        drop(rx);
+        held_for(&alice, &relay, &group, &bob).await;
+        assert!(kept_by(&alice.host, &group).is_empty(), "kept once held");
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        ends_with_the_users_answer(&alice, &mut rx, &group).await;
+        drop(rx);
     }
 
     /// A removal not made stays kept while the hold for it cannot be
@@ -3030,8 +3067,11 @@ pub mod tests {
             assert!(targets.keep_asked_change(&group, &id, &[gone]));
             let alice = restarted(alice, &targets, &group, &relay);
             let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
-            let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
-            assert!(matches!(sent, Ok(Ok(_))), "held with the member gone");
+            let seal = seal_a_fix(&alice, &mut rx, &group).await;
+            assert!(
+                matches!(seal, LocationSeal::Sealed { .. }),
+                "held with the member gone"
+            );
             drop(rx);
             assert_eq!(targets.removal_targets(&group), Some(Vec::new()));
             assert!(kept_by(&alice.host, &group).is_empty(), "still kept");
@@ -3067,12 +3107,20 @@ pub mod tests {
             "premise: invited"
         );
         assert!(listed(&d, &group, &bob.id()), "premise: listed again");
+        // Kept as it already is, so the last send alone judges what it holds.
+        for commit in withdrawable(&alice.host, &group) {
+            assert!(targets.keep_asked_change(&group, &commit, &[bob.id()]));
+        }
+        assert!(!kept_by(&alice.host, &group).is_empty(), "premise: kept");
         drop(d);
 
         let alice = restarted(alice, &targets, &group, &relay);
         let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
-        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
-        assert!(matches!(sent, Ok(Ok(_))), "held for a member invited again");
+        let seal = seal_a_fix(&alice, &mut rx, &group).await;
+        assert!(
+            matches!(seal, LocationSeal::Sealed { .. }),
+            "held for a member invited again"
+        );
         drop(rx);
         assert!(targets.peek(&group).is_empty(), "told");
     }

@@ -54,6 +54,7 @@ pub(crate) use crate::relay::fanout::{
     queued_admin_policy_payloads_for_test,
 };
 pub use crate::util::redact_hex_sequences;
+pub(crate) use changes::settle_asked;
 #[cfg(test)]
 pub(crate) use changes::tests::Unnoted;
 pub use changes::{

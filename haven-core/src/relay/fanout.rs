@@ -52,9 +52,9 @@ use crate::nostr::mls::types::{
 };
 use crate::nostr::mls::{
     change, event_group_id, fold_effects, groups_owing_advance, groups_owing_service, ingest,
-    removal_unmade, send_location_read, ChangeError, ChangeNote, CommitNotes, Drive, Held,
-    HoldGate, LocationHeld, Made, Receive, ReceiveState, RuntimeReads, ScreenedIngest, SealHeld,
-    SessionHost,
+    removal_unmade, send_location_read, settle_asked, ChangeError, ChangeNote, CommitNotes, Drive,
+    Held, HoldGate, LocationHeld, Made, Receive, ReceiveState, RuntimeReads, ScreenedIngest,
+    SealHeld, SessionHost,
 };
 use crate::relay::catchup::{cursor_verdict, ReceiveOnlyOutcome};
 use crate::relay::clock_skew::DeviceClockComplaint;
@@ -3248,6 +3248,9 @@ impl Publishing<'_> {
         };
         let circle = before_advance.nostr_group_id;
         self.advance(rx, group, &mut pass).await;
+        // What an earlier session left kept: no batch need name the circle
+        // first, and what holds the sends is read from what this leaves.
+        settle_asked(rx, self.host, group);
         let before = self.host.gate().take_tally();
         let outcome = |seal, pass: Pass, rx: &mut Receive<'_>, clock| SealOutcome {
             seal,
@@ -3387,6 +3390,9 @@ pub(crate) fn queued_admin_policy_payloads_for_test(
         .map(|update| update.data)
         .collect())
 }
+
+#[cfg(test)]
+pub(crate) use tests::seal_a_fix;
 
 #[cfg(test)]
 mod tests {
@@ -3645,6 +3651,17 @@ mod tests {
             LocationSeal::Deferred(held) => Some(held),
             LocationSeal::Sealed { .. } | LocationSeal::Stopped => None,
         }
+    }
+
+    /// What the app's own entry makes of a fix of `party`'s, over rows that
+    /// claim nothing.
+    pub async fn seal_a_fix(party: &Party, rx: &mut Receive<'_>, group: &GroupId) -> LocationSeal {
+        let (state, rows) = (a_state(), Rows::default());
+        publishing(party, &state, &rows)
+            .seal_location(rx, group, a_fix(party), 0)
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"))
+            .seal
     }
 
     // ── The order of causes ──────────────────────────────────────────────────
@@ -4334,6 +4351,43 @@ mod tests {
             Some(true)
         );
         assert_eq!(p.send_held(&mut d, &group), SendHeld::RemovalUnmade);
+        drop(d);
+    }
+
+    /// A removal not made is settled by the send that finds it, and told after
+    /// a commit its relays have yet to take and before input not taken in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_not_made_is_told_after_a_pending_commit_and_before_unread_input() {
+        let (alice, bob, carol) = (Party::open(), Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob_and_carol(&alice, &bob, &carol, &relay, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let notes = alice.host.notes();
+        let not_made = MessageId::new(vec![7; 32]);
+        let seal = |outcome: Result<SealOutcome, CircleError>| {
+            deferred(&outcome.unwrap_or_else(|_| panic!("the seal is asked")))
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        state.hold_live_replay(&group);
+        let unread = p.seal_location(&mut d, &group, a_fix(&alice), 0).await;
+        assert_eq!(seal(unread), Some(SendHeld::StoredInput));
+        assert!(notes.keep_asked_change(&group, &not_made, &[bob.id()]));
+        assert!(notes.keep_dropped_removal(&group, &not_made));
+        let unmade = p.seal_location(&mut d, &group, a_fix(&alice), 0).await;
+        assert_eq!(seal(unmade), Some(SendHeld::RemovalUnmade));
+        let held = notes.removal_targets(&group);
+        assert!(held == Some(vec![bob.id()]), "not settled by the send");
+
+        relay.on_publish(|_| Verdict::HangUp);
+        let pending = p
+            .remove_members(&mut d, &group, vec![carol.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(pending.status, EvolutionStatus::Unresolved);
+        let awaiting = p.seal_location(&mut d, &group, a_fix(&alice), 0).await;
+        assert_eq!(seal(awaiting), Some(SendHeld::AwaitingRelays));
         drop(d);
     }
 

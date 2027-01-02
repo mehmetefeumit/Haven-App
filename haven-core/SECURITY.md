@@ -1073,15 +1073,20 @@ memory and holds the circle all the same. Where this device cannot read whom an
 unmade removal named, the circle is held until it can: in memory while the
 session lasts, and after a restart because the removal is also recorded as not
 made and stays kept until its hold is written or nobody it names is listed. A
-removal that was made carries no such record, so nobody invited again after it
-is held for.
+removal branch selection dropped whose hold cannot be written stays kept the
+same way, and the next location asked for the circle writes the hold, or ends
+it when nobody it names is listed. A removal that was made carries no such
+record, so nobody invited again after it is held for.
 
-Residuals. An owed hold is lost if the session ends before it is written,
-unless the removal's own call had not been settled yet, the removal is still
-kept and recorded as not made, or MDK kept its record of the change. While a
-hold is owed, and after a restart that finds only the kept removal, the sharing
-card shows that the circle is paused for a removal not made, but the note with
-its answers appears only once a later call has written the hold. The hold for a
+Residuals. An owed hold is lost if the session ends before it is written and
+nothing stored says it is owed. Something does when the removal's own call had
+not been settled yet, when the removal is still kept and recorded as not made,
+when MDK still queues it, or when MDK kept its record of the change. Nothing
+may when branch selection withdrew a commit that had taken out a member held
+for before, or when recording the removal as not made failed too. While a hold
+is owed, and after a restart that finds only the kept removal, the sharing card
+shows that the circle is paused for a removal not made, but the note with its
+answers appears only once a later call has written the hold. The hold for a
 removal whose names could not be read does not outlive the session if recording
 it as not made, a write to the same store, failed too: the member then keeps
 receiving locations until they are removed, though the note that the removal,
@@ -1093,12 +1098,16 @@ away, a member invited again afterwards is held for until the user answers. No
 relay or peer can cause the failed read or write.
 
 Proof: `a_removal_refused_again_keeps_its_circle_held`,
-`removing_again_ends_the_hold_once_whom_it_named_is_gone` (`relay/fanout.rs`);
+`removing_again_ends_the_hold_once_whom_it_named_is_gone`,
+`a_removal_not_made_is_told_after_a_pending_commit_and_before_unread_input`
+(`relay/fanout.rs`);
 `a_withdrawn_removal_mdk_queued_again_is_taken_back_held_and_told`,
 `no_location_is_sealed_while_a_removal_set_aside_names_a_listed_member`,
 `a_removal_not_made_holds_while_whom_it_named_cannot_be_read`,
 `a_dropped_removal_not_made_holds_after_a_restart`,
 `a_refused_removal_not_made_holds_after_a_restart`,
+`a_hold_not_written_before_a_restart_is_written_by_the_first_send_after_it`,
+`a_removal_not_made_is_released_after_a_restart_with_its_member_gone`,
 `a_made_removal_holds_nobody_invited_again_after_a_restart`
 (`nostr/mls/changes.rs`);
 `a_withdrawal_brings_back_every_target_and_spends_the_asks_of_those_it_cannot_key`,
