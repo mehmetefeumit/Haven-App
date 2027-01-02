@@ -834,7 +834,33 @@ async fn a_start_cut_before_its_inbox_end_leaves_the_next_start_seven_days() {
         "a start after one cut before its inbox end of stored events asked for less than \
          the cold-start seven days, or not from where the relay still owes: {floor}",
     );
-    let _ = second.stop().await;
+    assert_ne!(
+        second.stop().await,
+        StopOutcome::TimedOut,
+        "session 2 drains"
+    );
+
+    // Both starts may fall in one second, where seven days back from either is
+    // the same date. Beside a cursor of now, only the floor asks that far back.
+    assert!(
+        inbox_cursor(&device.circle).is_none(),
+        "a start cut before its inbox end of stored events wrote a cursor"
+    );
+    device
+        .circle
+        .advance_sync_cursor(STREAM_INBOX_1059, now_secs() * 1000)
+        .expect("the cursor another relay's end of stored events would write");
+    let third = session(&device);
+    third
+        .start(&[], std::slice::from_ref(&url))
+        .await
+        .expect("start session 3");
+    assert_eq!(
+        reqs.until(3).await.get(2).copied().flatten(),
+        Some(first_since),
+        "a cursor another relay moved erased what this one still owes the inbox"
+    );
+    let _ = third.stop().await;
 }
 
 /// THE RESTART GATE. A fresh engine over a store that ALREADY has an inbox
