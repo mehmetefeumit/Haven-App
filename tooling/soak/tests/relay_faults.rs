@@ -11,11 +11,12 @@
 //! pool's 35 000-id tracker sits between these frames and any Haven code, which
 //! is exactly why a wire-level proof is the thing to have.
 
-use std::borrow::Cow;
 use std::time::Duration;
 
 use haven_core::location::LocationMessage;
+use haven_core::relay::fanout::{LocationPublish, LocationSeal};
 use haven_core::relay::live_sync::Claim;
+use haven_core::test_seams::SILENT_RESEND_BASE;
 use haven_soak::nemesis::generator::{Generator, FAULT_PALETTE, WRITE_FAULTS};
 use haven_soak::nemesis::types::{ByteCap, ClosedPrefix, DropClass, Fault, Op, RigCount, Schedule};
 use haven_soak::oracle::{bounds, Recovery};
@@ -26,19 +27,20 @@ use haven_soak::relay::{
 };
 use haven_soak::rig::circle::{build_circle, publish_witnessed};
 use haven_soak::rig::{
-    install_process_globals, poll_until, CapturedLine, CircleTag, DeviceTag, EventTag, LogDrain,
-    Planes, RelayPlane, RelayTag, RigError, SimDevice, SimWorld,
+    install_process_globals, poll_until, CapturedLine, Change, CircleTag, DeviceTag, EventTag,
+    LogDrain, Planes, PublishVerdict, RelayPlane, RelayTag, RigError, Roster, SimDevice, SimWorld,
 };
 use haven_soak::timeline::Timeline;
 use nostr::prelude::{
-    ClientMessage, Event, EventBuilder, EventId, Filter, Keys, Kind, RelayMessage, RelayUrl,
-    SubscriptionId, Tag, Timestamp,
+    ClientMessage, Event, EventBuilder, EventId, Filter, FinalizeEvent as _, Keys, Kind,
+    RelayMessage, RelayUrl, SubscriptionId, Tag, Timestamp,
 };
-use nostr_sdk::prelude::{Client, RelayStatus};
-use nostr_sdk::RelayPoolNotification;
+use nostr_sdk::prelude::{
+    Client, ClientNotification, NotificationStream, RelayStatus, StreamExt as _,
+};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 
 /// A loopback relay that has not answered inside this is not slow but broken.
 /// Every absence window in this file is the same bound, and the positive
@@ -82,39 +84,37 @@ async fn planes(location: usize) -> Planes<SimRelay> {
     .expect("the planes start")
 }
 
+/// A client given no authenticator: an NIP-42 exchange would add frames the case
+/// did not ask for, and one of them authenticates against the very knob the
+/// byte-fidelity control is measuring.
 async fn connected_client(plane: &SimRelay) -> Client {
-    let client = Client::builder().build();
-    // These clients are wire observers: an automatic NIP-42 exchange would add
-    // frames the case did not ask for, and one of them authenticates against
-    // the very knob the byte-fidelity control is measuring.
-    client.automatic_authentication(false);
+    let client = Client::builder().build(); // test witness
     client
         .add_relay(plane.url())
         .await
         .expect("the client takes the plane's address");
-    client.connect().await;
-    client.wait_for_connection(WIRE_BOUND).await;
+    client.connect().and_wait(WIRE_BOUND).await;
     client
 }
 
 fn an_event(text: &str) -> Event {
-    EventBuilder::text_note(text)
-        .sign_with_keys(&Keys::generate())
+    EventBuilder::new(Kind::TextNote, text)
+        .finalize(&Keys::generate())
         .expect("a note signs")
 }
 
 fn an_event_at(text: &str, seconds_ago: u64) -> Event {
-    EventBuilder::text_note(text)
+    EventBuilder::new(Kind::TextNote, text)
         .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - seconds_ago))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a note signs")
 }
 
 /// A note by `keys`, dated so the relay's own page order is deterministic.
 fn a_note_by(keys: &Keys, text: &str, seconds_ago: u64) -> Event {
-    EventBuilder::text_note(text)
+    EventBuilder::new(Kind::TextNote, text)
         .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - seconds_ago))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a note signs")
 }
 
@@ -125,7 +125,7 @@ fn an_application_445() -> Event {
         .tag(Tag::expiration(Timestamp::from(
             Timestamp::now().as_secs() + 228,
         )))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a 445 signs")
 }
 
@@ -136,7 +136,7 @@ const A_CIRCLES_ROUTING_ID: [u8; 32] = [0x3b; 32];
 
 /// The same event with one byte of its signature turned over.
 ///
-/// The relay's OWN refusal path: `nostr-relay-builder` verifies before it
+/// The relay's OWN refusal path: the relay verifies before it
 /// saves, so this is refused with a machine-readable `invalid:` of its own
 /// composition — which is what a forged refusal is compared against.
 fn corrupt_the_signature_of(event: &Event) -> Event {
@@ -156,7 +156,7 @@ fn corrupt_the_signature_of(event: &Event) -> Event {
 /// outlive any TTL.
 fn a_commit_445() -> Event {
     EventBuilder::new(Kind::Custom(445), "a commit's ciphertext")
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a 445 signs")
 }
 
@@ -168,7 +168,8 @@ async fn publish(client: &Client, plane: &SimRelay, event: &Event) {
 /// device's own.
 async fn publish_on(client: &Client, url: &str, event: &Event) {
     client
-        .send_msg_to([url], ClientMessage::event(event.clone()))
+        .send_msg(ClientMessage::event(event.clone()))
+        .to([url])
         .await
         .expect("the event goes out");
 }
@@ -211,24 +212,43 @@ async fn acked_within(plane: &SimRelay, event_id: &EventId, bound: Duration) -> 
     .is_some()
 }
 
+/// Where a case reads the relay messages its client was handed.
+trait Frames {
+    /// The next message, or `None` once the stream ended.
+    async fn next_message(&mut self) -> Option<RelayMessage<'static>>;
+}
+
+impl Frames for NotificationStream<ClientNotification> {
+    async fn next_message(&mut self) -> Option<RelayMessage<'static>> {
+        while let Some(notification) = self.next().await {
+            if let ClientNotification::Message { message, .. } = notification {
+                return Some(*message);
+            }
+        }
+        None
+    }
+}
+
+/// Messages a case queued itself.
+impl Frames for mpsc::UnboundedReceiver<RelayMessage<'static>> {
+    async fn next_message(&mut self) -> Option<RelayMessage<'static>> {
+        self.recv().await
+    }
+}
+
 /// The first relay message `accept` takes, inside `bound`.
 async fn message_within(
-    notifications: &mut broadcast::Receiver<RelayPoolNotification>,
+    notifications: &mut impl Frames,
     bound: Duration,
     accept: impl Fn(&RelayMessage<'static>) -> bool + Send + Sync,
 ) -> Option<RelayMessage<'static>> {
     tokio::time::timeout(bound, async {
-        loop {
-            match notifications.recv().await {
-                Ok(RelayPoolNotification::Message { message, .. }) => {
-                    if accept(&message) {
-                        return Some(message);
-                    }
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
+        while let Some(message) = notifications.next_message().await {
+            if accept(&message) {
+                return Some(message);
             }
         }
+        None
     })
     .await
     .ok()
@@ -243,25 +263,23 @@ async fn message_within(
 /// scanned sinks — an event id is an event id whether it reached it from the
 /// subject or from an assertion about the subject.
 async fn page_within(
-    notifications: &mut broadcast::Receiver<RelayPoolNotification>,
+    notifications: &mut impl Frames,
     bound: Duration,
     subscription: &SubscriptionId,
     ledger: &Ledger,
 ) -> Vec<EventTag> {
     let mut page = Vec::new();
     let _ = tokio::time::timeout(bound, async {
-        loop {
-            match notifications.recv().await {
-                Ok(RelayPoolNotification::Message { message, .. }) => match message {
-                    RelayMessage::Event {
-                        subscription_id,
-                        event,
-                    } if subscription_id.as_ref() == subscription => page.push(event.id),
-                    RelayMessage::EndOfStoredEvents(id) if id.as_ref() == subscription => return,
-                    _ => {}
-                },
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+        while let Some(message) = notifications.next_message().await {
+            match message {
+                RelayMessage::Event {
+                    subscription_id,
+                    event,
+                } if subscription_id.as_ref() == subscription => page.push(event.id),
+                RelayMessage::EndOfStoredEvents {
+                    subscription_id, ..
+                } if subscription_id.as_ref() == subscription => return,
+                _ => {}
             }
         }
     })
@@ -282,7 +300,7 @@ async fn page_within(
 /// belonging to the second — and because the interleaving this exists to
 /// observe is exactly two pages arriving down one socket at once.
 async fn two_pages(
-    notifications: &mut broadcast::Receiver<RelayPoolNotification>,
+    notifications: &mut impl Frames,
     bound: Duration,
     first: &SubscriptionId,
     second: &SubscriptionId,
@@ -291,33 +309,31 @@ async fn two_pages(
     let mut pages: (Vec<EventId>, Vec<EventId>) = (Vec::new(), Vec::new());
     let mut ended = (false, false);
     let _ = tokio::time::timeout(bound, async {
-        loop {
-            match notifications.recv().await {
-                Ok(RelayPoolNotification::Message { message, .. }) => match message {
-                    RelayMessage::Event {
-                        subscription_id,
-                        event,
-                    } => {
-                        if subscription_id.as_ref() == first {
-                            pages.0.push(event.id);
-                        } else if subscription_id.as_ref() == second {
-                            pages.1.push(event.id);
-                        }
+        while let Some(message) = notifications.next_message().await {
+            match message {
+                RelayMessage::Event {
+                    subscription_id,
+                    event,
+                } => {
+                    if subscription_id.as_ref() == first {
+                        pages.0.push(event.id);
+                    } else if subscription_id.as_ref() == second {
+                        pages.1.push(event.id);
                     }
-                    RelayMessage::EndOfStoredEvents(id) => {
-                        if id.as_ref() == first {
-                            ended.0 = true;
-                        } else if id.as_ref() == second {
-                            ended.1 = true;
-                        }
-                        if ended.0 && ended.1 {
-                            return;
-                        }
+                }
+                RelayMessage::EndOfStoredEvents {
+                    subscription_id, ..
+                } => {
+                    if subscription_id.as_ref() == first {
+                        ended.0 = true;
+                    } else if subscription_id.as_ref() == second {
+                        ended.1 = true;
                     }
-                    _ => {}
-                },
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+                    if ended.0 && ended.1 {
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
     })
@@ -341,29 +357,26 @@ async fn two_pages(
 /// no order between the two frames, and a reader waiting for one of them
 /// discards the other when it comes first.
 async fn both_eoses_within(
-    notifications: &mut broadcast::Receiver<RelayPoolNotification>,
+    notifications: &mut impl Frames,
     bound: Duration,
     own: &SubscriptionId,
 ) -> (bool, bool) {
     let mut seen = (false, false);
     let _ = tokio::time::timeout(bound, async {
-        loop {
-            match notifications.recv().await {
-                Ok(RelayPoolNotification::Message {
-                    message: RelayMessage::EndOfStoredEvents(id),
-                    ..
-                }) => {
-                    if id.as_ref() == own {
-                        seen.0 = true;
-                    } else {
-                        seen.1 = true;
-                    }
-                    if seen.0 && seen.1 {
-                        return;
-                    }
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+        while let Some(message) = notifications.next_message().await {
+            let RelayMessage::EndOfStoredEvents {
+                subscription_id, ..
+            } = message
+            else {
+                continue;
+            };
+            if subscription_id.as_ref() == own {
+                seen.0 = true;
+            } else {
+                seen.1 = true;
+            }
+            if seen.0 && seen.1 {
+                return;
             }
         }
     })
@@ -372,18 +385,15 @@ async fn both_eoses_within(
 }
 
 /// An `EOSE` for `subscription`, as the pool hands one to a listener.
-fn an_eose_for(subscription: &str) -> RelayPoolNotification {
-    RelayPoolNotification::Message {
-        relay_url: RelayUrl::parse("ws://127.0.0.1:1").expect("a loopback address parses"),
-        message: RelayMessage::EndOfStoredEvents(Cow::Owned(SubscriptionId::new(subscription))),
-    }
+fn an_eose_for(subscription: &str) -> RelayMessage<'static> {
+    RelayMessage::eose(SubscriptionId::new(subscription))
 }
 
 #[tokio::test]
 async fn both_eoses_are_read_whichever_arrives_first() {
     let mine = SubscriptionId::new("mine");
     for order in [["mine", "another"], ["another", "mine"]] {
-        let (frames, mut notifications) = broadcast::channel(4);
+        let (frames, mut notifications) = mpsc::unbounded_channel();
         for subscription in order {
             frames
                 .send(an_eose_for(subscription))
@@ -400,7 +410,7 @@ async fn both_eoses_are_read_whichever_arrives_first() {
 async fn an_eose_that_never_came_is_not_reported() {
     let mine = SubscriptionId::new("mine");
     for (only, wanted) in [("mine", (true, false)), ("another", (false, true))] {
-        let (frames, mut notifications) = broadcast::channel(4);
+        let (frames, mut notifications) = mpsc::unbounded_channel();
         frames
             .send(an_eose_for(only))
             .expect("a listener holds the stream");
@@ -514,7 +524,8 @@ async fn a_write_is_acknowledged_under_every_scheduled_fault_but_a_write_fault()
         let event = an_event("a write into a standing fault");
         // A downed plane refuses the send itself; the ledger is the answer.
         let _ = client
-            .send_msg_to([plane.url()], ClientMessage::event(event.clone()))
+            .send_msg(ClientMessage::event(event.clone()))
+            .to([plane.url()])
             .await;
         let acked = acked_within(&plane, &event.id, WIRE_BOUND).await;
         assert!(
@@ -555,12 +566,16 @@ async fn a_swallowed_ok_leaves_the_event_stored_and_the_client_none_the_wiser() 
     // The stored half, proven the way an oracle proves it: a second connection
     // asks the relay for the event and gets it.
     let reader = connected_client(&plane).await;
-    let read_back = reader
-        .fetch_events(Filter::new().id(event.id), WIRE_BOUND)
-        .await
-        .expect("the read-back runs");
+    let mut frames = reader.notifications();
+    let read_back = a_fresh_page(
+        &reader,
+        &mut frames,
+        "read-back",
+        Filter::new().id(event.id),
+    )
+    .await;
     assert!(
-        read_back.len() == 1,
+        read_back == vec![event.id],
         "the relay must serve back the event whose ack it swallowed"
     );
 
@@ -611,13 +626,83 @@ async fn a_caller_that_needs_an_ack_cannot_get_one_out_of_a_swallowing_plane() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_location_takes_the_products_location_ladder_and_a_commit_takes_the_commit_one() {
-    // The rig measures O1 on whatever ladder it publishes down, so the ladder
-    // has to be the product's: `publish_location_event` is ONE bounded attempt
-    // (a location is superseded by the next tick, so a retry re-sends a stale
-    // position) and `publish_event` is the retrying one a commit needs
-    // (Security Rule 13). With the acknowledgement withheld both run to
-    // exhaustion, and the frames the plane counted are what tells them apart.
+async fn a_location_is_sent_once_and_a_commit_until_it_is_acknowledged() {
+    // The rig measures O1 on what the product sends, so how often has to be the
+    // product's: a location goes to a relay ONCE (it is superseded by the next
+    // tick, so a second send is a stale position), and an unacknowledged
+    // commit goes again, the same event, when its wait is over (Security Rule
+    // 13). With the acknowledgement withheld neither ever ends, and the frames
+    // the plane counted are what tells them apart.
+    let mut world = engine_world(2).await;
+    let sender = DeviceTag::new(0);
+    let group = world.circles()[0].mls_group_id().clone();
+    world.relays_mut()[0]
+        .apply(Fault::SwallowOk)
+        .await
+        .expect("the fault applies");
+
+    let sent = world
+        .send_fix_unheld(
+            sender,
+            &group,
+            &LocationMessage::new(2.0, 3.0),
+            auto_commit_bound(),
+        )
+        .await
+        .expect("the send answers");
+    let LocationSeal::Sealed {
+        event: Some(location),
+        publish,
+        ..
+    } = sent.seal
+    else {
+        panic!("the location is sealed");
+    };
+    assert!(
+        publish != LocationPublish::Accepted,
+        "the plane acknowledged a send it was told to swallow"
+    );
+    world.step_clocks(SILENT_RESEND_BASE * 2);
+    let _ = world.resume(sender).await.expect("a drive runs");
+    assert!(
+        world.relays()[0].ledger().published(&location.id) == 1,
+        "a location went out more than once: every O1 measurement would then \
+         be of a send the product does not make"
+    );
+
+    let changed = world
+        .change(
+            sender,
+            Change::AdminHandoff {
+                group: &group,
+                successor: &world.devices()[1].keys.public_key(),
+            },
+        )
+        .await
+        .expect("the change is made");
+    assert!(
+        changed.verdict == PublishVerdict::Unresolved,
+        "the plane acknowledged a commit it was told to swallow"
+    );
+    let commit = changed.commit.expect("a commit was sent");
+    assert!(
+        world.relays()[0].ledger().published(&commit.id) == 1,
+        "premise: the change's own call sent it once"
+    );
+    world.step_clocks(SILENT_RESEND_BASE * 2);
+    let _ = world.resume(sender).await.expect("a drive runs");
+    assert!(
+        world.relays()[0].ledger().published(&commit.id) == 2,
+        "an unacknowledged commit goes again, the same event, once its wait is \
+         over: nothing else ever settles it"
+    );
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_plain_publish_entry_retries_an_unacknowledged_event() {
+    // The entry a relay list or a profile goes down: `withheld_publish_ladder`
+    // prices it, so its retries have to be there.
     install_process_globals().expect("the ws:// loopback opt-in installs");
     let mut plane = plane().await;
     plane
@@ -626,35 +711,17 @@ async fn a_location_takes_the_products_location_ladder_and_a_commit_takes_the_co
         .expect("the fault applies");
     let device = SimDevice::open(DeviceTag::new(0), &[plane.url().to_string()])
         .expect("a device opens its store");
-
-    let location = an_application_445();
+    let note = an_event("down the plain entry");
     assert!(
-        publish_witnessed(&device, std::slice::from_ref(&location), |_| Ok(vec![
-            &plane
-        ]),)
-        .await
-        .expect("the witness reads")
-        .is_none(),
-        "the plane acknowledged a publish it was told to swallow, so neither ladder ran out"
-    );
-    assert!(
-        plane.ledger().published(&location.id) == 1,
-        "a location went out more than once: the rig published it down the COMMIT ladder, and \
-         every O1 measurement would then be of a publish path the product does not have"
-    );
-
-    let commit = a_commit_445();
-    assert!(
-        publish_witnessed(&device, std::slice::from_ref(&commit), |_| Ok(vec![&plane]),)
+        publish_witnessed(&device, std::slice::from_ref(&note), |_| Ok(vec![&plane]))
             .await
             .expect("the witness reads")
             .is_none(),
-        "the plane acknowledged the commit publish, so its ladder did not run out either"
+        "the plane acknowledged a publish it was told to swallow, so the ladder did not run out"
     );
     assert!(
-        plane.ledger().published(&commit.id) > 1,
-        "a commit went out once: the rig published it down the LOCATION ladder, and Rule 13's \
-         retry budget is what buys back a commit nothing re-sends"
+        plane.ledger().published(&note.id) > 1,
+        "the plain entry sends an unacknowledged event again"
     );
 }
 
@@ -665,7 +732,7 @@ async fn create_under_swallowed_ok_is_reported_unacked() {
     // acknowledged is reported unacknowledged and joins nobody, and the two
     // halves of that sentence are read from two different places — the rig's
     // verdict, and the plane's own store and ledger. (A founding create is
-    // canonical at MDK v0.10.4, so there is no staged state to roll back.)
+    // canonical, so there is no staged state to roll back.)
     install_process_globals().expect("the ws:// loopback opt-in installs");
     let mut plane = plane().await;
     plane
@@ -689,7 +756,6 @@ async fn create_under_swallowed_ok_is_reported_unacked() {
             .manager()
             .expect("the admin's manager")
             .get_visible_circles()
-            .await
             .expect("the admin's circles read")
             .len()
             == 1,
@@ -723,7 +789,6 @@ async fn create_under_swallowed_ok_is_reported_unacked() {
             .manager()
             .expect("the invitee's manager")
             .get_circles()
-            .await
             .expect("the invitee's circles read")
             .is_empty(),
         "the invitee joined a circle whose create was rolled back"
@@ -809,7 +874,7 @@ async fn the_ledger_records_every_client_frame_with_its_endpoint() {
 
     let event = EventBuilder::new(Kind::Custom(445), "ciphertext")
         .tags([Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag")])
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a 445 signs");
     let mut raw = RawClient::dial(plane.url()).await;
     raw.text(&ClientMessage::event(event.clone()).as_json())
@@ -880,11 +945,8 @@ async fn a_refused_req_is_recorded_as_sent() {
         .expect("the fault applies");
     let client = connected_client(&plane).await;
     client
-        .subscribe_with_id(
-            SubscriptionId::new("refused"),
-            Filter::new().kind(Kind::Metadata),
-            None,
-        )
+        .subscribe(Filter::new().kind(Kind::Metadata))
+        .with_id(SubscriptionId::new("refused"))
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -906,7 +968,7 @@ async fn a_seeded_event_is_indexed_by_the_circle_it_carries() {
     let h = "cd".repeat(32);
     let seeded = EventBuilder::new(Kind::Custom(445), "seeded")
         .tags([Tag::parse(["h", &h]).expect("an h tag")])
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a 445 signs");
     plane
         .store(std::slice::from_ref(&seeded))
@@ -932,7 +994,8 @@ async fn a_forged_closed_is_byte_identical_to_the_one_the_relay_sends_itself() {
             .expect("the control plane starts");
         let watcher = connected_client(&control).await;
         watcher
-            .subscribe_with_id(SubscriptionId::new("probe"), Filter::new(), None)
+            .subscribe(Filter::new())
+            .with_id(SubscriptionId::new("probe"))
             .await
             .expect("the REQ goes out");
         let native_messages = {
@@ -948,7 +1011,8 @@ async fn a_forged_closed_is_byte_identical_to_the_one_the_relay_sends_itself() {
             .expect("the fault applies");
         let client = connected_client(&forged).await;
         client
-            .subscribe_with_id(SubscriptionId::new("probe"), Filter::new(), None)
+            .subscribe(Filter::new())
+            .with_id(SubscriptionId::new("probe"))
             .await
             .expect("the REQ goes out");
         let forged_messages = {
@@ -981,7 +1045,8 @@ async fn every_closed_prefix_reaches_the_client_and_its_req_never_reaches_the_re
             .expect("the fault applies");
         let subscription = SubscriptionId::new(format!("probe-{n}"));
         client
-            .subscribe_with_id(subscription.clone(), Filter::new(), None)
+            .subscribe(Filter::new())
+            .with_id(subscription.clone())
             .await
             .expect("the REQ goes out");
 
@@ -1011,7 +1076,8 @@ async fn every_closed_prefix_reaches_the_client_and_its_req_never_reaches_the_re
     plane.apply(Fault::Heal).await.expect("the heal applies");
     let served = SubscriptionId::new("healed");
     client
-        .subscribe_with_id(served.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(served.clone())
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -1092,7 +1158,8 @@ async fn a_doubling_plane_puts_two_event_frames_on_the_wire_for_one_stored_event
     let mut notifications = client.notifications();
     let doubled = SubscriptionId::new("doubled");
     client
-        .subscribe_with_id(doubled.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(doubled.clone())
         .await
         .expect("the REQ goes out");
 
@@ -1113,7 +1180,8 @@ async fn a_doubling_plane_puts_two_event_frames_on_the_wire_for_one_stored_event
     // Negative control: healed, the next page carries it once.
     plane.apply(Fault::Heal).await.expect("the heal applies");
     client
-        .subscribe_with_id(SubscriptionId::new("healed"), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(SubscriptionId::new("healed"))
         .await
         .expect("the REQ goes out");
     assert!(
@@ -1142,7 +1210,8 @@ async fn a_reversing_plane_delivers_the_relays_own_page_backwards() {
     let mut notifications = client.notifications();
     let straight = SubscriptionId::new("straight");
     client
-        .subscribe_with_id(straight.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(straight.clone())
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -1158,7 +1227,8 @@ async fn a_reversing_plane_delivers_the_relays_own_page_backwards() {
         .expect("the fault applies");
     let reversed_id = SubscriptionId::new("reversed");
     client
-        .subscribe_with_id(reversed_id.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(reversed_id.clone())
         .await
         .expect("the REQ goes out");
     let reversed = page_within(&mut notifications, WIRE_BOUND, &reversed_id, &ledger).await;
@@ -1178,7 +1248,8 @@ async fn a_reversing_plane_delivers_the_relays_own_page_backwards() {
     plane.apply(Fault::Heal).await.expect("the heal applies");
     let healed_id = SubscriptionId::new("healed");
     client
-        .subscribe_with_id(healed_id.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(healed_id.clone())
         .await
         .expect("the REQ goes out");
     assert!(
@@ -1219,7 +1290,8 @@ async fn two_subscriptions_on_one_socket_each_get_their_own_page_reversed() {
     );
     for (id, keys) in [(&straight_first, &one), (&straight_second, &other)] {
         client
-            .subscribe_with_id(id.clone(), Filter::new().author(keys.public_key()), None)
+            .subscribe(Filter::new().author(keys.public_key()))
+            .with_id(id.clone())
             .await
             .expect("the REQ goes out");
     }
@@ -1246,7 +1318,8 @@ async fn two_subscriptions_on_one_socket_each_get_their_own_page_reversed() {
     );
     for (id, keys) in [(&reversed_first, &one), (&reversed_second, &other)] {
         client
-            .subscribe_with_id(id.clone(), Filter::new().author(keys.public_key()), None)
+            .subscribe(Filter::new().author(keys.public_key()))
+            .with_id(id.clone())
             .await
             .expect("the REQ goes out");
     }
@@ -1289,7 +1362,8 @@ async fn a_cross_subscription_eose_arrives_beside_the_clients_own() {
     let mut notifications = client.notifications();
     let mine = SubscriptionId::new("mine");
     client
-        .subscribe_with_id(mine.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(mine.clone())
         .await
         .expect("the REQ goes out");
 
@@ -1315,7 +1389,8 @@ async fn a_cross_subscription_eose_arrives_beside_the_clients_own() {
     );
     let healed = SubscriptionId::new("healed");
     client
-        .subscribe_with_id(healed.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(healed.clone())
         .await
         .expect("the REQ goes out");
     assert!(
@@ -1482,7 +1557,8 @@ async fn a_wiped_plane_forgets_what_it_held_and_keeps_serving() {
 async fn subscribed_to_everything(client: &Client, plane: &SimRelay, id: &str) -> SubscriptionId {
     let subscription = SubscriptionId::new(id);
     client
-        .subscribe_with_id(subscription.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(subscription.clone())
         .await
         .expect("the REQ goes out");
     // The REQ must have CROSSED the proxy before an injection asks which
@@ -1580,12 +1656,7 @@ async fn an_injected_malformed_double_h_reaches_the_client_and_no_store_holds_it
     };
 
     assert!(
-        event
-            .tags
-            .iter()
-            .filter(|tag| tag.kind().as_str() == "h")
-            .count()
-            == 2,
+        event.tags.iter().filter(|tag| tag.kind() == "h").count() == 2,
         "the doubled routing tag is what Haven's pre-engine parse refuses"
     );
     assert!(
@@ -1619,12 +1690,7 @@ async fn an_injected_unprocessable_forgery_reaches_the_client_and_no_store_holds
     };
 
     assert!(
-        event
-            .tags
-            .iter()
-            .filter(|tag| tag.kind().as_str() == "h")
-            .count()
-            == 1,
+        event.tags.iter().filter(|tag| tag.kind() == "h").count() == 1,
         "one routing tag: this one parses, and the ENGINE is what refuses it"
     );
     assert!(
@@ -1683,7 +1749,8 @@ async fn an_injection_nobody_subscribed_for_is_reported_as_a_fault_that_did_not_
     // Connected, but listening for something else entirely.
     let subscription = SubscriptionId::new("wants-profiles");
     client
-        .subscribe_with_id(subscription, Filter::new().kind(Kind::Metadata), None)
+        .subscribe(Filter::new().kind(Kind::Metadata))
+        .with_id(subscription)
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -1928,16 +1995,15 @@ async fn provisioned_plane(devices: &[DeviceTag]) -> SimRelay {
 /// A client dialling `device`'s own endpoint and subscribed to everything on
 /// it, with the REQ known to have crossed the proxy.
 async fn client_on(plane: &SimRelay, device: DeviceTag, reqs_so_far: usize) -> Client {
-    let client = Client::builder().build();
-    client.automatic_authentication(false);
+    let client = Client::builder().build(); // test witness
     client
         .add_relay(plane.url_for(device))
         .await
         .expect("the client takes the device's own address");
-    client.connect().await;
-    client.wait_for_connection(WIRE_BOUND).await;
+    client.connect().and_wait(WIRE_BOUND).await;
     client
-        .subscribe_with_id(SubscriptionId::new("everything"), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(SubscriptionId::new("everything"))
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -2169,7 +2235,8 @@ async fn a_device_with_no_endpoint_dials_the_canonical_one_and_takes_no_fault_of
     let canonical = connected_client(&plane).await;
     let mut canonical_sees = canonical.notifications();
     canonical
-        .subscribe_with_id(SubscriptionId::new("everything"), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(SubscriptionId::new("everything"))
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -2423,7 +2490,8 @@ async fn a_heal_restores_the_pass_through_whatever_was_wrong() {
 
     let subscription = SubscriptionId::new("healed");
     healed_client
-        .subscribe_with_id(subscription.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(subscription.clone())
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -2482,24 +2550,22 @@ fn a_backlog() -> (Vec<Event>, Vec<EventId>) {
 /// plane served is `simevt#0` on both, whichever event it was. Compared inside
 /// `assert!` with a literal message, so no id is ever rendered.
 async fn page_ids_within(
-    notifications: &mut broadcast::Receiver<RelayPoolNotification>,
+    notifications: &mut impl Frames,
     bound: Duration,
     subscription: &SubscriptionId,
 ) -> Vec<EventId> {
     let mut page = Vec::new();
     let _ = tokio::time::timeout(bound, async {
-        loop {
-            match notifications.recv().await {
-                Ok(RelayPoolNotification::Message { message, .. }) => match message {
-                    RelayMessage::Event {
-                        subscription_id,
-                        event,
-                    } if subscription_id.as_ref() == subscription => page.push(event.id),
-                    RelayMessage::EndOfStoredEvents(id) if id.as_ref() == subscription => return,
-                    _ => {}
-                },
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+        while let Some(message) = notifications.next_message().await {
+            match message {
+                RelayMessage::Event {
+                    subscription_id,
+                    event,
+                } if subscription_id.as_ref() == subscription => page.push(event.id),
+                RelayMessage::EndOfStoredEvents {
+                    subscription_id, ..
+                } if subscription_id.as_ref() == subscription => return,
+                _ => {}
             }
         }
     })
@@ -2510,13 +2576,14 @@ async fn page_ids_within(
 /// A fresh REQ for everything on `client`, and the page it is served.
 async fn a_fresh_page(
     client: &Client,
-    notifications: &mut broadcast::Receiver<RelayPoolNotification>,
+    notifications: &mut impl Frames,
     id: &str,
     filter: Filter,
 ) -> Vec<EventId> {
     let subscription = SubscriptionId::new(id);
     client
-        .subscribe_with_id(subscription.clone(), filter, None)
+        .subscribe(filter)
+        .with_id(subscription.clone())
         .await
         .expect("the REQ goes out");
     page_ids_within(notifications, WIRE_BOUND, &subscription).await
@@ -2751,7 +2818,8 @@ async fn the_nth_req_on_a_connection_is_refused_and_never_reaches_the_relay() {
     );
     let refused_id = SubscriptionId::new("second");
     client
-        .subscribe_with_id(refused_id.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(refused_id.clone())
         .await
         .expect("the REQ goes out");
     assert!(
@@ -2796,7 +2864,8 @@ async fn a_forged_refused_page_is_framed_as_the_relays_own_policy_refusal() {
     let two_reqs = |client: Client| async move {
         for id in ["one", "two"] {
             client
-                .subscribe_with_id(SubscriptionId::new(id), Filter::new(), None)
+                .subscribe(Filter::new())
+                .with_id(SubscriptionId::new(id))
                 .await
                 .expect("the REQ goes out");
         }
@@ -2842,14 +2911,14 @@ async fn a_cold_first_connect_refuses_one_connection_and_serves_the_next() {
     let dial = |plane: &SimRelay| {
         let url = plane.url().to_owned();
         async move {
-            let client = Client::builder().build();
-            client.automatic_authentication(false);
+            let client = Client::builder().build(); // test witness
             client
                 .add_relay(url.as_str())
                 .await
                 .expect("the client takes the plane's address");
             let connected = client
-                .try_connect_relay(url.as_str(), WIRE_BOUND)
+                .try_connect_relay(url.as_str())
+                .timeout(WIRE_BOUND)
                 .await
                 .is_ok();
             (client, connected)
@@ -2905,6 +2974,7 @@ async fn an_unanswering_plane_cuts_its_live_connections_and_answers_no_new_one_u
     let lingering = served
         .relay(plane.url())
         .await
+        .expect("the pool reads")
         .expect("the client holds the plane");
     assert_eq!(lingering.status(), RelayStatus::Connected);
 
@@ -2923,15 +2993,15 @@ async fn an_unanswering_plane_cuts_its_live_connections_and_answers_no_new_one_u
     );
     let mut byte = [0u8; 1];
 
-    let client = Client::builder().build();
-    client.automatic_authentication(false);
+    let client = Client::builder().build(); // test witness
     client
         .add_relay(plane.url())
         .await
         .expect("the client takes the plane's address");
     assert!(
         client
-            .try_connect_relay(plane.url(), WIRE_BOUND)
+            .try_connect_relay(plane.url())
+            .timeout(WIRE_BOUND)
             .await
             .is_err(),
         "a handshake the plane accepted is never answered"
@@ -2980,7 +3050,8 @@ async fn a_withholding_plane_serves_the_page_and_never_its_eose() {
         .await
         .expect("the fault applies");
     client
-        .subscribe_with_id(SubscriptionId::new("held"), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(SubscriptionId::new("held"))
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -2997,7 +3068,8 @@ async fn a_withholding_plane_serves_the_page_and_never_its_eose() {
 
     plane.apply(Fault::Heal).await.expect("the heal applies");
     client
-        .subscribe_with_id(SubscriptionId::new("healed"), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(SubscriptionId::new("healed"))
         .await
         .expect("the REQ goes out");
     assert!(
@@ -3065,25 +3137,20 @@ async fn future_header_world() -> ([SimDevice; 2], haven_soak::rig::SimCircle, S
 /// proven by the count seam growing and the stored row's state, not inferred.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_co_member_future_header_is_replayed_live_and_the_engine_buffers_it_into_convergence() {
-    use haven_core::nostr::mls::types::{
-        IngestOutcome, MessageState, OpenMlsContentKind, ScreenedIngest,
-    };
+    use haven_core::nostr::mls::types::{IngestOutcome, OpenMlsContentKind, ScreenedIngest};
     let (devices, circle, mut plane) = Box::pin(future_header_world()).await;
     let group = circle.mls_group_id();
     let (alice, bob) = (&devices[0], &devices[1]);
-    let bob_session = bob.session().expect("session");
-    let tip = alice
-        .manager()
-        .expect("manager")
-        .group_epoch(group)
+    let manager = alice.manager().expect("manager");
+    let tip = alice.epoch(group).expect("epoch");
+    let (sealed, _, _) = manager
+        .seal_location_for_test(group, &LocationMessage::new(4.0, 5.0))
         .await
-        .expect("epoch");
-    let forged = alice
-        .session()
-        .expect("session")
-        .forge_future_header_445_for_test(group, tip + 4)
+        .unwrap_or_else(|_| panic!("alice seals a location"));
+    let forged = manager
+        .forge_future_epoch_for_test(group, &sealed, tip + 4)
         .await
-        .expect("alice seals a future-header 445");
+        .unwrap_or_else(|_| panic!("alice seals a future-header 445"));
     assert!(
         publish_witnessed(alice, std::slice::from_ref(&forged), |_| Ok(vec![&plane]),)
             .await
@@ -3094,10 +3161,11 @@ async fn a_co_member_future_header_is_replayed_live_and_the_engine_buffers_it_in
     let client = connected_client(&plane).await;
     let subscription = subscribed_to_everything(&client, &plane, "watching").await;
     let mut notifications = client.notifications();
-    let before = bob_session
-        .convergence_buffer_len_for_test(group)
+    let before = bob
+        .stored_reads(group, &[])
         .await
-        .expect("count");
+        .expect("count")
+        .buffered_inputs;
     assert_eq!(before, 0, "nothing is buffered before the injection");
     plane
         .apply(Fault::Inject(Forgery::FutureInnerHeader {
@@ -3126,8 +3194,12 @@ async fn a_co_member_future_header_is_replayed_live_and_the_engine_buffers_it_in
         replayed.id != forged.id,
         "the replay is re-signed by an outsider, so it is a distinct event on the wire"
     );
-    let Ok(ScreenedIngest::Ingested(effects)) =
-        bob_session.process_event_typed_for_test(&replayed).await
+    let settled = bob
+        .manager()
+        .expect("manager")
+        .ingest_and_settle_for_test(&replayed, || ())
+        .await;
+    let Some(ScreenedIngest::Ingested(effects)) = settled.ok().and_then(|settled| settled.ingest)
     else {
         panic!("a co-member-peelable replay passes pre-authentication and reaches the engine");
     };
@@ -3135,27 +3207,26 @@ async fn a_co_member_future_header_is_replayed_live_and_the_engine_buffers_it_in
         matches!(effects.outcome, IngestOutcome::Buffered { .. }),
         "a future-epoch application message is buffered, not delivered or dropped"
     );
-    let after = bob_session
-        .convergence_buffer_len_for_test(group)
+    let row = bob
+        .manager()
+        .expect("manager")
+        .stored_input_for_test(group, OpenMlsContentKind::Application, tip + 1)
         .await
-        .expect("count");
+        .unwrap_or_else(|_| panic!("the buffered future-epoch row is present"))
+        .received_id();
+    let after = bob.stored_reads(group, &[row]).await.expect("count");
     assert_eq!(
-        after, 1,
+        after.buffered_inputs, 1,
         "the injected replay grew the receiving engine's convergence buffer — proven, not inferred"
     );
-    let record = bob_session
-        .stored_convergence_input_for_test(group, OpenMlsContentKind::Application, tip + 1)
-        .await
-        .expect("the buffered future-epoch row is present");
-    let probe = bob_session
-        .stored_message_record_for_test(&record.id)
-        .await
-        .expect("read the row")
+    let probe = after.ids[0]
+        .row
+        .as_ref()
         .expect("the row the locator just returned exists");
     assert!(
-        probe.state != MessageState::PeelDeferred,
-        "the row is in the convergence buffer, not the capped PeelDeferred store: a \
-         PeelDeferred row is raw transport and would not have projected into the count above"
+        !probe.raw,
+        "the row is in the convergence buffer, not the capped store of messages \
+         kept unopened: a raw row would not have projected into the count above"
     );
 }
 
@@ -3184,12 +3255,7 @@ async fn an_injected_outsider_seal_reaches_the_client_and_no_store_holds_it() {
     };
 
     assert!(
-        event
-            .tags
-            .iter()
-            .filter(|tag| tag.kind().as_str() == "h")
-            .count()
-            == 1,
+        event.tags.iter().filter(|tag| tag.kind() == "h").count() == 1,
         "one routing tag: this one parses AND decodes, so the PEEL is what refuses it"
     );
     assert!(
@@ -3217,7 +3283,8 @@ async fn an_injection_reaches_each_connection_once_and_only_on_its_own_subscript
     // open and its absence on the second socket would be correct.
     let second_sub = SubscriptionId::new("second");
     second
-        .subscribe_with_id(second_sub.clone(), Filter::new(), None)
+        .subscribe(Filter::new())
+        .with_id(second_sub.clone())
         .await
         .expect("the REQ goes out");
     let ledger = plane.ledger().clone();
@@ -3298,22 +3365,37 @@ async fn engine_world(members: usize) -> EngineWorld {
     .expect("a world builds")
 }
 
+/// A leave of dev#1's: the proposal, and every group event the relay held
+/// before it.
+struct Leave {
+    proposal: EventId,
+    before: Vec<EventId>,
+}
+
 /// dev#1 leaves: its `SelfRemove` proposal is on the relay, acknowledged, for
 /// every remaining LIVE engine to fold, and to commit once it is served as
 /// the foreground ([`claim_the_foreground`]).
-async fn a_published_leave(world: &EngineWorld) -> EventId {
-    let proposal = a_leave_proposal(world).await;
-    let leaver = world.device(LEAVER).expect("dev#1");
-    let acked = publish_witnessed(leaver, std::slice::from_ref(&proposal), |_| {
-        Ok(world.relays().iter().collect())
-    })
-    .await
-    .expect("the proposal publishes");
+async fn a_published_leave(world: &EngineWorld) -> Leave {
+    let before = group_events(world)
+        .await
+        .iter()
+        .map(|event| event.id)
+        .collect();
+    let (_, sent) = world
+        .leave(LEAVER, world.circles()[0].mls_group_id())
+        .await
+        .expect("dev#1 leaves");
+    let [proposal] = sent.as_slice() else {
+        panic!("a leave sends one proposal");
+    };
     assert!(
-        acked.is_some(),
+        world.relays()[0].witnessed_ok(&proposal.id),
         "the proposal is on the relay, acknowledged"
     );
-    proposal.id
+    Leave {
+        proposal: proposal.id,
+        before,
+    }
 }
 
 /// dev#1's `SelfRemove` proposal, on no relay: no engine is delivered it.
@@ -3361,41 +3443,40 @@ fn publishing(world: &EngineWorld, tag: DeviceTag) -> bool {
 
 /// Whether `tag`'s SETTLED roster still holds the leaver.
 ///
-/// Never `member_pubkeys`: from the moment a device stages its own eviction
-/// commit that roster is the engine's projection with the leaver already gone,
-/// while the commit is unpublished and its obligation not yet recorded. Until
-/// the roster has converged the answer is "still a member".
-async fn still_a_member(world: &EngineWorld, tag: DeviceTag) -> bool {
-    use haven_core::nostr::mls::types::ConvergedRoster;
-
+/// Until no commit of the device's own is in flight the answer is "still a
+/// member": a staged eviction has evicted nobody yet.
+fn still_a_member(world: &EngineWorld, tag: DeviceTag) -> bool {
     let leaver = world.device(LEAVER).expect("dev#1").pubkey_hex();
-    let session = world
+    match world
         .device(tag)
-        .and_then(SimDevice::session)
-        .expect("a live session");
-    // Matched, never formatted: the engine's error can carry a group id.
-    let Ok(roster) = session
-        .converged_member_pubkeys(world.circles()[0].mls_group_id())
-        .await
-    else {
-        panic!("the roster reads");
-    };
-    match roster {
-        ConvergedRoster::Converged {
-            member_pubkeys_hex, ..
-        } => member_pubkeys_hex.contains(&leaver),
-        ConvergedRoster::NotConverged | ConvergedRoster::Absent => true,
+        .expect("a device")
+        .roster(world.circles()[0].mls_group_id())
+        .expect("the roster reads")
+    {
+        Roster::Converged { members, .. } => members.contains(&leaver),
+        Roster::InFlight | Roster::Absent => true,
     }
 }
 
-/// Every commit on the relay: a kind-445 handshake other than the proposal.
-async fn commits_besides(world: &EngineWorld, proposal: &EventId) -> Vec<EventId> {
+/// Every kind 445 on the relay.
+async fn group_events(world: &EngineWorld) -> Vec<Event> {
     world.relays()[0]
         .stored_page(Filter::new().kind(Kind::Custom(445)))
         .await
         .expect("the store reads")
+}
+
+/// Every commit `leave` was answered with: a kind-445 handshake on the relay,
+/// neither the proposal nor there before it (a joiner's own self-update is).
+async fn commits_of(world: &EngineWorld, leave: &Leave) -> Vec<EventId> {
+    group_events(world)
+        .await
         .into_iter()
-        .filter(|event| DropClass::of(event) == Some(DropClass::Handshake) && event.id != *proposal)
+        .filter(|event| {
+            DropClass::of(event) == Some(DropClass::Handshake)
+                && event.id != leave.proposal
+                && !leave.before.contains(&event.id)
+        })
         .map(|event| event.id)
         .collect()
 }
@@ -3423,7 +3504,7 @@ async fn claim_the_foreground(world: &EngineWorld) {
             .expect("a live engine");
         let made = poll_until(auto_commit_bound(), ENGINE_POLL, || async move {
             // Made, or applied already: a peer's commit of it came first.
-            if owes(world, tag).await || !still_a_member(world, tag).await {
+            if owes(world, tag).await || !still_a_member(world, tag) {
                 return Ok(true);
             }
             let _ = engine.maintain_subscription_health(Claim::Foreground).await;
@@ -3440,11 +3521,11 @@ async fn claim_the_foreground(world: &EngineWorld) {
 
 /// Waits until some commit is on the relay and every remaining engine that
 /// owes the removal has had its publish come back.
-async fn an_owed_commit_settles(world: &EngineWorld, proposal: &EventId) {
+async fn an_owed_commit_settles(world: &EngineWorld, leave: &Leave) {
     claim_the_foreground(world).await;
     let settled = poll_until(auto_commit_bound(), ENGINE_POLL, || async move {
         let tags = remaining(world);
-        Ok(!commits_besides(world, proposal).await.is_empty()
+        Ok(!commits_of(world, leave).await.is_empty()
             && any_owes(world, &tags).await
             && tags.iter().all(|tag| !publishing(world, *tag)))
     })
@@ -3461,13 +3542,10 @@ async fn an_owed_commit_settles(world: &EngineWorld, proposal: &EventId) {
 /// roster already drops the leaver there, while its record awaits a relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_staged_eviction_no_relay_has_seen_is_not_yet_an_eviction() {
-    use haven_core::nostr::mls::types::EpochState;
-
     let mut world = engine_world(3).await;
     let committer = DeviceTag::new(0);
-    let ticker = DeviceTag::new(2);
     let group = world.circles()[0].mls_group_id().clone();
-    // The committer's endpoint is dark, so the eviction its poll stages is
+    // The committer's endpoint is dark, so the eviction its drive stages is
     // recorded and sent to no relay; the proposal reaches it by hand alone.
     world.relays_mut()[0]
         .apply_for(committer, Fault::Down)
@@ -3478,50 +3556,33 @@ async fn a_staged_eviction_no_relay_has_seen_is_not_yet_an_eviction() {
         .ingest(committer, &proposal)
         .await
         .expect("the proposal ingests");
-    // The poll stages the eviction at an advance it owes; a fix from a
-    // remaining member is an input that owes one.
-    let mut index = 0_u32;
-    let staged = poll_until(auto_commit_bound(), ENGINE_POLL, || {
-        index += 1;
-        let (world, group) = (&world, &group);
-        let fix_index = index;
-        async move {
-            if owes(world, committer).await {
-                return Ok(true);
-            }
-            let sender = world.device(ticker).expect("dev#2");
-            let (fix, _, _) = sender
-                .manager()
-                .expect("dev#2's manager")
-                .seal_location_for_test(group, &LocationMessage::new(1.0, f64::from(fix_index)))
-                .await
-                .expect("dev#2 seals a fix");
-            let _ = world.ingest(committer, &fix).await;
-            Ok(false)
+    // The foreground's drive makes it once the engine may stage it.
+    let staged = poll_until(auto_commit_bound(), ENGINE_POLL, || async {
+        if owes(&world, committer).await {
+            return Ok(true);
         }
+        let _ = world.resume(committer).await?;
+        Ok(false)
     })
     .await
     .expect("the predicate reads")
     .is_some();
-    let session = world
-        .device(committer)
-        .and_then(SimDevice::session)
-        .expect("a live session");
-    let pending = matches!(
-        session.epoch_state(&group).await,
-        Some(EpochState::PendingPublish(_))
-    );
+    let device = world.device(committer).expect("dev#0");
+    let pending = matches!(device.roster(&group), Ok(Roster::InFlight));
     let leaver = world.device(LEAVER).expect("dev#1").pubkey_hex();
-    let Ok(projected) = session.member_pubkeys(&group).await else {
-        panic!("the roster reads");
-    };
-    let still = still_a_member(&world, committer).await;
+    let projected = device
+        .manager()
+        .expect("dev#0's manager")
+        .host()
+        .read_groups(|groups| groups.member_pubkeys(&group))
+        .unwrap_or_else(|_| panic!("the roster reads"));
+    let still = still_a_member(&world, committer);
     let in_flight = publishing(&world, committer);
     world.teardown().await.expect("teardown");
 
     assert!(
         staged && pending,
-        "premise: the poll staged the eviction under its record"
+        "premise: the drive staged the eviction under its record"
     );
     assert!(
         !projected.contains(&leaver) && !in_flight,
@@ -3541,11 +3602,11 @@ async fn a_staged_eviction_no_relay_has_seen_is_not_yet_an_eviction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peers_leave_folded_by_two_live_engines_is_committed_on_the_wire_and_owed_by_neither() {
     let world = engine_world(3).await;
-    let proposal = a_published_leave(&world).await;
+    let leave = a_published_leave(&world).await;
     claim_the_foreground(&world).await;
 
     let world_ref = &world;
-    let proposal_ref = &proposal;
+    let leave_ref = &leave;
     let converged = poll_until(auto_commit_bound(), ENGINE_POLL, || async move {
         for tag in remaining(world_ref) {
             // In this order: a converged roster means the device's commit is
@@ -3553,19 +3614,19 @@ async fn a_peers_leave_folded_by_two_live_engines_is_committed_on_the_wire_and_o
             // it, and a commit staged after the roster read is recorded in the
             // same hold that stages it — so `owes` sees it — and none of the
             // three reads can be of a resolution still under way.
-            if still_a_member(world_ref, tag).await
+            if still_a_member(world_ref, tag)
                 || publishing(world_ref, tag)
                 || owes(world_ref, tag).await
             {
                 return Ok(false);
             }
         }
-        Ok(!commits_besides(world_ref, proposal_ref).await.is_empty())
+        Ok(!commits_of(world_ref, leave_ref).await.is_empty())
     })
     .await
     .expect("the predicate reads");
 
-    let commits = commits_besides(&world, &proposal).await;
+    let commits = commits_of(&world, &leave).await;
     let witnessed = commits
         .iter()
         .any(|commit| world.relays()[0].witnessed_ok(commit));
@@ -3601,10 +3662,10 @@ async fn a_swallowed_ok_on_the_committers_own_endpoint_leaves_its_auto_commit_ow
         .apply_for(DeviceTag::new(0), Fault::SwallowOk)
         .await
         .expect("the device's fault applies");
-    let proposal = a_published_leave(&world).await;
-    an_owed_commit_settles(&world, &proposal).await;
+    let leave = a_published_leave(&world).await;
+    an_owed_commit_settles(&world, &leave).await;
 
-    let commits = commits_besides(&world, &proposal).await;
+    let commits = commits_of(&world, &leave).await;
     let witnessed = commits
         .iter()
         .any(|commit| world.relays()[0].witnessed_ok(commit));
@@ -3640,7 +3701,7 @@ async fn a_plane_wide_swallowed_ok_reaches_the_engines_own_auto_commit_publish()
         .go_offline()
         .await
         .expect("the engine pauses");
-    let proposal = a_published_leave(&world).await;
+    let leave = a_published_leave(&world).await;
     world.relays_mut()[0]
         .apply(Fault::SwallowOk)
         .await
@@ -3651,9 +3712,9 @@ async fn a_plane_wide_swallowed_ok_reaches_the_engines_own_auto_commit_publish()
         .come_online()
         .await
         .expect("the foreground open");
-    an_owed_commit_settles(&world, &proposal).await;
+    an_owed_commit_settles(&world, &leave).await;
 
-    let commits = commits_besides(&world, &proposal).await;
+    let commits = commits_of(&world, &leave).await;
     let witnessed = commits
         .iter()
         .any(|commit| world.relays()[0].witnessed_ok(commit));
@@ -3678,9 +3739,9 @@ async fn a_foreground_open_redeems_an_owed_eviction_once_the_ok_returns() {
         .apply_for(committer, Fault::SwallowOk)
         .await
         .expect("the device's fault applies");
-    let proposal = a_published_leave(&world).await;
-    an_owed_commit_settles(&world, &proposal).await;
-    let commits = commits_besides(&world, &proposal).await;
+    let leave = a_published_leave(&world).await;
+    an_owed_commit_settles(&world, &leave).await;
+    let commits = commits_of(&world, &leave).await;
     assert!(
         commits.len() == 1 && !world.relays()[0].witnessed_ok(&commits[0]),
         "premise: one commit on the relay, never acknowledged"
@@ -3690,6 +3751,8 @@ async fn a_foreground_open_redeems_an_owed_eviction_once_the_ok_returns() {
         .apply_for(committer, Fault::Heal)
         .await
         .expect("the device's endpoint heals");
+    // The relay that answered nothing is asked again once its wait is over.
+    world.step_clocks(SILENT_RESEND_BASE * 2);
     let device = world.device_mut(committer).expect("dev#0");
     device.go_offline().await.expect("the engine pauses");
     device.come_online().await.expect("the foreground open");
@@ -3701,7 +3764,7 @@ async fn a_foreground_open_redeems_an_owed_eviction_once_the_ok_returns() {
 
     let owes_it = redeemed.is_none();
     let witnessed = world.relays()[0].witnessed_ok(&commits[0]);
-    let still_one = commits_besides(&world, &proposal).await == commits;
+    let still_one = commits_of(&world, &leave).await == commits;
     world.teardown().await.expect("teardown");
     assert!(!owes_it, "the foreground open published the owed eviction");
     assert!(
@@ -3726,20 +3789,20 @@ async fn neg_session(client: &Client, plane: &SimRelay) -> Result<usize, String>
         .initial_timeout(Duration::from_millis(500))
         .direction(nostr_sdk::prelude::SyncDirection::Down)
         .dry_run();
-    let output = client
-        .pool()
-        .sync_targeted(
-            [(
-                url.clone(),
-                (Filter::new().kind(Kind::TextNote), Vec::new()),
-            )],
-            &options,
-        )
+    let session = client
+        .relay(&url)
+        .await
+        .expect("the pool reads")
+        .expect("the client holds the plane")
+        .sync(Filter::new().kind(Kind::TextNote))
+        .items(std::iter::empty())
+        .opts(options)
+        .with_outcomes()
         .await
         .expect("the pool runs the session");
-    match output.failed.get(&url) {
-        Some(failure) => Err(failure.clone()),
-        None => Ok(output.val.remote.len()),
+    match session.error {
+        Some(failure) => Err(failure.to_string()),
+        None => Ok(session.summary.remote.len()),
     }
 }
 
@@ -3830,7 +3893,7 @@ async fn a_gated_plane_takes_a_gift_wrap_and_serves_it_to_no_unauthenticated_rea
     let client = connected_client(&plane).await;
     let wrap = EventBuilder::new(Kind::GiftWrap, "c2VhbGVk")
         .tag(Tag::public_key(Keys::generate().public_key()))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a gift wrap signs");
     let note = an_event("beside the gift wrap");
     for event in [&wrap, &note] {
