@@ -851,8 +851,8 @@ async fn a_finish_only_call_never_rolls_back_a_commit_a_relay_may_hold() {
 
 /// A change no relay was ever sent is kept by a call that only finishes,
 /// however long no relay could be reached: nothing is undone, no record ends
-/// and no relay is asked, the one that would now refuse it included. The app
-/// coming back asks, and its refusal undoes the change.
+/// and no relay is asked, the one that would now refuse it included. A drive
+/// in front an hour on asks it, and its refusal undoes the change.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finish_only_call_undoes_no_change_however_long_no_relay_was_reached() {
     for may in MAY_NOT {
@@ -877,7 +877,8 @@ async fn a_finish_only_call_undoes_no_change_however_long_no_relay_was_reached()
 
 /// A commit whose every attempt found its relay unreachable left the device
 /// nowhere: its next transmission is a first one, and no finish-only call
-/// makes it at any relay, nor marks an attempt. The app coming back does.
+/// makes it at any relay, nor marks an attempt. A drive in front an hour on
+/// does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finish_only_call_makes_no_first_transmission_to_any_relay() {
     for may in MAY_NOT {
@@ -911,9 +912,84 @@ async fn a_finish_only_call_makes_no_first_transmission_to_any_relay() {
     }
 }
 
+/// A commit one relay was sent may leave the device again, and goes the same
+/// bytes to every relay that is due: to the one that may hold it, and to a
+/// sibling no frame of it was ever sent to, whose word alone then confirms
+/// it. A call whose own token has ended, permitted to send or not, sends
+/// neither of them anything and marks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_call_sends_a_commit_one_relay_had_to_every_relay_that_is_due() {
+    for may in MAY_NOT {
+        let (had, never) = (
+            Relay::start(Answer::Accepted).await,
+            Relay::start(Answer::Unreachable).await,
+        );
+        let (fx, latch) = circle_on(3, &[&had, &never]).await;
+        // The sibling is waited on from here, so the change is not even
+        // dialled there.
+        let _ = seals(fx.admin(), &fx.group, DriveMode::FinishOnly, latch.epoch()).await;
+        had.answers(Answer::Silent);
+        let _ = had.taken();
+        assert_eq!(hands_over(&fx).await, EvolutionStatus::Unresolved);
+        let first = had.taken();
+        let (admin, _others, group) = split(fx);
+        let before = epoch(&admin, &group);
+        assert!(
+            first.len() == 1 && never.taken().is_empty(),
+            "premise: one relay was sent the commit, its sibling nothing"
+        );
+        // An acknowledgement ends a pass for the relays it has not reached
+        // yet, so neither gives one while both are due.
+        never.answers(Answer::Silent);
+        passes(&admin, MINUTE_MS);
+
+        let stored = standing(&admin, &group).await;
+        let token = latch.epoch();
+        latch.end();
+        for permitted in [true, false] {
+            let resumed = wakes(
+                &admin,
+                BackgroundSends {
+                    permitted,
+                    window: None,
+                    epoch: token,
+                },
+            )
+            .await;
+            assert!(resumed.cut_short, "premise: the call found itself ended");
+            assert!(
+                had.taken().is_empty()
+                    && never.taken().is_empty()
+                    && standing(&admin, &group).await == stored,
+                "permitted {permitted}: a call whose token had ended sent a commit again"
+            );
+        }
+
+        let asked = BackgroundSends {
+            epoch: latch.epoch(),
+            ..sends(may)
+        };
+        let _ = wakes(&admin, asked).await;
+        assert!(
+            had.taken() == first && never.taken() == first,
+            "{may:?}: a relay that was due was not sent the same bytes, once"
+        );
+
+        never.answers(Answer::Accepted);
+        passes(&admin, HOUR_MS);
+        let _ = wakes(&admin, asked).await;
+        assert!(
+            never.taken() == first
+                && epoch(&admin, &group) == before + 1
+                && staged(&admin, &group).await.is_none(),
+            "{may:?}: the sibling's acknowledgement did not confirm the commit"
+        );
+    }
+}
+
 /// A permitted call begins a first send only with room for one in its
-/// window: short of it, a change never attempted stays so; with it, the
-/// change is sent and applied.
+/// window: short of it, a change never attempted stays so; a call with room
+/// an hour on sends the change, and it is applied.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_call_begins_a_first_send_only_with_room_for_it_in_its_window() {
     let relay = Relay::start(Answer::Accepted).await;
