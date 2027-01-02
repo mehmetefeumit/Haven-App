@@ -4356,6 +4356,10 @@
         {
           "file": "haven-core/src/relay/live_sync/processor.rs",
           "symbol": "drive_due"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/host.rs",
+          "symbol": "retire_stale_proposals"
         }
       ],
       "tests": [
@@ -4382,6 +4386,22 @@
         {
           "file": "haven-core/tests/catchup_sweep_e2e.rs",
           "name": "a_leave_proposed_again_replaces_the_record_of_the_earlier_one"
+        },
+        {
+          "file": "haven-core/tests/catchup_sweep_e2e.rs",
+          "name": "a_leave_one_relay_took_is_not_sent_to_the_other_once_its_circle_has_moved_on"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/host.rs",
+          "name": "only_a_proposal_of_an_epoch_its_circle_has_left_loses_its_record"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/host.rs",
+          "name": "a_pending_commit_keeps_every_record_of_its_circle"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/host.rs",
+          "name": "a_record_that_could_not_be_retired_is_kept_and_said_without_naming_it"
         },
         {
           "file": "haven-core/tests/catchup_sweep_e2e.rs",
