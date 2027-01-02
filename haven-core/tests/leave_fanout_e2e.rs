@@ -702,7 +702,8 @@ fn send_records(dir: &std::path::Path) -> Vec<[Vec<u8>; 3]> {
 /// Leave pressed while a location waits for a relay that cannot be reached,
 /// in a process that then dies: the location's record stands, and the next
 /// process deletes it unsent, while the same drives send the leave's
-/// proposal to that relay.
+/// proposal to that relay. Only the call that sealed a location sends it, so
+/// its record is nothing for a later process to send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unattempted_location_for_a_leaving_circle_is_deleted_not_published() {
     let _dials = NoOtherDial::armed().await;
@@ -918,16 +919,17 @@ async fn a_leave_proposal_is_sent_by_a_drive_that_only_finishes() {
             epoch: 0,
         })
     };
-    two.goes_silent();
+    // The first acknowledgement ends the send. A frame written to the other
+    // relay by then could still be unread, so that relay is not reached.
+    let (reachable, dials) = tokio::sync::watch::channel(false);
+    two.relay.hold_dials(dials);
     assert_eq!(press(&sent_before, &group, 0).await, LeaveStatus::Proposed);
-    // The first acknowledgement ends the send: what was not yet written to
-    // the other relay by then never was.
     let first = one.offered();
     assert!(
-        first.len() == 1 && two.offered().iter().all(|sent| sent.id == first[0].id),
-        "premise: one relay took the proposal, and the other answered for nothing",
+        first.len() == 1 && two.offered().is_empty() && two.relay.connections() == 0,
+        "premise: one relay took the proposal, and the other was not reached",
     );
-    two.says(|| Verdict::Keep);
+    reachable.send_replace(true);
     sent_before.clocks.advance(Duration::from_millis(HOUR_MS));
     let _ = finishes(&sent_before).await;
     let again = two.offered();
@@ -1040,7 +1042,8 @@ async fn a_leave_asked_for_while_the_legacy_seal_hands_back_holds_that_seal() {
 /// A location under way when Leave is pressed — its record stands, its relay
 /// has it and has not answered — is never sent again: not by the press, nor
 /// by the drives that send the leave's proposal again, nor once the circle is
-/// left. The ended leave keeps no record of the circle.
+/// left: only the call that sealed it sends it, once to each relay. The ended
+/// leave keeps no record of the circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_location_sealed_before_a_leave_is_never_sent_once_the_circle_is_left() {
     let _dials = NoOtherDial::armed().await;
@@ -1170,9 +1173,13 @@ async fn a_leave_that_ended_sends_only_the_copies_of_an_invitation_already_taken
         package.inbox_relays = [&one, &two]
             .map(|inbox| inbox.relay.url().to_owned())
             .into();
-        two.goes_silent();
+        // A taken copy ends the send. One written to the other inbox by then
+        // could still be unread, so that inbox is not reached.
+        let (reachable, dials) = tokio::sync::watch::channel(!taken);
+        two.relay.hold_dials(dials);
         if !taken {
             one.goes_silent();
+            two.goes_silent();
         }
         let _ = admin
             .circle
@@ -1203,6 +1210,11 @@ async fn a_leave_that_ended_sends_only_the_copies_of_an_invitation_already_taken
             relay.says(|| Verdict::Keep);
             let _ = relay.offered();
         }
+        assert!(
+            !taken || two.relay.connections() == 0,
+            "premise: the other inbox was not reached",
+        );
+        reachable.send_replace(true);
         admin.clocks.advance(Duration::from_millis(hours * HOUR_MS));
         let mut admin = admin;
         for new_process in [false, true] {
