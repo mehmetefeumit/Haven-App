@@ -38,7 +38,7 @@ use helpers::drive::{
     records_of, roster, sealed_by, settle, staged, stored_fix, takes_in, MemberClocks, HOUR_MS,
     MINUTE_MS, SECOND_MS,
 };
-use helpers::stranded::{mls_db, parks, split, unopenable};
+use helpers::stranded::{mls_db, newest_commit_row, parks, split, unopenable};
 use helpers::{
     create_key_package_event, found_circle, joins, setup_circle_of, CircleFixture, CircleMember,
 };
@@ -1376,6 +1376,7 @@ async fn a_change_asked_of_a_finish_only_call_is_refused_typed_and_nothing_is_st
         circles: &NoRows,
     };
     let other = fx.members[1].keys.public_key().to_bytes();
+    let row = newest_commit_row(admin, group);
     for sends in [sends(May::NotPermitted), sends(May::NoRoom), ended] {
         let mut hold = admin.host().drive_background(sends).await.expect("a hold");
         let refused = [
@@ -1407,8 +1408,10 @@ async fn a_change_asked_of_a_finish_only_call_is_refused_typed_and_nothing_is_st
         }
     }
     assert!(
-        nothing_is_left(admin, group).await && relay.taken().is_empty(),
-        "a refused change left something staged or sent"
+        newest_commit_row(admin, group) == row
+            && nothing_is_left(admin, group).await
+            && relay.taken().is_empty(),
+        "a refused change had something staged or sent"
     );
     comes_back(admin, MINUTE_MS).await;
     assert!(
@@ -1438,7 +1441,7 @@ async fn a_departure_due() -> (
     (admin, others, group, relay, latch, leave)
 }
 
-/// Nothing was made of the departure of `leaver`: no commit is staged or
+/// Nothing was made of the departure of `leaver`: no commit is left staged or
 /// recorded, no relay was sent one, and it is still in the circle.
 async fn nothing_was_made_of_it(
     admin: &CircleMember,
@@ -1451,7 +1454,8 @@ async fn nothing_was_made_of_it(
         && roster(admin, group).contains(&leaver.pubkey_hex())
 }
 
-/// The app comes back, and makes the eviction that was left due: the commit.
+/// The app comes back, and makes the eviction that was left due: the commit,
+/// the one thing it sends.
 async fn comes_back_and_evicts(
     admin: &CircleMember,
     group: &GroupId,
@@ -1463,7 +1467,7 @@ async fn comes_back_and_evicts(
         .receive_state()
         .owe_advance(std::slice::from_ref(group));
     comes_back(admin, MINUTE_MS).await;
-    let mut sent = relay.changes();
+    let mut sent = relay.taken();
     assert!(
         sent.len() == 1 && !roster(admin, group).contains(&leaver.pubkey_hex()),
         "control: the foreground did not make the eviction that was left due"
@@ -1471,19 +1475,38 @@ async fn comes_back_and_evicts(
     sent.remove(0)
 }
 
+/// How long MDK waits for a better branch before it applies a commit
+/// (`cgka-engine/src/canonicalization.rs`, `settlement_quiescence_ms`).
+const QUIESCENCE_MS: u64 = 1_000;
+
 /// [`a_departure_due`], then the eviction, made by the third member's app
 /// and applied by this device in the background while MDK still announced
-/// one of its own as due.
-async fn a_departure_another_member_committed() -> (CircleMember, Vec<CircleMember>, GroupId, Relay)
-{
-    let (admin, others, group, relay, _, leave) = a_departure_due().await;
+/// one of its own, which falls due once the time returned has passed
+/// ([`falls_due_all_the_same`]).
+async fn a_departure_another_member_committed(
+) -> (CircleMember, Vec<CircleMember>, GroupId, Relay, Duration) {
+    // MDK draws an eviction's wait, 250 to 2000 ms, from the circle's own
+    // random ids, and drops it with the commit where it ended first: only a
+    // circle whose wait outlasts the commit's can show it left standing.
+    let mut drawn = None;
+    for _ in 0..64 {
+        let due = a_departure_due().await;
+        assert_eq!(
+            held_away(&due.0, &due.2).await,
+            Some(SendHeld::DepartureDue),
+            "premise: with the departure uncommitted, a background send is held"
+        );
+        if let Some(wait) = eviction_due_in(&due.0, &due.2).await {
+            if wait > QUIESCENCE_MS {
+                drawn = Some((due, wait));
+                break;
+            }
+        }
+    }
+    let ((admin, others, group, relay, _, leave), wait) =
+        drawn.expect("premise: an eviction's wait outlasts the commit's in some circle");
     let (leaver, committer) = (&others[0], &others[1]);
     let before = epoch(&admin, &group);
-    assert_eq!(
-        held_away(&admin, &group).await,
-        Some(SendHeld::DepartureDue),
-        "premise: with the departure uncommitted, a background send is held"
-    );
 
     make_a_departure_due(committer, &group, &leave).await;
     let eviction = comes_back_and_evicts(committer, &group, &relay, leaver).await;
@@ -1492,17 +1515,34 @@ async fn a_departure_another_member_committed() -> (CircleMember, Vec<CircleMemb
         .ingest_for_test(&eviction)
         .await
         .expect("the eviction is taken in");
-    assert!(
-        eviction_due_in(&admin, &group).await.is_some(),
-        "premise: MDK still announces an eviction"
-    );
-    let _ = settle(&admin, &group).await;
+    admin
+        .clocks
+        .step_the_window(Duration::from_millis(QUIESCENCE_MS));
+    admin
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(&group));
+    assert!(!wakes(&admin, sends(May::NotPermitted)).await.errored);
     assert!(
         epoch(&admin, &group) == before + 1
             && !roster(&admin, &group).contains(&leaver.pubkey_hex()),
         "premise: the eviction was applied in the background"
     );
-    (admin, others, group, relay)
+    let left = Duration::from_millis(wait - QUIESCENCE_MS);
+    (admin, others, group, relay, left)
+}
+
+/// `left` passes, and whether MDK then announces as due the eviction of
+/// `leaver`, whom another member's commit has already put out of the circle.
+async fn falls_due_all_the_same(
+    admin: &CircleMember,
+    group: &GroupId,
+    leaver: &CircleMember,
+    left: Duration,
+) -> bool {
+    admin.clocks.step_the_window(left);
+    !roster(admin, group).contains(&leaver.pubkey_hex())
+        && eviction_due_in(admin, group).await == Some(0)
 }
 
 /// Whether `admin`'s next background send is made, at an epoch `committer`
@@ -1526,16 +1566,23 @@ async fn sends_past(
 /// whose app is open made the eviction, this device applied that commit in
 /// the background, and its next send there is sealed at the new epoch, which
 /// the member who left does not read. MDK's own word that an eviction is due
-/// is gone by then, with nothing staged or sent for it.
+/// stands until that send and is gone after it, with nothing staged or sent
+/// for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_departure_another_member_has_committed_holds_no_background_send() {
-    let (admin, others, group, relay) = a_departure_another_member_committed().await;
+    let (admin, others, group, relay, left) = a_departure_another_member_committed().await;
+    let row = newest_commit_row(&admin, &group);
+    assert!(
+        falls_due_all_the_same(&admin, &group, &others[0], left).await,
+        "premise: the departure is committed, and MDK still announces its eviction as due"
+    );
     assert!(
         sends_past(&admin, &group, &others[1], &others[0]).await,
         "a departure another member had committed held this device's background send"
     );
     assert!(
         eviction_due_in(&admin, &group).await.is_none()
+            && newest_commit_row(&admin, &group) == row
             && nothing_is_left(&admin, &group).await
             && relay.changes().is_empty(),
         "sending after another member's eviction staged or sent something"
@@ -1604,7 +1651,7 @@ async fn a_departure_is_owed_no_more_once_this_devices_own_proposal_stands() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_circles_locations_hold_no_background_send_behind_a_committed_departure() {
     const MANY: u32 = 40;
-    let (admin, others, group, _) = a_departure_another_member_committed().await;
+    let (admin, others, group, _, left) = a_departure_another_member_committed().await;
     for index in 0..MANY {
         let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
         let handed = admin
@@ -1618,6 +1665,10 @@ async fn a_busy_circles_locations_hold_no_background_send_behind_a_committed_dep
         );
     }
     assert!(
+        falls_due_all_the_same(&admin, &group, &others[0], left).await,
+        "premise: MDK still announces the committed departure's eviction as due"
+    );
+    assert!(
         sends_past(&admin, &group, &others[1], &others[0]).await,
         "a busy circle's locations held a background send"
     );
@@ -1628,12 +1679,16 @@ async fn a_busy_circles_locations_hold_no_background_send_behind_a_committed_dep
 #[tokio::test(flavor = "multi_thread")]
 async fn an_outsiders_flood_on_the_routing_tag_holds_no_background_send() {
     const MANY: u32 = 40;
-    let (admin, others, group, _) = a_departure_another_member_committed().await;
+    let (admin, others, group, _, left) = a_departure_another_member_committed().await;
     let like = sealed_by(&others[1], &group, 40.25).await;
     for index in 0..MANY {
         let junk = unopenable(&like, index);
         assert!(!reads(&admin, &junk).await, "premise: nothing opens it");
     }
+    assert!(
+        falls_due_all_the_same(&admin, &group, &others[0], left).await,
+        "premise: MDK still announces the committed departure's eviction as due"
+    );
     assert!(
         sends_past(&admin, &group, &others[1], &others[0]).await,
         "an outsider's junk on the routing tag held a background send"
@@ -1641,8 +1696,8 @@ async fn an_outsiders_flood_on_the_routing_tag_holds_no_background_send() {
 }
 
 /// A departure that still stands holds a background send after a restart:
-/// nothing is sealed for the member who asked to leave, and nothing is
-/// staged, sent or left queued.
+/// nothing is sealed for the member who asked to leave, and nothing is left
+/// staged, sent, or kept to be sent when the app is back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_departure_that_stands_holds_a_background_send_after_a_restart() {
     let (admin, others, group, relay, _, _) = a_departure_due().await;
@@ -1654,17 +1709,23 @@ async fn a_departure_that_stands_holds_a_background_send_after_a_restart() {
         );
         passes(&admin, MINUTE_MS);
     }
+    assert!(
+        relay.taken().is_empty(),
+        "something was sent while the departure stands"
+    );
     assert!(nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await);
     let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
 }
 
-/// A finish-only poll applies what it ingests and makes nothing: with an
-/// eviction due, every location is handed on, the next member's leave is taken
-/// in, and no commit is recorded or sent, however many events it takes.
+/// A finish-only poll applies what it ingests and makes nothing of an
+/// eviction that is due: every location is handed on with no commit staged,
+/// and the next member's leave is taken in with none left staged, recorded
+/// or sent.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finish_only_poll_applies_what_it_ingests_and_stages_no_eviction() {
+async fn a_finish_only_poll_applies_what_it_ingests_and_leaves_no_eviction_staged() {
     for may in MAY_NOT {
         let (admin, others, group, relay, _, _) = a_departure_due().await;
+        let row = newest_commit_row(&admin, &group);
         for index in 0..6 {
             admin.clocks.pass_the_window();
             let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
@@ -1678,6 +1739,10 @@ async fn a_finish_only_poll_applies_what_it_ingests_and_stages_no_eviction() {
                 "{may:?}: a poll did not hand on what it took in"
             );
         }
+        assert!(
+            newest_commit_row(&admin, &group) == row,
+            "{may:?}: polling a location staged a commit"
+        );
         let next = others[1]
             .circle
             .propose_leave(&group)
@@ -1704,11 +1769,11 @@ async fn a_finish_only_poll_applies_what_it_ingests_and_stages_no_eviction() {
 }
 
 /// A finish-only send is not made while an eviction is due: the answer says
-/// what holds the circle, and nothing is staged, sent or queued. A full send
-/// makes the eviction first, and what is then sealed the member who left
+/// what holds the circle, and nothing is left staged, sent or queued. A full
+/// send makes the eviction first, and what is then sealed the member who left
 /// cannot read.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finish_only_send_is_not_made_while_an_eviction_is_due_and_stages_nothing() {
+async fn a_finish_only_send_is_not_made_while_an_eviction_is_due_and_leaves_nothing_staged() {
     let (admin, others, group, relay, latch, _) = a_departure_due().await;
     for _ in 0..3 {
         assert_eq!(
@@ -1718,8 +1783,12 @@ async fn a_finish_only_send_is_not_made_while_an_eviction_is_due_and_stages_noth
         passes(&admin, MINUTE_MS);
     }
     assert!(
+        relay.taken().is_empty(),
+        "something was sent while an eviction is due"
+    );
+    assert!(
         nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
-        "a finish-only send staged the eviction, or sent something"
+        "a finish-only send left the eviction staged, or sent something"
     );
 
     let mut sealed = None;
@@ -1759,6 +1828,7 @@ async fn an_eviction_left_due_is_not_staged_by_a_drive_whose_foreground_ended_as
         .circle
         .receive_state()
         .owe_advance(std::slice::from_ref(&group));
+    let row = newest_commit_row(&admin, &group);
     let asked = permitted(&latch);
     let resumed = lands_while_waiting(admin.host(), admin.circle.drive_background(asked), || {
         latch.end();
@@ -1767,7 +1837,8 @@ async fn an_eviction_left_due_is_not_staged_by_a_drive_whose_foreground_ended_as
     .expect("a hold");
     assert!(resumed.cut_short, "premise: the call found itself ended");
     assert!(
-        nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
+        newest_commit_row(&admin, &group) == row
+            && nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
         "a drive ended as it waited made the eviction"
     );
     let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
@@ -1775,9 +1846,10 @@ async fn an_eviction_left_due_is_not_staged_by_a_drive_whose_foreground_ended_as
 
 /// The same for the advance a polled event asks for, here the next member's
 /// leave: the event is taken in either way, and the eviction that was due is
-/// made only while the permission stands.
+/// made only while the permission stands, and left neither staged nor sent
+/// once it ended.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_folds_advance_stages_nothing_once_the_foreground_that_asked_for_it_has_ended() {
+async fn a_folds_advance_leaves_nothing_staged_once_the_foreground_that_asked_for_it_has_ended() {
     for ends in [false, true] {
         let relay = Relay::start(Answer::Accepted).await;
         let (fx, latch) = circle_on(4, &[&relay]).await;
@@ -1989,7 +2061,12 @@ async fn a_commit_found_staged_by_a_finish_only_hold_is_undone_unsent() {
                 .circle
                 .receive_state()
                 .owe_advance(std::slice::from_ref(&group));
+            let row = newest_commit_row(&admin, &group);
             let _ = wakes(&admin, sends(may)).await;
+            assert!(
+                newest_commit_row(&admin, &group) != row,
+                "{may:?}, premise: the hold staged the eviction"
+            );
             assert!(
                 nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
                 "{may:?}: a finish-only hold kept or sent the eviction"
@@ -2006,6 +2083,7 @@ async fn a_commit_found_staged_by_a_finish_only_hold_is_undone_unsent() {
             );
             passes(&admin, MINUTE_MS);
         }
+        let _ = relay.taken();
         let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
     }
 }
