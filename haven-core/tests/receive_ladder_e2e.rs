@@ -3,408 +3,207 @@
 //!
 //! Confirming a peer's eviction ends in the engine's replay, which can apply the
 //! NEXT leaver's proposal and schedule the next eviction. Every eviction is made
-//! by the fanout driver under a durable record, and the drive asks to be run
-//! again when the engine's next deadline falls due
-//! ([`ResumeOutcome::retry_after_ms`]), so a cascade is finished by the drive's
-//! own schedule — no later event has to arrive to notice it. What bounds a
-//! drive is its wake's budget: a record it cannot see through is not begun,
-//! and stays stored, staged and unattempted for the next drive. Nothing is ever
-//! rolled back to tidy up.
+//! by MDK's runtime under a durable record: the drive says when a relay that
+//! did not answer is due again, and the next eviction is made at the next
+//! drive after it falls due, so a cascade is finished by the foreground's
+//! drives alone — no later event has to arrive to notice it. What bounds a drive is its wake's budget: a circle it
+//! cannot see through is not begun, and its record stays stored, staged and
+//! unattempted for the next drive. Nothing is ever rolled back to tidy up.
 //!
 //! # How a cascade is staged here
 //!
 //! A `SelfRemove` proposal is valid only in its source epoch, so leavers cannot
 //! all propose up front: each one has to propose at the epoch the PREVIOUS
-//! eviction produced. The cascading transport below is what makes that
-//! deterministic — it is a relay, so delivering the commit it was sent to the
-//! remaining devices and letting the next leaver propose off the back of it is
-//! exactly what a relay does.
+//! eviction produced. The circle's relay takes each eviction and withholds its
+//! word the first time, so the eviction is pending while the remaining devices
+//! apply it and the next leaver proposes off the back of it; that proposal
+//! waits, unread, behind the pending eviction, and nothing is delivered after
+//! it.
 
-use std::collections::VecDeque;
+mod helpers;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
-use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{EpochState, GroupId, TransportMessage};
-use haven_core::nostr::mls::SessionManager;
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::{
-    DriveMode, FanoutClock, FanoutSend, FanoutTargetOutcome, Publishing, ResumeOutcome, Taken,
-    UnrecordedPublisher, ROW_BUDGET_MS,
-};
+use cgka_traits::maintenance::WallClock;
+use cgka_traits::OutboundFanout;
+use haven_core::nostr::mls::types::{EpochState, GroupId};
+use haven_core::relay::fanout::{FanoutClock, RESUME_BUDGET_MS, ROW_BUDGET_MS};
 use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveDriver, LiveSyncEvent};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::prelude::{Event, Keys};
-use tempfile::TempDir;
-
-mod helpers;
-use helpers::drive::{ManualClock, Recorder};
-
-const GROUP_RELAY: &str = "wss://group.example.com";
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use helpers::drive::{
+    epoch, is_at, leave_of, make_a_departure_due, ngid, records_of, roster, sealed_by, staged,
+    stored_fix, takes_in, MemberClocks, HOUR_MS, MINUTE_MS,
+};
+use helpers::stranded::parks;
+use helpers::{found_circle, setup_circle, CircleMember};
+use nostr::prelude::{Event, EventId};
 
 // ============================================================================
 // Fixture
 // ============================================================================
 
-struct Device {
-    manager: CircleManager,
-    keys: Keys,
-}
+/// A member's wall clock as the live plane's drive reads it.
+struct Wall(Arc<MemberClocks>);
 
-impl Device {
-    fn hex(&self) -> String {
-        self.keys.public_key().to_hex()
+impl FanoutClock for Wall {
+    fn now_ms(&self) -> u64 {
+        WallClock::now_ms(&*self.0)
     }
 }
 
-/// Alice (admin) plus `peers` co-members, each with their own real `SQLCipher`
-/// MLS store, built through the PUBLIC circle API.
-struct Cascade {
-    alice: Arc<CircleManager>,
-    alice_keys: Keys,
-    alice_dir: TempDir,
-    peers: Vec<Arc<Device>>,
-    mls_group_id: GroupId,
-    nostr_group_id: [u8; 32],
-    _dirs: Vec<TempDir>,
-}
-
-async fn mint_device() -> (CircleManager, Keys, MemberKeyPackage, TempDir) {
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let manager = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-    let key_package_event = build_kp_maintenance_events(
-        manager.session(),
-        &keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
+/// A live plane over `member` whose drive runs on its clocks.
+fn plane(member: &CircleMember, bus: EventBus) -> EngineProcessor {
+    EngineProcessor::with_driver(
+        Arc::clone(&member.circle),
+        bus,
+        LiveDriver {
+            clock: Arc::new(Wall(Arc::clone(&member.clocks))),
+        },
     )
-    .await
-    .expect("key package")
-    .event;
-    let member = MemberKeyPackage {
-        key_package_event,
-        inbox_relays: vec!["wss://member-inbox.example.com".to_string()],
-        nip65_relays: vec![],
-        nip65_write_relays: vec![],
-    };
-    (manager, keys, member, dir)
 }
 
-async fn build_cascade(name: &str, peer_count: usize) -> Cascade {
-    let relays = vec![GROUP_RELAY.to_string()];
-    let mut peers = Vec::new();
-    let mut key_packages = Vec::new();
-    let mut dirs = Vec::new();
-    for _ in 0..peer_count {
-        let (manager, keys, member, dir) = mint_device().await;
-        peers.push(Arc::new(Device { manager, keys }));
-        key_packages.push(member);
-        dirs.push(dir);
+/// A circle's relay, and the changes it was handed, in order, each as often
+/// as it was handed it. A location it takes.
+struct Judge {
+    relay: ScriptedRelay,
+    handed: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Judge {
+    fn new() -> Self {
+        let judge = Self {
+            relay: ScriptedRelay::start(),
+            handed: Arc::default(),
+        };
+        judge.decides(|_| Verdict::Keep);
+        judge
     }
 
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let config = CircleConfig::new(name).with_relays(relays.clone());
-    let result = alice
-        .create_circle(&alice_keys, key_packages, &config)
-        .await
-        .expect("create circle");
-    for peer in &peers {
-        let welcome = result
-            .welcome_events
-            .iter()
-            .find(|w| w.recipient_pubkey == peer.hex())
-            .expect("a welcome for each member");
-        peer.manager
-            .process_gift_wrapped_invitation(&peer.keys, &welcome.event)
-            .await
-            .expect("peer holds the welcome");
-        peer.manager
-            .accept_invitation(&welcome.event.id)
-            .await
-            .expect("peer accepts");
+    /// Answers every change with `verdict`, told whether it was handed that
+    /// event before.
+    fn decides(&self, verdict: impl Fn(bool) -> Verdict + Send + Sync + 'static) {
+        let handed = Arc::clone(&self.handed);
+        self.relay.on_publish(move |event| {
+            // Only a location expires.
+            if event.tags.expiration().is_some() {
+                return Verdict::Keep;
+            }
+            let mut handed = handed.lock().expect("the record");
+            let again = handed.iter().any(|before| before.id == event.id);
+            handed.push(event.clone());
+            drop(handed);
+            verdict(again)
+        });
     }
 
-    Cascade {
-        alice,
-        alice_keys,
-        alice_dir,
-        peers,
-        mls_group_id: result.circle.mls_group_id.clone(),
-        nostr_group_id: result.circle.nostr_group_id,
-        _dirs: dirs,
+    fn handed(&self) -> Vec<Event> {
+        self.handed.lock().expect("the record").clone()
+    }
+
+    fn ids(&self) -> Vec<EventId> {
+        self.handed().iter().map(|event| event.id).collect()
+    }
+
+    /// Forgets what it was handed so far.
+    fn forget(&self) {
+        self.handed.lock().expect("the record").clear();
     }
 }
 
-impl Cascade {
-    /// Everyone still expected to be holding the circle.
-    fn everyone(&self) -> Vec<Arc<Device>> {
-        self.peers.clone()
-    }
-
-    async fn roster(&self) -> Vec<String> {
-        self.alice
-            .get_members(&self.mls_group_id)
-            .await
-            .expect("roster")
-            .into_iter()
-            .map(|m| m.pubkey)
-            .collect()
-    }
-
-    /// `leaver` proposes, and everyone who needs the proposal to validate the
-    /// commit that will cover it receives one.
-    async fn propose_leave(&self, leaver: &Device) -> Event {
-        let proposal = leaver
-            .manager
-            .propose_leave(&self.mls_group_id)
-            .await
-            .expect("the leaver proposes")
-            .expect("a first leave in this epoch proposes");
-        deliver(&self.alice, &self.peers, leaver, &proposal).await;
-        proposal
-    }
-}
-
-/// Hands `event` to Alice and to every co-member except its author.
-async fn deliver(alice: &CircleManager, peers: &[Arc<Device>], author: &Device, event: &Event) {
-    let _ = alice.session().process_event(event).await;
-    for peer in peers {
-        if peer.hex() == author.hex() {
-            continue;
-        }
-        let _ = peer.manager.session().process_event(event).await;
-    }
-}
-
-/// Whether `circle`'s engine holds a commit of its own staged for `group`.
-async fn holds_a_staged_commit(circle: &CircleManager, group: &GroupId) -> bool {
+/// Whether `member`'s engine holds a commit of its own staged for `group`.
+async fn holds_a_staged_commit(member: &CircleMember, group: &GroupId) -> bool {
     matches!(
-        circle.session().epoch_state(group).await,
+        member
+            .host()
+            .reading()
+            .await
+            .expect("the session reads")
+            .epoch_state(group),
         Some(EpochState::PendingPublish(_))
     )
 }
 
-/// How many fanout records `circle` stores for `group`.
-async fn records(circle: &CircleManager, group: &GroupId) -> usize {
-    circle
-        .session()
-        .fanout_ids_for_test(group)
-        .await
-        .expect("the records are read")
-        .len()
+/// The app comes to the front on `member`'s device: one full drive. How long
+/// until it asks to be run again.
+async fn drives(member: &CircleMember) -> Option<u64> {
+    let drive = member.circle.drive_foreground(0).await.expect("a hold");
+    assert!(!drive.resumed.errored, "the drive was refused");
+    drive.resumed.retry_after_ms
 }
 
-/// `proposal` taken in by `circle`'s foreground poll over a transport that
-/// takes no relay, and its circle's driving advance served at each deadline
-/// the engine announces until the eviction it brings is staged and recorded —
-/// never sent.
-async fn record_the_eviction(circle: &CircleManager, group: &GroupId, proposal: &Event) {
-    let _ = circle.ingest_staging_for_test(proposal).await;
-    // Caught up, as the poll's end of a page makes it: only then is an
-    // eviction left due staged.
-    circle.session().mark_caught_up_for_test(group);
-    for _ in 0..12 {
-        if holds_a_staged_commit(circle, group).await {
-            assert_eq!(records(circle, group).await, 1, "premise: one record");
-            return;
-        }
-        let session = circle.session();
-        let announced = match session.eviction_due_after_for_test(group).await {
-            Some(wait) => Some(wait),
-            None => session.receive_retick_after(group).await,
-        };
-        tokio::time::sleep(announced.unwrap_or_default() + Duration::from_millis(5)).await;
-        let _ = session.advance_for_drive(group, ManualClock::ORIGIN).await;
-    }
-    panic!("the eviction of the member who left was never staged");
-}
-
-/// A relay that also behaves like one: it delivers each commit it is sent to
-/// the remaining devices, and lets the next scheduled leaver propose off the
-/// back of it. Every send is acknowledged.
-struct Cascading {
-    inner: ScriptedFanout,
-    alice: Arc<CircleManager>,
-    group: GroupId,
-    peers: Vec<Arc<Device>>,
-    queue: Mutex<VecDeque<Arc<Device>>>,
-    sent: Mutex<Vec<nostr::prelude::EventId>>,
-}
-
-#[async_trait::async_trait]
-impl FanoutSend for Cascading {
-    async fn take(&self, target: &str) -> Option<Taken> {
-        self.inner.take(target).await
-    }
-
-    async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: Taken,
-    ) -> FanoutTargetOutcome {
-        let event = SessionManager::transport_message_to_event(message).expect("a commit event");
-        self.sent.lock().unwrap().push(event.id);
-        for peer in &self.peers {
-            let _ = peer
-                .manager
-                .session()
-                .process_event_settled_for_test(&event)
-                .await;
-        }
-        let next = self.queue.lock().unwrap().pop_front();
-        if let Some(leaver) = next {
-            if let Ok(Some(proposal)) = leaver.manager.propose_leave(&self.group).await {
-                deliver(&self.alice, &self.peers, &leaver, &proposal).await;
-            }
-        }
-        self.inner.publish(target, message, taken).await
-    }
-
-    async fn publish_location(
-        &self,
-        event: &Event,
-        targets: &[String],
-    ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
-        self.inner.publish_location(event, targets).await
-    }
-}
-
-/// A transport whose every send takes `by_ms` of the driver's clock: how a
-/// test spends a wake's budget one row at a time.
-struct Spending {
-    inner: ScriptedFanout,
-    clock: Arc<ManualClock>,
-    by_ms: u64,
-}
-
-#[async_trait::async_trait]
-impl FanoutSend for Spending {
-    async fn take(&self, target: &str) -> Option<Taken> {
-        self.inner.take(target).await
-    }
-
-    async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: Taken,
-    ) -> FanoutTargetOutcome {
-        let outcome = self.inner.publish(target, message, taken).await;
-        self.clock
-            .set(self.clock.now_ms() - ManualClock::ORIGIN + self.by_ms);
-        outcome
-    }
-
-    async fn publish_location(
-        &self,
-        event: &Event,
-        targets: &[String],
-    ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
-        self.inner.publish_location(event, targets).await
-    }
-}
-
-/// Drives `alice`'s stored records over `fanout` until the drive asks for
-/// nothing more, waiting out each deadline the drive itself names — the
-/// engine's own, which nothing can set (`docs/MDK_UPSTREAM_TRACKER.md`
-/// T-CONVERGENCE-CLOCK).
-async fn drive_until_settled<T: FanoutSend>(alice: &CircleManager, fanout: &T) {
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
+/// Drives `member` until the drive asks for nothing more, passing each wait
+/// the drive itself names.
+async fn drive_until_settled(member: &CircleMember) {
     for _ in 0..24 {
-        let ResumeOutcome { retry_after_ms, .. } = Publishing {
-            fanout,
-            publisher: &outbox,
-            clock: clock.as_ref(),
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-        .resume(alice)
-        .await;
-        let Some(after) = retry_after_ms else {
+        let Some(after) = drives(member).await else {
             return;
         };
-        tokio::time::sleep(Duration::from_millis(after) + Duration::from_millis(5)).await;
+        member
+            .clocks
+            .advance(Duration::from_millis(after.saturating_add(5)));
     }
     panic!("the drive never stopped asking to be run again");
 }
 
-/// One circle of Alice + one peer, the peer's eviction staged and recorded on
-/// Alice's side and never sent.
-struct RecordedCircle {
-    mls_group_id: GroupId,
-    peer: Arc<Device>,
-    _dir: TempDir,
+/// One circle of Alice and one peer, who has left it.
+struct Departed {
+    group: GroupId,
+    peer: CircleMember,
 }
 
-/// Builds `count` such circles inside ONE `CircleManager`. Two members each,
-/// so the cost is linear in circles.
-async fn record_evictions_in(
-    alice: &Arc<CircleManager>,
-    alice_keys: &Keys,
-    count: usize,
-) -> Vec<RecordedCircle> {
-    let relays = vec![GROUP_RELAY.to_string()];
-    let mut recorded = Vec::with_capacity(count);
-    for index in 0..count {
-        let (manager, keys, member, dir) = mint_device().await;
-        let result = alice
-            .create_circle(
-                alice_keys,
-                vec![member],
-                &CircleConfig::new(format!("Drive Circle {index}")).with_relays(relays.clone()),
-            )
-            .await
-            .expect("create circle");
-        let welcome = &result.welcome_events[0];
-        manager
-            .process_gift_wrapped_invitation(&keys, &welcome.event)
-            .await
-            .expect("peer holds the welcome");
-        manager
-            .accept_invitation(&welcome.event.id)
-            .await
-            .expect("peer accepts");
-        let peer = Arc::new(Device { manager, keys });
-        let group = result.circle.mls_group_id.clone();
-        let proposal = peer
-            .manager
+/// `count` circles of Alice's on `relay`, each one's only peer gone, and the
+/// eviction each owes staged, recorded, sent once to a relay that withheld its
+/// word, and due to be sent again. `relay` takes every change from here on.
+async fn recorded_evictions(alice: &CircleMember, relay: &Judge, count: usize) -> Vec<Departed> {
+    let mut departed = Vec::with_capacity(count);
+    for _ in 0..count {
+        let peer = CircleMember::new();
+        let group = found_circle(alice, &[&peer], &[relay.relay.url()]).await;
+        let leave = peer
+            .circle
             .propose_leave(&group)
             .await
-            .expect("the peer proposes leave")
+            .expect("the peer proposes its leave")
             .expect("a first leave in this epoch proposes");
-        record_the_eviction(alice, &group, &proposal).await;
-        recorded.push(RecordedCircle {
-            mls_group_id: group,
-            peer,
-            _dir: dir,
-        });
+        make_a_departure_due(alice, &group, &leave).await;
+        departed.push(Departed { group, peer });
     }
-    recorded
+    relay.decides(|_| Verdict::HangUp);
+    let _ = drives(alice).await;
+    assert!(
+        relay.ids().len() == count && standing(alice, &departed).await.len() == count,
+        "premise: each eviction is staged, recorded and sent once"
+    );
+    relay.forget();
+    relay.decides(|_| Verdict::Keep);
+    alice.clocks.advance(Duration::from_millis(HOUR_MS));
+    departed
 }
 
-/// A live plane over `alice` whose drive sends through `fanout` on `clock`.
-fn plane(
-    alice: &Arc<CircleManager>,
-    fanout: Arc<dyn FanoutSend>,
-    clock: &Arc<ManualClock>,
-    bus: EventBus,
-) -> EngineProcessor {
-    EngineProcessor::with_driver(
-        Arc::clone(alice),
-        bus,
-        LiveDriver {
-            fanout,
-            publisher: Arc::new(Recorder::acking(true)) as Arc<dyn UnrecordedPublisher>,
-            clock: Arc::clone(clock) as Arc<dyn FanoutClock>,
-        },
-    )
+/// The records of the circles whose eviction is staged and recorded, neither
+/// applied nor undone.
+async fn standing(alice: &CircleMember, circles: &[Departed]) -> Vec<OutboundFanout> {
+    let mut standing = Vec::new();
+    for circle in circles {
+        if holds_a_staged_commit(alice, &circle.group).await {
+            let mut records = records_of(alice, &circle.group).await;
+            assert!(records.len() == 1, "a staged eviction has one record");
+            standing.append(&mut records);
+        }
+    }
+    standing
+}
+
+/// Every one of `circles`' evictions is applied.
+async fn assert_all_evicted(alice: &CircleMember, circles: &[Departed]) {
+    for circle in circles {
+        assert!(
+            !holds_a_staged_commit(alice, &circle.group).await
+                && !roster(alice, &circle.group).contains(&circle.peer.pubkey_hex()),
+            "an eviction a relay acknowledged was not applied",
+        );
+    }
 }
 
 // ============================================================================
@@ -412,61 +211,92 @@ fn plane(
 // ============================================================================
 
 /// Three leavers, one after the other. Each eviction's CONFIRM is what applies
-/// the next leaver's proposal and schedules the next eviction, so a drive that
-/// made one generation and stopped asking would leave two leavers in the
-/// circle until some later event happened to arrive.
+/// the next leaver's proposal and schedules the next eviction, so a foreground
+/// whose drives made only what was due when the cascade began would leave two
+/// leavers in the circle until some later event happened to arrive.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_drive_finishes_the_leave_cascade_it_started_on_its_own_schedule() {
-    let fx = build_cascade("Drive Cascade Circle", 3).await;
-    let bob = Arc::clone(&fx.peers[0]);
-    let cascading = Cascading {
-        inner: ScriptedFanout::default(),
-        alice: Arc::clone(&fx.alice),
-        group: fx.mls_group_id.clone(),
-        peers: fx.everyone(),
-        queue: Mutex::new(vec![Arc::clone(&fx.peers[1]), Arc::clone(&fx.peers[2])].into()),
-        sent: Mutex::new(Vec::new()),
-    };
-    cascading.inner.answer(GROUP_RELAY, [Answer::Accepted]);
+async fn a_foregrounds_drives_finish_the_leave_cascade_they_started_with_no_event_arriving() {
+    let relay = Judge::new();
+    let fx = setup_circle(4, &[relay.relay.url()]).await;
+    let (group, alice) = (fx.group.clone(), fx.admin());
+    let peers = &fx.members[1..];
+    relay.decides(|again| {
+        if again {
+            Verdict::Keep
+        } else {
+            Verdict::HangUp
+        }
+    });
+    let mut leave = leave_of(&fx, 1).await;
+    relay.forget();
+    make_a_departure_due(alice, &group, &leave).await;
+    let processor = plane(alice, EventBus::new());
+    processor.for_test().set_background_burst(false);
+    processor.for_test().drive_due().await;
 
-    let proposal = fx.propose_leave(&bob).await;
-    record_the_eviction(&fx.alice, &fx.mls_group_id, &proposal).await;
-    drive_until_settled(fx.alice.as_ref(), &cascading).await;
+    for generation in 0..peers.len() {
+        let sent = relay.handed();
+        assert!(
+            sent.len() == 2 * generation + 1 && staged(alice, &group).await.is_some(),
+            "every generation the cascade produced must be sent by the foreground's drives"
+        );
+        let remaining = &peers[generation + 1..];
+        for peer in remaining {
+            let before = epoch(peer, &group);
+            takes_in(peer, &group, &[leave.clone(), sent[2 * generation].clone()]).await;
+            assert!(
+                epoch(peer, &group) == before + 1,
+                "premise: the peers who remain applied it"
+            );
+        }
+        if let Some(leaver) = remaining.first() {
+            leave = leaver
+                .circle
+                .propose_leave(&group)
+                .await
+                .expect("the next leaver proposes")
+                .expect("a first leave in this epoch proposes");
+            assert!(
+                parks(alice, &leave).await,
+                "premise: the next proposal waits behind the pending eviction"
+            );
+        }
+        // Nothing arrives from here on. The pending eviction is sent again
+        // when the drive itself said; the next one, which that confirm
+        // brings, is made at a wake the foreground has anyway.
+        let next = 2 * (generation + 1) + usize::from(!remaining.is_empty());
+        for _ in 0..4 {
+            if relay.handed().len() == next {
+                break;
+            }
+            let wait = processor.drive_retry_after_ms().unwrap_or(MINUTE_MS);
+            alice
+                .clocks
+                .advance(Duration::from_millis(wait.saturating_add(5)));
+            processor.for_test().drive_due().await;
+        }
+    }
 
-    assert_eq!(
-        cascading.sent.lock().unwrap().len(),
-        3,
-        "every generation the cascade produced must be sent by the drive's own schedule"
+    let sent = relay.ids();
+    assert!(
+        sent.len() == 2 * peers.len() && sent.chunks(2).all(|pair| pair[0] == pair[1]),
+        "an eviction was made again instead of being sent again"
     );
-    assert_eq!(
-        fx.roster().await,
-        vec![fx.alice_keys.public_key().to_hex()],
+    assert!(
+        roster(alice, &group) == [alice.pubkey_hex()],
         "and applied: all three leavers are out, which only an applied commit does"
     );
     assert!(
-        !holds_a_staged_commit(&fx.alice, &fx.mls_group_id).await,
+        !holds_a_staged_commit(alice, &group).await,
         "no commit is left staged"
     );
 
     // A kill after the cascade: the same store opened again holds nothing a
     // next foreground would have to drive or report.
-    let Cascade {
-        alice,
-        alice_keys,
-        alice_dir,
-        mls_group_id,
-        ..
-    } = fx;
-    drop(cascading);
-    drop(alice);
-    let reborn = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).expect("reopen");
+    drop(processor);
+    let alice = fx.members.into_iter().next().expect("the admin").reopen();
     assert!(
-        !holds_a_staged_commit(&reborn, &mls_group_id).await
-            && reborn
-                .session()
-                .fanout_ids_for_test(&mls_group_id)
-                .await
-                .is_ok_and(|ids| ids.is_empty()),
+        !holds_a_staged_commit(&alice, &group).await && records_of(&alice, &group).await.is_empty(),
         "a drive that finished its cascade left a record or a staged commit behind"
     );
 }
@@ -481,108 +311,87 @@ async fn the_drive_finishes_the_leave_cascade_it_started_on_its_own_schedule() {
 /// that peer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_location_replayed_by_a_drives_confirm_reaches_the_plane() {
-    let fx = build_cascade("Drive Replay Circle", 2).await;
-    let bob = Arc::clone(&fx.peers[0]);
-    let carol = Arc::clone(&fx.peers[1]);
+    const CAROLS: f64 = 45.46;
+    let relay = Judge::new();
+    let fx = setup_circle(3, &[relay.relay.url()]).await;
+    let (group, alice, carol) = (&fx.group, fx.admin(), &fx.members[2]);
     // Minted BEFORE the leave reaches her: a device holding a peer's pending
     // `SelfRemove` is send-gated, which is not this test's subject.
-    let (carol_fix, _, _) = carol
-        .manager
-        .seal_location_for_test(&fx.mls_group_id, &LocationMessage::new(45.46, 9.19))
-        .await
-        .expect("carol encrypts");
-    let proposal = fx.propose_leave(&bob).await;
-    record_the_eviction(&fx.alice, &fx.mls_group_id, &proposal).await;
-
-    let transport = Arc::new(ScriptedFanout::default());
-    transport.answer(GROUP_RELAY, [Answer::Accepted]);
-    let clock = ManualClock::at(0);
+    let carol_fix = sealed_by(carol, group, CAROLS).await;
+    let leave = leave_of(&fx, 1).await;
+    make_a_departure_due(alice, group, &leave).await;
+    relay.decides(|_| Verdict::HangUp);
+    relay.forget();
     let bus = EventBus::new();
     let mut rx = bus.subscribe();
-    let processor = plane(
-        &fx.alice,
-        Arc::clone(&transport) as Arc<dyn FanoutSend>,
-        &clock,
-        bus,
-    );
+    let processor = plane(alice, bus);
     processor.for_test().set_background_burst(false);
-    // Carol's fix arrives while Alice's eviction is staged: held unread.
+    processor.for_test().drive_due().await;
+    assert!(
+        holds_a_staged_commit(alice, group).await,
+        "premise: Alice's eviction is staged"
+    );
+    let mut routed = || {
+        let mut seen = false;
+        while let Ok(event) = rx.try_recv() {
+            if let LiveSyncEvent::Location {
+                sender_pubkey,
+                content,
+                ..
+            } = event
+            {
+                seen |= sender_pubkey == carol.pubkey_hex() && is_at(&content, CAROLS);
+            }
+        }
+        seen
+    };
+
     let _ = processor
-        .process_group_event(&carol_fix, &fx.nostr_group_id)
+        .process_group_event(&carol_fix, &ngid(alice, group))
         .await;
+    assert!(
+        !routed() && !stored_fix(alice, group, carol, CAROLS),
+        "premise: her fix is held unread behind the eviction"
+    );
+    relay.decides(|_| Verdict::Keep);
+    alice.clocks.advance(Duration::from_millis(HOUR_MS));
     processor.for_test().drive_due().await;
 
-    let mut routed = false;
-    while let Ok(event) = rx.try_recv() {
-        if let LiveSyncEvent::Location { sender_pubkey, .. } = event {
-            routed |= sender_pubkey == carol.hex();
-        }
-    }
+    let sent = relay.ids();
     assert!(
-        transport.calls().len() == 1 && routed,
+        sent.len() == 2 && sent[0] == sent[1] && routed(),
         "the plane was not handed the fix the drive's confirm replayed"
     );
-    let rows = fx
-        .alice
-        .snapshot_last_known_for_circle(&fx.nostr_group_id, haven_core::util::unix_now_secs())
-        .expect("snapshot");
     assert!(
-        rows.iter().any(|r| r.sender_pubkey == carol.hex()),
+        stored_fix(alice, group, carol, CAROLS),
         "and the core has persisted it, which is why no plane re-persists"
     );
 }
 
 // ============================================================================
-// route_results: every location is keyed off its OWN circle
+// Every location is keyed off its OWN circle
 // ============================================================================
 
 /// A location reaches the bus under the circle its own event belongs to, never
-/// under the subscription that happened to carry it. At MDK v0.10.4 an engine
-/// batch no longer spans two circles (nothing emits a message before its durable
-/// write, so no failed call strands one for the next to collect), so the cross
-/// shape is driven the one way it still reaches the plane: another circle's
-/// event delivered on this circle's subscription.
+/// under the subscription that happened to carry it: here another circle's
+/// event, delivered on this circle's subscription.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_location_reaches_the_bus_under_its_own_circle() {
-    let fx = build_cascade("Router Home Circle", 1).await;
-
-    // A second circle in Alice's OWN store.
-    let (dave_manager, dave_keys, dave_member, _dave_dir) = mint_device().await;
-    let relays = vec![GROUP_RELAY.to_string()];
-    let sibling = fx
-        .alice
-        .create_circle(
-            &fx.alice_keys,
-            vec![dave_member],
-            &CircleConfig::new("Router Sibling Circle").with_relays(relays.clone()),
-        )
-        .await
-        .expect("create the sibling circle");
-    let sibling_ngid = sibling.circle.nostr_group_id;
-    let welcome = &sibling.welcome_events[0];
-    dave_manager
-        .process_gift_wrapped_invitation(&dave_keys, &welcome.event)
-        .await
-        .expect("dave holds the welcome");
-    dave_manager
-        .accept_invitation(&welcome.event.id)
-        .await
-        .expect("dave accepts");
-    let dave_fix = dave_manager
-        .seal_location_for_test(
-            &sibling.circle.mls_group_id,
-            &LocationMessage::new(-22.9, -43.17),
-        )
-        .await
-        .expect("dave encrypts")
-        .0;
+    let relay = ScriptedRelay::start();
+    let (alice, bob, dave) = (
+        CircleMember::new(),
+        CircleMember::new(),
+        CircleMember::new(),
+    );
+    let home = found_circle(&alice, &[&bob], &[relay.url()]).await;
+    let sibling = found_circle(&alice, &[&dave], &[relay.url()]).await;
+    let dave_fix = sealed_by(&dave, &sibling, -22.9).await;
 
     let bus = EventBus::new();
     let mut rx = bus.subscribe();
-    let processor = EngineProcessor::new(Arc::clone(&fx.alice), bus);
     // Delivered on the HOME circle's subscription.
-    let _ = processor
-        .process_group_event(&dave_fix, &fx.nostr_group_id)
+    let _ = EngineProcessor::new(Arc::clone(&alice.circle), bus)
+        .process_group_event(&dave_fix, &ngid(&alice, &home))
         .await;
 
     let mut routed = Vec::new();
@@ -597,14 +406,14 @@ async fn a_location_reaches_the_bus_under_its_own_circle() {
         }
     }
     assert!(
-        routed.contains(&(sibling_ngid.to_vec(), dave_keys.public_key().to_hex())),
+        routed.contains(&(ngid(&alice, &sibling).to_vec(), dave.pubkey_hex())),
         "a location must reach the bus under ITS OWN circle — the subscription \
          that carried it belongs to a circle that peer is not even in"
     );
     assert!(
         !routed
             .iter()
-            .any(|(ngid, _)| ngid.as_slice() == fx.nostr_group_id.as_slice()),
+            .any(|(circle, _)| circle.as_slice() == ngid(&alice, &home).as_slice()),
         "and never under the circle whose subscription carried it"
     );
 }
@@ -613,101 +422,72 @@ async fn a_location_reaches_the_bus_under_its_own_circle() {
 // What bounds a drive
 // ============================================================================
 
-/// A drive begins no record it could not see through inside its wake: one
-/// whose budget runs out after the first row sends that row alone. The
+/// A drive begins no circle it could not see through inside its wake: one
+/// whose budget runs out after the first record sends that one alone. The
 /// records it did not reach are stored, staged and unattempted — nothing is
 /// rolled back, nothing dropped — and the next drive sends each exactly once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drive_stops_at_its_budget_and_every_record_it_did_not_reach_stands() {
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let recorded = record_evictions_in(&alice, &alice_keys, 3).await;
+    let (alice, relay) = (CircleMember::new(), Judge::new());
+    let recorded = recorded_evictions(&alice, &relay, 3).await;
+    let before = standing(&alice, &recorded).await;
+    let processor = plane(&alice, EventBus::new());
+    processor.for_test().set_background_burst(false);
 
-    let clock = ManualClock::at(0);
-    let spending = Spending {
-        inner: ScriptedFanout::default(),
-        clock: Arc::clone(&clock),
-        by_ms: ROW_BUDGET_MS,
-    };
-    spending.inner.answer(GROUP_RELAY, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let _ = Publishing {
-        fanout: &spending,
-        publisher: &outbox,
-        clock: clock.as_ref(),
-        deadline_ms: Some(clock.now_ms() + ROW_BUDGET_MS + 1),
-        mode: &DriveMode::Full,
-    }
-    .resume(&alice)
-    .await;
-    let first = spending.inner.calls();
+    // Each send uses the whole of a drive's budget up.
+    let clocks = Arc::clone(&alice.clocks);
+    relay.decides(move |_| {
+        clocks.advance(Duration::from_millis(RESUME_BUDGET_MS));
+        Verdict::Keep
+    });
+    processor.for_test().drive_due().await;
+    let first = relay.ids();
     assert_eq!(
         first.len(),
         1,
-        "a drive began a row its wake could not see through"
+        "a drive began a circle its wake could not see through"
     );
-    let mut standing = 0;
-    for circle in &recorded {
-        assert!(
-            !alice
-                .session()
-                .member_pubkeys(&circle.mls_group_id)
-                .await
-                .expect("the roster reads")
-                .contains(&circle.peer.hex()),
-            "an eviction was rolled back",
-        );
-        if holds_a_staged_commit(&alice, &circle.mls_group_id).await
-            && records(&alice, &circle.mls_group_id).await == 1
-        {
-            standing += 1;
-        }
-    }
-    assert_eq!(
-        standing,
-        recorded.len() - 1,
-        "a record the drive did not reach was rolled back, dropped or ended",
+    let after = standing(&alice, &recorded).await;
+    assert!(
+        after.len() == recorded.len() - 1 && after.iter().all(|record| before.contains(record)),
+        "a record the drive did not reach was rolled back, dropped, ended or attempted",
     );
 
-    drive_until_settled(alice.as_ref(), &spending.inner).await;
-    let rest = spending.inner.calls();
+    relay.forget();
+    relay.decides(|_| Verdict::Keep);
+    processor.for_test().drive_due().await;
+    let rest = relay.ids();
     assert!(
-        rest.len() == recorded.len() - 1
-            && rest.iter().all(|call| call.event_id != first[0].event_id),
+        rest.len() == recorded.len() - 1 && rest[0] != rest[1] && !rest.contains(&first[0]),
         "the next drive did not send each record it had not reached exactly once",
     );
-    for circle in &recorded {
-        assert!(
-            !holds_a_staged_commit(&alice, &circle.mls_group_id).await,
-            "an eviction a relay acknowledged was not applied by the next drive",
-        );
-    }
+    assert_all_evicted(&alice, &recorded).await;
 }
 
 /// A record driven again once its relay acknowledged it is not sent again:
 /// one record, one send, and the second drive changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_driven_again_after_its_ack_is_sent_once() {
-    let fx = build_cascade("Drive Duplicate Circle", 2).await;
-    let bob = Arc::clone(&fx.peers[0]);
-    let proposal = fx.propose_leave(&bob).await;
-    record_the_eviction(&fx.alice, &fx.mls_group_id, &proposal).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(GROUP_RELAY, [Answer::Accepted]);
+    let relay = Judge::new();
+    let fx = setup_circle(3, &[relay.relay.url()]).await;
+    let (group, alice) = (&fx.group, fx.admin());
+    let leave = leave_of(&fx, 1).await;
+    make_a_departure_due(alice, group, &leave).await;
+    relay.forget();
 
-    drive_until_settled(fx.alice.as_ref(), &transport).await;
-    let epoch = fx.alice.group_epoch(&fx.mls_group_id).await.expect("epoch");
-    drive_until_settled(fx.alice.as_ref(), &transport).await;
+    drive_until_settled(alice).await;
+    let settled = epoch(alice, group);
+    alice.clocks.advance(Duration::from_millis(HOUR_MS));
+    drive_until_settled(alice).await;
 
     assert_eq!(
-        transport.calls().len(),
+        relay.ids().len(),
         1,
         "one record, one send — a drive after the ack sent it again"
     );
     assert!(
-        !fx.roster().await.contains(&bob.hex())
-            && fx.alice.group_epoch(&fx.mls_group_id).await.expect("epoch") == epoch,
+        !roster(alice, group).contains(&fx.members[1].pubkey_hex())
+            && epoch(alice, group) == settled,
         "the one resolution was not applied once and left as it was"
     );
 }
@@ -717,47 +497,30 @@ async fn a_record_driven_again_after_its_ack_is_sent_once() {
 /// stays as it was. The foreground that follows sends each, exactly once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_teardown_stops_the_drive_without_losing_a_record() {
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let recorded = record_evictions_in(&alice, &alice_keys, 2).await;
-    let transport = Arc::new(ScriptedFanout::default());
-    transport.answer(GROUP_RELAY, [Answer::Accepted]);
-    let clock = ManualClock::at(0);
-    let processor = plane(
-        &alice,
-        Arc::clone(&transport) as Arc<dyn FanoutSend>,
-        &clock,
-        EventBus::new(),
-    );
+    let (alice, relay) = (CircleMember::new(), Judge::new());
+    let recorded = recorded_evictions(&alice, &relay, 2).await;
+    let before = standing(&alice, &recorded).await;
+    let processor = plane(&alice, EventBus::new());
 
     processor.for_test().leave_foreground();
     processor.for_test().drive_due().await;
     assert!(
-        transport.calls().is_empty(),
+        relay.ids().is_empty(),
         "a drive ran after the session left the foreground"
     );
-    for circle in &recorded {
-        assert!(
-            holds_a_staged_commit(&alice, &circle.mls_group_id).await
-                && records(&alice, &circle.mls_group_id).await == 1,
-            "a teardown rolled back or ended a record",
-        );
-    }
+    assert!(
+        standing(&alice, &recorded).await == before,
+        "a teardown rolled back, ended or touched a record",
+    );
 
     processor.for_test().set_background_burst(false);
     processor.for_test().drive_due().await;
-    assert_eq!(
-        transport.calls().len(),
-        recorded.len(),
+    let sent = relay.ids();
+    assert!(
+        sent.len() == recorded.len() && sent[0] != sent[1],
         "the foreground did not send each record once"
     );
-    for circle in &recorded {
-        assert!(
-            !holds_a_staged_commit(&alice, &circle.mls_group_id).await,
-            "an acknowledged eviction was not applied",
-        );
-    }
+    assert_all_evicted(&alice, &recorded).await;
 }
 
 /// A background burst's drive is bounded by the burst's measured end: it
@@ -765,61 +528,40 @@ async fn a_teardown_stops_the_drive_without_losing_a_record() {
 /// it did not reach is stored and staged, and the next burst sends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bursts_drive_stops_at_its_budget_with_every_record_still_standing() {
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let recorded = record_evictions_in(&alice, &alice_keys, 2).await;
-    let clock = ManualClock::at(0);
-    let spending = Arc::new(Spending {
-        inner: ScriptedFanout::default(),
-        clock: Arc::clone(&clock),
-        by_ms: ROW_BUDGET_MS,
+    let (alice, relay) = (CircleMember::new(), Judge::new());
+    let recorded = recorded_evictions(&alice, &relay, 2).await;
+    let before = standing(&alice, &recorded).await;
+    let processor = plane(&alice, EventBus::new());
+
+    let clocks = Arc::clone(&alice.clocks);
+    relay.decides(move |_| {
+        clocks.advance(Duration::from_millis(ROW_BUDGET_MS));
+        Verdict::Keep
     });
-    // The first send of each, in the foreground: unanswered.
-    spending.inner.answer(GROUP_RELAY, [Answer::Silent]);
-    let processor = plane(
-        &alice,
-        Arc::clone(&spending) as Arc<dyn FanoutSend>,
-        &clock,
-        EventBus::new(),
-    );
-    processor.for_test().set_background_burst(false);
-    processor.for_test().drive_due().await;
-    assert_eq!(
-        spending.inner.calls().len(),
-        recorded.len(),
-        "premise: each sent once"
-    );
-
-    clock.set(4 * 3_600_000);
-    spending.inner.answer(GROUP_RELAY, [Answer::Accepted]);
     processor.for_test().set_background_burst(true);
-    processor
-        .for_test()
-        .set_burst_budget(Some(ROW_BUDGET_MS + 1));
+    processor.for_test().set_burst_budget(Some(ROW_BUDGET_MS));
     processor.for_test().drive_due().await;
     assert_eq!(
-        spending.inner.calls().len(),
+        relay.ids().len(),
         1,
-        "a burst's drive began a row past its end"
+        "a burst's drive began a circle past its end"
     );
-    for circle in &recorded {
-        assert_eq!(
-            records(&alice, &circle.mls_group_id).await,
-            1,
-            "a record the burst did not reach was rolled back or ended",
-        );
-    }
+    let after = standing(&alice, &recorded).await;
+    assert!(
+        after.len() == 1 && before.contains(&after[0]),
+        "a record the burst did not reach was rolled back, ended or attempted",
+    );
 
+    relay.forget();
     processor.for_test().set_background_burst(true);
     processor
         .for_test()
         .set_burst_budget(Some(4 * ROW_BUDGET_MS));
     processor.for_test().drive_due().await;
-    for circle in &recorded {
-        assert!(
-            !holds_a_staged_commit(&alice, &circle.mls_group_id).await,
-            "the next burst did not land the record the first one left",
-        );
-    }
+    assert_eq!(
+        relay.ids().len(),
+        1,
+        "the next burst did not send the record the first one left once"
+    );
+    assert_all_evicted(&alice, &recorded).await;
 }
