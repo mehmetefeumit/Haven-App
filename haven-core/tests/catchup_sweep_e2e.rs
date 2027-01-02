@@ -796,6 +796,13 @@ enum Tamper {
 /// The event JSON [`Tamper::InjectBeforeEose`] slips in, until it has.
 type Injected = Arc<Mutex<Option<String>>>;
 
+/// A frame of the client's, as far as a test reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    Req,
+    Close,
+}
+
 /// A TCP endpoint in front of a running relay that forwards every WebSocket
 /// frame verbatim except where [`Tamper`] says otherwise.
 ///
@@ -814,17 +821,16 @@ type Injected = Arc<Mutex<Option<String>>>;
 /// needs no unmasking.
 struct TamperedRelay {
     url: String,
-    /// NIP-01 `CLOSE`s this endpoint has seen the CLIENT send, over every
-    /// connection. Read by the test that asserts a read which gave up early
-    /// closes its own REQ.
-    closes: watch::Receiver<usize>,
+    /// What the CLIENT said, in the order it reached this endpoint. Read by
+    /// the test that asserts a read which gave up early closes its own REQ.
+    said: Arc<Mutex<Vec<Said>>>,
 }
 
 impl TamperedRelay {
     async fn in_front_of(relay_url: &str, tamper: Tamper) -> Self {
         let (url, listener, target) = proxy_endpoint(relay_url, "the tampering endpoint").await;
-        let (counter, closes) = watch::channel(0);
-        let counter = Arc::new(counter);
+        let said = Arc::default();
+        let hears = Arc::clone(&said);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 let Ok(outbound) = tokio::net::TcpStream::connect(&target).await else {
@@ -834,27 +840,27 @@ impl TamperedRelay {
                     inbound,
                     outbound,
                     tamper.clone(),
-                    Arc::clone(&counter),
+                    Arc::clone(&hears),
                 ));
             }
         });
-        Self { url, closes }
+        Self { url, said }
     }
 }
 
 /// Pipes one client connection to `relay`, applying `tamper` to the relay's
-/// frames on the way back and counting the client's `CLOSE`s on the way out.
+/// frames on the way back and noting what the client says on the way out.
 async fn pipe_tampered(
     client: tokio::net::TcpStream,
     relay: tokio::net::TcpStream,
     mut tamper: Tamper,
-    closes: Arc<watch::Sender<usize>>,
+    said: Arc<Mutex<Vec<Said>>>,
 ) {
     use tokio::io::AsyncWriteExt;
 
     let (from_client, mut to_client) = client.into_split();
     let (mut from_relay, to_relay) = relay.into_split();
-    tokio::spawn(count_client_closes(from_client, to_relay, closes));
+    tokio::spawn(note_client_frames(from_client, to_relay, said));
 
     // The HTTP 101 upgrade is not framed, so it is forwarded verbatim; framing
     // starts immediately after the blank line that ends it.
@@ -931,15 +937,16 @@ async fn pipe_tampered(
     }
 }
 
-/// Forwards the client's frames verbatim, tallying every NIP-01 `CLOSE`.
+/// Forwards the client's frames verbatim, noting every NIP-01 `REQ` and
+/// `CLOSE` before it goes on.
 ///
 /// Client→server frames ARE masked (RFC 6455 §5.1), so the payload is unmasked
 /// into a scratch copy to be read and the ORIGINAL bytes are what gets
 /// forwarded.
-async fn count_client_closes(
+async fn note_client_frames(
     mut from_client: tokio::net::tcp::OwnedReadHalf,
     mut to_relay: tokio::net::tcp::OwnedWriteHalf,
-    closes: Arc<watch::Sender<usize>>,
+    said: Arc<Mutex<Vec<Said>>>,
 ) {
     use tokio::io::AsyncWriteExt;
 
@@ -956,9 +963,14 @@ async fn count_client_closes(
             .enumerate()
             .map(|(i, byte)| byte ^ mask[i % 4])
             .collect();
-        if payload.starts_with(br#"["CLOSE""#) {
-            closes.send_modify(|seen| *seen += 1);
-        }
+        let heard = if payload.starts_with(br#"["REQ""#) {
+            Some(Said::Req)
+        } else if payload.starts_with(br#"["CLOSE""#) {
+            Some(Said::Close)
+        } else {
+            None
+        };
+        said.lock().expect("what was said").extend(heard);
         if to_relay.write_all(&frame).await.is_err() {
             return;
         }
@@ -1837,28 +1849,29 @@ async fn a_read_that_gives_up_early_closes_its_own_req() {
         .kind(Kind::MlsGroupMessage)
         .custom_tag(SingleLetterTag::LOWERCASE_H, h)
         .limit(4);
-    // Bound to a variable on purpose: dropping the manager tears the pool down,
-    // and a `CLOSE` still queued on the writer would go with it.
+    // One manager, so both reads are made on its one connection.
     let relay_mgr = RelayManager::new();
-    let capped = relay_mgr
-        .fetch_events_per_relay(filter, std::slice::from_ref(&doubled.url))
-        .await
-        .expect("the per-relay fetch never fails as a whole")
-        .remove(0);
-    assert!(
-        !capped.drained,
-        "precondition: this read really did give up before the relay finished"
-    );
+    for _ in 1..=2 {
+        let capped = relay_mgr
+            .fetch_events_per_relay(filter.clone(), std::slice::from_ref(&doubled.url))
+            .await
+            .expect("the per-relay fetch never fails as a whole")
+            .remove(0);
+        assert!(
+            !capped.drained && !capped.events.is_empty(),
+            "precondition: this read really did give up before the relay finished"
+        );
+    }
 
-    // A REQ this device stopped reading must be closed by this device: nothing
-    // else ever does, and the relay streams into a channel nobody is draining
-    // for as long as it is open.
-    let mut closes = doubled.closes.clone();
-    let _ = within(
-        "the CLOSE of a REQ given up",
-        closes.wait_for(|seen| *seen >= 1),
-    )
-    .await;
+    // The second read got events, so its REQ has been heard: the first read's
+    // CLOSE comes before it, or this device left that REQ open when it stopped
+    // reading it.
+    let said = doubled.said.lock().expect("what was said").clone();
+    assert_eq!(
+        said.get(..3),
+        Some(&[Said::Req, Said::Close, Said::Req][..]),
+        "a read this device gave up on was not closed before the next one"
+    );
 }
 
 /// The same cut, driven through the real sweep, on the round that DECIDES: a
