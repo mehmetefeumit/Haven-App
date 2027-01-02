@@ -19,18 +19,21 @@
 //! - nothing a relay, a challenge, the identity key or a subscription id
 //!   names reaches a log (Security Rule 15).
 
+mod catchup_world;
 mod helpers;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use catchup_world::{only_loopback_was_dialled, world};
 use haven_core::circle::CircleManager;
 use haven_core::relay::cursor::STREAM_INBOX_1059;
 use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore, LiveSyncEvent, StopOutcome};
 use haven_core::relay::recording_front::{Gate, RecordedFrame, RecordingFront};
-use haven_core::relay::RelayManager;
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
-use nostr::prelude::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag, Timestamp};
+use nostr::prelude::{
+    Event, EventBuilder, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag, Timestamp,
+};
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::Client;
 use tempfile::TempDir;
@@ -67,7 +70,7 @@ fn wrap_to(to: &Keys, age_secs: u64) -> Event {
     EventBuilder::new(Kind::GiftWrap, "opaque-sealed-rumor")
         .tags([Tag::public_key(to.public_key())])
         .custom_created_at(Timestamp::from(now() - age_secs))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a locally built wrap signs")
 }
 
@@ -173,7 +176,7 @@ fn cursor_secs(circle: &CircleManager) -> u64 {
 /// none of the identifiers involved reaches a log.
 #[tokio::test]
 async fn a_gated_invitation_older_than_the_advanced_lookback_is_delivered_after_auth() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let plain = MockRelay::run().await.expect("plain relay");
     let plain_url = plain.url().await.to_string();
     let gated = MockRelay::run().await.expect("gated relay");
@@ -188,7 +191,7 @@ async fn a_gated_invitation_older_than_the_advanced_lookback_is_delivered_after_
     let wrap = wrap_to(&me.keys, 5 * DAY);
     store(gated.url().await.as_str(), &wrap).await;
 
-    let core = LiveSyncCore::new_local(Arc::clone(&me.circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&me.circle));
     let mut bus = core.bus().subscribe();
     let mut got = false;
     let lines = capture_haven_log_here(async {
@@ -249,6 +252,7 @@ async fn a_gated_invitation_older_than_the_advanced_lookback_is_delivered_after_
     assert_no_needles(&lines, &needles);
 
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// The floor is durable: a session that ends before the gating relay is ever
@@ -257,7 +261,7 @@ async fn a_gated_invitation_older_than_the_advanced_lookback_is_delivered_after_
 /// gating relay from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gated_relays_floor_survives_a_restart() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let plain = MockRelay::run().await.expect("plain relay");
     let plain_url = plain.url().await.to_string();
     let gated = MockRelay::run().await.expect("gated relay");
@@ -273,7 +277,7 @@ async fn a_gated_relays_floor_survives_a_restart() {
     store(gated.url().await.as_str(), &wrap).await;
     let inbox = [plain_url.clone(), front.url().to_owned()];
 
-    let first = LiveSyncCore::new_local(Arc::clone(&me.circle), Arc::new(RelayManager::new()));
+    let first = LiveSyncCore::new_local(Arc::clone(&me.circle));
     first.start(&[], &inbox).await.expect("start");
     assert!(
         within(front.wait_for(|_| !front.refused().is_empty())).await
@@ -291,7 +295,7 @@ async fn a_gated_relays_floor_survives_a_restart() {
         "the advanced cursor is what the restart reads"
     );
     front.release_challenges();
-    let second = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+    let second = LiveSyncCore::new_local(Arc::clone(&circle));
     let mut bus = second.bus().subscribe();
     second.start(&[], &inbox).await.expect("restart");
     assert!(
@@ -299,6 +303,7 @@ async fn a_gated_relays_floor_survives_a_restart() {
         "the restarted session forgot what the gating relay owes the inbox"
     );
     assert_eq!(second.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// Has the circle store in `dir` refuse every write of a relay's owed floor.
@@ -320,7 +325,7 @@ fn refuse_floors(dir: &TempDir) {
 /// an invitation older than the lookback that advance would have left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inbox_floor_the_store_will_not_take_holds_the_cursor() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let plain = MockRelay::run().await.expect("plain relay");
     let plain_url = plain.url().await.to_string();
     let gated = MockRelay::run().await.expect("gated relay");
@@ -337,7 +342,7 @@ async fn an_inbox_floor_the_store_will_not_take_holds_the_cursor() {
     let wrap = wrap_to(&me.keys, 5 * DAY);
     store(gated.url().await.as_str(), &wrap).await;
 
-    let core = LiveSyncCore::new_local(Arc::clone(&me.circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&me.circle));
     let mut bus = core.bus().subscribe();
     core.start(&[], &[plain_url.clone(), front.url().to_owned()])
         .await
@@ -349,14 +354,14 @@ async fn an_inbox_floor_the_store_will_not_take_holds_the_cursor() {
                 .await,
         "the plain relay must have answered and the gating relay refused, or this proves nothing"
     );
-    assert_eq!(
-        me.circle.inbox_floor_for_test(&relay_key(front.url())),
-        None,
+    assert!(
+        me.circle
+            .inbox_floor_for_test(&relay_key(front.url()))
+            .is_none(),
         "premise: the gating relay's floor was not recorded"
     );
-    assert_eq!(
-        cursor_secs(&me.circle),
-        offline_since,
+    assert!(
+        cursor_secs(&me.circle) == offline_since,
         "another relay's EOSE moved the cursor past what a relay owes unrecorded"
     );
     front.release_challenges();
@@ -365,6 +370,7 @@ async fn an_inbox_floor_the_store_will_not_take_holds_the_cursor() {
         "the invitation the gating relay holds was not delivered after it authenticated"
     );
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// Exactly one REQ follows the authentication — Haven's re-issue for a REQ
@@ -372,7 +378,7 @@ async fn an_inbox_floor_the_store_will_not_take_holds_the_cursor() {
 /// is left pending to send another; with `challenge_again`, strfry's `OK
 /// false` to the second answer changes nothing.
 async fn exactly_one_more_req(gate: Gate) {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let gated = MockRelay::run().await.expect("gated relay");
     let front = RecordingFront::start_gating_with(gated.url().await.as_str(), gate);
     let keys = Keys::generate();
@@ -381,7 +387,7 @@ async fn exactly_one_more_req(gate: Gate) {
     let wrap = wrap_to(&keys, 3_600);
     store(gated.url().await.as_str(), &wrap).await;
 
-    let core = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&circle));
     let mut bus = core.bus().subscribe();
     core.start(&[], &[front.url().to_owned()])
         .await
@@ -423,6 +429,7 @@ async fn exactly_one_more_req(gate: Gate) {
         "no gated repair may stay pending to ask a third time"
     );
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -454,13 +461,13 @@ async fn a_second_answer_refused_as_a_repeat_changes_nothing() {
 /// object, so an invitation stored after the restart arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_redialled_inbox_relay_answers_its_challenge_again() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let gated = MockRelay::run().await.expect("gated relay");
     let front = RecordingFront::start_gating_with(gated.url().await.as_str(), Gate::default());
     let keys = Keys::generate();
     let dir = TempDir::new().expect("temp dir");
     let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("circle"));
-    let core = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&circle));
     let mut bus = core.bus().subscribe();
     core.start(&[], &[front.url().to_owned()])
         .await
@@ -471,6 +478,10 @@ async fn a_redialled_inbox_relay_answers_its_challenge_again() {
     );
 
     front.sever();
+    assert!(
+        within(front.wait_closed(1)).await,
+        "premise: the first connection ended"
+    );
     let wrap = wrap_to(&keys, 60);
     store(gated.url().await.as_str(), &wrap).await;
     assert!(
@@ -502,6 +513,7 @@ async fn a_redialled_inbox_relay_answers_its_challenge_again() {
         "the inbox REQ was not asked exactly once after the answer"
     );
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// One relay that is both a circle's and the inbox's, and challenges every
@@ -509,7 +521,7 @@ async fn a_redialled_inbox_relay_answers_its_challenge_again() {
 /// and never answers; the inbox socket answers and carries no `#h` REQ.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_circle() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let relay = MockRelay::run().await.expect("relay");
     let front = RecordingFront::start_gating_with(
         relay.url().await.as_str(),
@@ -525,7 +537,7 @@ async fn the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_c
     let wrap = wrap_to(&keys, 3_600);
     store(relay.url().await.as_str(), &wrap).await;
 
-    let core = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&circle));
     let mut bus = core.bus().subscribe();
     core.start(
         &[CircleSpec {
@@ -573,7 +585,7 @@ async fn the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_c
         circle_conns.iter().all(|conn| !auth_conns.contains(conn)),
         "a socket carrying a circle's #h REQ answered a NIP-42 challenge"
     );
-    let answer: Event = nostr::JsonUtil::from_json(
+    let answer: Event = Event::from_json(
         frames
             .iter()
             .find(|(_, f)| f[0] == "AUTH")
@@ -581,13 +593,13 @@ async fn the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_c
             .expect("an answer"),
     )
     .expect("an AUTH event");
-    assert_eq!(
-        answer.pubkey,
-        keys.public_key(),
+    assert!(
+        answer.pubkey == keys.public_key(),
         "the answer is the identity's"
     );
     assert_eq!(answer.kind, Kind::Authentication);
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// Between background bursts neither pool holds a subscription or a
@@ -595,7 +607,7 @@ async fn the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_c
 /// engine's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pause_leaves_the_inbox_socket_with_no_req_and_no_connection() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let circle_relay = MockRelay::run().await.expect("circle relay");
     let inbox_relay = MockRelay::run().await.expect("inbox relay");
     let inbox_front = RecordingFront::start(inbox_relay.url().await.as_str());
@@ -604,7 +616,7 @@ async fn a_pause_leaves_the_inbox_socket_with_no_req_and_no_connection() {
     let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("circle"));
     circle.keep_circle_row_for_test([0x44; 32]);
 
-    let core = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&circle));
     core.start(
         &[CircleSpec {
             group_id_hex: hex::encode([0x44u8; 32]),
@@ -644,4 +656,5 @@ async fn a_pause_leaves_the_inbox_socket_with_no_req_and_no_connection() {
         core.open_background_burst().await.expect("burst opens");
     }
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
