@@ -8,7 +8,10 @@
 
 mod helpers;
 
+use std::future::Future;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
+use std::time::Duration;
 
 use haven_core::circle::CircleConfig;
 use haven_core::location::LocationMessage;
@@ -55,6 +58,24 @@ impl StillClock {
     }
 }
 
+/// What `wait` ends with, or a failure when a minute of the machine's clock,
+/// which no passing run nears, ends first: a tokio timeout never ends on a
+/// clock held still.
+async fn reached<T>(what: &str, wait: impl Future<Output = T>) -> T {
+    let (gave_up, given_up) = tokio::sync::oneshot::channel();
+    let (_waiting, waited) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if waited.recv_timeout(Duration::from_mins(1)) == Err(RecvTimeoutError::Timeout) {
+            let _ = gave_up.send(());
+        }
+    });
+    tokio::select! {
+        biased;
+        ended = wait => ended,
+        _ = given_up => panic!("{what} never came"),
+    }
+}
+
 /// The circle as its relays name it, asked for on `relays`.
 fn spec(member: &CircleMember, group: &GroupId, relays: &[&str]) -> CircleSpec {
     CircleSpec {
@@ -65,9 +86,12 @@ fn spec(member: &CircleMember, group: &GroupId, relays: &[&str]) -> CircleSpec {
 
 /// Waits until `core` has read `count` group events.
 async fn taken_in(core: &LiveSyncCore, count: usize) {
-    while core.group_events_taken_in_for_test().len() < count {
-        tokio::task::yield_now().await;
-    }
+    reached("the relay's stored events", async {
+        while core.group_events_taken_in_for_test().len() < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 /// Whether input `member` has not taken in holds `group`'s sends.
@@ -151,16 +175,15 @@ async fn assert_follows_the_eviction(
 /// What holds the location `member` asks to send now, or `None` when it was
 /// sealed.
 async fn seal_held(member: &CircleMember, group: &GroupId) -> Option<SendHeld> {
-    let sealed = member
-        .circle
-        .seal_location_driven(
-            group,
-            &LocationMessage::new(51.5, -0.12),
-            DriveMode::Full,
-            0,
-        )
-        .await
-        .expect("the send runs");
+    let location = LocationMessage::new(51.5, -0.12);
+    let sealed = reached(
+        "an answer to the send",
+        member
+            .circle
+            .seal_location_driven(group, &location, DriveMode::Full, 0),
+    )
+    .await
+    .expect("the send runs");
     match sealed.seal {
         LocationSeal::Sealed { .. } => None,
         LocationSeal::Deferred(held) => Some(held),
@@ -215,8 +238,11 @@ async fn a_req_the_plane_closes_hands_in_the_stored_replay_it_held() {
     .await
     .expect("the engine starts");
     let own_url = RelayUrl::parse(own.url()).expect("a relay url");
-    core.settles_until_for_test(|| core.endpoint_settled_for_test(&own_url))
-        .await;
+    reached(
+        "the end of the circle's own relay's stored events",
+        core.settles_until_for_test(|| core.endpoint_settled_for_test(&own_url)),
+    )
+    .await;
     // The REQ that follows the close is never answered: the cursor and the
     // floors read below are the close's own work.
     own.answer(group_req, vec![Frame::Hold(stalls)]);
@@ -345,8 +371,11 @@ async fn a_circle_subscribed_while_live_takes_a_leave_in_ahead_of_its_eviction()
     let (core, carol) = (&live.core, &live.carol);
     live.still.run_on();
     live.ends.send_replace(true);
-    core.settles_until_for_test(|| core.endpoint_settled_for_test(&live.relay))
-        .await;
+    reached(
+        "the end of the relay's stored events",
+        core.settles_until_for_test(|| core.endpoint_settled_for_test(&live.relay)),
+    )
+    .await;
     assert_follows_the_eviction(carol, &live.alice, &live.bob, &live.group).await;
     let _ = core.stop().await;
 }
@@ -370,8 +399,11 @@ async fn a_circle_subscribed_while_live_seals_nothing_until_its_stored_replay_is
     );
     live.still.run_on();
     live.ends.send_replace(true);
-    core.settles_until_for_test(|| !holds_unread_input(carol, &live.group))
-        .await;
+    reached(
+        "the end of the hold on the circle's sends",
+        core.settles_until_for_test(|| !holds_unread_input(carol, &live.group)),
+    )
+    .await;
     let _ = settle(carol, &live.group).await;
     assert_eq!(seal_held(carol, &live.group).await, None);
     let _ = core.stop().await;
@@ -420,8 +452,11 @@ async fn a_moved_circles_new_req_holds_and_orders_its_stored_replay() {
         .await
         .expect("the engine starts");
     let own_url = RelayUrl::parse(own.url()).expect("a relay url");
-    core.settles_until_for_test(|| core.endpoint_settled_for_test(&own_url))
-        .await;
+    reached(
+        "the end of the circle's own relay's stored events",
+        core.settles_until_for_test(|| core.endpoint_settled_for_test(&own_url)),
+    )
+    .await;
     serve.send_replace(true);
     taken_in(&core, 1).await;
     assert_eq!(
@@ -460,8 +495,11 @@ async fn a_moved_circles_new_req_holds_and_orders_its_stored_replay() {
     );
     still.run_on();
     ends.send_replace(true);
-    core.settles_until_for_test(|| !holds_unread_input(carol, &fx.group))
-        .await;
+    reached(
+        "the end of the hold on the circle's sends",
+        core.settles_until_for_test(|| !holds_unread_input(carol, &fx.group)),
+    )
+    .await;
     assert_follows_the_eviction(carol, alice, bob, &fx.group).await;
     assert_eq!(seal_held(carol, &fx.group).await, None);
     let _ = core.stop().await;
@@ -505,9 +543,12 @@ async fn a_req_no_relay_is_left_to_answer_hands_in_what_it_held() {
         "premise: the REQ holds what the relay stored"
     );
     front.sever();
-    while core.relay_health().await.connected > 0 {
-        tokio::task::yield_now().await;
-    }
+    reached("the end of the relay's connection", async {
+        while core.relay_health().await.connected > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let (cursor, _) = position(&alice, &group, front.url());
 
     let mut bus = core.bus().subscribe();
