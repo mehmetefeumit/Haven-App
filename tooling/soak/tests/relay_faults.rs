@@ -3215,8 +3215,9 @@ async fn a_co_member_future_header_is_replayed_live_and_the_engine_buffers_it_in
         .unwrap_or_else(|_| panic!("the buffered future-epoch row is present"))
         .received_id();
     let after = bob.stored_reads(group, &[row]).await.expect("count");
-    assert_eq!(
-        after.buffered_inputs, 1,
+    let grew_by_one = after.buffered_inputs == 1;
+    assert!(
+        grew_by_one,
         "the injected replay grew the receiving engine's convergence buffer — proven, not inferred"
     );
     let probe = after.ids[0]

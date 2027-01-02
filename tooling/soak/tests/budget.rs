@@ -873,20 +873,21 @@ fn table() -> Vec<Row> {
         "the table's first line does not name its columns"
     );
     lines
-        .map(|line| {
+        .enumerate()
+        .map(|(row, line)| {
             let cells: Vec<&str> = line.split('\t').collect();
             let [scenario, arm, profiles, faults, epochs, deliveries, canaries, recovery, status, reason] =
                 cells[..]
             else {
-                panic!("a row has more or fewer cells than the table has columns: {line}");
+                panic!("a row has more or fewer cells than the table has columns: row {row}");
             };
             assert!(
                 cells.iter().all(|cell| !cell.trim().is_empty()),
-                "a row has an empty cell: {line}"
+                "a row has an empty cell: row {row}"
             );
             assert!(
                 ["ported", "unported"].contains(&status),
-                "a row has a status of its own: {line}"
+                "a row has a status of its own: row {row}"
             );
             Row {
                 key: (scenario, arm),
@@ -946,13 +947,14 @@ fn the_registry_is_exactly_the_ported_rows_of_the_table() {
         .filter(|row| row.ported)
         .map(|row| (row.key, row.declared.map(str::to_owned)))
         .collect();
-    let differ: Vec<_> = registered
+    let differ = registered
         .symmetric_difference(&ported)
-        .map(|(key, _)| key)
-        .collect();
+        .map(|((scenario, arm), _)| format!("{scenario} {arm}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     assert!(
         differ.is_empty(),
-        "the crate and arms.tsv differ on {differ:?}"
+        "the crate and arms.tsv differ on {differ}"
     );
 }
 
@@ -988,15 +990,14 @@ fn every_original_arm_keeps_its_row_and_every_change_to_one_names_its_reason() {
     );
     for row in &rows {
         let original = originals.get(&row.key);
+        let (scenario, arm) = row.key;
         assert!(
             original.is_some_and(|was| *was == row.declared) || row.reason != NO_REASON,
-            "{:?} is not what the original arm was, and its row says no reason",
-            row.key
+            "{scenario} {arm} is not what the original arm was, and its row says no reason"
         );
         assert!(
             (original.is_none() && !row.ported) || !row.declared.contains(&UNSET),
-            "{:?} leaves a cell unset",
-            row.key
+            "{scenario} {arm} leaves a cell unset"
         );
     }
     let unported: BTreeSet<_> = rows
