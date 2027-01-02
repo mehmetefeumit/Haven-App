@@ -851,8 +851,11 @@ impl SimDevice {
                             self.welcome_wraps.push(gift_wrap_json);
                         }
                         LiveSyncEvent::GroupUnrecoverable { .. } => self.ledger.unrecoverable += 1,
-                        // The bridge hands a clock verdict to the app as a status.
-                        LiveSyncEvent::Status { .. } | LiveSyncEvent::ClockRejected { .. } => {
+                        // The bridge hands a clock verdict, and the end of one, to
+                        // the app as a status.
+                        LiveSyncEvent::Status { .. }
+                        | LiveSyncEvent::ClockRejected { .. }
+                        | LiveSyncEvent::ChangeNewlyAccepted => {
                             self.ledger.statuses += 1;
                         }
                     }
