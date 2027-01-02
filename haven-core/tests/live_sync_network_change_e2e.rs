@@ -19,21 +19,22 @@
 //! - nothing a relay, a challenge, the identity key, a circle or a
 //!   subscription id names reaches a log (Security Rule 15).
 
+mod catchup_world;
 mod helpers;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use catchup_world::{only_loopback_was_dialled, world};
 use haven_core::relay::live_sync::{
     CircleSpec, Claim, LiveSyncCore, LiveSyncError, LiveSyncEvent, StopOutcome, SyncStatusReason,
 };
 use haven_core::relay::recording_front::{RecordedFrame, RecordingFront};
-use haven_core::relay::RelayManager;
 use helpers::{
     assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines,
     setup_circle, CircleMember,
 };
-use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::Client;
 use tokio::sync::broadcast;
@@ -70,7 +71,7 @@ fn wrap_to(to: &Keys) -> Event {
     EventBuilder::new(Kind::GiftWrap, "opaque-sealed-rumor")
         .tags([Tag::public_key(to.public_key())])
         .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - 3_600))
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .expect("a locally built wrap signs")
 }
 
@@ -219,30 +220,38 @@ const CHANGED: &str = "[live_sync] the network changed";
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_network_change_redials_both_pools_and_delivers_what_was_pushed_into_the_dead_sockets() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let circle_relay = MockRelay::run().await.expect("circle relay");
     let circle_relay_url = circle_relay.url().await.to_string();
     let inbox_relay = MockRelay::run().await.expect("inbox relay");
     let inbox_relay_url = inbox_relay.url().await.to_string();
     let engine_front = RecordingFront::start(&circle_relay_url);
     let inbox_front = RecordingFront::start_gating(&inbox_relay_url);
-    let fx = setup_circle(2, &[engine_front.url()]).await;
+    // The circle names the relay itself, so its members send there directly:
+    // the engine under test alone dials the front.
+    let fx = setup_circle(2, &[&circle_relay_url]).await;
     let (me, peer) = (fx.admin(), &fx.members[1]);
-    let ngid = hex::encode(
-        me.circle
-            .get_circle(&fx.group)
-            .await
-            .expect("the circle store is read")
-            .expect("the circle exists")
-            .circle
-            .nostr_group_id,
-    );
+    let ngid = hex::encode(helpers::drive::ngid(me, &fx.group));
     let sealed = |latitude: f64| helpers::drive::sealed_by(peer, &fx.group, latitude);
     store(&circle_relay_url, &sealed(10.5).await).await;
     let before_wrap = wrap_to(&me.keys);
     store(&inbox_relay_url, &before_wrap).await;
+    assert_eq!(
+        engine_front.connections(),
+        0,
+        "premise: no member's send dials the front"
+    );
 
-    let core = LiveSyncCore::new_local(Arc::clone(&me.circle), Arc::new(RelayManager::new()));
+    let core = {
+        let (relay, front) = (circle_relay_url.clone(), engine_front.url().to_owned());
+        LiveSyncCore::new_local_with_relay_map_for_test(Arc::clone(&me.circle), move |url| {
+            if url.trim_end_matches('/') == relay.trim_end_matches('/') {
+                front.clone()
+            } else {
+                url.to_owned()
+            }
+        })
+    };
     let mut bus = core.bus().subscribe();
     let mut statuses = core.bus().subscribe();
     let lost_wrap = wrap_to(&me.keys);
@@ -353,6 +362,7 @@ async fn a_network_change_redials_both_pools_and_delivers_what_was_pushed_into_t
     assert_no_needles(&lines, &needles);
 
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// A session over one circle at `circle_front` and one inbox relay at
@@ -363,7 +373,7 @@ async fn live_session(
     inbox_front: &RecordingFront,
 ) -> LiveSyncCore {
     member.circle.keep_circle_row_for_test([0x5c; 32]);
-    let core = LiveSyncCore::new_local(Arc::clone(&member.circle), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&member.circle));
     core.start(
         &[CircleSpec {
             group_id_hex: hex::encode([0x5c_u8; 32]),
@@ -399,7 +409,7 @@ async fn shown(
 /// closed, no socket cut or dialled, no status emitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_network_change_claimed_by_nobody_touches_nothing() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let circle_relay = MockRelay::run().await.expect("circle relay");
     let inbox_relay = MockRelay::run().await.expect("inbox relay");
     let circle_front = RecordingFront::start(circle_relay.url().await.as_str());
@@ -432,6 +442,7 @@ async fn a_network_change_claimed_by_nobody_touches_nothing() {
         );
     }
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
 
 /// A change met while the session is already paused opens it without a
@@ -439,7 +450,7 @@ async fn a_network_change_claimed_by_nobody_touches_nothing() {
 /// both pools afresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_network_change_on_a_paused_session_opens_it_without_a_second_pause() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let _ = world();
     let circle_relay = MockRelay::run().await.expect("circle relay");
     let inbox_relay = MockRelay::run().await.expect("inbox relay");
     let circle_front = RecordingFront::start(circle_relay.url().await.as_str());
@@ -482,4 +493,5 @@ async fn a_network_change_on_a_paused_session_opens_it_without_a_second_pause() 
         "the REQs did not ride the new connections"
     );
     assert_eq!(core.stop().await, StopOutcome::Drained);
+    only_loopback_was_dialled();
 }
