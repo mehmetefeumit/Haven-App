@@ -12,31 +12,89 @@ mod helpers;
 
 use std::time::Duration;
 
-use catchup_world::{circle_of, dated, resolve, OnlyLoopback, SeededRelay, AMPLE_SECS};
+use catchup_world::{circle_of, dated, resolve, SeededRelay, AMPLE_SECS};
 use cgka_traits::maintenance::WallClock as _;
-use haven_core::circle::{CircleEngineState, CircleError, CircleStorage, CIRCLES_DB_FILENAME};
+use haven_core::circle::{
+    set_location_relays_for_test, CircleEngineState, CircleError, CircleStorage,
+    CIRCLES_DB_FILENAME,
+};
 use haven_core::circle::{RepairOutcome, SkipReason};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::{
     delete_openmls_group_state_for_test, openmls_group_keys_for_test,
+    set_group_unrecoverable_for_test,
 };
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::nostr::mls::{ingest, ChangeNote, CommitNotes as _};
+use haven_core::nostr::mls::{
+    ingest, ChangeNote, CommitNotes as _, CommitStanding, EngineRecovery,
+};
 use haven_core::relay::catchup::run_catchup_in_foreground;
 use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, LocationSeal, RecoveryCause};
 use haven_core::relay::runtime_transport::DriveMode;
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
 use haven_core::relay::{CatchupOutcome, RelayManager, VerifiedEvent};
-use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
+use nostr::prelude::{
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, RelayUrl, Tag, Timestamp,
+};
 
 use helpers::drive::{
-    disband, epoch, group_messages, has_fix, ngid, roster, sealed_by, settle, take_in_disband,
-    takes_in, HOUR_MS, MINUTE_MS, SECOND_MS,
+    disband, epoch, group_messages, has_fix, ngid, roster, sealed_by, settle, stage_relays,
+    take_in_disband, takes_in, HOUR_MS, MINUTE_MS, SECOND_MS,
 };
 use helpers::stranded::{mls_db, split};
 use helpers::{found_circle, invitable, joins, CircleFixture, CircleMember};
 
 const DAY_SECS: u64 = 24 * 60 * 60;
+
+/// Asserts, when dropped, that this binary has dialled nothing but plaintext
+/// relays on `127.0.0.1`: each is one a test started, or the refusing inbox of
+/// [`invitable`](helpers::invitable).
+struct NoOtherDial;
+
+impl NoOtherDial {
+    /// From here on every relay list this crate falls back to is a loopback
+    /// one, and every dial is noted: proved once, on a relay of its own.
+    async fn armed() -> Self {
+        static PROVED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        PROVED
+            .get_or_init(|| async {
+                let watch = catchup_world::world();
+                set_location_relays_for_test(vec!["ws://127.0.0.1:1".to_owned()])
+                    .expect("the location pool");
+                let relay = ScriptedRelay::start();
+                relay.serve_kept();
+                let _ = RelayManager::new()
+                    .fetch_events(Filter::new().limit(1), &[relay.url().to_owned()], None)
+                    .await;
+                let dialled = RelayUrl::parse(relay.url()).is_ok_and(|own| {
+                    let dials = watch.dials();
+                    dials
+                        .iter()
+                        .any(|dial| RelayUrl::parse(dial).is_ok_and(|dial| dial == own))
+                });
+                assert!(dialled, "premise: the watch notes a dial");
+            })
+            .await;
+        Self
+    }
+}
+
+impl Drop for NoOtherDial {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let only_ours = catchup_world::world().dials().iter().all(|dial| {
+            RelayUrl::parse(dial).is_ok_and(|url| {
+                url.scheme().as_str() == "ws"
+                    && url
+                        .host()
+                        .is_some_and(|host| host.to_string() == "127.0.0.1")
+            })
+        });
+        assert!(only_ours, "a relay no test started was dialled");
+    }
+}
 
 /// A circle of `size` on `relay`, in this binary's world.
 async fn circle_on(size: usize, relay: &str) -> CircleFixture {
@@ -89,6 +147,7 @@ fn past_every_repair_gate() -> u64 {
 /// no member is listed for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecoverable_circle_reads_unrecoverable_on_every_read_and_after_a_restart() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (_admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let mut member = others.remove(0).halted(&group);
@@ -131,6 +190,7 @@ async fn an_unrecoverable_circle_reads_unrecoverable_on_every_read_and_after_a_r
 /// never fails the list the other circles are read in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quarantined_circle_reads_quarantined_and_never_fails_the_list() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let fx = circle_on(2, relay.url()).await;
     let (founder, mut others, kept) = split(fx);
@@ -173,6 +233,7 @@ async fn a_quarantined_circle_reads_quarantined_and_never_fails_the_list() {
 /// relays — and nothing at all for a healthy circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn circle_recovery_reads_each_real_cause() {
+    let _dials = NoOtherDial::armed().await;
     // Healthy.
     let relay = ScriptedRelay::start();
     let fx = circle_on(3, relay.url()).await;
@@ -275,6 +336,7 @@ async fn seals(member: &CircleMember, group: &GroupId) -> bool {
 /// Invited back, nothing holds the circle, and it is shared with again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited_back() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let mut member = others.remove(0);
@@ -315,7 +377,7 @@ async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited
             "the list and the single read disagree (restart: {restart})"
         );
     }
-    assert_eq!(relay.offers(), offers, "a removed device sent something");
+    assert!(relay.offers() == offers, "a removed device sent something");
 
     let (_commit, welcomes) = admin
         .circle
@@ -350,6 +412,7 @@ async fn sweeps(member: &CircleMember, relays: &RelayManager) -> CatchupOutcome 
 /// re-join to replay, so a sweep must still read the circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_this_device_was_removed_from_is_still_swept() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     relay.serve_kept();
     let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
@@ -372,6 +435,7 @@ async fn a_circle_this_device_was_removed_from_is_still_swept() {
 /// leave asked for, the circle reads as the leave it is, never as a removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_after_this_device_asked_to_leave_reads_leaving_not_removed() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let member = others.remove(0);
@@ -397,6 +461,7 @@ async fn a_removal_after_this_device_asked_to_leave_reads_leaving_not_removed() 
 /// and the circle is gone from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaving_a_circle_this_device_was_removed_from_ends_at_once_and_sends_nothing() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
     let member = others.remove(0);
@@ -412,9 +477,8 @@ async fn leaving_a_circle_this_device_was_removed_from_ends_at_once_and_sends_no
         member.circle.get_circle(&group).expect("read").is_none(),
         "the circle outlived its leave"
     );
-    assert_eq!(
-        relay.offers(),
-        offers,
+    assert!(
+        relay.offers() == offers,
         "the leave of a circle this device was removed from sent something"
     );
 }
@@ -505,7 +569,6 @@ struct Behind {
     relays: RelayManager,
     fx: CircleFixture,
     missed: Event,
-    _world: OnlyLoopback,
 }
 
 impl Behind {
@@ -533,7 +596,6 @@ impl Behind {
             relays: RelayManager::new(),
             fx,
             missed,
-            _world: OnlyLoopback,
         }
     }
 
@@ -589,6 +651,7 @@ impl Behind {
 /// B applies it, reads the next fix, and nothing holds the circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_circle_that_missed_a_commit_backfills_its_history_and_catches_up() {
+    let _dials = NoOtherDial::armed().await;
     let behind = Behind::start().await;
     let (fx, b) = (&behind.fx, behind.b());
     let owes = || b.circle.receive_state().owes_refetch(&fx.group);
@@ -626,6 +689,7 @@ async fn a_circle_that_missed_a_commit_backfills_its_history_and_catches_up() {
 /// the relays' verdict, never on a count of arms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stall_whose_history_walks_come_back_empty_three_times_is_named_stalled() {
+    let _dials = NoOtherDial::armed().await;
     let behind = Behind::start().await;
     behind.stalls_b().await;
     assert_eq!(
@@ -638,6 +702,7 @@ async fn a_stall_whose_history_walks_come_back_empty_three_times_is_named_stalle
 /// The stall survives a restart (its evidence row), and a join ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stall_survives_a_restart_and_a_join_ends_it() {
+    let _dials = NoOtherDial::armed().await;
     let mut behind = Behind::start().await;
     behind.stalls_b().await;
     behind.restarts_b();
@@ -689,6 +754,7 @@ async fn a_stall_survives_a_restart_and_a_join_ends_it() {
 /// reopened, it reads neither stalled nor any recovery cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stall_that_ended_stays_ended_after_a_restart() {
+    let _dials = NoOtherDial::armed().await;
     let mut behind = Behind::start().await;
     behind.stalls_b().await;
     let group = behind.fx.group.clone();
@@ -711,6 +777,188 @@ async fn a_stall_that_ended_stays_ended_after_a_restart() {
     assert_eq!(recovery(behind.b(), &group, true).await, None);
 }
 
+/// What `member`'s engine reports of `group` beside the one cause read.
+fn facts(member: &CircleMember, group: &GroupId) -> EngineRecovery {
+    member
+        .host()
+        .read_groups(|groups| groups.recovery(group))
+        .expect("the circle is held")
+}
+
+/// Notes, in `member`'s circle store, that another circle holds `group`'s
+/// routing id too.
+fn note_collision(member: &CircleMember, group: &GroupId) -> CircleStorage {
+    let notes = CircleStorage::new(&member.dir.path().join(CIRCLES_DB_FILENAME), None)
+        .expect("the circle store opens");
+    assert!(
+        notes.note(group, ChangeNote::RoutingCollision),
+        "premise: the collision is noted"
+    );
+    notes
+}
+
+/// A circle several causes hold at once reads the worst of them, the one
+/// whose remedy the user needs first, while the milder ones still hold: a
+/// copy the engine set aside or halted for good, then a shared routing id or
+/// the leave, then the stall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_several_causes_hold_reads_the_worst_of_them() {
+    let _dials = NoOtherDial::armed().await;
+    let mut behind = Behind::start().await;
+    behind.stalls_b().await;
+    let b = behind.fx.members.remove(1);
+    let group = behind.fx.group.clone();
+    assert_eq!(
+        recovery(&b, &group, true).await,
+        Some(RecoveryCause::Stalled)
+    );
+
+    let notes = note_collision(&b, &group);
+    assert!(stalled(&b, &group), "premise: the stall stands");
+    assert_eq!(
+        recovery(&b, &group, true).await,
+        Some(RecoveryCause::RoutingCollision),
+        "a shared routing id is read before a stall"
+    );
+    notes.clear(&group, ChangeNote::RoutingCollision);
+
+    let _ = b
+        .circle
+        .leave_circle_driven(&group, 0)
+        .await
+        .expect("B asks to leave");
+    assert!(stalled(&b, &group), "premise: the stall stands");
+    assert_eq!(
+        recovery(&b, &group, true).await,
+        Some(RecoveryCause::Leaving),
+        "a leave is read before a stall"
+    );
+    let _ = note_collision(&b, &group);
+
+    let b = b.halted(&group);
+    let held = facts(&b, &group);
+    assert!(
+        held.unrecoverable
+            && held.leaving
+            && stalled(&b, &group)
+            && notes.stands(&group, ChangeNote::RoutingCollision) == Some(true),
+        "premise: the milder causes stand",
+    );
+    assert_eq!(
+        recovery(&b, &group, true).await,
+        Some(RecoveryCause::Unrecoverable),
+        "a halt is read before a shared routing id"
+    );
+
+    // Set aside instead: the engine no longer answers for the rest.
+    let b = b.closed();
+    let (db, key) = mls_db(b.dir.path());
+    set_group_unrecoverable_for_test(&db, &key, &group, false).expect("the halt is taken back");
+    for state in openmls_group_keys_for_test(&db, &key).expect("the group keys") {
+        delete_openmls_group_state_for_test(&db, &key, &state).expect("the state is lost");
+    }
+    let b = b.opened();
+    assert!(
+        stalled(&b, &group) && notes.stands(&group, ChangeNote::RoutingCollision) == Some(true),
+        "premise: the milder causes stand",
+    );
+    assert_eq!(
+        recovery(&b, &group, true).await,
+        Some(RecoveryCause::Quarantined),
+        "a quarantine is read before a shared routing id"
+    );
+}
+
+/// Being out of a circle is read before whatever else holds the copy: a
+/// removal before a halt and a shared routing id, a disband before the leave
+/// asked for, a shared routing id and a halt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_this_device_is_out_of_reads_that_before_any_other_cause() {
+    let _dials = NoOtherDial::armed().await;
+    for disbanded in [false, true] {
+        let relay = ScriptedRelay::start();
+        let (admin, mut others, group) = split(circle_on(2, relay.url()).await);
+        let member = others.remove(0);
+        let cause = if disbanded {
+            relay.on_publish(|_| Verdict::HangUp);
+            let _ = member
+                .circle
+                .leave_circle_driven(&group, 0)
+                .await
+                .expect("the member asks to leave");
+            relay.on_publish(|_| Verdict::Keep);
+            let commit = disband(&admin, &group, &relay).await;
+            take_in_disband(&member, &group, &commit).await;
+            RecoveryCause::Disbanded
+        } else {
+            removed_by(&admin, &group, &member, &relay).await;
+            RecoveryCause::Removed
+        };
+        let notes = note_collision(&member, &group);
+        assert_eq!(
+            recovery(&member, &group, true).await,
+            Some(cause),
+            "beside a shared routing id"
+        );
+
+        let member = member.halted(&group);
+        let held = facts(&member, &group);
+        assert!(
+            held.unrecoverable && notes.stands(&group, ChangeNote::RoutingCollision) == Some(true),
+            "premise: the milder causes stand (disbanded: {disbanded})",
+        );
+        for foreground in [true, false] {
+            assert_eq!(
+                recovery(&member, &group, foreground).await,
+                Some(cause),
+                "beside a halt, foreground: {foreground}"
+            );
+        }
+    }
+}
+
+/// What holds a circle's sends is read from the one whose remedy differs: a
+/// circle whose one relay takes events only from a client that authenticates
+/// reads that while its change waits for the relay, and reads the leave once
+/// that is asked for too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_wants_authentication_is_read_before_the_change_awaiting_it() {
+    let _dials = NoOtherDial::armed().await;
+    let relay = ScriptedRelay::start();
+    let fx = circle_on(3, relay.url()).await;
+    let (admin, group) = (fx.admin(), &fx.group);
+    let _ = stage_relays(admin, group, &relay, &[relay.url(), "ws://127.0.0.1:1"]).await;
+    assert_eq!(
+        recovery(admin, group, true).await,
+        Some(RecoveryCause::AwaitingRelays)
+    );
+
+    relay.on_publish(|_| Verdict::Refuse("auth-required: members only".to_owned()));
+    admin.clocks.advance(Duration::from_millis(HOUR_MS));
+    let _ = admin.circle.drive_foreground(HOUR_MS).await;
+    assert!(
+        facts(admin, group).commit == CommitStanding::Recorded,
+        "premise: the change still waits",
+    );
+    assert_eq!(
+        recovery(admin, group, true).await,
+        Some(RecoveryCause::RelaysRequireAuth),
+        "a wanted authentication is read before the change awaiting it"
+    );
+
+    let _ = admin
+        .circle
+        .leave_circle_driven(group, 0)
+        .await
+        .expect("the admin asks to leave");
+    // The relay has answered nothing else since: the milder cause stands.
+    assert_eq!(
+        recovery(admin, group, true).await,
+        Some(RecoveryCause::Leaving),
+        "a leave is read before a wanted authentication"
+    );
+}
+
 /// An outsider floods the circle with unreadable envelopes, one a second for
 /// six simulated hours, while a peer's fix arrives every 72 s and a
 /// foreground sweep runs every hour, its relay answering in full: at most one
@@ -723,8 +971,8 @@ async fn a_flood_of_minted_envelopes_walks_history_at_most_hourly_and_a_live_pee
     /// The envelopes between two fixes, one a second, handed to the engine in
     /// one hold as a sweep hands it a page.
     const BETWEEN_FIXES: u64 = 72;
+    let _dials = NoOtherDial::armed().await;
     let relay = SeededRelay::run().await;
-    let _world = OnlyLoopback;
     let fx = circle_on(2, &relay.url).await;
     settles_every_join(&fx, &relay).await;
     let (admin, b) = (fx.admin(), &fx.members[1]);
@@ -777,6 +1025,7 @@ async fn a_flood_of_minted_envelopes_walks_history_at_most_hourly_and_a_live_pee
 /// evidence the device fell behind: however much of it arrives, nothing arms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn traffic_older_than_the_join_is_no_stall_evidence() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let fx = circle_on(2, relay.url()).await;
     let b = &fx.members[1];
@@ -798,6 +1047,7 @@ async fn traffic_older_than_the_join_is_no_stall_evidence() {
 /// group id, event id, pubkey or relay to any log sink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stall_detection_writes_no_identifier_to_any_sink() {
+    let _dials = NoOtherDial::armed().await;
     let behind = Behind::start().await;
     let (b, group) = (behind.b(), &behind.fx.group);
     let id = ngid(b, group);
