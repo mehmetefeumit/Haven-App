@@ -1575,7 +1575,7 @@ fn removal_unreadability_holds(round: &Round<'_>) -> Verdict {
                         });
                     }
                     // CommitGap, Duplicate, PreAuth, Defect, PeelDeferredCapped,
-                    // Routing, Quarantined, Fork, … — the arm did not produce its
+                    // Routing, Quarantined, … — the arm did not produce its
                     // condition.
                     _ => {
                         return Verdict::Failed(Finding::RemovalProbeInconclusive {

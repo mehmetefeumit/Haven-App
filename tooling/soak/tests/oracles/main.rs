@@ -1752,10 +1752,9 @@ fn the_happy_path_sweep_runs_every_arm_but_the_one_it_excludes() {
     }
 }
 
-/// An Add made while another drive of the admin's device runs beside it is
-/// reported with its own commit and its own Welcome, whichever of the two
-/// drives sent them: the session gives one of them its hold at a time, in
-/// either order, and the rig attributes what the device's endpoints carried.
+/// An Add is reported with its own commit and its own Welcome while another
+/// drive of the admin's device competes with it for the session's hold. The Add
+/// keeps one hold from staging to sending, so that drive sends neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_made_beside_another_drive_of_the_device_is_reported_with_its_commit_and_welcomes()
 {
